@@ -3,8 +3,8 @@ how an envelope is signed so a worker only runs what this app queued.
 
 Signing: with APP_KEY set, every envelope is signed when it is built (`sign`) with HMAC-SHA256
 over its canonical JSON (sorted keys, no whitespace), keyed by a key derived from APP_KEY with the
-label "bast.jobs". The worker checks the signature (`verify`) before it looks the actor up or runs
-anything; an envelope whose signature is missing or wrong is refused (parked as "failed", error
+label "bast.jobs". The worker checks the signature (`check_signature`) before it looks the actor up
+or runs anything; an envelope whose signature is missing or wrong is refused (parked as "failed", error
 "EnvelopeRejected"). So someone who can write to the queue but does not hold APP_KEY cannot change
 who a job runs as, or what it is given.
 
@@ -15,10 +15,15 @@ more times, the same job runs.
 Rotation (see `bast.keys`): only APP_KEY signs, but `verify` accepts a signature made with any
 configured key: APP_KEY, APP_KEY_NEXT (staged), or an APP_KEY_PREVIOUS entry. So jobs queued before a
 planned rotation still run. A job written again moves to the current key: the runner re-signs an
-envelope it retries or parks when it is not `signed_with_current`, and `jobs:retry` (and the
+envelope it retries or parks when `check_signature` finds another key signed it, and `jobs:retry` (and the
 reseal commands) re-sign what they queue again. A key dropped from every list, as after a leak,
 verifies nothing: what it signed is refused (parked as "EnvelopeRejected"), and comes back only
 through `jobs:reseal`, reviewed per job; `jobs:retry` refuses it.
+
+Secret inputs: `sealed`, when present, is the job's secret input values encrypted with a key from
+APP_KEY (`bast.jobs.sealed`), while `inputs` holds a placeholder in their place. It is signed with the
+rest, so it cannot be swapped or dropped. An envelope with no secrets has no `sealed` key at all, and
+serializes and signs exactly as it did before the field existed.
 
 Without APP_KEY (an app without `auth`), or with one shorter than 32 bytes (treated as unset; `auth`
 refuses such a key at startup), envelopes are unsigned and not checked: only system and
@@ -29,7 +34,7 @@ import hashlib
 import hmac
 import json
 import math
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any, Final, Literal
 
 from bast.actors import ActorRef
@@ -80,6 +85,7 @@ class Envelope:
     attempt: int = 0
     delivery: int = 0
     signature: str | None = None
+    sealed: str | None = field(default=None, repr=False)  # ciphertext: never in a repr or a log line
 
     def __post_init__(self) -> None:
         # Times are floats whatever they were given as (`timeout = 600`), so an envelope reads back
@@ -90,6 +96,8 @@ class Envelope:
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
         data["actor"] = self.actor.to_dict()
+        if data["sealed"] is None:
+            del data["sealed"]  # no secrets: serialized, and so signed, as before the field existed
         return data
 
     def to_json(self) -> str:
@@ -99,12 +107,14 @@ class Envelope:
     def from_dict(cls, data: Any) -> "Envelope":
         """The envelope `to_dict` stored. Checks the shape only (ValueError otherwise), not the
         signature: that is `verify`'s."""
-        if not isinstance(data, dict) or frozenset(data) != _FIELDS:  # pyright: ignore[reportUnknownArgumentType]
+        if not isinstance(data, dict) or frozenset(data) not in (_FIELDS, _FIELDS | {"sealed"}):  # pyright: ignore[reportUnknownArgumentType]
             raise ValueError("not a job envelope")
         fields: dict[str, Any] = data  # pyright: ignore[reportUnknownVariableType]
         actor = ActorRef.from_dict(fields["actor"])
         _check(fields, str, "job_id", "name", "queue")
         _check(fields, dict, "inputs")
+        if "sealed" in fields:
+            _check(fields, str, "sealed")
         _check(fields, int, "attempt", "max_retries", "delivery")
         _check(fields, float | int, "timeout", "enqueued_at", "not_before")
         if fields["attempt"] < 0 or fields["max_retries"] < 0 or fields["delivery"] < 0:
@@ -129,6 +139,7 @@ class Envelope:
             attempt=fields["attempt"],
             delivery=fields["delivery"],
             signature=fields["signature"],
+            sealed=fields.get("sealed"),
         )
 
     @classmethod
@@ -146,7 +157,8 @@ def _check(fields: dict[str, Any], kind: Any, *names: str) -> None:
 @dataclass(frozen=True)
 class JobStatus:
     """What can be told about a job: its state and progress, never its inputs. `error` is the
-    class name of what stopped it, never a message."""
+    class name of what stopped it, never a message. `checkpoint` has a default, so a status stored
+    before it existed still reads."""
 
     id: str
     name: str
@@ -161,6 +173,12 @@ class JobStatus:
     organization_id: int | None
     created_at: float
     finished_at: float | None
+    checkpoint: int | None = None
+    """The rows a chunked loop (`Context.chunks`) has committed in total, where a retry resumes; None
+    if none has. Kept for the job, not shown in the public status (`done` shows the same count)."""
+    checkpoint_seal: str | None = None
+    """HMAC of `checkpoint` with a key derived from APP_KEY (`bast.jobs.chunks.seal_checkpoint`): a
+    checkpoint someone wrote to the queue without the key is not trusted. Never shown either."""
 
     @classmethod
     def queued(cls, envelope: Envelope) -> "JobStatus":
@@ -213,6 +231,22 @@ def signed_with_current(envelope: Envelope) -> bool:
     envelope that `verify`s but is not signed with the current key is re-signed when written again."""
     key = _key()
     return key is None or _signed_with(envelope, key)
+
+
+def check_signature(envelope: Envelope) -> Literal["current", "other", "rejected"]:
+    """`verify` and `signed_with_current` in one pass, as the worker needs both: "current" if signed
+    with APP_KEY (or there is no usable APP_KEY), "other" if signed with another configured key (staged
+    or previous: it runs, and is re-signed when written again), else "rejected". APP_KEY is tried
+    first, so an envelope it signed, the usual case, costs one HMAC."""
+    current = _key()
+    if current is None:
+        return "current"
+    if envelope.signature is None:
+        return "rejected"
+    if _signed_with(envelope, current):
+        return "current"
+    others = (key for key in candidate_keys(_KEY_LABEL) if key != current)
+    return "other" if any(_signed_with(envelope, key) for key in others) else "rejected"
 
 
 def _signed_with(envelope: Envelope, key: bytes) -> bool:

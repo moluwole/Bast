@@ -2,6 +2,7 @@
 
     python -m bench.ladder.report write bench/ladder/results.json [--results bench/RESULTS.md]
     python -m bench.ladder.report check bench/ladder/results.json bench/ladder/baseline.json
+    python -m bench.ladder.report merge bench-results.json shard-1.json shard-2.json ...
 
 `write` replaces what is between `<!-- ladder:start -->` and `<!-- ladder:end -->` (and nothing else);
 `--marker NAME` uses `<!-- NAME:start -->` / `<!-- NAME:end -->` instead.
@@ -15,17 +16,46 @@ a common dependency) does not trip the gate. A baseline whose `meta` has `"provi
 slower ratios into WARNING lines and exit 0; a broken run (a rung and endpoint missing from either
 side, nothing compared, a rising share of non-2xx responses from either app) still fails.
 
+A rung added to the ladder since the baseline was taken cannot be in it before it merges: listed in `UNBASELINED`,
+it is printed as a NOTE (`new_rungs`) and not ratio-gated until the next re-baseline (which empties the list), though
+more than 1% non-2xx responses from either app still breaks the run. Any other rung or endpoint missing from the
+baseline (one a re-baseline left out, a renamed endpoint) is a broken run.
+
+Rung 7 (a signed-in HTML page) is an ordinary rung and endpoint; the table adds a line saying what it measures.
+
 Rung 6's job throughput sits under a top-level `jobs` key (absent when rung 6 did not run), one entry per
 worker concurrency; the gate treats each as a key of its own and holds Bast's median jobs/s divided by
 Celery's to the same 12% tolerance. When every job run carries `cpu_ms_per_job` (the worker's CPU per job), the
 job table adds the median of it for each app; older JSON renders without those columns.
 
+The cache rung (`bench.ladder.run --cache`, its own JSON with `"kind": "cache"` in its meta) is Bast against Bast, `Meta.cached`
+off and on, and is outside the gate: `write` renders it between `<!-- cache:start -->` and `<!-- cache:end -->` and
+`check` refuses it.
+
 A run that failed writes `"partial": true` in its meta; `check` treats a partial run or baseline as broken.
+
+A too-slow row whose runs spread widely (max - min over the median beyond NOISE_SPREAD, 30%, for either app) is
+printed as NOISY, not REGRESSION: it still fails, and `check` exits 3 instead of 1 when every failure is a noisy
+row, so a CI shard can measure once more (the hosted runners include noisy ones; see "Noisy runners" in
+bench/RESULTS.md). `check --shard` checks one shard of a run: the baseline's keys it lacks are another shard's.
+
+`merge` joins the JSON of shards of one ladder run (bench.yml runs rung groups, and rung 6 per worker
+concurrency, on separate runners at the same time) into one file that `write` and `check` read like a whole run.
+Every ratio stays within one shard, so within one runner: a rung and endpoint, a job concurrency or the stretch
+app comes from exactly one shard. It refuses (exit 2, nothing written) a shard with no meta, a key two shards
+measured, and complete shards whose settings differ (commit, runs, duration, connections, warm-up, approve pool,
+jobs); a partial shard may lack those settings, but not name another commit. The merged meta has
+the union of the shards' rungs, job concurrencies and worker commands, each shard's rungs, concurrencies, machine
+and versions under `shards`, and `machine` naming every distinct runner. If any shard is partial the merged run
+is partial too (its error names each failed shard): it goes to the partial path of the output (as a failed
+run's does), a stale output from an earlier merge is removed, and `merge` exits 1. A shard
+that left no file at all is not merge's to know about: its keys are missing, and `check` fails on that.
 
 The medians are always recomputed from every run's raw numbers in the JSON.
 """
 
 import argparse
+import copy
 import json
 import statistics
 import sys
@@ -37,6 +67,12 @@ from bench.ladder import common
 MARKER: Final = "ladder"
 RATIO_DROP: Final = 0.12
 P99_RATIO_RISE: Final = 0.15
+PAGE_RUNG: Final = 7
+PAGE_NOTE: Final = (
+    "Rung 7: `GET /orders` is a server-rendered HTML page signed in by a session cookie (Bast's `views`: a `@page` "
+    "running the list action, then a Jinja2 template); the FastAPI twin loads the session in a dependency and renders "
+    "the same template with `Jinja2Templates`."
+)
 
 Json = dict[str, Any]
 
@@ -170,6 +206,18 @@ def _cpu_model(machine: str) -> str:
     return f"{model} ({cpus})" if cpus.endswith("CPUs") else model
 
 
+def _runners(meta: Json) -> str:
+    """The " on <CPU model>" of the run's machine, or " on N runners (<model>; ...)" when its shards ran on different
+    CPU models; "" when the meta names no machine."""
+    machines = [shard["machine"] for shard in meta.get("shards", []) if shard.get("machine")] or (
+        [meta["machine"]] if meta.get("machine") else []
+    )
+    models = list(dict.fromkeys(_cpu_model(machine) for machine in machines))
+    if not models:
+        return ""
+    return f" on {models[0]}" if len(models) == 1 else f" on {len(models)} runners ({'; '.join(models)})"
+
+
 def render(data: Json) -> str:
     """The markdown between the markers."""
     meta: Json = data["meta"]
@@ -182,7 +230,7 @@ def render(data: Json) -> str:
                 if _non_2xx(app) > 0.01:
                     noisy.append(f"{name} at rung {rung} {endpoint} ({_non_2xx(app):.1%})")
     lines = [
-        f"Run on {meta['date']}{f' on {_cpu_model(meta['machine'])}' if meta.get('machine') else ''} at commit `{meta['commit']}` with `python -m bench.ladder.run --runs {meta['runs']} "
+        f"Run on {meta['date']}{_runners(meta)} at commit `{meta['commit']}` with `python -m bench.ladder.run --runs {meta['runs']} "
         f"--duration {meta['duration']} --connections {meta['connections']}"
         f"{_command_flags(meta)}`: the median of {meta['runs']} measured "
         f"runs of {meta['duration']} s per endpoint and app (after a 5 s warm-up), each app under Granian with 1 "
@@ -195,6 +243,8 @@ def render(data: Json) -> str:
     lines += ["", f"Bast is ahead on both req/s and p99 in {ahead_both} of {len(rows)} rows."]
     if noisy:
         lines += ["", "More than 1% of responses were not 2xx for: " + "; ".join(noisy) + "."]
+    if str(PAGE_RUNG) in data["results"]:
+        lines += ["", PAGE_NOTE]
     stretch: Json | None = data.get("stretch")
     if stretch:
         lines += [
@@ -210,6 +260,43 @@ def render(data: Json) -> str:
         lines += ["", "Rung 6: jobs/s is the median of the runs; ratios are Bast divided by Celery.", "", *_jobs_lines(jobs, meta.get("worker_commands"))]
     pool = f"{meta['approve_pool']:,}".replace(",", " ")
     lines += ["", f"Approve pool: {pool} pending orders, reset between runs."]
+    versions = "; ".join(f"{name} {version}" for name, version in meta["versions"].items())
+    lines += ["", f"- Machine: {meta['machine']}", f"- Versions: {versions}"]
+    return "\n".join(lines)
+
+
+CACHE_MARKER: Final = "cache"
+CACHE_BASE: Final = "off"
+"""The app the cache rung's ratios are taken against: the same shop without `Meta.cached`."""
+
+
+def is_cache(data: Json) -> bool:
+    """Whether `data` is the JSON of the cache rung (`bench.ladder.run --cache`) and not of the ladder."""
+    return data.get("meta", {}).get("kind") == "cache"
+
+
+def render_cache(data: Json) -> str:
+    """The markdown of the cache rung between its markers: per endpoint, each variant's median req/s and p99 and the ratio to the uncached one."""
+    meta: Json = data["meta"]
+    lines = [
+        f"Run on {meta['date']}{f' on {_cpu_model(meta['machine'])}' if meta.get('machine') else ''} at commit `{meta['commit']}` with "
+        f"`python -m bench.ladder.run --cache --runs {meta['runs']} --duration {meta['duration']} "
+        f"--connections {meta['connections']}`: the median of {meta['runs']} measured runs of {meta['duration']} s per "
+        f"endpoint and app (after a 5 s warm-up), each app under Granian with 1 worker. Ratios are the cached app divided "
+        f"by the uncached one (`{CACHE_BASE}`): above 1 is better for req/s, below 1 for p99.",
+        "",
+        "| endpoint | app | req/s | p99 (ms) | req/s ratio | p99 ratio | non-2xx |",
+        "|---|---|---:|---:|---:|---:|---:|",
+    ]
+    for entries in data["results"]["cache"].items():
+        endpoint, apps = entries
+        base = _summary(apps[CACHE_BASE])
+        for name, app in apps.items():
+            now = _summary(app)
+            ratios = ("1.00", "1.00") if name == CACHE_BASE else (f"{now['rps'] / base['rps']:.2f}", f"{now['p99'] / base['p99']:.2f}")
+            lines.append(
+                f"| {endpoint} | {name} | {now['rps']:,.0f} | {now['p99']:.1f} | {ratios[0]} | {ratios[1]} | {_non_2xx(app):.1%} |"
+            )
     versions = "; ".join(f"{name} {version}" for name, version in meta["versions"].items())
     lines += ["", f"- Machine: {meta['machine']}", f"- Versions: {versions}"]
     return "\n".join(lines)
@@ -266,25 +353,71 @@ def regressions(current: Json, baseline: Json) -> list[str]:
     return broken + slower
 
 
-def compare(current: Json, baseline: Json) -> tuple[list[str], list[str]]:
-    """(broken, slower) against the baseline (Bast relative to FastAPI), one message each.
+NOISE_SPREAD: Final = 0.30
+"""A slower row is NOISY when either app's runs spread (max - min over the median) beyond this: on the hosted runners
+a healthy row spreads by 19% at most, while the rows that failed on a noisy runner spread by 37-56%."""
+
+
+def spread(values: list[float]) -> float:
+    """(max - min) / median of `values`: how far one app's runs of one row disagree."""
+    middle = statistics.median(values)
+    return (max(values) - min(values)) / middle if middle else 0.0
+
+
+def _noise(apps: Json, key: str, rival: str) -> str | None:
+    """The noise note of a row (its apps' spreads) when either app's runs spread beyond NOISE_SPREAD, else None."""
+    spreads = {name: spread([float(r[key]) for r in apps[name]["runs"]]) for name in ("bast", "fastapi")}
+    if max(spreads.values()) <= NOISE_SPREAD:
+        return None
+    return (f"noisy: Bast's runs spread {spreads['bast']:.0%}, {rival}'s {spreads['fastapi']:.0%} "
+            f"(above {NOISE_SPREAD:.0%}), so the runner, not Bast, may be what moved")
+
+
+def compare(current: Json, baseline: Json, shard: bool = False) -> tuple[list[str], list[str]]:
+    """(broken, slower) against the baseline (Bast relative to FastAPI), one message each; a slower message
+    of a noisy row (`_noise`) ends with its noise note. `shard`: `current` is one shard of a run, so the
+    baseline's keys it does not have are another shard's, not missing.
 
     Broken: a partial file (a failed run; nothing else is compared), a rung and endpoint in one file and not the other, no comparison at all, and a share of
     non-2xx responses more than one percentage point above the baseline's (an app that starts
     answering fast errors looks faster). Slower: the requests/s or jobs/s ratio beyond the tolerance."""
+    broken, rows = _compare(current, baseline, shard)
+    return broken, [f"{message}; {noise}" if noise else message for message, noise in rows]
+
+
+def noisy_slower(current: Json, baseline: Json, shard: bool = False) -> list[str]:
+    """The slower messages of `compare` whose rows are noisy."""
+    _, rows = _compare(current, baseline, shard)
+    return [f"{message}; {noise}" for message, noise in rows if noise]
+
+
+def _compare(current: Json, baseline: Json, shard: bool) -> tuple[list[str], list[tuple[str, str | None]]]:
+    """`compare`, with each slower message and its noise note apart."""
     broken: list[str] = []
-    slower: list[str] = []
+    slower: list[tuple[str, str | None]] = []
     partial = [name for name, data in (("this run", current), ("the baseline", baseline)) if data.get("meta", {}).get("partial")]
     if partial:  # a failed run's leftovers: some runs may be empty, nothing in it is a measurement to gate on
         return [f"{name} is partial (the run failed before finishing)" for name in partial], []
     now_keys, then_keys = _keys(current), _keys(baseline)
     now_jobs, then_jobs = _job_keys(current), _job_keys(baseline)
     for key in sorted((then_keys | then_jobs) - (now_keys | now_jobs), key=_order):
-        broken.append(f"{_label(key)}: in the baseline but missing from this run")
+        if not shard:
+            broken.append(f"{_label(key)}: in the baseline but missing from this run")
+    fresh = set(_fresh_rungs(current, baseline))
     for key in sorted((now_keys | now_jobs) - (then_keys | then_jobs), key=_order):
+        if key[0] in fresh:
+            continue  # a new rung: `new_rungs` notes it, nothing to gate on until the next re-baseline
         broken.append(f"{_label(key)}: in this run but missing from the baseline")
+    for rung in sorted(fresh, key=int):  # not ratio-gated yet, but a page answering errors is a broken run
+        for endpoint, apps in current["results"][rung].items():
+            for name, data in apps.items():
+                if _non_2xx(data) > NON_2XX_RISE:
+                    broken.append(
+                        f"rung {rung} {endpoint}: {_non_2xx(data):.1%} of {name}'s responses were not 2xx "
+                        f"(a new rung; the limit is {NON_2XX_RISE:.0%})"
+                    )
     shared = now_keys & then_keys
-    if not shared:
+    if not shared and not (shard and (now_jobs & then_jobs or fresh)):  # a shard may measure only a new rung
         broken.append("nothing to compare: this run and the baseline have no rung and endpoint in common")
     for _, label in sorted(now_jobs & then_jobs, key=_order):
         now_ratio, then_ratio = _jobs_ratio(current["jobs"][label]), _jobs_ratio(baseline["jobs"][label])
@@ -292,19 +425,21 @@ def compare(current: Json, baseline: Json) -> tuple[list[str], list[str]]:
             broken.append(f"jobs {label}: a median of 0 jobs/s, so there is no ratio to compare")
         elif now_ratio < then_ratio * (1 - RATIO_DROP):
             now_bast = _jobs_rate(current["jobs"][label]["bast"])
-            slower.append(
+            slower.append((
                 f"jobs {label}: Bast/Celery jobs/s ratio {now_ratio:.3f} against a baseline of {then_ratio:.3f} "
-                f"({now_ratio / then_ratio - 1:+.1%}, the limit is -{RATIO_DROP:.0%}; Bast {now_bast:,.0f} jobs/s)"
-            )
+                f"({now_ratio / then_ratio - 1:+.1%}, the limit is -{RATIO_DROP:.0%}; Bast {now_bast:,.0f} jobs/s)",
+                _noise(current["jobs"][label], "jobs_per_s", "Celery"),
+            ))
     for rung, endpoint in sorted(shared, key=_order):
         apps, before = current["results"][rung][endpoint], baseline["results"][rung][endpoint]
         now, then = _ratios(apps), _ratios(before)
         if now["rps"] < then["rps"] * (1 - RATIO_DROP):
-            slower.append(
+            slower.append((
                 f"rung {rung} {endpoint}: Bast/FastAPI requests/s ratio {now['rps']:.3f} against a baseline of "
                 f"{then['rps']:.3f} ({now['rps'] / then['rps'] - 1:+.1%}, the limit is -{RATIO_DROP:.0%}; "
-                f"Bast {_summary(apps['bast'])['rps']:,.0f} requests/s)"
-            )
+                f"Bast {_summary(apps['bast'])['rps']:,.0f} requests/s)",
+                _noise(apps, "rps", "FastAPI"),
+            ))
         for name in ("bast", "fastapi"):  # either app answering fast errors skews the ratio
             bad_now, bad_then = _non_2xx(apps[name]), _non_2xx(before[name])
             if bad_now > bad_then + NON_2XX_RISE:
@@ -313,6 +448,27 @@ def compare(current: Json, baseline: Json) -> tuple[list[str], list[str]]:
                     f"in the baseline (the limit is +{NON_2XX_RISE:.0%} points)"
                 )
     return broken, slower
+
+
+UNBASELINED: Final[frozenset[str]] = frozenset({"7"})
+"""Rungs added to the ladder since `baseline.json` was taken: measured and reported, not gated. Empty it when the
+baseline is re-taken with them. Any other rung missing from the baseline (one a re-baseline left out, the top one
+included) fails the run."""
+
+
+def _fresh_rungs(current: Json, baseline: Json) -> list[str]:
+    """The rungs of this run that are in `UNBASELINED` and that the baseline does not have."""
+    return sorted((r for r in current["results"] if r in UNBASELINED and r not in baseline["results"]), key=int)
+
+
+def new_rungs(current: Json, baseline: Json) -> list[str]:
+    """The rungs this run measured that the baseline has never seen (`UNBASELINED`): printed, not gated, until a
+    re-baseline."""
+    return [
+        f"rung {rung}: new since the baseline, so not gated (re-baseline from this workflow's bench-results "
+        "artifact to gate it)"
+        for rung in _fresh_rungs(current, baseline)
+    ]
 
 
 def p99_notes(current: Json, baseline: Json) -> list[str]:
@@ -331,6 +487,99 @@ def p99_notes(current: Json, baseline: Json) -> list[str]:
     return notes
 
 
+class MergeError(ValueError):
+    """Shards that cannot be one run: a key measured twice, different settings, or no shard at all."""
+
+
+SHARED_SETTINGS: Final = ("commit", "runs", "duration", "connections", "warmup", "approve_pool", "jobs")
+"""What every complete shard of one run must agree on: the same checkout, measured the same way."""
+
+
+def merge(shards: list[Json]) -> Json:
+    """One run's JSON from the JSON of its shards (see the module docstring); raises MergeError."""
+    if not shards:
+        raise MergeError("no shard to merge")
+    for number, shard in enumerate(shards):
+        if not isinstance(shard.get("meta"), dict):
+            raise MergeError(f"shard {number + 1} has no meta")
+    complete = [shard for shard in shards if not shard["meta"].get("partial")]
+    for setting in SHARED_SETTINGS:
+        values = {json.dumps(shard["meta"].get(setting)) for shard in complete}
+        if setting == "commit":  # a partial shard may lack the settings (its containers may have failed), not its checkout
+            values |= {json.dumps(shard["meta"]["commit"]) for shard in shards if "commit" in shard["meta"]}
+        if len(values) > 1:
+            raise MergeError(f"the shards differ in {setting}: {', '.join(sorted(values))}")
+    merged: Json = {"meta": {}, "results": {}}
+    owner: dict[tuple[str, ...], int] = {}
+    for number, shard in enumerate(shards):
+        keys = [("results", rung, endpoint) for rung, entries in shard.get("results", {}).items() for endpoint in entries]
+        keys += [("jobs", label) for label in shard.get("jobs", {})] + [("stretch", e) for e in shard.get("stretch", {})]
+        for key in keys:
+            if key in owner:
+                raise MergeError(f"{' '.join(key)}: measured by more than one shard (shards {owner[key] + 1} and {number + 1})")
+            owner[key] = number
+        for rung, entries in shard.get("results", {}).items():
+            merged["results"].setdefault(rung, {}).update(entries)
+        for key in ("jobs", "stretch"):
+            if shard.get(key):
+                merged.setdefault(key, {}).update(shard[key])
+    metas = [shard.get("meta", {}) for shard in shards]
+    meta: Json = copy.deepcopy((complete or shards)[0].get("meta", {}))
+    meta.pop("jobs_only", None)
+    meta["rungs"] = sorted({rung for m in metas for rung in m.get("rungs", [])})
+    meta["job_concurrency"] = sorted({c for m in metas for c in m.get("job_concurrency", [])})
+    commands = {label: apps for m in metas for label, apps in m.get("worker_commands", {}).items()}
+    if commands:
+        meta["worker_commands"] = dict(sorted(commands.items(), key=lambda item: _workers(item[0])))
+    else:
+        meta.pop("worker_commands", None)
+    meta["stretch"] = any(m.get("stretch") for m in metas)
+    machines = list(dict.fromkeys(m["machine"] for m in metas if m.get("machine")))
+    if machines:
+        meta["machine"] = "; ".join(machines)
+    meta["shards"] = [
+        {key: m[key] for key in ("rungs", "job_concurrency", "jobs_only", "machine", "versions", "partial", "error") if key in m}
+        for m in metas
+    ]
+    errors = [f"shard {number + 1}: {m.get('error', 'partial')}" for number, m in enumerate(metas) if m.get("partial")]
+    if errors:
+        meta |= {"partial": True, "error": "; ".join(errors)}
+    else:
+        meta.pop("partial", None)
+        meta.pop("error", None)
+    merged["meta"] = meta
+    return merged
+
+
+def partial_path(out: Path) -> Path:
+    """Where a partial run goes: next to `out`, `.partial` before its extension (as bench.ladder.run does)."""
+    return out.with_name(f"{out.stem}.partial{out.suffix or '.json'}")
+
+
+def _merge_files(out: Path, inputs: list[Path]) -> int:
+    try:
+        shards = [json.loads(path.read_text()) for path in inputs]
+        merged = merge(shards)
+    except (OSError, ValueError) as exc:  # MergeError and json.JSONDecodeError are ValueErrors
+        _say(f"MERGE REFUSED {exc}")
+        return 2
+    target = partial_path(out) if merged["meta"].get("partial") else out
+    if target != out:  # an earlier merge's joined file is not this run's
+        out.unlink(missing_ok=True)
+    target.write_text(json.dumps(merged, indent=2) + "\n")
+    if merged["meta"].get("partial"):
+        _say(f"wrote {target}: a shard is partial ({json.dumps(merged['meta']['error'])}); {out} is not written")
+        return 1
+    _say(f"wrote {target} from {len(inputs)} shard(s)")
+    return 0
+
+
+def _say(text: str) -> None:
+    """Print `text` on one line: names and errors come from the results files, and a line of theirs starting
+    with `::` would be a GitHub workflow command in the CI log."""
+    print(" ".join(text.splitlines()))
+
+
 def is_provisional(baseline: Json) -> bool:
     """Whether the baseline is marked provisional (`"provisional": true` in its `meta`)."""
     return baseline.get("meta", {}).get("provisional") is True
@@ -346,28 +595,52 @@ def main(argv: list[str] | None = None) -> int:
     check = commands.add_parser("check", help="fail when Bast fell behind FastAPI by more than the baseline did")
     check.add_argument("results_json", type=Path)
     check.add_argument("baseline_json", type=Path)
+    check.add_argument(
+        "--shard", action="store_true", help="the results are one shard of a run: the baseline's other keys are not missing"
+    )
+    join = commands.add_parser("merge", help="join the JSON of a run's shards into one file")
+    join.add_argument("out", type=Path)
+    join.add_argument("shards", type=Path, nargs="+")
     args = parser.parse_args(argv)
+    if args.command == "merge":
+        return _merge_files(args.out, args.shards)
     current: Json = json.loads(args.results_json.read_text())
     if args.command == "write":
-        update(args.results, render(current), args.marker)
-        print(f"wrote {args.results}")
+        if is_cache(current):  # its own block, unless --marker names one
+            marker = CACHE_MARKER if args.marker == MARKER else args.marker
+            update(args.results, render_cache(current), marker)
+        else:
+            update(args.results, render(current), args.marker)
+        _say(f"wrote {args.results}")
         return 0
     baseline: Json = json.loads(args.baseline_json.read_text())
-    broken, slower = compare(current, baseline)
+    if is_cache(current) or is_cache(baseline):
+        _say("REGRESSION the cache rung is not part of the gate: check takes the ladder's results")
+        return 1
+    broken, slower = compare(current, baseline, args.shard)
+    noisy = set(noisy_slower(current, baseline, args.shard))
     provisional = is_provisional(baseline)
+    _say(f"this run{_runners(current.get('meta', {})) or ' (no machine recorded)'}")
     for message in broken:
-        print(f"REGRESSION {message}")
+        _say(f"REGRESSION {message}")
     for message in slower:
-        print(f"{'WARNING' if provisional else 'REGRESSION'} {message}")
-    for message in p99_notes(current, baseline):
-        print(f"NOTE {message}")
+        _say(f"{'WARNING' if provisional else 'NOISY' if message in noisy else 'REGRESSION'} {message}")
+    for message in (*new_rungs(current, baseline), *p99_notes(current, baseline)):
+        _say(f"NOTE {message}")
     failed = broken + ([] if provisional else slower)
     if provisional and slower:
-        print(
+        _say(
             f"{len(slower)} warning(s): the baseline is provisional, so slower numbers do not fail the gate "
             "(re-baseline from this workflow's bench-results artifact and drop the flag)"
         )
-    print("no regression against the baseline" if not failed else f"{len(failed)} regression(s)")
+    if failed and not broken and all(message in noisy for message in failed):
+        if args.shard:
+            then = "measuring the shard once more"
+        else:
+            then = "a noisy runner, not necessarily Bast; re-run the failing shard (or the workflow)"
+        _say(f"{len(failed)} slower row(s), every one noisy: {then}")
+        return 3
+    _say("no regression against the baseline" if not failed else f"{len(failed)} regression(s)")
     return 1 if failed else 0
 
 

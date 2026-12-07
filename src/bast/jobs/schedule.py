@@ -9,7 +9,8 @@
     ]
 
 `check_schedule` validates them when the app is built, so a bad entry stops startup with a message
-naming it, never a failure at the first tick.
+naming it, never a failure at the first tick. That includes an entry whose inputs carry a secret
+(see `bast.jobs.job`) in an app without a usable APP_KEY: it could never be queued.
 """
 
 import re
@@ -19,12 +20,14 @@ from functools import cached_property
 from typing import Any, Final, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 from bast.actions import runs_with, spec_for
-from bast.errors import ConfigurationError
+from bast.errors import ConfigurationError, InvalidInput
 from bast.jobs.cron import Cron
-from bast.jobs.job import Job
+from bast.jobs.job import Job, no_key_for, split_inputs
+from bast.jobs.sealed import KEY_LABEL
+from bast.keys import derived_key
 
 NAME_PATTERN: Final = re.compile(r"[a-z0-9][a-z0-9_.-]{0,63}")
 
@@ -106,14 +109,28 @@ def _check_entry(entry: Schedule, features: frozenset[str]) -> None:
         raise _error(entry, f"{job.__name__} is not a registered job") from None
     if not runs_with(spec, features):
         raise _error(entry, f"{spec.name} is not available in this app's features")
+    validated: BaseModel | None = None
+    fields = ""
     try:
-        spec.input_model.model_validate(dict(entry.inputs))
+        validated = spec.input_model.model_validate(dict(entry.inputs))
     except ValidationError as exc:
         fields = ", ".join(
             f"{'.'.join(str(part) for part in error['loc']) or 'inputs'} ({error['msg']})"
             for error in exc.errors(include_url=False, include_context=False, include_input=False)
         )
-        raise _error(entry, f"inputs are not accepted by {spec.name}: {fields}") from None
+    if validated is None:  # raised outside the `except`, so the exception has no __context__ (the input values)
+        raise _error(entry, f"inputs are not accepted by {spec.name}: {fields}")
+    split: tuple[dict[str, Any], dict[str, Any]] | None = None
+    refused = ""
+    try:
+        split = split_inputs(spec, validated)
+    except InvalidInput as exc:
+        refused = str(exc)
+    if split is None:  # raised outside the `except`, so the exception has no __context__
+        raise _error(entry, refused)
+    full, public = split
+    if public is not full and derived_key(KEY_LABEL) is None:
+        raise _error(entry, no_key_for(spec.name))
 
 
 def _check_types(entry: Schedule) -> None:

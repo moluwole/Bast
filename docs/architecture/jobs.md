@@ -49,8 +49,25 @@ The queue holds an **envelope**: job id, action name, queue, the validated input
 - **Signed, not encrypted.** With `APP_KEY` set, the envelope carries an HMAC-SHA256 signature over its
   canonical JSON, keyed from `APP_KEY`. The worker verifies it before it looks the actor up or runs
   anything. Someone who can write to Redis but does not hold `APP_KEY` cannot change who a job runs as
-  or what it is given. **They can still read the inputs.** Do not put secrets in job inputs, or pass an
-  id and load the secret in the job.
+  or what it is given. **They can still read the inputs**, except the secret ones (next point). A
+  plain `str` input is in clear: type a secret parameter `SecretStr`.
+- **Secret inputs are sealed.** When the inputs hold a secret (a hidden field of the job's models, or
+  a `SecretStr`, `SecretBytes` or `Secret[...]` wherever it sits, not `None`), `inputs` carries
+  `"[redacted]"` in its place (where each secret object sits, and where each hidden field's model
+  sits; `bast.jobs.job.split_inputs`, which `jobs:reseal`'s match check uses too; a schema that
+  provably holds no secret skips the walk, and a secret or a hidden-field model under a serializer
+  of the developer's own is refused)
+  and the full inputs sit encrypted in the envelope's `sealed` field: AES-256-GCM, a key derived from
+  `APP_KEY`, bound to the job's name and id. `sealed` is part of the signed JSON. An envelope with no
+  secret has no `sealed` key, so it serializes and signs exactly as before. The envelope is built in one
+  place (`bast.jobs.job._envelope`), for `dispatch`, `queue_as` and the scheduler. Without a usable
+  `APP_KEY` it is refused with `ConfigurationError`, and nothing is queued. The worker opens `sealed`
+  after it checks the signature and before it validates the inputs. If it cannot (no key opens it, or
+  it was sealed for another job), the job is parked `failed`, `InvalidInput`, and never runs. An older
+  worker does not know the `sealed` field: it parks the envelope as `EnvelopeRejected`, so a job never
+  runs with `"[redacted]"`. After the upgrade, review it with `panther jobs:reseal JOB_ID`
+  (`jobs:retry` refuses an `EnvelopeRejected` job). Rotation (`key:status`, `key:reseal`, `jobs:reseal`) handles `sealed` like a
+  mail message: see [Rotating `APP_KEY`](../deployment/configuration.md#rotating-app_key).
 - **The signature does not cover delivery state:** `attempt`, `not_before` and `delivery`. Changing them
   changes only when, and how many more times, the same job runs.
 - **Without `APP_KEY`** (an app without `auth`, or one shorter than 32 bytes), envelopes are unsigned and
@@ -107,20 +124,22 @@ What becomes of one run:
 | A feature it requires is off in this worker | `failed`, `ConfigurationError` | No |
 | The actor is gone, inactive, or left the organization | `denied` | No |
 | The job's policy refuses the actor | `denied` | No |
-| Inputs no longer validate, or a record they name is gone | `failed` | No: the same inputs would fail the same way |
+| Inputs no longer validate, a record they name is gone, or the sealed inputs do not open | `failed` (`InvalidInput`, whether the sealed inputs do not open or the inputs no longer validate) | No: the same inputs would fail the same way |
 | A `ConfigurationError` in the run | `failed` | No: retrying cannot fix configuration |
 | A `NotRetryable` error (a mail the provider refused for good) | `failed` | No |
 | Any other error, including `TimeoutError` | `retrying`, then `failed` | Yes, while retries are left |
 | `handle` returns | `succeeded` | |
 
 **Every attempt is audited** (with the `audit` feature), once. The audit entry names the action,
-the actor and the outcome, `via` is `job`.
+the actor and the outcome, `via` is `job`, and `chunks` is the number of chunks a
+[chunked loop](#chunked-commits) committed in the attempt (`NULL` for a job without one).
 
 ### Retries, backoff and timeout
 
 The defaults of a `Job` are `retries = 3`, `backoff = 5.0` seconds and `timeout = 300.0` seconds. Retry
 number *n* waits `backoff * 2**(n-1)` seconds, at most an hour. `timeout` cancels the run, rolls its
-transaction back and counts it as a failure with `TimeoutError`.
+transaction back (for a [chunked](#chunked-commits) job, only the chunk not yet committed) and counts it
+as a failure with `TimeoutError`. The limit covers the whole attempt, however many chunks it commits.
 
 ### Where the time limit is enforced
 
@@ -149,6 +168,55 @@ under the margin, or a job may be delivered again while it is still running.
 
 **A Redis outage at the start of a run** can use up a retry: a job whose worker cannot reach Redis before
 it starts is delivered again after its deadline with `attempt` one higher.
+
+### Chunked commits
+
+A job that loops with [`ctx.chunks`](../features/jobs.md#chunked-commits) commits its work a chunk at a
+time, inside one attempt and one context. Source:
+[`jobs/chunks.py`](https://github.com/moluwole/Bast/blob/main/src/bast/jobs/chunks.py).
+
+When the loop asks for the next batch (or ends) after the job handled one, the chunk is committed in
+this order:
+
+1. **Commit.** The session provider's `commit(ctx)` commits the context's transaction, and the next
+   statement begins the next one. The session stays the same, so records loaded before the loop are
+   still attached. Without the `database` feature there is nothing to commit, and the rest still
+   happens.
+2. **Events.** The events emitted so far are dispatched, with no context current, as the pipeline does
+   after an action's commit, then cleared. A job queued in the chunk is queued here, and a handler that
+   writes, sends mail or queues a job does so on its own, never inside the job's next chunk.
+3. **Count.** The context's chunk count goes up by one. The pipeline puts it in the attempt's audit
+   entry (the `chunks` column) when the attempt ends.
+4. **Checkpoint.** The job's status is written with `checkpoint` and `done` set to the rows committed in
+   total, and `total` set to `len(rows)` when the rows have a size (otherwise the total already
+   reported is kept). The write is fenced on the delivery, like every status write. It starts from the
+   status this worker last stored, under the lock `ctx.progress` writes take, and once it goes through
+   it becomes that status: the worker settles the job from it, so the final status keeps the count.
+
+Events go before the checkpoint on purpose. A commit and a status write are two systems (the database
+and Redis), and there is no transaction across them. A worker that dies after step 1 has committed rows
+that no checkpoint records, so the retry does that chunk again: its rows are written again and its
+queued jobs are queued again. The other order would lose the chunk's queued jobs instead. So a chunk
+is **at least once**, like the job.
+
+**Resume.** On its first batch the loop takes the status the worker stored as the run began and
+skips `checkpoint` rows: it slices a sequence, and advances any other iterable or async iterable. The
+checkpoint survives a retry, and `panther jobs:retry` of a parked job keeps it. The public status does
+not show `checkpoint` (`done` has the same number). Nothing checks that the rows are the same as last time: that is the job's promise.
+
+**A lost delivery.** If the fenced status write is refused, another worker holds the job now (this one
+ran past its deadline). The loop raises `DeliveryLost` instead of committing more chunks alongside the
+new holder. The attempt is audited `failed` with that error, and its settle is fenced too, so it changes
+nothing in the queue. The chunk committed in step 1 stays committed and is not in any checkpoint.
+
+**Refused** with `ConfigurationError`: a `size` that is not a positive `int` (`0`, `True`, `1.5`), a loop
+in any context but the one the pipeline opened for the job (a `bast.context()` the job opens is not it,
+whatever its `via`), and a second loop in the same attempt, because a checkpoint is one offset into one
+sequence of rows.
+
+A checkpoint written inside the chunk's own transaction (a database table) would make a chunk exactly
+once. Bast does not do that: it would need a table and the `database` feature for every job, and a
+second place where a job's state lives.
 
 ## 6. Parked jobs and status
 
@@ -208,6 +276,7 @@ the places where a job can still go missing or run unexpectedly.
 | A scheduler dies between the claim and the queue write | That fire is lost | Make scheduled work catch up from data, not from "one per minute" |
 | A fire is missed while no scheduler runs, or is older than 60 minutes | Not queued | Same |
 | A worker dies or hangs | The job is delivered again, after timeout plus margin | Write jobs idempotently |
+| A worker dies between a chunk's commit and its checkpoint | The retry does that chunk again, and queues its jobs again | Write the chunk's work idempotently |
 | Two schedulers' clocks differ by over two hours | A fire may be queued twice | Keep clocks synced |
 | `APP_KEY` is replaced because it leaked, with jobs queued | Jobs it signed are parked as `EnvelopeRejected` | Review each with `panther jobs:reseal`. A planned rotation parks nothing |
 | Redis loses data (no persistence, failover without replication) | Queued jobs are gone | Run Redis with persistence appropriate to your tolerance. Bast does not configure it |

@@ -1,7 +1,8 @@
 """The `database` feature's session provider: every context's session and transaction.
 
 `DatabaseSessions.scope(ctx, ...)` opens a session on the configured database, makes it
-`ctx.session` and runs the context in one transaction (commit on a clean exit, rollback on error).
+`ctx.session` and runs the context in one transaction (commit on a clean exit, rollback on error);
+`DatabaseSessions.commit(ctx)` commits it mid-way, and the next statement begins the next one.
 Listeners on `BastSession` watch what the session runs:
 
 - every statement sent on a context's connection (`before_cursor_execute`, whatever sent it: a flush,
@@ -225,15 +226,25 @@ class DatabaseSessions:
                 async with get_database().session() as session:
                     ctx.session = session
                     session.info[SESSION_CONTEXT_KEY] = ctx
-                    session.info[READ_ONLY_KEY] = read_only
-                    async with session.begin():
+                    session.info[READ_ONLY_KEY] = read_only  # every transaction it begins, after a `commit(ctx)` too
+                    # No `session.begin()` block: it forbids `commit` inside it. The session begins
+                    # on its first statement and again after each `commit(ctx)`.
+                    try:
                         yield
+                        await session.commit()
+                    except BaseException:
+                        await session.rollback()
+                        raise
         except BaseException as exc:
             if audit_writes and ctx.wrote:
                 await _audit_exit(ctx, type(exc).__name__)
             raise
         if audit_writes and ctx.wrote:
             await _audit_exit(ctx, None)
+
+    async def commit(self, ctx: Context) -> None:
+        """Commit `ctx`'s transaction now; see `SessionProvider.commit`."""
+        await ctx.session.commit()
 
     def translate_error(self, exc: BaseException) -> BastError | None:
         """InvalidInput for a constraint violation or a value the database rejects; Busy for a lock wait that

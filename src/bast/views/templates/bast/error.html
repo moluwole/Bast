@@ -1,0 +1,7 @@
+{% extends "bast/base.html" %}
+{% block title %}{{ status }}{% endblock %}
+{% block content %}
+<h1>{{ status }}</h1>
+<p>{{ message }}</p>
+{% if detail %}<pre>{{ detail }}</pre>{% endif %}
+{% endblock %}

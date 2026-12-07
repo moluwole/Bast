@@ -126,6 +126,28 @@ def test_mcp_token_default_ttl_days_out_of_range_is_refused(days: int, monkeypat
         Settings()
 
 
+def test_graphql_max_connections_defaults_to_one(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A GraphQL request holds at most one connection at a time unless `GRAPHQL_MAX_CONNECTIONS` says more."""
+    assert Settings().graphql_max_connections == 1
+    monkeypatch.setenv("GRAPHQL_MAX_CONNECTIONS", "4")
+    assert Settings().graphql_max_connections == 4
+
+
+@pytest.mark.parametrize("value", [0, -1])
+def test_graphql_max_connections_below_one_is_refused(value: int) -> None:
+    with pytest.raises(ValidationError, match="graphql_max_connections"):
+        Settings(graphql_max_connections=value)
+
+
+def test_graphql_max_connections_above_the_pool_is_refused() -> None:
+    """A limit above the pool (`DATABASE_POOL_SIZE` + `DATABASE_MAX_OVERFLOW`) would let one request
+    take every connection again: refused when settings load."""
+    with pytest.raises(ValidationError, match="GRAPHQL_MAX_CONNECTIONS"):
+        Settings(database_pool_size=1, database_max_overflow=1, graphql_max_connections=3)
+    at_pool = Settings(database_pool_size=1, database_max_overflow=1, graphql_max_connections=2)
+    assert at_pool.graphql_max_connections == 2
+
+
 def test_mcp_token_max_per_user(monkeypatch: pytest.MonkeyPatch) -> None:
     """Live personal MCP tokens one user may hold: 25, set by environment."""
     monkeypatch.delenv("MCP_TOKEN_MAX_PER_USER", raising=False)
@@ -151,3 +173,47 @@ def test_trusted_proxies(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("TRUSTED_PROXIES", "nonsense")
     with pytest.raises(ValidationError, match="nonsense"):
         Settings()
+
+
+def test_allow_http_without_debug_is_refused() -> None:
+    with pytest.raises(ValidationError) as info:
+        Settings(storage_allow_http_endpoint=True, debug=False)
+    assert "STORAGE_ALLOW_HTTP_ENDPOINT" in str(info.value) and "DEBUG" in str(info.value)
+    assert Settings(storage_allow_http_endpoint=True, debug=True).storage_allow_http_endpoint is True
+    assert Settings().storage_allow_http_endpoint is False and Settings().spaces_public_endpoint is None
+
+
+def test_allow_http_refusal_names_the_setting_and_withholds_other_values(monkeypatch: pytest.MonkeyPatch) -> None:
+    app_key = "Zk3Q9xW2mP7vB4nL8cR1tY6uH0jK5sD3"
+    database_url = "postgresql+asyncpg://bast:hunter2-db-password@db:5432/bast"
+    monkeypatch.setenv("APP_KEY", app_key)
+    monkeypatch.setenv("DATABASE_URL", database_url)
+    monkeypatch.setenv("STORAGE_ALLOW_HTTP_ENDPOINT", "true")
+    with pytest.raises(ValidationError) as info:
+        Settings()
+    assert [error["loc"] for error in info.value.errors()] == [("storage_allow_http_endpoint",)]
+    text = str(info.value)
+    assert "STORAGE_ALLOW_HTTP_ENDPOINT" in text and "DEBUG" in text
+    for secret in (app_key, database_url):
+        for start in range(0, len(secret) - 4):
+            assert secret[start : start + 5] not in text, secret[start : start + 5]
+
+
+def test_cli_names_the_allow_http_setting(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from click.testing import CliRunner
+
+    from bast import cli
+
+    # The module reads the settings as it is imported, so the import fails and nothing is served.
+    (tmp_path / "noteapp.py").write_text("from bast.settings import Settings\n\napp = Settings()\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("STORAGE_ALLOW_HTTP_ENDPOINT", "true")
+    result = CliRunner().invoke(cli.main, ["--app", "noteapp:app", "run"])
+    assert result.exit_code != 0
+    assert "invalid settings for storage_allow_http_endpoint (values withheld)" in result.output
+
+
+@pytest.mark.parametrize("value", ["", "  "])
+def test_an_empty_spaces_public_endpoint_is_unset(value: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SPACES_PUBLIC_ENDPOINT", value)
+    assert Settings().spaces_public_endpoint is None

@@ -1,0 +1,10 @@
+  redis:
+    image: valkey/valkey:8-alpine@sha256:c3b7a10e8080c9de0c61791a78c791b293fa440e791d7b67bcd2be968f3446a7
+    command: ["valkey-server", "--requirepass", "${REDIS_PASSWORD:-change-me}"]
+    environment:
+      REDISCLI_AUTH: "${REDIS_PASSWORD:-change-me}"
+    healthcheck:
+      test: ["CMD-SHELL", "valkey-cli ping | grep -q PONG"]
+      interval: 5s
+      timeout: 5s
+      retries: 20

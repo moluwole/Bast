@@ -1,6 +1,6 @@
 # Features
 
-Bast is a small kernel plus ten features. The **kernel** is always there: settings, actions,
+Bast is a small kernel plus thirteen features. The **kernel** is always there: settings, actions,
 policies, the pipeline, the REST and GraphQL doors, validation, errors, in-process
 [events](events.md), [middleware](middleware.md) and the `panther` command. Everything else is **off until you list it** in your
 project's `config/app.py`:
@@ -18,7 +18,7 @@ start with a message naming the fix. It never waits for the first request:
 
 | Mistake | What Bast says (abridged) |
 |---|---|
-| A misspelled feature | `Unknown feature 'databse': the features are observability, database, auth, organizations, audit, jobs, mail, storage, mcp, rate_limits` |
+| A misspelled feature | `Unknown feature 'databse': the features are observability, database, auth, organizations, audit, jobs, mail, storage, notifications, mcp, views, rate_limits, cache` |
 | A missing dependency | `'auth' needs 'database': add it to features in config/app.py` |
 | A missing setting | `DATABASE_URL is not set: the 'database' feature needs it` |
 | A weak or missing key | `APP_KEY is not set: it signs access tokens`, `APP_KEY must be at least 32 bytes long` |
@@ -47,11 +47,15 @@ and a `.env` with a fresh `APP_KEY`. Every setting, with its default, is in the
 | `jobs` | nothing (`database` for jobs with record parameters) | `Bast[jobs]` with `QUEUE_DRIVER=redis` (the default); none with `memory` | `QUEUE_DRIVER`, `REDIS_URL`, `JOB_STATUS_RETENTION`, `JOB_VISIBILITY_MARGIN` |
 | `mail` | nothing (a delivering mailer needs a from address) | none for console and SMTP; `Bast[mailgun]`, `Bast[resend]` or `Bast[ses]` for those | `MAIL_MAILER`, `MAIL_FROM_ADDRESS`, `APP_KEY` (with `jobs`), `MAIL_HOST`, `MAIL_PORT`, `MAIL_USERNAME`, `MAIL_PASSWORD`, `MAILGUN_*`, `RESEND_KEY`, `SES_*` |
 | `storage` | nothing (a local disk needs `APP_KEY`, at least 32 bytes) | none for local disks; `Bast[storage]` for actions that take a file in a multipart request; `Bast[s3]` (which includes it) for S3, Spaces, R2 and MinIO | `STORAGE_DISK`, `STORAGE_ROOT`, `APP_URL`, `APP_KEY`, `SPACES_*`, `UPLOAD_MAX_BYTES`, `REQUEST_UPLOAD_MAX_BYTES`, `UPLOAD_REFERENCE_LIFETIME` |
+| `notifications` | `database` and `auth` | none beyond `auth` | none |
 | `mcp` | nothing (`database` and `auth` if tools need records and callers) | `Bast[mcp]` | `MCP_TOKEN_DEFAULT_TTL_DAYS`, `MCP_TOKEN_MAX_PER_USER` (personal MCP tokens, with `auth`) |
+| `views` | nothing (`database` and `auth` for the cookie sign-in) | `Bast[views]` | `VIEWS_TEMPLATES_DIR`, `VIEWS_STATIC_DIR`, `STATIC_URL`, `VIEWS_CSP`, `VIEWS_FORM_MAX_BYTES`, `SESSION_STORE`, `SESSION_IDLE_TIMEOUT`, `SESSION_ABSOLUTE_TIMEOUT`, `SIGN_IN_PATH`, `REDIS_URL` (with `SESSION_STORE=redis`) |
 | `rate_limits` | nothing (`REDIS_URL` with the default Redis store: a single Redis or Valkey server, not Cluster) | `Bast[rate-limits]` with `RATE_LIMIT_STORE=redis` (the default); none with `memory` | `RATE_LIMIT_STORE`, `RATE_LIMIT_FAIL`, `REDIS_URL`, `TRUSTED_PROXIES` |
+| `cache` | nothing (`REDIS_URL` with the default Redis store) | `Bast[cache]` with `CACHE_STORE=redis` (the default); none with `memory` | `CACHE_STORE`, `CACHE_PREFIX`, `CACHE_MAX_VALUE_BYTES`, `CACHE_TIMEOUT`, `CACHE_LOCK_TIMEOUT`, `CACHE_MEMORY_MAX_ENTRIES`, `REDIS_URL` |
 
 The kernel's own settings (`APP_NAME`, `DEBUG`, `DEFAULT_PAGE_SIZE`, `MAX_PAGE_SIZE`,
-`GRAPHQL_MAX_DEPTH`, `GRAPHQL_MAX_ROOT_FIELDS`, `GRAPHQL_MAX_RELATION_LOADS`, `GRAPHQL_IDE`) apply
+`GRAPHQL_MAX_DEPTH`, `GRAPHQL_MAX_ROOT_FIELDS`, `GRAPHQL_MAX_RELATION_LOADS`, `GRAPHQL_MAX_CONNECTIONS`,
+`GRAPHQL_IDE`) apply
 whatever is on; `.env.example` lists them with their defaults. `GRAPHQL_IDE` has no fixed default: unset,
 it follows `DEBUG`.
 
@@ -69,8 +73,12 @@ flowchart LR
     jobs -.-> auth
     mail -.->|queues through| jobs
     storage -.->|scopes files by| organizations
+    notifications --> auth
+    notifications -.->|mail channel| mail
     mcp -.-> database
     mcp -.-> auth
+    views -.->|cookie sign-in with| auth
+    mail -.->|renders templates with| views
 ```
 
 - `organizations` needs `auth`, and `auth` needs `database`. So `organizations` also needs `database`.
@@ -81,10 +89,16 @@ flowchart LR
   `database` is on, and Redis when `jobs` runs on Redis; its job spans and metrics need `jobs`.
 - `mail` and `storage` start alone. With `jobs`, mail is queued and retried; with
   `organizations`, files are kept apart per organization.
+- `notifications` needs `auth` (and so `database`): its list is a table of users' rows. A notification that
+  sends mail needs `mail`; with `jobs`, that mail is queued and retried.
 - `mcp` starts alone. Its tools need `database` when they touch records, and `auth` for callers
   other than anonymous ones, exactly as on REST.
+- `views` starts alone: pages for anonymous visitors. With `auth` it adds the cookie sign-in; with `mail`,
+  mail can be rendered from its templates.
 - `rate_limits` starts alone. It limits the actions every door serves; the built-in limits on login and
   registration apply when `auth` is on.
+- `cache` starts alone. Its automatic invalidation of a model's tags needs `database`, and its keys are scoped
+  to the organization when `organizations` is on.
 - The invitation action (`InviteMember`) needs `mail` too, because it mails the token.
 
 [Events](events.md) are part of the kernel, not a feature: they need nothing and cost nothing when
@@ -144,6 +158,12 @@ Files on named disks (`local`, or S3, Spaces, R2 and MinIO): put, read, stream, 
 links to download a file or upload one straight to the disk. Inside an organization a disk sees only
 that organization's files. [Read the full page](storage.md).
 
+## `notifications`
+
+Tell users that something happened, by mail and in an in-app list their client polls. You write a class
+per kind of notification and call `notify`; the list is served over REST and GraphQL, with an unread count
+to poll. It needs `database` and `auth` and has no settings. [Read the full page](notifications.md).
+
 ## `mcp`
 
 The actions you mark as tools, served to AI clients over MCP at `/mcp`, through the same pipeline as
@@ -151,12 +171,27 @@ REST: an agent acts as exactly the caller whose credentials it holds. It needs `
 people can give their AI clients [personal MCP tokens](mcp-tokens.md). [Read the full page](mcp.md), and
 [AI safety](../ai-safety.md) before you mark anything.
 
+## `views`
+
+Server-rendered HTML pages next to the API: a page runs actions through the same pipeline (policies,
+tenancy, audit) and renders a Jinja2 template, escaped with no way to turn escaping off for a whole template.
+Static files with hashed names and long cache headers, HTML error pages, CSRF-checked forms, and with
+`auth` a cookie sign-in with server-side sessions. It needs `Bast[views]`. [Read the full page](views.md),
+and the [cookie sign-in](sign-in.md).
+
 ## `rate_limits`
 
 Limits on how often an action may be called, per caller, address, credential, organization or input value.
 A call over a limit is refused with a `429` before the action runs, on REST, GraphQL and the MCP tool
 door. Login, registration and password reset are limited out of the box. The counters live in Redis, or
 in the process for tests. [Read the full page](rate-limiting.md).
+
+## `cache`
+
+A cache whose keys are scoped to the organization by default: get, set, remember, increment and tag
+invalidation, with entries dropped when a model they depend on is written. Read actions can be cached
+behind their policy, and REST `get` and `list` answers carry an `ETag` and answer `304`. The entries live in
+Redis, or in the process for tests. [Read the full page](cache.md).
 
 ## The `panther` command
 
@@ -166,7 +201,7 @@ and the scheduler. Every command, its flags and what it needs are in the
 
 ## Not here yet
 
-Only the ten features above exist. What is planned but not built is listed on
+Only the thirteen features above exist. What is planned but not built is listed on
 [Not in Bast yet](../project/not-yet.md).
 
 <script>

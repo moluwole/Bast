@@ -18,12 +18,15 @@ from bast.rate_limits.store import Store
 
 _INPUT_PREFIX: Final = "input:"
 _REGISTER: Final = (RateLimit("10/hour", by="ip", fail="closed"),)
+_LOGIN: Final = (
+    RateLimit("20/minute", by="ip", fail="closed"),
+    RateLimit("10/hour", by="input:email", burst=5, fail="closed"),
+)
 
 BUILT_IN: Final[Mapping[str, tuple[RateLimit, ...]]] = {
-    "login": (
-        RateLimit("20/minute", by="ip", fail="closed"),
-        RateLimit("10/hour", by="input:email", burst=5, fail="closed"),
-    ),
+    "login": _LOGIN,
+    "sign_in": _LOGIN,  # the cookie sign-in (`bast.views`): the same limits, and the same counters (`SHARED_COUNTERS`)
+    "change_password": (RateLimit("10/hour", by="caller", fail="closed"),),
     "accept_invitation": (
         RateLimit("20/minute", by="ip", fail="closed"),
         RateLimit("10/hour", by="input:token", fail="closed"),
@@ -40,6 +43,10 @@ BUILT_IN: Final[Mapping[str, tuple[RateLimit, ...]]] = {
 """Credential-guessing and mail-sending entry points are limited out of the box, and fail closed:
 when the store is down an attacker must not get unlimited tries. Keyed by action name."""
 
+SHARED_COUNTERS: Final[Mapping[str, str]] = {"sign_in": "login"}
+"""Actions counted under another action's name: a guess through the sign-in form and one through the login API
+spend one budget (when their limits match, as the built-in ones do)."""
+
 
 def resolve_table(
     registered: Iterable[ActionSpec],
@@ -49,8 +56,9 @@ def resolve_table(
     *,
     where: str = "config/rate_limits.py",
 ) -> dict[str, tuple[RateLimit, ...]]:
-    """The limits per served action: the `overrides` entry, else the action's own `rate_limits`, else
-    its `BUILT_IN` entry, else `default`. Actions that end up with `()` are left out.
+    """The limits per served action: the `overrides` entry, else the action's own `rate_limits`, else (for an
+    action in `SHARED_COUNTERS`) the override or own limits of the action it shares counters with, else its
+    `BUILT_IN` entry, else `default`. Actions that end up with `()` are left out.
 
     An override may name any registered action, served or not (`register` is registered even in an app
     that serves `register_without_organizations`), so one config file works across apps; a name no
@@ -66,11 +74,17 @@ def resolve_table(
         _check_inputs(spec, limits, where)
     table: dict[str, tuple[RateLimit, ...]] = {}
     for spec in served:
+        shares = specs.get(SHARED_COUNTERS.get(spec.name, ""))
         if spec.name in overrides:
             limits = overrides[spec.name]
         elif spec.rate_limits is not None:
             limits = spec.rate_limits
             _check_inputs(spec, limits, f"{spec.action_cls.__qualname__}.rate_limits")
+        elif shares is not None and (shares.name in overrides or shares.rate_limits is not None):
+            # `sign_in` follows whatever `login` resolves to: an app that tightens login's limits tightens the
+            # sign-in form's too, and the two keep one counter (the counter key includes the rate).
+            limits = overrides.get(shares.name, shares.rate_limits or ())
+            _check_inputs(spec, limits, f"{where} ({shares.name}, which {spec.name} shares)")
         elif spec.name in BUILT_IN:
             limits = BUILT_IN[spec.name]
             _check_inputs(spec, limits, "built-in limits")
@@ -80,6 +94,12 @@ def resolve_table(
         if limits:
             table[spec.name] = limits
     return table
+
+
+def without_pages(table: Mapping[str, tuple[RateLimit, ...]]) -> list[str]:
+    """The actions with a limit whose `doors` leave out `"page"`: written as "every door" before pages existed, such
+    a limit does not count what a page form runs. Warned about at start-up when `views` is on."""
+    return sorted(name for name, limits in table.items() if any("page" not in limit.doors for limit in limits))
 
 
 def _check_inputs(spec: ActionSpec, limits: tuple[RateLimit, ...], where: str) -> None:

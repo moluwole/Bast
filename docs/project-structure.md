@@ -69,6 +69,7 @@ notes/
 │   └── __init__.py     your actions (API operations) go here
 ├── policies/
 │   └── __init__.py     your policies (who may do what) go here
+├── pyproject.toml      the project's dependencies for uv: Bast, and where to fetch it from
 ├── .env                settings and secrets for this machine; never commit it
 ├── .env.example        every setting, documented; commit it
 └── .gitignore
@@ -147,6 +148,14 @@ serves each action over REST and GraphQL, and runs it through the same pipeline 
 A policy is a named rule that answers "may this caller do this, to this record?". Every action
 names one, and so does every model operation you expose. If a name has no policy behind it, the
 app refuses to start. See [Policies](policies.md).
+
+### `pyproject.toml`
+
+`pyproject.toml` is for [uv](https://docs.astral.sh/uv/) and for `panther docker`. It names the project,
+asks for Python 3.12 or newer, and depends on `Bast[sqlite]`. Because Bast is not on PyPI, it also has a
+`[tool.uv.sources]` entry that fetches Bast from its GitHub repository: pinned to the commit you installed
+from when that is a GitHub install, otherwise to the `main` branch, with a comment to pin a commit.
+Nothing reads it until you build an image: see [Deploy with Docker](how-to/docker.md).
 
 ### `.env`, `.env.example` and `.gitignore`
 

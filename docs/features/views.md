@@ -245,6 +245,7 @@ The token check cannot be turned off. `CSRF_PROTECTION=false` turns off only the
 
 With `views` and `mail` on, `send` renders its bodies from your templates:
 
+<!-- skip: next "needs a built app with views and mail on" -->
 ```python
 from bast.mail import send
 

@@ -1951,7 +1951,7 @@ def run(ctx: click.Context, host: str, port: int, reload: bool) -> None:
 @click.option("--timeout", default=3.0, show_default=True, type=click.FloatRange(min=0, min_open=True), help="Seconds to wait for the app.")
 @click.option(
     "--heartbeat",
-    type=click.Path(dir_okay=False, path_type=Path),
+    type=click.Path(path_type=Path),  # not a regular file: reported as missing
     default=None,
     help="Check a worker or scheduler heartbeat file instead of the web app.",
 )
@@ -1961,9 +1961,9 @@ def health(url: str | None, timeout: float, heartbeat: Path | None, max_age: flo
 
     `python -m bast.health` takes the same options and starts faster (the generated Dockerfile and
     compose.yaml use it)."""
-    from bast.health import check_heartbeat, check_web, default_url
+    from bast.health import check_app, check_heartbeat
 
-    problem = check_heartbeat(heartbeat, max_age) if heartbeat is not None else check_web(url or default_url(), timeout)
+    problem = check_heartbeat(heartbeat, max_age) if heartbeat is not None else check_app(url, timeout)
     if problem is not None:
         click.echo(problem, err=True)
         raise SystemExit(1)

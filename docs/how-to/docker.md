@@ -102,7 +102,7 @@ For production you build the image and run it on your own platform; see
 | File | What it is |
 |---|---|
 | `Dockerfile` | A two-stage build. One image serves every process; the command picks the role (`panther run`, `panther worker`, `panther scheduler`, `panther migration:run`). |
-| `.dockerignore` | Keeps secrets and local state out of the build: `.env` and `.env.*` (but not `.env.example`), `.venv`, `*.db`, `storage/`, `tests/`, `.git`, credential files (keys and certificates, `.netrc`, `.aws`, `.ssh`, `.pypirc`, `.npmrc`, `.docker`, `.git-credentials`, `id_rsa*` and the like, `credentials.json`, at any depth), `*.log`, `.claude/`, and the Docker and Compose files themselves, `compose.override.yaml` included. |
+| `.dockerignore` | Keeps secrets and local state out of the build: `.env` and `.env.*` (but not `.env.example`), `.venv`, local databases (`*.db`, `*.sqlite`, `*.sqlite3` and their journals, at any depth), `storage/`, `tests/`, `.git`, credential files (keys and certificates, `.netrc`, `.aws`, `.ssh`, `.pypirc`, `.npmrc`, `.docker`, `.git-credentials`, `id_rsa*` and the like, `credentials.json`, at any depth), `*.log`, `.claude/`, and the Docker and Compose files themselves, `compose.override.yaml` included. |
 | `compose.yaml` | A development stack. Re-running `panther docker --force` rewrites it, so put settings of your own in a `compose.override.yaml` instead (see below). |
 
 ### The image

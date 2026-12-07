@@ -149,9 +149,11 @@ def test_dockerignore_keeps_credentials_out() -> None:
         "compose*.y*ml", "docker-compose*.y*ml",
         # Credential files, at the top and nested.
         "**/.git-credentials", "**/.pypirc", "**/.npmrc", "**/.docker", "**/id_rsa*", "**/id_ed25519*", "**/id_ecdsa*",
-        "**/*.p12", "**/*.pfx", "**/credentials.json", "**/.netrc", "**/.envrc", "**/.aws", "**/.ssh", "**/*.db",
+        "**/*.p12", "**/*.pfx", "**/credentials.json", "**/.netrc", "**/.envrc", "**/.aws", "**/.ssh",
+        # Local databases, at the top and nested.
+        "**/*.db", "**/*.db-*", "**/*.sqlite3", "**/*.sqlite",
         # Tool state and logs.
-        ".claude", "**/*.log",
+        ".claude", "**/.claude", "**/*.log",
     ],
 )  # fmt: skip
 def test_dockerignore_keeps_compose_files_credentials_and_logs_out(pattern: str) -> None:

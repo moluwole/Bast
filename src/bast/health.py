@@ -62,25 +62,42 @@ def _seconds(value: float) -> str:
 
 
 def heartbeat_fresh(path: Path, max_age: float) -> bool:
-    """True when `path` exists and was touched within `max_age` seconds of now. A touch dated ahead of
+    """True when `path` is a regular file touched within `max_age` seconds of now. A touch dated ahead of
     the clock (the clock was stepped back) counts only while it is no more than `max_age` ahead."""
+    import stat
+
     try:
-        return abs(time.time() - path.stat().st_mtime) <= max_age
+        status = path.stat()
     except OSError:
         return False
+    return stat.S_ISREG(status.st_mode) and abs(time.time() - status.st_mtime) <= max_age
 
 
 def check_heartbeat(path: Path, max_age: float) -> str | None:
     """Why the heartbeat at `path` is unhealthy (one line), or None when it is fresh."""
     if heartbeat_fresh(path, max_age):
         return None
-    state = "is missing" if not path.exists() else f"is stale (older than {_seconds(max_age)})"
+    state = "is missing" if not path.is_file() else f"is stale (older than {_seconds(max_age)})"
     return f"Unhealthy: the heartbeat {path} {state}."
 
 
 def default_url() -> str:
-    """The app's health URL in its own container: `http://127.0.0.1:$PORT/health`, PORT 8000 when unset."""
-    return f"http://127.0.0.1:{os.environ.get('PORT') or 8000}/health"
+    """The app's health URL in its own container: `http://127.0.0.1:$PORT/health`, PORT 8000 when unset.
+    Raises ValueError (its message the one line to print) when PORT is not a port number."""
+    port = os.environ.get("PORT") or "8000"
+    if not (port.isascii() and port.isdigit() and 1 <= int(port) <= 65535):
+        raise ValueError(f"Unhealthy: PORT must be a port number from 1 to 65535, not {port!r}.")
+    return f"http://127.0.0.1:{int(port)}/health"
+
+
+def check_app(url: str | None, timeout: float) -> str | None:
+    """`check_web` of `url`, or of `default_url()` when it is None (a bad PORT is the problem then)."""
+    if url is None:
+        try:
+            url = default_url()
+        except ValueError as exc:
+            return str(exc)
+    return check_web(url, timeout)
 
 
 def check_web(url: str, timeout: float) -> str | None:
@@ -97,8 +114,14 @@ def check_web(url: str, timeout: float) -> str | None:
         return invalid
     if parts.scheme not in ("http", "https") or not parts.hostname:
         return invalid
-    kind = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
-    connection = kind(parts.hostname, port, timeout=timeout)
+    https = parts.scheme == "https"
+    kind = http.client.HTTPSConnection if https else http.client.HTTPConnection
+    try:
+        # The parsed host (no IPv6 brackets) and an explicit port: given `::1` alone, http.client would
+        # read the last `:1` as a port.
+        connection = kind(parts.hostname, port or (443 if https else 80), timeout=timeout)
+    except (http.client.HTTPException, ValueError):  # a host http.client refuses, such as one with a space
+        return invalid
     try:
         try:
             connection.connect()
@@ -162,7 +185,7 @@ def main(argv: list[str] | None = None) -> int:
     if options.heartbeat is not None:
         problem = check_heartbeat(options.heartbeat, options.max_age)
     else:
-        problem = check_web(options.url or default_url(), options.timeout)
+        problem = check_app(options.url, options.timeout)
     if problem is None:
         return 0
     print(problem, file=sys.stderr)

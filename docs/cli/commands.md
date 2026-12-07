@@ -873,7 +873,9 @@ Unhealthy: the heartbeat /tmp/worker.beat is stale (older than 60 seconds).
 
 All three were run for this page (the last on a file dated 2020). The other answers are
 `Unhealthy: URL did not answer within 3 seconds.` (a slow app), `Unhealthy: URL answered 503, not 200.`
-and `Unhealthy: URL is not an http or https URL with a host and a valid port.` A healthy check prints
+and `Unhealthy: URL is not an http or https URL with a host and a valid port.` A `PORT` that is not a
+number from 1 to 65535 gives `Unhealthy: PORT must be a port number from 1 to 65535, not '...'.`, and a
+heartbeat path that is not a regular file (a directory, say) is reported as missing. A healthy check prints
 nothing and exits 0. The image's `HEALTHCHECK` runs `python -m bast.health`; Compose runs its heartbeat
 form for the worker and the scheduler. See
 [Deploy with Docker](../how-to/docker.md#health-checks-for-workers-and-schedulers).

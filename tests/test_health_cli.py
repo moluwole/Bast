@@ -333,3 +333,47 @@ def test_importing_bast_health_is_light() -> None:
     code = f"import sys, bast.health; print([m for m in {heavy!r} if m in sys.modules])"
     loaded = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30, check=True)
     assert loaded.stdout.strip() == "[]"
+
+
+@ENTRIES
+def test_a_host_with_a_space_is_one_line(entry: str) -> None:
+    url = "http://a b/health"
+    code, output = _check(entry, "--url", url)
+    assert (code, output) == (1, f"Unhealthy: {url} is not an http or https URL with a host and a valid port.\n")
+
+
+@pytest.mark.parametrize(("url", "target"), [
+    ("http://[::1]/health", ("::1", 80)),
+    ("https://[::1]/health", ("::1", 443)),
+    ("http://[::1]:8123/health", ("::1", 8123)),
+    ("http://127.0.0.1/health", ("127.0.0.1", 80)),
+])  # fmt: skip
+def test_the_url_host_and_port_are_the_ones_connected_to(
+    url: str, target: tuple[str, int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import http.client
+
+    seen: list[tuple[str, int | None]] = []
+
+    def refuse(self: http.client.HTTPConnection) -> None:
+        seen.append((self.host, self.port))
+        raise ConnectionRefusedError
+
+    monkeypatch.setattr(http.client.HTTPConnection, "connect", refuse)
+    assert health.check_web(url, 1) == f"Unhealthy: could not connect to {url}."
+    assert seen == [target]
+
+
+@ENTRIES
+def test_a_heartbeat_that_is_not_a_regular_file_is_missing(entry: str, tmp_path: Path) -> None:
+    directory = tmp_path / "beat"
+    directory.mkdir()
+    assert _check(entry, "--heartbeat", str(directory)) == (1, f"Unhealthy: the heartbeat {directory} is missing.\n")
+
+
+@ENTRIES
+@pytest.mark.parametrize("port", ["80@evil.example:81", "abc", "0", "65536", "-1", "8000/x"])
+def test_a_port_that_is_not_a_port_number_is_refused(entry: str, port: str) -> None:
+    code, output = _check(entry, env={"PORT": port})
+    assert code == 1
+    assert output == f"Unhealthy: PORT must be a port number from 1 to 65535, not {port!r}.\n"

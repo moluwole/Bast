@@ -54,17 +54,18 @@ _FEATURE_EXTRAS = {
     "mcp": "mcp",
     "rate_limits": "rate-limits",
     "cache": "cache",
+    "views": "views",
 }
 # What `Bast[all]` and the extras that include others bring, directly or not (pyproject.toml's
 # optional-dependencies; tests/test_docker_render.py checks the two agree).
 _INCLUDED_EXTRAS = {
     "dev": {
         "all", "bench", "docs", "testing", "postgres", "sqlite", "mysql", "auth", "jobs", "rate-limits", "cache",
-        "mailgun", "resend", "ses", "storage", "s3", "otel", "mcp", "database",
+        "mailgun", "resend", "ses", "storage", "s3", "otel", "mcp", "views", "database",
     },
     "all": {
         "postgres", "sqlite", "mysql", "auth", "jobs", "rate-limits", "cache", "mailgun", "resend", "ses", "storage",
-        "s3", "otel", "mcp", "database",
+        "s3", "otel", "mcp", "views", "database",
     },
     "s3": {"storage"},
     "auth": {"database"},

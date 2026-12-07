@@ -35,8 +35,8 @@ async databases are best-effort: nothing tests them. See [Database](../features/
 
 ### What are the features?
 
-Twelve, each off until you list it in `config/app.py`: `observability`, `database`, `auth`, `organizations`, `audit`,
-`jobs`, `mail`, `storage`, `notifications`, `mcp`, `rate_limits` and `cache`. Events are part of the kernel. See [Features](../features/index.md).
+Thirteen, each off until you list it in `config/app.py`: `observability`, `database`, `auth`, `organizations`, `audit`,
+`jobs`, `mail`, `storage`, `notifications`, `mcp`, `views`, `rate_limits` and `cache`. Events are part of the kernel. See [Features](../features/index.md).
 
 ### Where do I start?
 
@@ -78,8 +78,8 @@ links. All of it goes through the one pipeline. See [Architecture](../architectu
 
 ### What does it not do?
 
-Bast has no sessions or cookies, no OAuth or
-SSO, no WebSockets or GraphQL subscriptions, no templating, no
+Bast's API takes no cookies (the [cookie sign-in](../features/sign-in.md) is for its pages only), and
+Bast has no OAuth or SSO, no WebSockets or GraphQL subscriptions, no frontend build pipeline, no
 translation (i18n) support. Planned but unbuilt: reports, and an
 approval step and OAuth sign-in for the AI tool door. Each has a line in [Not in Bast yet](not-yet.md), with what to use instead.
 
@@ -102,7 +102,8 @@ HTTPS](../deployment/reverse-proxy.md).
 
 ### Does it have an admin interface or a frontend?
 
-No. Bast serves APIs. GraphiQL, a query editor for the GraphQL door, is served at `GET /graphql` only
+No admin interface. With the [`views` feature](../features/views.md) you can write server-rendered pages
+(Jinja2 templates, static files, a cookie sign-in) that run your actions, so building one is yours to do. GraphiQL, a query editor for the GraphQL door, is served at `GET /graphql` only
 when `DEBUG` is on (`panther new` sets it in your local `.env`) or you set `GRAPHQL_IDE=true`.
 
 ### Can a browser app on another domain call it?
@@ -112,7 +113,9 @@ preflight and adds the headers. See [Call Bast from a browser](../how-to/cors.md
 
 ### Does Bast protect against CSRF?
 
-Bast sets no cookies, so on its own it gives a forged cross-site request nothing to spend. An app can add
+Bast's API reads no cookies, so on its own it gives a forged cross-site request nothing to spend. Pages (the
+`views` feature) do use a session cookie, and every page form is CSRF-checked, with a token and the
+cross-site rules, before it runs ([Pages](../features/views.md#csrf-on-forms)). An app can add
 that trust (a cookie read by its own code, an auth proxy, an intranet), so a guard refuses state-changing
 requests a browser marks as sent from another origin, a sibling subdomain included. It is on by default. See
 [Refuse cross-site requests (CSRF)](../how-to/csrf.md).

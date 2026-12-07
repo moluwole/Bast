@@ -142,30 +142,35 @@ class CrossSiteGuard:
         await json_response(error_body("forbidden", REFUSED_MESSAGE), 403)(scope, receive, send)
 
     def _allowed(self, scope: Scope) -> bool:
-        """Steps 2 to 7 of the decision, for a request with an unsafe method, from one pass over the raw headers."""
-        origins: list[bytes] = []
-        sites: list[bytes] = []
-        credential = False
-        check_credentials = self.config.exempt_credentials
-        for name, value in scope["headers"]:
-            if not name.islower():  # ASGI servers send lower-case names; lower only the odd one out
-                name = name.lower()
-            if name == b"origin":
-                origins.append(value)
-            elif name == b"sec-fetch-site":
-                sites.append(value)
-            elif check_credentials and not credential:
-                credential = _is_credential(name, value)
-        if len(origins) > 1 or len(sites) > 1:
-            return False
-        if credential:
-            return True
-        if origins and len(origins[0]) <= MAX_ORIGIN_BYTES and self.config.trusts(origins[0].decode("latin-1")):
-            return True
-        if sites:
-            site = sites[0]
-            return len(site) <= MAX_SEC_FETCH_SITE_BYTES and site.strip().lower() in _PASSING_SITES
-        return not origins
+        return cross_site_allowed(scope, self.config)
+
+
+def cross_site_allowed(scope: Scope, config: CsrfConfig) -> bool:
+    """Steps 2 to 7 of the decision, for a request with an unsafe method, from one pass over the raw headers. The
+    page door (`bast.views`) asks it too, with `exempt_credentials` false: a page never reads a bearer token."""
+    origins: list[bytes] = []
+    sites: list[bytes] = []
+    credential = False
+    check_credentials = config.exempt_credentials
+    for name, value in scope["headers"]:
+        if not name.islower():  # ASGI servers send lower-case names; lower only the odd one out
+            name = name.lower()
+        if name == b"origin":
+            origins.append(value)
+        elif name == b"sec-fetch-site":
+            sites.append(value)
+        elif check_credentials and not credential:
+            credential = _is_credential(name, value)
+    if len(origins) > 1 or len(sites) > 1:
+        return False
+    if credential:
+        return True
+    if origins and len(origins[0]) <= MAX_ORIGIN_BYTES and config.trusts(origins[0].decode("latin-1")):
+        return True
+    if sites:
+        site = sites[0]
+        return len(site) <= MAX_SEC_FETCH_SITE_BYTES and site.strip().lower() in _PASSING_SITES
+    return not origins
 
 
 def _is_credential(name: bytes, value: bytes) -> bool:

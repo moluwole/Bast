@@ -66,8 +66,10 @@ async def audit_rows(url: str) -> list[tuple[Any, ...]]:
 
 
 def test_rung_six_is_the_jobs_rung() -> None:
-    assert common.RUNGS == (1, 2, 3, 4, 5, 6)
+    assert common.RUNGS == (1, 2, 3, 4, 5, 6, 7)
     assert common.FEATURES[6] == ("database", "auth", "organizations", "audit", "jobs")
+    assert [rung for rung in common.RUNGS if "jobs" in common.FEATURES[rung]] == [6]  # rung 7 branches off rung 5
+    assert common.FEATURES[7] == (*common.FEATURES[5], "views")
 
 
 async def test_bast_rung6_queues_one_job_per_approve(rung6: tuple[str, dict[str, str], httpx.AsyncClient]) -> None:

@@ -26,14 +26,19 @@ run against Bast 2.0.0.dev0 in a scratch project on SQLite, except where a secti
 Create a project directory.
 
 ```text
-panther new NAME
+panther new NAME [--pages] [--sign-in]
 ```
 
 | Argument | Meaning |
 |---|---|
 | `NAME` | One directory name, made of letters, digits, `.`, `_` and `-`. It starts with a letter or digit, does not end with `.`, and is at most 255 characters. Not a path, not a Windows device name (`con`, `nul`, `com1` and so on), and not `bast` in any spelling (the project would depend on itself). |
 
-It takes no options. **Needs no feature.**
+| Option | Meaning |
+|---|---|
+| `--pages` | Start with the [`views` feature](../features/views.md) on: `views/home.py` (a page at `/`), `templates/base.html`, `templates/home.html` and `static/app.css`, with `views` added to the app's `modules`. Install `Bast[views]`. |
+| `--sign-in` | `--pages`, plus `database` and `auth` for the [cookie sign-in](../features/sign-in.md): the home page shows who is signed in and a sign-out button, and `.env` (not `.env.example`) gets `DATABASE_URL=sqlite+aiosqlite:///app.db`. Install `Bast[views,auth,sqlite]` and run the migrations. |
+
+**Needs no feature.**
 
 The directory is made in the current directory. An existing empty directory is used; a directory
 that has files in it, a file, or a symbolic link is refused. The project has no features on, a
@@ -446,6 +451,33 @@ It prints a `WARNING` (and still writes the file) in three cases:
 
 See [Notifications](../features/notifications.md).
 
+## `create:view`
+
+Write a page and its template (the `views` feature).
+
+```text
+panther create:view NAME
+```
+
+| Argument | Meaning |
+|---|---|
+| `NAME` | The page's name, such as `OrderHistory` or `order_history`. |
+
+It takes no options. **Needs no feature** to run; the page is served by the `views` feature.
+
+It writes `views/<name>.py`, a page at `/<name-with-dashes>` (`OrderHistory` is `/order-history`), and
+`templates/<name>.html`, which extends `base.html`. If either file exists, it writes neither. It warns when
+the `views` feature is off, when `app.py` does not list `views` in `modules`, and when there is no
+`templates/base.html`.
+
+```text
+$ panther create:view OrderHistory
+Created views/order_history.py
+Created templates/order_history.html
+```
+
+See [Pages and templates](../features/views.md).
+
 ## `migration:create`
 
 Write a migration for the changes in your models.
@@ -653,6 +685,51 @@ server: granian
 
 Stop it with `Ctrl+C` (`SIGINT`) or `SIGTERM`. For production see [Deploying](../deploying.md) and
 [Reverse proxy and HTTPS](../deployment/reverse-proxy.md).
+
+## `views:check`
+
+Compile every template, without rendering any.
+
+```text
+panther views:check
+```
+
+It takes no options. **Needs `views`.**
+
+It compiles every template in `VIEWS_TEMPLATES_DIR` and Bast's own (hidden files such as `.DS_Store` are
+skipped), and lists the problems with their lines: every unknown filter or test, and a template's first syntax
+error or attempt to turn escaping off (`|safe`, `{% autoescape false %}`, an HTML template including a `.txt` one).
+It exits 1 when there is one, so it can run in CI. It cannot know which variables a page passes; a missing one
+fails when the page renders.
+
+```text
+$ panther views:check
+orders/show.html:4: No filter named 'curency'.
+```
+
+See [Pages and templates](../features/views.md#templates).
+
+## `sessions:purge`
+
+Delete every ended cookie session.
+
+```text
+panther sessions:purge
+```
+
+It takes no options. **Needs `views` and `auth`.**
+
+It deletes every session past its absolute or idle timeout from `browser_sessions` and says how many. An ended
+session signs nobody in and is deleted when its browser comes back; this removes those of browsers that never
+do, so the table does not grow forever. Run it on a schedule: daily is plenty. With `SESSION_STORE=redis` there is
+nothing to delete (each session's key expires by itself), and it says so.
+
+```text
+$ panther sessions:purge
+Deleted 312 ended sessions.
+```
+
+See [Cookie sign-in](../features/sign-in.md#how-the-session-works).
 
 ## `users:grant`
 

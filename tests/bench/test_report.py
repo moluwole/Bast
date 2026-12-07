@@ -446,6 +446,54 @@ def test_check_treats_a_partial_baseline_as_broken() -> None:
     assert any("baseline is partial" in m for m in report.regressions(fixture(), baseline))
 
 
+def test_rung_7_row_and_note() -> None:
+    data = fixture()
+    data["results"]["7"] = {
+        "GET /orders": {
+            "bast": app(run(800, 10.0, 30.0), run(800, 10.0, 30.0)),
+            "fastapi": app(run(1000, 10.0, 20.0), run(1000, 10.0, 20.0)),
+        }
+    }
+    text = report.render(data)
+    row = next(line for line in text.splitlines() if line.startswith("| 7 "))
+    assert row.startswith("| 7 (database+auth+organizations+audit+views) | GET /orders | 800 | 1,000 | 0.80 |")
+    assert report.PAGE_NOTE in text
+    assert report.PAGE_NOTE not in report.render(fixture())
+
+
+def test_a_rung_new_since_the_baseline_is_noted_not_gated(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    baseline, current = fixture(), fixture()
+    current["results"]["7"] = {"GET /orders": current["results"]["2"]["GET /api/orders?first=25"]}
+    assert not any("rung 7" in m for m in report.regressions(current, baseline))
+    assert report.new_rungs(current, baseline) == [
+        "rung 7: new since the baseline, so not gated (re-baseline from this workflow's bench-results artifact to gate it)"
+    ]
+    assert _check(tmp_path, current, baseline) == 0
+    assert "NOTE rung 7: new since the baseline" in capsys.readouterr().out
+
+
+def test_a_lower_rung_missing_from_the_baseline_still_fails() -> None:
+    baseline, current = fixture(), fixture()
+    del baseline["results"]["1"]  # a re-baseline that left a lower rung out: not a new rung
+    assert any("rung 1" in m and "missing from the baseline" in m for m in report.regressions(current, baseline))
+    assert report.new_rungs(current, baseline) == []
+
+
+def test_a_new_rung_answering_errors_fails() -> None:
+    baseline, current = fixture(), fixture()
+    current["results"]["7"] = {"GET /orders": current["results"]["2"]["GET /api/orders?first=25"]}
+    current["results"]["7"]["GET /orders"]["bast"]["runs"][0]["status"] = {"200": 10, "303": 90}
+    broken = report.regressions(current, baseline)
+    assert any("rung 7 GET /orders" in m and "bast" in m and "not 2xx" in m for m in broken)
+
+
+def test_a_top_rung_a_re_baseline_left_out_still_fails() -> None:
+    baseline, current = fixture(), fixture()
+    del baseline["results"]["2"]  # the highest rung, left out: not in UNBASELINED, so not "new"
+    assert any("rung 2" in m and "missing from the baseline" in m for m in report.regressions(current, baseline))
+    assert report.new_rungs(current, baseline) == []
+
+
 # --- merge: bench.yml runs the ladder as shards on separate runners and joins their JSON into one file
 
 
@@ -786,3 +834,14 @@ def test_check_prints_every_message_on_one_line(tmp_path: Path, capsys: pytest.C
     entries["GET /x\r\n::error::e"] = entries.pop("POST /api/quote")
     _check(tmp_path, current, baseline)
     assert not any(line.startswith("::") for line in capsys.readouterr().out.splitlines())
+
+
+def test_shard_check_of_a_shard_with_only_a_new_rung_passes(tmp_path: Path) -> None:
+    baseline, current = tight(), tight()
+    current["results"] = {"7": {"GET /orders": current["results"]["2"]["GET /api/orders?first=25"]}}
+    del current["jobs"]
+    now, base = tmp_path / "now.json", tmp_path / "base.json"
+    now.write_text(json.dumps(current))
+    base.write_text(json.dumps(baseline))
+    assert report.main(["check", "--shard", str(now), str(base)]) == 0
+    assert report.main(["check", str(now), str(base)]) == 1  # the whole run: every baselined rung is missing

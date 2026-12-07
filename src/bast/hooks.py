@@ -16,6 +16,7 @@ hook here:
 - `mail`: the named mailers (`mail`);
 - `storage`: the named disks (`storage`);
 - `rate_limiter`: checks each action call against its limits (`rate_limits`);
+- `views`: the templates, static files and cookie sign-in sessions (`views`);
 - `cache`: the named cache stores, the action-result cache and tag invalidation (`cache`);
 - `routes`: extra routes the app serves outside the action pipeline (no caller steps, no session):
   `storage` mounts its signed-link routes here;
@@ -55,6 +56,7 @@ if TYPE_CHECKING:
     from bast.middleware import ActionMiddleware, Middleware
     from bast.rate_limits.limiter import Limiter
     from bast.storage.disks import Disks
+    from bast.views.runtime import ViewsRuntime
 
 
 @dataclass(frozen=True)
@@ -242,6 +244,7 @@ class Hooks:
     mail: "Mailers | None" = None
     storage: "Disks | None" = None
     rate_limiter: "Limiter | None" = None
+    views: "ViewsRuntime | None" = None
     cache: "CacheRuntime | None" = None
     routes: tuple["BaseRoute", ...] = ()
     lifespans: tuple[Callable[[], AbstractAsyncContextManager[None]], ...] = ()

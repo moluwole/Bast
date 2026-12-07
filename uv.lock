@@ -485,6 +485,7 @@ all = [
     { name = "asyncpg" },
     { name = "cryptography" },
     { name = "httpx" },
+    { name = "jinja2" },
     { name = "mcp" },
     { name = "opentelemetry-api" },
     { name = "pyjwt" },
@@ -521,6 +522,7 @@ dev = [
     { name = "cryptography" },
     { name = "fastapi" },
     { name = "httpx" },
+    { name = "jinja2" },
     { name = "mcp" },
     { name = "mkdocstrings", extra = ["python"] },
     { name = "opentelemetry-api" },
@@ -604,6 +606,9 @@ testing = [
     { name = "pytest" },
     { name = "pytest-asyncio" },
 ]
+views = [
+    { name = "jinja2" },
+]
 
 [package.metadata]
 requires-dist = [
@@ -622,7 +627,7 @@ requires-dist = [
     { name = "bast", extras = ["database"], marker = "extra == 'oracle'" },
     { name = "bast", extras = ["database"], marker = "extra == 'postgres'" },
     { name = "bast", extras = ["database"], marker = "extra == 'sqlite'" },
-    { name = "bast", extras = ["postgres", "sqlite", "mysql", "auth", "jobs", "rate-limits", "cache", "mailgun", "resend", "ses", "storage", "s3", "otel", "mcp"], marker = "extra == 'all'" },
+    { name = "bast", extras = ["postgres", "sqlite", "mysql", "auth", "jobs", "rate-limits", "cache", "mailgun", "resend", "ses", "storage", "s3", "otel", "mcp", "views"], marker = "extra == 'all'" },
     { name = "bast", extras = ["storage"], marker = "extra == 's3'" },
     { name = "celery", extras = ["redis"], marker = "extra == 'bench'", specifier = ">=5.5" },
     { name = "click", specifier = ">=8.5" },
@@ -636,6 +641,7 @@ requires-dist = [
     { name = "httpx", marker = "extra == 'resend'", specifier = ">=0.28" },
     { name = "httpx", marker = "extra == 'ses'", specifier = ">=0.28" },
     { name = "httpx", marker = "extra == 'testing'", specifier = ">=0.28" },
+    { name = "jinja2", marker = "extra == 'views'", specifier = ">=3.1.6" },
     { name = "mcp", marker = "extra == 'mcp'", specifier = ">=2.3,<3" },
     { name = "mkdocstrings", extras = ["python"], marker = "extra == 'docs'", specifier = ">=1.0" },
     { name = "opentelemetry-api", marker = "extra == 'otel'", specifier = ">=1.46,<2" },
@@ -664,7 +670,7 @@ requires-dist = [
     { name = "sybil", marker = "extra == 'docs'", specifier = ">=10.2" },
     { name = "zensical", marker = "extra == 'docs'", specifier = ">=0.1.5" },
 ]
-provides-extras = ["database", "auth", "postgres", "sqlite", "mysql", "mssql", "oracle", "jobs", "mailgun", "resend", "ses", "storage", "s3", "otel", "mcp", "cache", "rate-limits", "testing", "all", "bench", "docs", "dev"]
+provides-extras = ["database", "auth", "postgres", "sqlite", "mysql", "mssql", "oracle", "jobs", "mailgun", "resend", "ses", "storage", "s3", "otel", "mcp", "cache", "rate-limits", "views", "testing", "all", "bench", "docs", "dev"]
 
 [[package]]
 name = "billiard"

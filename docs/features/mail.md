@@ -66,6 +66,20 @@ The errors, as raised: an unknown mailer is `ConfigurationError: Unknown mailer
 'nope' (defined: memory)`; no body is `InvalidInput: A message needs a text or an html body`; a bad
 address is `InvalidInput: A recipient is not a valid address`.
 
+### Bodies from templates
+
+With the [`views` feature](views.md) on, `send` can render its bodies from your templates:
+
+```python
+await send("ada@example.com", "Welcome", template="mail/welcome", context={"name": "Ada"})
+```
+
+`templates/mail/welcome.html` becomes the HTML body, escaped like every page (so a name with `<` in it shows
+as text), and `templates/mail/welcome.txt`, if it exists, the text body, which is not escaped. Give a
+`template` or a body and `html`, not both (`InvalidInput`). Without `views`, `template=` is a
+`ConfigurationError`. The templates are rendered when `send` is called, inside the action, so a template
+error fails the action.
+
 ## How it works
 
 `send` builds a message and checks it. Inside an action it emits an internal [event](events.md) that
@@ -290,6 +304,7 @@ under [`auth`](auth.md#password-reset).
 | `Unknown mailer 'nope' (defined: memory)` | `send` | the `mailer=` name is not defined |
 | `A message needs a text or an html body` | `send` (`InvalidInput`) | pass a body or `html=` |
 | `A recipient is not a valid address` | `send` (`InvalidInput`) | fix the address |
+| `send(template=...) needs the 'views' feature: add it to features in config/app.py` | `send` | turn `views` on, or pass the bodies |
 | `Attachments total N bytes; a message queued as a job holds at most 10485760 (10 MiB)` | `send` with `jobs` | send fewer or smaller attachments |
 | `MAIL_MAILER=smtp needs MAIL_HOST, MAIL_FROM_ADDRESS (set them in the environment or .env)` | start-up | set what it names |
 | `MAIL_MAILER=NAME is not a built-in mailer (console, memory, smtp, mailgun, resend, ses): define it in config/mail.py` | start-up | define the mailer in `config/mail.py` |

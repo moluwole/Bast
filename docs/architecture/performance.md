@@ -9,7 +9,7 @@ Source: [`bench/`](https://github.com/moluwole/Bast/tree/main/bench). The full r
 
 ## What is measured
 
-The benchmark is a **ladder**: six rungs of one shop API, each switching on one more Bast feature. At each
+The benchmark is a **ladder**: seven rungs of one shop, each switching on one more Bast feature. At each
 rung a parity FastAPI app, written the way a typical team writes it (Pydantic models, an async SQLAlchemy
 session per request, `Depends` for auth, its own tenancy filters and audit insert), answers the same
 requests. A test
@@ -24,6 +24,7 @@ checks that both apps return the same status and body and leave the same rows be
 | 4 | + organizations | the same, with `X-Organization` and membership roles |
 | 5 | + audit | the same, with an audit row and an event |
 | 6 | + jobs | the same, and the approve also queues a `notify_customer` job |
+| 7 | rung 5's + views | `GET /orders`, a signed-in HTML page (session cookie, Jinja2 template); not yet measured |
 
 The code is in [`bench/ladder`](https://github.com/moluwole/Bast/tree/main/bench/ladder). The run command
 is `python -m bench.ladder.run --runs 3 --duration 15 --connections 64` (it needs Docker). `--rungs 6` runs rung 6 alone and `--jobs N` sets how many approve requests fill the queue for each job measurement (10 000 by default); the jobs queued are the 2xx subset, about 0.3% fewer. `--job-concurrency 1` or `4` measures rung 6's jobs at one worker concurrency, and `--jobs-only` (with `--rungs 6`) leaves out its requests; CI uses them to run rung 6 as two shards, and `python -m bench.ladder.report merge` joins the shards' JSON into one run.
@@ -108,8 +109,8 @@ How to read it:
 - **Single laptop VM, indicative.** The numbers were not measured on a CI runner or on production hardware.
 
 The CI job `bench.yml` compares each pull request that touches `src/bast/**` or `bench/**` with
-`bench/ladder/baseline.json`, a run of the same job on GitHub runners. The ladder runs there as four shards
-on separate runners at the same time (rungs 1-3, rungs 4-5, and rung 6 split by worker concurrency), joined
+`bench/ladder/baseline.json`, a run of the same job on GitHub runners. The ladder runs there as five shards
+on separate runners at the same time (rungs 1-3, rungs 4-5, rung 6 split by worker concurrency, and rung 7), joined
 into one result before the check; each ratio is still measured within one runner. It gates on Bast relative to
 FastAPI in the same run: it fails when Bast's requests per second divided by FastAPI's (or, at rung 6,
 Bast's jobs per second divided by Celery's) falls more than 12% below the baseline's ratio. Absolute

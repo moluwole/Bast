@@ -56,7 +56,7 @@ a feature apply only when that feature is on in `config/app.py`.
 - [ ] `QUEUE_DRIVER=redis` and `REDIS_URL` has a password. `memory` is for tests: `panther worker`
       refuses it. [Settings](../deploying.md#settings)
 - [ ] Redis is private (not reachable from the internet) and is one Redis or Valkey 7+ server, not a
-      cluster. Jobs are signed, not encrypted: their inputs sit there as plain JSON.
+      cluster. Jobs are signed, not encrypted (queued mail and [secret inputs](../features/jobs.md#secret-inputs) excepted): their inputs sit there as plain JSON.
       [Workers](../deploying.md#workers)
 - [ ] At least one `panther worker` is running, with the same settings as the app. Queued jobs, and
       queued mail, run only while one is. [Workers](../deploying.md#workers)

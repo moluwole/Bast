@@ -286,7 +286,8 @@ runner printed `--rungs`, `--jobs` and `--stretch`; regenerating it from a JSON 
 ## The CI gate
 
 `.github/workflows/bench.yml` runs `--runs 3 --duration 15` (all six rungs, with the Redis container and the job phase)
-on pull requests that touch `src/bast/**` or `bench/**`. **It gates on Bast relative to FastAPI in the same run, not on
+on pull requests that touch `src/bast/**` or `bench/**`, as four shards on separate runners at the same time (see
+"Shards" below). **It gates on Bast relative to FastAPI in the same run, not on
 absolute numbers**: it fails when, at any rung and endpoint, Bast's median requests/s divided by FastAPI's is more than
 **12%** below the same ratio in `bench/ladder/baseline.json`, or when, at rung 6 and either worker concurrency, Bast's
 median jobs/s divided by Celery's is more than 12% below the baseline's. A rise of the p99 ratio of more than 15% is
@@ -332,13 +333,65 @@ container, a dependency both apps use such as SQLAlchemy or Granian) leaves the 
 gate. Choosing the ratio over per-CPU absolute baselines was a judgement call, made because the bar the ladder is
 read against is itself relative (Bast ahead of the typical-team FastAPI app at every rung); it can be overruled.
 
+**Shards.** As one job the ladder took 44 to 47 minutes (rung 6 alone 23: six app turns of about 4 minutes, each a
+45-second request measurement then a 10,000-job fill and drain at each worker concurrency), and every merge waited on
+it. It now runs as four shards, each a `bench.ladder.run` of its own on its own runner:
+
+| shard | flags | measures |
+|---|---|---|
+| rungs 1-3 | `--rungs 1-3` | rungs 1, 2 and 3 |
+| rungs 4-5 | `--rungs 4-5` | rungs 4 and 5 |
+| rung 6, requests and jobs at concurrency 4 | `--rungs 6 --job-concurrency 4` | rung 6's approve requests, jobs/s at 4 |
+| rung 6, jobs at concurrency 1 | `--rungs 6 --job-concurrency 1 --jobs-only` | jobs/s at 1 |
+
+The `ladder` job joins them with `python -m bench.ladder.report merge` (it refuses two shards measuring the same
+rung, endpoint or job concurrency, and shards from different commits or settings), uploads the joined
+`bench-results.json` and runs `check` once. **Every ratio is still Bast against its rival in one shard, on one
+runner**, measured with the same procedure (each job measurement starts from its own reset); a shard only leaves
+out the measurements of an app's turn that another shard takes. A shard that fails leaves a partial file, which
+makes the joined run partial (`merge` fails and the joined file goes to `bench-results.partial.json`); a shard that
+leaves nothing makes its rungs missing, which `check` fails on; either way the `ladder` job also fails when any
+shard did not succeed. The report's "Run on" line names each runner's CPU model when the shards landed on
+different ones. In the first three sharded runs of the branch (bench.yml runs 47712446315,
+47713947408 and 47713957616, all workflow_dispatch) each shard ran for **10 to 15 minutes**, against 36 to 47 minutes
+for the fifteen single-job runs before them (46 for run 47704903306, the last). With runners free the whole check
+took **13.6 minutes** (the first run). The other two, dispatched together while other pull requests' CI held the
+account's runners, waited for runners: their shards started up to 20 minutes late, and they took 22.5 and 45
+minutes. Four runners per check instead of one makes that wait likelier when many pull requests run at once. Two
+later runs (47719324654 and 47719343400, dispatched together at 23:58 UTC with other CI queued) again ran 10 to
+14 minutes a shard but waited 7 to 30 minutes for runners, 36 and 47 minutes end to end: when the account's
+runners are busy, the queue, not the ladder, sets the wall clock.
+
+**It still catches a slowdown.** A throwaway commit (80d8d69, reverted by ec532f3) put a blocking 0.1 ms sleep in
+Bast's rung 1 quote. Its run 47719343400 failed the gate on that row alone, with steady runs, so as a REGRESSION
+and without a retry: `rung 1 POST /api/quote: Bast/FastAPI requests/s ratio 0.501 against a baseline of 1.178
+(-57.5%)`. The clean run of the same code without it, 47719324654, passed every row on four CPU models (EPYC 9V74,
+EPYC 7763, EPYC 9V45, Xeon Platinum 8370C) with no shard retried.
+
+**Same ratios as one job.** On the same CPU model, a shard gives the ratios the single job gave: on an EPYC 7763,
+rung 6 approve 0.99 (0.99 in run 47704903306), jobs/s at concurrency 1 0.66 (0.66) and at 4 0.73 (0.74). The baseline
+was not re-taken for the split.
+
+**Noisy runners.** Each run now lands on four runners, so it meets a noisy one more often. In the first three
+sharded runs every shard on an AMD EPYC 9V74 was noisy, and two of them failed the gate on one row each (rung 5
+approve -24%, rung 6 approve -27%) while the other shards, on EPYC 7763, EPYC 9V45 and Intel runners, gave tight
+runs. The failing rows' runs spread by 37% to 56% (max minus min over the median, Bast 150, 166, 220 requests/s
+and 153, 179, 252), every healthy row by 19% at most. So `check` calls a too-slow row whose runs spread by more
+than **30%** for either app `NOISY` (it still fails, and the line names the spreads), prints the runners' CPU
+models first, and exits 3 when every failure is a noisy row. Each shard checks its own rows (`check --shard`)
+and on exit 3 measures once more on the same runner, keeping the first attempt as `noisy-attempt.json` in its
+artifact; a regression on steady runs is not retried. A clean run costs nothing more; a retried shard about
+doubles its time (about 30 minutes for the longest). The cost: on a noisy runner a real regression gets a second
+draw, and only the second counts; but a 12% drop on a runner whose runs move by 37-56% was never resolvable there.
+
 To re-baseline: run bench.yml on the integration branch (`workflow_dispatch`), download the `bench-results` artifact
-and commit its `bench-results.json` as `bench/ladder/baseline.json`.
+of that run (never of a pull request's run, whose numbers come from the pull request's code) and commit its
+`bench-results.json` as `bench/ladder/baseline.json`.
 
 A failed run is not lost: the results gathered so far are written next to `--out` as `<name>.partial.json` (for
 example `bench/ladder/results.partial.json`), marked `"partial": true` with the error in `meta`, and `--out` is left
-unchanged. A finished run deletes a stale partial file. CI uploads it as `bench-results.partial.json` in the same
-`bench-results` artifact. `report check` treats a partial run (or a partial baseline) as broken and compares nothing.
+unchanged. A finished run deletes a stale partial file. CI uploads each shard's files as the `bench-results-<shard>`
+artifact; a joined run with a partial shard is `bench-results.partial.json` in the `bench-results` artifact. `report check` treats a partial run (or a partial baseline) as broken and compares nothing.
 
 ## Profile next
 

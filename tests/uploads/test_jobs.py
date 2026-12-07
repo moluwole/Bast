@@ -7,6 +7,8 @@ from pathlib import Path
 from tempfile import SpooledTemporaryFile
 from typing import Any
 
+from pydantic import SecretStr
+
 import pytest
 
 from bast import Action, Context, hooks
@@ -16,7 +18,8 @@ from bast.actors import ref_of
 from bast.errors import ConfigurationError, InvalidInput
 from bast.jobs import Job, run_pending
 from bast.jobs.drivers.memory import MemoryDriver
-from bast.jobs.job import _envelope, _stored_inputs, queue_as  # pyright: ignore[reportPrivateUsage]
+from bast.jobs.job import _envelope, envelope_inputs, queue_as  # pyright: ignore[reportPrivateUsage]
+from bast.jobs.reseal import _checked_inputs  # pyright: ignore[reportPrivateUsage]
 from bast.jobs.runtime import JobsRuntime, register_handler, runtime
 from bast.pipeline import run_action
 from bast.storage.disks import Disks
@@ -96,6 +99,42 @@ async def test_job_runs_with_upload(setup: tuple[Disks, Sink, MemoryDriver], job
     assert job_entry.inputs["file"]["upload"]["path"] == "org-1/uploads/a.csv"
 
 
+async def test_job_with_an_upload_and_a_secret_seals_the_secret_and_keeps_the_file(
+    setup: tuple[Disks, Sink, MemoryDriver],
+) -> None:
+    disks, _, driver = setup
+    await put(disks)
+    seen: list[tuple[bytes, str]] = []
+
+    class SignAndStore(Job):
+        """Read a file and use a secret with it."""
+
+        policy = "public"
+        retries = 0
+
+        async def handle(self, ctx: Context, file: Upload, token: SecretStr) -> None:
+            seen.append((await file.read(), token.get_secret_value()))
+
+    class SignLater(Action):
+        """Queue the file with a secret."""
+
+        policy = "public"
+
+        async def handle(self, ctx: Context, file: Upload, token: SecretStr) -> str:
+            return await SignAndStore.dispatch(file=file, token=token)
+
+    await run_action(
+        spec_for(SignLater), {"file": system_reference(), "token": "s3cr3t-value"}, actor=SYSTEM, organization_id=1, via="rest"
+    )
+    [envelope] = driver.queued()
+    stored = {"disk": "local", "path": "org-1/uploads/a.csv", "organization_id": 1}
+    assert envelope.inputs == {"file": stored, "token": "[redacted]"}
+    assert envelope.sealed is not None and "s3cr3t-value" not in envelope.to_json()
+    assert _checked_inputs(envelope, ())["file"] == stored  # jobs:reseal accepts it as not forged
+    assert await run_pending() == 1
+    assert seen == [(DATA, "s3cr3t-value")]
+
+
 async def test_saved_spool_dispatches_its_saved_copy(
     setup: tuple[Disks, Sink, MemoryDriver], jobs: dict[str, Any], spools: list[SpooledTemporaryFile[bytes]]
 ) -> None:
@@ -112,7 +151,8 @@ async def test_saved_spool_dispatches_its_saved_copy(
 async def _queue_stored(job: type[Job], stored: dict[str, Any], org: int | None) -> str:
     spec = spec_for(job)
     validated = spec.input_model.model_validate({"file": stored}, context={"bast_job": True})
-    envelope = _envelope(job, spec.name, _stored_inputs(spec, validated), ref_of(SYSTEM, org), 0)
+    full, public = envelope_inputs(spec, validated)
+    envelope = _envelope(job, spec, full, public, ref_of(SYSTEM, org), 0)
     await runtime().enqueue(envelope)
     return envelope.job_id
 

@@ -34,7 +34,7 @@ async def client(tmp_path: Path, settings: Settings, fresh_process: None) -> Asy
 async def capped(tmp_path: Path, settings: Settings, fresh_process: None) -> AsyncIterator[TestClient]:
     """`client`, with REQUEST_UPLOAD_MAX_BYTES at 2048."""
     features = ("database", "auth", "organizations", "storage", "mcp")
-    update = {"storage_root": str(tmp_path / "store"), "request_upload_max_bytes": 2048}
+    update = {"storage_root": str(tmp_path / "store"), "request_upload_max_bytes": 2048, "request_max_bytes": 2048}
     async with built_app(APP_MODULE, features, tmp_path, settings.model_copy(update=update)) as built, TestClient(built) as c:
         yield c
 

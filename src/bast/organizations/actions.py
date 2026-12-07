@@ -1,4 +1,4 @@
-"""The `organizations` feature's built-in actions: inviting members and accepting invitations.
+"""The `organizations` feature's built-in actions: inviting, accepting invitations, listing and removing members.
 
 Like the account flows of `bast.auth.actions` they are ordinary actions (validation, policy, audit
 with secrets redacted, events). Invitation tokens appear only in mail; the database stores their
@@ -8,13 +8,15 @@ sha256 hashes.
 from datetime import datetime, timedelta
 from typing import Any, Final, cast
 
-from sqlalchemy import CursorResult, update
+from sqlalchemy import ColumnElement, CursorResult, delete, func, or_, select, update
 
 from bast._context import Context
 from bast.actions import Action
 from bast.auth.actions import (
     MIN_PASSWORD_LENGTH,
+    REVOKE_BATCH,
     Email,
+    KeyId,
     Name,
     Password,
     Role,
@@ -30,7 +32,9 @@ from bast.auth.actions import (
 )
 from bast.auth.models import User
 from bast.auth.tokens import hash_token, new_opaque_token
-from bast.errors import InvalidInput
+from bast.database.dialect import for_update
+from bast.errors import Busy, InvalidInput, NotFound, PolicyDenied
+from bast.hooks import get_hooks
 from bast.organizations.models import Invitation, Membership, Organization
 
 INVITATION_TTL: Final = timedelta(days=7)
@@ -54,6 +58,8 @@ class InviteMember(Action):
             role=role,
             token_hash=token_hash,
             expires_at=utcnow() + INVITATION_TTL,
+            # None for an API key, agent or system caller: only the email match cancels it.
+            invited_by_id=user_id_of(ctx.actor),
         )
         await invitation.save()
         body = (
@@ -170,4 +176,256 @@ class AcceptInvitation(Action):
         return {"ok": True, "organization_id": organization_id}
 
 
-__all__ = ["INVITATION_TTL", "AcceptInvitation", "InviteMember"]
+class ListMembers(Action):
+    """List the members of the current organization, oldest membership first: each user's id, name, email,
+    role and when they joined. Nothing else of the account is returned.
+
+    Audited although it only reads: it returns every member's email, so a read by a leaked admin API key,
+    say, leaves a trace."""
+
+    policy = "members.manage"
+    requires = ("auth", "organizations")
+    path = "/auth/members/list"
+    mutates = False
+    audit_reads = True
+
+    async def handle(self, ctx: Context) -> list[dict[str, Any]]:
+        organization_id = require_organization(ctx)
+        memberships, users = Membership.__table__, User.__table__
+        statement = (
+            select(users.c.id, users.c.name, users.c.email, memberships.c.role, memberships.c.created_at)
+            .join(memberships, memberships.c.user_id == users.c.id)
+            .where(memberships.c.organization_id == organization_id)
+            .order_by(memberships.c.id)
+        )
+        found = await ctx.session.execute(statement)
+        return [
+            {"user_id": user_id, "name": name, "email": email, "role": role, "joined_at": joined_at}
+            for user_id, name, email, role, joined_at in found.all()
+        ]
+
+
+async def _scoped_membership(ctx: Context, organization_id: int, user_id: int) -> tuple[int, str] | None:
+    """The id and role of `user_id`'s membership in this organization, read without a lock, or None.
+
+    Read with the organization: a user who is not a member here (another organization's member, or no
+    user at all) is None and nothing is locked. A locking read filtered by organization would still lock
+    another organization's row on InnoDB (or take a gap lock for a missing row), which would let one tenant
+    queue behind another and show by timing that the user exists. The role only decides what to lock next
+    (see `RemoveMember`); it is checked again on the locked row."""
+    table = Membership.__table__
+    found = await ctx.session.execute(
+        select(table.c.id, table.c.role).where(table.c.organization_id == organization_id, table.c.user_id == user_id)
+    )
+    row = found.one_or_none()
+    return None if row is None else (row.id, row.role)
+
+
+async def _locked_membership(ctx: Context, organization_id: int, user_id: int, membership_id: int) -> Membership | None:
+    """The membership `membership_id` (found by `_scoped_membership`), locked for update until the action
+    ends, or None if it has gone since.
+
+    Locked by primary key, so MariaDB locks that row alone (see `locked_api_key`); the organization and
+    user stay in the statement, and `populate_existing` replaces any older copy the session holds."""
+    table = Membership.__table__
+    scope = (table.c.id == membership_id, table.c.organization_id == organization_id, table.c.user_id == user_id)
+    statement = for_update(select(Membership).where(*scope), table).execution_options(populate_existing=True)
+    return (await ctx.session.execute(statement)).scalars().first()
+
+
+def _owners_of(organization_id: int) -> tuple[ColumnElement[bool], ...]:
+    """The conditions that select this organization's owner memberships."""
+    table = Membership.__table__
+    return (table.c.organization_id == organization_id, table.c.role == "owner")
+
+
+async def _lock_owners(ctx: Context, organization_id: int) -> list[int]:
+    """Lock every owner membership of this organization, in id order, until the action ends; their ids.
+
+    The ids are read without a lock and then locked by primary key (REVOKE_BATCH to a statement, still in id
+    order), as `locked_api_key` does, so InnoDB and MariaDB lock those rows alone and nothing outside this
+    organization. Two removals that both lock the owners take them in the same order, so they queue rather
+    than deadlock; the second sees the first's delete once it has the locks (a locking read reads the
+    latest committed rows), and counts one owner fewer. `role` stays in the locking statement, so an owner
+    demoted since the read is not counted."""
+    table = Membership.__table__
+    scope = _owners_of(organization_id)
+    found = await ctx.session.execute(select(table.c.id).where(*scope).order_by(table.c.id))
+    ids = list(found.scalars().all())
+    locked: list[int] = []
+    for start in range(0, len(ids), REVOKE_BATCH):
+        batch = ids[start : start + REVOKE_BATCH]
+        statement = for_update(select(Membership).where(table.c.id.in_(batch), *scope).order_by(table.c.id), table)
+        rows = await ctx.session.execute(statement.execution_options(populate_existing=True))
+        locked.extend(membership.id for membership in rows.scalars().all())
+    return locked
+
+
+async def _owners_left(ctx: Context, organization_id: int) -> int:
+    """How many owner memberships this organization has, as this transaction sees them.
+
+    Read after the delete, for SQLite: it has no row locks, so two owners removing each other both count
+    two owners in `_lock_owners`. Its write lock serialises the deletes, though: the second waits for the
+    first to commit, and its count, read after its own delete, sees both and is zero. On the databases with
+    row locks the count in `_lock_owners` has already refused the second removal."""
+    found = await ctx.session.execute(
+        select(func.count()).select_from(Membership.__table__).where(*_owners_of(organization_id))
+    )
+    return found.scalar_one()
+
+
+def _refuse_last_owner() -> InvalidInput:
+    return InvalidInput(
+        "An organization must keep at least one owner", details={"user_id": "The last owner cannot be removed"}
+    )
+
+
+def _check_may_remove_owner(ctx: Context) -> None:
+    if not ctx.actor.has_role("owner"):
+        raise PolicyDenied("Only an owner can remove an owner")
+
+
+async def _delete_membership(ctx: Context, membership: Membership) -> None:
+    """Delete this membership; NotFound (rolling the action back) unless exactly this row went.
+
+    The row lock of `_locked_membership` makes a concurrent removal wait and then find the membership gone
+    on databases with row locks; this guard covers those without (SQLite), where every racer read the row
+    and only the first delete removes it. The role is matched too: ids are never reused, so this covers a
+    role changed in place on the same row (by `users:grant --organization`, or an owner demoted concurrently), which
+    is never deleted on the strength of the role that was checked."""
+    table = Membership.__table__
+    removed = await ctx.session.execute(
+        delete(table).where(
+            table.c.id == membership.id,
+            table.c.organization_id == membership.organization_id,
+            table.c.user_id == membership.user_id,
+            table.c.role == membership.role,
+        )
+    )
+    if cast(CursorResult[Any], removed).rowcount != 1:
+        raise NotFound("Member not found")
+
+
+async def _delete_by_id(ctx: Context, table: Any, ids: list[int], *guards: ColumnElement[bool]) -> None:
+    """Delete these rows of `table` by primary key, REVOKE_BATCH to a statement (SQL Server takes at most
+    2100 parameters), and only those that still meet every guard: the ids were read without a lock, so a
+    guard re-asserts what the read selected on (as `_revoke_refresh_tokens` re-asserts `revoked_at`)."""
+    for start in range(0, len(ids), REVOKE_BATCH):
+        await ctx.session.execute(delete(table).where(table.c.id.in_(ids[start : start + REVOKE_BATCH]), *guards))
+
+
+async def _cancel_invitations(ctx: Context, organization_id: int, email: str, user_id: int) -> None:
+    """Delete the unaccepted invitations in this organization (expired or not) that are to `email` or that
+    `user_id` sent, to any address; accepted ones are history and stay. Removing someone so cancels both
+    the ways back in they hold (an invitation to their mailbox) and the ones they handed out (to another
+    mailbox of theirs, say). An invitation with no recorded inviter (an API key's, or one from before
+    `invited_by_id`) is cancelled only if it is to `email`.
+
+    The ids are read first and the delete goes by id, as `_revoke_refresh_tokens` does: a DELETE filtered
+    by email makes InnoDB lock every row it scans. An invitation issued concurrently can be missed: this
+    is cleanup, and whoever invites the address again meant to (one the removed person sends while being
+    removed is the in-flight request `RemoveMember` describes)."""
+    table = Invitation.__table__
+    found = await ctx.session.execute(
+        select(table.c.id)
+        .where(
+            table.c.organization_id == organization_id,
+            or_(table.c.email == email, table.c.invited_by_id == user_id),
+            table.c.accepted_at.is_(None),
+        )
+        .order_by(table.c.id)
+    )
+    # Still unaccepted at the delete: one accepted since the ids were read is history, and stays.
+    await _delete_by_id(ctx, table, list(found.scalars().all()), table.c.accepted_at.is_(None))
+
+
+async def _delete_mcp_tokens(ctx: Context, organization_id: int, user_id: int) -> None:
+    """Delete the user's personal MCP tokens in this organization (by id, as `_cancel_invitations` does).
+
+    They stopped working with the membership; deleting them stops them counting against
+    MCP_TOKEN_MAX_PER_USER and frees their names if the person is invited back."""
+    from bast.mcp.tokens import McpToken  # only apps with the `mcp` feature have the table
+
+    table = McpToken.__table__
+    found = await ctx.session.execute(
+        select(table.c.id)
+        .where(table.c.organization_id == organization_id, table.c.user_id == user_id)
+        .order_by(table.c.id)
+    )
+    await _delete_by_id(ctx, table, list(found.scalars().all()))
+
+
+class RemoveMember(Action):
+    """Remove a member from the current organization. Owners can remove anyone and admins anyone but an
+    owner; no user can remove themselves. An API key with the owner or admin role may too, by the same
+    rules (it has no user id, so the rule about yourself does not apply to it).
+
+    The membership is deleted, which is the whole cut-off: every request, queued job attempt and personal
+    MCP token call re-reads it, so the person loses access to this organization from their next one, with
+    no sign-out; one already running finishes with the old role. Their account, sessions and other
+    memberships are untouched, and so are the organization's API keys. Their personal MCP tokens here are
+    deleted, and so are the unaccepted invitations here to their current email address and those they sent
+    themselves, to any address (`_cancel_invitations`); accepted ones stay, as history. An invitation with
+    no recorded inviter (an API key's, or one sent before invitations recorded it) is cancelled only if it
+    is to their address, so one they sent before the upgrade, or one an API key sent, stays valid until it
+    expires (INVITATION_TTL). Someone who is not a member of this organization (or does not exist) is
+    "Member not found", whichever of the two it is. The event
+    "member.removed" (`organization_id`, `user_id`, `role`) records the role removed, which the audit
+    entry, holding only the input, does not.
+
+    The membership row is locked and the delete is guarded (see `_delete_membership`), so two concurrent
+    removals of the same person cannot both succeed. The last owner cannot be removed, even by two owners
+    removing each other at once: removing an owner first locks every owner membership of the organization
+    (`_lock_owners`) and refuses if only one is left, and counts the owners again after the delete
+    (`_owners_left`, for SQLite).
+
+    Lock order: the owner rows are locked in id order and the target is one of them, so the owners are
+    locked before the target's own row is (its role is decided from the unlocked read, then re-checked on
+    the locked row). Locking the target first would let owner A lock x and wait for y while owner B locks
+    y and waits for x. A member made an owner between the two reads (no action does this, but the
+    `users:grant --organization` command changes a role in place) would need the owners locked after
+    their own row, out of that order, so the removal is refused with `Busy` instead: nothing is changed,
+    and a retry reads them as an owner and takes the ordered path."""
+
+    policy = "members.manage"
+    requires = ("auth", "organizations")
+    path = "/auth/members/remove"
+
+    async def handle(self, ctx: Context, user_id: KeyId) -> dict[str, Any]:
+        organization_id = require_organization(ctx)
+        if user_id_of(ctx.actor) == user_id:
+            raise InvalidInput(
+                "You cannot remove yourself from the organization",
+                details={"user_id": "You cannot remove yourself"},
+            )
+        scoped = await _scoped_membership(ctx, organization_id, user_id)
+        if scoped is None:
+            raise NotFound("Member not found")
+        membership_id, role = scoped
+        owners: list[int] | None = None
+        if role == "owner":  # lock the owners before the target, the order every owner removal takes
+            _check_may_remove_owner(ctx)
+            owners = await _lock_owners(ctx, organization_id)
+        membership = await _locked_membership(ctx, organization_id, user_id, membership_id)
+        if membership is None:
+            raise NotFound("Member not found")
+        if membership.role == "owner":
+            _check_may_remove_owner(ctx)
+            if owners is None:  # made an owner since the first read; see "Lock order" above
+                raise Busy("The member changed while being removed; try again")
+            if len(owners) <= 1:
+                raise _refuse_last_owner()
+        await _delete_membership(ctx, membership)
+        if membership.role == "owner" and await _owners_left(ctx, organization_id) < 1:
+            raise _refuse_last_owner()
+        users = User.__table__
+        email = (await ctx.session.execute(select(users.c.email).where(users.c.id == user_id))).scalar_one()
+        await _cancel_invitations(ctx, organization_id, email, user_id)
+        if "mcp" in get_hooks().features:
+            await _delete_mcp_tokens(ctx, organization_id, user_id)
+        # The membership is gone and the audit entry records only `user_id`: the event keeps the role removed.
+        ctx.emit("member.removed", {"organization_id": organization_id, "user_id": user_id, "role": membership.role})
+        return {"ok": True, "user_id": user_id}
+
+
+__all__ = ["INVITATION_TTL", "AcceptInvitation", "InviteMember", "ListMembers", "RemoveMember"]

@@ -29,3 +29,41 @@ def test_an_unusable_url_names_the_scheme_and_the_fix_never_the_url(url: str, ex
     for part in expected:
         assert part in message, message
     assert SECRET not in message and "@h/db" not in message
+
+
+@pytest.mark.parametrize("backend", ["postgresql", "mysql", "mariadb", "mssql", "sqlite", "oracle"])
+def test_a_url_that_names_no_driver_is_refused_whatever_is_installed(
+    backend: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With psycopg (v3) installed, SQLAlchemy 2.1 resolves a bare `postgresql://` to psycopg's async
+    variant, so `create_async_engine` accepts it. Bast refuses a URL that names no driver before
+    SQLAlchemy picks one, so the outcome does not depend on what is installed: here
+    `create_async_engine` is replaced by one that fails the test if it is reached."""
+    import bast.database.engine as engine
+
+    def must_not_be_reached(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("a URL that names no driver reached create_async_engine")
+
+    monkeypatch.setattr(engine, "create_async_engine", must_not_be_reached)
+    url = "sqlite:///x.db" if backend == "sqlite" else f"{backend}://u:{SECRET}@h/db"
+    with pytest.raises(ConfigurationError) as refused:
+        engine.create_engine(url)
+    message = str(refused.value)
+    assert f"'{backend}' is synchronous" in message and f"{engine.ASYNC_SCHEMES[backend]}://" in message, message
+    assert SECRET not in message
+    assert refused.value.__context__ is None and refused.value.__cause__ is None  # no chained text to leak the URL
+
+
+def test_a_url_that_names_an_async_driver_reaches_sqlalchemy(monkeypatch: pytest.MonkeyPatch) -> None:
+    import bast.database.engine as engine
+
+    from sqlalchemy.engine import URL
+
+    reached: list[str] = []
+
+    def record(target: URL, **_options: object) -> None:
+        reached.append(target.drivername)
+
+    monkeypatch.setattr(engine, "create_async_engine", record)
+    engine.create_engine(f"postgresql+asyncpg://u:{SECRET}@h/db")
+    assert reached == ["postgresql+asyncpg"]

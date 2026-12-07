@@ -182,10 +182,10 @@ that no checkpoint records, so the retry does that chunk again: its rows are wri
 queued jobs are queued again. The other order would lose the chunk's queued jobs instead. So a chunk
 is **at least once**, like the job.
 
-**Resume.** On its first batch the loop takes the status the worker stored as the run began and skips `checkpoint` rows: it slices
-a sequence, and advances any other iterable or async iterable. The checkpoint survives a retry, and
-`panther jobs:retry` of a parked job keeps it. The public status does not show `checkpoint` (`done` has
-the same number). Nothing checks that the rows are the same as last time: that is the job's promise.
+**Resume.** On its first batch the loop takes the status the worker stored as the run began and
+skips `checkpoint` rows: it slices a sequence, and advances any other iterable or async iterable. The
+checkpoint survives a retry, and `panther jobs:retry` of a parked job keeps it. The public status does
+not show `checkpoint` (`done` has the same number). Nothing checks that the rows are the same as last time: that is the job's promise.
 
 **A lost delivery.** If the fenced status write is refused, another worker holds the job now (this one
 ran past its deadline). The loop raises `DeliveryLost` instead of committing more chunks alongside the

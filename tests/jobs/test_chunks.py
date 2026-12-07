@@ -429,6 +429,21 @@ async def test_a_read_only_job_can_loop_in_chunks(build: Build) -> None:
     assert await audit_entries(via="job") == []  # a read-only action's success is not audited, chunked or not
 
 
+async def test_progress_the_job_reports_and_the_checkpoint_both_survive(build: Build) -> None:
+    # Progress writes (one from a task racing each chunk's commit) and chunk writes go through the
+    # same running status: neither drops what the other stored, and the worker settles from it.
+    await build()
+    job_id = await shop().ChunkedProgress.dispatch()
+    envelope = await envelope_of(job_id)
+
+    assert await run_pending() == 1
+
+    status = await status_of(job_id)
+    assert (status.state, status.checkpoint) == ("succeeded", 5)
+    assert (status.done, status.total, status.note) == (7, 10, "finished")
+    assert status.checkpoint_seal == seal_checkpoint(envelope, 5)
+
+
 async def test_a_time_limit_hit_mid_chunk_resumes_from_the_checkpoint(build: Build, clock: Clock) -> None:
     await build()
     shop().controls.sleep_at_row = 3

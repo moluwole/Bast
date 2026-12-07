@@ -292,6 +292,22 @@ class ChunkedReader(Job):
             runs.append(Run("chunked_reader", ctx.actor, ctx.organization_id, ctx.via, {"batch": batch, "users": len(users)}))
 
 
+class ChunkedProgress(Job):
+    """Loop over rows 1..5 in batches of 2 while reporting progress of its own: before the loop, in a
+    task it starts in each batch (racing that batch's commit), and after the loop."""
+
+    policy = "jobs.anyone"
+    mutates = False
+
+    async def handle(self, ctx: Context) -> None:
+        await ctx.progress(0, 10, "starting")
+        tasks: list[asyncio.Task[None]] = []
+        async for batch in ctx.chunks([1, 2, 3, 4, 5], size=2):
+            tasks.append(asyncio.create_task(ctx.progress(batch[-1], 10, f"batch {batch[0]}")))
+        await asyncio.gather(*tasks)
+        await ctx.progress(7, 10, "finished")
+
+
 class ChunksInAnotherContext(Job):
     """Save rows 1..5 while a context the job opened is current: around the whole loop (`where`
     "around"), or only while asking for the second batch ("between")."""

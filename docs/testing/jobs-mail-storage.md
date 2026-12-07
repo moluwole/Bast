@@ -55,6 +55,11 @@ What `run_all` does and does not do:
   `raise_failures=False` to read the outcome from the job's status yourself.
 - A queued payload is shown in a failure, except a mail job's. `assert_queued` with a payload subset on
   `mail.send` raises `ValueError`: assert on what was sent with `MailFake` instead.
+- **A job with secret inputs** ([secret inputs](../features/jobs.md#secret-inputs)) is stored with
+  `"[redacted]"` in place of each secret, and that is what `queued()` returns and a failure shows.
+  `assert_queued` matches on the inputs the job will run with instead, so
+  `assert_queued(SetApiToken, token="tok-123")` matches the real value, as JSON (a `SecretStr` as its
+  text). This needs the test app's `APP_KEY`, which opens them.
 - The job runs through the same pipeline as any action: its policy applies, it is audited, and it runs as
   the actor that queued it, in the organization it was queued in. Outside any context, a dispatch runs as
   the system actor `dispatch` in no organization.

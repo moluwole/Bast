@@ -9,6 +9,7 @@ import asyncio
 from collections.abc import Sequence
 
 from bast.jobs import actions as actions  # registers `job_status` and its policies
+from bast.jobs.chunks import DeliveryLost
 from bast.jobs.cron import daily, every_minutes, hourly, monthly, weekly
 from bast.jobs.job import Job
 from bast.jobs.runner import run_one
@@ -17,6 +18,7 @@ from bast.jobs.schedule import Schedule
 from bast.jobs.worker import MAX_CONSECUTIVE_FAILURES, QueueUnavailable, error_delay, reserve
 
 __all__ = [
+    "DeliveryLost",
     "Job",
     "QueueUnavailable",
     "Schedule",

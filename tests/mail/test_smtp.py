@@ -498,14 +498,15 @@ def test_build_mime_writes_quoted_parameters_back_quoted() -> None:
 async def test_smtp_a_header_the_email_package_refuses_to_write_is_permanent(
     server: FakeServer, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from email.errors import HeaderWriteError
+    from email.errors import MessageError  # HeaderWriteError (3.12.5+) is one; 3.12.3 has no such class
 
     def refuse(*args: Any, **kwargs: Any) -> Any:
-        raise HeaderWriteError("folded header contains newline")
+        raise MessageError("folded header contains newline")
 
     monkeypatch.setattr(SmtpTransport, "_send", refuse)
-    with pytest.raises(PermanentMailError, match="refuses"):
+    with pytest.raises(PermanentMailError, match="refuses") as info:
         await SmtpTransport(host="mail").send(Message(to=("a@example.com",), subject="Hi", text="x"), sender="s@example.com")
+    assert info.value.__context__ is None and info.value.__cause__ is None
 
 
 def test_build_mime_never_writes_a_name_parameter_of_its_own() -> None:

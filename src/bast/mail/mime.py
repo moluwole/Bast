@@ -18,10 +18,13 @@ def check_attachments(message: Message) -> None:
     """Every transport's last check before a request: an attachment changed after `Attachment` checked
     it (its filename or content type would reach a part header) is a `PermanentMailError`."""
     for attachment in message.attachments:
+        problem: str | None = None
         try:
             check_attachment(attachment.filename, attachment.content_type)
         except ValueError as error:
-            raise PermanentMailError(f"The message has an unsafe attachment: {error}") from None
+            problem = str(error)
+        if problem is not None:  # raised outside the `except`, so the exception has no __context__
+            raise PermanentMailError(f"The message has an unsafe attachment: {problem}")
 
 
 def build_mime(message: Message, *, sender: str) -> EmailMessage:
@@ -37,7 +40,9 @@ def build_mime(message: Message, *, sender: str) -> EmailMessage:
     try:
         return _build(message, sender=sender)
     except ValueError as error:
-        raise PermanentMailError(f"The message could not be built as MIME ({type(error).__name__})") from None
+        kind = type(error).__name__
+    # raised outside the `except`, so the exception has no __context__ (it may quote the message)
+    raise PermanentMailError(f"The message could not be built as MIME ({kind})")
 
 
 def serialize(mime: EmailMessage, *, linesep: str = "\r\n") -> bytes:
@@ -47,7 +52,9 @@ def serialize(mime: EmailMessage, *, linesep: str = "\r\n") -> bytes:
     try:
         return mime.as_bytes(policy=mime.policy.clone(linesep=linesep))
     except MessageError:
-        raise PermanentMailError("The message could not be written as MIME (a header the email package refuses)") from None
+        pass
+    # raised outside the `except`, so the exception has no __context__ (it quotes the refused header)
+    raise PermanentMailError("The message could not be written as MIME (a header the email package refuses)")
 
 
 def _set(mime: EmailMessage, name: str, value: str) -> None:

@@ -11,6 +11,9 @@
 
 Anything else is a `TypeError`: a result the framework does not know how to show is a bug, never
 something to guess at (`repr` could leak internals).
+
+`to_python` is the same conversion for a page template (`bast.views`): the same fields leave (a model's output
+model, so never a hidden field), but `Decimal`, `datetime` and `date` stay as they are, for a template to format.
 """
 
 from datetime import UTC, date, datetime
@@ -55,6 +58,39 @@ def to_jsonable(value: object) -> Any:
         return out
     if isinstance(value, list | tuple):
         return [to_jsonable(item) for item in cast(list[object] | tuple[object, ...], value)]
+    raise TypeError(f"Cannot serialize a value of type {type(value).__name__}")
+
+
+def to_python(value: object) -> Any:
+    """`value` as `to_jsonable` gives it, except that `Decimal`, `datetime` and `date` values are kept (a model
+    dumped in python mode): what a page's `run` hands its template. `TypeError` for anything `to_jsonable` refuses."""
+    if value is None or isinstance(value, bool | int | float | str | Decimal | date):
+        return value
+    if is_model_instance(value):
+        return type(value).output_model().model_validate(value).model_dump(mode="python")
+    page_type = page_class()
+    if page_type is not None and isinstance(value, page_type):
+        page = cast("Page[Model]", value)
+        if not page.items:
+            return {"items": [], "next_cursor": page.next_cursor}
+        model = _one_model(page.items)
+        if model is None:
+            items = [to_python(item) for item in page.items]
+        else:
+            adapter = model.output_list_adapter()
+            items = adapter.dump_python(adapter.validate_python(page.items, from_attributes=True), mode="python")
+        return {"items": items, "next_cursor": page.next_cursor}
+    if isinstance(value, BaseModel):
+        return value.model_dump(mode="python")
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for key, item in cast(dict[object, object], value).items():
+            if not isinstance(key, str):
+                raise TypeError(f"Cannot serialize a dict key of type {type(key).__name__}")
+            out[key] = to_python(item)
+        return out
+    if isinstance(value, list | tuple):
+        return [to_python(item) for item in cast(list[object] | tuple[object, ...], value)]
     raise TypeError(f"Cannot serialize a value of type {type(value).__name__}")
 
 

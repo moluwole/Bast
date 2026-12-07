@@ -179,12 +179,16 @@ class SesTransport:
 
     async def send(self, message: Message, *, sender: str) -> Sent:
         check_attachments(message)
+        mime_message: Message | None = None
+        kind = ""
         try:
             mime_message = dataclasses.replace(
                 message, to=_wire(message.to), cc=_wire(message.cc), reply_to=_wire(message.reply_to)
             )
         except ValueError as error:  # a field changed after `Message` checked it
-            raise PermanentMailError(f"The message could not be built as MIME ({type(error).__name__})") from None
+            kind = type(error).__name__
+        if mime_message is None:  # raised outside the `except`, so the exception has no __context__ (it may quote the message)
+            raise PermanentMailError(f"The message could not be built as MIME ({kind})")
         raw = build_mime(mime_message, sender=_ascii_address(sender, keep_name=True))
         destination: dict[str, list[str]] = {"ToAddresses": [_address(a) for a in message.to]}
         if message.cc:

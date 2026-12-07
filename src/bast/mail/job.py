@@ -59,10 +59,14 @@ class SendMail(Job):
         if envelope is None:  # fail closed: without its envelope neither the age nor the key can be applied
             raise ConfigurationError("mail.send runs only as a queued job, run by a worker")
         _check_age(envelope.enqueued_at)
+        parsed: Message | None = None
+        problem = ""
         try:
             parsed = Message.from_json(unseal(message))
         except ValueError as error:  # names the problem, never the ciphertext or a field's value
-            raise InvalidInput(f"The queued message is malformed: {error}") from None
+            problem = str(error)
+        if parsed is None:  # raised outside the `except`, so the exception has no __context__ (the message)
+            raise InvalidInput(f"The queued message is malformed: {problem}")
         # One key per job, the same on every retry (and on a replay of the same envelope).
         with using_idempotency_key(f"bast-mail-{envelope.job_id}"):
             await deliver(parsed, mailer)

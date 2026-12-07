@@ -36,6 +36,104 @@ the [quickstart](docs/quickstart.md) shows.
   characters, or holds an encoded word (`=?`) in a parameter value, is now refused as `InvalidInput`. A
   `name` or `filename*` parameter is dropped: the attachment's filename is the only name it carries.
 
+### Chunked commits in jobs add an audit column and a session provider method
+
+**Likelihood of impact: high for an app with `audit` on, low otherwise.** Jobs can now commit their work
+a chunk at a time with `ctx.chunks`, and a retry resumes after the last chunk that committed. See
+[Chunked commits](docs/features/jobs.md#chunked-commits). Two things change for existing apps:
+
+- **A new nullable column, `bast_audit_entries.chunks`**, with `audit` on. It holds the number of
+  chunks a job attempt committed; it is empty for existing rows, for jobs that never use `ctx.chunks`
+  and for every other action. With `audit` on, **until the `chunks` column is migrated, every audited
+  request returns a 500** (requests refused for invalid input still get 422), because the new code
+  writes the column, as `NULL`, on every audit entry, and a refused call is audited too. That includes
+  sign-in and token refresh, so nobody can sign in, and every job attempt. An audited call's own data
+  change is committed before the audit write fails, so the 500 does not mean the change was rolled
+  back. Generate and apply a migration as for any model change, with the new Bast installed and your
+  `features` as they will run:
+
+  ```sh
+  panther migration:create -m "audit chunks"
+  panther migration:run
+  ```
+
+  Read the generated file before you commit it (it should add only this column), and apply it on each
+  deploy before the new version starts serving, as the [deploying guide](docs/deploying.md#migrations)
+  describes.
+- **`SessionProvider` has a new method, `commit(ctx)`**, which commits a context's transaction mid-way.
+  Bast's own `database` feature provides it. A session provider of your own (`bast.hooks` is internal,
+  see [extension points](docs/architecture/extension-points.md#internal-may-change)) must add it, or a
+  job's chunked loop fails when it commits its first chunk. **If you do not install your own session
+  provider, there is nothing to do.**
+
+### Secret job inputs are sealed in the queue
+
+**Likelihood of impact: medium if a job takes a hidden field or a `SecretStr`, none otherwise.** A job's
+secret inputs (a hidden field of its models, or a `SecretStr`, `SecretBytes` or `Secret[...]`, wherever
+it is passed) used to sit in clear in the queue, in Redis. They are now encrypted into a signed
+`sealed` field of the job, and `inputs` holds `"[redacted]"` in their place. A job with no secret is
+stored exactly as before. See [secret inputs](docs/features/jobs.md#secret-inputs).
+
+- **A `SecretStr` job input now reaches `handle` as its real value.** Before, it arrived as
+  `"**********"`. That was a bug: if a job worked around it, remove the workaround.
+- **Queuing such a job needs `APP_KEY`.** Without a usable one it raises `ConfigurationError` and
+  nothing is queued. Without one, a schedule entry with secret inputs is refused at start-up.
+- **A plain `str` is still stored in clear.** Type a secret parameter as `SecretStr`.
+- **A secret input below a serializer of your own is refused.** A `SecretStr`, `SecretBytes` or
+  `Secret[...]` job input, or a model with a hidden field, under a `field_serializer`,
+  `PlainSerializer`, `WrapSerializer` or `model_serializer` could be stored in clear, so `dispatch`
+  refuses the job with `InvalidInput` naming the field. Remove the serializer from the job's input
+  type and reveal the secret in `handle`.
+- **Some untyped inputs are refused too.** In an `Any` or `dict[str, Any]` input, `dispatch` refuses
+  (`InvalidInput`: "a secret input in this shape cannot be queued") a secret or a hidden-field model
+  below a serializer of your own, a generator, and an enum member whose value is or holds a model or
+  a secret. Pass a list, dict or tuple, or type the field.
+- **An optional secret left out needs nothing.** A secret whose value is `None` is not encrypted, and
+  needs no `APP_KEY`.
+- **`JobsFake.queued()` shows `"[redacted]"` for a secret input.** A test that read a hidden field's
+  value from `queued()` now sees the placeholder. `JobsFake.assert_queued` still matches on the real
+  value: it opens the sealed inputs with the test app's `APP_KEY`.
+- **Upgrade workers before, or together with, the processes that queue jobs.** An old worker does not
+  know the `sealed` field. It parks a job with sealed inputs as `EnvelopeRejected` and never runs it
+  with `"[redacted]"`. `panther jobs:retry` refuses a job parked as `EnvelopeRejected`. After the
+  upgrade, review it with `panther jobs:reseal JOB_ID`: the Redis driver keeps the envelope as it was
+  queued, so the command can read it, and it queues the job again once you confirm.
+- **Jobs already queued keep their inputs in clear.** A job queued before the upgrade is not sealed
+  afterwards: its inputs stay as they were until it runs. Let the queue drain, or delete and queue
+  those jobs again.
+- **Audit entries** now show `"[redacted]"` for a `SecretStr` input too.
+
+### GraphQL requests hold one database connection at a time
+
+**Likelihood of impact: low.** A GraphQL query's root fields used to run their database work in
+parallel, one connection each, so one query with 20 root fields could take every connection of the
+default 15-connection pool and leave other requests waiting. A new setting, `GRAPHQL_MAX_CONNECTIONS`
+(default `1`), bounds the connections one GraphQL request holds at once; root fields and relation loads
+past it wait their turn inside the request, and none is refused. Two things change:
+
+- **At the default, a query's root fields read one after another.** A query with many root fields takes
+  longer than before when the server is otherwise idle; under load, other requests keep their
+  connections. To get the old parallelism back for such queries, set `GRAPHQL_MAX_CONNECTIONS` higher,
+  but below `DATABASE_POOL_SIZE` + `DATABASE_MAX_OVERFLOW`, so one request cannot hold every connection.
+- **`GRAPHQL_MAX_CONNECTIONS` above `DATABASE_POOL_SIZE` + `DATABASE_MAX_OVERFLOW` is refused when
+  settings load.** Only a value you set yourself can be; the default always fits.
+
+### Audit redaction runs before every audit sink
+
+**Likelihood of impact: low.** Bast now redacts the inputs of an audit entry before the entry
+reaches any audit sink. A custom sink installed through `bast.hooks` now receives entries with
+secret-named keys and hidden fields already redacted. Before, only the database sink redacted by
+key name. In turn, `DatabaseAuditSink` no longer redacts by key name itself: it only cleans the
+inputs to JSON.
+
+Only an app that builds its own `AuditRecord` and hands it to a sink is affected, including
+through a fan-out sink that forwards to the database sink. Its inputs are now stored as given.
+**If you do not do that, there is nothing to do.**
+
+- Redact the inputs yourself, by key name and by hidden field, before you hand the record to a sink.
+
+See [Custom audit sinks](docs/features/audit.md#custom-audit-sinks).
+
 ### Every request body is capped at 1 MiB (`REQUEST_MAX_BYTES`)
 
 **Likelihood of impact: medium.** Before, only REST routes whose action takes an `Upload` and multipart
@@ -142,6 +240,18 @@ A page on an origin listed in `CORS_ALLOWED_ORIGINS` (as an exact origin or a pa
 - **To keep the old behaviour:** set `CSRF_PROTECTION=false`.
 
 See [Refuse cross-site requests (CSRF)](docs/how-to/csrf.md).
+
+### A schedule entry whose cron can never fire stops startup
+
+**Likelihood of impact: very low.** An entry in `config/schedule.py` whose cron names only days of the
+month that its months never have, such as `0 0 30 2 *` (February 30) or `0 0 31 4,6,9,11 *`, now stops
+the app with a `ConfigurationError` naming the entry. Before, the app started and the entry silently never
+queued anything (`panther scheduler` listed its next fire as `-`). A leap day (`0 0 29 2 *`) is still
+accepted, and so is a cron that restricts both the day of the month and the day of the week, since either
+one matching is enough. **If your app still starts after upgrading, there is nothing to do.**
+
+- If it now refuses to start, fix the entry's cron (for the last day of a month, use the 28th, or one
+  entry per month length), or remove the entry.
 
 ### An action input with an unresolvable forward reference stops startup
 

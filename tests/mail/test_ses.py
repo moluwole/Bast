@@ -698,14 +698,15 @@ async def test_ses_attachment_keeps_its_content_type_parameters() -> None:
 
 
 def test_serialize_turns_a_header_the_email_package_refuses_into_a_permanent_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    from email.errors import HeaderWriteError
+    from email.errors import MessageError  # HeaderWriteError (3.12.5+) is one; 3.12.3 has no such class
     from email.message import EmailMessage as Mime
 
     from bast.mail.mime import serialize
 
     def refuse(*args: Any, **kwargs: Any) -> bytes:
-        raise HeaderWriteError("folded header contains newline")
+        raise MessageError("folded header contains newline")
 
     monkeypatch.setattr(Mime, "as_bytes", refuse)
-    with pytest.raises(PermanentMailError, match="refuses"):
+    with pytest.raises(PermanentMailError, match="refuses") as info:
         serialize(Mime())
+    assert info.value.__context__ is None and info.value.__cause__ is None

@@ -135,6 +135,10 @@ bytes) by default**. Inputs are measured once, after validation, as compact JSON
 The message gives the sizes, never the inputs. Nothing is queued, and inside an action the action
 fails and rolls back like on any other error. Exactly at the cap is fine.
 
+A job with [secret inputs](#secret-inputs) is measured with its secrets revealed, as the job receives
+them. Its envelope holds the public copy and an encrypted copy of the full inputs, so it takes about
+twice the measured size or more in the queue.
+
 Pass an id instead of the data: save the rows (a record, or a file on a [storage](storage.md) disk)
 and give the job its id. To let one job take more (or less) without changing the setting for every
 job, set `payload_max_bytes` on that job:
@@ -253,6 +257,93 @@ Every refusal, an unknown id and an expired status all answer the same `not_foun
 {"code":"not_found","message":"Not found",...}}`), so nobody learns which ids exist. A finished
 status can be read for `JOB_STATUS_RETENTION` seconds.
 
+## Chunked commits
+
+A job runs in one transaction, like any action. For a long job that is a problem: an import that fails
+at row 19,000 of 20,000 rolls all of it back, and the retry starts again from row 1. `ctx.chunks`
+commits the job's work a chunk at a time instead, and a retry resumes after the last chunk that
+committed:
+
+```python title="actions.py"
+from bast import Context, Job
+
+from models import Customer, PendingCustomer  # PendingCustomer: your own model of uploaded rows
+
+
+class ImportPendingCustomers(Job):
+    """Create a customer for each pending row of an upload, committing every 500."""
+
+    policy = "customers.import"
+    timeout = 3600  # the whole attempt, every chunk of it
+
+    async def handle(self, ctx: Context, upload_id: int) -> None:
+        rows = await PendingCustomer.where(upload_id=upload_id).order_by("id").get()
+        async for batch in ctx.chunks(rows, size=500):
+            for row in batch:
+                await Customer(name=row.name, email=row.email).save()
+```
+
+`ctx.chunks(rows, size=500)` hands the job `rows` in lists of `size` (500 by default). `rows` can be a
+list or any other iterable, a generator, or an async iterable. When the loop asks for the next batch,
+or ends, the batch the job just handled is **committed as a chunk**, in this order:
+
+1. The job's transaction commits: everything the job wrote so far stays written if the job fails later.
+   Work done before the loop commits with the first chunk.
+2. The events the job emitted so far are dispatched, outside the job's context, exactly as after the
+   job's own commit. A job queued inside the chunk is queued now, not when the job ends, and a handler
+   that sends mail sends it now.
+3. The job's status records the chunk: `done` is the number of rows committed, and `total` is
+   `len(rows)` when `rows` has a size (a list does; a generator does not). Without a size, `total`
+   stays whatever the status already had, such as a total you reported with `ctx.progress` before the
+   loop, or `null`.
+
+An error in the loop body rolls back only the chunk not yet committed, and the job is retried as
+usual. The retry **resumes**: the loop skips the rows already committed, so the job must give the
+**same rows in the same order** on every attempt. A list (any sequence) resumes at once, by index,
+without copying it; a generator or an async iterable reads the skipped rows again to get past them.
+For a very large source, pass a sequence (a list of ids, say) or read it in keyset pages, rather than a
+generator over every row. Read them in a fixed order, as `order_by("id")` does above, and do not read rows that the job
+itself changes (such as "customers not yet imported"), or the retry skips the wrong ones.
+`panther jobs:retry` of a parked job resumes too.
+
+The loop writes `done` itself, and its `done` counts committed rows only, so you do not need
+`ctx.progress` inside it. If you call it there, that is your own report: it holds until the next chunk
+commits, it stays in the status after a failed attempt until the retry's first chunk commits, and its
+`total` and the loop's overwrite each other.
+
+**Sizing chunks.** Each chunk costs one database commit and two round trips to the queue (reading and
+writing the status), plus dispatching its events. Make a chunk at least about 100 ms of work, or a few
+hundred cheap rows; the default of 500 suits most imports.
+
+The checkpoint is kept in the job's status beside the queue, sealed with a key derived from `APP_KEY`.
+The seal covers the job's id and the time it was queued, both taken from its signed envelope, so it
+holds for that one job only: a checkpoint someone wrote to the queue without the key, or copied from
+another job or from an earlier job with the same id, is not used. The loop then starts from the first
+row and logs a warning with the job's name and id. Without `APP_KEY` the checkpoint is used as stored.
+
+Leaving the loop with `break` leaves the batch in hand to the job's own commit at the end: it is not
+counted as a chunk, and a retry does not skip it. The job's audit entry (one per attempt, as for any
+job) has the number of chunks committed in that attempt in its `chunks` column ([audit](audit.md#how-it-works)).
+
+What a chunk does not change:
+
+- **A chunk is at least once.** Events are dispatched before the checkpoint (where a retry resumes)
+  is written, so a worker that dies between a chunk's commit and its checkpoint does that chunk again
+  on the retry, and queues that chunk's jobs again. Write the loop body so a repeated chunk is safe, as
+  for any job.
+- **The time limit covers the whole attempt.** Set `timeout` long enough for every chunk: resuming is
+  for failures, not a way to split a job across time limits.
+- **One loop per attempt, in the job itself.** `ctx.chunks` works only in the running job's own
+  context, only while that context is the current one, and only once per attempt. Anywhere else it
+  raises `ConfigurationError`: called on a `bast.context()` the job opens itself (whatever its `via`),
+  and asked for a batch while such a context is open, around the loop or around one step of it, since
+  the rows saved there would not be the ones the loop commits.
+- **Another worker took the job.** If the job ran past its time limit plus `JOB_VISIBILITY_MARGIN`,
+  another worker may already hold it. The loop finds that out when it records a chunk, and raises
+  `bast.jobs.DeliveryLost` rather than race the other worker. The chunk it had committed stays
+  committed, the attempt is audited `failed` with the error `DeliveryLost`, and nothing else changes:
+  the other worker carries on with the job.
+
 ## Tests and scripts
 
 With `QUEUE_DRIVER=memory` the queue lives in the process that dispatches, and nothing runs until
@@ -283,6 +374,105 @@ app built; with `QUEUE_DRIVER=redis` it works too, but a worker is the usual way
 In a pytest suite, use `bast.testing`'s `JobsFake` instead: it runs every queue, the jobs those jobs
 queue too, and fails the test when a job ends failed or denied. See
 [Testing jobs, mail and storage](../testing/jobs-mail-storage.md#jobs).
+
+## Secret inputs
+
+A job can take a secret: a password to set, a token to pass on. Bast keeps it out of the queue in clear.
+
+A job input is a secret when it is:
+
+- a hidden field of the job's own models (`field(hidden=True)`, see [models](../models.md)), or
+- a `SecretStr`, `SecretBytes` or `Secret[...]` from `pydantic`, wherever it sits: a parameter or
+  field typed that way (directly, in a list or dict, or through a `type` alias), or a secret object
+  passed in an untyped place such as a `dict[str, Any]`.
+
+A plain `str` is stored in clear, whatever it is called. Type a secret parameter as `SecretStr`.
+A secret whose value is `None` (an optional secret left out) is no secret: nothing is redacted or
+encrypted, and no `APP_KEY` is needed for it.
+
+```python
+from bast import Context, Job
+from pydantic import SecretStr
+
+
+class SetApiToken(Job):
+    """Store a customer's API token."""
+
+    policy = "customers.update"  # your own policy: register one that fits your app
+
+    async def handle(self, ctx: Context, customer_id: int, token: SecretStr) -> None:
+        value = token.get_secret_value()  # the real token, not "**********"
+        ...
+```
+
+`handle` receives the real value. (Before this was fixed, a `SecretStr` input reached the job as
+`"**********"`.)
+
+What is stored:
+
+- `inputs` holds `"[redacted]"` in place of each secret, where it sits: a list of two `SecretStr`
+  shows as `["[redacted]", "[redacted]"]`, and a plain field never shows as `"[redacted]"` because a
+  secret elsewhere shares its name. A hidden field is redacted where its model sits, under whatever
+  dict key or list it is passed in. A plain field that shares a hidden field's name (a `pin` in
+  another model, or a key of a `dict[str, str]`) is stored as it is, with one exception: a job's own
+  parameter named like a hidden field of its resource or record model is redacted. A model's fields
+  passed as a plain dict in an untyped field (`Any`, `dict[str, Any]`) are not that model, so they are
+  stored as given: type the field with the model.
+- The full inputs are encrypted with AES-256-GCM into the envelope's `sealed` field, with a key
+  derived from `APP_KEY`. The ciphertext is tied to the job's name and id, so it does not open in
+  another job. `sealed` is signed with the rest of the envelope.
+- Only the worker runs a job with it. `panther jobs:reseal`, `key:reseal` and `key:status` open it too, to
+  check or re-encrypt it, and never print it.
+- A job with no secret is stored exactly as before, with no `sealed` field.
+
+Rules to know:
+
+- **`APP_KEY` is required.** Without a usable one, queuing a job with a secret input raises
+  `ConfigurationError` and nothing is queued. A schedule entry whose inputs carry a secret is
+  refused when the app starts.
+- **Some shapes cannot be queued.** `dispatch` refuses them with `InvalidInput`, for example a set
+  of secrets, a secret used as a dict key, or `SecretBytes` that are not UTF-8 text. A dict with
+  integer, `bool`, `datetime` or `bytes` keys works; one with tuple keys does not, because a tuple
+  key does not read back from JSON. A secret (a hidden field's value included) whose text is also
+  the value of a plain input is refused too: the stored copy would show it in clear.
+  In an untyped place, a container Bast cannot walk item by item (a generator, an enum member whose
+  value is or holds a model or a secret) is refused whatever it holds; pass a list, dict or tuple, or
+  type the field. A set or enum member of plain values (text, numbers, UTF-8 bytes, dates and
+  times, `Decimal`, `UUID`, `Path`, IP addresses) is not refused for that. A value JSON cannot hold
+  in an untyped place (a `PurePath` that is not a `Path`, bytes that are not UTF-8 text) is refused
+  (`InvalidInput`: "an input in this shape cannot be queued"). But in an untyped place beside a
+  secret, a set or an enum member is refused anyway, because it reads back from JSON as a list or its
+  value, not as itself; type the field (`set[str]`, `Colour`).
+- **A secret below a serializer of your own is refused.** A `SecretStr`, `SecretBytes` or
+  `Secret[...]`, or a model with a hidden field, under a `field_serializer`, a `PlainSerializer`, a
+  `WrapSerializer` or a `model_serializer` (on the field, or on a model or container around it) may
+  be dumped as plain text, reordered or renamed, where Bast can no longer tell where the secret
+  is. `dispatch` refuses such a job with `InvalidInput` naming the field, even when the serializer
+  only applies to JSON; so do the schedule check at start-up and `panther jobs:reseal`. Take the
+  secret in a field without one, and reveal it in `handle`. A secret or a hidden-field model passed
+  in an untyped place below such a serializer is refused too (`InvalidInput`: "a secret input in
+  this shape cannot be queued", without naming the field).
+- **If the worker cannot open the sealed inputs**, the job is parked `failed` with the error
+  `InvalidInput`, and never runs. This happens when the signature is valid but no configured key
+  opens the text, for example after the key that sealed it was dropped. Fix the key, then run
+  `panther jobs:retry`. Changing `sealed` in the queue breaks the signature instead: the job is
+  parked as `EnvelopeRejected`.
+- **Audit entries** show `"[redacted]"` for a secret input, `SecretStr` included
+  ([audit](audit.md)).
+- **Status** (REST and GraphQL), `panther jobs:failed` and the logs never show inputs.
+- **In tests**, `JobsFake.queued()` returns the stored envelopes, with `"[redacted]"` in place of
+  each secret. `JobsFake.assert_queued` matches on the inputs the job will run with, so you can
+  assert on a secret's real value, as JSON (a `SecretStr` as its text). See
+  [testing jobs](../testing/jobs-mail-storage.md).
+- **A secret passed in an untyped place** (a `SecretStr` in a `dict[str, Any]`) is protected at
+  rest, but once the worker opens it, it is plain text there. `panther jobs:reseal` cannot show that
+  such a job's inputs match its review, so it refuses it. Type secrets as `SecretStr` instead.
+- **Rotating `APP_KEY`.** `panther key:status` counts sealed inputs that need an old key, and
+  `panther key:reseal` encrypts them again with the current one. After a leak,
+  `panther jobs:reseal` asks once for the old key. See
+  [the commands](../cli/commands.md#jobsreseal).
+
+A secret that a job writes to its own logs, or that appears in a traceback, is not hidden by this.
 
 ## Signed jobs, and rotating `APP_KEY`
 
@@ -355,7 +545,9 @@ read), raise an error that is `NotRetryable`: `class Unreadable(Exception, NotRe
   worker runs it, and the actor is looked up again, so a deleted or deactivated user's jobs stop.
 - **`panther jobs:failed` and the status never show inputs**, only class names and counters. The job's
   inputs do sit in Redis (signed, not encrypted) while the job waits and, parked, until it is retried
-  or expires. Queued mail is the exception: it is encrypted ([mail](mail.md)).
+  or expires. The exceptions are a secret input, which is encrypted ([secret inputs](#secret-inputs)),
+  and queued mail ([mail](mail.md)). Type a secret parameter as `SecretStr`: a plain `str` is stored
+  in clear.
 - **Status ids are secrets-ish.** Without `auth` anyone holding the id may read a status; with `auth`
   only the queuer and an organization's owners and admins may.
 - **A job queued from a request with no organization runs unscoped** for [storage](storage.md#organization-scoping).
@@ -370,6 +562,10 @@ read), raise an error that is `NotRetryable`: `class Unreadable(Exception, NotRe
 - The status is kept for `JOB_STATUS_RETENTION` seconds after a job finishes.
 - After a leaked key is replaced, the jobs it signed park as `EnvelopeRejected` until you review each with `jobs:reseal`. A planned rotation parks nothing: see [Rotating `APP_KEY`](../deployment/configuration.md#rotating-app_key).
 - No job priorities, no unique jobs, no job chains or batches, no web dashboard.
+- [Chunked commits](#chunked-commits) are at least once, not exactly once: a worker that dies between
+  a chunk's commit and its checkpoint does that chunk again on the retry. A job has one chunked loop per
+  attempt, its rows must be the same, in the same order, on every attempt, and the time limit still
+  covers the whole attempt.
 
 ## Common errors
 
@@ -380,11 +576,22 @@ read), raise an error that is `NotRetryable`: `class Unreadable(Exception, NotRe
 | `ImportCustomers.handle cannot take delay: dispatch() uses those names` | class definition | rename the input |
 | `ConfigurationError: lookup_customer is read-only: it cannot queue import_customers, which mutates` | `dispatch` | the calling action is `mutates = False`; make it mutating or the job read-only |
 | `ConfigurationError: progress is only available inside a running job` | `ctx.progress` | call it only from a job's `handle` |
+| `ConfigurationError: chunks is only available inside a running job` (or `..., in the job's own context`) | `ctx.chunks` | call it only from a job's `handle`, in the job's own context, not inside a `bast.context()` it opens |
+| `ConfigurationError: chunks runs only while the job's own context is current: ...` | `ctx.chunks`, `anext` | a `bast.context()` the job opened is open around the loop; save the rows in the job's own context, outside it |
+| `ConfigurationError: a job runs one chunks loop per attempt: ...` | `ctx.chunks` | use one loop per job; split the work into two jobs if it needs two |
+| `ConfigurationError: chunks needs a size that is a positive whole number, not 0` | `ctx.chunks` | pass an `int` of 1 or more (not `True`, not `1.5`) |
+| `DeliveryLost` in the audit log | a chunked job | the worker ran past its time limit plus margin (blocking synchronous work, a hang, clock skew) and another worker took the job: find what blocked, and keep `timeout` above the real run time (see [where the time limit is enforced](../architecture/jobs.md#where-the-time-limit-is-enforced)) |
 | `InvalidInput`: "delay must be a finite number of seconds, 0 or more, not ..." | `dispatch` | pass a finite number, 0 or more |
 | `Could not reach Redis: ConnectionError (details withheld: they may contain the Redis URL)` | `panther worker` | start Redis, check `REDIS_URL` |
 | `Could not queue job NAME (id ID) on queue 'default': ConnectionError` (log) | a committed action | Redis was down; the job is lost, queue it again |
 | `QueueUnavailable` | `run_pending` | the queue kept failing |
 | a parked job with `EnvelopeRejected` | `panther jobs:failed` | `APP_KEY` changed, or the job was written without the key; review it with `panther jobs:reseal` |
+| `ConfigurationError: NAME takes a secret input: set APP_KEY (panther generate:key) to queue it encrypted` | `dispatch`, start-up (schedule) | set `APP_KEY`; see [secret inputs](#secret-inputs) |
+| `InvalidInput`: "NAME: a secret input in this shape cannot be queued" | `dispatch` | a set of secrets, a secret as a dict key, `SecretBytes` that are not UTF-8 text, a generator or an enum member whose value is or holds a model or secret in an untyped place, or a set or enum member in an untyped place beside a secret, or a secret or hidden-field model in an untyped place below a serializer of your own; change the shape |
+| `InvalidInput`: "NAME: an input in this shape cannot be queued" | `dispatch` | a value JSON cannot hold, in an untyped place: a `PurePath` that is not a `Path`, bytes that are not UTF-8 text; pass a `Path` or text, or type the field |
+| `InvalidInput`: "NAME: the secret input 'FIELD' has a serializer of its own, which could store it in clear, so it cannot be queued" | `dispatch`, start-up (schedule) | a secret or a model with a hidden field below a serializer of your own; remove the serializer from the job's input type, reveal the secret in `handle` |
+| `InvalidInput`: "NAME: a secret input has the same value as a plain input, so it cannot be queued" | `dispatch` | a secret (or a hidden field's value) is also passed as a plain value; do not repeat it |
+| a parked job with `InvalidInput` and sealed inputs | `panther jobs:failed` | no configured key opens its sealed inputs; fix `APP_KEY`, then `panther jobs:retry` |
 | a parked job with `AttemptsExhausted` | `panther jobs:failed` | a worker died or hung on it too often; fix the cause, `jobs:retry` |
 | `No parked job with that id` | `panther jobs:retry` | the id is not parked |
 | `Job ID is parked, but its entry is not a job envelope: it cannot be retried ...` | `panther jobs:retry` | the stored entry is unreadable; there is no job to run |

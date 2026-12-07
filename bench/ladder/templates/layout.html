@@ -1,0 +1,13 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>{% block title %}Shop{% endblock %}</title>
+</head>
+<body>
+<header><p>Signed in as <strong class="user">{{ current_user.name }}</strong></p></header>
+<main>
+{% block content %}{% endblock %}
+</main>
+</body>
+</html>

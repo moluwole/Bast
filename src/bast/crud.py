@@ -105,6 +105,7 @@ def _declare(model: type[Model], op: CrudOp) -> type[Action]:
         "policy": f"{model.__bast__.plural}.{op}",
         "mutates": op in ("create", "update", "delete"),
         "tool": op in model.__bast__.tools,
+        "cached": model.__bast__.cached.get(op),
         "name": _action_name(model, op),
         "crud_op": op,
         "resource": model,

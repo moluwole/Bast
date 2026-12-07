@@ -76,6 +76,7 @@ An entry has these columns:
 | `outcome` | `succeeded`, `denied` or `failed` |
 | `error` | the exception's class name on `failed` and `denied` (never its message; cut at 200 characters) |
 | `credential` | the name of the [personal MCP token](mcp-tokens.md) a call came through; empty (`NULL`) for every other call |
+| `chunks` | for a job attempt that ran a [chunked loop](jobs.md#chunked-commits) (`ctx.chunks`), the number of chunks it committed (`0` if it committed none); empty (`NULL`) for a job that never started one and for every other action |
 | `created_at`, `updated_at` | when |
 
 What gets an entry:
@@ -94,7 +95,10 @@ What gets an entry:
 
   A read-only action that tries to write is refused and audited as `failed` even without `audit_reads`.
 - **Jobs:** every attempt writes an entry, `via` `job`, whose actor is whoever queued it (or the system
-  actor of a [scheduled](scheduling.md) entry).
+  actor of a [scheduled](scheduling.md) entry). An attempt of a job that commits
+  [in chunks](jobs.md#chunked-commits) is still one entry, written when the attempt ends, with the
+  chunks it committed in `chunks`. Its outcome is that of the attempt: a `failed` entry can sit beside
+  rows that its committed chunks wrote and that stay written.
 - **`bast.context(...)` blocks** (scripts, seeds, event handlers) write one entry, named by the block's
   `label`, if anything was written inside; a block that only reads records nothing.
 - **Personal MCP tokens:** a call made with one stores the token's name in `credential`, so you can tell
@@ -111,10 +115,13 @@ is never swallowed, so an action does not quietly go unrecorded.
 
 ### Redacted from the stored inputs
 
-The value becomes `"[redacted]"`; the key stays:
+Bast redacts the inputs before the entry reaches any audit sink, not inside the database sink, so
+the rules below apply to every entry whichever sink receives it. The value becomes `"[redacted]"`;
+the key stays:
 
-- any key whose name contains password, passwd, secret, token, authorization, api key
-  (`api_key`, `api-key`, `apikey`), credential, cookie, private key or session, in any case;
+- any key whose name contains password, passwd, secret, token, authorization, `api_key`
+  (`api-key`, `apikey`), credential, cookie, `private_key` (`private-key`, `privatekey`) or
+  session, in any case;
 - every `field(hidden=True)` of the action's models (its resource, its record parameters, and any
   model whose `input_model()`, or a subclass of it, it takes), whatever the field is called: as an
   argument, inside a model input, or nested in a list, dict, type alias, TypedDict or dataclass.
@@ -123,11 +130,29 @@ The value becomes `"[redacted]"`; the key stays:
   to accept the value, not for redaction.
   Hidden fields are found from the declared parameter types, so a model validated only inside a
   custom validator is not covered.
+- every action input typed `SecretStr`, `SecretBytes` or `Secret[...]` (a `type` alias of one
+  included), found the same way and redacted by name at any depth. A job's entries also redact a
+  secret object passed in an untyped place (a `SecretStr` in a `dict[str, Any]`): the worker records
+  the job's stored copy, redacted where each secret sat when it was queued.
 
 The real `register` entry above stored
 `{"email": "ada@example.com", "password": "[redacted]", "name": "Ada", "organization_name": "Acme"}`.
 
 Secrets written inside free-text values are not redacted.
+
+### Custom audit sinks
+
+The `audit` feature installs a sink that writes to `bast_audit_entries`. You can replace it, or add
+your own, through `bast.hooks`: an `AuditSink` is an object with `async record(entry: AuditRecord)`,
+set as `Hooks.audit`. Bast redacts the entry's `inputs` (both kinds above) before it calls the sink,
+so a custom sink never receives a hidden field or a secret-named key in clear. The database sink
+then only converts the inputs to JSON; it does not redact a second time. The sink gets a redacted
+copy built from plain dicts and lists: a tuple arrives as a list, a mapping subclass as a dict, and
+a structure that contains itself shows as `"[circular]"`.
+
+This holds for every entry Bast builds. If your own code builds an `AuditRecord` and hands it to a
+sink, Bast is not in that path: redact the inputs yourself, by key name and by hidden field, before
+you hand the record to the sink.
 
 ## Advanced use
 
@@ -143,9 +168,10 @@ Secrets written inside free-text values are not redacted.
 
 - **The log holds personal data:** actor ids, record ids and the inputs of every write. Restrict who
   can read the table, and decide how long to keep it.
-- **Redaction is by key name.** A secret passed under an ordinary key (`note`, `body`) or inside a
-  free-text string is stored as written. Name secret fields `password`, `token` and so on, or mark
-  them `field(hidden=True)`: that is redacted whether or not the field is read-only.
+- **Redaction is by key name, and happens before any sink.** A secret passed under an ordinary key
+  (`note`, `body`) or inside a free-text string is stored as written. Name secret fields
+  `password`, `token` and so on, or mark them `field(hidden=True)`: that is redacted whether or not
+  the field is read-only.
 - **Errors are class names only.** The `error` column never holds an exception's text, since a message
   can carry anything the action saw.
 - **Entries are not signed or write-once.** Anyone with write access to the database can change them.
@@ -168,6 +194,7 @@ Secrets written inside free-text values are not redacted.
 |---|---|---|
 | `'audit' needs 'database': add it to features in config/app.py` | `audit` is on without `database` | add `database` |
 | An action fails with the audit write's own error | the database refused the entry (table missing, connection lost) | run `panther migration:create` and `migration:run` after turning `audit` on |
+| Every audited request is a `500` after an upgrade; the database says `bast_audit_entries` has no column `chunks` (or `credential`) | the table predates the column, and every entry writes it | run `panther migration:create` and `migration:run` ([`UPGRADE.md`](https://github.com/moluwole/Bast/blob/main/UPGRADE.md)) |
 | `ValueError: Audit error must be an exception class name, not exception text` | code calling `bast.audit.record` (internal) passed text as `error` | pass the class name; you should not need to call it |
 | Entries missing for a read | the action is `mutates = False` | set `audit_reads = True` on it |
 

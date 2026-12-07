@@ -129,6 +129,7 @@ features = ["database", "auth", "organizations", "audit", "jobs", "mail", "stora
 | `jobs` | background jobs: queue an action, run it in a worker, read its progress, run it on a schedule | `QUEUE_DRIVER=redis` (the default) needs `REDIS_URL` and `Bast[jobs]`; `memory` needs nothing |
 | `mail` | outgoing mail through named mailers (console, SMTP, Mailgun, Resend, SES, failover, or your own transport), retried as jobs on the `mail` queue | nothing for the console mailer; a from address and the mailer's credentials to deliver (`MAIL_MAILER`, `MAIL_FROM_ADDRESS`) |
 | `storage` | files on named disks (local, or S3, DigitalOcean Spaces, R2, MinIO) with expiring download and upload links, kept apart per organization | `APP_KEY` (32+ bytes) for the local disk; `Bast[s3]` for S3-compatible disks |
+| `notifications` | tell users that something happened, by mail and in an in-app list their client polls | `database`, `auth`; a notification that sends mail needs `mail` |
 | `mcp` | the actions you mark as tools, served to AI clients at `/mcp` under the caller's own rights | `Bast[mcp]` |
 | `rate_limits` | limits on how often an action may be called, refused with a 429; login and registration are limited out of the box | `RATE_LIMIT_STORE=redis` (the default) needs `REDIS_URL` and `Bast[rate-limits]`; `memory` needs nothing |
 

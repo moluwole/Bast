@@ -254,6 +254,17 @@ def test_compose_rate_limits_alone_adds_redis_without_worker() -> None:
     assert "QUEUE_DRIVER" not in environment
 
 
+def test_compose_cache_alone_adds_redis_without_worker() -> None:
+    # CACHE_STORE's default is redis: a stack with the cache feature gets the server and its address.
+    services = _services("cache")
+    assert set(services) == {"app", "redis"}
+    environment = services["app"]["environment"]
+    assert environment["CACHE_STORE"] == "redis"
+    assert "@redis:6379" in environment["REDIS_URL"]
+    assert "QUEUE_DRIVER" not in environment
+    assert services["app"]["depends_on"]["redis"]["condition"] == "service_healthy"
+
+
 def test_compose_storage_without_config() -> None:
     assert SEAWEEDFS is not None
     compose = _compose("storage")
@@ -356,6 +367,7 @@ def test_required_extras() -> None:
     features = ("database", "auth", "jobs", "storage", "observability", "mcp", "rate_limits")
     assert required_extras(features, "postgres") == {"postgres", "auth", "jobs", "s3", "otel", "mcp", "rate-limits"}
     assert required_extras(features, "mysql") == {"mysql", "auth", "jobs", "s3", "otel", "mcp", "rate-limits"}
+    assert required_extras(("cache",), "postgres") == {"cache"}  # the redis client its default store needs
     assert required_extras((), "postgres") == set()
     assert required_extras(("mail", "audit"), "postgres") == set()  # audit only with database, which it needs
 

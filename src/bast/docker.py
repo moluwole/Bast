@@ -5,7 +5,7 @@ returns each file's text. The templates are in `bast/templates/docker/`; every i
 digest (`scripts/docker-digests` refreshes them).
 
 The Compose stack is for local development: the `app` service, a one-shot `migrate` and a `db`
-(Postgres or MySQL) with `database`, `redis` with `jobs` or `rate_limits`, a `worker` with `jobs` (and a
+(Postgres or MySQL) with `database`, `redis` with `jobs`, `rate_limits` or `cache`, a `worker` with `jobs` (and a
 `scheduler` when `config/schedule.py` has entries), and an `s3` server (SeaweedFS) with a one-shot
 `s3-bucket` with `storage`.
 
@@ -53,17 +53,18 @@ _FEATURE_EXTRAS = {
     "observability": "otel",
     "mcp": "mcp",
     "rate_limits": "rate-limits",
+    "cache": "cache",
 }
 # What `Bast[all]` and the extras that include others bring, directly or not (pyproject.toml's
 # optional-dependencies; tests/test_docker_render.py checks the two agree).
 _INCLUDED_EXTRAS = {
     "dev": {
-        "all", "bench", "docs", "testing", "postgres", "sqlite", "mysql", "auth", "jobs", "rate-limits", "mailgun",
-        "resend", "ses", "storage", "s3", "otel", "mcp", "database",
+        "all", "bench", "docs", "testing", "postgres", "sqlite", "mysql", "auth", "jobs", "rate-limits", "cache",
+        "mailgun", "resend", "ses", "storage", "s3", "otel", "mcp", "database",
     },
     "all": {
-        "postgres", "sqlite", "mysql", "auth", "jobs", "rate-limits", "mailgun", "resend", "ses", "storage", "s3",
-        "otel", "mcp", "database",
+        "postgres", "sqlite", "mysql", "auth", "jobs", "rate-limits", "cache", "mailgun", "resend", "ses", "storage",
+        "s3", "otel", "mcp", "database",
     },
     "s3": {"storage"},
     "auth": {"database"},
@@ -119,6 +120,8 @@ def _environment(
         environment["QUEUE_DRIVER"] = "redis"
     if "rate_limits" in features:
         environment["RATE_LIMIT_STORE"] = "redis"
+    if "cache" in features:
+        environment["CACHE_STORE"] = "redis"
     if redis:
         environment["REDIS_URL"] = _REDIS_URL
     if "storage" in features:
@@ -152,7 +155,7 @@ def _compose(
 ) -> str:
     has_database = "database" in features
     jobs = "jobs" in features
-    redis = jobs or "rate_limits" in features
+    redis = jobs or "rate_limits" in features or "cache" in features
     storage = "storage" in features
 
     # What a service running the app's image waits for.

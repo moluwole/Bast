@@ -71,10 +71,10 @@ async def enqueue_delivery(delivery: Delivery) -> None:
     job = delivery.handler.job
     name, job_id = delivery.handler.job_name, new_job_id()
     try:
-        spec, _, encoded = _prepare(job, {"payload": delivery.payload})
+        spec, _, full, public = _prepare(job, {"payload": delivery.payload})
         ref = delivery.ref
         check_organizations_enabled(ref)
-        await runtime().enqueue(_envelope(job, spec.name, encoded, ref, 0, job_id=job_id))
+        await runtime().enqueue(_envelope(job, spec, full, public, ref, 0, job_id=job_id))
     except Exception as exc:
         logger.error(
             "Could not queue event handler job %s (id %s) on queue %r: %s",

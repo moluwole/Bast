@@ -8,10 +8,12 @@ from dataclasses import replace
 from typing import Any
 
 import pytest
+from pydantic import SecretStr
 
 from bast._context import Actor, Context, context, system
 from bast.auth import User
 from bast.errors import ConfigurationError
+from bast.hooks import get_hooks
 from bast.jobs import DeliveryLost, run_pending
 from bast.jobs.drivers.memory import MemoryDriver
 from bast.jobs.chunks import seal_checkpoint
@@ -444,6 +446,28 @@ async def test_progress_the_job_reports_and_the_checkpoint_both_survive(build: B
     assert status.checkpoint_seal == seal_checkpoint(envelope, 5)
 
 
+@both_drivers
+async def test_a_job_with_sealed_inputs_resumes_from_its_checkpoint(build: Build, clock: Clock) -> None:
+    # Sealed (secret) inputs and the sealed checkpoint side by side: the retry opens the inputs again
+    # and resumes after the committed chunk.
+    await build()
+    shop().controls.fail_at_row = 4
+    job_id = await shop().ChunkedImport.dispatch(count=5, size=2, token=SecretStr("s3cret"))
+    envelope = await envelope_of(job_id)
+    assert envelope.sealed is not None and envelope.inputs["token"] == "[redacted]"
+    assert await run_pending() == 1
+    clock.advance(5)
+
+    assert await run_pending() == 1
+
+    assert await stored_rows() == [1, 2, 3, 4, 5]
+    assert batches() == [[1, 2], [3, 4], [3, 4], [5]]
+    assert {run.inputs["token"] for run in shop().runs if run.job == "chunked_import"} == {"s3cret"}
+    status = await status_of(job_id)
+    assert (status.state, status.attempts, status.checkpoint) == ("succeeded", 2, 5)
+    assert status.checkpoint_seal == seal_checkpoint(envelope, 5)
+
+
 async def test_a_time_limit_hit_mid_chunk_resumes_from_the_checkpoint(build: Build, clock: Clock) -> None:
     await build()
     shop().controls.sleep_at_row = 3
@@ -460,8 +484,13 @@ async def test_a_time_limit_hit_mid_chunk_resumes_from_the_checkpoint(build: Bui
     assert batches() == [[1, 2], [3, 4], [3, 4], [5]]
 
 
-async def test_a_chunked_job_in_an_app_without_a_database(build: Build, clock: Clock) -> None:
-    await build(["jobs"])
+async def test_a_chunked_job_in_an_app_without_a_database(
+    build: Build, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The job shop declares a model, so it is built with `database`; with no session provider its
+    # contexts have no session, as in an app without the feature.
+    await build(["database", "jobs"])
+    monkeypatch.setattr(get_hooks(), "session", None)
     shop().controls.fail_at_row = 4
     job_id = await shop().ChunkedImport.dispatch(count=5, size=2, save=False)
     assert await run_pending() == 1

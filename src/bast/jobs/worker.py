@@ -41,10 +41,11 @@ class QueueUnavailable(RuntimeError):
     message from the failure: it can hold the Redis URL."""
 
 
-def clean(text: str) -> str:
+def clean(text: str, *, whole: bool = False) -> str:
     """`text` fit for one output line: whitespace and control characters (an envelope's name and id
-    are not checked before a worker prints them) become "?", and it is cut short."""
-    return _UNSAFE.sub("?", text)[:_MAX_FIELD]
+    are not checked before a worker prints them) become "?", and it is cut short (unless `whole`)."""
+    cleaned = _UNSAFE.sub("?", text)
+    return cleaned if whole else cleaned[:_MAX_FIELD]
 
 
 def error_delay(failures: int) -> float:

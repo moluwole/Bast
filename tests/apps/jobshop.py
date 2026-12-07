@@ -1,15 +1,20 @@
 """Jobs and the actions that queue them (tests/jobs/): what each run saw, kept in `runs`.
 
-It declares no models of its own (`TouchUser` takes the framework's `User`), so a test can evict it from `sys.modules` and build a fresh app:
-importing it again registers its policies, actions, jobs and queued event handlers, with empty `runs` and `controls`.
+Its one model, `PinPad`, is there for a job that takes a hidden field (`SetsPin`); `TouchUser` takes the
+framework's `User`. The app is built with the `fresh_process` fixture, so a test can evict this module from
+`sys.modules` and build a fresh app: importing it again registers its model, policies, actions, jobs and
+queued event handlers, with empty `runs` and `controls`.
 """
 
 import asyncio
 from collections.abc import AsyncIterator, Iterable, Iterator
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from bast import Action, Context, Job, policy
+from pydantic import BaseModel, SecretBytes, SecretStr
+
+from bast import Action, Context, Job, Model, policy
+from bast import field as model_field
 from bast._context import Actor, Via, context
 from bast.auth import User
 from bast.errors import ConfigurationError, InvalidInput, NotFound, NotRetryable, PolicyDenied
@@ -30,15 +35,15 @@ class Run:
 @dataclass
 class Controls:
     failures: int = 0
-    """How many more runs of `Flaky` fail."""
+    """How many more runs of `Flaky` (or `FlakySecret`) fail."""
     reached: asyncio.Event = field(default_factory=asyncio.Event)
     release: asyncio.Event = field(default_factory=asyncio.Event)
     fail_at_row: int | None = None
     """The row the next `ChunkedImport` run fails on (once: cleared as it fails)."""
     source_fails_at: int | None = None
+    """The row a `ChunkedImport` generator of rows raises on instead of giving it (once: cleared as it raises)."""
     sleep_at_row: int | None = None
     """The row a `ChunkedImport` run stops at for a minute (once: cleared as it sleeps), past its time limit."""
-    """The row a `ChunkedImport` generator of rows raises on instead of giving it (once: cleared as it raises)."""
 
 
 runs: list[Run] = []
@@ -220,7 +225,8 @@ class ChunkedImport(Job):
     for it); with `total`, it reports progress 0 of `count` before the loop. It fails (RuntimeError) on
     row `controls.fail_at_row`, once, and stops for a minute at `controls.sleep_at_row`, once (its
     time limit is 2 s); with `stop_after`, it leaves the loop (`break`) after that many batches; with
-    `save` False, it saves nothing (for an app without a database)."""
+    `save` False, it saves nothing (for an app without a database); with `token` (a secret input, sealed
+    in the queue), each batch records the value it reached `handle` with."""
 
     policy = "jobs.anyone"
     retries = 2
@@ -238,6 +244,7 @@ class ChunkedImport(Job):
         announce: bool = False,
         total: bool = False,
         save: bool = True,
+        token: SecretStr | None = None,
     ) -> None:
         if total:
             await ctx.progress(0, count)
@@ -254,7 +261,9 @@ class ChunkedImport(Job):
             driver = runtime().driver
             waiting = driver.queued() if isinstance(driver, MemoryDriver) else []
             seen = [e.inputs["label"] for e in waiting if e.name == "record_run"]
-            seen_by = {"batch": batch, "queued": seen}
+            seen_by: dict[str, Any] = {"batch": batch, "queued": seen}
+            if token is not None:
+                seen_by["token"] = token.get_secret_value()
             runs.append(Run("chunked_import", ctx.actor, ctx.organization_id, ctx.via, seen_by))
             if queue_jobs:
                 await RecordRun.dispatch(label=f"chunk {batches}")
@@ -436,6 +445,97 @@ class StoreNote(Job):
         from bast.storage import disk
 
         await disk().put(f"notes/{label}.txt", label.encode())
+
+
+class PinPad(Model):
+    """A model with a write-only hidden field, for `SetsPin`."""
+
+    label: str
+    pin: str = model_field(hidden=True, read_only=False)
+
+    class Meta:
+        global_model = True
+
+
+if TYPE_CHECKING:  # generated at runtime: the type checker sees a plain pydantic model
+    PinPadInput = BaseModel
+else:
+    PinPadInput = PinPad.input_model()
+
+
+class UsesApiKey(Job):
+    """Record the API key it was given (a SecretStr input)."""
+
+    policy = "jobs.anyone"
+
+    async def handle(self, ctx: Context, api_key: SecretStr, label: str) -> None:
+        runs.append(
+            Run("uses_api_key", ctx.actor, ctx.organization_id, ctx.via, {"api_key": api_key.get_secret_value(), "label": label})
+        )
+
+
+class UsesToken(Job):
+    """Record the token it was given (a SecretBytes input)."""
+
+    policy = "jobs.anyone"
+
+    async def handle(self, ctx: Context, token: SecretBytes) -> None:
+        runs.append(Run("uses_token", ctx.actor, ctx.organization_id, ctx.via, {"token": token.get_secret_value()}))
+
+
+class UsesKeyMap(Job):
+    """Record the keys it was given by id (SecretStr values under int keys)."""
+
+    policy = "jobs.anyone"
+
+    async def handle(self, ctx: Context, by_id: dict[int, SecretStr]) -> None:
+        keys = {number: key.get_secret_value() for number, key in by_id.items()}
+        runs.append(Run("uses_key_map", ctx.actor, ctx.organization_id, ctx.via, {"by_id": keys}))
+
+
+class UsesKeySet(Job):
+    """Record the keys it was given as a set (SecretStr in a frozenset)."""
+
+    policy = "jobs.anyone"
+
+    async def handle(self, ctx: Context, group: frozenset[SecretStr]) -> None:
+        keys = sorted(key.get_secret_value() for key in group)
+        runs.append(Run("uses_key_set", ctx.actor, ctx.organization_id, ctx.via, {"group": keys}))
+
+
+class SetsPin(Job):
+    """Record the pin it was given (a hidden field of a model input)."""
+
+    policy = "jobs.anyone"
+
+    async def handle(self, ctx: Context, pad: PinPadInput) -> None:
+        pin: str = getattr(pad, "pin")
+        runs.append(Run("sets_pin", ctx.actor, ctx.organization_id, ctx.via, {"pin": pin}))
+
+
+class FlakySecret(Job):
+    """Fail while `controls.failures` is above zero, then record the SecretStr it was given."""
+
+    policy = "jobs.anyone"
+    retries = 3
+    backoff = 5.0
+
+    async def handle(self, ctx: Context, api_key: SecretStr) -> None:
+        if controls.failures > 0:
+            controls.failures -= 1
+            raise RuntimeError("a failure before the key is used")
+        runs.append(Run("flaky_secret", ctx.actor, ctx.organization_id, ctx.via, {"api_key": api_key.get_secret_value()}))
+
+
+class AlwaysFailsWithSecret(Job):
+    """Always fail, holding a SecretStr input."""
+
+    policy = "jobs.anyone"
+    retries = 0
+    backoff = 0
+
+    async def handle(self, ctx: Context, api_key: SecretStr) -> None:
+        raise RuntimeError("failed")
 
 
 # --- queued event handlers (tests/jobs/test_durable_events.py) ----------------------------------

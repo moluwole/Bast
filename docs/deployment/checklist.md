@@ -56,7 +56,7 @@ a feature apply only when that feature is on in `config/app.py`.
 - [ ] `QUEUE_DRIVER=redis` and `REDIS_URL` has a password. `memory` is for tests: `panther worker`
       refuses it. [Settings](../deploying.md#settings)
 - [ ] Redis is private (not reachable from the internet) and is one Redis or Valkey 7+ server, not a
-      cluster. Jobs are signed, not encrypted: their inputs sit there as plain JSON.
+      cluster. Jobs are signed, not encrypted (queued mail and [secret inputs](../features/jobs.md#secret-inputs) excepted): their inputs sit there as plain JSON.
       [Workers](../deploying.md#workers)
 - [ ] At least one `panther worker` is running, with the same settings as the app. Queued jobs, and
       queued mail, run only while one is. [Workers](../deploying.md#workers)
@@ -86,6 +86,8 @@ a feature apply only when that feature is on in `config/app.py`.
 - [ ] `APP_URL` is the public address. [Settings](../deploying.md#settings)
 - [ ] If more than one host runs the app, the disk is S3-compatible: a local disk is a directory on one
       host. [The app](../deploying.md#the-app)
+- [ ] `STORAGE_ALLOW_HTTP_ENDPOINT` is unset, and every S3 endpoint is `https`. The setting is for a
+      development Compose stack and needs `DEBUG=true`. [Storage](../features/storage.md#a-server-in-a-compose-network)
 - [ ] You treat storage links as secrets until they expire, keep personal data out of file paths, and
       keep a bucket private. [Storage](../features/storage.md)
 

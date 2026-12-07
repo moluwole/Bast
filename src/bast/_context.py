@@ -4,8 +4,8 @@ The active context lives in a ContextVar, so each asyncio task (each request)
 sees only its own. This isolation is what keeps organizations apart.
 """
 
-from collections.abc import AsyncGenerator
-from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Generator, Iterable
+from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Final, Literal
@@ -58,7 +58,7 @@ class Context:
     (`organization_id`), and, with the `database` feature, its database `session`.
 
     Every `handle(self, ctx, ...)` receives one. Use it to raise events (`emit`) and, in a job, to
-    report progress (`progress`).
+    report progress (`progress`) and commit its work a chunk at a time (`chunks`).
     """
 
     actor: Actor
@@ -73,6 +73,9 @@ class Context:
     wrote: bool = field(default=False, repr=False)
     write_refused: bool = field(default=False, repr=False)
     _session: "AsyncSession | None" = field(default=None, repr=False)
+    # Framework-internal state, set by the jobs runtime's chunked loop (see `bast.jobs.chunks`).
+    chunks_committed: int | None = field(default=None, repr=False)
+    """Committed chunks of the running job's `chunks` loop; None if it never started one."""
 
     @property
     def session(self) -> "AsyncSession":
@@ -114,6 +117,28 @@ class Context:
             raise ConfigurationError("progress is only available inside a running job")
         await runtime.progress(done, total, note)
 
+    def chunks[T](self, rows: Iterable[T] | AsyncIterable[T], size: int = 500) -> AsyncIterator[list[T]]:
+        """Hand a job `rows` in lists of `size`, committing each chunk when the loop asks for the next.
+
+        `async for batch in ctx.chunks(rows, size=500)`: once the job has handled a batch, its
+        transaction is committed (everything it wrote so far), the events it emitted are dispatched
+        (jobs it queued are queued then), and its status records the rows committed (`done`, with
+        `total` = `len(rows)` when `rows` is sized). A retry resumes after the rows committed, so
+        `rows` must be the same rows in the same order on every attempt. `rows` is any iterable or
+        async iterable; `size` a positive int. Leaving with `break` leaves that batch to the job's
+        own commit. If another worker has meanwhile taken the job, the loop raises
+        `bast.jobs.DeliveryLost`.
+
+        Only a running job's own context can, only while it is the current context (not inside a
+        `bast.context()` the job opened), and only once per attempt; a `size` that is not a positive
+        int (a bool included) is refused too: ConfigurationError, for each."""
+        from bast.hooks import get_hooks  # bast.hooks imports this module
+
+        runtime = get_hooks().jobs
+        if runtime is None:
+            raise ConfigurationError("chunks is only available inside a running job")
+        return runtime.chunks(self, rows, size)
+
     def refuse_write(self) -> ConfigurationError:
         """The error for a write attempted in a read-only context (recorded on the context)."""
         self.write_refused = True
@@ -123,6 +148,40 @@ class Context:
 
 
 _current: ContextVar[Context | None] = ContextVar("bast_context", default=None)
+
+
+_job_context: ContextVar[Context | None] = ContextVar("bast_job_context", default=None)
+
+
+def job_context() -> Context | None:
+    """Framework-internal: the running job's own context (the one the pipeline opened for its run), else None."""
+    return _job_context.get()
+
+
+@asynccontextmanager
+async def owned_by_job(ctx: Context, own: bool) -> AsyncGenerator[None]:
+    """Framework-internal: inside, with `own`, `ctx` is the running job's own context (`job_context`);
+    the only context a chunked loop runs in, known by identity, so nothing app code sets on another
+    context makes it one. Without `own`, nothing changes."""
+    if not own:
+        yield
+        return
+    token = _job_context.set(ctx)
+    try:
+        yield
+    finally:
+        _job_context.reset(token)
+
+
+@contextmanager
+def outside_context() -> Generator[None]:
+    """Framework-internal: inside, no context is current, as once a context has ended (a job's chunked
+    loop dispatches each chunk's events in it, as the pipeline does after the job's commit)."""
+    token = _current.set(None)
+    try:
+        yield
+    finally:
+        _current.reset(token)
 
 
 def current_context() -> Context:

@@ -513,6 +513,36 @@ location = /ready {
 }
 ```
 
+## Health checks for workers and schedulers
+
+A worker and a scheduler serve no port, so `/health` cannot tell you they are alive. Give each a
+heartbeat file instead:
+
+```sh
+panther worker --heartbeat /tmp/worker.heartbeat
+panther scheduler --heartbeat /tmp/scheduler.heartbeat
+```
+
+Each touches the file when it starts and every 10 seconds from a task on its event loop. The path can
+also come from `BAST_HEARTBEAT_FILE`. The directory must exist and be writable, or the process
+refuses to start. Without the option nothing is written.
+
+A container or platform health check then runs `python -m bast.health` (the same check as
+`panther health`, without loading the CLI, so it starts fast):
+
+```sh
+python -m bast.health --heartbeat /tmp/worker.heartbeat --max-age 60
+```
+
+It exits 0 when the file was touched in the last `--max-age` seconds (60 by default) and 1 when it is
+missing or stale, with a line on standard error saying which. A stale file means the process stopped,
+or its event loop was blocked for longer than `--max-age`. It does **not** mean Redis is reachable or
+that jobs are succeeding: use [what to monitor](#what-to-monitor) for those. An unhealthy container
+is only marked so: Docker and Compose do not restart it for that. The web app has no heartbeat: the
+check with no options asks its own `/health`. See
+[`health`](../cli/commands.md#health) and
+[Deploy with Docker](../how-to/docker.md#health-checks-for-workers-and-schedulers).
+
 ## What to monitor
 
 | Watch | How | Why |
@@ -523,8 +553,8 @@ location = /ready {
 | Slow requests and actions | The `http.server.request.duration` and `bast.action.duration` histograms (with `observability` and an SDK), by route and by action | A slow route or action. Open a slow request's trace to see which action it ran. |
 | One failing request | Its `X-Request-ID` response header, searched in your logs (the `request_id` field), or its `trace_id` | Finding the log lines and the trace of the request a user reports. |
 | 503 responses | The proxy's 503 count; `bast.rest` warnings about a busy database; `bast.rate_limits` warnings that the rate-limit store is unavailable | The database is holding locks longer than `DATABASE_LOCK_TIMEOUT`, or the [rate-limit store](../features/rate-limiting.md) is unreachable and a limit fails closed (the built-in sign-in limits do). Both carry a `Retry-After` header. The store outage is logged at most once a minute, not per request. |
-| The worker is running | Your process manager's state for `panther worker`, and the console lines it prints for finished jobs | Queued jobs and mail run only while a worker is. A stopped worker is silent. |
-| The scheduler is running | Your process manager's state for `panther scheduler` | Recurring jobs are only queued while it runs. |
+| The worker is running | Your process manager's state for `panther worker`, a [heartbeat check](#health-checks-for-workers-and-schedulers), and the console lines it prints for finished jobs | Queued jobs and mail run only while a worker is. A stopped worker is silent. |
+| The scheduler is running | Your process manager's state for `panther scheduler`, or a [heartbeat check](#health-checks-for-workers-and-schedulers) | Recurring jobs are only queued while it runs. |
 | Failed jobs | `panther jobs:failed`, run on a schedule | A job that failed for good is parked and waits for a person. |
 | Redis | Redis's own monitoring: memory, connections, whether it answers | The queue lives there. If it is down when an action queues a job after the commit, the job is lost and the failure is logged (`bast.jobs`). |
 | Disk space for local storage | Your host's monitoring | A local disk is a directory on one host. |

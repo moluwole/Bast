@@ -38,6 +38,7 @@ imported. With no features, Bast is a plain action server, with no database and 
 | `jobs` | background jobs, progress, schedules | `REDIS_URL` and `Bast[jobs]`, or `QUEUE_DRIVER=memory` |
 | `mail` | outgoing mail through named mailers | nothing for the console mailer; a from address and credentials to deliver. With `jobs` on too (mail is then sent from the queue): `APP_KEY` (32+ bytes) and `Bast[jobs]`, because queued mail is signed and encrypted with the key |
 | `storage` | files on named disks with expiring links, and files as action input | `APP_KEY` for the local disk; `Bast[storage]` for multipart uploads; `Bast[s3]` (which includes it) for S3-compatible disks |
+| `notifications` | notifications by mail and in an in-app list | `database` and `auth`; a mail notification needs `mail` |
 | `rate_limits` | limits on how often an action may be called, with built-in limits on login, registration and password reset ([details](features/rate-limiting.md)) | `REDIS_URL` and `Bast[rate-limits]`, or `RATE_LIMIT_STORE=memory` |
 | `mcp` | actions marked `tool = True` served to AI agents as tools at `/mcp` ([details](features/mcp.md)); with `auth`, people can create personal tokens for their AI clients ([details](features/mcp-tokens.md)) | `Bast[mcp]`, and an ASGI server that runs the app's lifespan |
 
@@ -208,6 +209,8 @@ On by default. See [Refuse cross-site requests (CSRF)](how-to/csrf.md).
 | `MAIL_FROM_ADDRESS` | none | The default from address |
 | `APP_URL` | `http://127.0.0.1:8000` | Where the app is reached; local storage links point here. Its origin is the only one `/mcp` accepts, and one the cross-site guard trusts |
 | `STORAGE_DISK` | `local` | The default disk; see [Storage](features/storage.md) for `STORAGE_ROOT` and the `SPACES_*` settings |
+| `STORAGE_ALLOW_HTTP_ENDPOINT` | `false` | Development only: allow a plain-http S3 endpoint to a host other than this machine, such as `http://s3:8333` in Docker Compose. Needs `DEBUG=true`; with `DEBUG` off the app refuses to start. See [a server in a Compose network](features/storage.md#a-server-in-a-compose-network) |
+| `SPACES_PUBLIC_ENDPOINT` | none | The address S3 links are signed for when a browser reaches the server differently from the app (`http://localhost:8333`). Unset, links use `SPACES_ENDPOINT` |
 | `UPLOAD_MAX_BYTES` | `10485760` | The largest file an upload link may allow (10 MB): the ceiling of `upload_link(max_bytes=...)` |
 | `REQUEST_MAX_BYTES` | `1048576` | The largest request body on any route but an upload route (1 MiB): REST, GraphQL, `/mcp` and any route a module adds. Over it is `413 too_large`, refused on its `Content-Length` before a byte is read, or the moment a streamed body passes it. Must be above zero (checked at startup) |
 | `REQUEST_UPLOAD_MAX_BYTES` | `10485760` | The largest multipart request body on a REST route whose action takes an `Upload`, and the largest multipart GraphQL request (10 MB). A JSON body keeps `REQUEST_MAX_BYTES`, even on those routes. Over it is `413 too_large`; see [Uploads in actions](features/storage.md#uploads-in-actions). Must be at least `REQUEST_MAX_BYTES` (checked at startup) |
@@ -215,6 +218,7 @@ On by default. See [Refuse cross-site requests (CSRF)](how-to/csrf.md).
 | `GRAPHQL_MAX_DEPTH` | `10` | Deepest selection nesting a GraphQL query may have |
 | `GRAPHQL_MAX_ROOT_FIELDS` | `20` | Most root fields (aliases and root fragments included) in one GraphQL operation |
 | `GRAPHQL_MAX_RELATION_LOADS` | `2000` | Most relation fields one GraphQL request may resolve (batching does not change the count) |
+| `GRAPHQL_MAX_CONNECTIONS` | `1` | Most database connections one GraphQL request holds at once; root fields and relation loads past it wait their turn. At most `DATABASE_POOL_SIZE` + `DATABASE_MAX_OVERFLOW`; keep it below, or one request can hold every connection |
 | `GRAPHQL_IDE` | follows `DEBUG` | Serve the GraphiQL page at `GET /graphql`. Unset or empty, it follows `DEBUG`; `true` or `false` overrides it. Queries are never served over `GET` either way |
 
 ### Reading settings in your code

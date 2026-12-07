@@ -34,9 +34,9 @@ from pydantic import BaseModel, ValidationError
 
 from bast import policies
 from bast._lazy import is_model_instance
-from bast._redaction import redact_hidden
+from bast._redaction import audit_inputs
 from bast.actions import ActionSpec, runs_with
-from bast._context import Actor, Context, Via, open_context
+from bast._context import Actor, Context, Via, open_context, owned_by_job
 from bast.errors import BastError, ConfigurationError, FollowUp, InvalidInput, NotFound, PolicyDenied
 from bast.events import dispatch
 from bast.hooks import AuditRecord, get_hooks
@@ -69,6 +69,7 @@ async def run_action(
     render: Callable[[Any], Any] | None = None,
     timeout: float | None = None,
     credential: str | None = None,
+    audited_inputs: Mapping[str, Any] | None = None,
 ) -> Any:
     """Run the action described by `spec` for `actor` in `organization_id`; return what `handle`
     returns, or with `render`, `render(` that `)`, computed inside the action's context before its
@@ -78,7 +79,12 @@ async def run_action(
     TimeoutError (audited as such): the job worker's time limit.
 
     `credential` is the name of the credential the call came through when it is not the actor
-    itself (a personal MCP token's name); it goes into the action's audit entries as it is."""
+    itself (a personal MCP token's name); it goes into the action's audit entries as it is.
+
+    `audited_inputs`, when given, are what the audit entries record in place of the validated inputs
+    (still redacted by the secret names): the job runner gives a job's public copy, redacted where each
+    secret sat when it was queued, which the opened inputs no longer show (a `SecretStr` passed in a
+    `dict[str, Any]` comes back a plain `str`)."""
     _ensure_available(spec, get_hooks().features)
     deadline = None if timeout is None else asyncio.get_running_loop().time() + timeout
     validated: BaseModel | None = None
@@ -97,7 +103,9 @@ async def run_action(
     # sink nothing is ever recorded, so nothing is dumped. An upload field dumps as "[upload]"
     # until it is resolved, then as its metadata (`Upload.audit_form`): never a token or bytes.
     auditing = get_hooks().audit is not None
-    inputs: dict[str, Any] = validated.model_dump(mode="json") if auditing else {}
+    inputs: dict[str, Any] = (
+        {} if not auditing else dict(audited_inputs) if audited_inputs is not None else validated.model_dump(mode="json")
+    )
     record_fields = {f"{param}_id" for param in spec.record_params}
     values = {name: getattr(validated, name) for name in type(validated).model_fields if name not in record_fields}
 
@@ -128,6 +136,7 @@ async def run_action(
                     audit_writes=False,
                     join_request="finish",
                 ) as ctx,
+                owned_by_job(ctx, via == "job"),  # the job's own context: the one its chunked loop may run in
                 leaving,  # exits first: sees the error leaving the action, before the rollback
             ):
                 opened = ctx
@@ -169,9 +178,10 @@ async def run_action(
             raise translated from exc
     except PolicyDenied as exc:
         name = type(exc).__name__
+        chunks = None if opened is None else opened.chunks_committed
 
         async def audit_denied() -> None:
-            await record_audit(spec, actor, organization_id, via, record_id, inputs, "denied", name, credential=credential)
+            await record_audit(spec, actor, organization_id, via, record_id, inputs, "denied", name, credential=credential, chunks=chunks)
 
         await _finish_failed(exc, spec.name, leaving.follow_ups, via, deadline, audit_denied)
         raise
@@ -181,11 +191,12 @@ async def run_action(
         audited = phase == "run" or via == "job" or not isinstance(exc, NotFound | InvalidInput)
         # A read-only action that tried to write is audited too, whatever its audit settings.
         attempted = opened is not None and opened.write_refused
+        chunks = None if opened is None else opened.chunks_committed
 
         async def audit_failed() -> None:
             if audited:
                 await record_audit(
-                    spec, actor, organization_id, via, record_id, inputs, "failed", name, force=attempted, credential=credential
+                    spec, actor, organization_id, via, record_id, inputs, "failed", name, force=attempted, credential=credential, chunks=chunks
                 )
 
         await _finish_failed(exc, spec.name, leaving.follow_ups, via, deadline, audit_failed)
@@ -193,7 +204,9 @@ async def run_action(
     if record_id is None:
         record_id = _record_id(result)
     # Committed: audit first, then events, so a slow or cancelled handler cannot cost the entry.
-    await record_audit(spec, actor, organization_id, via, record_id, inputs, "succeeded", None, credential=credential)
+    await record_audit(
+        spec, actor, organization_id, via, record_id, inputs, "succeeded", None, credential=credential, chunks=opened.chunks_committed
+    )
     await _release_request()
     await dispatch(events)
     return result
@@ -371,7 +384,7 @@ async def _audit_follow_up(follow_up: FollowUp, via: Via, error: str | None) -> 
         action=follow_up.label,
         via=via,
         record_id=None,
-        inputs={},
+        inputs=audit_inputs({}),
         outcome="succeeded" if error is None else "failed",
         error=error,
     )
@@ -420,15 +433,17 @@ async def record_audit(
     *,
     force: bool = False,
     credential: str | None = None,
+    chunks: int | None = None,
 ) -> None:
     """Framework-internal (the pipeline, and the job runner for attempts stopped before the run):
-    hand one entry to the audit hook, if the action mutates, audits its reads, or `force`. Shielded."""
+    hand one entry to the audit hook, if the action mutates, audits its reads, or `force`. Shielded.
+    `chunks` is the committed-chunk count of a job's `ctx.chunks` loop (None without one)."""
     if not (spec.mutates or spec.audit_reads or force):
         return
     if get_hooks().audit is None:
         return  # nothing would be recorded: no shielded task for it
     # Shielded: cancelling the caller mid-write must not lose the entry.
-    await asyncio.shield(_write_audit(spec, actor, organization_id, via, record_id, inputs, outcome, error, credential))
+    await asyncio.shield(_write_audit(spec, actor, organization_id, via, record_id, inputs, outcome, error, credential, chunks))
 
 
 async def _write_audit(
@@ -441,6 +456,7 @@ async def _write_audit(
     outcome: Literal["succeeded", "denied", "failed"],
     error: str | None,
     credential: str | None,
+    chunks: int | None,
 ) -> None:
     sink = get_hooks().audit
     if sink is None:
@@ -452,9 +468,10 @@ async def _write_audit(
             action=spec.name,
             via=via,
             record_id=record_id,
-            inputs=redact_hidden(spec, inputs),
+            inputs=audit_inputs(inputs, spec),
             outcome=outcome,
             error=error,
             credential=credential,
+            chunks=chunks,
         )
     )

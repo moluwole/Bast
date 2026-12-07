@@ -32,6 +32,13 @@ settings in your own code, call `bast.settings.get_settings()`.
 `attr` is a `Bast` instance or a zero-argument factory that returns one. The default is `app:app`. The
 `--app` option overrides it. See the [CLI](../cli/index.md).
 
+## `BAST_HEARTBEAT_FILE`
+
+`BAST_HEARTBEAT_FILE` is not a `Settings` field either. `panther worker` and `panther scheduler` read it as
+the default of `--heartbeat`: a file they touch every 10 seconds, for `panther health --heartbeat`. Unset,
+nothing is written. See [`worker`](../cli/commands.md#worker) and
+[`health`](../cli/commands.md#health).
+
 ## Core and security
 
 | Variable | Type | Default | Used by | Description |
@@ -78,6 +85,7 @@ settings in your own code, call `bast.settings.get_settings()`.
 | `GRAPHQL_MAX_DEPTH` | integer | `10` | GraphQL | Deepest selection nesting. Deeper queries are refused before they run |
 | `GRAPHQL_MAX_ROOT_FIELDS` | integer | `20` | GraphQL | Most root fields (aliases and fragments counted) in one operation; a larger operation is refused before it runs, as `bad_request` |
 | `GRAPHQL_MAX_RELATION_LOADS` | integer | `2000` | GraphQL | Most relation fields one request may load. Past it, further ones are `null` with a `bad_request` error |
+| `GRAPHQL_MAX_CONNECTIONS` | integer, at least 1 and at most `DATABASE_POOL_SIZE` + `DATABASE_MAX_OVERFLOW` | `1` | GraphQL | Most database connections one request holds at once. Root fields and relation loads past it wait their turn inside the request; none is refused. A larger value is refused when settings load; keep it below the pool, or one request can hold every connection |
 | `GRAPHQL_IDE` | true or false | none | GraphQL | Serve GraphiQL at `GET /graphql`. No fixed default: unset or empty, it follows `DEBUG`; `true` or `false` overrides it. Introspection is always on |
 
 ## Jobs
@@ -132,6 +140,8 @@ See [Rate limiting](../features/rate-limiting.md). `TRUSTED_PROXIES`, under Core
 | `SPACES_BUCKET` | text | none | `storage` | The bucket |
 | `SPACES_ENDPOINT` | text | none | `storage` | A custom S3-compatible endpoint, such as MinIO |
 | `SPACES_PATH_STYLE` | true or false | `false` | `storage` | Put the bucket in the URL path, not the host name. For a MinIO endpoint without a domain |
+| `SPACES_PUBLIC_ENDPOINT` | text | none | `storage` | The address links are signed for, when a browser reaches the server differently from the app (`http://localhost:8333` for a server the app reaches as `http://s3:8333`). Unset, links use `SPACES_ENDPOINT`. Follows the same https rule |
+| `STORAGE_ALLOW_HTTP_ENDPOINT` | true or false | `false` | `storage` | Development only: allow plain-http S3 endpoints to hosts other than this machine. Needs `DEBUG=true`: without it, start-up is refused. See [a server in a Compose network](../features/storage.md#a-server-in-a-compose-network) |
 
 ## CORS
 

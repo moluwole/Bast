@@ -30,6 +30,7 @@ Any other error is audited "failed" with its class name and raised, so Celery re
 
 Not mirrored (Bast's own cost per job, which the twin skips):
 - the envelope's HMAC signature, checked before the job runs;
+- the database pool's pre-ping (Bast's `DATABASE_POOL_PRE_PING`, on by default): this engine has none;
 - the fenced settle of a delivery (stale-delivery checks on the status, retry, park and ack);
 - the `AttemptsExhausted` cap on redeliveries (Celery's `max_retries` counts failures only);
 - the per-run time limit (`Job.timeout`, 300 s; Celery's solo and threads pools cannot enforce one);

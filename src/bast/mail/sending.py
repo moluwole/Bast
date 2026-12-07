@@ -72,6 +72,80 @@ async def send(
     now: with the `jobs` feature it is queued (an `InvalidInput` when its attachments total more than
     `MAX_QUEUED_ATTACHMENT_BYTES`), without it it is delivered and a failure raises the `MailError`.
     """
+    outgoing = _prepared(
+        to,
+        subject,
+        body,
+        html=html,
+        cc=cc,
+        bcc=bcc,
+        reply_to=reply_to,
+        sender=sender,
+        attachments=attachments,
+        headers=headers,
+        tags=tags,
+        mailer=mailer,
+    )
+    message = outgoing.message
+    if _jobs_on():
+        queued_bytes = sum(len(attachment.content) for attachment in message.attachments)
+        if queued_bytes > MAX_QUEUED_ATTACHMENT_BYTES:
+            raise InvalidInput(
+                f"Attachments total {queued_bytes} bytes; a message queued as a job holds at most "
+                f"{MAX_QUEUED_ATTACHMENT_BYTES} (10 MiB)"
+            )
+    ctx = _active_context()
+    if ctx is not None:
+        ctx.emit(MAIL_EVENT, outgoing)
+    else:
+        await _hand_over(outgoing)
+
+
+def check(to: str | Sequence[str], subject: str, body: str | None = None, *, html: str | None = None, mailer: str | None = None) -> None:
+    """Raise what `send` with these arguments would raise before emitting or queuing anything (`InvalidInput`
+    for a message that cannot be built, `ConfigurationError` for the feature off or an unknown mailer), and
+    do nothing else: for a caller that must know every message will be accepted before it writes anything."""
+    _prepared(to, subject, body, html=html, mailer=mailer)
+
+
+async def deliver(message: Message, mailer: str | None) -> Sent:
+    """Send `message` through the mailer `mailer` names (the default for None), from its resolved sender:
+    the message's own, else the mailer's (a failover's members: each its own, see `FailoverTransport`). Raises a `MailError`; a `ConfigurationError` for an unknown
+    mailer or a delivering one with no sender at all (never given one here)."""
+    from bast.mail.transports.console import ConsoleTransport
+    from bast.mail.transports.failover import FailoverTransport
+    from bast.mail.transports.memory import MemoryTransport
+
+    chosen = _installed().get(mailer)
+    sender = message.sender if message.sender is not None else chosen.sender
+    if sender is None:
+        # A failover's members send from their own addresses; console and memory deliver nothing.
+        if not isinstance(chosen.transport, ConsoleTransport | MemoryTransport | FailoverTransport):
+            raise ConfigurationError(
+                f"The {chosen.name!r} mailer has no from address: set MAIL_FROM_ADDRESS or 'from' in config/mail.py"
+            )
+        sender = ""  # no address is needed: see above
+    return await chosen.transport.send(message, sender=sender)
+
+
+def _prepared(
+    to: str | Sequence[str],
+    subject: str,
+    body: str | None,
+    *,
+    html: str | None = None,
+    cc: Sequence[str] = (),
+    bcc: Sequence[str] = (),
+    reply_to: Sequence[str] = (),
+    sender: str | None = None,
+    attachments: Sequence[Attachment] = (),
+    headers: Mapping[str, str] | None = None,
+    tags: Mapping[str, str] | None = None,
+    mailer: str | None = None,
+) -> Outgoing:
+    """The message to send and the mailer that sends it, or what refuses it: `ConfigurationError` when the
+    feature is off or the mailer is unknown, `InvalidInput` when the message cannot be built. The one place
+    `send` and `check` validate, so they cannot drift."""
     mailers = _installed()
     message: Message | None = None
     problem = ""
@@ -93,41 +167,8 @@ async def send(
         problem = str(error)
     if message is None:  # raised outside the `except`, so the exception has no __context__ (the message)
         raise InvalidInput(problem)
-    name = mailers.default if mailer is None else mailer
-    mailers.get(name)  # ConfigurationError for an unknown mailer, now rather than after the commit
-    if _jobs_on():
-        queued_bytes = sum(len(attachment.content) for attachment in message.attachments)
-        if queued_bytes > MAX_QUEUED_ATTACHMENT_BYTES:
-            raise InvalidInput(
-                f"Attachments total {queued_bytes} bytes; a message queued as a job holds at most "
-                f"{MAX_QUEUED_ATTACHMENT_BYTES} (10 MiB)"
-            )
-    outgoing = Outgoing(message, name)
-    ctx = _active_context()
-    if ctx is not None:
-        ctx.emit(MAIL_EVENT, outgoing)
-    else:
-        await _hand_over(outgoing)
-
-
-async def deliver(message: Message, mailer: str | None) -> Sent:
-    """Send `message` through the mailer `mailer` names (the default for None), from its resolved sender:
-    the message's own, else the mailer's (a failover's members: each its own, see `FailoverTransport`). Raises a `MailError`; a `ConfigurationError` for an unknown
-    mailer or a delivering one with no sender at all (never given one here)."""
-    from bast.mail.transports.console import ConsoleTransport
-    from bast.mail.transports.failover import FailoverTransport
-    from bast.mail.transports.memory import MemoryTransport
-
-    chosen = _installed().get(mailer)
-    sender = message.sender if message.sender is not None else chosen.sender
-    if sender is None:
-        # A failover's members send from their own addresses; console and memory deliver nothing.
-        if not isinstance(chosen.transport, ConsoleTransport | MemoryTransport | FailoverTransport):
-            raise ConfigurationError(
-                f"The {chosen.name!r} mailer has no from address: set MAIL_FROM_ADDRESS or 'from' in config/mail.py"
-            )
-        sender = ""  # no address is needed: see above
-    return await chosen.transport.send(message, sender=sender)
+    chosen = mailers.get(mailer)  # ConfigurationError for an unknown mailer, now rather than after the commit
+    return Outgoing(message, chosen.name)
 
 
 async def _hand_over(outgoing: Outgoing) -> None:

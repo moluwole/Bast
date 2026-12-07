@@ -15,9 +15,9 @@ run against Bast 2.0.0.dev0 in a scratch project on SQLite, except where a secti
 | Group | Commands |
 |---|---|
 | Project | [`new`](#new), [`generate:key`](#generatekey), [`key:rotate`](#keyrotate) |
-| Starter files | [`create:model`](#createmodel), [`create:action`](#createaction), [`create:policy`](#createpolicy), [`create:mailer`](#createmailer) |
+| Starter files | [`create:model`](#createmodel), [`create:action`](#createaction), [`create:policy`](#createpolicy), [`create:mailer`](#createmailer), [`create:notification`](#createnotification) |
 | Database | [`migration:create`](#migrationcreate), [`migration:run`](#migrationrun), [`migration:rollback`](#migrationrollback), [`migration:reset`](#migrationreset), [`organizations:backfill`](#organizationsbackfill) |
-| Server | [`run`](#run) |
+| Server | [`run`](#run), [`health`](#health) |
 | Users | [`users:grant`](#usersgrant) |
 | Jobs | [`worker`](#worker), [`scheduler`](#scheduler), [`jobs:failed`](#jobsfailed), [`jobs:retry`](#jobsretry), [`jobs:reseal`](#jobsreseal) |
 
@@ -31,7 +31,7 @@ panther new NAME
 
 | Argument | Meaning |
 |---|---|
-| `NAME` | One directory name, made of letters, digits, `.`, `_` and `-`. It starts with a letter or digit, does not end with `.`, and is at most 255 characters. Not a path, and not a Windows device name (`con`, `nul`, `com1` and so on). |
+| `NAME` | One directory name, made of letters, digits, `.`, `_` and `-`. It starts with a letter or digit, does not end with `.`, and is at most 255 characters. Not a path, not a Windows device name (`con`, `nul`, `com1` and so on), and not `bast` in any spelling (the project would depend on itself). |
 
 It takes no options. **Needs no feature.**
 
@@ -39,8 +39,11 @@ The directory is made in the current directory. An existing empty directory is u
 that has files in it, a file, or a symbolic link is refused. The project has no features on, a
 `.env` that holds a fresh `APP_KEY` (mode `0600`) and `DEBUG=true` (the local `.env` is for development;
 `DEBUG=true` turns on the GraphiQL playground, see [`run`](#run)), a `.env.example` (with `DEBUG`
-off), a `.gitignore`, `app.py` (with a `create_app(settings)` factory),
-`config/app.py`, empty `models/`, `actions/` and `policies/` packages, and a test setup: `pytest.ini`
+off), a `.gitignore`, a `pyproject.toml` for [uv](https://docs.astral.sh/uv/) (the project's name, Python 3.12 or
+newer, a dependency on `Bast[sqlite]` and the `[tool.uv.sources]` entry that fetches Bast from GitHub: pinned to the
+commit you installed from when that is a GitHub install, otherwise to the `main` branch, with a comment to pin it),
+`app.py` (with a `create_app(settings)` factory),
+`config/app.py`, empty `models/`, `actions/`, `policies/` and `notifications/` packages (`app.py` lists all four in `modules`), and a test setup: `pytest.ini`
 and a `tests/` package with a `conftest.py` that loads the `bast.testing.pytest` plugin and a passing
 `test_health.py`. Install the test tools with `pip install "bast[sqlite,testing]"` and run
 `python -m pytest`. See [Testing a Bast app](../testing/index.md).
@@ -59,6 +62,7 @@ notes/
   .env.example
   .gitignore
   app.py
+  pyproject.toml
   actions/__init__.py
   config/__init__.py
   config/app.py
@@ -166,13 +170,13 @@ Next: restart every process (staggered is fine), then run `panther key:reseal`, 
 
 **`--leaked`** replaces the key in one step, for a key that has been exposed. The old key is dropped,
 and so is every key in `APP_KEY_PREVIOUS`: whoever saw `.env` may have seen them too. It prints how many
-it removed, never which. Queued mail was sealed with the leaked key, and resealing it later needs that
-key, so it says so and asks before changing anything. If mail is queued, copy the current `APP_KEY`
+it removed, never which. Queued mail, and the secret inputs of queued jobs, were sealed with the leaked key, and resealing them later needs that
+key, so it says so and asks before changing anything. If mail or such jobs are queued, copy the current `APP_KEY`
 somewhere safe before you answer:
 
 ```text
 $ panther key:rotate --leaked
-Queued mail was sealed with the current APP_KEY: resealing it later (`panther jobs:reseal`) needs that old key, and this replaces it. If mail is queued, copy the current APP_KEY from .env somewhere safe first.
+Queued mail and the secret inputs of queued jobs were sealed with the current APP_KEY: resealing them later (`panther jobs:reseal`) needs that old key, and this replaces it. If mail or jobs with secret inputs are queued, copy the current APP_KEY from .env somewhere safe first.
 Replace APP_KEY now? [y/N]: y
 APP_KEY replaced in .env; the old key was not kept.
 Removed 2 previous keys from APP_KEY_PREVIOUS.
@@ -184,7 +188,7 @@ older keys stay listed:
 
 ```text
 $ panther key:rotate --leaked --keep-previous --yes
-Queued mail was sealed with the current APP_KEY: resealing it later (`panther jobs:reseal`) needs that old key, and this replaces it. If mail is queued, copy the current APP_KEY from .env somewhere safe first.
+Queued mail and the secret inputs of queued jobs were sealed with the current APP_KEY: resealing them later (`panther jobs:reseal`) needs that old key, and this replaces it. If mail or jobs with secret inputs are queued, copy the current APP_KEY from .env somewhere safe first.
 APP_KEY replaced in .env; the old key was not kept.
 Removed 1 previous key from APP_KEY_PREVIOUS.
 Kept 1 previous key in APP_KEY_PREVIOUS: they stay fully trusted (they still verify and decrypt). Keep them only if you are sure they were not exposed; otherwise run `panther key:rotate --leaked` again without --keep-previous.
@@ -409,6 +413,39 @@ registered: call `register_transport` in your app code, or publish a `bast.mail.
 point. The comments at the top of the generated file show both. See
 [Write a mail transport](../how-to/mail-transport.md).
 
+## `create:notification`
+
+Write a notification class.
+
+```text
+panther create:notification NAME
+```
+
+| Argument | Meaning |
+|---|---|
+| `NAME` | The class name, such as `InvoicePaid` (`invoice-paid` and `invoice_paid` give the same class). Not `Notification`, `MailContent`, `InAppContent` or `User`: the file imports those names. |
+
+It takes no options. **Needs no feature** to run; the notification is used by the `notifications` feature.
+
+It writes `notifications/<name>.py`, and an empty `notifications/__init__.py` if there is none. If the
+file exists, it writes nothing. The class lists both channels (`mail` and `in_app`) and writes both `to_*`
+methods; delete `"mail"` from `channels` and `to_mail` for an in-app-only notification.
+
+```text
+$ panther create:notification InvoicePaid
+Created notifications/invoice_paid.py
+```
+
+It prints a `WARNING` (and still writes the file) in three cases:
+
+- the `notifications` feature is off in `config/app.py`;
+- the `mail` feature is off, because the generated class sends mail, and with `notifications` on the app refuses to start while `mail` is off;
+- `app.py` does not list `"notifications"` in `modules`, which a project made before the feature existed
+  does not. Add it to `Bast(modules=[...])`, or the file is not imported and the startup check for a mail
+  notification cannot see the class.
+
+See [Notifications](../features/notifications.md).
+
 ## `migration:create`
 
 Write a migration for the changes in your models.
@@ -581,7 +618,7 @@ panther run [--host HOST] [--port PORT] [--reload]
 | Option | Default | Meaning |
 |---|---|---|
 | `--host TEXT` | `127.0.0.1` | The address to listen on. The default is reachable only from this machine; use `0.0.0.0` (or a specific address) for a proxy or container to reach it. |
-| `--port INTEGER` | `8000` | The port to listen on. |
+| `--port INTEGER` | `PORT`, else `8000` | The port to listen on. A platform that sets `PORT` (and the generated `Dockerfile`, which passes no `--port`) moves it there, where `panther health` asks too. |
 | `--reload` | off | Restart when source files change. For development only. |
 
 **Needs no feature.** With the `database` feature on, it first checks the database server's
@@ -661,13 +698,14 @@ See [Manage API keys and roles](../how-to/api-keys-and-roles.md).
 Run queued jobs until you stop it.
 
 ```text
-panther worker [--queue NAME ...] [--concurrency N]
+panther worker [--queue NAME ...] [--concurrency N] [--heartbeat PATH]
 ```
 
 | Option | Default | Meaning |
 |---|---|---|
 | `--queue NAME` | `default` and `mail` | A queue to serve. Repeat it to serve several; earlier ones are served first. Giving any `--queue` replaces both defaults. |
 | `--concurrency INTEGER` | `4` | Jobs to run at once, from 1 to 256. |
+| `--heartbeat PATH` | `BAST_HEARTBEAT_FILE`, else none | A file to touch every 10 seconds while the worker runs, for [`panther health --heartbeat`](#health). The first touch is made before the worker takes a job, and it keeps touching while it finishes its jobs on shutdown. The directory must exist and be writable, or the worker refuses to start. Without it nothing is written. |
 
 **Needs the `jobs` feature, with `QUEUE_DRIVER=redis`** and a reachable Redis or Valkey 7+ server.
 `mail` is a built-in queue; the default serves it so queued mail is sent.
@@ -697,6 +735,11 @@ $ panther worker --concurrency 0
 Error: Invalid value for '--concurrency': 0 is not in the range 1<=x<=256.
 $ panther worker --queue ""
 Error: --queue needs a name.
+$ panther worker --heartbeat /nonexistent/w.beat
+Usage: panther worker [OPTIONS]
+Try 'panther worker --help' for help.
+
+Error: The heartbeat directory /nonexistent does not exist: create it or give another path.
 ```
 
 Run as many workers as you need, on one host or several. Delivery is at least once, so write jobs
@@ -707,10 +750,11 @@ that can run twice. See [Jobs](../features/jobs.md) and [Run a background job](.
 Queue the recurring jobs of `config/schedule.py` until you stop it.
 
 ```text
-panther scheduler
+panther scheduler [--heartbeat PATH]
 ```
 
-It takes no options. **Needs the `jobs` feature, with `QUEUE_DRIVER=redis`.** The scheduler only
+`--heartbeat PATH` (or `BAST_HEARTBEAT_FILE`) is the same file the [worker](#worker) touches, for
+[`panther health --heartbeat`](#health). **Needs the `jobs` feature, with `QUEUE_DRIVER=redis`.** The scheduler only
 queues jobs; a [worker](#worker) runs them. On start it prints one line per entry (name, cron,
 time zone, next fire in UTC) and `Scheduler serving N entries` on standard error, then one line
 for each job it queues. Several schedulers may run for availability: each fire is queued once.
@@ -735,6 +779,139 @@ Error: Could not reach Redis: ConnectionError (details withheld: they may contai
 
 The second message was run; the first and third are the same checks as `worker`. See
 [Scheduling](../features/scheduling.md) and [Schedule a recurring job](../how-to/recurring-job.md).
+
+## `docker`
+
+Write a `Dockerfile`, a `.dockerignore` and a `compose.yaml` that match the features in
+`config/app.py`. Run it in the project's root.
+
+```text
+panther docker [--database postgres|mysql] [--force]
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--database postgres\|mysql` | `postgres` | The database server in `compose.yaml`, with the `database` feature. Without that feature it is ignored, with a warning. `sqlite`, `mssql` and `oracle` are refused. |
+| `--force` | off | Replace the files when they exist. Without it, `panther docker` writes nothing if any of the three exists. |
+
+**Needs no feature.** It reads `config/app.py` without starting the app, so it needs no settings.
+The `Dockerfile` is multi-stage: `uv sync --locked` into a virtualenv, then a slim runtime image
+that runs as user 10001, with a `HEALTHCHECK` that runs `python -m bast.health` (the check of
+[`panther health`](#health), which starts faster). The
+`compose.yaml` is for local development only: `DEBUG` is on and the passwords are throwaway. Every
+image is pinned by digest. Which services it holds depends on the features:
+
+| Feature | Services added |
+|---|---|
+| (always) | `app`, on `127.0.0.1:8000` |
+| `database` | `db` (PostgreSQL 17, or MySQL 8.4 with `--database mysql`) and `migrate`, which runs `panther migration:run` once |
+| `jobs` | `worker`, `redis`, and `scheduler` when `config/schedule.py` has entries (read as text; an empty schedule is left out, with a note). Worker and scheduler health checks use [`--heartbeat`](#worker) |
+| `rate_limits` | `redis`, with `RATE_LIMIT_STORE=redis` |
+| `storage` | `s3` (SeaweedFS, on `127.0.0.1:8333`) and `s3-bucket`, which creates the bucket `bast-dev`. The app gets `STORAGE_ALLOW_HTTP_ENDPOINT=true`; see [S3 in the stack](../how-to/docker.md#s3-in-the-stack) |
+
+The passwords come from `DB_PASSWORD`, `DB_ROOT_PASSWORD`, `REDIS_PASSWORD` and `S3_SECRET` in your
+shell or in the `.env` next to the file, and default to `change-me`. `DB_PASSWORD` and `REDIS_PASSWORD`
+go into URLs as they are, so use only letters, digits and `-`, `.`, `_`, `~` in them. `APP_KEY` is
+required and comes from the same places.
+
+```text
+$ panther docker
+Database: postgres (the default; pass --database mysql for MySQL).
+Wrote Dockerfile, .dockerignore, compose.yaml
+pyproject.toml: its Bast lacks extras these features need. Fix it with:
+  uv add 'Bast[auth,jobs,postgres,s3,sqlite]'
+Next: uv lock   (the image installs exactly what uv.lock pins)
+Then: docker compose up --build
+```
+
+It never edits `pyproject.toml`. When the features need Bast extras the project does not ask for,
+it prints the `uv add` line that adds them, and when there is no `uv.lock` it says to run `uv lock`.
+Without a `[tool.uv.sources]` entry for Bast, it prints a `uv add` line with `--git` as well, because
+Bast is not on PyPI.
+
+With `storage` and a `config/storage.py`, `compose.yaml` sets no `STORAGE_DISK` or `SPACES_*`.
+It passes the server's address as `DEV_S3_*` variables, and `panther docker` prints a snippet to add
+at the end of `config/storage.py` (a disk named `compose-s3` that exists only when those variables are
+set) and a `compose.override.yaml` that makes it the default. The command never writes that file, and
+`--force` never touches it. See [S3 in the stack](../how-to/docker.md#s3-in-the-stack).
+
+Refusals, as printed:
+
+```text
+$ panther docker              # the files exist
+Database: postgres (the default; pass --database mysql for MySQL).
+Error: Dockerfile, .dockerignore, compose.yaml already exist; nothing was written. Pass --force to replace them.
+$ panther docker --database sqlite
+Usage: panther docker [OPTIONS]
+Try 'panther docker --help' for help.
+
+Error: --database: SQLite runs inside the app's own container, so Compose has no database server for it; use postgres or mysql.
+$ panther docker --database mssql
+Usage: panther docker [OPTIONS]
+Try 'panther docker --help' for help.
+
+Error: --database: SQL Server needs Microsoft's ODBC driver in the image, which the generated Dockerfile does not install; use postgres or mysql.
+$ panther docker --force      # a directory named compose.yaml
+Database: postgres (the default; pass --database mysql for MySQL).
+Error: compose.yaml is a directory; remove it first. Nothing was written.
+```
+
+Every file is checked before any is written, so a refusal changes nothing. A symbolic link in place of
+one of the files is refused, even with `--force`, and so is a file or folder it cannot write. With
+`jobs` and a `config/schedule.py` that has no entries, it writes no `scheduler` and says so:
+
+```text
+config/schedule.py has no entries, so compose.yaml has no scheduler (it would exit at start). Add entries, then run `panther docker --force`.
+```
+
+See [Deploy with Docker](../how-to/docker.md).
+
+## `health`
+
+Check that the app, a worker or a scheduler is alive. It is what a container `HEALTHCHECK` runs.
+
+```text
+panther health [--url URL] [--timeout SECONDS]
+panther health --heartbeat PATH [--max-age SECONDS]
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--url URL` | `http://127.0.0.1:$PORT/health` (`PORT` is 8000 when unset) | The health URL of the web app. Healthy means an HTTP 200 answer. |
+| `--timeout SECONDS` | `3` | How long to wait for the app. |
+| `--heartbeat PATH` | none | Check a heartbeat file of a worker or scheduler instead of the web app. |
+| `--max-age SECONDS` | `60` | How old the heartbeat file may be. |
+
+It exits 0 when healthy and 1 when not, with one line on standard error saying why, and 2 for a bad
+option. It does not load your app or its settings, so it works with no environment. It asks the URL
+directly (never through a proxy) and fetches only `http` and `https` URLs.
+
+`python -m bast.health` runs the same check with the same options, exit codes and messages, without
+loading the rest of the CLI: about 0.1 s of CPU against about 0.4 s for `panther health`. The generated
+`Dockerfile` and `compose.yaml` use it, so a check stays well inside its timeout under a CPU limit.
+
+For the web app, it asks `GET /health` for a `200` within `--timeout` seconds. For a heartbeat, the
+file must exist and have been touched within `--max-age` seconds of now. A file dated in the future
+counts only while it is no more than `--max-age` ahead, so a clock stepped back does not hide a stuck
+process. The check proves the process is running. It does not check Redis, the database or the jobs.
+
+```text
+$ panther health --url http://127.0.0.1:9/health --timeout 1
+Unhealthy: could not connect to http://127.0.0.1:9/health.
+$ panther health --heartbeat /tmp/nope.beat
+Unhealthy: the heartbeat /tmp/nope.beat is missing.
+$ panther health --heartbeat /tmp/worker.beat --max-age 60
+Unhealthy: the heartbeat /tmp/worker.beat is stale (older than 60 seconds).
+```
+
+All three were run for this page (the last on a file dated 2020). The other answers are
+`Unhealthy: URL did not answer within 3 seconds.` (a slow app), `Unhealthy: URL answered 503, not 200.`
+and `Unhealthy: URL is not an http or https URL with a host and a valid port.` A `PORT` that is not a
+number from 1 to 65535 gives `Unhealthy: PORT must be a port number from 1 to 65535, not '...'.`, and a
+heartbeat path that is not a regular file (a directory, say) is reported as missing. A healthy check prints
+nothing and exits 0. The image's `HEALTHCHECK` runs `python -m bast.health`; Compose runs its heartbeat
+form for the worker and the scheduler. See
+[Deploy with Docker](../how-to/docker.md#health-checks-for-workers-and-schedulers).
 
 ## `jobs:failed`
 
@@ -835,8 +1012,8 @@ panther jobs:reseal JOB_ID [--yes] [--old-key-stdin] [--show-inputs]
 | Option | Default | Meaning |
 |---|---|---|
 | `--yes` | off | Do not ask before re-signing, for scripts. The job is still shown. |
-| `--old-key-stdin` | off | For a `mail.send` job, read the old `APP_KEY` from the first line of standard input instead of a hidden prompt. On a terminal the key is still asked for hidden, so it is never echoed. |
-| `--show-inputs` | off | Show the values of the job's inputs, cleaned and cut short, instead of a digest of each. A `mail.send` job's sealed message is never shown. |
+| `--old-key-stdin` | off | For a `mail.send` job, or a job with sealed inputs, read the old `APP_KEY` from the first line of standard input instead of a hidden prompt. On a terminal the key is still asked for hidden, so it is never echoed. |
+| `--show-inputs` | off | Show the values of the job's inputs, whole, with control characters cleaned, instead of a digest of each. A sealed input (a job's secret input, or a `mail.send` job's message) is never shown. |
 
 **Needs the `jobs` feature, with `QUEUE_DRIVER=redis`.** This is the way back for jobs refused after
 a leaked key was replaced ([`key:rotate --leaked`](#keyrotate)). The old key is configured nowhere,
@@ -864,7 +1041,8 @@ Everything but the id comes from the stored envelope and its parked status, whic
 verified, so each line is marked `(unverified)`. Each input is shown by name with a digest of its
 value: the first 12 hex digits of a SHA-256 over the value as compact JSON with sorted keys. That
 tells two jobs apart, or matches a value you already know, without printing it. With
-`--show-inputs` the values themselves are shown instead, each cut to 60 characters:
+`--show-inputs` the values themselves are shown instead, each in full (nothing can hide past a
+cut, since the job is re-signed exactly as shown):
 
 ```text
 Inputs (unverified): month=2026-11, report_id=42
@@ -875,7 +1053,7 @@ and queues it again, with its attempts reset, and then it prints `Re-signed JOB_
 queued it again`. A no, or no answer, leaves it parked, unchanged.
 
 A `mail.send` job's message was encrypted with the leaked key too. The command shows the job first,
-with the message as `message=(sealed message: not shown)`, then asks for the old `APP_KEY` with a
+with the message as `message=(sealed: not shown)`, then asks for the old `APP_KEY` with a
 hidden prompt. It uses the key for this run only, and never prints or stores it (surrounding spaces
 and the final newline are dropped). It then adds two lines, marked `(unverified)`: `Recipients` (to,
 then cc and bcc, each marked) and `Subject`. It never shows the body, with or without
@@ -890,6 +1068,19 @@ After you confirm, it encrypts the message again with `APP_KEY`. A key that does
 stops the command, and nothing is changed. Without the old key the mail job cannot be resealed. A
 parked mail job you will not reseal still holds a message anyone with the leaked key can read: delete
 it, as [the leak steps](../deployment/configuration.md#a-leaked-key) show.
+
+A job with secret inputs keeps them encrypted with the leaked key too. Each of them is shown as
+`name=(sealed: not shown)`, with or without `--show-inputs`, and the command asks for the old
+`APP_KEY` the same way. A job that has both a mail message and sealed inputs is asked for the key
+once. A key that does not open them stops the command, and nothing is changed. The worker runs the
+job with the encrypted inputs, not the ones shown, so before it asks you to confirm the command
+checks that they are the inputs it showed, apart from the secrets: it builds the shown copy from them
+again, the way queuing the job did, with `"[redacted]"` only where a secret sits. A job whose encrypted inputs say
+anything else was forged, by whoever held the leaked key, to show you one job and run another: it is
+refused, left parked and unchanged. So is a job with encrypted inputs whose name is not a job this
+app runs: without it nothing can say which inputs were secret, and so is a job whose secret was
+passed in an untyped field (a `SecretStr` in a `dict[str, Any]`), since nothing in its opened inputs
+says that value was secret. After you confirm, the inputs are encrypted again with `APP_KEY`.
 
 With no terminal, pass the key on standard input with `--old-key-stdin`, so it is never in the
 command line or your shell history, for example
@@ -928,19 +1119,20 @@ Jobs signed with APP_KEY: 42
 Jobs that need a previous key (ready, delayed or parked): 0
 Jobs that need a previous key (in flight): 0
 Jobs no configured key verifies: 0
-Mail no configured key opens: 0
+Jobs whose sealed inputs or mail no configured key opens: 0
 Safe to remove APP_KEY_PREVIOUS from the queue's side
 Also wait until access tokens signed with an old key have expired (900 seconds, ACCESS_TOKEN_TTL) and no storage link an old key signed is still needed (they last up to 7 days) before removing it
 ```
 
 - `Jobs that need a previous key` counts jobs a staged or previous key signed. A `mail.send` job
-  counts too when its message is still sealed with an old key. Jobs a worker holds right now are
+  counts too when its message is still sealed with an old key, and so does a job whose sealed inputs
+  are. Jobs a worker holds right now are
   counted on their own line.
 - `Jobs no configured key verifies` are refused when they run, whichever keys you keep. After a leak,
   these are the jobs to review with [`jobs:failed`](#jobsfailed) and [`jobs:reseal`](#jobsreseal).
-- `Mail no configured key opens` counts `mail.send` jobs whose envelope verifies but whose message no
-  configured key decrypts. They fail when they run too. [`key:reseal`](#keyreseal) counts them under
-  the same name.
+- `Jobs whose sealed inputs or mail no configured key opens` counts jobs whose envelope verifies but
+  whose sealed inputs, or `mail.send` message, no configured key decrypts. They fail when they run
+  too. [`key:reseal`](#keyreseal) counts them under the same name.
 - While any job still needs a previous key, the safe line is replaced by `Not yet: run `panther
   key:reseal` (a job in flight moves to APP_KEY when it is retried or finishes), then `panther
   key:status` again`. With no previous keys configured it says `No previous keys are configured: there
@@ -969,19 +1161,20 @@ panther key:reseal
 
 It takes no options. **Needs the `jobs` feature, with `QUEUE_DRIVER=redis`.** Run it after you
 promote a key. It moves every ready, delayed or parked job that a staged or previous key signed to
-`APP_KEY`. For a `mail.send` job it also encrypts the queued message again with `APP_KEY` first.
+`APP_KEY`. It also encrypts a job's sealed inputs, and a `mail.send` job's queued message, again with
+`APP_KEY` first.
 
 ```text
 Resealed: 42
 Skipped (taken or changed meanwhile): 0
-Mail no configured key opens: 0
+Jobs whose sealed inputs or mail no configured key opens: 0
 Left for review (no configured key verifies them): 0
 ```
 
 - Each job is written back only if nobody took or changed it in the meantime. One that was is
   counted as skipped. Run the command again.
-- A `mail.send` job whose message no configured key opens is left as it is, and counted under the
-  same name [`key:status`](#keystatus) uses.
+- A job whose sealed inputs, or `mail.send` message, no configured key opens is left as it is, and
+  counted under the same name [`key:status`](#keystatus) uses.
 - Jobs in flight are left alone: the worker re-signs one when it retries or parks it.
 - Jobs no configured key verifies are left for review, never re-signed in bulk. After a leak, use
   [`jobs:reseal`](#jobsreseal) for them.

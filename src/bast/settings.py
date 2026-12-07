@@ -4,9 +4,9 @@ Real environment variables override `.env`. Every setting is optional: each modu
 
 import json
 import math
-from typing import Annotated, Final, Literal, cast
+from typing import Annotated, Final, Literal, Self, cast
 
-from pydantic import AfterValidator, BeforeValidator, Field, SecretStr
+from pydantic import AfterValidator, BeforeValidator, Field, SecretStr, ValidationInfo, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from bast._client import parse_trusted
@@ -153,6 +153,11 @@ class Settings(BaseSettings):
     """Most root fields (aliases and fragments included) in one GraphQL operation; refused before execution."""
     graphql_max_relation_loads: int = 2000
     """Most relation fields one GraphQL request may load; further ones fail with `bad_request`."""
+    graphql_max_connections: int = Field(default=1, ge=1)
+    """Most database connections one GraphQL request holds at once (`GRAPHQL_MAX_CONNECTIONS`): root fields
+    and relation loads past it wait their turn inside the request. At most `database_pool_size` +
+    `database_max_overflow` (refused above it). Keep it below the pool: equal to it, one request can still
+    hold every connection."""
     graphql_ide: Annotated[bool | None, BeforeValidator(_empty_is_unset)] = None
     """Serve GraphiQL at GET /graphql; unset (or empty), it follows `debug`. Read `graphql_ide_enabled`, the
     effective value, rather than this field. Introspection is always on."""
@@ -172,6 +177,12 @@ class Settings(BaseSettings):
     spaces_endpoint: str | None = None
     spaces_path_style: bool = False
     """Put the bucket in the URL path (`SPACES_ENDPOINT` pointing at MinIO without MINIO_DOMAIN) rather than the host name."""
+    spaces_public_endpoint: Annotated[str | None, BeforeValidator(_empty_is_unset)] = None
+    """Where presigned links point, when a browser reaches the storage server differently from the app
+    (`http://localhost:8333` for a server the app reaches as `http://s3:8333`). Unset (or empty), links use `SPACES_ENDPOINT`."""
+    storage_allow_http_endpoint: bool = False
+    """Accept plain-http S3 endpoints to hosts other than this machine, for a storage server in a local
+    Compose network. Honoured only with `DEBUG=true`: set without it, startup refuses (credentials would travel in the clear)."""
     upload_max_bytes: int = 10 * 1024 * 1024
     """The largest file an upload may be (10 MB)."""
     request_max_bytes: int = 1024 * 1024
@@ -211,6 +222,29 @@ class Settings(BaseSettings):
     rate_limit_fail: Literal["open", "closed"] = "open"
     """What a limit does when the store cannot be reached (`RATE_LIMIT_FAIL`): let the call through (open) or refuse it
     (closed). A limit that sets its own `fail` keeps it; the built-in auth limits fail closed."""
+
+    @field_validator("storage_allow_http_endpoint")
+    @classmethod
+    def _http_endpoint_only_in_debug(cls, value: bool, info: ValidationInfo) -> bool:
+        # A field error, not a model one: it names this setting, and its input is this value alone (a
+        # model-level error would quote the start of every setting, APP_KEY first). `debug` is declared
+        # above, so it is read already; when it is itself invalid, its own error is reported instead.
+        if value and info.data.get("debug") is False:
+            raise ValueError(
+                "STORAGE_ALLOW_HTTP_ENDPOINT=true is only for development: set DEBUG=true as well, or remove "
+                "STORAGE_ALLOW_HTTP_ENDPOINT (production S3 endpoints must be https)"
+            )
+        return value
+
+    @model_validator(mode="after")
+    def _graphql_connections_within_pool(self) -> Self:
+        pool = self.database_pool_size + self.database_max_overflow
+        if self.graphql_max_connections > pool:
+            raise ValueError(
+                f"GRAPHQL_MAX_CONNECTIONS ({self.graphql_max_connections}) is more than the pool holds "
+                f"(DATABASE_POOL_SIZE + DATABASE_MAX_OVERFLOW = {pool}): one GraphQL request could want more connections than the pool has"
+            )
+        return self
 
     @property
     def graphql_ide_enabled(self) -> bool:

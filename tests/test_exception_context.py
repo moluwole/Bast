@@ -135,11 +135,12 @@ async def test_a_failed_aws_credential_lookup_keeps_nothing(monkeypatch: pytest.
     assert_unchained(raised.value)
 
 
-def test_a_refused_old_app_key_is_not_kept(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(("mail", "inputs"), [(True, False), (False, True)])
+def test_a_refused_old_app_key_is_not_kept(monkeypatch: pytest.MonkeyPatch, mail: bool, inputs: bool) -> None:
     monkeypatch.setattr(cli, "_stdin_is_terminal", lambda: False)
     monkeypatch.setattr("sys.stdin", io.StringIO("hunter2-" + "x" * 40 + "\udcff\n"))  # an undecodable byte
     with pytest.raises(Exception, match="nothing was changed") as raised:
-        cli._old_mail_key(True)  # pyright: ignore[reportPrivateUsage]
+        cli._old_keys(True, mail=mail, inputs=inputs)  # pyright: ignore[reportPrivateUsage]
     assert_unchained(raised.value)
 
 
@@ -189,5 +190,5 @@ def test_an_old_app_key_that_cannot_be_decoded_is_not_kept(monkeypatch: pytest.M
     monkeypatch.setattr(cli, "_stdin_is_terminal", lambda: False)
     monkeypatch.setattr("sys.stdin", io.TextIOWrapper(io.BytesIO(b"hunter2-\xff\n"), encoding="utf-8"))
     with pytest.raises(click.ClickException, match="not valid text") as raised:
-        cli._old_mail_key(True)  # pyright: ignore[reportPrivateUsage]
+        cli._old_keys(True, mail=True, inputs=False)  # pyright: ignore[reportPrivateUsage]
     assert_unchained(raised.value)

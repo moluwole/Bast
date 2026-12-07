@@ -19,7 +19,7 @@ runner = CliRunner()
 SETTINGS = (
     "APP_NAME APP_KEY DEBUG DATABASE_URL MAIL_MAILER MAIL_HOST MAIL_PORT MAIL_USERNAME MAIL_PASSWORD "
     "MAIL_FROM_ADDRESS ACCESS_TOKEN_TTL REFRESH_TOKEN_TTL ORGANIZATION_HEADER MAX_PAGE_SIZE DEFAULT_PAGE_SIZE "
-    "GRAPHQL_MAX_DEPTH GRAPHQL_MAX_ROOT_FIELDS GRAPHQL_MAX_RELATION_LOADS GRAPHQL_IDE "
+    "GRAPHQL_MAX_DEPTH GRAPHQL_MAX_ROOT_FIELDS GRAPHQL_MAX_RELATION_LOADS GRAPHQL_MAX_CONNECTIONS GRAPHQL_IDE "
     "CORS_ALLOWED_ORIGINS CORS_ALLOWED_METHODS CORS_ALLOWED_HEADERS CORS_EXPOSED_HEADERS CORS_MAX_AGE"
 ).split()
 
@@ -34,7 +34,7 @@ with TestClient(app) as client:
 
 
 def _purge_project_modules() -> None:
-    for name in [n for n in sys.modules if n.split(".")[0] in {"config", "app", "models", "actions", "policies"}]:
+    for name in [n for n in sys.modules if n.split(".")[0] in {"config", "app", "models", "actions", "policies", "notifications"}]:
         del sys.modules[name]
 
 
@@ -73,6 +73,7 @@ def test_new_project_starts_with_no_features_and_serves(tmp_path: Path, monkeypa
         "models/__init__.py",
         "actions/__init__.py",
         "policies/__init__.py",
+        "notifications/__init__.py",
         ".env.example",
         ".env",
         ".gitignore",
@@ -495,3 +496,111 @@ def test_create_mailer_keeps_an_existing_tests_init(new_project: Path) -> None:
     (new_project / "tests" / "__init__.py").write_text("# mine\n")
     assert runner.invoke(main, ["create:mailer", "Postmark"]).exit_code == 0
     assert (new_project / "tests" / "__init__.py").read_text() == "# mine\n"
+
+
+NOTIFICATION_NAMES = [("InvoicePaid", "invoice_paid"), ("order-shipped", "order_shipped")]
+
+
+def test_new_project_lists_the_notifications_package_and_creates_it(new_project: Path) -> None:
+    app_text = (new_project / "app.py").read_text()
+    assert 'modules=["models", "policies", "actions", "notifications"]' in app_text
+    assert "notifications" in app_text.split("Bast(")[0]  # the docstring says so
+    assert (new_project / "notifications" / "__init__.py").read_text() == ""
+
+
+@pytest.mark.parametrize(("name", "snake"), NOTIFICATION_NAMES)
+def test_create_notification_writes_a_notification_with_both_channels(new_project: Path, name: str, snake: str) -> None:
+    (new_project / "config" / "app.py").write_text('features: list[str] = ["database", "auth", "notifications", "mail"]\n')
+    result = runner.invoke(main, ["create:notification", name])
+    assert result.exit_code == 0, result.output
+    assert f"notifications/{snake}.py" in result.output
+    assert "WARNING" not in result.output
+    assert (new_project / "notifications" / "__init__.py").is_file()
+    checked = _python(
+        new_project,
+        f"import notifications.{snake} as m\n"
+        "from bast.notifications import Notification\n"
+        "cls = [c for c in vars(m).values() if isinstance(c, type) and issubclass(c, Notification) and c is not Notification]\n"
+        "assert len(cls) == 1, cls\n"
+        "print(cls[0].channels, cls[0].kind)",
+    )
+    assert checked.returncode == 0, checked.stderr
+    assert checked.stdout.strip() == f"('mail', 'in_app') {snake}"
+
+
+def test_create_notification_refuses_to_overwrite(new_project: Path) -> None:
+    assert runner.invoke(main, ["create:notification", "InvoicePaid"]).exit_code == 0
+    path = new_project / "notifications" / "invoice_paid.py"
+    path.write_text("# edited")
+    again = runner.invoke(main, ["create:notification", "InvoicePaid"])
+    assert again.exit_code != 0
+    assert "already exists" in again.output
+    assert path.read_text() == "# edited"
+
+
+@pytest.mark.parametrize("bad", ["9notice", "a.b", "notification"])
+def test_create_notification_rejects_unusable_names(new_project: Path, bad: str) -> None:
+    assert runner.invoke(main, ["create:notification", bad]).exit_code != 0
+    assert not (new_project / "notifications" / f"{bad}.py").exists()
+
+
+def test_create_notification_warns_about_features_that_are_off(new_project: Path) -> None:
+    result = runner.invoke(main, ["create:notification", "InvoicePaid"])
+    assert result.exit_code == 0, result.output
+    assert "'notifications' feature is off" in result.output
+    assert "'mail' feature is off" in result.output
+    (new_project / "config" / "app.py").write_text('features: list[str] = ["database", "auth", "notifications", "mail"]\n')
+    _purge_project_modules()
+    quiet = runner.invoke(main, ["create:notification", "OrderShipped"])
+    assert quiet.exit_code == 0, quiet.output
+    assert "WARNING" not in quiet.output
+
+
+def test_create_notification_warns_when_the_app_does_not_list_the_package(new_project: Path) -> None:
+    (new_project / "config" / "app.py").write_text('features: list[str] = ["database", "auth", "notifications", "mail"]\n')
+    app_file = new_project / "app.py"
+    app_file.write_text(app_file.read_text().replace(', "notifications"', ""))
+    result = runner.invoke(main, ["create:notification", "InvoicePaid"])
+    assert result.exit_code == 0, result.output
+    assert "WARNING" in result.output
+    assert "app.py" in result.output and '"notifications"' in result.output and "modules" in result.output
+
+
+def _start_command(root: Path) -> subprocess.CompletedProcess[str]:
+    return _python(root, "from starlette.testclient import TestClient\nfrom app import app\nwith TestClient(app): print('started')")
+
+
+def test_a_mail_notification_stops_startup_while_mail_is_off_and_starts_with_it_on(new_project: Path) -> None:
+    (new_project / ".env").write_text(
+        (new_project / ".env").read_text() + "\nDATABASE_URL=sqlite+aiosqlite:///app.db\n"
+    )
+    config = new_project / "config" / "app.py"
+    config.write_text('features: list[str] = ["database", "auth", "notifications"]\n')
+    assert runner.invoke(main, ["create:notification", "InvoicePaid"]).exit_code == 0
+    refused = _start_command(new_project)
+    assert refused.returncode != 0
+    assert "InvoicePaid sends mail but the 'mail' feature is off" in refused.stderr
+    config.write_text('features: list[str] = ["database", "auth", "notifications", "mail"]\n')
+    started = _start_command(new_project)
+    assert started.returncode == 0, started.stderr
+    assert started.stdout.strip() == "started"
+
+
+def test_create_notification_accepts_names_only_other_templates_import(new_project: Path) -> None:
+    assert runner.invoke(main, ["create:notification", "Model"]).exit_code == 0
+    assert (new_project / "notifications" / "model.py").is_file()
+    assert runner.invoke(main, ["create:notification", "MailContent"]).exit_code != 0
+
+
+def test_create_notification_ignores_a_commented_out_modules_line(new_project: Path) -> None:
+    (new_project / "config" / "app.py").write_text('features: list[str] = ["database", "auth", "notifications", "mail"]\n')
+    app_file = new_project / "app.py"
+    app_file.write_text(
+        app_file.read_text().replace(
+            'modules=["models", "policies", "actions", "notifications"]', 'modules=["models", "policies", "actions"]'
+        )
+        + '\n# Bast(modules=["models", "notifications"])\n'
+    )
+    result = runner.invoke(main, ["create:notification", "InvoicePaid"])
+    assert result.exit_code == 0, result.output
+    assert 'does not list "notifications"' in result.output

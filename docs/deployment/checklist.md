@@ -90,6 +90,8 @@ a feature apply only when that feature is on in `config/app.py`.
 - [ ] `APP_URL` is the public address. [Settings](../deploying.md#settings)
 - [ ] If more than one host runs the app, the disk is S3-compatible: a local disk is a directory on one
       host. [The app](../deploying.md#the-app)
+- [ ] `STORAGE_ALLOW_HTTP_ENDPOINT` is unset, and every S3 endpoint is `https`. The setting is for a
+      development Compose stack and needs `DEBUG=true`. [Storage](../features/storage.md#a-server-in-a-compose-network)
 - [ ] You treat storage links as secrets until they expire, keep personal data out of file paths, and
       keep a bucket private. [Storage](../features/storage.md)
 

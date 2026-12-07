@@ -4,8 +4,8 @@ Users never touch Alembic or Granian directly. The app comes from `--app module:
 `APP_MODULE` environment variable (default `app:app`); `attr` is a `Bast` instance or a
 zero-argument factory returning one. The current directory is importable, as with uvicorn.
 
-- `panther run [--host H] [--port P] [--reload]`: serves the app with Granian; prints the GraphiQL
-  playground's URL when it is on (`Settings.graphql_ide_enabled`).
+- `panther run [--host H] [--port P] [--reload]`: serves the app with Granian (the port defaults to
+  PORT, else 8000); prints the GraphiQL playground's URL when it is on (`Settings.graphql_ide_enabled`).
 - `panther migration:create -m "message"`: creates `./migrations/` on first use, then writes a
   revision for the difference between the registered models and the database (nothing, and "No
   changes detected", when there is none).
@@ -39,6 +39,9 @@ zero-argument factory returning one. The current directory is importable, as wit
   `APP_KEY` (re-encrypting queued mail and sealed job inputs), each in a compare-and-set (`bast.jobs.reseal`).
 - `panther new NAME`: creates a project directory (kernel-only: no features on, a fresh `APP_KEY`,
   `DEBUG=true` in its `.env` but not in `.env.example`).
+- `panther docker [--database postgres|mysql] [--force]`: writes a `Dockerfile`, `.dockerignore` and a local
+  development `compose.yaml` for the features in `config/app.py` (`bast.docker`); never overwrites without
+  `--force` and never edits `pyproject.toml` (it prints the `uv add` line for missing extras).
 - `panther create:model|action|policy NAME`: (`create:action` also writes the policy stub) writes `models/`, `actions/` or `policies/<name>.py`
   in the current directory from a template; never overwrites. They need no registration: `Bast`
   imports every file of the listed packages.
@@ -55,7 +58,10 @@ Alembic's configuration is built in memory; no `alembic.ini` is written.
 """
 
 import asyncio
+import contextlib
 import importlib
+import importlib.metadata
+import json
 import inspect
 import ipaddress
 import keyword
@@ -65,12 +71,13 @@ import secrets
 import signal
 import stat
 import sys
-from collections.abc import Awaitable, Callable
+import tomllib
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from datetime import UTC, datetime
 from importlib import resources
 from string import Template
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import parse_qs, quote, quote_plus, unquote, urlsplit
 
 import click
@@ -85,6 +92,7 @@ from bast.errors import ConfigurationError
 from bast.graphql import PATH as GRAPHQL_PATH
 
 if TYPE_CHECKING:  # the database extra (alembic, SQLAlchemy) is imported only by the commands that use it
+    from bast.docker import Database
     from alembic.config import Config
     from alembic.util.exc import CommandError
     from sqlalchemy.exc import SQLAlchemyError
@@ -761,6 +769,7 @@ _PROJECT_FILES = (
     ("env.example.tmpl", ".env.example"),
     ("gitignore.tmpl", ".gitignore"),
     ("pytest.ini.tmpl", "pytest.ini"),
+    ("pyproject.toml.tmpl", "pyproject.toml"),
     ("tests/__init__.py.tmpl", "tests/__init__.py"),
     ("tests/conftest.py.tmpl", "tests/conftest.py"),
     ("tests/test_health.py.tmpl", "tests/test_health.py"),
@@ -772,6 +781,47 @@ def _template(*parts: str) -> str:
     for part in parts:
         source = source / part
     return source.read_text(encoding="utf-8")
+
+
+_BAST_REPOSITORY = "https://github.com/moluwole/Bast"
+
+
+def _is_bast_repository(url: object) -> bool:
+    """Whether `url` (from `direct_url.json`) is the Bast repository on GitHub, over https. A fork's or a
+    mirror's commit may not exist there, so only this one's commit is pinned."""
+    if not isinstance(url, str):
+        return False
+    parts = urlsplit(url)
+    path = parts.path.rstrip("/").removesuffix(".git")
+    return (
+        parts.scheme in ("https", "git+https")
+        and parts.netloc.lower() == "github.com"
+        and path.lower() == urlsplit(_BAST_REPOSITORY).path.lower()
+    )
+
+
+def _bast_commit() -> str | None:
+    """The commit this install of Bast was made from, when that was the Bast repository itself (not a fork
+    or a mirror); None otherwise (an editable or local install, or no commit recorded)."""
+    commit: object = None
+    try:
+        raw = importlib.metadata.distribution("Bast").read_text("direct_url.json")
+        origin: Any = json.loads(raw) if raw else None
+        if isinstance(origin, dict) and _is_bast_repository(cast("dict[str, Any]", origin).get("url")):
+            vcs: Any = cast("dict[str, Any]", origin).get("vcs_info")
+            if isinstance(vcs, dict) and cast("dict[str, Any]", vcs).get("vcs") == "git":
+                commit = cast("dict[str, Any]", vcs).get("commit_id")
+    except (importlib.metadata.PackageNotFoundError, ValueError, OSError):
+        pass
+    return commit if isinstance(commit, str) and re.fullmatch(r"[0-9a-f]{40}", commit) else None
+
+
+def _bast_source() -> str:
+    """The uv source for Bast in a new project's pyproject.toml. Bast is not on PyPI (the name there
+    is the old 1.x), so it comes from git: `_bast_commit()`, else `main`."""
+    if commit := _bast_commit():
+        return f'{{ git = "{_BAST_REPOSITORY}", rev = "{commit}" }}'
+    return f'{{ git = "{_BAST_REPOSITORY}", branch = "main" }}  # follows main: pin a commit with rev = "<sha>"'
 
 
 _PROJECT_NAME = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9_-])?")
@@ -800,6 +850,10 @@ def _check_project_name(name: str) -> None:
         )
     if name.split(".")[0].lower() in _RESERVED_PROJECT_NAMES:
         raise click.UsageError(f"{name!r} cannot be a project name: Windows reserves it for a device.")
+    if _distribution_name(name) == "bast":
+        raise click.UsageError(
+            f"{name!r} cannot be a project name: the project would depend on itself (it needs Bast). Pick another name."
+        )
 
 
 def _development_env(example: str) -> str:
@@ -808,6 +862,11 @@ def _development_env(example: str) -> str:
     if count != 1:  # the template is ours: a test keeps the line there
         raise RuntimeError("the project template's .env.example has no '# DEBUG=false' line")
     return env
+
+
+def _distribution_name(name: str) -> str:
+    """NAME as a normalised (PEP 503) project name, which `uv` requires of `[project] name`."""
+    return re.sub(r"[-_.]+", "-", name).strip("-").lower()
 
 
 @main.command("new")
@@ -828,13 +887,178 @@ def new(name: str) -> None:
     for source, target in _PROJECT_FILES:
         destination = root / target
         destination.parent.mkdir(parents=True, exist_ok=True)
-        destination.write_text(_template("project", *source.split("/")), encoding="utf-8")
+        text = _template("project", *source.split("/"))
+        if target == "pyproject.toml":
+            text = Template(text).substitute(name=_distribution_name(name), bast_source=_bast_source())
+        destination.write_text(text, encoding="utf-8")
     env = root / ".env"
     env.touch(mode=0o600)
     env.write_text(_development_env((root / ".env.example").read_text(encoding="utf-8")), encoding="utf-8")
     _write_app_key(env, force=False)
     click.echo(f"Created {name}/ with a new APP_KEY in {name}/.env")
     click.echo(f"Next: cd {name} && panther run   (features are chosen in config/app.py)")
+
+
+_COMPOSE_DATABASES = ("postgres", "mysql")
+_OTHER_DATABASES = {
+    "sqlite": "SQLite runs inside the app's own container, so Compose has no database server for it",
+    "mssql": "SQL Server needs Microsoft's ODBC driver in the image, which the generated Dockerfile does not install",
+    "oracle": "Oracle is supported best-effort only, with no Compose service",
+}
+
+
+def _compose_database(features: tuple[str, ...], database: str | None) -> "Database":
+    """The `--database` for Compose: postgres (the default, said so) or mysql; ignored without `database`."""
+    chosen = database.strip().lower() if database is not None else None
+    if chosen is not None and chosen not in _COMPOSE_DATABASES:
+        reason = _OTHER_DATABASES.get(chosen, f"{database!r} is not a database Compose can run")
+        raise click.UsageError(f"--database: {reason}; use postgres or mysql.")
+    if "database" not in features:
+        if chosen is not None:
+            click.echo("WARNING: the 'database' feature is off in config/app.py, so --database is ignored.", err=True)
+        return "postgres"
+    if chosen is None:
+        click.echo("Database: postgres (the default; pass --database mysql for MySQL).")
+        return "postgres"
+    return chosen
+
+
+def _project_name() -> str:
+    """pyproject.toml's `[project] name`, else the directory's name: names the Compose image."""
+    try:
+        name: object = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8")).get("project", {}).get("name")
+    except (OSError, ValueError, AttributeError):
+        name = None
+    return name if isinstance(name, str) and name else Path.cwd().name
+
+
+def _check_writable(files: dict[str, str], *, force: bool) -> None:
+    """Refuse, before anything is written, every target `panther docker` could not write whole."""
+    paths = [Path(name) for name in files]
+    links = [path.name for path in paths if path.is_symlink()]
+    if links:
+        raise click.ClickException(f"{', '.join(links)}: a symbolic link; remove it first. Nothing was written.")
+    directories = [path.name for path in paths if path.is_dir()]
+    if directories:
+        what = "is a directory; remove it" if len(directories) == 1 else "are directories; remove them"
+        raise click.ClickException(f"{', '.join(directories)} {what} first. Nothing was written.")
+    existing = [path for path in paths if path.exists()]
+    if existing and not force:
+        raise click.ClickException(
+            f"{', '.join(path.name for path in existing)} already exist{'s' if len(existing) == 1 else ''}; nothing "
+            "was written. Pass --force to replace them."
+        )
+    locked = [path.name for path in existing if not os.access(path, os.W_OK)]
+    if locked:
+        verb = "is" if len(locked) == 1 else "are"
+        raise click.ClickException(f"{', '.join(locked)} {verb} not writable; nothing was written.")
+    if len(existing) < len(paths) and not os.access(Path.cwd(), os.W_OK | os.X_OK):
+        raise click.ClickException(f"The directory {Path.cwd()} is not writable; nothing was written.")
+
+
+def _extras_advice(features: tuple[str, ...], database: "Database") -> None:
+    """Say which Bast extras pyproject.toml lacks for the features, as the `uv add` line that adds them; the
+    line also gives the git source when pyproject.toml has none (Bast on PyPI is the old 1.x)."""
+    from bast.docker import bast_extras, has_bast_source, missing_extras, required_extras
+
+    path = Path("pyproject.toml")
+    if not path.is_file():
+        click.echo(
+            "WARNING: there is no pyproject.toml here: the Dockerfile installs the app from pyproject.toml and "
+            "uv.lock (`panther new` writes one).",
+            err=True,
+        )
+        return
+    text = path.read_text(encoding="utf-8")
+    try:
+        asked = bast_extras(text)
+    except tomllib.TOMLDecodeError as exc:
+        click.echo(f"WARNING: pyproject.toml could not be read ({exc}), so its Bast extras were not checked.", err=True)
+        return
+    missing = missing_extras(text, required_extras(features, database))
+    sourced = has_bast_source(text)
+    if not missing and sourced:
+        return
+    extras = ",".join(sorted(missing | (asked or set())))
+    line = f"uv add 'Bast[{extras}]'" if extras else "uv add Bast"
+    if not sourced:
+        commit = _bast_commit()
+        line += f" --git {_BAST_REPOSITORY} " + (f"--rev {commit}" if commit else "--branch main")
+    reasons = [
+        *(["its Bast lacks extras these features need"] if missing else []),
+        *([] if sourced else ["it has no [tool.uv.sources] entry for Bast, which would come from PyPI (the old 1.x)"]),
+    ]
+    click.echo(f"pyproject.toml: {'; '.join(reasons)}. Fix it with:\n  {line}")
+
+
+@main.command("docker")
+@click.option(
+    "--database",
+    default=None,
+    metavar="postgres|mysql",
+    help="The database server in compose.yaml, with the database feature (default: postgres).",
+)
+@click.option("--force", is_flag=True, help="Replace a Dockerfile, .dockerignore or compose.yaml that exists.")
+def docker(database: str | None, force: bool) -> None:
+    """Write a Dockerfile, .dockerignore and compose.yaml for the features in config/app.py.
+
+    Run it in the project's root. It never changes pyproject.toml: it prints the `uv add` line when the
+    features need Bast extras the project does not ask for, and `uv lock` when there is no uv.lock."""
+    from bast.config import find_features
+    from bast.docker import render, schedule_is_empty, storage_disk_snippet
+
+    try:
+        found = find_features()
+    except ConfigurationError as exc:
+        raise click.ClickException(str(exc)) from exc
+    except Exception as exc:
+        raise click.ClickException(f"Reading config/app.py failed: {_describe(exc)}") from exc
+    if found is None:
+        raise click.ClickException(
+            "There is no config/app.py here: run `panther docker` in a project's root (`panther new` makes a project)."
+        )
+    features = found
+    chosen = _compose_database(features, database)
+    has_storage_config = Path("config/storage.py").is_file()
+    schedule = Path("config/schedule.py")
+    has_schedule = schedule.is_file()
+    try:  # read as text: importing it would import the app's actions
+        empty_schedule = "jobs" in features and has_schedule and schedule_is_empty(schedule.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError):
+        empty_schedule = False  # unreadable here: keep the scheduler, which reports its own error
+    files = render(
+        features,
+        database=chosen,
+        has_schedule=has_schedule and not empty_schedule,
+        has_storage_config=has_storage_config,
+        project=_project_name(),
+    )
+    _check_writable(files, force=force)
+    for name, text in files.items():
+        try:
+            Path(name).write_text(text, encoding="utf-8")
+        except OSError as exc:  # checked above; this is a race or a full disk
+            raise click.ClickException(f"Writing {name} failed: {exc.strerror or type(exc).__name__}") from exc
+    click.echo(f"Wrote {', '.join(files)}")
+    if empty_schedule:
+        click.echo(
+            "config/schedule.py has no entries, so compose.yaml has no scheduler (it would exit at start). "
+            "Add entries, then run `panther docker --force`."
+        )
+    if "storage" in features and has_storage_config:
+        click.echo(
+            "config/storage.py exists, so compose.yaml sets no STORAGE_DISK or SPACES_* settings; it gives the app "
+            "the s3 service as DEV_S3_* variables. To use it, add these lines at the end of config/storage.py (the "
+            "disk exists only inside Compose):\n\n"
+            + storage_disk_snippet()
+            + "\n\nand make it the default in Compose with a compose.override.yaml (`--force` leaves that file alone):\n\n"
+            + "services:\n  app:\n    environment:\n      STORAGE_DISK: compose-s3\n"
+            + "(add worker and scheduler the same way when compose.yaml has them)"
+        )
+    _extras_advice(features, chosen)
+    if not Path("uv.lock").is_file():
+        click.echo("Next: uv lock   (the image installs exactly what uv.lock pins)")
+    click.echo("Then: docker compose up --build")
 
 
 _CREATE_DIRECTORIES = {"model": "models", "action": "actions", "policy": "policies"}
@@ -1154,17 +1378,54 @@ async def _check_queue() -> None:
         await driver.ping()
 
 
+_heartbeat_option = click.option(
+    "--heartbeat",
+    type=click.Path(dir_okay=False, path_type=Path),
+    envvar="BAST_HEARTBEAT_FILE",
+    default=None,
+    help="A file to touch every few seconds while running, for `panther health --heartbeat` (or set BAST_HEARTBEAT_FILE).",
+)
+
+
+def _check_heartbeat_path(heartbeat: Path | None) -> None:
+    """Refuse a heartbeat path that cannot be written, before anything else (Redis included) is touched."""
+    from bast.health import writable_directory
+
+    if heartbeat is not None and (problem := writable_directory(heartbeat)):
+        raise click.UsageError(problem)
+
+
+@contextlib.asynccontextmanager
+async def _heartbeat(path: Path | None) -> AsyncGenerator[None]:
+    """Touch `path` on a timer beside the body (the first touch is made before the body starts). The timer
+    runs until the body returns, not until the stop signal: a worker draining its jobs is still alive."""
+    if path is None:
+        yield
+        return
+    from bast.health import beat
+
+    task = asyncio.ensure_future(beat(path, asyncio.Event()))  # an event that is never set
+    await asyncio.sleep(0)  # let the first touch happen
+    try:
+        yield
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
 @main.command()
 @click.option("--queue", "queues", multiple=True, metavar="NAME", help="A queue to serve (repeatable; default: default and mail).")
 @click.option("--concurrency", default=4, show_default=True, type=click.IntRange(1, 256), help="Jobs to run at once.")
+@_heartbeat_option
 @click.pass_context
-def worker(ctx: click.Context, queues: tuple[str, ...], concurrency: int) -> None:
+def worker(ctx: click.Context, queues: tuple[str, ...], concurrency: int, heartbeat: Path | None) -> None:
     """Run queued jobs until SIGTERM or SIGINT (running jobs finish first)."""
+    _check_heartbeat_path(heartbeat)
     spec, app = _queue_app(ctx, what=_MEMORY_WORKER)
     names = tuple(dict.fromkeys(name.strip() for name in queues)) or DEFAULT_QUEUES
     if not all(names):
         raise click.UsageError("--queue needs a name.")
-    _run_queue_command(app, spec, _serve(names, concurrency), "The worker stopped")
+    _run_queue_command(app, spec, _serve(names, concurrency, heartbeat), "The worker stopped")
 
 
 def _stop_on_signals(stop: asyncio.Event, message: str) -> None:
@@ -1211,7 +1472,7 @@ async def _reached_redis(stop: asyncio.Event) -> bool:
     return True
 
 
-async def _serve(queues: tuple[str, ...], concurrency: int) -> None:
+async def _serve(queues: tuple[str, ...], concurrency: int, heartbeat: Path | None) -> None:
     from bast.jobs.runtime import runtime
     from bast.jobs.worker import work
 
@@ -1220,18 +1481,21 @@ async def _serve(queues: tuple[str, ...], concurrency: int) -> None:
     if not await _reached_redis(stop):
         return
     click.echo(f"Worker serving {', '.join(queues)} (concurrency {concurrency})", err=True)
-    await work(runtime(), queues, concurrency=concurrency, stop=stop, report=click.echo)
+    async with _heartbeat(heartbeat):
+        await work(runtime(), queues, concurrency=concurrency, stop=stop, report=click.echo)
 
 
 _MEMORY_SCHEDULER = "the memory driver keeps jobs in one process; use QUEUE_DRIVER=redis for the scheduler"
 
 
 @main.command()
+@_heartbeat_option
 @click.pass_context
-def scheduler(ctx: click.Context) -> None:
+def scheduler(ctx: click.Context, heartbeat: Path | None) -> None:
     """Queue the recurring jobs of config/schedule.py until SIGTERM or SIGINT."""
     from bast.jobs.runtime import runtime
 
+    _check_heartbeat_path(heartbeat)
     spec, app = _queue_app(ctx, what=_MEMORY_SCHEDULER)
     if not runtime().schedule:
         if app.config_package is None:
@@ -1240,15 +1504,16 @@ def scheduler(ctx: click.Context) -> None:
                 "config_package (pass config_package to Bast to read a schedule)"
             )
         raise click.ClickException("config/schedule.py has no entries: nothing to schedule")
-    _run_queue_command(app, spec, _run_scheduler(), "The scheduler stopped")
+    _run_queue_command(app, spec, _run_scheduler(heartbeat), "The scheduler stopped")
 
 
-async def _run_scheduler() -> None:
+async def _run_scheduler(heartbeat: Path | None) -> None:
     stop = asyncio.Event()
     _stop_on_signals(stop, "Stopping the scheduler (signal again to quit now)")
     if not await _reached_redis(stop):
         return
-    await _schedule(stop)
+    async with _heartbeat(heartbeat):
+        await _schedule(stop)
 
 
 async def _schedule(stop: asyncio.Event) -> None:
@@ -1686,7 +1951,7 @@ def _playground_url(host: str, port: int) -> str:
 
 @main.command()
 @click.option("--host", default="127.0.0.1", show_default=True)
-@click.option("--port", default=8000, show_default=True, type=int)
+@click.option("--port", default=8000, show_default=True, type=int, envvar="PORT", help="The port (or set PORT).")
 @click.option("--reload", "reload", is_flag=True, help="Restart when source files change.")
 @click.pass_context
 def run(ctx: click.Context, host: str, port: int, reload: bool) -> None:
@@ -1714,6 +1979,29 @@ def run(ctx: click.Context, host: str, port: int, reload: bool) -> None:
         reload=reload,
         working_dir=Path.cwd(),
     ).serve()
+
+
+@main.command()
+@click.option("--url", default=None, help="The app's health URL (default: http://127.0.0.1:$PORT/health, PORT 8000).")
+@click.option("--timeout", default=3.0, show_default=True, type=click.FloatRange(min=0, min_open=True), help="Seconds to wait for the app.")
+@click.option(
+    "--heartbeat",
+    type=click.Path(path_type=Path),  # not a regular file: reported as missing
+    default=None,
+    help="Check a worker or scheduler heartbeat file instead of the web app.",
+)
+@click.option("--max-age", default=60.0, show_default=True, type=click.FloatRange(min=0), help="Seconds a heartbeat may be old.")
+def health(url: str | None, timeout: float, heartbeat: Path | None, max_age: float) -> None:
+    """Exit 0 when the app (or a heartbeat file) is healthy, 1 when not: a container HEALTHCHECK.
+
+    `python -m bast.health` takes the same options and starts faster (the generated Dockerfile and
+    compose.yaml use it)."""
+    from bast.health import check_app, check_heartbeat
+
+    problem = check_heartbeat(heartbeat, max_age) if heartbeat is not None else check_app(url, timeout)
+    if problem is not None:
+        click.echo(problem, err=True)
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

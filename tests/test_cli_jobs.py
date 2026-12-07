@@ -679,7 +679,7 @@ def _recorded_worker(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, ...]]:
     """Stub the worker's app and loop so `worker` can be run without Redis; returns the queues served."""
     served: list[tuple[str, ...]] = []
 
-    async def serve(queues: tuple[str, ...], concurrency: int) -> None:
+    async def serve(queues: tuple[str, ...], concurrency: int, heartbeat: Path | None) -> None:
         served.append(queues)
 
     monkeypatch.setattr(cli, "_queue_app", lambda ctx, what: ("jobapp:app", object()))

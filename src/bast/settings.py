@@ -6,7 +6,7 @@ import json
 import math
 from typing import Annotated, Final, Literal, Self, cast
 
-from pydantic import AfterValidator, BeforeValidator, Field, SecretStr, model_validator
+from pydantic import AfterValidator, BeforeValidator, Field, SecretStr, ValidationInfo, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from bast._client import parse_trusted
@@ -177,6 +177,12 @@ class Settings(BaseSettings):
     spaces_endpoint: str | None = None
     spaces_path_style: bool = False
     """Put the bucket in the URL path (`SPACES_ENDPOINT` pointing at MinIO without MINIO_DOMAIN) rather than the host name."""
+    spaces_public_endpoint: Annotated[str | None, BeforeValidator(_empty_is_unset)] = None
+    """Where presigned links point, when a browser reaches the storage server differently from the app
+    (`http://localhost:8333` for a server the app reaches as `http://s3:8333`). Unset (or empty), links use `SPACES_ENDPOINT`."""
+    storage_allow_http_endpoint: bool = False
+    """Accept plain-http S3 endpoints to hosts other than this machine, for a storage server in a local
+    Compose network. Honoured only with `DEBUG=true`: set without it, startup refuses (credentials would travel in the clear)."""
     upload_max_bytes: int = 10 * 1024 * 1024
     """The largest file an upload may be (10 MB)."""
     request_max_bytes: int = 1024 * 1024
@@ -232,6 +238,19 @@ class Settings(BaseSettings):
     (`CACHE_LOCK_TIMEOUT`)."""
     cache_memory_max_entries: int = Field(default=10_000, ge=1)
     """The most entries the memory cache store keeps (`CACHE_MEMORY_MAX_ENTRIES`); past it the least recently used go."""
+
+    @field_validator("storage_allow_http_endpoint")
+    @classmethod
+    def _http_endpoint_only_in_debug(cls, value: bool, info: ValidationInfo) -> bool:
+        # A field error, not a model one: it names this setting, and its input is this value alone (a
+        # model-level error would quote the start of every setting, APP_KEY first). `debug` is declared
+        # above, so it is read already; when it is itself invalid, its own error is reported instead.
+        if value and info.data.get("debug") is False:
+            raise ValueError(
+                "STORAGE_ALLOW_HTTP_ENDPOINT=true is only for development: set DEBUG=true as well, or remove "
+                "STORAGE_ALLOW_HTTP_ENDPOINT (production S3 endpoints must be https)"
+            )
+        return value
 
     @model_validator(mode="after")
     def _graphql_connections_within_pool(self) -> Self:

@@ -57,6 +57,7 @@ dev = [
     "httpx>=0.29",
     "pyright>=1.1.414",
     "opentelemetry-sdk>=1.46,<2",  # the observability tests read spans and metrics from the SDK's in-memory exporters
+    "pyyaml>=6.0",  # the `panther docker` tests read the compose.yaml they render
 ]
 
 [project.scripts]
@@ -85,4 +86,5 @@ filterwarnings = [
 markers = [
     "live_mail: sends one real message through a provider sandbox; skipped unless its TEST_* variables are set",
     "s3: needs an S3-compatible server (scripts/test-s3); skipped unless TEST_S3_URL is set",
+    "docker: builds and runs images; skipped unless Docker is available and BAST_DOCKER_TESTS=1",
 ]

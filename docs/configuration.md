@@ -215,6 +215,7 @@ On by default. See [Refuse cross-site requests (CSRF)](how-to/csrf.md).
 | `JOB_PAYLOAD_MAX_BYTES` | `1048576` | Largest a job's inputs may be as JSON (1 MiB, at least 1024); larger is refused at `dispatch` |
 | `MAIL_MAILER` | `console` | The default mailer; see [Mail](features/mail.md) for the `MAIL_*`, `MAILGUN_*`, `RESEND_KEY` and `SES_*` settings |
 | `MAIL_FROM_ADDRESS` | none | The default from address |
+| `MAIL_JOB_MAX_AGE` | `86400` | With `mail` and `jobs`: seconds after it was queued that a mail may still be sent; an older one is parked as `MailExpired` (at least 3600) |
 | `APP_URL` | `http://127.0.0.1:8000` | Where the app is reached; local storage links point here. Its origin is the only one `/mcp` accepts, and one the cross-site guard trusts |
 | `STORAGE_DISK` | `local` | The default disk; see [Storage](features/storage.md) for `STORAGE_ROOT` and the `SPACES_*` settings |
 | `STORAGE_ALLOW_HTTP_ENDPOINT` | `false` | Development only: allow a plain-http S3 endpoint to a host other than this machine, such as `http://s3:8333` in Docker Compose. Needs `DEBUG=true`; with `DEBUG` off the app refuses to start. See [a server in a Compose network](features/storage.md#a-server-in-a-compose-network) |

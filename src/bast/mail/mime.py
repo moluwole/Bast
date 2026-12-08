@@ -1,24 +1,17 @@
 """Build the RFC 5322 message for a `Message`; shared by the transports that send raw mail
 (SMTP, SES). Nothing here is specific to one transport."""
 
+from email.errors import MessageError
 from email.message import EmailMessage
 from email.utils import formatdate, make_msgid, parseaddr
 
-from bast.mail.message import Message, check_attachment
+from bast.mail.message import Message, check_attachment, parse_media_type
 from bast.mail.transport import PermanentMailError
 
-_DEFAULT_TYPE = ("application", "octet-stream")
 # What the `email` header parser raises, on some CPython patch releases, for a value it should refuse:
 # 3.12.3 (Ubuntu 24.04's system Python) IndexError on an empty domain ("shop@", "<x@"); every 3.12
 # AttributeError or UnboundLocalError on an unterminated domain literal ("a@[").
 _PARSER_CRASHES = (IndexError, AttributeError, UnboundLocalError)
-
-
-def _content_type(value: str) -> tuple[str, str]:
-    maintype, slash, subtype = value.split(";", 1)[0].strip().partition("/")
-    if not slash or not maintype or not subtype:
-        return _DEFAULT_TYPE
-    return maintype, subtype
 
 
 def check_attachments(message: Message) -> None:
@@ -50,6 +43,18 @@ def build_mime(message: Message, *, sender: str) -> EmailMessage:
         kind = type(error).__name__
     # raised outside the `except`, so the exception has no __context__ (it may quote the message)
     raise PermanentMailError(f"The message could not be built as MIME ({kind})")
+
+
+def serialize(mime: EmailMessage, *, linesep: str = "\r\n") -> bytes:
+    """`mime` as bytes with `linesep` line ends. A header the `email` package refuses to write (its own
+    check for a line break in a folded header: a `MessageError`) is a `PermanentMailError`: the same
+    message fails the same way on every retry."""
+    try:
+        return mime.as_bytes(policy=mime.policy.clone(linesep=linesep))
+    except MessageError:
+        pass
+    # raised outside the `except`, so the exception has no __context__ (it quotes the refused header)
+    raise PermanentMailError("The message could not be written as MIME (a header the email package refuses)")
 
 
 def _set(mime: EmailMessage, name: str, value: str) -> None:
@@ -88,6 +93,10 @@ def _build(message: Message, *, sender: str) -> EmailMessage:
     elif message.html is not None:
         mime.set_content(message.html, subtype="html")
     for attachment in message.attachments:
-        maintype, subtype = _content_type(attachment.content_type)
-        mime.add_attachment(attachment.content, maintype=maintype, subtype=subtype, filename=attachment.filename)
+        # Checked above (`check_attachments`), so it parses; its parameters (a charset) go on the part.
+        maintype, subtype, params = parse_media_type(attachment.content_type)
+        params = {k: v for k, v in params.items() if k.lower() != "name" and not k.lower().startswith("filename")}
+        mime.add_attachment(
+            attachment.content, maintype=maintype, subtype=subtype, filename=attachment.filename, params=params or None
+        )
     return mime

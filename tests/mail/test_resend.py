@@ -12,7 +12,15 @@ import pytest
 from bast.errors import ConfigurationError
 from bast.mail.message import Attachment, Message
 from bast.mail.testing import TransportContract
-from bast.mail.transport import PermanentMailError, RetryableMailError, Sent, Transport, transport_factory
+from bast.mail.transport import (
+    PermanentMailError,
+    RetryableMailError,
+    Sent,
+    Transport,
+    idempotency_key,
+    transport_factory,
+    using_idempotency_key,
+)
 from bast.mail.transports.resend import ResendTransport
 from tests.mail.http_fakes import Backend, resend_message, responder
 
@@ -229,3 +237,48 @@ async def test_resend_other_request_errors_are_classified_without_chaining(error
     assert isinstance(info.value, PermanentMailError) == (kind is PermanentMailError)
     assert KEY not in str(info.value)
     assert [info.value.__cause__, info.value.__context__] == [None, None]
+
+
+# --- idempotency (a queued mail's retries, and replays, carry the same key) --------------------------
+
+
+async def test_resend_sends_no_idempotency_key_outside_a_queued_mail() -> None:
+    backend = Backend(OK)
+    transport = ResendTransport(KEY, client=backend.client())
+    await transport.send(Message(to=("a@example.com",), subject="Hi", text="x"), sender="n@example.com")
+    await transport.close()
+    assert "idempotency-key" not in backend.requests[0].headers
+
+
+async def test_resend_sends_the_idempotency_key_it_is_given() -> None:
+    backend = Backend(OK)
+    transport = ResendTransport(KEY, client=backend.client())
+    message = Message(to=("a@example.com",), subject="Hi", text="x")
+    with using_idempotency_key("bast-mail-1234"):
+        assert idempotency_key() == "bast-mail-1234"
+        await transport.send(message, sender="n@example.com")
+        await transport.send(message, sender="n@example.com")
+    await transport.send(message, sender="n@example.com")
+    await transport.close()
+    assert [r.headers.get("idempotency-key") for r in backend.requests] == ["bast-mail-1234", "bast-mail-1234", None]
+    assert idempotency_key() is None
+
+
+@pytest.mark.parametrize(
+    ("name", "kind"),
+    [("concurrent_idempotent_requests", RetryableMailError), ("invalid_idempotent_request", PermanentMailError)],
+)
+async def test_resend_classifies_idempotency_conflicts(name: str, kind: type[Exception]) -> None:
+    client = responder(lambda request: httpx.Response(409, json={"statusCode": 409, "name": name, "message": "Conflict"}))
+    transport = ResendTransport(KEY, client=client)
+    with pytest.raises(kind) as info, using_idempotency_key("bast-mail-1"):
+        await transport.send(Message(to=("a@example.com",), subject="Hi", text="x"), sender="n@example.com")
+    await transport.close()
+    assert isinstance(info.value, PermanentMailError) == (kind is PermanentMailError)
+    assert name in str(info.value)
+
+
+def test_an_idempotency_key_must_be_one_resend_accepts() -> None:
+    for bad in ("", "x" * 257, "a\r\nb"):
+        with pytest.raises(ValueError, match="idempotency key"), using_idempotency_key(bad):
+            pass

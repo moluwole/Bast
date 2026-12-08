@@ -66,10 +66,13 @@ def _text(what: str, value: Any, *, required: bool = False) -> None:
     (PostgreSQL stores neither in text nor in JSON), and not blank when `required`."""
     if not isinstance(value, str):
         raise InvalidInput(f"{what} must be text")
+    invalid = False
     try:
         value.encode()
     except UnicodeEncodeError:
-        raise InvalidInput(f"{what} is not valid text (it holds a lone surrogate)") from None
+        invalid = True
+    if invalid:  # raised outside the `except`, so the exception has no __context__ (which holds `value`)
+        raise InvalidInput(f"{what} is not valid text (it holds a lone surrogate)")
     if "\x00" in value:
         raise InvalidInput(f"{what} holds a NUL character")
     if required and not value.strip():
@@ -80,11 +83,15 @@ def _checked_data(data: Mapping[str, Any]) -> dict[str, Any]:
     if not isinstance(data, Mapping):  # pyright: ignore[reportUnnecessaryIsInstance]
         raise InvalidInput("An in-app notification's data must be a JSON object")
     plain = _plain(data, 1)
+    size = 0
+    reason: str | None = None
     try:
         encoded = json.dumps(plain, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
         size = len(encoded.encode())
     except (TypeError, ValueError) as error:  # UnicodeEncodeError is a ValueError
-        raise InvalidInput(f"An in-app notification's data must be JSON: {error}") from None
+        reason = str(error)
+    if reason is not None:  # raised outside the `except`, so the exception has no __context__ (which holds data)
+        raise InvalidInput(f"An in-app notification's data must be JSON: {reason}")
     if size > MAX_DATA_BYTES:
         raise InvalidInput(f"An in-app notification's data is at most {MAX_DATA_BYTES // 1024} KiB of JSON")
     return cast("dict[str, Any]", plain)
@@ -106,7 +113,8 @@ def _plain(value: Any, depth: int) -> Any:
         copied: dict[str, Any] = {}
         for key, item in cast("Mapping[Any, Any]", value).items():
             if not isinstance(key, str):
-                raise InvalidInput(f"An in-app notification's data must be JSON: the key {key!r} is not text")
+                kind = type(key).__name__  # the type, never the key itself: it may be the caller's content
+                raise InvalidInput(f"An in-app notification's data must be JSON: a key is a {kind}, not text")
             _text("An in-app notification's data key", key)
             copied[key] = _plain(item, depth + 1)
         return copied
@@ -155,10 +163,13 @@ class Notification:
             raise ConfigurationError(f"{name}.kind is at most {MAX_KIND_LENGTH} characters")
         if "\x00" in kind:  # PostgreSQL stores no NUL in text: every send would fail
             raise ConfigurationError(f"{name}.kind holds a NUL character")
+        invalid = False
         try:
             kind.encode()
         except UnicodeEncodeError:  # a lone surrogate: the database could store it on no send
-            raise ConfigurationError(f"{name}.kind is not valid UTF-8 text (it holds a lone surrogate)") from None
+            invalid = True
+        if invalid:  # raised outside the `except`, so the exception has no __context__ (which holds `kind`)
+            raise ConfigurationError(f"{name}.kind is not valid UTF-8 text (it holds a lone surrogate)")
 
     def to_mail(self, user: "User") -> MailContent | Awaitable[MailContent]:
         """What the `mail` channel sends `user` (override it, sync or async, when `channels` lists "mail")."""

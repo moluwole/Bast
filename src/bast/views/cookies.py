@@ -151,9 +151,15 @@ def _encode(raw: bytes) -> str:
 
 
 def _decode(text: str) -> bytes:
+    raw: bytes | None = None
     try:
-        return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
-    except (binascii.Error, ValueError) as exc:
-        raise ValueError("not a token") from exc
+        raw = base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+    except (binascii.Error, ValueError):
+        pass
+    # Raised outside the `except`: no __context__ or __cause__ (the token text).
+    # tests/views/test_exception_context.py checks it.
+    if raw is None:
+        raise ValueError("not a token")
+    return raw
 
 

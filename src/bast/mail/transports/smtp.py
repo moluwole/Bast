@@ -12,6 +12,7 @@ import smtplib
 import ssl
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from email.errors import MessageError
 from email.message import EmailMessage
 from email.utils import getaddresses, parseaddr
 from typing import Any
@@ -68,14 +69,19 @@ class SmtpTransport:
         recipients = [address for _, address in getaddresses([*message.to, *message.cc, *message.bcc])]
         refused: dict[str, tuple[int, bytes]] = {}
         rejected_login: MailError | None = None
+        unwritable = False
         try:
             refused = await asyncio.to_thread(self._send, mime, envelope_from, recipients)
         except MailError:
             raise
+        except MessageError:  # a header the email package refuses to write: the same on every retry
+            unwritable = True
         except smtplib.SMTPAuthenticationError as error:
             rejected_login = _classify(error)
         except (smtplib.SMTPException, OSError) as error:
             raise _classify(error) from error
+        if unwritable:  # raised outside the `except`, so the exception has no __context__ (the message's header)
+            raise PermanentMailError("The message could not be written as MIME (a header the email package refuses)")
         if rejected_login is not None:  # raised outside the `except`, so the exception has no __context__ (the server's reply)
             raise rejected_login
         if refused:

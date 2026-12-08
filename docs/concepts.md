@@ -118,7 +118,7 @@ modules, **all off by default**. You switch on the ones a project needs in `conf
 
 ```python
 # config/app.py
-features = ["database", "auth", "organizations", "audit", "jobs", "mail", "storage", "mcp", "rate_limits", "cache"]
+features = ["database", "auth", "organizations", "audit", "jobs", "mail", "storage", "mcp", "rate_limits", "cache", "reports"]
 ```
 
 | Feature | Gives you | Needs |
@@ -134,6 +134,7 @@ features = ["database", "auth", "organizations", "audit", "jobs", "mail", "stora
 | `mcp` | the actions you mark as tools, served to AI clients at `/mcp` under the caller's own rights | `Bast[mcp]` |
 | `rate_limits` | limits on how often an action may be called, refused with a 429; login and registration are limited out of the box | `RATE_LIMIT_STORE=redis` (the default) needs `REDIS_URL` and `Bast[rate-limits]`; `memory` needs nothing |
 | `cache` | a cache scoped to the organization, tag invalidation, cached read actions, `ETag` and `304` on REST reads | `CACHE_STORE=redis` (the default) needs `REDIS_URL` and `Bast[cache]`; `memory` needs nothing |
+| `reports` | dashboard data: report classes that answer with rows or series, grouped counts and sums with `aggregate()` | `database` |
 
 With no features Bast is a plain action server: no database, nobody signed in. A feature that is
 off costs nothing (it is not even imported). A feature that is missing something it needs stops

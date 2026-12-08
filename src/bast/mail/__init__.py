@@ -13,18 +13,30 @@ when the provider fails (`bast.mail.sending`).
 """
 
 from bast.mail.message import Attachment, Message
-from bast.mail.sending import MAX_QUEUED_ATTACHMENT_BYTES, send
-from bast.mail.transport import MailError, PermanentMailError, RetryableMailError, Sent, Transport, register_transport
+from bast.mail.sending import MAX_QUEUED_ATTACHMENT_BYTES, flush, send
+from bast.mail.transport import (
+    MailError,
+    MailExpired,
+    PermanentMailError,
+    RetryableMailError,
+    Sent,
+    Transport,
+    idempotency_key,
+    register_transport,
+)
 
 __all__ = [
     "MAX_QUEUED_ATTACHMENT_BYTES",
     "Attachment",
     "MailError",
+    "MailExpired",
     "Message",
     "PermanentMailError",
     "RetryableMailError",
     "Sent",
     "Transport",
+    "flush",
+    "idempotency_key",
     "register_transport",
     "send",
 ]

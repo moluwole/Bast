@@ -82,6 +82,12 @@ def current_job() -> tuple[str, str, int] | None:
     return running.envelope.name, running.envelope.job_id, running.envelope.attempt + 1
 
 
+def running_envelope() -> Envelope | None:
+    """The envelope of the job this task is running (its signature checked before the run), else None."""
+    running = _running.get()
+    return None if running is None else running.envelope
+
+
 class JobsRuntime:
     """What `hooks.jobs` holds with the `jobs` feature on: the queue driver and the clock (seconds)
     that job times are taken from."""

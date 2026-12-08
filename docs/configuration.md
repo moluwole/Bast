@@ -41,6 +41,7 @@ imported. With no features, Bast is a plain action server, with no database and 
 | `notifications` | notifications by mail and in an in-app list | `database` and `auth`; a mail notification needs `mail` |
 | `rate_limits` | limits on how often an action may be called, with built-in limits on login, registration and password reset ([details](features/rate-limiting.md)) | `REDIS_URL` and `Bast[rate-limits]`, or `RATE_LIMIT_STORE=memory` |
 | `cache` | a cache scoped to the organization, tag invalidation, cached read actions and `ETag`/`304` on REST reads ([details](features/cache.md)) | `REDIS_URL` and `Bast[cache]`, or `CACHE_STORE=memory` |
+| `reports` | report classes: policy-checked, organization-scoped dashboard data as rows or series, with an optional short cache ([details](features/reports.md)) | `database` |
 | `mcp` | actions marked `tool = True` served to AI agents as tools at `/mcp` ([details](features/mcp.md)); with `auth`, people can create personal tokens for their AI clients ([details](features/mcp-tokens.md)) | `Bast[mcp]`, and an ASGI server that runs the app's lifespan |
 
 Order in the list does not matter. Bast always loads features in dependency order. Each feature's
@@ -214,6 +215,7 @@ On by default. See [Refuse cross-site requests (CSRF)](how-to/csrf.md).
 | `JOB_PAYLOAD_MAX_BYTES` | `1048576` | Largest a job's inputs may be as JSON (1 MiB, at least 1024); larger is refused at `dispatch` |
 | `MAIL_MAILER` | `console` | The default mailer; see [Mail](features/mail.md) for the `MAIL_*`, `MAILGUN_*`, `RESEND_KEY` and `SES_*` settings |
 | `MAIL_FROM_ADDRESS` | none | The default from address |
+| `MAIL_JOB_MAX_AGE` | `86400` | With `mail` and `jobs`: seconds after it was queued that a mail may still be sent; an older one is parked as `MailExpired` (at least 3600) |
 | `APP_URL` | `http://127.0.0.1:8000` | Where the app is reached; local storage links point here. Its origin is the only one `/mcp` accepts, and one the cross-site guard trusts |
 | `STORAGE_DISK` | `local` | The default disk; see [Storage](features/storage.md) for `STORAGE_ROOT` and the `SPACES_*` settings |
 | `STORAGE_ALLOW_HTTP_ENDPOINT` | `false` | Development only: allow a plain-http S3 endpoint to a host other than this machine, such as `http://s3:8333` in Docker Compose. Needs `DEBUG=true`; with `DEBUG` off the app refuses to start. See [a server in a Compose network](features/storage.md#a-server-in-a-compose-network) |

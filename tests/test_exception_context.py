@@ -22,6 +22,7 @@ from bast.errors import InvalidInput, Unauthenticated
 from bast.jobs import reseal
 from bast.jobs.envelope import Envelope
 from bast.jobs.reseal import MessageNotOpened
+from bast.mail import job as mail_job
 from bast.mail import mime, sealed, sending
 from bast.mail.job import SendMail
 from bast.mail.message import Attachment, Message
@@ -65,7 +66,10 @@ def test_a_refused_access_token_keeps_no_decode_error(app_key: None) -> None:
     assert_unchained(raised.value)
 
 
-async def test_a_queued_mail_that_does_not_open_keeps_nothing(app_key: None) -> None:
+async def test_a_queued_mail_that_does_not_open_keeps_nothing(app_key: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    # the job runs only under a worker's envelope: give it one, fresh, so the message is what fails
+    monkeypatch.setattr(mail_job, "running_envelope", lambda: SimpleNamespace(job_id="j1", enqueued_at=0.0))
+    monkeypatch.setattr(mail_job, "_check_age", lambda *_: None)
     with pytest.raises(InvalidInput) as raised:
         await SendMail().handle(cast(Context, None), NOT_ASCII, None)
     assert_unchained(raised.value)

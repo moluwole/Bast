@@ -43,6 +43,7 @@ from bast.models.fields import is_json_dict, literal_values
 from bast.settings import get_settings
 
 if TYPE_CHECKING:
+    from bast.models.aggregate import Aggregate, Bucket, Measure
     from bast.models.base import Model
 
 LOOKUPS: Final[frozenset[str]] = frozenset({"gt", "gte", "lt", "lte", "in", "contains", "isnull"})
@@ -116,6 +117,18 @@ class Query[M: "Model"]:
         if isinstance(n, bool) or not isinstance(n, int) or n < 0:  # pyright: ignore[reportUnnecessaryIsInstance]
             raise InvalidInput("limit must be a non-negative integer", details={"limit": n})
         return Query(self._model, self._conditions, self._ordering, n)
+
+    def aggregate(self, **outputs: "str | Measure | Bucket") -> "Aggregate[M]":
+        """Group and summarise instead of loading records: `aggregate(status="status", n=Count())`.
+
+        Each keyword names one output column: a field name or a bucket (`Day`, `Month`, `Year`) is a
+        group key, a measure (`Count`, `Sum`, `Avg`, `Min`, `Max`) summarises each group, and at least
+        one measure is needed. The query's filters and scopes apply as for `get()`; its own `order_by`
+        and `limit` are refused, since they are said on the aggregate. See `bast.models.aggregate`.
+        """
+        from bast.models.aggregate import build_aggregate
+
+        return build_aggregate(self, outputs)
 
     # --- running --------------------------------------------------------------------------------
 

@@ -1,6 +1,6 @@
 # Features
 
-Bast is a small kernel plus thirteen features. The **kernel** is always there: settings, actions,
+Bast is a small kernel plus fourteen features. The **kernel** is always there: settings, actions,
 policies, the pipeline, the REST and GraphQL doors, validation, errors, in-process
 [events](events.md), [middleware](middleware.md) and the `panther` command. Everything else is **off until you list it** in your
 project's `config/app.py`:
@@ -18,7 +18,7 @@ start with a message naming the fix. It never waits for the first request:
 
 | Mistake | What Bast says (abridged) |
 |---|---|
-| A misspelled feature | `Unknown feature 'databse': the features are observability, database, auth, organizations, audit, jobs, mail, storage, notifications, mcp, views, rate_limits, cache` |
+| A misspelled feature | `Unknown feature 'databse': the features are observability, database, auth, organizations, audit, jobs, mail, storage, notifications, mcp, views, rate_limits, cache, reports` |
 | A missing dependency | `'auth' needs 'database': add it to features in config/app.py` |
 | A missing setting | `DATABASE_URL is not set: the 'database' feature needs it` |
 | A weak or missing key | `APP_KEY is not set: it signs access tokens`, `APP_KEY must be at least 32 bytes long` |
@@ -45,13 +45,14 @@ and a `.env` with a fresh `APP_KEY`. Every setting, with its default, is in the
 | `organizations` | `auth` | none beyond `auth` | `ORGANIZATION_HEADER` |
 | `audit` | `database` | none beyond `database` | none |
 | `jobs` | nothing (`database` for jobs with record parameters) | `Bast[jobs]` with `QUEUE_DRIVER=redis` (the default); none with `memory` | `QUEUE_DRIVER`, `REDIS_URL`, `JOB_STATUS_RETENTION`, `JOB_VISIBILITY_MARGIN` |
-| `mail` | nothing (a delivering mailer needs a from address) | none for console and SMTP; `Bast[mailgun]`, `Bast[resend]` or `Bast[ses]` for those | `MAIL_MAILER`, `MAIL_FROM_ADDRESS`, `APP_KEY` (with `jobs`), `MAIL_HOST`, `MAIL_PORT`, `MAIL_USERNAME`, `MAIL_PASSWORD`, `MAILGUN_*`, `RESEND_KEY`, `SES_*` |
+| `mail` | nothing (a delivering mailer needs a from address) | none for console and SMTP; `Bast[mailgun]`, `Bast[resend]` or `Bast[ses]` for those | `MAIL_MAILER`, `MAIL_FROM_ADDRESS`, `APP_KEY` and `MAIL_JOB_MAX_AGE` (with `jobs`), `MAIL_HOST`, `MAIL_PORT`, `MAIL_USERNAME`, `MAIL_PASSWORD`, `MAILGUN_*`, `RESEND_KEY`, `SES_*` |
 | `storage` | nothing (a local disk needs `APP_KEY`, at least 32 bytes) | none for local disks; `Bast[storage]` for actions that take a file in a multipart request; `Bast[s3]` (which includes it) for S3, Spaces, R2 and MinIO | `STORAGE_DISK`, `STORAGE_ROOT`, `APP_URL`, `APP_KEY`, `SPACES_*`, `UPLOAD_MAX_BYTES`, `REQUEST_UPLOAD_MAX_BYTES`, `UPLOAD_REFERENCE_LIFETIME` |
 | `notifications` | `database` and `auth` | none beyond `auth` | none |
 | `mcp` | nothing (`database` and `auth` if tools need records and callers) | `Bast[mcp]` | `MCP_TOKEN_DEFAULT_TTL_DAYS`, `MCP_TOKEN_MAX_PER_USER` (personal MCP tokens, with `auth`) |
 | `views` | nothing (`database` and `auth` for the cookie sign-in) | `Bast[views]` | `VIEWS_TEMPLATES_DIR`, `VIEWS_STATIC_DIR`, `STATIC_URL`, `VIEWS_CSP`, `VIEWS_FORM_MAX_BYTES`, `SESSION_STORE`, `SESSION_IDLE_TIMEOUT`, `SESSION_ABSOLUTE_TIMEOUT`, `SIGN_IN_PATH`, `REDIS_URL` (with `SESSION_STORE=redis`) |
 | `rate_limits` | nothing (`REDIS_URL` with the default Redis store: a single Redis or Valkey server, not Cluster) | `Bast[rate-limits]` with `RATE_LIMIT_STORE=redis` (the default); none with `memory` | `RATE_LIMIT_STORE`, `RATE_LIMIT_FAIL`, `REDIS_URL`, `TRUSTED_PROXIES` |
 | `cache` | nothing (`REDIS_URL` with the default Redis store) | `Bast[cache]` with `CACHE_STORE=redis` (the default); none with `memory` | `CACHE_STORE`, `CACHE_PREFIX`, `CACHE_MAX_VALUE_BYTES`, `CACHE_TIMEOUT`, `CACHE_LOCK_TIMEOUT`, `CACHE_MEMORY_MAX_ENTRIES`, `REDIS_URL` |
+| `reports` | `database` | none beyond `database` | none |
 
 The kernel's own settings (`APP_NAME`, `DEBUG`, `DEFAULT_PAGE_SIZE`, `MAX_PAGE_SIZE`,
 `GRAPHQL_MAX_DEPTH`, `GRAPHQL_MAX_ROOT_FIELDS`, `GRAPHQL_MAX_RELATION_LOADS`, `GRAPHQL_MAX_CONNECTIONS`,
@@ -79,6 +80,7 @@ flowchart LR
     mcp -.-> auth
     views -.->|cookie sign-in with| auth
     mail -.->|renders templates with| views
+    reports --> database
 ```
 
 - `organizations` needs `auth`, and `auth` needs `database`. So `organizations` also needs `database`.
@@ -99,6 +101,8 @@ flowchart LR
   registration apply when `auth` is on.
 - `cache` starts alone. Its automatic invalidation of a model's tags needs `database`, and its keys are scoped
   to the organization when `organizations` is on.
+- `reports` needs `database`: a report reads records. Its reports are actions, so with `auth` and
+  `organizations` on they are policy-checked and scoped to the organization like any other.
 - The invitation action (`InviteMember`) needs `mail` too, because it mails the token.
 
 [Events](events.md) are part of the kernel, not a feature: they need nothing and cost nothing when
@@ -193,6 +197,13 @@ invalidation, with entries dropped when a model they depend on is written. Read 
 behind their policy, and REST `get` and `list` answers carry an `ETag` and answer `304`. The entries live in
 Redis, or in the process for tests. [Read the full page](cache.md).
 
+## `reports`
+
+Dashboard data as a declaration: a `Report` has parameters, a query and columns, and answers with rows or
+series. It is an action, so the policy, organization scoping and rate limits apply, and REST and GraphQL
+serve it. `Query.aggregate()` gives grouped counts, sums and day, month and year buckets, and a report can
+keep its answer for a short time. [Read the full page](reports.md).
+
 ## The `panther` command
 
 `panther` creates projects, writes code stubs, runs migrations, serves the app, and runs workers
@@ -201,7 +212,7 @@ and the scheduler. Every command, its flags and what it needs are in the
 
 ## Not here yet
 
-Only the thirteen features above exist. What is planned but not built is listed on
+Only the fourteen features above exist. What is planned but not built is listed on
 [Not in Bast yet](../project/not-yet.md).
 
 <script>

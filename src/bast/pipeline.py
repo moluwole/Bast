@@ -19,7 +19,7 @@ What is audited (when the action mutates, or opts in with `audit_reads`): a comp
 included, as "failed" with its class name. A refusal (BastError) that leaves the action alone in an
 exception group (a TaskGroup child's) is treated as itself, the group as its context; a group of several
 errors, or of one that is not a refusal, stays the group. A non-mutating action that attempts a write is refused
-(ConfigurationError) and audited as "failed" even without `audit_reads`. Invalid input, a refused upload and a record that is not found while
+(ConfigurationError) and audited as "failed" even without `audit_reads`, even when it catches the refusal. Invalid input, a refused upload and a record that is not found while
 loading are not audited (except in a job, whose every attempt is): nothing was attempted yet. Audit entries go to the audit hook (`bast.hooks`); with none installed nothing is audited. Audit
 writes are shielded from cancellation. Database errors escaping the action are never shown to
 callers: the session provider's `translate_error` turns constraint and data errors into InvalidInput.
@@ -230,10 +230,17 @@ async def run_action(
         raise
     if record_id is None:
         record_id = _record_id(result)
-    # Committed: audit first, then events, so a slow or cancelled handler cannot cost the entry.
-    if auditing:  # with no audit sink nothing is recorded (as `record_audit` itself would decide)
+    # Committed: audit first, then events, so a slow or cancelled handler cannot cost the entry. A
+    # refused write the action caught itself is still an attempt: audited as failed, whatever its
+    # audit settings.
+    # With no audit sink nothing is recorded (as `record_audit` itself decides); a refused write is
+    # always handed to it, so a sink installed meanwhile still records the attempt.
+    if auditing or opened.write_refused:
+        outcome: Literal["succeeded", "failed"] = "failed" if opened.write_refused else "succeeded"
+        error = ConfigurationError.__name__ if opened.write_refused else None
         await record_audit(
-            spec, actor, organization_id, via, record_id, inputs, "succeeded", None, credential=credential, chunks=opened.chunks_committed
+            spec, actor, organization_id, via, record_id, inputs, outcome, error,
+            force=opened.write_refused, credential=credential, chunks=opened.chunks_committed,
         )
     await _release_request()
     if events:

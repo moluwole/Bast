@@ -7,7 +7,7 @@ long an event takes to reach the last of them; and the paths around it: refused 
         [--open-loop [--max-in-flight 64]] [--no-realtime]
         [--url ws://host:port/graphql] [--out bench/ladder/results-subscriptions.json --label NAME]
     python -m bench.ladder.subscriptions --busy 3 --subscribers 50 [--callers N]
-    python -m bench.ladder.subscriptions --slow-consumers 10 --subscribers 100 [--slow-publishes 5000]
+    python -m bench.ladder.subscriptions --slow-consumers 10 --subscribers 100 [--slow-publishes 20000]
         [--in-flight 8]
     python -m bench.ladder.subscriptions --soak 600 --subscribers 100 [--churn 5] [--rate 20] [--callers N]
 
@@ -758,6 +758,7 @@ async def _graphql_phase(
                 ceiling = max(steps, key=lambda step: step["delivered_per_s"])
                 saturation = {"ceiling": ceiling, "steps": steps}
         await asyncio.sleep(0.2)  # a refused socket's stray event would have come by now
+        decided = dict((await stats(fanout.http))["closes"])  # the server's own closes so far, by code
     finally:
         await fanout.stop()
         await fanout.close()
@@ -766,7 +767,8 @@ async def _graphql_phase(
     refusal = None
     if refused_tokens:
         refusal = {"groups": len(set(refused_tokens)), "sockets": len(refused_sockets), "received": refused.received}
-    return {"open_seconds": round(opened, 3), **closed, "busy_retries": fanout.retries}, saturation, refusal
+    return ({"open_seconds": round(opened, 3), **closed, "busy_retries": fanout.retries,
+             "server_close_decisions": decided}, saturation, refusal)
 
 
 async def _realtime_phase(url: str, subscribers: int, publishes: int, concurrency: int) -> dict[str, Any]:
@@ -857,14 +859,21 @@ def _code(message: dict[str, Any]) -> str | None:
 
 async def settle(http: Any, baseline: dict[str, Any], timeout: float = 15.0) -> dict[str, Any]:
     """Once every socket is closed: wait until the server's connections are back to `baseline`'s, give a closing
-    connection a second more, and answer what it holds over `baseline` (connections, streams, Hub keys, tasks,
-    file descriptors)."""
-    deadline = time.monotonic() + timeout
+    connection a second more, then wait (to `timeout` in all) until its tasks are within `TASK_SLACK` of
+    `baseline`'s (work a closed socket started, such as a check still running, may finish after it), and answer
+    what it holds over `baseline` (connections, streams, Hub keys, tasks, file descriptors) and how long that
+    took (`settled_s`)."""
+    started = time.monotonic()
+    deadline = started + timeout
     while (await stats(http))["connections"] > baseline["connections"] and time.monotonic() < deadline:
         await asyncio.sleep(0.2)
     await asyncio.sleep(1.0)
     held = await stats(http)
+    while held["tasks"] - baseline["tasks"] > TASK_SLACK and time.monotonic() < deadline:
+        await asyncio.sleep(0.2)
+        held = await stats(http)
     return {
+        "settled_s": round(time.monotonic() - started, 1),
         "connections": held["connections"] - baseline["connections"],
         "streams": held["streams"] - baseline["streams"],
         "hub_keys": held["hub_keys"] - baseline["hub_keys"],
@@ -1043,7 +1052,7 @@ async def measure_busy(
 
 
 async def measure_slow(
-    url: str, subscribers: int, slow: int, *, publishes: int = 5000, in_flight: int = 8, concurrency: int = 200,
+    url: str, subscribers: int, slow: int, *, publishes: int = 20000, in_flight: int = 8, concurrency: int = 200,
     pid: int | None = None, batch: int = 100,
 ) -> dict[str, Any]:
     """One arm of the slow-consumer comparison: `slow` sockets that never read (0: the control arm) beside
@@ -1555,7 +1564,7 @@ def main() -> None:
     modes.add_argument("--slow-consumers", type=int, default=None, metavar="N",
                        help="N sockets that never read, each run beside a control arm without them")
     modes.add_argument("--soak", type=float, default=0, metavar="SECONDS", help="a soak with churn, SECONDS long")
-    parser.add_argument("--slow-publishes", type=int, default=5000,
+    parser.add_argument("--slow-publishes", type=int, default=20000,
                         help="--slow-consumers: ticks created in each arm")
     parser.add_argument("--send-queue", type=int, default=DEFAULT_SEND_QUEUE,
                         help="the server's REALTIME_SEND_QUEUE (default: Bast's default, 256)")

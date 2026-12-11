@@ -23,6 +23,7 @@ async def test_the_rung_runs_and_loses_no_socket(selection: str, callers: int) -
                                           tokens=server.tokens, open_loop=True, max_in_flight=2)
     assert run["unexpected_closes"]["graphql"] == 0
     assert run["graphql"]["delivered"] == 25
+    assert run["graphql"]["server_close_decisions"] == {}  # the server closed no subscriber
     assert run["realtime"] is None
     assert [step["in_flight"] for step in run["open_loop"]["steps"]] == [1, 2]
     assert all(step["delivered"] == 25 and "incomplete" not in step for step in run["open_loop"]["steps"])

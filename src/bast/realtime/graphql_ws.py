@@ -2,8 +2,8 @@
 graphql-ws library, which GraphiQL and Apollo use), on the realtime door's connection (`BaseConnection`): the
 same send queue, limits, authentication, actor count, expiry and re-checks as /realtime.
 
-1. The client must offer the `graphql-transport-ws` subprotocol, or the handshake is closed 4406 before it is
-   accepted (`Realtime.endpoint`, after the origin check and within the same caps on unauthenticated sockets).
+1. The client must offer the `graphql-transport-ws` subprotocol, or the socket is accepted and closed 4406 at once
+   (`Realtime.endpoint`, after the origin check and the caps on unauthenticated sockets; not counted by them).
 2. Its first message must be `connection_init`, within `REALTIME_AUTH_TIMEOUT` (else 4408); a `ping` before it
    is answered, any other message closes 4401 (the protocol's code). The payload carries the credential as the
    realtime `auth` message does (`token`, `api_key`, `organization`) or as the headers GraphiQL sends from its
@@ -303,6 +303,8 @@ class GraphQLConnection(BaseConnection):
                 context_value=context,
                 operation_name=request.operation_name,
             )
+            # A refused subscribe check is one result (data null, the error with its `path`) after which the
+            # generator ends (Strawberry 0.345 / graphql-core 3.3): answered `next`, then `complete` below.
             async with aclosing(results):
                 first = True
                 async for result in results:
@@ -323,11 +325,13 @@ class GraphQLConnection(BaseConnection):
             if self._end(id, stream):
                 self.send(_refusal(id, "internal_error", _INTERNAL_MESSAGE))
         finally:
-            holder.cancel()
             self._end(id, stream)
+            holder.cancel()
+            await asyncio.gather(holder, return_exceptions=True)  # never left pending, nor its error unread
 
     async def _hold_when_ready(self, id: str, stream: "SubscriptionStream") -> None:
-        """Hold the subscription's Hub keys once its subscribe check passed, if it is still running."""
+        """Hold the subscription's Hub keys once its subscribe check passed, if it is still running. They are
+        held from the loop turn after `ready` is set: a publication delivered within that turn is not seen."""
         await stream.ready.wait()
         if self.streams.get(id) is not stream or self.closing:
             return

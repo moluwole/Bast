@@ -51,6 +51,9 @@ _RECHECK_CONCURRENCY: Final = 8
 _INBOX_SIZE: Final = 10_000
 """Publications waiting for delivery in this process, at most; one more is dropped (and logged)."""
 
+_REFUSAL_SECONDS: Final = 1.0
+"""How long accepting and closing a socket refused for its subprotocol may each take."""
+
 _GRAPHQL_RELATION_SLOTS: Final = 8
 """Relation loads every GraphQL subscription of this process runs at the same time, at most (each holds a
 database session): a burst of events to many subscribers cannot exhaust the pool."""
@@ -268,18 +271,15 @@ class Realtime:
         connection.recheck_soon()
 
     async def endpoint(self, websocket: WebSocket, connection_class: type[BaseConnection] = Connection) -> None:
-        """Serve one WebSocket as a `connection_class` (the realtime door's by default): the origin checked, a
-        client that does not offer the class's subprotocol refused (4406, before accepting), and the
-        connections waiting to authenticate bounded, per client address and in all."""
+        """Serve one WebSocket as a `connection_class` (the realtime door's by default): the origin checked, the
+        connections waiting to authenticate bounded (per client address and in all), and a client that does
+        not offer the class's subprotocol closed 4406 (accepted first, with no subprotocol, so the client sees
+        the code: a close before accepting reaches it as a bare HTTP 403, as graphql-ws's own server does)."""
         if not self.origin_allowed(websocket.headers.get("origin")):
             if "websocket.http.response" in websocket.scope.get("extensions", {}):
                 await websocket.send_denial_response(json_response(error_body("forbidden", "Origin not allowed"), 403))
             else:
                 await websocket.close(code=CloseCode.FORBIDDEN)  # before accept: the server answers 403
-            return
-        subprotocol = connection_class.subprotocol
-        if subprotocol is not None and subprotocol not in websocket.scope.get("subprotocols", ()):
-            await websocket.close(code=CloseCode.SUBPROTOCOL)  # before accept: the server answers 403
             return
         bucket = address_bucket(self.client_address(websocket.client.host if websocket.client else None, websocket.headers))
         if (
@@ -291,6 +291,10 @@ class Realtime:
                 await websocket.send_denial_response(json_response(body, 429))
             else:
                 await websocket.close(code=CloseCode.TOO_MANY_CONNECTIONS)
+            return
+        subprotocol = connection_class.subprotocol
+        if subprotocol is not None and subprotocol not in websocket.scope.get("subprotocols", ()):
+            await _refuse_subprotocol(websocket)  # never counted as waiting to authenticate
             return
         self._pending[bucket] = self._pending.get(bucket, 0) + 1
         self._pending_total += 1
@@ -344,6 +348,17 @@ class Realtime:
             if self._worker is not None:
                 self._worker.cancel()
                 await asyncio.gather(self._worker, return_exceptions=True)
+
+
+async def _refuse_subprotocol(websocket: WebSocket) -> None:
+    """Accept (no subprotocol), then close 4406 at once; bounded, so a stalled client never keeps the handler."""
+    try:
+        await asyncio.wait_for(websocket.accept(), _REFUSAL_SECONDS)
+        await asyncio.wait_for(
+            websocket.close(code=CloseCode.SUBPROTOCOL, reason="Subprotocol not acceptable"), _REFUSAL_SECONDS
+        )
+    except Exception:  # the client left, or stalled, in the meantime
+        pass
 
 
 def _send(connections: list[BaseConnection], channel: str, data: bytes) -> None:

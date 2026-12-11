@@ -87,14 +87,15 @@ async def until(predicate: Any, timeout: float = 2.0) -> None:
 
 
 async def test_no_subprotocol_is_refused_4406(client: TestClient) -> None:
-    with pytest.raises(WebSocketRejected) as refused:
-        async with socket(client, subprotocols=()):
-            pass
-    assert refused.value.code == CloseCode.SUBPROTOCOL == 4406
-    with pytest.raises(WebSocketRejected) as other:
-        async with socket(client, subprotocols=("graphql-ws",)):
-            pass
-    assert other.value.code == 4406
+    for offered in ((), ("graphql-ws",)):
+        async with socket(client, subprotocols=offered) as ws:  # accepted first, so a real client sees the code
+            assert ws.subprotocol is None
+            with pytest.raises(WebSocketClosed) as closed:
+                await ws.receive_json()
+        assert closed.value.code == CloseCode.SUBPROTOCOL == 4406
+        assert closed.value.reason == "Subprotocol not acceptable"
+    runtime = get_hooks().realtime
+    assert runtime is not None and not runtime.live and runtime._pending_total == 0  # pyright: ignore[reportPrivateUsage]
 
 
 async def test_a_foreign_origin_is_refused_before_the_subprotocol(client: TestClient) -> None:
@@ -305,11 +306,41 @@ async def test_a_subscription_holds_its_hub_key_until_complete(client: TestClien
         await pong(ws)  # no `complete` back for a client's own complete
 
 
-async def test_an_id_scoped_subscription_holds_its_record_key(client: TestClient) -> None:
+async def test_model_and_event_subscriptions_hold_their_keys(client: TestClient) -> None:
     async with acked(client) as ws:
         await subscribe(ws, "a", "subscription { noteUpdated { id } }")
         await subscribe(ws, "b", "subscription { alertRaised }")
         await until(lambda: bool(hub_holders("gql/notes/updated")) and bool(hub_holders("gql/event/alert.raised")))
+
+
+async def test_an_id_scoped_subscription_holds_its_record_key(client: TestClient) -> None:
+    from bast._context import context, system
+    from tests.apps.subscriptioncapture import Note  # the app's models exist only once it is built
+
+    org = await client.orgs.create("Acme")
+    user = await client.users.create(org=org, role="owner")
+    async with context(actor=system("setup"), org=org.id, label="setup"):
+        note = Note(text="a")
+        await note.save()
+    token = await client.as_user(user, org).websocket_token()
+    async with socket(client) as ws:
+        await init(ws, {"token": token, "organization": org.id})
+        await subscribe(ws, "a", "subscription($id: Int) { noteUpdated(id: $id) { id } }", {"id": note.id})
+        await until(lambda: bool(hub_holders(f"gql/notes/updated/{note.id}")))
+        assert not hub_holders("gql/notes/updated")
+        await ws.send_json({"id": "a", "type": "complete"})
+        await until(lambda: not hub_holders(f"gql/notes/updated/{note.id}"))
+
+
+async def test_complete_before_the_check_passes_holds_nothing(client: TestClient) -> None:
+    async with acked(client) as ws:
+        await subscribe(ws, "a")
+        await ws.send_json({"id": "a", "type": "complete"})  # handled before the subscribe check can finish
+        await pong(ws)
+        await asyncio.sleep(0.05)
+        assert not hub_holders("gql/notes/created")
+        await subscribe(ws, "a")  # and the id is free
+        await until(lambda: bool(hub_holders("gql/notes/created")))
 
 
 async def test_closing_the_socket_releases_every_key(client: TestClient) -> None:

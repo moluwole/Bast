@@ -26,7 +26,7 @@ class CloseCode(IntEnum):
     FORBIDDEN = 4403
     """The caller may not act in the organization the `auth` message named."""
     SUBPROTOCOL = 4406
-    """GraphQL: the client did not offer the `graphql-transport-ws` subprotocol (closed before accepting)."""
+    """GraphQL: the client did not offer the `graphql-transport-ws` subprotocol (accepted, then closed at once)."""
     TIMEOUT = 4408
     """No `auth` within `REALTIME_AUTH_TIMEOUT`, or no message within `REALTIME_IDLE_TIMEOUT`."""
     DUPLICATE_ID = 4409

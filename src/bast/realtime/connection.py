@@ -162,7 +162,10 @@ class BaseConnection:
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
-            await self._on_closed()
+            try:
+                await self._on_closed()
+            except Exception:  # a protocol's clean-up failing must not keep the connection counted or undrained
+                logger.exception("Cleaning up a closed realtime connection failed")
             if self._rechecking is not None:  # a caller lookup: let it end (bounded) rather than cut it mid-query
                 await asyncio.wait({self._rechecking}, timeout=_DRAIN_SECONDS)
                 self._rechecking.cancel()
@@ -600,7 +603,6 @@ class Connection(BaseConnection):
             base = cast(dict[str, Any], details) if isinstance(details, dict) else {}
             details = {**base, "retry_after": wait}
         self.send(error(id, exc.code, exc.message, details))
-
 
 
 def recheck_delays(interval: float, rng: random.Random | None = None) -> Iterator[float]:

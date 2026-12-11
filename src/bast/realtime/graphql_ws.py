@@ -49,7 +49,7 @@ import orjson
 from starlette.websockets import WebSocket
 
 from bast.realtime import CloseCode
-from bast.realtime.connection import BaseConnection
+from bast.realtime.connection import BaseConnection, TurnTimedOut, turn
 from bast.realtime.protocol import MAX_ID_LENGTH, Auth, ProtocolError
 
 if TYPE_CHECKING:  # strawberry is imported only once a subscription runs
@@ -293,8 +293,13 @@ class GraphQLConnection(BaseConnection):
         stream.on_ready = lambda: self._hold(id, stream)
         caller = _Caller(self.caller.actor, self.caller.organization_id)
         context = SubscriptionContext(
-            caller, stream, self._settings, self._runtime.graphql_slots, self._runtime.event_timeout,
+            caller,
+            stream,
+            self._settings,
+            self._runtime.graphql_slots,
+            self._runtime.event_timeout,
             document=document_key(request.query, request.variables, request.operation_name),
+            checks=self._runtime.subscribe_slots,
         )
         self.streams[id] = stream
         self._contexts[id] = context
@@ -479,9 +484,9 @@ class GraphQLConnection(BaseConnection):
         database down: `internal_error`; past `Realtime.event_timeout`: `busy`) ends the subscription the same
         way, with that code: it fails closed, since no later re-check would see a role change to check it again;
         the client may subscribe again and be checked then. The subscriptions are checked at the same time, each
-        within that bound once it has a turn of the process-wide `recheck_slots`, so a stalled database holds a
-        re-check about one bound per turn, and no burst takes more than those turns of the pool. A subscription
-        still being subscribed checks itself again as the new caller
+        within that bound, its wait for a turn of the process-wide `recheck_slots` included, so a stalled
+        database holds a re-check about one bound in all, and no burst takes more than those turns of the pool.
+        A subscription still being subscribed checks itself again as the new caller
         (its resolver sees the caller replaced). Nothing happens once the connection has stopped."""
         from graphql import GraphQLError
 
@@ -501,14 +506,14 @@ class GraphQLConnection(BaseConnection):
             if field is None or self.streams.get(id) is not stream:
                 return
             try:
-                # A process-wide turn, as for the caller's own re-check: a burst queues here instead of taking
-                # the pool. The bound runs from the turn, so waiting for one is not counted against the check.
-                async with self._runtime.recheck_slots, asyncio.timeout(timeout):
+                # A process-wide turn: a burst queues here instead of taking the pool. The bound covers the wait
+                # for the turn as well as the check; credential re-resolves have turns of their own.
+                async with turn(self._runtime.recheck_slots, timeout):
                     await check_subscribe(field, stream.arguments, caller)
             except GraphQLError as error:
                 if not self._stopped and self._stop(id, stream):
                     self.send(_frame(id, "error", [_format_error(error)]))
-            except TimeoutError:
+            except TurnTimedOut:
                 logger.warning("Re-checking a GraphQL subscription ran past %ss; it is ended", timeout)
                 if not self._stopped and self._stop(id, stream):
                     self.send(_refusal(id, "busy", _TOO_LONG))

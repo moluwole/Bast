@@ -139,7 +139,7 @@ def test_periodic_re_checks_are_spread_out() -> None:
 async def test_re_checks_run_a_bounded_number_at_a_time(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
     owner = await client.users.create(org="Acme")
     runtime = _runtime(client)
-    runtime.recheck_slots = asyncio.Semaphore(1)
+    runtime.credential_slots = asyncio.Semaphore(1)
     original = runtime.resolve
     running, most = 0, 0
 

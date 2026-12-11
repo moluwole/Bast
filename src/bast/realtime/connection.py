@@ -31,8 +31,9 @@ import dataclasses
 import logging
 import random
 import time
-from collections.abc import Iterator
-from contextlib import AbstractAsyncContextManager, nullcontext
+from collections import Counter
+from collections.abc import AsyncGenerator, Iterator
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext
 from typing import TYPE_CHECKING, Any, ClassVar, Final, NoReturn, cast
 
 from pydantic import BaseModel
@@ -59,6 +60,10 @@ _DRAIN_SECONDS: Final = 1.0
 """How long a closing connection waits for its queued messages to be written before the close frame."""
 _CALL_GRACE_SECONDS: Final = 1.0
 """How long a closing connection lets a call already running finish before it is cancelled."""
+_RECHECK_RETRY_SECONDS: Final = 0.5
+"""How long a forced re-check that timed out waits before it tries again (doubling each time)."""
+_RECHECK_RETRY_MAX_SECONDS: Final = 5.0
+"""The longest such a re-check waits between tries."""
 _RECHECK_SPACING_SECONDS: Final = 1.0
 """The least time between two re-checks a refused call asks for (a client calling a forbidden action in a
 loop must not make a caller lookup each time)."""
@@ -94,6 +99,38 @@ _SUBSCRIBES_PER_SECOND: Final = 5.0
 """Subscribe messages a connection may send per second, sustained; past it one is answered `rate_limited`."""
 
 
+CHECK_BUSY: Final = "Too many checks are waiting for the database; try again in a moment"
+"""The message of a subscribe check, or a subscription re-check, that had no turn and answer within the bound."""
+
+
+class CheckTimedOut(Busy):
+    """A subscribe check or subscription re-check did not get a turn and finish within the bound (`turn`):
+    answered `busy`, as a busy database is, but logged where it timed out rather than as a lock wait."""
+
+    default_message = CHECK_BUSY
+
+
+class TurnTimedOut(Exception):
+    """`turn`'s own bound passed: no turn, or no answer within it. Not a TimeoutError, so a timeout raised by
+    the work itself (a database driver's) is never taken for a busy process."""
+
+
+@asynccontextmanager
+async def turn(slots: asyncio.Semaphore, seconds: float) -> AsyncGenerator[None]:
+    """A turn of the process-wide `slots` for the block, all within `seconds` from now: the wait for the turn
+    counts against the bound, so checks stalled on the database holding every turn cannot hold the next one
+    past it. `TurnTimedOut` past it (the turn, if taken, is given back)."""
+    bound = asyncio.timeout(seconds)
+    try:
+        async with bound:
+            async with slots:
+                yield
+    except TimeoutError:
+        if bound.expired():
+            raise TurnTimedOut() from None
+        raise
+
+
 class _Stop(Exception):
     """The reader stops: the client left, or the connection is closing."""
 
@@ -121,6 +158,9 @@ class BaseConnection:
         self.key: ActorKey | None = None
         self.subscriptions: set[str] = set()
         """The realtime channels this connection receives publications on (always empty for another protocol)."""
+        self.held: Counter[str] = Counter()
+        """Channels being re-checked for a caller whose roles changed (`Connection._recheck_subscriptions`): no
+        publication on them is sent until the check passes; one that fails drops the channel."""
         self.pending: str | None = None
         """The client address bucket this connection counts against until it authenticates (`Realtime`)."""
         self._subscribe_tokens = float(_SUBSCRIBE_BURST)
@@ -377,47 +417,69 @@ class BaseConnection:
         if not force and now - self._last_recheck < _RECHECK_SPACING_SECONDS:
             return
         self._last_recheck = now
-        self._rechecking = asyncio.create_task(self._rechecks())
+        self._rechecking = asyncio.create_task(self._rechecks(force))
 
-    async def _rechecks(self) -> None:
+    async def _rechecks(self, force: bool) -> None:
+        """Re-check until done. One a refused call asked for (`force` False) is best effort: skipped when every
+        credential turn is taken, so calls refused in a loop never take turns from a revocation. A forced one that
+        had no turn and answer within the bound is retried, backing off, until it runs or the connection closes:
+        a revocation is delayed by a busy process, never dropped."""
+        delay = _RECHECK_RETRY_SECONDS
         while True:
             self._recheck_again = False
-            await self.recheck()
-            if not self._recheck_again or self.closing:
+            done = await self.recheck(optional=not force)
+            if self.closing or self._stopped:
                 return
+            if not done and force:
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, _RECHECK_RETRY_MAX_SECONDS)
+                continue
+            if not self._recheck_again:
+                return
+            force = True  # a credential changed meanwhile
 
-    async def recheck(self) -> None:
+    async def recheck(self, *, optional: bool = False) -> bool:
         """Resolve the caller again from the connection's headers: refused, the connection closes (4440 past
         the token's expiry, else 4441; 4442 when it may no longer act in the organization). An error that
         is no refusal (the database down) is logged and the connection kept as the caller it had: the next
         re-check tries again (and sees any role change then), and every call re-resolves anyway.
         A caller whose roles changed has its subscriptions checked again; one it may no longer hold, or whose
-        check fails with any error, is dropped (`unsubscribed` with no id)."""
+        check fails with any error, is dropped (`unsubscribed` with no id). False when it had no turn and answer
+        within `Realtime.event_timeout` (the caller is then neither refused nor replaced); `optional`: skipped
+        (True) when no turn is free."""
         if self.closing:
-            return
+            return True
+        if optional and self._runtime.credential_slots.locked():
+            return True
         try:
-            async with self._runtime.recheck_slots:  # a process-wide bound: a burst of re-checks queues
+            # Turns of their own, process-wide: subscription re-checks holding every `recheck_slots` turn on a
+            # stalled database never make a revoked credential wait. The bound covers the wait for the turn.
+            async with turn(self._runtime.credential_slots, self._runtime.event_timeout):
                 caller = await self._runtime.resolve(self.headers, RECHECK_SPEC)
         except Unauthenticated:
             if self.expires_at is not None and time.time() >= self.expires_at:
                 self.close_soon(CloseCode.EXPIRED, "Token expired")
             else:
                 self.close_soon(CloseCode.REVOKED, "Credential revoked")
-            return
+            return True
         except PolicyDenied:
             self.close_soon(CloseCode.REMOVED, "No longer allowed in the organization")
-            return
+            return True
+        except TurnTimedOut:
+            logger.warning("Re-checking a realtime connection's caller ran past %ss", self._runtime.event_timeout)
+            return False
         except Exception:
             logger.exception("Re-checking a realtime connection's caller failed; the connection is kept")
-            return
+            return True
         if caller.actor != self.caller.actor or caller.organization_id != self.caller.organization_id:
             if (caller.actor.type, caller.actor.id, caller.organization_id) != (
                 self.caller.actor.type, self.caller.actor.id, self.caller.organization_id
             ):  # cannot happen with the built-in steps: never let a connection change hands
                 self.close_soon(CloseCode.REVOKED, "Credential changed")
-                return
+                return True
             self.caller = caller
             await self._recheck_subscriptions()
+        return True
 
     async def _recheck_subscriptions(self) -> None:
         """Check the subscriptions again for the caller a re-check found with changed roles."""
@@ -472,20 +534,36 @@ class Connection(BaseConnection):
     # --- re-checking the caller ---------------------------------------------------------------------
 
     async def _recheck_subscriptions(self) -> None:
-        """Each subscription refused as the new caller is dropped (`unsubscribed`, id null). One whose check
-        cannot run (the database down, a timeout, any other error) is dropped the same way and logged: it
+        """Check each channel again for the caller a re-check found with changed roles, one after another, each
+        within `Realtime.event_timeout` (its wait for a turn of `recheck_slots` included). Every channel is held
+        from the start (`held`, before anything can be delivered as the new caller): a publication on it is
+        not sent until its check passes, so a demoted member receives nothing the old roles allowed meanwhile.
+        Each subscription refused as the new caller is dropped (`unsubscribed`, id null). One whose check
+        cannot run (the database down, past the bound, any other error) is dropped the same way and logged: it
         fails closed, since `self.caller` is already the new caller and no later re-check would see a role
         change to check it again. The client may subscribe again, and is checked then."""
-        for channel in sorted(self.subscriptions):
-            if not await self._still_allowed(channel) and channel in self.subscriptions:  # not left meanwhile
-                self._unsubscribe(channel)
-                self.send(message("unsubscribed", id=None, channel=channel))
+        channels = sorted(self.subscriptions)
+        waiting = list(channels)
+        self.held.update(channels)
+        try:
+            for channel in channels:
+                try:
+                    if not await self._still_allowed(channel) and channel in self.subscriptions:  # not left meanwhile
+                        self._unsubscribe(channel)
+                        self.send(message("unsubscribed", id=None, channel=channel))
+                finally:
+                    waiting.remove(channel)
+                    self._release(channel)
+        finally:
+            for channel in waiting:  # cancelled (the connection closing): release what this re-check still holds
+                self._release(channel)
 
     async def _still_allowed(self, channel: str) -> bool:
-        """Whether `channel` passes its check as the connection's caller: False when refused, and when the
-        check cannot run at all (logged)."""
+        """Whether `channel` passes its check as the connection's caller, in a turn of `recheck_slots`: False
+        when refused (or no answer within the bound: `CheckTimedOut`), and when the check cannot run at all
+        (logged)."""
         try:
-            await self._check_channel(channel)
+            await self._check_channel(channel, self._runtime.recheck_slots)
         except BastError:
             return False
         except Exception:
@@ -493,15 +571,29 @@ class Connection(BaseConnection):
             return False
         return True
 
-    async def _check_channel(self, channel: str) -> None:
-        """Check `channel` for the connection's caller; again for the new one if a re-check replaced it
-        meanwhile (a re-check only sees the subscriptions held when it started)."""
+    def _release(self, channel: str) -> None:
+        self.held[channel] -= 1
+        if self.held[channel] <= 0:
+            del self.held[channel]
+
+    async def _check_channel(self, channel: str, slots: asyncio.Semaphore) -> None:
+        """Check `channel` for the connection's caller in a turn of the process-wide `slots`; again for the new
+        one if a re-check replaced it meanwhile (a re-check only sees the subscriptions held when it started).
+        `CheckTimedOut` when the turn and the check took longer than `Realtime.event_timeout`."""
+        runtime = self._runtime
         provider = get_hooks().session
         while True:
             caller = self.caller
-            session: AbstractAsyncContextManager[None] = nullcontext() if provider is None else provider.request()
-            async with session:
-                await self._runtime.check_subscribe(channel, caller.actor, caller.organization_id)
+            try:
+                async with turn(slots, runtime.event_timeout):
+                    session: AbstractAsyncContextManager[None] = (
+                        nullcontext() if provider is None else provider.request()
+                    )
+                    async with session:
+                        await runtime.check_subscribe(channel, caller.actor, caller.organization_id)
+            except TurnTimedOut:
+                logger.warning("Checking a realtime subscription ran past %ss", runtime.event_timeout)
+                raise CheckTimedOut() from None
             if self.caller is caller:
                 return
 
@@ -541,7 +633,7 @@ class Connection(BaseConnection):
                 self.send(error(request.id, "bad_request", f"At most {limit} subscriptions per connection", None))
                 return
             try:
-                await self._check_channel(channel)
+                await self._check_channel(channel, self._runtime.subscribe_slots)
             except BastError as exc:
                 self._send_error(request.id, exc, f"subscribe {channel}")
                 return
@@ -602,7 +694,7 @@ class Connection(BaseConnection):
         """REST's error body for `exc` (`bast.rest.error_response`'s rules): a server error never shows its
         message; Busy is answered as it is and logged without a traceback; `retry_after` is in the details."""
         if isinstance(exc, Busy):
-            if not isinstance(exc, RateLimitUnavailable):
+            if not isinstance(exc, RateLimitUnavailable | CheckTimedOut):  # those are logged where they happen
                 logger.warning("Action %s: the database was busy (lock wait timed out)", action)
             self.send(error(id, exc.code, exc.message, {"retry_after": exc.retry_after}))
             return

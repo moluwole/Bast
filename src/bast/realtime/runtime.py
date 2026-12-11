@@ -49,7 +49,15 @@ _READ_CONCURRENCY: Final = 8
 """Receiver groups of one publication re-read at the same time, at most (each holds a database session)."""
 
 _RECHECK_CONCURRENCY: Final = 8
-"""Connections of this process re-checking their caller at the same time, at most."""
+"""Subscriptions of this process re-checked at the same time, at most (after a caller's roles changed)."""
+
+_CREDENTIAL_CONCURRENCY: Final = 4
+"""Connections of this process re-resolving their credential at the same time, at most: turns of their own, so
+subscription re-checks holding every `_RECHECK_CONCURRENCY` turn never delay noticing a revoked credential."""
+
+_SUBSCRIBE_CONCURRENCY: Final = 8
+"""Subscribe checks running in this process at the same time, at most, across every connection of both doors
+(each holds a database session): the per-connection pace alone does not bound many connections at once."""
 
 _INBOX_SIZE: Final = 10_000
 """Publications waiting for delivery in this process, at most; one more is dropped (and logged)."""
@@ -80,13 +88,20 @@ class Realtime:
         """The schema GraphQL subscriptions run against (`graphql_endpoint`); None when it has none."""
         self.event_timeout: float = _GROUP_TIMEOUT
         """Seconds one GraphQL subscription may take to run one event (its selection and relation loads); past
-        it the subscription ends with `error`, code `busy` (`GraphQLConnection._run`)."""
+        it the subscription ends with `error`, code `busy` (`GraphQLConnection._run`). Also the bound on each
+        subscribe check, subscription re-check and credential re-resolve, its wait for a turn included (`turn`)."""
         self.graphql_slots = asyncio.Semaphore(_GRAPHQL_RELATION_SLOTS)
         """Shared by every GraphQL subscription's context (`SubscriptionContext`) for its relation loads."""
         self.specs: dict[str, ActionSpec] = {spec.name: spec for spec in specs}
         self.hub = Hub(settings.realtime_max_connections_per_user)
         self.recheck_slots = asyncio.Semaphore(_RECHECK_CONCURRENCY)
-        """Bounds the re-checks running at once (`Connection.recheck`)."""
+        """Bounds the subscription re-checks running at once, on both doors (`_recheck_subscriptions`)."""
+        self.credential_slots = asyncio.Semaphore(_CREDENTIAL_CONCURRENCY)
+        """Bounds the credential re-resolves running at once (`BaseConnection.recheck`)."""
+        self.subscribe_slots = asyncio.Semaphore(_SUBSCRIBE_CONCURRENCY)
+        """Bounds the subscribe checks running at once, on both doors (`Connection._subscribe`, and the
+        `SubscriptionContext` of each GraphQL subscription). Every turn of these three is taken with `turn`, so
+        `event_timeout` covers the wait for it as well as the check."""
         self.live: set[BaseConnection] = set()
         """Every connection being served, authenticated or not."""
         self._pending: dict[str, int] = {}
@@ -243,7 +258,10 @@ class Realtime:
             return await self._read_as(spec, actor, org, record_id)
 
         def send(members: list[BaseConnection], actor: Actor, org: int | None, body: bytes) -> None:
-            _send(members, channel, push(channel, event, body))  # still subscribed, after the re-read
+            # Still subscribed after the re-read, and still the caller it was read for: one whose roles changed
+            # meanwhile (its channel re-checked and passed already) never gets what the old roles could see.
+            current = [member for member in members if member.caller.actor == actor]
+            _send(current, channel, push(channel, event, body))
 
         await _per_group(receivers, organization, read, send, published["model"], channel)
 
@@ -560,7 +578,7 @@ def _updated_key(deleted: str, record_id: int) -> str:
 
 
 def _send(connections: list[BaseConnection], channel: str, data: bytes) -> None:
-    """Queue `data` to each of `connections` still subscribed to `channel` now."""
+    """Queue `data` to each of `connections` still subscribed to `channel` now, and not re-checking it (`held`)."""
     for connection in connections:
-        if channel in connection.subscriptions:
+        if channel in connection.subscriptions and channel not in connection.held:
             connection.send(data)

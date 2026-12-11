@@ -446,6 +446,51 @@ def test_tree_dirty_ignores_the_run_outputs_but_not_other_changes(tmp_path: Path
     assert run.tree_dirty(tmp_path) is True
 
 
+def _noisy_attempt_name() -> str:
+    """The file bench.yml's "Run the shard" step moves a noisy first measurement to before measuring again."""
+    workflow = (Path(__file__).resolve().parents[2] / ".github" / "workflows" / "bench.yml").read_text()
+    moves = [line.split()[1:] for line in workflow.splitlines() if line.strip().startswith("mv bench-results.json ")]
+    assert len(moves) == 1, f"expected one `mv bench-results.json ...` in bench.yml, found {moves}"
+    return moves[0][1]
+
+
+def test_a_retried_shard_is_not_marked_dirty_by_its_noisy_attempt(tmp_path: Path) -> None:
+    # The retry measures in the same checkout as the noisy attempt it set aside: that file must not make the
+    # retry's meta.commit "<sha> (dirty)", or `report merge` refuses the shards as differing in commit.
+    _git(tmp_path, "init", "-q")
+    (tmp_path / "bench").mkdir()
+    tracked = tmp_path / "bench" / "run.py"
+    tracked.write_text("x = 1\n")
+    _git(tmp_path, "add", ".")
+    _git(tmp_path, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", "init")
+    noisy = tmp_path / _noisy_attempt_name()
+    noisy.parent.mkdir(parents=True, exist_ok=True)
+    noisy.write_text("{}\n")
+    assert run.tree_dirty(tmp_path) is False
+    tracked.write_text("x = 2\n")  # a real change is still a dirty tree
+    assert run.tree_dirty(tmp_path) is True
+
+
+def test_the_noisy_attempt_is_still_uploaded_and_ignored_by_git() -> None:
+    # Left out of the dirty check, it must still reach the shard's artifact for a person to look at, and the
+    # repository's .gitignore keeps it out of `git status` too.
+    repo = Path(__file__).resolve().parents[2]
+    name = _noisy_attempt_name()
+    workflow = (repo / ".github" / "workflows" / "bench.yml").read_text()
+    assert f"\n            {name}\n" in workflow, f"{name} is not in the shard upload's path list"
+    assert f"/{name}" in (repo / ".gitignore").read_text().splitlines()
+
+
+def test_only_the_noisy_attempt_at_the_top_is_left_out(tmp_path: Path) -> None:
+    _git(tmp_path, "init", "-q")
+    (tmp_path / "keep.txt").write_text("k\n")
+    _git(tmp_path, "add", ".")
+    _git(tmp_path, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", "init")
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "noisy-attempt.json").write_text("{}\n")  # not the workflow's file: still a change
+    assert run.tree_dirty(tmp_path) is True
+
+
 def test_measure_with_no_successful_responses_says_so() -> None:
     answer = {
         "summary": {"requestsPerSec": 0.0},

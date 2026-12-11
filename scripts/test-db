@@ -160,11 +160,12 @@ case $action in
   test)
     docker container inspect "$name" >/dev/null 2>&1 || { echo "start it first: $0 start $db" >&2; exit 1; }
     # Python 3.13 on Debian 12 with uv and the ODBC driver, as CI installs it: Microsoft's key file must hold
-    # exactly one key, with its published fingerprint, and the apt source line is written here, not downloaded (libatomic1 for pyright's node) (cached after the first build).
+    # exactly one key, with its published fingerprint, and the apt source line is written here, not downloaded (libatomic1 for pyright's node; git
+    # for the tests that build a throwaway repository, as CI's runners have it) (cached after the first build).
     docker build --quiet --platform linux/amd64 -t "$runner" - >/dev/null <<'DOCKERFILE'
 # python:3.13-slim-bookworm, pinned by digest (multi-arch index)
 FROM python@sha256:f0fa218d5b06f9b9235024fa061cde2cb141f726de52134471053d2d9b5324a3
-RUN apt-get update && apt-get install -y --no-install-recommends curl gnupg ca-certificates libatomic1 \
+RUN apt-get update && apt-get install -y --no-install-recommends curl gnupg ca-certificates libatomic1 git \
  && curl -fsSL https://packages.microsoft.com/keys/microsoft.asc -o /tmp/microsoft.asc \
  && gpg --show-keys --with-colons /tmp/microsoft.asc \
     | awk -F: '$1=="pub"{n++; want=1; next} want&&$1=="fpr"{fpr=$10; want=0} END{exit !(n==1 && fpr=="BC528686B50D79E339D3721CEB3E94ADBE1229CF")}' \

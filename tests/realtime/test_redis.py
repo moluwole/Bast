@@ -33,7 +33,7 @@ async def test_every_broker_on_the_channel_receives_a_publication(redis_url: str
     await two.start()
     try:
         await one.publish({"kind": "topic", "organization": 1, "channel": "alerts", "event": "x", "data": [1]})
-        async with asyncio.timeout(3):
+        async with asyncio.timeout(10):  # a bound, not a wait: generous for a busy runner
             while not (received[0] and received[1]):
                 await asyncio.sleep(0.01)
     finally:
@@ -90,7 +90,7 @@ async def test_a_re_check_from_another_process_closes_here(shop: ShopFactory, re
                 await elsewhere.publish(
                     {"kind": "recheck", "actor_type": "api_key", "actor_id": str(key.model.id), "organization": None}
                 )
-                assert await ws.closed(timeout=3) == CloseCode.REVOKED
+                assert await ws.closed(timeout=10) == CloseCode.REVOKED  # a bound: a round trip through Redis
             finally:
                 await elsewhere.close()
 

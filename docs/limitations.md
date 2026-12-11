@@ -105,18 +105,25 @@ re-check. Beyond those:
   the same document do not share their execution: each runs its selection over the group's shared row.
 - **Subscription work shares the database pool and the event loop with requests.** Re-reads, relation loads
   and connection re-checks can each hold up to eight connections at once (24 in a burst, against a default
-  pool of 15): size `DATABASE_POOL_SIZE` and `DATABASE_MAX_OVERFLOW` for it. About 0.3 MiB of memory per
-  subscriber was measured. See [What it costs](features/graphql-subscriptions.md#what-it-costs).
+  pool of 15): size `DATABASE_POOL_SIZE` and `DATABASE_MAX_OVERFLOW` for it. Peak server memory per
+  benchmark configuration is in [What it costs](features/graphql-subscriptions.md#what-it-costs).
+- **Subscribe checks and re-checks are bounded per connection only, as on `/realtime`**: each connection's
+  pace (20, then 5 a second) and `GRAPHQL_MAX_SUBSCRIPTIONS` limit them, but nothing bounds them across the
+  process, so many connections subscribing at once can hold that many database sessions.
 - **One event may run for 5 seconds per subscription**, not a setting; past it that subscription ends with
   `busy`.
 - **`<model>Deleted` needs `id`** and sends only the id, then completes. It is checked when it subscribes (and
   again when the caller's roles change), and ends with `not_found` once an update of the record shows the
   subscriber can no longer see it. The deletion itself is not checked: a subscriber who lost sight of the
   record with no update since (a policy over other state changed, with no role change) still receives the id.
+  The deletion also completes that record's `<model>Updated(id)` subscriptions.
 - **A JSON event's policy is checked at delivery, not its data.** The declared `policy=` runs once per
   receiver group per event (one read-only context each); every group it allows receives the same data.
   Declare the event with `model=` for per-subscriber reads.
-- **A re-check that cannot run ends the subscription** (`busy` or `internal_error`). The `/realtime` door still
+- **A declared event with `model=` and `policy=` is checked against its declared policy only when subscribed
+  to and at a re-check**; each of its events is read again through the model's `get` policy, not the declared
+  one.
+- **A re-check that cannot run ends the subscription** (`busy` past 5 seconds, or `internal_error`). The `/realtime` door still
   keeps a channel when a re-check fails with an unexpected error.
 - **One root field per subscription**, as GraphQL requires, and no filter arguments beyond `id`.
 - **WebSocket and `graphql-transport-ws` only.** No server-sent events, no `subscriptions-transport-ws`. A

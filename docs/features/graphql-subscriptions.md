@@ -130,6 +130,8 @@ For a model `Order` (plural `orders`) with all three changes, and the events dec
   sends `complete` and the slot is free. While it waits, it also watches that record's updates (sending none
   of them): when an update shows the record has left the subscriber's sight, it ends with `error`, code
   `not_found`. See [What a subscriber is guaranteed](#what-a-subscriber-is-guaranteed).
+- **`orderUpdated(id:)` completes when that order is deleted.** It can never fire again, so once the events
+  before the deletion have been sent the server sends `complete` and the slot is free.
 - **A subscription to one record ends when the subscriber can no longer see it.** `orderUpdated(id:)` and
   `orderDeleted(id:)` end with `error`, code `not_found` (the message `order(id:)` would give), when an update
   of that record is read again as the subscriber and they can no longer read it while the record still
@@ -272,7 +274,8 @@ and receives:
 - `id` is a string of 1 to 64 characters you choose. `operationName` may name the operation to run.
 - `complete` from the client ends a subscription; the server answers nothing. A `complete` for an id that is
   not running is ignored. The server sends `complete` when a subscription ends on its own (after a refused
-  subscribe check, below, or once `orderDeleted` has sent its id), and the id may then be used again.
+  subscribe check, below, once `orderDeleted` has sent its id, or when the order an `orderUpdated(id:)` watches
+  is deleted), and the id may then be used again.
 - `ping` is answered `pong`. After half of `REALTIME_IDLE_TIMEOUT` (60 seconds) with no message from the client,
   the server sends one `ping`, because graphql-ws clients do not ping on their own; the client's `pong` counts as
   a message and keeps the connection open.
@@ -290,7 +293,7 @@ when it happens:
 | `subscribe` sent faster than the connection's pace (a burst of 20, then 5 a second, as on `/realtime`) | `error`, code `rate_limited` | as above; send it again later |
 | The subscribe check refuses: the policy says no (`forbidden`), the record is not visible (`not_found`) | `next` with `{"data": null, "errors": [...]}`, the body a refused query gets | `complete`; the id is free |
 | A re-check after the caller's roles changed refuses a running subscription | `error`, with `forbidden` or `not_found` | it has ended; the connection and the other subscriptions go on |
-| A re-check that cannot run (the database unavailable or too slow, an unexpected error) | `error`, with `busy` or `internal_error` | as above: a subscription that could not be checked again is ended, never kept; subscribe again |
+| A re-check that cannot run: it takes longer than 5 seconds for that subscription (`busy`; the subscriptions are checked at the same time, each within that bound), or the database is unavailable or an unexpected error occurs (`internal_error`) | `error`, with `busy` or `internal_error` | as above: a subscription that could not be checked again is ended, never kept; subscribe again |
 | An update shows that the record an `orderUpdated(id:)` or `orderDeleted(id:)` watches has left the subscriber's sight | `error`, code `not_found` | as above |
 | One event takes longer than 5 seconds to run for a subscription (its relation loads included; not a setting) | `error`, code `busy`, "An event took too long to run: subscribe again" (and a warning in the log) | as above |
 | A relation field in one event fails or passes `GRAPHQL_MAX_RELATION_LOADS` ("This event loads more than N relations") | `next` with the data, that field `null`, and its error | the subscription goes on |
@@ -329,15 +332,17 @@ These are the guarantees of a query, held for the life of the subscription:
   with its connection. See [How a connection learns it must end](realtime.md#how-a-connection-learns-it-must-end).
 - **A role change re-checks each subscription.** When a re-check finds the caller's roles changed, every
   subscription runs as the new caller from then on, and each is checked again: one now refused is answered
-  `error` and ended. A re-check that cannot run ends the subscription too (`busy` or `internal_error`): it
-  fails closed. Events that were read for the old caller and are still waiting to be run are dropped, not
-  delivered.
+  `error` and ended. A re-check that cannot run ends the subscription too: `busy` when its check takes
+  longer than 5 seconds (each subscription's check is bounded on its own, and they run at the same time), or
+  `internal_error`: it fails closed. Events that were read, or JSON events that were checked, for the old
+  caller and are still waiting to be run are dropped, not delivered.
 - **A subscription to one record ends when the record leaves the subscriber's sight.** When an update of the
   record is read again as the subscriber and they can no longer read it, Bast checks (as the system, with no
   scopes, an answer it never sends) whether the record still exists. If it does, `orderUpdated(id:)` and
   `orderDeleted(id:)` for that record end with `error`, code `not_found`, as `order(id:)` would answer. If it
   has been deleted meanwhile, nothing ends and the `deleted` that follows delivers the id.
-- **`orderDeleted` sends only the id**, and only to subscribers of that record, then completes. They were
+- **`orderDeleted` sends only the id**, and only to subscribers of that record, then completes; the same
+  deletion completes that record's `orderUpdated(id:)` subscriptions, with nothing sent before `complete`. They were
   checked for it when they subscribed (and again at a role change), and lose it, as above, when an update shows
   they can no longer see it. The deletion itself is never read again, so what is not covered: a subscriber
   who lost sight of the record with no update published since (a policy that reads other state changed, with
@@ -348,6 +353,10 @@ These are the guarantees of a query, held for the life of the subscription:
   was emitted (the data is the same for everyone allowed, not filtered field by field). A check that fails or
   times out skips that group for that event. Declare the event with `model=` when receivers should each see
   only what they can read.
+- **A declared event with both `model=` and `policy=`** is checked against its declared policy when it is
+  subscribed to and at each re-check, and each of its events is read again through the model's `get` policy
+  (as a model change is), not the declared one. Put any rule that depends on more than roles in the `get`
+  policy too.
 
 One read is made per group of receivers (the same caller in the same organization) per process, however many
 of that group's subscriptions want the record, with the WebSocket door's timeouts: see [What delivery
@@ -449,8 +458,11 @@ event, in each process that has subscribers for it:
   `DATABASE_POOL_TIMEOUT`).
 - **Then each subscription runs its selection** over the shared row, in memory: the cost that grows with the
   number of subscribers, and the one the event loop pays alongside request handling.
-- **Memory**: about 0.3 MiB per subscriber, measured (229 MiB peak for the benchmark's server at 200
-  subscribers, 481 MiB at 1,000), the socket and its subscription task included.
+- **Memory**: the benchmark records the server's peak memory per configuration, all at 200 subscribers: 257
+  MiB with a flat selection and events sent one at a time (that run also served 200 `/realtime` sockets), and
+  474 MiB (flat), 657 MiB (one relation) and 423 MiB (ten callers) when events were sent with up to 200 in
+  flight. Those three peaks include the backlog of events waiting to be delivered, so they show memory under
+  overload, not a cost per subscriber.
 
 The [subscriptions benchmark](https://github.com/moluwole/Bast/blob/main/bench/ladder/results-subscriptions.json)
 (`bench/ladder/subscriptions.py`) measures one process (one Granian worker, SQLite, memory broker) with its
@@ -594,7 +606,7 @@ reference](../reference/testing.md#graphql-subscriptions).
 | HTTP `403` at the handshake | the page's origin is not `APP_URL` or in `CORS_ALLOWED_ORIGINS` | open the page at `APP_URL`, or list the origin |
 | closed `4401` with no message | the credential in `connection_init` was refused, or `subscribe` was sent before `connection_ack` | send a valid credential and wait for the ack |
 | closed `4408` after a minute | the client sent nothing, not even a `pong`, for `REALTIME_IDLE_TIMEOUT` | answer the server's `ping` (the graphql-ws client does) |
-| `error` with `busy` on a running subscription | one event took over 5 seconds to run (a slow relation load), or a re-check could not run | subscribe again; look for slow relation queries |
+| `error` with `busy` on a running subscription | one event took over 5 seconds to run (a slow relation load), or its re-check after a role change took over 5 seconds | subscribe again; look for slow relation or policy queries |
 | `error` with `not_found` on `orderUpdated(id:)` or `orderDeleted(id:)` | an update showed the subscriber can no longer see that record | stop watching it, or query it to see why |
 | closed `1013` during a bulk write | a subscription had `REALTIME_SEND_QUEUE` events waiting (`created`, `deleted` and declared events are not coalesced) | commit bulk writes in chunks, or raise `REALTIME_SEND_QUEUE` |
 | subscribed, but no event arrives | the change was rolled back, made with raw SQL, in another organization, or the subscriber may not read the record; or another process made it with `REALTIME_BROKER=memory` | check the record's `get` policy and scopes, and use Redis with several processes |

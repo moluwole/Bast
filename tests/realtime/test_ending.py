@@ -317,7 +317,7 @@ def _database_down() -> Exception:
     ids=["database-error", "timeout", "unexpected-error"],
 )
 async def test_a_demoted_member_whose_re_check_failed_gets_no_owner_only_event(
-    shop: ShopFactory, monkeypatch: pytest.MonkeyPatch, failure: Any
+    shop: ShopFactory, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, failure: Any
 ) -> None:
     from bast import policies
 
@@ -326,6 +326,7 @@ async def test_a_demoted_member_whose_re_check_failed_gets_no_owner_only_event(
         membership = await _membership(owner)
         async with client.as_user(owner).websocket() as ws:
             assert (await ws.subscribe("alerts"))["type"] == "subscribed"  # `alerts.read`: the owner role
+            assert (await ws.subscribe("lobby"))["type"] == "subscribed"  # checked after `alerts`: still allowed
             (connection,) = _runtime(client).hub.connections()
             original = policies.check
             failures = [failure()]
@@ -339,11 +340,12 @@ async def test_a_demoted_member_whose_re_check_failed_gets_no_owner_only_event(
             async with context(actor=system("t"), org=None, label="t"):
                 membership.role = "member"
                 await membership.save()
-            await connection.recheck()  # roles changed; the subscription's check fails once
-            await connection.recheck()  # roles unchanged since: nothing would check it again
+            await connection.recheck()  # roles changed; the `alerts` check fails once
             monkeypatch.setattr(policies, "check", original)
             assert not failures and "owner" not in connection.caller.actor.roles
             assert await ws.receive_json(timeout=3) == {"type": "unsubscribed", "id": None, "channel": "alerts"}
-            assert "alerts" not in connection.subscriptions
+            assert set(connection.subscriptions) == {"lobby"}  # the failed one dropped, the other kept
+            assert "Re-checking a realtime subscription failed; it is dropped" in caplog.text
+            await connection.recheck()  # roles unchanged since: no later re-check would have caught it
             assert (await ws.call("announce", {"text": "owner-only secret"}))["type"] == "result"
             await ws.no_message(wait=0.5)  # no `message` carrying the alert, before or after

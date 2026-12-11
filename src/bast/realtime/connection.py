@@ -389,7 +389,8 @@ class BaseConnection:
     async def recheck(self) -> None:
         """Resolve the caller again from the connection's headers: refused, the connection closes (4440 past
         the token's expiry, else 4441; 4442 when it may no longer act in the organization). An error that
-        is no refusal (the database down) is logged and the connection kept: every call re-resolves anyway.
+        is no refusal (the database down) is logged and the connection kept as the caller it had: the next
+        re-check tries again (and sees any role change then), and every call re-resolves anyway.
         A caller whose roles changed has its subscriptions checked again; one it may no longer hold, or whose
         check fails with any error, is dropped (`unsubscribed` with no id)."""
         if self.closing:
@@ -476,15 +477,21 @@ class Connection(BaseConnection):
         fails closed, since `self.caller` is already the new caller and no later re-check would see a role
         change to check it again. The client may subscribe again, and is checked then."""
         for channel in sorted(self.subscriptions):
-            try:
-                await self._check_channel(channel)
-                continue  # still allowed
-            except BastError:  # refused as the new caller
-                pass
-            except Exception:
-                logger.exception("Re-checking a realtime subscription failed; it is dropped")
-            self._unsubscribe(channel)
-            self.send(message("unsubscribed", id=None, channel=channel))
+            if not await self._still_allowed(channel) and channel in self.subscriptions:  # not left meanwhile
+                self._unsubscribe(channel)
+                self.send(message("unsubscribed", id=None, channel=channel))
+
+    async def _still_allowed(self, channel: str) -> bool:
+        """Whether `channel` passes its check as the connection's caller: False when refused, and when the
+        check cannot run at all (logged)."""
+        try:
+            await self._check_channel(channel)
+        except BastError:
+            return False
+        except Exception:
+            logger.exception("Re-checking a realtime subscription failed; it is dropped")
+            return False
+        return True
 
     async def _check_channel(self, channel: str) -> None:
         """Check `channel` for the connection's caller; again for the new one if a re-check replaced it

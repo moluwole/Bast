@@ -37,6 +37,7 @@ its id, an `updated(id)` one when its record is deleted (`GONE`, also `complete`
 
 import asyncio
 import inspect
+import logging
 from collections import deque
 from collections.abc import AsyncGenerator, Callable, Hashable
 from dataclasses import dataclass
@@ -58,6 +59,8 @@ from bast.subscriptions import MODEL_EVENTS, declared
 
 if TYPE_CHECKING:
     from bast.models.base import Model
+
+logger = logging.getLogger("bast.graphql")
 
 _BY_ID: Final[dict[str, Literal["none", "optional", "required"]]] = {
     "created": "none",
@@ -298,8 +301,13 @@ class SubscriptionContext(_LoadContext):
         settings: Settings,
         slots: asyncio.Semaphore,
         event_timeout: float | None = None,
+        *,
+        checks: asyncio.Semaphore | None = None,
     ) -> None:
         super().__init__(slots, settings.graphql_max_relation_loads)
+        self.checks = checks
+        """The process-wide turns its subscribe check takes (`Realtime.subscribe_slots`), within `event_timeout`
+        (the wait for a turn included); None: the check runs at once, unbounded."""
         self.caller = caller
         """Who the subscription runs as: replaced by the connection when a re-check finds the caller's roles
         changed (`GraphQLConnection._recheck_subscriptions`)."""
@@ -343,6 +351,26 @@ async def _deliver(context: SubscriptionContext) -> AsyncGenerator[Any]:
             return  # the record is gone: this subscription can never fire again
 
 
+async def _check_in_turn(
+    context: SubscriptionContext, field: SubscriptionField, arguments: dict[str, Any], caller: _Caller
+) -> None:
+    """`check_subscribe` in a turn of the context's process-wide `checks`, the turn and the check together within
+    `event_timeout`: past it, the field's error is `busy` (a stalled database, or a burst of subscribes across
+    the process holding every turn), and the client may subscribe again."""
+    checks, seconds = context.checks, context.event_timeout
+    if checks is None or seconds is None:
+        await check_subscribe(field, arguments, caller)
+        return
+    from bast.realtime.connection import CheckTimedOut, TurnTimedOut, turn  # avoids a cycle
+
+    try:
+        async with turn(checks, seconds):
+            await check_subscribe(field, arguments, caller)
+    except TurnTimedOut:
+        logger.warning("Checking a GraphQL subscription ran past %ss", seconds)
+        raise _as_graphql_error(CheckTimedOut(), f"subscription {field.name}") from None
+
+
 def _root_field(builder: _Builder, field: SubscriptionField) -> StrawberryField:
     """The `Subscription` field for `field`: its type, its `id` argument and its root resolver."""
     returns: Any
@@ -359,7 +387,7 @@ def _root_field(builder: _Builder, field: SubscriptionField) -> StrawberryField:
         arguments: dict[str, Any] = {"id": record_id} if isinstance(record_id, int) else {}
         while True:  # again if a re-check replaced the caller meanwhile: it only checks subscriptions ready
             caller = context.caller
-            await check_subscribe(field, arguments, caller)  # a refusal is this field's error
+            await _check_in_turn(context, field, arguments, caller)  # a refusal is this field's error
             if context.caller is caller:
                 break
         stream = context.stream

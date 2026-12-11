@@ -1,0 +1,90 @@
+{
+  "what": "bench/ladder/commit_publishes.py: one context saves K rows of a subscribed model (SQLite, in process, no subscriber). Interleaved A/B, base 3e8578fe vs this branch, 8 rounds (redis, memory) and 10 rounds (memory min CPU check). Machine shared and loaded (load avg 10-30 on 10 cores): medians and minimums, CPU time beside wall.",
+  "redis": {
+    "1": {
+      "before": {
+        "publishes_per_commit": 1,
+        "publish_ms": 3.62,
+        "cpu_ms": 2.5,
+        "rows_per_s": 149
+      },
+      "after": {
+        "publishes_per_commit": 1,
+        "publish_ms": 3.78,
+        "cpu_ms": 1.8,
+        "rows_per_s": 180
+      },
+      "capped_after": false
+    },
+    "100": {
+      "before": {
+        "publishes_per_commit": 100,
+        "publish_ms": 42.22,
+        "cpu_ms": 32.0,
+        "rows_per_s": 1409
+      },
+      "after": {
+        "publishes_per_commit": 1,
+        "publish_ms": 1.96,
+        "cpu_ms": 21.5,
+        "rows_per_s": 3553
+      },
+      "capped_after": false
+    },
+    "500": {
+      "before": {
+        "publishes_per_commit": 500,
+        "publish_ms": 184.03,
+        "cpu_ms": 147.8,
+        "rows_per_s": 1660
+      },
+      "after": {
+        "publishes_per_commit": 1,
+        "publish_ms": 2.41,
+        "cpu_ms": 102.0,
+        "rows_per_s": 3913
+      },
+      "capped_after": false
+    },
+    "1000": {
+      "before": {
+        "publishes_per_commit": 1000,
+        "publish_ms": 334.56,
+        "cpu_ms": 346.5,
+        "rows_per_s": 1581
+      },
+      "after": {
+        "publishes_per_commit": 1,
+        "publish_ms": 5.95,
+        "cpu_ms": 209.6,
+        "rows_per_s": 3838
+      },
+      "capped_after": false
+    },
+    "5000": {
+      "before": {
+        "publishes_per_commit": 5000,
+        "publish_ms": 1498.84,
+        "cpu_ms": 1445.2,
+        "rows_per_s": 1720
+      },
+      "after": {
+        "publishes_per_commit": 1,
+        "publish_ms": 2.79,
+        "cpu_ms": 968.3,
+        "rows_per_s": 4183
+      },
+      "capped_after": true
+    }
+  },
+  "memory_min_cpu_ms": {
+    "1000": {
+      "before": 174.8,
+      "after": 168.41
+    },
+    "5000": {
+      "before": 854.49,
+      "after": 821.59
+    }
+  }
+}

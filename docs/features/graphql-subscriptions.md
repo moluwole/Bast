@@ -455,7 +455,7 @@ and TLS: see [Security](../project/security.md#what-bast-leaves-to-you).
 `GRAPHQL_MAX_SUBSCRIPTIONS` and `GRAPHQL_MAX_SUBSCRIPTION_DOCUMENT_BYTES` are the two settings of their own (each at
 least 1). The subscribe pace still applies to the first: a connection reaches its first 20 subscriptions in a
 burst, and any above 20 at 5 a second. The second exists because a document is parsed and validated on the event
-loop, in time that grows with its size: without it a document could be as large as a message
+loop, in time that grows with its size and faster still with its shape: without it a document could be as large as a message
 (`REALTIME_MAX_MESSAGE_BYTES`, 64 KiB), and one client's burst of 20 could hold the loop, and every other request,
 for seconds. A refused document still spends its subscribe from the pace. Raise it only as far as your largest
 real subscription needs; whichever of it and `REALTIME_MAX_MESSAGE_BYTES` is smaller applies.

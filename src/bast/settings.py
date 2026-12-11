@@ -173,7 +173,8 @@ class Settings(BaseSettings):
     graphql_max_subscription_document_bytes: int = Field(default=8192, ge=1)
     """The largest GraphQL document (the `query` string, in UTF-8 bytes) a WebSocket `subscribe` may carry
     (`GRAPHQL_MAX_SUBSCRIPTION_DOCUMENT_BYTES`, 8 KiB): a larger one is answered `error` with `bad_request` before it is
-    parsed or validated, which runs on the event loop and costs time in proportion to the document's size."""
+    parsed or validated, both of which run on the event loop. It bounds size, not validation time: a crafted document
+    under it can still take seconds to validate (docs/limitations.md)."""
     graphql_ide: Annotated[bool | None, BeforeValidator(_empty_is_unset)] = None
     """Serve GraphiQL at GET /graphql; unset (or empty), it follows `debug`. Read `graphql_ide_enabled`, the
     effective value, rather than this field. Introspection is always on."""

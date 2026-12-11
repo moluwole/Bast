@@ -370,8 +370,13 @@ event handlers.
 
 - **Nothing is sent until the transaction commits.** A change rolled back sends nothing. A job that commits in
   chunks sends each chunk's changes when that chunk commits.
-- **One event per record and change per action.** A record saved five times in one action is one `updated`;
-  created then saved again is one `created` and one `updated`.
+- **One broker message per commit.** Every change and declared event one transaction captures travels in a
+  single broker message, sent after the commit, in the order they were captured (a commit with more than 1,000
+  of them is split into messages of 1,000, in order). Each process keeps only the entries it has subscribers
+  for, and delivers them one at a time, each re-read as below.
+- **One event per record and change per commit.** A record saved five times in one action is one `updated`;
+  created then saved again is one `created` and one `updated`. A job's `ctx.chunks` loop commits each chunk:
+  a record changed in two chunks is published in each.
 - **Every `save()` of a saved record is an `updated`,** even when no field changed.
 - **Only `save()` and `delete()` count.** Raw SQL, statements you build on the session yourself, changes
   flushed by the session without a `save()`, and rows a database cascade deletes (`ON DELETE CASCADE`) publish
@@ -380,10 +385,14 @@ event handlers.
   whether the row is in the database yet. A new record you added to the session yourself (`session.add`),
   which the session then flushed (a query autoflushes it) before `save()`, publishes `updated`, not
   `created`: `orderCreated` subscribers miss it. Save new records with `save()` alone.
-- **Bulk writes publish one message per row.** A job or action that saves 10,000 rows of a subscribed model
-  publishes 10,000 broker messages after the commit, one at a time (with Redis, one round trip each), and
-  each is then read again for every receiver group. Commit large writes in chunks, and consider a declared
-  event for the batch instead.
+- **At most 1,000 changes per commit are published.** One commit publishes the first 1,000 distinct
+  (model, record, change) of subscribed models. Past that, a `save()` or `delete()` publishes nothing: no
+  subscriber hears of it, and once the commit is out Bast logs one warning (logger `bast.subscriptions`) with the
+  number of saves and deletes left out ("4000 more changes to models with GraphQL subscriptions were not
+  published"). A bulk write of a subscribed model should commit in chunks of at most 1,000: `ctx.chunks`
+  commits 500 rows at a time by default, so each chunk is published whole. For a write too large for that,
+  raise a declared event for the batch (declared events are not capped) and have clients query the current
+  state when it arrives. Each published change is still read again for every receiver group.
 - A model that did not opt in costs nothing on write, and nor does any model without `realtime`.
 
 ## What delivery promises
@@ -397,7 +406,10 @@ treat an event as "this changed, here is how it looks now".
 Events can be lost under load, with no message to the client:
 
 - **A process too far behind drops publications.** Each process holds at most 10,000 publications waiting to be
-  delivered; one more is dropped and logged ("Realtime delivery is 10000 publications behind").
+  delivered (a commit's message counts as one, whatever it carries); one more is dropped and logged
+  ("Realtime delivery is 10000 publications behind").
+- **Changes past 1,000 in one commit are not published** (logged once per commit): see
+  [What is captured](#what-is-captured) above.
 - **A receiver group whose re-read fails or takes longer than 5 seconds misses that event** (logged), as on
   `/realtime`.
 - **A subscription whose queue fills is closed.** Each subscription holds at most `REALTIME_SEND_QUEUE` events

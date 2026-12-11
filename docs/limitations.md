@@ -89,8 +89,11 @@ re-check. Beyond those:
   of a saved record publishes `updated`, even when nothing changed; repeated saves of one record in one action
   are one event. A new record added to the session and autoflushed before its `save()` publishes `updated`,
   not `created`.
-- **Bulk writes publish one broker message per row,** one after another after the commit (with Redis, one
-  round trip each), and each is read again per receiver group.
+- **One commit publishes at most 1,000 changes.** A commit's changes and declared events travel as one broker
+  message (split per 1,000 entries). Past the first 1,000 distinct changes of subscribed models in one commit,
+  `save()` and `delete()` publish nothing, and a warning with the count is logged after the commit: commit
+  bulk writes in chunks (`ctx.chunks`, 500 a chunk by default), or raise a declared event for the batch. Not a
+  setting. Each published change is read again per receiver group.
 - **At most once.** Events can be dropped under load with no word to the client: a process more than 10,000
   publications behind drops the next (logged), a receiver group whose re-read fails or takes over 5 seconds
   misses that event, and a subscription whose queue of `REALTIME_SEND_QUEUE` events is full closes its

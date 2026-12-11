@@ -29,9 +29,9 @@ async def test_saving_a_subscribed_model_publishes_after_commit(capture: Recordi
     async with context(actor=system("t"), org=org, label="t"):
         note = note_cls(text="a")
         await note.save()
-        assert capture.messages == []  # not before the commit
+        assert capture.changes == []  # not before the commit
         note_id = note.id
-    assert capture.messages == [
+    assert capture.changes == [
         {"kind": "graphql", "organization": org, "key": "model/notes/created", "model": "notes", "id": note_id}
     ]
 
@@ -43,7 +43,7 @@ async def test_a_rolled_back_save_publishes_nothing(capture: RecordingBroker) ->
         async with context(actor=system("t"), org=org, label="t"):
             await note_cls(text="a").save()
             raise RuntimeError("fail")
-    assert capture.messages == []
+    assert capture.changes == []
 
 
 async def test_five_saves_in_one_action_publish_one_update(capture: RecordingBroker) -> None:
@@ -58,7 +58,7 @@ async def test_five_saves_in_one_action_publish_one_update(capture: RecordingBro
         for index in range(5):
             found.text = f"b{index}"
             await found.save()
-    assert [m["key"] for m in capture.messages] == ["model/notes/updated"]
+    assert [m["key"] for m in capture.changes] == ["model/notes/updated"]
 
 
 async def test_create_then_update_publishes_both(capture: RecordingBroker) -> None:
@@ -69,7 +69,7 @@ async def test_create_then_update_publishes_both(capture: RecordingBroker) -> No
         await note.save()
         note.text = "b"
         await note.save()
-    assert [m["key"] for m in capture.messages] == ["model/notes/created", "model/notes/updated"]
+    assert [m["key"] for m in capture.changes] == ["model/notes/created", "model/notes/updated"]
 
 
 async def test_delete_publishes_deleted(capture: RecordingBroker) -> None:
@@ -82,7 +82,7 @@ async def test_delete_publishes_deleted(capture: RecordingBroker) -> None:
     capture.messages.clear()
     async with context(actor=system("t"), org=org, label="t"):
         await (await note_cls.find(note_id)).delete()
-    assert capture.messages == [
+    assert capture.changes == [
         {"kind": "graphql", "organization": org, "key": "model/notes/deleted", "model": "notes", "id": note_id}
     ]
 
@@ -92,7 +92,7 @@ async def test_a_model_without_subscriptions_publishes_nothing(capture: Recordin
     org = await _org("acme")
     async with context(actor=system("t"), org=org, label="t") as ctx:
         await plain_cls(text="a").save()
-    assert capture.messages == []
+    assert capture.changes == []
     assert ctx.published_changes == set()
 
 
@@ -103,7 +103,7 @@ async def test_only_the_subscribed_events_publish(capture: RecordingBroker) -> N
         await shared.save()
         shared.text = "b"
         await shared.save()
-    assert [(m["key"], m["organization"]) for m in capture.messages] == [("model/shareds/created", None)]
+    assert [(m["key"], m["organization"]) for m in capture.changes] == [("model/shareds/created", None)]
 
 
 async def test_tenant_record_publishes_in_its_own_organization(capture: RecordingBroker) -> None:
@@ -114,7 +114,7 @@ async def test_tenant_record_publishes_in_its_own_organization(capture: Recordin
         await note_cls(text="a").save()
     async with context(actor=system("t"), org=other, label="t"):
         await note_cls(text="b").save()
-    assert [m["organization"] for m in capture.messages] == [org, other]
+    assert [m["organization"] for m in capture.changes] == [org, other]
 
 
 async def test_a_declared_event_with_a_model_payload_publishes_its_id(capture: RecordingBroker) -> None:
@@ -124,7 +124,7 @@ async def test_a_declared_event_with_a_model_payload_publishes_its_id(capture: R
         note = note_cls(text="a")
         await note.save()
         ctx.emit("note.pinned", note)
-    assert capture.messages[-1] == {
+    assert capture.changes[-1] == {
         "kind": "graphql", "organization": org, "key": "event/note.pinned", "model": "notes", "id": note.id,
     }
 
@@ -147,7 +147,7 @@ async def test_a_json_event_publishes_its_data(capture: RecordingBroker) -> None
     org = await _org("acme")
     async with context(actor=system("t"), org=org, label="t") as ctx:
         ctx.emit("alert.raised", {"level": 3, "tags": ["a"]})
-    assert capture.messages == [
+    assert capture.changes == [
         {"kind": "graphql", "organization": org, "key": "event/alert.raised", "data": {"level": 3, "tags": ["a"]}}
     ]
 
@@ -165,7 +165,7 @@ async def test_a_queued_handler_event_also_publishes(capture: RecordingBroker) -
         note = note_cls(text="a")
         await note.save()
         ctx.emit("note.starred", note)
-    assert [m["key"] for m in capture.messages if m["key"].startswith("event/")] == ["event/note.starred"]
+    assert [m["key"] for m in capture.changes if m["key"].startswith("event/")] == ["event/note.starred"]
 
 
 async def test_a_refused_declared_event_is_not_dispatched_to_anyone(capture: RecordingBroker) -> None:
@@ -186,7 +186,7 @@ async def test_a_refused_declared_event_is_not_dispatched_to_anyone(capture: Rec
             ctx.emit("note.pinned", plain)
         assert ctx.pending_events == []
     assert seen == []
-    assert capture.messages == []
+    assert capture.changes == []
 
 
 async def test_a_rolled_back_declared_event_publishes_nothing(capture: RecordingBroker) -> None:
@@ -194,7 +194,7 @@ async def test_a_rolled_back_declared_event_publishes_nothing(capture: Recording
         async with context(actor=system("t"), org=None, label="t") as ctx:
             ctx.emit("alert.raised", {"level": 1})
             raise RuntimeError("fail")
-    assert capture.messages == []
+    assert capture.changes == []
 
 
 async def test_a_save_after_an_autoflush_still_publishes_updated(capture: RecordingBroker) -> None:
@@ -208,4 +208,4 @@ async def test_a_save_after_an_autoflush_still_publishes_updated(capture: Record
         found.text = "b"
         await note_cls.query().get()  # the query autoflushes the edit before save() sees it
         await found.save()
-    assert [m["key"] for m in capture.messages] == ["model/notes/updated"]
+    assert [m["key"] for m in capture.changes] == ["model/notes/updated"]

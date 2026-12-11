@@ -65,6 +65,7 @@ from bast.hooks import get_hooks
 from bast.jobs.envelope import Envelope, JobStatus
 from bast.jobs.runtime import _Running  # pyright: ignore[reportPrivateUsage]
 from bast.keys import candidate_keys, derived_key
+from bast.subscriptions import committed
 
 logger = logging.getLogger("bast.jobs")
 
@@ -247,7 +248,7 @@ class _Loop[T]:
             await dispatch(events)
         # In place: the pipeline holds this list for the job's final dispatch.
         del ctx.pending_events[: len(events)]
-        ctx.published_changes.clear()  # this chunk's changes went out: the next chunk may publish the same record
+        committed(ctx)  # this chunk's changes went out: the next chunk may publish the same record, in a new batch
         self._committed_rows += self._handed
         self._handed = 0
         running = self._running

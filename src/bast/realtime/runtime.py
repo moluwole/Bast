@@ -28,6 +28,7 @@ from bast.realtime.protocol import push
 from bast.serialization import dumps
 from bast.rest import error_body, json_response
 from bast.settings import Settings
+from bast.subscriptions import BATCH
 
 if TYPE_CHECKING:
     import strawberry
@@ -176,7 +177,17 @@ class Realtime:
         if published.get("kind") == "recheck":
             self._recheck(published)
             return
-        if not self._has_receivers(published):
+        if published.get("kind") == BATCH:  # one commit's subscription messages: only those held here wait
+            entries: list[object] = published.get("messages") or []
+            held = [
+                message
+                for message in (cast(dict[str, Any], entry) for entry in entries if isinstance(entry, dict))
+                if message.get("kind") == "graphql" and self._has_receivers(message)
+            ]
+            if not held:
+                return
+            published = {"kind": BATCH, "messages": held}
+        elif not self._has_receivers(published):
             return  # with Redis every process sees every publication: most have no subscriber here
         try:
             self._inbox.put_nowait(published)
@@ -219,6 +230,13 @@ class Realtime:
             return
         if published.get("kind") == "graphql":
             await self._deliver_graphql(published)
+            return
+        if published.get("kind") == BATCH:  # in order; one that fails does not stop the rest
+            for message in published.get("messages", ()):
+                try:
+                    await self._deliver_graphql(message)
+                except Exception:
+                    logger.exception("Delivering a GraphQL subscription message failed")
             return
         organization, channel, event = published.get("organization"), published["channel"], published["event"]
         receivers = [

@@ -728,3 +728,100 @@ async def test_receive_queues_a_graphql_message_only_with_a_subscriber(client: T
         organization = socket.connection.caller.organization_id
         await realtime.receive({**message, "organization": organization})  # held under the id-scoped key only
         assert await socket.data(id) == {"orderUpdated": {"id": order}}
+
+
+# --- one message per commit ----------------------------------------------------------------------
+
+
+async def test_a_batch_delivers_its_messages_in_order_and_only_in_their_organization(client: TestClient) -> None:
+    owner, _, _ = await team(client)
+    async with graphql(client, owner) as socket:
+        id = await socket.subscribed("subscription { alertsRaised }")
+        organization = socket.connection.caller.organization_id
+        assert organization is not None
+
+        def alert(org: int | None, data: int) -> dict[str, Any]:
+            return {"kind": "graphql", "organization": org, "key": "event/alerts.raised", "data": data}
+
+        await runtime().receive({"kind": "graphql.batch", "messages": [
+            alert(organization, 1), alert(organization + 1000, 2), alert(None, 3), alert(organization, 4),
+        ]})
+        assert [await socket.data(id), await socket.data(id)] == [{"alertsRaised": 1}, {"alertsRaised": 4}]
+
+
+async def test_a_batch_takes_one_inbox_slot_and_none_without_a_subscriber(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    owner, buyer, _ = await team(client)
+    order = await place(client, buyer)
+    realtime = runtime()
+    held: list[dict[str, Any]] = []
+
+    async def hold(published: dict[str, Any]) -> None:
+        held.append(published)
+
+    monkeypatch.setattr(realtime, "deliver", hold)
+    update = {"kind": "graphql", "key": "model/orders/updated", "model": "orders", "id": order}
+    await realtime.receive({"kind": "graphql.batch", "messages": [{**update, "organization": None}]})
+    assert realtime._inbox.empty()  # pyright: ignore[reportPrivateUsage]  # nobody here holds it
+    async with graphql(client, buyer) as socket:
+        await socket.subscribed("subscription($id: Int) { orderUpdated(id: $id) { id } }", id=order)
+        organization = socket.connection.caller.organization_id
+        unheld = {"kind": "graphql", "organization": organization, "key": "event/alerts.raised", "data": 1}
+        await realtime.receive({"kind": "graphql.batch", "messages": [
+            unheld, {**update, "organization": organization}, {**update, "organization": organization},
+        ]})
+        await until(lambda: len(held) == 1)
+        # One slot for the batch, carrying only the messages this process holds a key for.
+        assert held == [{"kind": "graphql.batch", "messages": [{**update, "organization": organization}] * 2}]
+
+
+async def test_a_message_of_a_batch_that_fails_does_not_stop_the_rest(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    owner, _, _ = await team(client)
+    realtime = runtime()
+    async with graphql(client, owner) as socket:
+        id = await socket.subscribed("subscription { alertsRaised }")
+        organization = socket.connection.caller.organization_id
+        original = realtime._deliver_graphql  # pyright: ignore[reportPrivateUsage]
+
+        async def fail_first(published: dict[str, Any]) -> None:
+            if published.get("data") == "bad":
+                raise RuntimeError("boom")
+            await original(published)
+
+        monkeypatch.setattr(realtime, "_deliver_graphql", fail_first)
+        alert = {"kind": "graphql", "organization": organization, "key": "event/alerts.raised"}
+        await realtime.deliver({"kind": "graphql.batch", "messages": [{**alert, "data": "bad"}, {**alert, "data": "ok"}]})
+        assert await socket.data(id) == {"alertsRaised": "ok"}
+
+
+async def test_saves_in_one_action_reach_a_subscriber_from_one_message(client: TestClient) -> None:
+    owner, buyer, _ = await team(client)
+    async with graphql(client, buyer) as socket:
+        id = await socket.subscribed("subscription { orderCreated { item lines { sku } } }")
+        await call(client, buyer, "place_order", item="tea", skus=["a", "b"])
+        assert await socket.data(id) == {"orderCreated": {"item": "tea", "lines": [{"sku": "a"}, {"sku": "b"}]}}
+
+
+async def test_a_batch_keeps_only_well_formed_subscription_messages(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    owner, _, _ = await team(client)
+    realtime = runtime()
+    held: list[dict[str, Any]] = []
+
+    async def hold(published: dict[str, Any]) -> None:
+        held.append(published)
+
+    monkeypatch.setattr(realtime, "deliver", hold)
+    async with graphql(client, owner) as socket:
+        await socket.subscribed("subscription { alertsRaised }")
+        organization = socket.connection.caller.organization_id
+        alert = {"kind": "graphql", "organization": organization, "key": "event/alerts.raised", "data": 1}
+        # Not a subscription message, though this process holds its "channel": never delivered as one.
+        topic = {"kind": "topic", "organization": organization, "channel": "gql/event/alerts.raised", "event": "x"}
+        await realtime.receive({"kind": "graphql.batch", "messages": ["junk", None, topic, alert]})
+        await until(lambda: len(held) == 1)
+        assert held == [{"kind": "graphql.batch", "messages": [alert]}]

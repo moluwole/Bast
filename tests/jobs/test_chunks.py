@@ -645,4 +645,6 @@ async def test_a_record_changed_in_two_chunks_is_published_in_each(build: Build)
 
     assert await run_pending() == 1
 
-    assert [m["key"] for m in broker.messages] == ["model/tallies/created", "model/tallies/updated", "model/tallies/updated"]
+    assert [m["key"] for m in broker.changes] == ["model/tallies/created", "model/tallies/updated", "model/tallies/updated"]
+    # One broker message per commit: the first chunk's (the save before the loop and its change), then the second's.
+    assert [len(message["messages"]) for message in broker.messages] == [2, 1]

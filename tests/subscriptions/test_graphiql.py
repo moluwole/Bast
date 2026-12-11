@@ -32,9 +32,10 @@ async def test_graphiql_keeps_the_headers_editor_out_of_local_storage(served: Ap
     async with served(graphql_ide=True) as client:
         text = (await client.rest.get(PATH, headers={"Accept": "text/html"})).text
     assert re.findall(r"shouldPersistHeaders\s*:\s*(\w+)", text) == ["false"]
-    assert re.findall(r"\bstorage\s*:\s*([^,\n]+)", text) == ["bastStorageWithoutHeaders()"]
-    # Defined in <head>, before GraphiQL's script runs.
+    assert re.findall(r"\bstorage\s*:\s*([^,\n]+)", text) == ["bastStorage"]
+    # Made once, in <head>, before GraphiQL's script runs (not on every render of GraphiQL's component).
     assert _STORAGE_SCRIPT in text.split("</head>")[0]
+    assert text.count("bastStorageWithoutHeaders()") == 2  # its definition and the one call
     # The subscription URL is built from the page's URL alone: no header or credential text goes into it.
     # (`httpUrlToWebSockeUrl` is Strawberry's spelling: a release that renames it fails here, so look again.)
     assert 'const fetchURL = window.location.href.split("?")[0];' in text
@@ -82,9 +83,14 @@ _TOKEN = "Bearer SENTINEL-TOKEN"
 _NODE_HARNESS = """
 const stored = new Map(Object.entries(JSON.parse(process.argv[1])));
 // Like a browser's Storage: its keys are its own properties (what `Object.keys(localStorage)` lists).
+const failing = new Set(JSON.parse(process.argv[4] || "[]"));  // keys whose setItem throws (a full quota)
 class FakeStorage {
   getItem(key) { return stored.has(key) ? stored.get(key) : null; }
-  setItem(key, value) { stored.set(key, String(value)); this.#own(); }
+  setItem(key, value) {
+    if (failing.has(key)) throw new Error("QuotaExceededError");
+    stored.set(key, String(value));
+    this.#own();
+  }
   removeItem(key) { stored.delete(key); this.#own(); }
   clear() { stored.clear(); this.#own(); }
   get length() { return stored.size; }
@@ -98,22 +104,25 @@ class FakeStorage {
 }
 globalThis.window = { localStorage: new FakeStorage() };
 %s
-const storage = bastStorageWithoutHeaders();
+const storage = bastStorage;  // the page's own, made when its script ran
 for (const [key, value] of JSON.parse(process.argv[2])) storage.setItem(key, value);
 const read = storage.getItem("graphiql:query");
 const length = storage.length;
+const first = storage.key(0);
 if (process.argv[3] === "clear") storage.clear();
-console.log(JSON.stringify({ stored: Object.fromEntries(stored), length, read }));
+console.log(JSON.stringify({ stored: Object.fromEntries(stored), length, first, read, kind: typeof storage }));
 """
 
 
-def _run_storage(saved: dict[str, str], writes: list[tuple[str, str]], *, clear: bool = False) -> dict[str, Any]:
+def _run_storage(
+    saved: dict[str, str], writes: list[tuple[str, str]], *, clear: bool = False, failing: tuple[str, ...] = ()
+) -> dict[str, Any]:
     node = shutil.which("node")
     if node is None:
         pytest.skip("node is not installed")
     script = _NODE_HARNESS % _STORAGE_SCRIPT.replace("<script>", "").replace("</script>", "")
     result = subprocess.run(  # noqa: S603 - node with the page's own script and JSON arguments
-        [node, "-e", script, json.dumps(saved), json.dumps(writes), "clear" if clear else ""],
+        [node, "-e", script, json.dumps(saved), json.dumps(writes), "clear" if clear else "", json.dumps(failing)],
         capture_output=True,
         text=True,
         check=True,
@@ -172,5 +181,18 @@ def test_clear_data_removes_graphiql_keys_only() -> None:
     (a front end served on the same origin), and the count GraphiQL sees is of its keys only."""
     saved = {"graphiql:query": "{ __typename }", "graphiql:theme": "dark", "app:session": "keep me"}
     out = _run_storage(saved, [], clear=True)
-    assert out["length"] == 2
+    assert out["length"] == 2 and out["first"].startswith("graphiql:")
     assert out["stored"] == {"app:session": "keep me"}
+
+
+def test_a_key_the_page_cannot_clean_is_removed_and_its_storage_still_used() -> None:
+    """A write that throws while the page cleans what an earlier page saved (a full quota) removes that key, and
+    GraphiQL still gets the page's storage, never its own unfiltered one: later writes drop the headers."""
+    headers = json.dumps({"Authorization": _TOKEN})
+    saved = {"graphiql:headers": headers, "graphiql:queries": json.dumps({"queries": [_query(headers)]})}
+    out = _run_storage(
+        saved, [("graphiql:favorites", json.dumps({"favorites": [_query(headers)]}))], failing=("graphiql:queries",)
+    )
+    assert out["kind"] == "object"
+    assert _TOKEN not in json.dumps(out["stored"])
+    assert set(out["stored"]) == {"graphiql:favorites"}

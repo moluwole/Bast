@@ -879,7 +879,8 @@ _HEAD_END: Final = "</head>"
 _STORAGE_SCRIPT: Final = """    <script>
       // Bast: GraphiQL writes the headers of each query (where the credential goes) to localStorage with its
       // history, favourites and tabs, whatever shouldPersistHeaders says. This storage drops them before
-      // anything is written, and cleans what an earlier page saved (Bast 2.0.0a1 kept the headers).
+      // anything is written, and cleans what an earlier page saved (Bast 2.0.0a1 kept the headers). It is made
+      // once, here, before GraphiQL reads anything (a value in GraphiQL's props would be made on every render).
       function bastStorageWithoutHeaders() {
         // The keys that hold headers inside them, and what each header value becomes there.
         const withHeaders = { "graphiql:queries": undefined, "graphiql:favorites": undefined, "graphiql:tabState": null };
@@ -892,7 +893,7 @@ _STORAGE_SCRIPT: Final = """    <script>
         // What to write for `key`, or null to write nothing (and remove what is there).
         function withoutHeaders(key, value) {
           if (key === "graphiql:headers") return null;
-          if (!Object.hasOwn(withHeaders, key)) return value;
+          if (!Object.prototype.hasOwnProperty.call(withHeaders, key)) return value;
           let saved;
           try {
             saved = JSON.parse(value);
@@ -906,15 +907,20 @@ _STORAGE_SCRIPT: Final = """    <script>
           if (kept === null) storage.removeItem(key);
           else storage.setItem(key, kept);
         }
-        try {
-          for (const key of ["graphiql:headers", ...Object.keys(withHeaders)]) {
+        // A key it cannot clean is removed; whatever fails here, GraphiQL still gets this storage, never its own.
+        for (const key of ["graphiql:headers", ...Object.keys(withHeaders)]) {
+          try {
             const saved = storage.getItem(key);
             if (saved !== null) setItem(key, saved);
+          } catch (error) {
+            try {
+              storage.removeItem(key);
+            } catch (removeError) {
+              // Nothing more can be done with this key; later writes still go through setItem.
+            }
           }
-        } catch (error) {
-          return undefined;
         }
-        // As GraphiQL's own wrapper: "Clear data" and the count reach only GraphiQL's keys, not the app's.
+        // As GraphiQL's own wrapper: "Clear data", the count and the index reach only GraphiQL's keys.
         const graphiqlKeys = () => Object.keys(storage).filter((key) => key.startsWith("graphiql:"));
         function clear() {
           for (const key of graphiqlKeys()) storage.removeItem(key);
@@ -924,11 +930,13 @@ _STORAGE_SCRIPT: Final = """    <script>
             if (name === "setItem") return setItem;
             if (name === "clear") return clear;
             if (name === "length") return graphiqlKeys().length;
+            if (name === "key") return (index) => graphiqlKeys()[index] ?? null;
             const found = Reflect.get(target, name);
             return typeof found === "function" ? found.bind(target) : found;
           },
         });
       }
+      const bastStorage = bastStorageWithoutHeaders();
     </script>
 """
 
@@ -947,7 +955,7 @@ def _headers_not_kept(page: str) -> str:
             "Strawberry's GraphiQL page changed: Bast cannot keep the headers editor out of localStorage. "
             "Set GRAPHQL_IDE=false, or use a strawberry-graphql version Bast supports."
         )
-    page = _PERSIST_HEADERS.sub("shouldPersistHeaders: false,\n          storage: bastStorageWithoutHeaders()", page)
+    page = _PERSIST_HEADERS.sub("shouldPersistHeaders: false,\n          storage: bastStorage", page)
     return page.replace(_HEAD_END, _STORAGE_SCRIPT + "  " + _HEAD_END)
 
 

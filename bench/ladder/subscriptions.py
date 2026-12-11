@@ -78,15 +78,23 @@ The other modes, one each:
   process still answers (`probe_ms`). Then the sockets subscribe again, for the next cycle.
 - **`--slow-consumers N`**: at the default send queue (256), N more sockets (with a 4 KiB receive buffer)
   subscribe and never read, while the subscribers read as usual and ticks are created (`--in-flight` at a
-  time) until the server has closed all N or `--slow-publishes` were created. Counted: the 1013 closes the
-  server decided on (its own log line, `server_1013_decisions`), the sockets it dropped, and the close code
-  each slow socket finds when it finally reads (1013, or none when the server gave up writing the close
-  frame to a client that does not read). The healthy subscribers' delivery is measured as in the closed loop.
+  time) until the server has decided to close all N 1013 or `--slow-publishes` were created. Counted: the
+  server's close decisions by code (`server_close_decisions`: each connection once, from `bench_stats`; all
+  N must be 1013), and the close code each slow socket finds when it finally reads (1013, or none when the
+  server gave up writing the close frame to a client that does not read). The idle timeout is an hour for
+  every mode, since a socket that never reads never answers the server's ping and would be closed 4408 at
+  60 s. The healthy subscribers' delivery is measured as in the closed loop.
 - **`--soak SECONDS`**: `--subscribers` sockets over `--callers` callers; every second `--churn` of them are
   closed and as many opened and subscribed, and `--churn` others end their subscription and subscribe again on
-  the same socket, while `--rate` ticks a second are created. Every 10 s the server's connections,
-  subscriptions, Hub keys and resident memory are sampled. At the end every socket is closed and the server
-  must hold no connection, subscription or Hub key (`after`); the memory's slope over the run is reported.
+  the same socket, while `--rate` ticks a second are created (the achieved rates are reported). Every 10 s the
+  server's connections, subscriptions, Hub keys, asyncio tasks and resident memory are sampled. At the end
+  every socket is closed and the server must hold no connection, subscription or Hub key, and no more than 2
+  tasks over its count before the first socket (`after`; a subscription's task that outlived its connection
+  shows there); the memory's slope over the run is reported.
+
+The busy, slow-consumer and soak modes list what went wrong in `failures`, and the command exits 1 when a run
+has any (after storing the report); the fan-out exits 1 on an incomplete round, an unexpected close or an
+event a refused socket received.
 """
 
 import argparse
@@ -178,6 +186,8 @@ class Server:
 async def _server(callers: int = 1, refused: int = 0, send_queue: int | None = 4096) -> AsyncGenerator[Server]:
     """A local server on a fresh database, with `callers` signed-in users (none for 1: anonymous) and `refused`
     more whom `ticks.get` refuses; `send_queue` None keeps the default `REALTIME_SEND_QUEUE`."""
+    from websockets.exceptions import ConnectionClosed, InvalidHandshake
+
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
@@ -193,6 +203,7 @@ async def _server(callers: int = 1, refused: int = 0, send_queue: int | None = 4
             "REALTIME_MAX_PENDING_PER_ADDRESS": "1000000",  # every handshake comes from 127.0.0.1 at once
             "REALTIME_MAX_PENDING": "1000000",
             "GRAPHQL_MAX_SUBSCRIPTIONS": str(DELETE_BATCH),
+            "REALTIME_IDLE_TIMEOUT": "3600",  # a socket that never reads (slow consumers) never answers a ping
             "BENCH_REFUSED_FROM": str(users + 1),
         }
         if send_queue is not None:
@@ -218,7 +229,7 @@ async def _server(callers: int = 1, refused: int = 0, send_queue: int | None = 4
                 try:
                     await (await _open(url)).close()
                     break
-                except (OSError, RuntimeError, TimeoutError):
+                except (OSError, RuntimeError, TimeoutError, InvalidHandshake, ConnectionClosed):
                     if time.monotonic() > deadline:
                         raise TimeoutError("Granian did not serve within 60 s") from None
                     await asyncio.sleep(0.2)
@@ -247,9 +258,13 @@ async def _open(url: str, token: str | None = None, *, slow: bool = False) -> An
     ws = await connect(url, subprotocols=[SUBPROTOCOL], open_timeout=60, ping_interval=None, **options)  # pyright: ignore[reportArgumentType]
     payload = {"token": token} if token is not None else {}
     await ws.send(json.dumps({"type": "connection_init", "payload": payload}))
-    ack = json.loads(await ws.recv())
-    if ack.get("type") != "connection_ack":
-        raise RuntimeError(f"connection refused: {ack}")
+    try:
+        ack = json.loads(await ws.recv())
+        if ack.get("type") != "connection_ack":
+            raise RuntimeError(f"connection refused: {ack}")
+    except BaseException:
+        await ws.close()
+        raise
     return ws
 
 
@@ -289,8 +304,9 @@ def _base(url: str) -> str:
     return url.replace("ws://", "http://", 1).replace("wss://", "https://", 1).removesuffix("/graphql")
 
 
-async def stats(http: Any) -> dict[str, int]:
-    """What the server holds (`bench_stats`): connections, Hub keys, streams, ready streams, 1013 closes."""
+async def stats(http: Any) -> dict[str, Any]:
+    """What the server holds (`bench_stats`): connections, Hub keys, streams, ready streams, tasks, close
+    decisions by code, its send queue and idle timeout."""
     answer = await http.post("/api/bench-stats", json={})
     answer.raise_for_status()
     return answer.json()
@@ -639,10 +655,12 @@ async def _graphql_phase(
 ) -> tuple[dict[str, Any], dict[str, Any] | None, dict[str, Any] | None]:
     sockets, opened = await _open_all(_open, url, subscribers, concurrency, tokens)
     fanout = _GraphQLFanout(sockets, _base(url), event, selection)
-    refused_sockets = (await _open_all(_open, url, len(refused_tokens), concurrency, refused_tokens))[0] if refused_tokens else []
-    refused = _Refused(refused_sockets)
+    refused = _Refused([])
     saturation: dict[str, Any] | None = None
     try:
+        if refused_tokens:
+            refused.sockets = (await _open_all(_open, url, len(refused_tokens), concurrency, refused_tokens))[0]
+        refused_sockets = refused.sockets
         await fanout.prepare()
         if event == "deleted":
             fanout.listen()
@@ -848,11 +866,16 @@ async def measure_busy(
             task.cancel()
         await asyncio.gather(*receivers, return_exceptions=True)
         await asyncio.gather(*(ws.close() for ws in sockets), return_exceptions=True)
+    other = {key: value for key, value in counts.items() if key.startswith("error:")}
+    failures: list[str] = []
+    if counts["busy_errors"] != subscribers * cycles:
+        failures.append(f"{counts['busy_errors']} busy errors, expected {subscribers * cycles}")
+    if other or counts["unexpected_closes"]:
+        failures.append(f"other errors {other}, unexpected closes {counts['unexpected_closes']}")
     return {
         "cycles": cycles, "subscribers": subscribers, "open_seconds": round(opened, 3),
         "expected": subscribers * cycles, "busy_errors": counts["busy_errors"],
-        "other_errors": {key: value for key, value in counts.items() if key.startswith("error:")},
-        "unexpected_closes": counts["unexpected_closes"],
+        "other_errors": other, "unexpected_closes": counts["unexpected_closes"], "failures": failures,
         "to_busy_p50_ms": round(_percentile(to_busy, 0.50) * 1000, 1) if to_busy else None,
         "to_busy_p99_ms": round(_percentile(to_busy, 0.99) * 1000, 1) if to_busy else None,
         "probe_ms": round(max(probes) * 1000, 1) if probes else None,
@@ -862,36 +885,41 @@ async def measure_busy(
 
 async def measure_slow(
     url: str, subscribers: int, slow: int, *, max_publishes: int = 20000, in_flight: int = 8, concurrency: int = 200,
-    send_queue: int | None = None, pid: int | None = None, batch: int = 500,
+    pid: int | None = None, batch: int = 500,
 ) -> dict[str, Any]:
     """`slow` sockets that never read beside `subscribers` that do, while ticks are created in rounds of `batch`
-    until the server has dropped every slow socket or `max_publishes` were created."""
+    until the server has decided to close every slow socket 1013 or `max_publishes` were created. The server
+    must run with an idle timeout longer than the run (`_server` sets an hour): a socket that never reads never
+    answers the server's idle ping either, and would otherwise be closed 4408 first."""
     from websockets.exceptions import ConnectionClosed
 
     _closed[0] = 0
     document = query("created")
-    slow_sockets = [await _open(url, slow=True) for _ in range(slow)]
-    for ws in slow_sockets:
-        await ws.send(json.dumps({"id": "1", "type": "subscribe", "payload": {"query": document}}))
-    sockets, opened = await _open_all(_open, url, subscribers, concurrency, [])
-    fanout = _GraphQLFanout(sockets, _base(url))
+    slow_sockets: list[Any] = []
+    sockets: list[Any] = []
+    fanout: _GraphQLFanout | None = None
     rounds: list[dict[str, Any]] = []
     published = 0
     until_closed: int | None = None
+    codes = Counter[str]()
     try:
+        for _ in range(slow):
+            slow_sockets.append(await _open(url, slow=True))
+        for ws in slow_sockets:
+            await ws.send(json.dumps({"id": "1", "type": "subscribe", "payload": {"query": document}}))
+        sockets, opened = await _open_all(_open, url, subscribers, concurrency, [])
+        fanout = _GraphQLFanout(sockets, _base(url))
         async with _footprint(pid) as footprint:
             await fanout.start()
             await wait_ready(fanout.http, subscribers + slow, fanout=fanout)
             before = await stats(fanout.http)
-            healthy_connections = before["connections"] - slow
             while published < max_publishes:
                 rounds.append(await fanout.run_round(min(batch, max_publishes - published), in_flight))
                 published += rounds[-1]["publishes"]
-                if (await stats(fanout.http))["connections"] <= healthy_connections:
+                if _closes(await stats(fanout.http), before).get("1013", 0) >= slow:
                     until_closed = published
                     break
             after = await stats(fanout.http)
-        codes = Counter[str]()
 
         async def drain(ws: Any) -> None:
             try:
@@ -905,28 +933,47 @@ async def measure_slow(
 
         await asyncio.gather(*(drain(ws) for ws in slow_sockets))
     finally:
-        await fanout.stop()
-        await fanout.close()
+        if fanout is not None:
+            await fanout.stop()
+            await fanout.close()
         await asyncio.gather(*(ws.close() for ws in [*sockets, *slow_sockets]), return_exceptions=True)
+    assert fanout is not None  # set before anything that could fail without raising out of here
+    decided = _closes(after, before)
     healthy = combine(rounds, [fanout.last[n] - fanout.sent[n] for n in fanout.last])
+    failures: list[str] = []
+    if decided.get("1013", 0) != slow or set(decided) - {"1013"}:
+        failures.append(f"the server's close decisions were {decided}, expected {slow} x 1013")
+    if set(codes) - {"1013", "none"}:
+        failures.append(f"the slow sockets read close codes {dict(codes)}")
+    if _closed[0] or healthy.get("incomplete"):
+        failures.append(f"healthy subscribers: {_closed[0]} closed, incomplete: {bool(healthy.get('incomplete'))}")
     return {
-        "send_queue": send_queue if send_queue is not None else DEFAULT_SEND_QUEUE,
+        "send_queue": after["send_queue"], "idle_timeout": after["idle_timeout"],
         "slow_consumers": slow, "published": published, "publishes_until_all_closed": until_closed,
-        "slow_closed_by_server": before["connections"] - after["connections"],
-        "server_1013_decisions": after["slow_closes"] - before["slow_closes"],
+        "server_close_decisions": decided, "slow_closed_1013": decided.get("1013", 0),
         "slow_close_codes": dict(codes),
         "healthy": {**healthy, "open_seconds": round(opened, 3), "unexpected_closes": _closed[0],
                     "busy_retries": fanout.retries},
+        "failures": failures,
         "server": footprint["server"],
     }
+
+
+def _closes(now: dict[str, Any], before: dict[str, Any]) -> dict[str, int]:
+    """The close decisions (by code) the server made between two `stats`."""
+    then: dict[str, int] = before["closes"]
+    return {code: count - then.get(code, 0) for code, count in now["closes"].items() if count - then.get(code, 0)}
 
 
 async def measure_soak(
     url: str, *, seconds: float, base: int, churn: int, rate: float, tokens: list[str] | None = None,
     pid: int | None = None, sample_every: float = 10.0,
 ) -> dict[str, Any]:
-    """`base` subscribed sockets for `seconds`, `churn` of them replaced and `churn` resubscribed every second, a
-    tick created `rate` times a second; the server's holdings and memory sampled every `sample_every` s."""
+    """`base` subscribed sockets for `seconds`, `churn` of them replaced and `churn` resubscribed each second, a
+    tick created `rate` times a second (both scheduled on the clock, not after the work); the server's holdings,
+    tasks and memory sampled every `sample_every` s. A worker (publisher, churner) that fails ends the soak with
+    its error. After every socket is closed the server must hold no connection, subscription or Hub key, and
+    its task count must be back near the one before the first socket opened (`after`)."""
     import httpx
     from websockets.exceptions import ConnectionClosed
 
@@ -968,7 +1015,11 @@ async def measure_soak(
         counts["closed"] += 1
 
     async def resubscribe(index: int) -> None:
-        ws, _ = live[index]
+        ws, task = live[index]
+        if task.done():  # the server closed it (counted by its receiver): replace it rather than fail
+            await remove(index)
+            await add()
+            return
         await ws.send(json.dumps({"id": "1", "type": "complete"}))
         await ws.send(json.dumps({"id": "1", "type": "subscribe", "payload": {"query": document}}))
         counts["resubscribed"] += 1
@@ -978,15 +1029,22 @@ async def measure_soak(
     async with httpx.AsyncClient(base_url=_base(url), timeout=60) as http:
 
         async def publisher() -> None:
+            at = time.monotonic()
             while not stop.is_set():
-                answer = await http.post("/api/ticks", json={"n": counts["published"], "board_id": BOARD_ID})
-                status = answer.status_code
-                counts["published" if status < 300 else "busy_503" if status == 503 else "errors"] += 1
-                await asyncio.sleep(1 / rate)
+                try:
+                    answer = await http.post("/api/ticks", json={"n": counts["published"], "board_id": BOARD_ID})
+                    status = answer.status_code
+                    counts["published" if status < 300 else "busy_503" if status == 503 else "errors"] += 1
+                except httpx.HTTPError:
+                    counts["errors"] += 1
+                at += 1 / rate
+                await asyncio.sleep(max(at - time.monotonic(), 0))
 
         async def churner() -> None:
+            at = time.monotonic()
             while not stop.is_set():
-                await asyncio.sleep(1.0)
+                at += 1.0
+                await asyncio.sleep(max(at - time.monotonic(), 0))
                 chosen = chooser.sample(sorted(live), min(2 * churn, len(live)))
                 for index in chosen[:churn]:
                     await remove(index)
@@ -1000,10 +1058,11 @@ async def measure_soak(
             held = await stats(http)
             samples.append({
                 "t": round(time.monotonic() - started, 1), "connections": held["connections"],
-                "streams": held["streams"], "hub_keys": held["hub_keys"],
+                "streams": held["streams"], "hub_keys": held["hub_keys"], "tasks": held["tasks"],
                 "rss_mib": round(usage[0] / 1024, 1) if usage is not None else None,
             })
 
+        baseline = await stats(http)
         for _ in range(base):
             await add()
         await wait_ready(http, base)
@@ -1012,31 +1071,45 @@ async def measure_soak(
         try:
             while time.monotonic() - started < seconds:
                 await sample(started)
+                for worker in workers:
+                    if worker.done():
+                        worker.result()  # its error ends the soak
+                        raise RuntimeError("a soak worker stopped early")
                 await asyncio.sleep(min(sample_every, max(seconds - (time.monotonic() - started), 0)))
             await sample(started)
         finally:
             stop.set()
+            elapsed = time.monotonic() - started
             await asyncio.gather(*workers, return_exceptions=True)
             for index in list(live):
                 await remove(index)
         deadline = time.monotonic() + 15
-        while True:
-            held = await stats(http)
-            if held["connections"] == 0 or time.monotonic() > deadline:
-                break
+        while (await stats(http))["connections"] > baseline["connections"] and time.monotonic() < deadline:
             await asyncio.sleep(0.2)
+        await asyncio.sleep(1.0)  # what a closing connection leaves behind has had its moment to go
+        held = await stats(http)
     rss = [(s["t"], s["rss_mib"]) for s in samples if s["rss_mib"] is not None]
+    after = {"connections": held["connections"], "streams": held["streams"], "hub_keys": held["hub_keys"],
+             "tasks_over_baseline": held["tasks"] - baseline["tasks"]}
+    failures: list[str] = []
+    if after["connections"] or after["streams"] or after["hub_keys"] or after["tasks_over_baseline"] > 2:
+        failures.append(f"left behind: {after}")
+    if counts["errors"] or counts["unexpected_closes"]:
+        failures.append(f"{counts['errors']} errors, {counts['unexpected_closes']} unexpected closes")
     return {
         "seconds": seconds, "base": base, "churn_per_s": churn, "publish_rate": rate,
+        "achieved": {"publishes_per_s": round(counts["published"] / elapsed, 1),
+                     "replaced_per_s": round(counts["closed"] / elapsed, 1),
+                     "resubscribed_per_s": round(counts["resubscribed"] / elapsed, 1)},
         "opened": counts["opened"], "closed": counts["closed"], "resubscribed": counts["resubscribed"],
         "published": counts["published"], "busy_503": counts["busy_503"], "received": counts["received"],
-        "errors": counts["errors"],
-        "unexpected_closes": counts["unexpected_closes"],
+        "errors": counts["errors"], "unexpected_closes": counts["unexpected_closes"],
         "streams_max": max((s["streams"] for s in samples), default=0),
         "hub_keys_max": max((s["hub_keys"] for s in samples), default=0),
+        "tasks_max": max((s["tasks"] for s in samples), default=0),
         "rss_mib_first": rss[0][1] if rss else None, "rss_mib_last": rss[-1][1] if rss else None,
         "rss_mib_per_min": round(slope(rss) * 60, 2) if rss else None,
-        "after": {"connections": held["connections"], "streams": held["streams"], "hub_keys": held["hub_keys"]},
+        "after": after, "failures": failures,
         "samples": samples,
     }
 
@@ -1094,8 +1167,7 @@ def _mode_median(mode: str, runs: list[dict[str, Any]]) -> dict[str, Any]:
     elif mode == "slow":
         summary = {
             "slow_consumers": sum(run["slow_consumers"] for run in runs),
-            "slow_closed_by_server": sum(run["slow_closed_by_server"] for run in runs),
-            "server_1013_decisions": sum(run["server_1013_decisions"] for run in runs),
+            "slow_closed_1013": sum(run["slow_closed_1013"] for run in runs),
             "publishes_until_all_closed": med(lambda run: run["publishes_until_all_closed"]),
             "healthy": {key: med(lambda run, key=key: run["healthy"][key]) for key in HEADLINE},
             "healthy_unexpected_closes": sum(run["healthy"]["unexpected_closes"] for run in runs),
@@ -1108,6 +1180,7 @@ def _mode_median(mode: str, runs: list[dict[str, Any]]) -> dict[str, Any]:
             "after": [run["after"] for run in runs],
             "rss_mib_per_min": med(lambda run: run["rss_mib_per_min"]),
         }
+    summary["failures"] = [failure for run in runs for failure in run["failures"]]
     return {**summary, **_server_median(runs)}
 
 
@@ -1154,8 +1227,7 @@ async def _run_once(args: argparse.Namespace, mode: str, server: Server) -> dict
     if mode == "slow":
         return await measure_slow(server.url, args.subscribers, args.slow_consumers,
                                   max_publishes=args.slow_publishes, in_flight=args.in_flight,
-                                  concurrency=args.open_concurrency, pid=server.pid,
-                                  send_queue=None if args.url else DEFAULT_SEND_QUEUE)
+                                  concurrency=args.open_concurrency, pid=server.pid)
     if mode == "soak":
         return await measure_soak(server.url, seconds=args.soak, base=args.subscribers, churn=args.churn,
                                   rate=args.rate, tokens=server.tokens, pid=server.pid)
@@ -1235,6 +1307,15 @@ def _summary_line(args: argparse.Namespace, mode: str, summary: dict[str, Any]) 
     return f"{line}; unexpected closes: {summary['unexpected_closes']}; incomplete rounds: {summary['incomplete_rounds']}"
 
 
+def failed(mode: str, summary: dict[str, Any]) -> bool:
+    """Whether a summary shows a run that went wrong (stored all the same, for the record)."""
+    if mode != "fanout":
+        return bool(summary["failures"])
+    closes = summary["unexpected_closes"]
+    return bool(summary["incomplete_rounds"] or closes["graphql"] or closes["realtime"]
+                or summary.get("refused_received"))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--subscribers", type=int, default=200)
@@ -1275,7 +1356,10 @@ def main() -> None:
             store(args.out, args.label, report)
         else:
             args.out.write_text(text + "\n")
-    print(f"\n{_summary_line(args, _mode(args), report['median'])}", file=sys.stderr)
+    summary = report["median"]
+    print(f"\n{_summary_line(args, _mode(args), summary)}", file=sys.stderr)
+    if failed(_mode(args), summary):
+        sys.exit(1)
 
 
 if __name__ == "__main__":

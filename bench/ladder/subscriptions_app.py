@@ -11,9 +11,11 @@ with `board`, the relation load.
   5 s a subscription may take to run one event: an event of a tick on that board, selected with its `board`,
   ends the subscription with `error`, code `busy`. The rung's other modes only use board `BOARD_ID`.
 - **What the server holds.** `POST /api/bench-stats` answers the process's open realtime connections, Hub keys,
-  GraphQL subscriptions (and how many have passed their subscribe check) and the slow clients it has closed
-  1013, counted from its own log line. The rung waits on it where it cannot tell from events (a refused
-  socket receives nothing) and samples it in the soak. It is a bench app: anyone may call it.
+  the GraphQL subscriptions of those connections (and how many have passed their subscribe check), its asyncio
+  tasks, the connections it decided to close by close code (1013: too slow; 4408: idle), and its send queue
+  and idle timeout. The close count wraps `BaseConnection.close_soon` (bench only): a connection decides once,
+  so it is counted once. The rung waits on it where it cannot tell from events (a refused socket receives
+  nothing) and samples it in the soak. It is a bench app: anyone may call it.
 
 With `auth`, subscribers can be signed-in users: the setup step creates `--callers` users, then `--refused` more,
 and prints an access token for each, so the rung can spread its sockets over that many distinct callers (receiver
@@ -28,8 +30,8 @@ groups).
 import argparse
 import asyncio
 import json
-import logging
 import os
+from collections import Counter
 from typing import Any, Final
 
 from bast import Action, Bast, Context, Model, field, policy, realtime
@@ -117,23 +119,37 @@ class Ping(Action):
         return {"n": n}
 
 
-class _SlowCloses(logging.Handler):
-    """Counts the realtime runtime's "read too slowly: closed" lines: each is one 1013 it decided on."""
+_closes: Counter[str] = Counter()
+"""Connections this process decided to close, by close code: one count per connection, at its first decision."""
 
-    count = 0
 
-    def emit(self, record: logging.LogRecord) -> None:
-        if "read too slowly" in record.getMessage():
-            _SlowCloses.count += 1
+def _count_closes() -> None:
+    """Wrap `BaseConnection.close_soon` (once) to count each connection's close decision by its code. It decides
+    once (`_closing` set), so a connection is counted once, whatever logs it writes on the way."""
+    from bast.realtime.connection import BaseConnection
+
+    original = BaseConnection.close_soon
+    if getattr(original, "_bench_counted", False):
+        return
+
+    def close_soon(self: BaseConnection, code: int, reason: str) -> None:
+        if not self.closing:
+            _closes[str(code)] += 1
+        original(self, code, reason)
+
+    close_soon._bench_counted = True  # type: ignore[attr-defined]
+    BaseConnection.close_soon = close_soon  # type: ignore[method-assign]
 
 
 class BenchStats(Action):
-    """What this process holds: realtime connections, Hub keys, GraphQL subscriptions (ready: past their
-    subscribe check) and the 1013 closes it has decided on. For the rung only."""
+    """What this process holds: realtime connections, Hub keys, GraphQL subscriptions of those connections
+    (ready: past their subscribe check), the asyncio tasks of the process (a leak of a subscription's task
+    outlives its connection, so it shows here, not in `streams`), the close decisions by code, and the send
+    queue and idle timeout it runs with. For the rung only."""
 
     policy = "public"
 
-    async def handle(self, ctx: Context) -> dict[str, int]:
+    async def handle(self, ctx: Context) -> dict[str, Any]:
         from bast.hooks import get_hooks
         from bast.realtime.graphql_ws import GraphQLConnection
 
@@ -146,7 +162,10 @@ class BenchStats(Action):
             "hub_keys": len(runtime.hub._by_channel),  # pyright: ignore[reportPrivateUsage]
             "streams": len(streams),
             "ready": sum(1 for stream in streams if stream.ready.is_set()),
-            "slow_closes": _SlowCloses.count,
+            "tasks": len(asyncio.all_tasks()),
+            "closes": dict(_closes),
+            "send_queue": runtime.settings.realtime_send_queue,
+            "idle_timeout": runtime.settings.realtime_idle_timeout,
         }
 
 
@@ -154,11 +173,7 @@ FEATURES = ("database", "auth", "realtime")
 
 
 def create_app() -> Bast:
-    realtime_logger = logging.getLogger("bast.realtime")
-    if not any(isinstance(handler, _SlowCloses) for handler in realtime_logger.handlers):
-        realtime_logger.addHandler(_SlowCloses())
-        if realtime_logger.getEffectiveLevel() > logging.INFO:
-            realtime_logger.setLevel(logging.INFO)  # the 1013 line is INFO
+    _count_closes()
     return Bast(modules=[__name__], features=FEATURES)
 
 

@@ -62,16 +62,20 @@ async def test_busy_ends_every_subscription_and_keeps_the_sockets() -> None:
     assert run["unexpected_closes"] == 0
     assert 4500 <= run["to_busy_p50_ms"] <= 9000
     assert run["probe_ms"] < 4000  # the process still answers while the event is stalled
+    assert run["failures"] == []
 
 
 async def test_slow_consumers_are_closed_1013_at_the_default_send_queue() -> None:
     async with subscriptions._server(1, send_queue=None) as server:  # pyright: ignore[reportPrivateUsage]
         run = await subscriptions.measure_slow(server.url, 3, 2, max_publishes=20000, in_flight=8)
-    assert run["send_queue"] == 256
-    assert run["slow_closed_by_server"] == 2
-    assert run["server_1013_decisions"] >= 2
+    assert run["send_queue"] == 256  # as the server reports it: the default
+    assert run["server_close_decisions"] == {"1013": 2}  # each connection once, and none for idling (4408)
+    assert sum(run["slow_close_codes"].values()) == 2
+    assert set(run["slow_close_codes"]) <= {"1013", "none"}
+    assert run["publishes_until_all_closed"] is not None
     assert run["healthy"]["unexpected_closes"] == 0
     assert run["healthy"]["subscribers"] == 3
+    assert run["failures"] == []
 
 
 async def test_soak_churns_and_leaves_nothing_behind() -> None:
@@ -80,9 +84,22 @@ async def test_soak_churns_and_leaves_nothing_behind() -> None:
                                                tokens=server.tokens, pid=server.pid, sample_every=1)
     assert run["opened"] > 6 and run["resubscribed"] > 0
     assert run["errors"] == 0
-    assert run["after"] == {"connections": 0, "streams": 0, "hub_keys": 0}
+    assert {key: run["after"][key] for key in ("connections", "streams", "hub_keys")} == {
+        "connections": 0, "streams": 0, "hub_keys": 0
+    }
+    assert run["after"]["tasks_over_baseline"] <= 2
+    assert run["failures"] == []
     assert len(run["samples"]) >= 3
-    assert run["samples"][0]["rss_mib"] is not None
+    assert run["samples"][0]["rss_mib"] is not None and run["samples"][0]["tasks"] > 0
+
+
+def test_a_summary_with_a_failure_fails_the_command() -> None:
+    clean = {"unexpected_closes": {"graphql": 0, "realtime": 0}, "incomplete_rounds": 0}
+    assert not subscriptions.failed("fanout", clean)
+    assert subscriptions.failed("fanout", {**clean, "incomplete_rounds": 1})
+    assert subscriptions.failed("fanout", {**clean, "refused_received": 3})
+    assert subscriptions.failed("busy", {"failures": ["3 busy errors, expected 4"]})
+    assert not subscriptions.failed("soak", {"failures": []})
 
 
 def test_in_flight_steps_double_up_to_the_maximum() -> None:

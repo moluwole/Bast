@@ -46,6 +46,7 @@ async def _measure(rows: list[int], repeat: int, single: int, subscriber: bool =
     await create_tables(app.database.engine)
     results: list[dict[str, Any]] = []
     received = [0]
+    reader: asyncio.Task[None] | None = None
     async with TestClient(app) as client, AsyncExitStack() as stack:
         async with context(actor=system("bench"), org=None, label="bench"):
             await Board(id=BOARD_ID, name="main").save()
@@ -89,10 +90,15 @@ async def _measure(rows: list[int], repeat: int, single: int, subscriber: bool =
                 run = {
                     "publishes": counted["publishes"], "publish_s": counted["seconds"], "total_s": elapsed, "cpu_s": cpu,
                 }
-                if subscriber:
-                    expected = min(count, getattr(subscriptions, "CHANGES_PER_COMMIT", count))
+                if reader is not None:
+                    expected = min(count, subscriptions.CHANGES_PER_COMMIT)
                     deadline = time.monotonic() + 120
-                    while received[0] < expected and time.monotonic() < deadline:
+                    while received[0] < expected:
+                        if reader.done():  # its error (the socket closed, say) ends the run
+                            reader.result()
+                            raise RuntimeError("the subscriber stopped reading")
+                        if time.monotonic() > deadline:
+                            raise RuntimeError(f"the subscriber received {received[0]} of {expected} events in 120 s")
                         await asyncio.sleep(0.001)
                     run["delivered_s"] = time.perf_counter() - started
                     run["received"] = received[0]

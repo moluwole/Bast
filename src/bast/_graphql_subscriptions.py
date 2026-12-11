@@ -30,7 +30,10 @@ the id for `deleted`, the JSON for a JSON event, as `Checked`) is executed again
 `stream.close()`. Before each value the relation-load counter is reset, so `GRAPHQL_MAX_RELATION_LOADS` is per
 event (and per subscription). The subscriptions of one receiver group share the relation loads of one event
 (`bast.graphql._EventLoads`, on the row the group was given), so an event costs one load per relation and level
-per group, not per subscription. Each event's run is bounded (`SubscriptionContext.event_timeout`); past it the
+per group, not per subscription. Its subscriptions with the same document, variables and operation name
+(`document_key`) also share one run of the selection and its result (`SharedEventExecutor`, the schema's
+executor), so an event is executed once per group and document, not once per subscription; two callers never
+share one. Each event's run is bounded (`SubscriptionContext.event_timeout`); past it the
 connection ends the subscription with `busy`. A `deleted` subscription ends (`complete`) once it has delivered
 its id, an `updated(id)` one when its record is deleted (`GONE`, also `complete`), and an id-scoped one whose record its caller can no longer see ends with `not_found` (`Refused`).
 """

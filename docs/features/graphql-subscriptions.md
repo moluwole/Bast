@@ -445,8 +445,7 @@ event, in each process that has subscribers for it:
   the cost: `orderCreated` with 1,000 signed-in users subscribed costs 1,000 re-reads (and 1,000 loads of each
   relation selected) per order created, where 1,000 sockets of one caller cost one. A JSON event costs one
   policy check, in a read-only context, per group. An `orderDeleted(id:)` subscriber's group also re-reads that record on each of its
-  updates (to notice when it loses sight of it), though no update is sent to it. Subscriptions with the same
-  document do not share their execution: each runs its own selection.
+  updates (to notice when it loses sight of it), though no update is sent to it.
 - **About eight re-reads in flight per process.** One task delivers the process's publications one at a time,
   in order; each re-reads at most eight groups at once, each within 5 seconds, all within 30. A busy model
   with many distinct subscribers therefore delivers on the order of (eight divided by the time of one re-read)
@@ -456,8 +455,12 @@ event, in each process that has subscribers for it:
   24 at a burst, against a default pool of 15 (`DATABASE_POOL_SIZE` 5 plus `DATABASE_MAX_OVERFLOW` 10). Size the
   pool for your requests plus that, or a burst of events makes requests wait for a connection (up to
   `DATABASE_POOL_TIMEOUT`).
-- **Then each subscription runs its selection** over the shared row, in memory: the cost that grows with the
-  number of subscribers, and the one the event loop pays alongside request handling.
+- **Then the selection runs once per group and document** over the shared row, in memory: the group's
+  subscriptions with the same document, variables and operation name share one run and its result, and each
+  other document runs its own. Two different callers never share a run, even when their roles and policies
+  would give the same answer: a policy or list scope may read anything about the actor (its id, as `orders.get`
+  does), so only one caller's subscriptions are known to see the same thing. What still grows with every
+  subscriber is sending the result: one frame per subscription.
 - **Memory**: the benchmark records the server's peak memory per configuration, all at 200 subscribers: 257
   MiB with a flat selection and events sent one at a time (that run also served 200 `/realtime` sockets), and
   474 MiB (flat), 657 MiB (one relation) and 423 MiB (ten callers) when events were sent with up to 200 in

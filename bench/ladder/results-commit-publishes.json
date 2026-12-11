@@ -86,5 +86,54 @@
       "before": 854.49,
       "after": 821.59
     }
+  },
+  "paths-subscriber/memory": {
+    "broker": "memory",
+    "subscriber": true,
+    "load_average": [
+      19.23,
+      28.67,
+      38.12
+    ],
+    "peak_rss_mib": 109.4,
+    "results": [
+      {
+        "rows": 1,
+        "capped": false,
+        "publishes_per_commit": 1,
+        "publish_ms": 0.01,
+        "commit_ms": 1.19,
+        "cpu_ms": 1.03,
+        "rows_per_s": 837.2,
+        "delivered_ms": 2.23,
+        "subscriber_received": 1
+      },
+      {
+        "rows": 100,
+        "capped": false,
+        "publishes_per_commit": 1,
+        "publish_ms": 0.05,
+        "commit_ms": 35.31,
+        "cpu_ms": 30.73,
+        "rows_per_s": 2832.3,
+        "delivered_ms": 118.1,
+        "subscriber_received": 100
+      },
+      {
+        "rows": 1000,
+        "capped": false,
+        "publishes_per_commit": 1,
+        "publish_ms": 0.46,
+        "commit_ms": 388.65,
+        "cpu_ms": 328.1,
+        "rows_per_s": 2573.0,
+        "delivered_ms": 1323.7,
+        "subscriber_received": 1000
+      },
+      {
+        "single": 400,
+        "cpu_us_per_commit": 1997.3
+      }
+    ]
   }
 }

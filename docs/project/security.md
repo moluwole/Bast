@@ -70,7 +70,8 @@ These behaviours are built in. They are facts about this version, not settings.
   holds at most `GRAPHQL_MAX_CONNECTIONS` (1) database connections at once, so a query with many root
   fields cannot take the connection pool from other requests (keep `GRAPHQL_MAX_CONNECTIONS` below the
   pool size). The GraphiQL page is on when `DEBUG` is on, unless `GRAPHQL_IDE=false`, or when
-  `GRAPHQL_IDE=true`; leave both off in production. [GraphQL
+  `GRAPHQL_IDE=true`; leave both off in production. By default it keeps nothing typed in its headers editor, where
+  the credential goes, in the browser's storage ([GraphiQL](../features/graphql-subscriptions.md#graphiql)). [GraphQL
   subscriptions](../features/graphql-subscriptions.md) are bounded per connection (`GRAPHQL_MAX_SUBSCRIPTIONS`,
   20), their documents by the same depth limit and by size (`GRAPHQL_MAX_SUBSCRIPTION_DOCUMENT_BYTES`, 8 KiB,
   refused before it is parsed or validated), and each event by the relation-load limit and a 5-second run

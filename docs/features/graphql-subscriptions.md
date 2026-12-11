@@ -477,9 +477,11 @@ about 18,000 a second when the selection adds one belongs-to relation, and about
 belong to 10 distinct signed-in callers. One create at a time reached the last of the 200 subscribers in
 10.5 ms (median, end to end from before the create request was sent).
 
-Sharing a run within a group was measured against the code before it, back to back on the same machine (busier
-than for the figures above, so compare the pairs, not their rates with those): a selection with one belongs-to
-relation, creates sent one at a time, median of three runs.
+Sharing a run within a group was measured against the code before it: a selection with one belongs-to relation,
+one create request in flight at a time (the next is sent when the previous returns, not when it is delivered),
+median of three runs, the code before first and then this code for each setting. The load client shares the
+machine's CPU with the server, and the machine was busier than for the figures above, so compare the pairs, not
+their rates with those. The exact figures are in the results file, under the `relation_*` keys.
 
 | Subscribers | Distinct callers | Before (events/s) | After (events/s) | Median to the last subscriber, before → after |
 |---|---|---|---|---|
@@ -489,9 +491,12 @@ relation, creates sent one at a time, median of three runs.
 | 1,000 | 100 | 4,900 | 6,900 | 601 → 522 ms |
 | 1,000 | 1,000 | 910 | 890 | 57 s both |
 
-The fewer distinct callers, the more is shared. With 1,000 callers, each with one socket, nothing is shared:
-the rate is the same and the process is far past what it can deliver (each create is 1,000 re-reads and 1,000
-runs), so events queue for close to a minute. Many signed-in subscribers to a busy model are still bounded by
+The fewer distinct callers, the more is shared. With 1,000 callers, each with one socket, nothing is shared: the
+rates are within 2% of each other, which three runs cannot tell apart from noise. That setting is far past what
+one process can deliver (each create is 1,000 re-reads and 1,000 runs), so the 57 s is time spent queued behind
+earlier events, not the cost of one; one of its open-loop rounds after the change ran past the benchmark's 120 s
+limit for a round. The 24,300 a second at one caller is about 120 creates a second, near what the create
+request itself sustains here, so do not read it as a ceiling for delivery. Many signed-in subscribers to a busy model are still bounded by
 the per-group re-read, not by this.
 
 ## Close codes

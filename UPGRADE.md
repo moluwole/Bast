@@ -6,12 +6,13 @@ those changes. Each change says how likely it is to affect you.
 Bast follows [semantic versioning](https://semver.org) from 2.0.0. Only a new major version, such as
 3.0, may change the public API in a way that breaks your application; minor releases (2.1) add
 features and patch releases (2.0.1) fix bugs, and neither needs changes to your application. Until
-2.0.0 is released, the `2.0.0.devN` and `2.0.0rcN` releases may change anything.
+2.0.0 is released, its pre-releases (`2.0.0a1`, then betas and release candidates) may change the
+public API; see the [API stability policy](docs/project/stability.md).
 
 To upgrade, change the Bast version your project requires (in `pyproject.toml`, or with
-`uv add "Bast==2.*"`), then work through the section for the new version. Bast 2 is not on PyPI
-yet: the `Bast` package there is 1.x, so until 2.0.0 is published, install from a git checkout as
-the [quickstart](docs/quickstart.md) shows.
+`uv add "Bast==2.0.0a1"`), then work through the section for the new version. While Bast 2 is a
+pre-release, pin the exact version: the `Bast` package on PyPI also holds 1.x, and a requirement such as
+`Bast==2.*` or a plain `pip install Bast` does not pick a pre-release.
 
 ## Unreleased
 
@@ -520,6 +521,15 @@ price is paid once, when you upgrade: every access token issued before the upgra
 unchanged, and there is no automatic way to port one. If you cannot port yet, stay on 1.x: the last
 1.x release is preserved at the [`v1-final`](https://github.com/moluwole/Bast/tree/v1-final) tag.
 
+Both series are the `Bast` package on PyPI. Every Bast 2 version before 2.0.0 is a pre-release, which
+pip and uv install only when asked:
+
+- **To stay on 1.x**, pin it now: `Bast<2` (or `Bast==1.0.1`) in your requirements. A plain `Bast`
+  requirement installs 1.0.1 today and will install Bast 2 once 2.0.0 is released.
+- **To move to Bast 2**, start a new environment and install it by version:
+  `pip install "Bast[sqlite,auth]==2.0.0a1"`. 1.x and 2.x cannot be installed in the same environment:
+  both are the package `bast` and both install a `panther` command.
+
 What 2.0 needs:
 
 - **Python 3.12 or newer.**
@@ -547,8 +557,8 @@ Read the [known limitations](docs/limitations.md) before you move a production a
 
 **Likelihood of impact: low for most apps, but not for an app with `audit` on.** Only an app with `auth` and
 `mcp` both on, or with `audit` on, has anything to do, and only if it already has a database created by an earlier 2.0 development release (a new project gets
-everything from its first migration). Bast 2.0 is not released yet, so this is a change between
-`2.0.0.devN` releases, not between published versions. Two schema changes arrive:
+everything from its first migration). This is a change between development snapshots of `main` before
+2.0.0a1, not between published versions. Two schema changes arrive:
 
 - **A new table, `bast_mcp_tokens`**, for [personal MCP tokens](docs/features/mcp-tokens.md). It exists
   only with both `auth` and `mcp` in `features`; with either off, nothing is created.

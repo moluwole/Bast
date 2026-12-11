@@ -1,0 +1,169 @@
+name: Release
+
+# Builds Bast's sdist and wheel, checks them and smoke-tests the wheel in a clean virtual environment,
+# then publishes with PyPI Trusted Publishing (OIDC: no API token is stored anywhere).
+#
+# - pull_request: a dry run. Build, check and smoke test; nothing is published.
+# - workflow_dispatch: the same, then publish to TestPyPI (environment `testpypi`), as a rehearsal.
+# - push of a tag v*: the same, then publish to PyPI (environment `pypi`). The tag must be `v` + the
+#   package version and must point at a commit on `main`.
+#
+# The maintainer steps, and the one-time Trusted Publisher setup on pypi.org and test.pypi.org, are in
+# docs/project/release-process.md. tests/release/test_workflows.py checks this file's guarantees.
+on:
+  pull_request:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+# A newer push to a pull request cancels its older dry run; a publishing run is never cancelled.
+concurrency:
+  group: release-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# Read-only token for every job. Only the two publish jobs add `id-token: write`, the permission to ask
+# GitHub for the OIDC token that PyPI exchanges for a short-lived upload credential.
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          fetch-depth: 0  # the tag check below needs main's history
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
+        with:
+          version: "0.11.21"
+          python-version: "3.12"
+          enable-cache: false  # a release build starts from nothing cached
+      # The build backend comes from PyPI by exact version and hash (.github/build-constraints.txt). uv
+      # builds the sdist first and the wheel from that sdist, so the sdist is proven to rebuild.
+      - name: Build the sdist and the wheel
+        run: uv build --no-config --build-constraints .github/build-constraints.txt --require-hashes --out-dir dist
+      - name: Read the version from the wheel
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          wheels=(dist/*.whl)
+          sdists=(dist/*.tar.gz)
+          if [ "${#wheels[@]}" -ne 1 ] || [ "${#sdists[@]}" -ne 1 ]; then echo "expected one wheel and one sdist" >&2; ls dist >&2; exit 1; fi
+          name=$(basename "${wheels[0]}")
+          version=${name#bast-}
+          version=${version%%-*}
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Built Bast $version"
+      - name: A release tag names this version and points at main
+        if: github.event_name == 'push'
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_REF_NAME" != "v$VERSION" ]; then
+            echo "tag $GITHUB_REF_NAME does not match the package version $VERSION (expected v$VERSION)" >&2
+            exit 1
+          fi
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "tag $GITHUB_REF_NAME points at $GITHUB_SHA, which is not on main" >&2
+            exit 1
+          fi
+      # twine is locked with hashes in uv.lock (the `release` dependency group); Bast itself is not installed.
+      - name: twine check
+        run: uv run --locked --only-group release twine check --strict dist/*
+      - name: SHA-256 of the distributions
+        run: sha256sum dist/*
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
+
+  # The built wheel, installed into a clean virtual environment outside the checkout with the extras a
+  # new project uses, on each Python CI tests. scripts/smoke_wheel.py lists the checks.
+  smoke:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      matrix:
+        python-version: ["3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/smoke_wheel.py
+          sparse-checkout-cone-mode: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
+        with:
+          version: "0.11.21"
+          enable-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: dist
+          path: ${{ runner.temp }}/dist
+      - name: Install the wheel into a clean virtual environment
+        shell: bash
+        env:
+          PYTHON: ${{ matrix.python-version }}
+          DIST: ${{ runner.temp }}/dist
+          VENV: ${{ runner.temp }}/smoke-venv
+        run: |
+          set -euo pipefail
+          wheels=("$DIST"/*.whl)
+          uv venv --no-config --python "$PYTHON" "$VENV"
+          VIRTUAL_ENV="$VENV" uv pip install --no-config "${wheels[0]}[sqlite,testing]"
+      - name: Smoke test (import, bast --help, panther --help, a new project's test, panther run)
+        working-directory: ${{ runner.temp }}
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+          VENV: ${{ runner.temp }}/smoke-venv
+        run: '"$VENV/bin/python" "$GITHUB_WORKSPACE/scripts/smoke_wheel.py" "$VERSION"'
+
+  # Run by hand (Actions > Release > Run workflow). A version can be uploaded to TestPyPI once only.
+  publish-testpypi:
+    if: github.event_name == 'workflow_dispatch'
+    needs: [build, smoke]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: testpypi
+      url: https://test.pypi.org/project/Bast/${{ needs.build.outputs.version }}/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086  # v1.14.3
+        with:
+          repository-url: https://test.pypi.org/legacy/
+          print-hash: true
+
+  publish-pypi:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [build, smoke]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: pypi
+      url: https://pypi.org/project/Bast/${{ needs.build.outputs.version }}/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086  # v1.14.3
+        with:
+          print-hash: true

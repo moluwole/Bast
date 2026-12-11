@@ -17,11 +17,11 @@ features = ["database"]
 ```
 
 ```sh
-pip install -e ".[sqlite]"      # from a git checkout; use [postgres], [mysql], [mssql] or [oracle] for those
+pip install "Bast[sqlite]==2.0.0a1"   # or [postgres], [mysql], [mssql] or [oracle]
 export DATABASE_URL=sqlite+aiosqlite:///app.db
 ```
 
-Bast is not on PyPI yet, so install from a git checkout (see [installation](../get-started/installation.md)).
+See [Installation](../get-started/installation.md) for the other ways to install, a checkout included.
 Without `DATABASE_URL`, the app refuses to start with `DATABASE_URL is not set: the 'database' feature
 needs it (set it in the environment or .env)`. The full list of settings is [at the end of this page](#settings).
 

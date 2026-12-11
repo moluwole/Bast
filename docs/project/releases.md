@@ -7,21 +7,41 @@ find what changed.
 
 | | |
 |---|---|
-| Version these docs describe | `2.0.0.dev0` |
-| Stage | Development. Bast 2 is not released. |
-| On PyPI | No. The `Bast` package on PyPI is the 1.x series. |
-| How to install | From a git checkout: `pip install -e ".[sqlite,auth]"`. See [Installation](../get-started/installation.md). |
+| Version these docs describe | `2.0.0a1` |
+| Stage | Alpha: the first pre-release of Bast 2. The public API may still change; see [API stability](stability.md). |
+| On PyPI | As `Bast`, a pre-release. `pip install Bast` without `--pre` still installs 1.x (see below). |
+| How to install | `pip install "Bast[sqlite,auth]==2.0.0a1"`. See [Installation](../get-started/installation.md). |
 | Python | 3.12 or newer. CI tests 3.12 and 3.13. |
 | Databases tested on every change | PostgreSQL 16, MySQL 8.4, MariaDB 11.4, SQL Server 2022 and SQLite |
 
-Until 2.0.0 is released, the `2.0.0.devN` and `2.0.0rcN` versions may change anything, including the
-public API, between one version and the next.
+Until 2.0.0 is released, an alpha, beta or release candidate may change the public API between one
+version and the next; each change is in the [upgrade guide](upgrading.md). Pin an exact version
+meanwhile. [API stability and versioning](stability.md) says what each stage promises.
+
+## Bast 2 and Bast 1.x on PyPI
+
+The `Bast` project on PyPI holds both series. Its 1.x releases (the newest is 1.0.1) are a different
+framework, built on Tornado and Orator. Every Bast 2 version before 2.0.0 is a pre-release, and pip and
+uv skip pre-releases unless asked:
+
+| You run | You get |
+|---|---|
+| `pip install Bast` | 1.0.1, until 2.0.0 is released |
+| `pip install --pre Bast` | The newest Bast 2 pre-release, and pre-releases of its dependencies where there are any |
+| `pip install "Bast==2.0.0a1"` | Exactly 2.0.0a1 |
+| `uv add "Bast==2.0.0a1"` | Exactly 2.0.0a1 (uv accepts a pinned pre-release without a flag) |
+
+A project still on 1.x that pins `Bast<2` (or `Bast==1.*`) keeps getting 1.x after 2.0.0 too. Moving an
+app from 1.x is a rewrite: see [Upgrading from 1.x](upgrading.md#upgrading-to-20-from-1x).
 
 ## Where the notes are
 
-There is no `CHANGELOG` file. Releases are tagged `vX.Y.Z` in git, and each has its notes on
-[GitHub Releases](https://github.com/moluwole/Bast/releases). The [upgrade guide](upgrading.md) lists
-what you must change in your application for each release that needs changes.
+What changed in each version is in
+[`CHANGELOG.md`](https://github.com/moluwole/Bast/blob/main/CHANGELOG.md), in the
+[Keep a Changelog](https://keepachangelog.com) format. Releases are tagged `vVERSION` in git
+(`v2.0.0a1`), and each has its notes on [GitHub Releases](https://github.com/moluwole/Bast/releases).
+The [upgrade guide](upgrading.md) lists what you must change in your application for each release that
+needs changes. How a release is made is on [Release process](release-process.md).
 
 The last 1.x release is preserved at the
 [`v1-final`](https://github.com/moluwole/Bast/tree/v1-final) tag.
@@ -40,7 +60,8 @@ The semantic versioning promise is about Bast's public API. In practice, the API
 (`tests/docs/test_public_docstrings.py`) treat as public the names that the `bast` package and its
 feature packages list in `__all__`. Things marked internal (`bast.hooks`, and any module or name that
 starts with `_`) are not public, and the policy does not promise them. If you are unsure whether
-something is public, ask in an issue before you depend on it.
+something is public, ask in an issue before you depend on it. The full policy, with deprecations and
+the supported Python and database versions, is [API stability and versioning](stability.md).
 
 ## Supported versions
 
@@ -48,11 +69,12 @@ Security fixes go to the current line only. See [Security](security.md).
 
 | Version | Supported |
 |---|---|
-| 2.x | Yes. Until 2.0.0 is released, fixes go to the `main` branch. |
+| 2.x | Yes. Until 2.0.0 is released, fixes go to the `main` branch and the next pre-release. |
 | 1.x (`v1-final`) | No |
 
 ## Related
 
+- [API stability and versioning](stability.md)
 - [Upgrading from 1.x](upgrading.md)
 - [Security](security.md)
 - [Known limitations](../limitations.md)

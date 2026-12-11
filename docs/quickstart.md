@@ -7,9 +7,9 @@ output checked. You need Python 3.12+ and `curl`; `jq` is used to pick values ou
 The app is the reference shop in [`examples/shop`](https://github.com/moluwole/Bast/tree/main/examples/shop): customers, orders, an
 approval step and a checkout. Its README explains the model, roles and policies in full.
 
-Bast 2 is `2.0.0.dev0` and not on PyPI yet, so install it from a checkout of the repository's
-default branch. (Until 2.0 is released, its code lives on the integration branch: if the default
-branch does not have it yet, check that branch out after cloning.)
+The shop lives in the repository, so this quickstart installs Bast from a checkout. For your own app,
+install Bast 2 from PyPI instead, by version (`pip install "Bast[sqlite,auth]==2.0.0a1"`): see
+[Installation](get-started/installation.md).
 
 ## 1. Install
 

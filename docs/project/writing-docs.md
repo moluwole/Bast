@@ -292,7 +292,7 @@ breaking change: see below.
 3. Keep the deprecated behaviour working until the next major version: semantic versioning allows
    only a new major version to remove public API. The CLI is the model: `bast` still works, and prints a
    rename notice, while `panther` replaces it.
-4. Add it to the release notes on GitHub Releases, and to the upgrade guide if it needs action.
+4. Add it under `Unreleased` in `CHANGELOG.md` (the GitHub release notes are written from it), and to the upgrade guide if it needs action.
 
 ### A breaking change
 
@@ -303,7 +303,7 @@ Only a major version may break public API (see [Upgrading](upgrading.md)). When 
    [upgrade page](upgrading.md) mirrors that file, so update both.
 2. Update every page that showed the old way.
 3. Say it first in the pull request description (the template has a place for it).
-4. Put it at the top of the release notes.
+4. Put it first under `Unreleased` in `CHANGELOG.md`, so it leads the release notes.
 
 ### A new, moved or removed page
 

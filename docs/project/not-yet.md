@@ -40,7 +40,7 @@ that people ask about:
 - Jobs have no priorities. Delivery is at least once. The Redis queue needs one Redis or Valkey 7+
   server, not a cluster.
 - GraphQL has depth, root-field and relation-load limits, and no finer cost analysis.
-- Bast 2 is `2.0.0.dev0`, not on PyPI, and may change before 2.0.0.
+- Bast 2 is `2.0.0a1`, an alpha, and may change before 2.0.0 ([API stability](stability.md)).
 
 ## Asking for something
 

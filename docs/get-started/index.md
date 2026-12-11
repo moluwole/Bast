@@ -5,7 +5,8 @@ with it (**actions**) and who is allowed to (**policies**), and Bast serves all 
 and GraphQL, with accounts, organizations, background jobs, mail and file storage when you switch
 them on. This section is how you start.
 
-Bast 2 is `2.0.0.dev0`, installed from a git checkout rather than PyPI. It needs Python 3.12 or newer.
+Bast 2 is `2.0.0a1`, an alpha on PyPI that you install by version (`Bast==2.0.0a1`). It needs Python 3.12
+or newer.
 
 ## Pick your path
 

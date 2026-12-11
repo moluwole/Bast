@@ -334,8 +334,9 @@ ran at loads from 12 to 65, so read them for counts and orders of magnitude, not
   beside 100 that do (3 runs): the server decided to close all 30 with 1013 (counted per connection, by code;
   none for idling, the idle timeout being raised for the run) within 6,500 creates. The slow clients, reading
   at last, found no close frame (the server gave up writing it to a client that does not read). The 100
-  healthy subscribers lost nothing (no close, no incomplete round); their latency (p50 2.4 s) is the open
-  loop's backlog at 8 creates in flight on a machine at load 40 to 60, not the slow sockets' doing.
+  healthy subscribers lost nothing (no close, no incomplete round); their latency (p50 2.4 s, at 8 creates
+  in flight on a machine at load 40 to 60) was not compared with a run without slow sockets, so it says
+  nothing yet about what the slow sockets cost them.
 - **Soak, 600 s** (100 sockets over 10 callers, 5 replaced and 5 resubscribed a second, 20 creates a second):
   3,100 sockets opened and closed, 3,000 resubscribes, 12,000 creates and 1.2 million events delivered, with no
   error and no unexpected close. At most 100 subscriptions and 1 Hub key held at once; after the last socket

@@ -1,0 +1,373 @@
+"""GraphQL subscriptions over WebSocket at /graphql, speaking `graphql-transport-ws` (the protocol of the
+graphql-ws library, which GraphiQL and Apollo use), on the realtime door's connection (`BaseConnection`): the
+same send queue, limits, authentication, actor count, expiry and re-checks as /realtime.
+
+1. The client must offer the `graphql-transport-ws` subprotocol, or the handshake is closed 4406 before it is
+   accepted (`Realtime.endpoint`, after the origin check and within the same caps on unauthenticated sockets).
+2. Its first message must be `connection_init`, within `REALTIME_AUTH_TIMEOUT` (else 4408); a `ping` before it
+   is answered, any other message closes 4401 (the protocol's code). The payload carries the credential as the
+   realtime `auth` message does (`token`, `api_key`, `organization`) or as the headers GraphiQL sends from its
+   headers editor (`Authorization: Bearer ...`, `X-API-Key`, the organization header; case-insensitive), read
+   by `parse_init`. A refusal closes 4401 / 4403 / 4400 with nothing sent first (the protocol has no error
+   frame before `connection_ack`), and is audited as on /realtime. Accepted: `connection_ack` with payload
+   `{"actor": {"type", "id"}, "organization": n}`. A second `connection_init`: 4429.
+3. Then `subscribe`, `complete`, `ping` and `pong`; anything else, or a malformed message, closes 4400.
+   `subscribe` with the id of a subscription still running closes 4409; over `GRAPHQL_MAX_SUBSCRIPTIONS`, or
+   faster than the realtime door's subscribe token bucket allows, it is answered `error` (code `bad_request` /
+   `rate_limited`). Each subscription is a task iterating `schema.subscribe(...)`
+   (`bast._graphql_subscriptions`): a document the schema refuses (syntax, validation, depth, not a
+   subscription) is answered `error` with its errors; a subscribe check that refuses comes back as one result,
+   answered `next` (data null and the error) then `complete`; otherwise every result is a `next`. Once its
+   subscribe check passed (`stream.ready`) the subscription holds its `gql/...` keys in the Hub, until it ends.
+   When it ends on its own the server sends `complete` and the id may be used again; a client's `complete`
+   ends it with nothing sent back, and a `complete` for an id not running is ignored.
+4. After half `REALTIME_IDLE_TIMEOUT` with no message from the client the server sends `ping` (graphql-ws
+   clients do not ping by default), once per silence; the client's `pong` counts as a message.
+
+Closing the connection cancels every subscription and releases its keys.
+"""
+
+import asyncio
+import logging
+from contextlib import aclosing
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, ClassVar, Final, cast
+
+import orjson
+from starlette.websockets import WebSocket
+
+from bast.realtime import CloseCode
+from bast.realtime.connection import BaseConnection
+from bast.realtime.protocol import MAX_ID_LENGTH, Auth, ProtocolError
+
+if TYPE_CHECKING:  # strawberry is imported only once a subscription runs
+    from bast._graphql_subscriptions import SubscriptionStream
+    from bast.realtime.runtime import Realtime
+
+logger = logging.getLogger("bast.realtime")
+
+GRAPHQL_TRANSPORT_WS: Final = "graphql-transport-ws"
+"""The one subprotocol served at /graphql."""
+
+_PING: Final = b'{"type":"ping"}'
+_PONG: Final = b'{"type":"pong"}'
+_INTERNAL_MESSAGE: Final = "Internal server error"
+
+
+@dataclass(frozen=True)
+class _Init:
+    payload: object
+
+
+@dataclass(frozen=True)
+class _Ping:
+    pass
+
+
+@dataclass(frozen=True)
+class _Pong:
+    pass
+
+
+@dataclass(frozen=True)
+class _Subscribe:
+    id: str
+    query: str
+    variables: dict[str, Any] | None
+    operation_name: str | None
+
+
+@dataclass(frozen=True)
+class _Complete:
+    id: str
+
+
+type _Message = _Init | _Ping | _Pong | _Subscribe | _Complete
+
+
+def parse_message(text: str) -> _Message:
+    """The client message `text` holds; `ProtocolError` for anything that is not one (the connection then
+    closes 4400). Fields a message does not use are ignored."""
+    try:
+        decoded: object = orjson.loads(text)
+    except orjson.JSONDecodeError:
+        raise ProtocolError("The message is not valid JSON") from None
+    if not isinstance(decoded, dict):
+        raise ProtocolError("A message must be a JSON object")
+    data = cast(dict[str, object], decoded)
+    kind = data.get("type")
+    if kind == "connection_init":
+        return _Init(data.get("payload"))
+    if kind == "ping":
+        return _Ping()
+    if kind == "pong":
+        return _Pong()
+    if kind not in ("subscribe", "complete"):
+        raise ProtocolError("Unknown message type: send connection_init, subscribe, complete, ping or pong")
+    id = data.get("id")
+    if not isinstance(id, str) or not id or len(id) > MAX_ID_LENGTH:
+        raise ProtocolError(f"A {kind} message needs an id of 1 to {MAX_ID_LENGTH} characters")
+    if kind == "complete":
+        return _Complete(id)
+    payload = data.get("payload")
+    if not isinstance(payload, dict):
+        raise ProtocolError("A subscribe message needs a payload object")
+    fields = cast(dict[str, object], payload)
+    query, variables, operation_name = fields.get("query"), fields.get("variables"), fields.get("operationName")
+    if not isinstance(query, str):
+        raise ProtocolError("A subscribe payload needs a query string")
+    if variables is not None and not isinstance(variables, dict):
+        raise ProtocolError("A subscribe payload's variables must be an object")
+    if operation_name is not None and not isinstance(operation_name, str):
+        raise ProtocolError("A subscribe payload's operationName must be a string")
+    return _Subscribe(id, query, cast(dict[str, Any] | None, variables), operation_name)
+
+
+def parse_init(payload: object, organization_header: str) -> Auth:
+    """The credential a `connection_init` payload carries, as the realtime `auth` message would: `token`,
+    `api_key` and `organization` (a positive integer), or their header spellings, matched without regard to
+    case: `Authorization` (`Bearer <token>` only), `X-API-Key` and `organization_header` (a string of digits).
+    Other keys are ignored; no payload (or null) is anonymous. `ProtocolError` for a value of the wrong kind,
+    one credential given twice (in both spellings, or twice in different cases), or both a token and an API
+    key."""
+    if payload is None:
+        return Auth(token=None, api_key=None, organization=None)
+    if not isinstance(payload, dict):
+        raise ProtocolError("connection_init: the payload must be an object")
+    found: dict[str, object] = {}
+
+    def keep(name: str, value: object) -> None:
+        if value is None:
+            return
+        if name in found:
+            raise ProtocolError(f"connection_init: {name} is given more than once")
+        found[name] = value
+
+    headers = {"authorization": "token", "x-api-key": "api_key", organization_header.lower(): "organization"}
+    for key, value in cast(dict[object, object], payload).items():
+        if key in ("token", "api_key", "organization"):
+            keep(key, _body_value(key, value))
+        elif isinstance(key, str) and key.lower() in headers:
+            name = headers[key.lower()]
+            keep(name, _header_value(name, key, value))
+    if "token" in found and "api_key" in found:
+        raise ProtocolError("connection_init: send either a token or an API key, not both")
+    return Auth(
+        token=cast(str | None, found.get("token")),
+        api_key=cast(str | None, found.get("api_key")),
+        organization=cast(int | None, found.get("organization")),
+    )
+
+
+def _body_value(name: str, value: object) -> object:
+    if value is None:
+        return None
+    if name == "organization":
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise ProtocolError("connection_init: organization must be an organization id (a positive integer)")
+        return value
+    if not isinstance(value, str) or not value:
+        raise ProtocolError(f"connection_init: {name} must be a non-empty string")
+    return value
+
+
+def _header_value(name: str, key: str, value: object) -> object:
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value:
+        raise ProtocolError(f"connection_init: {key} must be a non-empty string")
+    if name == "token":
+        scheme, _, token = value.partition(" ")
+        if scheme.lower() != "bearer" or not token.strip():
+            raise ProtocolError("connection_init: Authorization must be 'Bearer <access token>'")
+        return token.strip()
+    if name == "organization":
+        if not value.isascii() or not value.isdigit() or int(value) < 1:
+            raise ProtocolError(f"connection_init: {key} must be an organization id (digits)")
+        return int(value)
+    return value
+
+
+def _frame(id: str, kind: str, payload: object = None) -> bytes:
+    if payload is None:
+        return orjson.dumps({"id": id, "type": kind})
+    return orjson.dumps({"id": id, "type": kind, "payload": payload})
+
+
+def _refusal(id: str, code: str, message: str) -> bytes:
+    """An `error` answering subscription `id` before it ran."""
+    return _frame(id, "error", [{"message": message, "extensions": {"code": code}}])
+
+
+class GraphQLConnection(BaseConnection):
+    """One `graphql-transport-ws` connection (see the module docstring)."""
+
+    subprotocol: ClassVar[str | None] = GRAPHQL_TRANSPORT_WS
+    _idle_ping: ClassVar[bytes | None] = _PING
+
+    def __init__(self, websocket: WebSocket, runtime: "Realtime") -> None:
+        super().__init__(websocket, runtime)
+        self.streams: dict[str, SubscriptionStream] = {}
+        """The running subscriptions' streams (`SubscriptionStream`), by subscription id."""
+        self.ids_by_key: dict[str, set[str]] = {}
+        """The subscription ids holding each Hub key (`gql/...`): the connection is in the Hub under a key
+        while at least one of its subscriptions holds it."""
+        self._running: dict[str, asyncio.Task[None]] = {}
+        self._ending: set[asyncio.Task[None]] = set()
+        """Subscription tasks cancelled by the client's `complete`, until they have finished."""
+
+    # --- authenticating ------------------------------------------------------------------------------
+
+    async def _authenticate_once(self) -> None:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self._settings.realtime_auth_timeout
+        while True:
+            text = await self._next(max(0.0, deadline - loop.time()), "No connection_init in time")
+            received = self._parse(text)
+            if isinstance(received, _Init):
+                break
+            if isinstance(received, _Ping):
+                self.send(_PONG)
+            elif not isinstance(received, _Pong):
+                self._refuse(CloseCode.UNAUTHENTICATED, "unauthenticated", "Unauthorized")
+        try:
+            auth = parse_init(received.payload, self._settings.organization_header)
+        except ProtocolError as exc:
+            self._refuse(CloseCode.BAD_MESSAGE, "bad_request", exc.message)
+        caller = await self._establish(auth)
+        actor = caller.actor
+        payload = {"actor": {"type": actor.type, "id": actor.id}, "organization": caller.organization_id}
+        self.send(orjson.dumps({"type": "connection_ack", "payload": payload}))
+
+    def _parse(self, text: str) -> _Message:
+        try:
+            return parse_message(text)
+        except ProtocolError as exc:
+            self._refuse(CloseCode.BAD_MESSAGE, "bad_request", exc.message)
+
+    # --- messages ------------------------------------------------------------------------------------
+
+    async def _handle(self, text: str) -> None:
+        received = self._parse(text)
+        if isinstance(received, _Subscribe):
+            self._subscribe(received)
+        elif isinstance(received, _Complete):
+            self._complete(received.id)
+        elif isinstance(received, _Ping):
+            self.send(_PONG)
+        elif isinstance(received, _Init):
+            self._refuse(CloseCode.TOO_MANY_CONNECTIONS, "bad_request", "Too many initialisation requests")
+
+    def _subscribe(self, request: _Subscribe) -> None:
+        id = request.id
+        if id in self.streams:
+            self._refuse(CloseCode.DUPLICATE_ID, "bad_request", f"Subscriber for {id} already exists")
+        if not self._take_subscribe_token():
+            self.send(_refusal(id, "rate_limited", "Too many subscribe messages: slow down"))
+            return
+        limit = self._settings.graphql_max_subscriptions
+        if len(self.streams) >= limit:
+            self.send(_refusal(id, "bad_request", f"At most {limit} subscriptions per connection"))
+            return
+        from bast._graphql_subscriptions import SubscriptionStream
+
+        stream = SubscriptionStream(self._settings.realtime_send_queue)
+        self.streams[id] = stream
+        self._running[id] = asyncio.create_task(self._run(request, stream))
+
+    def _complete(self, id: str) -> None:
+        """The client ends subscription `id`: nothing is sent back. An id not running is ignored."""
+        stream, task = self.streams.get(id), self._running.get(id)
+        if stream is None or not self._end(id, stream) or task is None:
+            return
+        task.cancel()
+        self._ending.add(task)
+        task.add_done_callback(self._ending.discard)
+
+    async def _run(self, request: _Subscribe, stream: "SubscriptionStream") -> None:
+        """Run one subscription until it ends: on its own (answered `complete`, or `error` for a document the
+        schema refused), by the client's `complete`, or with the connection (cancelled)."""
+        from bast._graphql_subscriptions import SubscriptionContext
+        from bast.graphql import _Caller, _format_error  # pyright: ignore[reportPrivateUsage]
+
+        id = request.id
+        schema = self._runtime.graphql_schema
+        assert schema is not None  # the endpoint is only routed when the schema has subscriptions
+        holder = asyncio.create_task(self._hold_when_ready(id, stream))
+        try:
+            caller = _Caller(self.caller.actor, self.caller.organization_id)
+            context = SubscriptionContext(caller, stream, self._settings, self._runtime.graphql_slots)
+            results = await schema.subscribe(
+                request.query,
+                variable_values=request.variables,
+                context_value=context,
+                operation_name=request.operation_name,
+            )
+            async with aclosing(results):
+                first = True
+                async for result in results:
+                    errors = result.errors or []
+                    if first and not stream.ready.is_set() and errors and all(error.path is None for error in errors):
+                        if self._end(id, stream):  # the document itself was refused: nothing ran
+                            self.send(_frame(id, "error", [_format_error(error) for error in errors]))
+                        return
+                    first = False
+                    payload: dict[str, Any] = {"data": result.data}
+                    if errors:
+                        payload["errors"] = [_format_error(error) for error in errors]
+                    self.send(_frame(id, "next", payload))
+            if self._end(id, stream):
+                self.send(_frame(id, "complete"))
+        except Exception:
+            logger.exception("Unhandled error in a GraphQL subscription")
+            if self._end(id, stream):
+                self.send(_refusal(id, "internal_error", _INTERNAL_MESSAGE))
+        finally:
+            holder.cancel()
+            self._end(id, stream)
+
+    async def _hold_when_ready(self, id: str, stream: "SubscriptionStream") -> None:
+        """Hold the subscription's Hub keys once its subscribe check passed, if it is still running."""
+        await stream.ready.wait()
+        if self.streams.get(id) is not stream or self.closing:
+            return
+        for key in stream.keys:
+            holders = self.ids_by_key.setdefault(key, set())
+            if not holders:
+                self._runtime.hub.subscribe(key, self)
+            holders.add(id)
+
+    def _end(self, id: str, stream: "SubscriptionStream") -> bool:
+        """Forget subscription `id` (when `stream` is still its stream): close the stream and release the keys
+        no other subscription of the connection holds. False when it had already ended."""
+        if self.streams.get(id) is not stream:
+            return False
+        del self.streams[id]
+        self._running.pop(id, None)
+        stream.close()
+        for key in stream.keys:
+            holders = self.ids_by_key.get(key)
+            if holders is None or id not in holders:
+                continue
+            holders.discard(id)
+            if not holders:
+                del self.ids_by_key[key]
+                self._runtime.hub.unsubscribe(key, self)
+        return True
+
+    async def _on_closed(self) -> None:
+        tasks = [*self._running.values(), *self._ending]
+        for id, stream in list(self.streams.items()):
+            self._end(id, stream)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    # --- re-checking the caller ---------------------------------------------------------------------
+
+    async def _recheck_subscriptions(self) -> None:
+        """A re-check found the caller's roles changed. The connection's subscriptions keep the caller they
+        subscribed as for now; checking each again is the re-check's next step."""
+
+
+__all__ = ["GRAPHQL_TRANSPORT_WS", "GraphQLConnection", "parse_init", "parse_message"]

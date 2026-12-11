@@ -53,6 +53,8 @@ class TestWebSocket:
         self._inbox = inbox  # to the app
         self._outbox = outbox  # from the app
         self._task = task
+        self.subprotocol: str | None = None
+        """The subprotocol the app accepted the connection with (one of `connect`'s `subprotocols`), or None."""
         self.close_code: int | None = None
         """The code the app closed with, once it has."""
         self.close_reason: str = ""
@@ -110,9 +112,11 @@ async def connect(
     client: tuple[str, int] = ("127.0.0.1", 50000),
     timeout: float = DEFAULT_TIMEOUT,
     socket: type[TestWebSocket] = TestWebSocket,
+    subprotocols: Sequence[str] = (),
 ) -> AsyncGenerator[TestWebSocket]:
     """Open a WebSocket to `app` at `path` (a query string after `?` is split off) with `headers` (a mapping,
-    or `(name, value)` pairs for a header sent more than once). An exception the app raises is raised here:
+    or `(name, value)` pairs for a header sent more than once), offering `subprotocols` (the one the app
+    accepts is the socket's `subprotocol`). An exception the app raises is raised here:
     from `connect` when it comes before the app answers, else on leaving the block."""
     route, _, query = path.partition("?")
     pairs = list(headers.items()) if isinstance(headers, Mapping) else list(headers or ())
@@ -130,7 +134,7 @@ async def connect(
         "raw_path": route.encode(),
         "query_string": query.encode(),
         "headers": [(name.lower().encode("latin-1"), value.encode("latin-1")) for name, value in pairs],
-        "subprotocols": [],
+        "subprotocols": list(subprotocols),
         "extensions": {"websocket.http.response": {}},
         "state": {},
     }
@@ -161,7 +165,9 @@ async def connect(
             raise WebSocketRejected(status=status, body=body)
         if first["type"] != "websocket.accept":
             raise RuntimeError(f"Unexpected ASGI message from the app: {first['type']}")
-        yield socket(inbox, outbox, task)
+        opened = socket(inbox, outbox, task)
+        opened.subprotocol = first.get("subprotocol")
+        yield opened
     except BaseException:
         await _stop(task)  # the block's own error wins; the app's, if any, is dropped with it
         raise

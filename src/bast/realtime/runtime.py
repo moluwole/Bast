@@ -1,10 +1,11 @@
 """The realtime door's process-wide state: the settings, the served actions, the connections (`Hub`), and the
-endpoint itself, built by the `realtime` feature when the app is."""
+endpoints themselves (`/realtime`, and `/graphql` for GraphQL subscriptions when the schema has any), built by
+the `realtime` feature when the app is."""
 
 import asyncio
 import logging
 from collections.abc import AsyncGenerator, Sequence
-from typing import Any, Final
+from typing import TYPE_CHECKING, Any, Final
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext
 
 from starlette.datastructures import Headers
@@ -21,12 +22,15 @@ from bast.errors import BastError, NotFound, PolicyDenied
 from bast.realtime import CloseCode
 from bast.realtime.broker import Broker, MemoryBroker, RedisBroker
 from bast.realtime.channels import RECORD_CHANNEL, topic_policy
-from bast.realtime.connection import CONNECT_SPEC, Connection
+from bast.realtime.connection import CONNECT_SPEC, BaseConnection, Connection
 from bast.realtime.hub import Hub
 from bast.realtime.protocol import push
 from bast.serialization import dumps
 from bast.rest import error_body, json_response
 from bast.settings import Settings
+
+if TYPE_CHECKING:
+    import strawberry
 
 logger = logging.getLogger("bast.realtime")
 
@@ -47,17 +51,31 @@ _RECHECK_CONCURRENCY: Final = 8
 _INBOX_SIZE: Final = 10_000
 """Publications waiting for delivery in this process, at most; one more is dropped (and logged)."""
 
+_GRAPHQL_RELATION_SLOTS: Final = 8
+"""Relation loads every GraphQL subscription of this process runs at the same time, at most (each holds a
+database session): a burst of events to many subscribers cannot exhaust the pool."""
+
 
 class Realtime:
     """What the door needs while the app runs (one per built app; see the module docstring)."""
 
-    def __init__(self, settings: Settings, specs: Sequence[ActionSpec], cors: CorsConfig | None) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        specs: Sequence[ActionSpec],
+        cors: CorsConfig | None,
+        graphql_schema: "strawberry.Schema | None" = None,
+    ) -> None:
         self.settings = settings
+        self.graphql_schema = graphql_schema
+        """The schema GraphQL subscriptions run against (`graphql_endpoint`); None when it has none."""
+        self.graphql_slots = asyncio.Semaphore(_GRAPHQL_RELATION_SLOTS)
+        """Shared by every GraphQL subscription's context (`SubscriptionContext`) for its relation loads."""
         self.specs: dict[str, ActionSpec] = {spec.name: spec for spec in specs}
         self.hub = Hub(settings.realtime_max_connections_per_user)
         self.recheck_slots = asyncio.Semaphore(_RECHECK_CONCURRENCY)
         """Bounds the re-checks running at once (`Connection.recheck`)."""
-        self.live: set[Connection] = set()
+        self.live: set[BaseConnection] = set()
         """Every connection being served, authenticated or not."""
         self._pending: dict[str, int] = {}
         """Connections not yet authenticated, per client address bucket (`address_bucket`)."""
@@ -187,12 +205,12 @@ class Realtime:
         spec = self._records.get(published["model"])
         if spec is None or spec.resource is None:
             return
-        groups: dict[tuple[Actor, int | None], list[Connection]] = {}
+        groups: dict[tuple[Actor, int | None], list[BaseConnection]] = {}
         for connection in receivers:
             groups.setdefault((connection.caller.actor, organization), []).append(connection)
         slots = asyncio.Semaphore(_READ_CONCURRENCY)
 
-        async def one(actor: Actor, org: int | None, members: list[Connection]) -> bool:
+        async def one(actor: Actor, org: int | None, members: list[BaseConnection]) -> bool:
             async with slots:
                 try:
                     body = await asyncio.wait_for(self._read_as(spec, actor, org, published["id"]), _GROUP_TIMEOUT)
@@ -245,16 +263,23 @@ class Realtime:
                 return None
             return dumps(record)
 
-    def recheck_soon(self, connection: Connection) -> None:
+    def recheck_soon(self, connection: BaseConnection) -> None:
         """Check `connection`'s caller again soon (a call was refused as it: the credential may be gone)."""
         connection.recheck_soon()
 
-    async def endpoint(self, websocket: WebSocket) -> None:
+    async def endpoint(self, websocket: WebSocket, connection_class: type[BaseConnection] = Connection) -> None:
+        """Serve one WebSocket as a `connection_class` (the realtime door's by default): the origin checked, a
+        client that does not offer the class's subprotocol refused (4406, before accepting), and the
+        connections waiting to authenticate bounded, per client address and in all."""
         if not self.origin_allowed(websocket.headers.get("origin")):
             if "websocket.http.response" in websocket.scope.get("extensions", {}):
                 await websocket.send_denial_response(json_response(error_body("forbidden", "Origin not allowed"), 403))
             else:
                 await websocket.close(code=CloseCode.FORBIDDEN)  # before accept: the server answers 403
+            return
+        subprotocol = connection_class.subprotocol
+        if subprotocol is not None and subprotocol not in websocket.scope.get("subprotocols", ()):
+            await websocket.close(code=CloseCode.SUBPROTOCOL)  # before accept: the server answers 403
             return
         bucket = address_bucket(self.client_address(websocket.client.host if websocket.client else None, websocket.headers))
         if (
@@ -269,7 +294,7 @@ class Realtime:
             return
         self._pending[bucket] = self._pending.get(bucket, 0) + 1
         self._pending_total += 1
-        connection = Connection(websocket, self)
+        connection = connection_class(websocket, self)
         connection.pending = bucket
         self.live.add(connection)
         if self.stopping:  # accepted, then closed 1001 at once: a code a client can tell from a refusal
@@ -280,7 +305,13 @@ class Realtime:
             self.live.discard(connection)
             self.authenticated(connection)
 
-    def authenticated(self, connection: Connection) -> None:
+    async def graphql_endpoint(self, websocket: WebSocket) -> None:
+        """GraphQL subscriptions over `graphql-transport-ws` (`bast.realtime.graphql_ws`), at /graphql."""
+        from bast.realtime.graphql_ws import GraphQLConnection
+
+        await self.endpoint(websocket, GraphQLConnection)
+
+    def authenticated(self, connection: BaseConnection) -> None:
         """`connection` no longer counts as waiting to authenticate (authenticated, refused or gone)."""
         bucket, connection.pending = connection.pending, None
         if bucket is None:
@@ -315,7 +346,7 @@ class Realtime:
                 await asyncio.gather(self._worker, return_exceptions=True)
 
 
-def _send(connections: list[Connection], channel: str, data: bytes) -> None:
+def _send(connections: list[BaseConnection], channel: str, data: bytes) -> None:
     """Queue `data` to each of `connections` still subscribed to `channel` now."""
     for connection in connections:
         if channel in connection.subscriptions:

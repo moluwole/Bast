@@ -9,7 +9,8 @@ PATH: Final = "/realtime"
 
 
 class CloseCode(IntEnum):
-    """The close codes the realtime door ends a connection with."""
+    """The close codes the realtime door, and GraphQL subscriptions at /graphql (`bast.realtime.graphql_ws`),
+    end a connection with."""
 
     GOING_AWAY = 1001
     """The server is shutting down."""
@@ -20,13 +21,19 @@ class CloseCode(IntEnum):
     BAD_MESSAGE = 4400
     """A binary frame, a first message that is not `auth`, a second `auth`, or an `auth` the door cannot use."""
     UNAUTHENTICATED = 4401
-    """The `auth` message's credential was refused."""
+    """The `auth` message's credential was refused (GraphQL: `connection_init`'s, or a message before it was
+    acknowledged)."""
     FORBIDDEN = 4403
     """The caller may not act in the organization the `auth` message named."""
+    SUBPROTOCOL = 4406
+    """GraphQL: the client did not offer the `graphql-transport-ws` subprotocol (closed before accepting)."""
     TIMEOUT = 4408
     """No `auth` within `REALTIME_AUTH_TIMEOUT`, or no message within `REALTIME_IDLE_TIMEOUT`."""
+    DUPLICATE_ID = 4409
+    """GraphQL: a `subscribe` with the id of a subscription still running."""
     TOO_MANY_CONNECTIONS = 4429
-    """The actor already holds `REALTIME_MAX_CONNECTIONS_PER_USER` connections in this process."""
+    """The actor already holds `REALTIME_MAX_CONNECTIONS_PER_USER` connections in this process (GraphQL also:
+    a second `connection_init`)."""
     EXPIRED = 4440
     """The access token expired."""
     REVOKED = 4441

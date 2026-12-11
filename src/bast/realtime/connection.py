@@ -1,4 +1,8 @@
-"""One WebSocket connection to the realtime door, from accept to close.
+"""One WebSocket connection, from accept to close: `BaseConnection`, what every protocol served on the realtime
+runtime shares, and `Connection`, the realtime door's own protocol (`bast.realtime.protocol`). The GraphQL
+subscriptions protocol is `bast.realtime.graphql_ws.GraphQLConnection`.
+
+The realtime door's connection:
 
 1. Accept, then wait `REALTIME_AUTH_TIMEOUT` for the first message, which must be `auth`. Its credential
    becomes the headers REST would see (`Authorization: Bearer`, `X-API-Key`, the organization header), on top
@@ -13,6 +17,13 @@ What the connection sends goes through a queue of `REALTIME_SEND_QUEUE` messages
 own: a client that reads too slowly to keep it below that is closed 1013 rather than buffered for. A close
 asked for by another task (a re-check, a full queue) stops the reader at once and nothing more is queued;
 messages already queued are written first, then the close frame.
+
+`BaseConnection` holds all of that but the messages themselves: the send queue and its writer, the read loop
+with its size and idle limits, turning a credential into a caller (`_establish`) and counting the connection
+against its actor, the token's expiry, the periodic and forced re-checks, and the subscribe token bucket. A
+protocol supplies `_authenticate_once` (its first message), `_handle` (every later one), `_recheck_subscriptions`
+(after a re-check found the caller's roles changed) and `_on_closed` (its own clean-up), and says how a refusal
+is reported (`_report_refusal`, `_report_unavailable`) before the connection closes.
 """
 
 import asyncio
@@ -22,7 +33,7 @@ import random
 import time
 from collections.abc import Iterator
 from contextlib import AbstractAsyncContextManager, nullcontext
-from typing import TYPE_CHECKING, Any, Final, NoReturn, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Final, NoReturn, cast
 
 from pydantic import BaseModel
 from starlette.datastructures import Headers
@@ -87,8 +98,14 @@ class _Stop(Exception):
     """The reader stops: the client left, or the connection is closing."""
 
 
-class Connection:
-    """One connection (see the module docstring)."""
+class BaseConnection:
+    """One connection, whatever its protocol (see the module docstring)."""
+
+    subprotocol: ClassVar[str | None] = None
+    """The WebSocket subprotocol the protocol is served as: a client must offer it (`Realtime.endpoint`)."""
+    _idle_ping: ClassVar[bytes | None] = None
+    """Sent once after half `REALTIME_IDLE_TIMEOUT` of the client's silence, when the protocol has a ping of its
+    own the client answers (graphql-transport-ws clients do not ping by default)."""
 
     def __init__(self, websocket: WebSocket, runtime: "Realtime") -> None:
         self._ws = websocket
@@ -103,7 +120,7 @@ class Connection:
         self.caller: Caller = Caller()
         self.key: ActorKey | None = None
         self.subscriptions: set[str] = set()
-        """The channels this connection receives publications on."""
+        """The realtime channels this connection receives publications on (always empty for another protocol)."""
         self.pending: str | None = None
         """The client address bucket this connection counts against until it authenticates (`Realtime`)."""
         self._subscribe_tokens = float(_SUBSCRIBE_BURST)
@@ -123,7 +140,7 @@ class Connection:
         return self._closing is not None
 
     async def serve(self) -> None:
-        await self._ws.accept()
+        await self._ws.accept(subprotocol=self.subprotocol)
         writer = asyncio.create_task(self._write())
         reader = asyncio.create_task(self._read())
         closer = asyncio.ensure_future(self._close_event.wait())
@@ -145,6 +162,7 @@ class Connection:
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+            await self._on_closed()
             if self._rechecking is not None:  # a caller lookup: let it end (bounded) rather than cut it mid-query
                 await asyncio.wait({self._rechecking}, timeout=_DRAIN_SECONDS)
                 self._rechecking.cancel()
@@ -157,7 +175,12 @@ class Connection:
         await self._authenticate()
         self._watch()
         while True:
-            await self._handle(await self._next(self._settings.realtime_idle_timeout, "Idle for too long"))
+            text = await self._next(self._settings.realtime_idle_timeout, "Idle for too long", ping=self._idle_ping)
+            await self._handle(text)
+
+    async def _on_closed(self) -> None:
+        """The protocol's own clean-up once the reader and watchers have stopped (before the Hub forgets the
+        connection and the queue is drained)."""
 
     def close_soon(self, code: int, reason: str) -> None:
         """Close the connection with `code`: the reader stops at once, and nothing more is queued."""
@@ -206,12 +229,21 @@ class Connection:
             except Exception:  # the client left, or stalled, in the meantime
                 pass
 
-    async def _next(self, timeout: float, idle_reason: str) -> str:
-        """The client's next text message, within `timeout`; `_Stop` when the connection ends instead."""
+    async def _next(self, timeout: float, idle_reason: str, *, ping: bytes | None = None) -> str:
+        """The client's next text message, within `timeout`; `_Stop` when the connection ends instead. With
+        `ping`, it is sent once after half of `timeout` passed in silence."""
         receiver = asyncio.ensure_future(self._ws.receive())
         closer = asyncio.ensure_future(self._close_event.wait())
+        waiting = {receiver, closer}
         try:
-            done, _ = await asyncio.wait({receiver, closer}, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+            if ping is None:
+                done, _ = await asyncio.wait(waiting, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+            else:
+                half = timeout / 2
+                done, _ = await asyncio.wait(waiting, timeout=half, return_when=asyncio.FIRST_COMPLETED)
+                if not done:
+                    self.send(ping)
+                    done, _ = await asyncio.wait(waiting, timeout=timeout - half, return_when=asyncio.FIRST_COMPLETED)
         finally:
             for task in (receiver, closer):
                 if not task.done():
@@ -243,46 +275,61 @@ class Connection:
             self._runtime.authenticated(self)
 
     async def _authenticate_once(self) -> None:
-        text = await self._next(self._settings.realtime_auth_timeout, "No auth message in time")
+        """Read the protocol's first message(s) and `_establish` the caller, or refuse (`_refuse`)."""
+        raise NotImplementedError
+
+    async def _establish(self, auth: Auth) -> Caller:
+        """Resolve `auth`'s credential (`_resolve_credential`), count the connection against its actor, and
+        keep what it authenticated as for the connection's life."""
+        headers = self._headers_for(auth)
+        caller = await self._resolve_credential(headers)
+        key = _actor_key(caller, self._runtime.client_address(self.client, self._ws.headers))
+        if not self._runtime.hub.admit(key, self):
+            self._refuse(CloseCode.TOO_MANY_CONNECTIONS, "too_many_connections", "Too many open connections")
+        self.key, self.caller, self.headers = key, caller, headers
+        if auth.token is not None:
+            from bast.auth.tokens import access_token_expiry
+
+            self.expires_at = access_token_expiry(auth.token)
+        return caller
+
+    async def _resolve_credential(self, headers: Headers) -> Caller:
+        """The caller `headers` stand for (`Realtime.resolve`, which audits a refusal as "realtime.connect");
+        a refusal closes the connection: 4401 for a credential refused, 4403 for an organization the caller may
+        not act in, 4400 for another client error, 1011 when the server could not tell."""
         try:
-            first = parse(text)
-        except ProtocolError as exc:
-            self._refuse(CloseCode.BAD_MESSAGE, "bad_request", exc.message)
-        if not isinstance(first, Auth):
-            self._refuse(CloseCode.BAD_MESSAGE, "bad_request", "The first message must be auth")
-        headers = self._headers_for(first)
-        try:
-            caller = await self._runtime.resolve(headers)
+            return await self._runtime.resolve(headers)
         except Unauthenticated as exc:
             self._refuse(CloseCode.UNAUTHENTICATED, exc.code, exc.message, error_details(exc))
         except PolicyDenied as exc:
             self._refuse(CloseCode.FORBIDDEN, exc.code, exc.message, error_details(exc))
         except BastError as exc:
             if exc.status >= 500 or isinstance(exc, Busy):
-                self._send_error(None, exc, "realtime.connect")
-                self.close_soon(1011, "Try again")
-                raise _Stop from None
+                self._unavailable(exc)
             self._refuse(CloseCode.BAD_MESSAGE, exc.code, exc.message, error_details(exc))
         except Exception:
             logger.exception("Unhandled error authenticating a realtime connection")
-            self.send(error(None, "internal_error", _INTERNAL_MESSAGE, None))
-            self.close_soon(1011, "Internal error")
-            raise _Stop from None
-        key = _actor_key(caller, self._runtime.client_address(self.client, self._ws.headers))
-        if not self._runtime.hub.admit(key, self):
-            self._refuse(CloseCode.TOO_MANY_CONNECTIONS, "too_many_connections", "Too many open connections")
-        self.key, self.caller, self.headers = key, caller, headers
-        if first.token is not None:
-            from bast.auth.tokens import access_token_expiry
-
-            self.expires_at = access_token_expiry(first.token)
-        actor = caller.actor
-        self.send(message("ready", actor={"type": actor.type, "id": actor.id}, organization=caller.organization_id))
+            self._unavailable(None)
 
     def _refuse(self, code: int, error_code: str, text: str, details: object = None) -> NoReturn:
-        self.send(error(None, error_code, text, details))
+        """Report the refusal as the protocol does (`_report_refusal`), then close with `code`."""
+        self._report_refusal(error_code, text, details)
         self.close_soon(code, text[:100])
         raise _Stop
+
+    def _unavailable(self, exc: BastError | None) -> NoReturn:
+        """The server could not authenticate the connection (`exc`, or an unexpected error when None): report
+        it as the protocol does, then close 1011."""
+        self._report_unavailable(exc)
+        self.close_soon(1011, "Try again" if exc is not None else "Internal error")
+        raise _Stop
+
+    def _report_refusal(self, error_code: str, text: str, details: object) -> None:
+        """What the client is sent before a refusal closes the connection: nothing, unless the protocol says."""
+
+    def _report_unavailable(self, exc: BastError | None) -> None:
+        """What the client is sent before a server error closes the connection: nothing, unless the protocol
+        says."""
 
     def _headers_for(self, auth: Auth) -> Headers:
         """The handshake's headers without any credential or organization header, plus the `auth` message's."""
@@ -369,6 +416,58 @@ class Connection:
             await self._recheck_subscriptions()
 
     async def _recheck_subscriptions(self) -> None:
+        """Check the subscriptions again for the caller a re-check found with changed roles."""
+        raise NotImplementedError
+
+    # --- messages ------------------------------------------------------------------------------------
+
+    async def _handle(self, text: str) -> None:
+        """Handle one client message after authentication; raise `_Stop` to end the connection."""
+        raise NotImplementedError
+
+    def _take_subscribe_token(self) -> bool:
+        """A per-connection token bucket: each subscribe check costs a database read, so a client cannot
+        loop subscribe and unsubscribe as fast as it can send."""
+        now = time.monotonic()
+        self._subscribe_tokens = min(
+            float(_SUBSCRIBE_BURST), self._subscribe_tokens + (now - self._subscribe_refilled) * _SUBSCRIBES_PER_SECOND
+        )
+        self._subscribe_refilled = now
+        if self._subscribe_tokens < 1:
+            return False
+        self._subscribe_tokens -= 1
+        return True
+
+
+class Connection(BaseConnection):
+    """One connection to the realtime door (see the module docstring)."""
+
+    # --- authenticating ------------------------------------------------------------------------------
+
+    async def _authenticate_once(self) -> None:
+        text = await self._next(self._settings.realtime_auth_timeout, "No auth message in time")
+        try:
+            first = parse(text)
+        except ProtocolError as exc:
+            self._refuse(CloseCode.BAD_MESSAGE, "bad_request", exc.message)
+        if not isinstance(first, Auth):
+            self._refuse(CloseCode.BAD_MESSAGE, "bad_request", "The first message must be auth")
+        caller = await self._establish(first)
+        actor = caller.actor
+        self.send(message("ready", actor={"type": actor.type, "id": actor.id}, organization=caller.organization_id))
+
+    def _report_refusal(self, error_code: str, text: str, details: object) -> None:
+        self.send(error(None, error_code, text, details))
+
+    def _report_unavailable(self, exc: BastError | None) -> None:
+        if exc is not None:
+            self._send_error(None, exc, "realtime.connect")
+        else:
+            self.send(error(None, "internal_error", _INTERNAL_MESSAGE, None))
+
+    # --- re-checking the caller ---------------------------------------------------------------------
+
+    async def _recheck_subscriptions(self) -> None:
         for channel in sorted(self.subscriptions):
             try:
                 await self._check_channel(channel)
@@ -440,19 +539,6 @@ class Connection:
             self._runtime.hub.subscribe(channel, self)
         self.send(message("subscribed", id=request.id, channel=channel))
 
-    def _take_subscribe_token(self) -> bool:
-        """A per-connection token bucket: each subscribe check costs a database read, so a client cannot
-        loop subscribe and unsubscribe as fast as it can send."""
-        now = time.monotonic()
-        self._subscribe_tokens = min(
-            float(_SUBSCRIBE_BURST), self._subscribe_tokens + (now - self._subscribe_refilled) * _SUBSCRIBES_PER_SECOND
-        )
-        self._subscribe_refilled = now
-        if self._subscribe_tokens < 1:
-            return False
-        self._subscribe_tokens -= 1
-        return True
-
     def _unsubscribe(self, channel: str) -> None:
         self.subscriptions.discard(channel)
         self._runtime.hub.unsubscribe(channel, self)
@@ -514,6 +600,7 @@ class Connection:
             base = cast(dict[str, Any], details) if isinstance(details, dict) else {}
             details = {**base, "retry_after": wait}
         self.send(error(id, exc.code, exc.message, details))
+
 
 
 def recheck_delays(interval: float, rng: random.Random | None = None) -> Iterator[float]:

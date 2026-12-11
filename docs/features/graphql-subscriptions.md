@@ -477,6 +477,23 @@ about 18,000 a second when the selection adds one belongs-to relation, and about
 belong to 10 distinct signed-in callers. One create at a time reached the last of the 200 subscribers in
 10.5 ms (median, end to end from before the create request was sent).
 
+Sharing a run within a group was measured against the code before it, back to back on the same machine (busier
+than for the figures above, so compare the pairs, not their rates with those): a selection with one belongs-to
+relation, creates sent one at a time, median of three runs.
+
+| Subscribers | Distinct callers | Before (events/s) | After (events/s) | Median to the last subscriber, before → after |
+|---|---|---|---|---|
+| 200 | 1 | 12,400 | 24,300 | 23 → 13 ms |
+| 200 | 10 | 7,400 | 10,400 | 54 → 41 ms |
+| 1,000 | 10 | 8,300 | 19,300 | 200 → 104 ms |
+| 1,000 | 100 | 4,900 | 6,900 | 601 → 522 ms |
+| 1,000 | 1,000 | 910 | 890 | 57 s both |
+
+The fewer distinct callers, the more is shared. With 1,000 callers, each with one socket, nothing is shared:
+the rate is the same and the process is far past what it can deliver (each create is 1,000 re-reads and 1,000
+runs), so events queue for close to a minute. Many signed-in subscribers to a busy model are still bounded by
+the per-group re-read, not by this.
+
 ## Close codes
 
 The codes of [`/realtime`](realtime.md#ending-connections), with three of the protocol's own:

@@ -1,5 +1,5 @@
 {
-  "note": "Machine-dependent numbers: the load client and the server share this machine's CPU, so they are a floor for the server, comparable only run to run on the same quiet machine. Not a gate. Latency is end to end: from before the publishing request until the last of the N subscribers receives the event. The realtime phase is not like-for-like (it publishes over the socket on an existing record; the GraphQL phase creates over REST with a commit).",
+  "note": "Machine-dependent numbers: the load client and the server share this machine's CPU, so they are a floor for the server, comparable only run to run on the same quiet machine. Not a gate. Latency is end to end: from before the publishing request until the last of the N subscribers receives the event. The realtime phase is not like-for-like (it publishes over the socket on an existing record; the GraphQL phase creates over REST with a commit). The relation_*_main / relation_*_shared_execution pairs (ticket 17tnw2bt1wt) were run back to back, main then the branch, for each setting, with up to 16 creates in flight, on a machine with other work running (load average about 5 to 6 on 10 CPUs): compare each pair, not their absolute rates with the earlier configurations.",
   "configurations": {
     "flat_closed_loop": {
       "meta": {
@@ -1055,6 +1055,2647 @@
           "server": {
             "peak_rss_mib": 422.6,
             "cpu_seconds": 15.1
+          }
+        }
+      ]
+    },
+    "relation_200_subscribers_1_callers_shared_execution": {
+      "meta": {
+        "date": "2026-12-11T13:30:53+00:00",
+        "commit": "659b3baf",
+        "machine": "Darwin arm64, 10 CPUs",
+        "load_average_before": [
+          5.87,
+          11.98,
+          13.55
+        ],
+        "load_average_after": [
+          5.7,
+          11.54,
+          13.36
+        ],
+        "server": "local Granian, 1 worker, memory broker, SQLite",
+        "args": {
+          "subscribers": 200,
+          "publishes": 100,
+          "open_concurrency": 200,
+          "runs": 3,
+          "selection": "relation",
+          "callers": 1,
+          "open_loop": true,
+          "max_in_flight": 16,
+          "realtime": false
+        },
+        "send_queue": 4096
+      },
+      "median": {
+        "graphql": {
+          "delivered_per_s": 24333.6,
+          "e2e_p50_ms": 13.1,
+          "e2e_p99_ms": 84.5
+        },
+        "open_loop_ceiling": {
+          "delivered_per_s": 27362.7,
+          "e2e_p50_ms": 12.8,
+          "e2e_p99_ms": 85.1,
+          "in_flight": 1
+        },
+        "unexpected_closes": {
+          "graphql": 0,
+          "realtime": 0
+        },
+        "incomplete_rounds": 0,
+        "server": {
+          "peak_rss_mib": 227.3,
+          "cpu_seconds": 3.9
+        }
+      },
+      "runs": [
+        {
+          "graphql": {
+            "open_seconds": 0.126,
+            "in_flight": 1,
+            "publishes": 100,
+            "subscribers": 200,
+            "delivered": 20000,
+            "seconds": 0.767,
+            "delivered_per_s": 26087.0,
+            "e2e_p50_ms": 13.09,
+            "e2e_p99_ms": 85.52
+          },
+          "open_loop": {
+            "ceiling": {
+              "in_flight": 1,
+              "publishes": 100,
+              "subscribers": 200,
+              "delivered": 20000,
+              "seconds": 0.731,
+              "delivered_per_s": 27362.7,
+              "e2e_p50_ms": 12.78,
+              "e2e_p99_ms": 85.12
+            },
+            "steps": [
+              {
+                "in_flight": 1,
+                "publishes": 100,
+                "subscribers": 200,
+                "delivered": 20000,
+                "seconds": 0.731,
+                "delivered_per_s": 27362.7,
+                "e2e_p50_ms": 12.78,
+                "e2e_p99_ms": 85.12
+              },
+              {
+                "in_flight": 2,
+                "publishes": 100,
+                "subscribers": 200,
+                "delivered": 20000,
+                "seconds": 0.802,
+                "delivered_per_s": 24943.5,
+                "e2e_p50_ms": 27.04,
+                "e2e_p99_ms": 99.95
+              },
+              {
+                "in_flight": 4,
+                "publishes": 100,
+                "subscribers": 200,
+                "delivered": 20000,
+                "seconds": 0.742,
+                "delivered_per_s": 26969.3,
+                "e2e_p50_ms": 48.54,
+                "e2e_p99_ms": 130.68
+              }
+            ]
+          },
+          "realtime": null,
+          "unexpected_closes": {
+            "graphql": 0,
+            "realtime": null
+          },
+          "server": {
+            "peak_rss_mib": 227.2,
+            "cpu_seconds": 3.9
+          }
+        },
+        {
+          "graphql": {
+            "open_seconds": 0.124,
+            "in_flight": 1,
+            "publishes": 100,
+            "subscribers": 200,
+            "delivered": 20000,
+            "seconds": 0.823,
+            "delivered_per_s": 24299.7,
+            "e2e_p50_ms": 13.12,
+            "e2e_p99_ms": 84.55
+          },
+          "open_loop": {
+            "ceiling": {
+              "in_flight": 8,
+              "publishes": 100,
+              "subscribers": 200,
+              "delivered": 20000,
+              "seconds": 0.685,
+              "delivered_per_s": 29195.7,
+              "e2e_p50_ms": 230.74,
+              "e2e_p99_ms": 372.66
+            },
+            "steps": [
+              {
+                "in_flight": 1,
+                "publishes": 100,
+                "subscribers": 200,
+                "delivered": 20000,
+                "seconds": 0.76,
+                "delivered_per_s": 26325.5,
+                "e2e_p50_ms": 12.96,
+                "e2e_p99_ms": 82.19
+              },
+              {
+                "in_flight": 2,
+                "publishes": 100,
+                "subscribers": 200,
+                "delivered": 20000,
+                "seconds": 0.706,
+                "delivered_per_s": 28334.1,
+                "e2e_p50_ms": 27.32,
+                "e2e_p99_ms": 130.35
+              },
+              {
+                "in_flight": 4,
+                "publishes": 100,
+                "subscribers": 200,
+                "delivered": 20000,
+                "seconds": 0.783,
+                "delivered_per_s": 25537.3,
+                "e2e_p50_ms": 58.39,
+                "e2e_p99_ms": 133.95
+              },
+              {
+                "in_flight": 8,
+                "publishes": 100,
+                "subscribers": 200,
+                "delivered": 20000,
+                "seconds": 0.685,
+                "delivered_per_s": 29195.7,
+                "e2e_p50_ms": 230.74,
+                "e2e_p99_ms": 372.66
+              }
+            ]
+          },
+          "realtime": null,
+          "unexpected_closes": {
+            "graphql": 0,
+            "realtime": null
+          },
+          "server": {
+            "peak_rss_mib": 254.5,
+            "cpu_seconds": 4.8
+          }
+        },
+        {
+          "graphql": {
+            "open_seconds": 0.125,
+            "in_flight": 1,
+            "publishes": 100,
+            "subscribers": 200,
+            "delivered": 20000,
+            "seconds": 0.822,
+            "delivered_per_s": 24333.6,
+            "e2e_p50_ms": 12.87,
+            "e2e_p99_ms": 83.6
+          },
+          "open_loop": {
+            "ceiling": {
+              "in_flight": 1,
+              "publishes": 100,
+              "subscribers": 200,
+              "delivered": 20000,
+              "seconds": 0.738,
+              "delivered_per_s": 27095.3,
+              "e2e_p50_ms": 12.82,
+              "e2e_p99_ms": 82.43
+            },
+            "steps": [
+              {
+                "in_flight": 1,
+                "publishes": 100,
+                "subscribers": 200,
+                "delivered": 20000,
+                "seconds": 0.738,
+                "delivered_per_s": 27095.3,
+                "e2e_p50_ms": 12.82,
+                "e2e_p99_ms": 82.43
+              },
+              {
+                "in_flight": 2,
+                "publishes": 100,
+                "subscribers": 200,
+                "delivered": 20000,
+                "seconds": 0.748,
+                "delivered_per_s": 26740.6,
+                "e2e_p50_ms": 26.51,
+                "e2e_p99_ms": 95.35
+              },
+              {
+                "in_flight": 4,
+                "publishes": 100,
+                "subscribers": 200,
+                "delivered": 20000,
+                "seconds": 0.81,
+                "delivered_per_s": 24695.9,
+                "e2e_p50_ms": 53.94,
+                "e2e_p99_ms": 129.6
+              }
+            ]
+          },
+          "realtime": null,
+          "unexpected_closes": {
+            "graphql": 0,
+            "realtime": null
+          },
+          "server": {
+            "peak_rss_mib": 227.3,
+            "cpu_seconds": 3.9
+          }
+        }
+      ]
+    },
+    "relation_200_subscribers_1_callers_main": {
+      "meta": {
+        "date": "2026-12-11T13:30:33+00:00",
+        "commit": "8310495d",
+        "machine": "Darwin arm64, 10 CPUs",
+        "load_average_before": [
+          6.04,
+          12.77,
+          13.89
+        ],
+        "load_average_after": [
+          5.87,
+          11.98,
+          13.55
+        ],
+        "server": "local Granian, 1 worker, memory broker, SQLite",
+        "args": {
+          "subscribers": 200,
+          "publishes": 100,
+          "open_concurrency": 200,
+          "runs": 3,
+          "selection": "relation",
+          "callers": 1,
+          "open_loop": true,
+          "max_in_flight": 16,
+          "realtime": false
+        },
+        "send_queue": 4096
+      },
+      "median": {
+        "graphql": {
+          "delivered_per_s": 12431.6,
+          "e2e_p50_ms": 22.6,
+          "e2e_p99_ms": 145.5
+        },
+        "open_loop_ceiling": {
+          "delivered_per_s": 13091.6,
+          "e2e_p50_ms": 46.6,
+          "e2e_p99_ms": 195.8,
+          "in_flight": 2
+        },
+        "unexpected_closes": {
+          "graphql": 0,
+          "realtime": 0
+        },
+        "incomplete_rounds": 0,
+        "server": {
+          "peak_rss_mib": 469.0,
+          "cpu_seconds": 9.2
+        }
+      },
+      "runs": [
+        {
+          "graphql": {
+            "open_seconds": 0.126,
+            "in_flight": 1,
+            "publishes": 100,
+            "subscribers": 200,
+            "delivered": 20000,
+            "seconds": 1.459,
+            "delivered_per_s": 13704.2,
+            "e2e_p50_ms": 22.37,
+            "e2e_p99_ms": 105.29
+          },
+          "open_loop": {
+            "ceiling": {
+              "in_flight": 8,
+              "publishes": 100,
+              "subscribers": 200,
+              "delivered": 20000,
+              "seconds": 1.442,
+              "delivered_per_s": 13868.5,
+              "e2e_p50_ms": 436.72,
+              "e2e_p99_ms": 822.31
+            },
+            "steps": [
+              {
+                "in_flight": 1,
+                "publishes": 100,
+                "subscribers": 200,
+                "delivered": 20000,
+                "seconds": 1.672,
+                "delivered_per_s": 11963.0,
+                "e2e_p50_ms": 22.62,
+                "e2e_p99_ms": 125.2
+              },
+              {
+                "in_flight": 2,
+                "publishes": 100,
+                "subscribers": 200,
+                "delivered": 20000,
+                "seconds": 1.542,
+                "delivered_per_s": 12966.7,
+                "e2e_p50_ms": 47.31,
+                "e2e_p99_ms": 208.86
+              },
+              {
+                "in_flight": 4,
+                "publishes": 100,
+                "subscribers": 200,
+                "delivered": 20000,
+                "seconds": 1.529,
+                "delivered_per_s": 13078.2,
+                "e2e_p50_ms": 90.83,
+                "e2e_p99_ms": 323.61
+              },
+              {
+                "in_flight": 8,
+                "publishes": 100,
+                "subscribers": 200,
+                "delivered": 20000,
+                "seconds": 1.442,
+                "delivered_per_s": 13868.5,
+                "e2e_p50_ms": 436.72,
+                "e2e_p99_ms": 822.31
+              },
+              {
+                "in_flight": 16,
+                "publishes": 100,
+                "subscribers": 200,
+                "delivered": 20000,
+                "seconds": 1.451,
+                "delivered_per_s": 13787.3,
+                "e2e_p50_ms": 624.19,
+                "e2e_p99_ms": 1435.13
+              }
+            ]
+          },
+          "realtime": null,
+          "unexpected_closes": {
+            "graphql": 0,
+            "realtime": null
+          },
+          "server": {
+            "peak_rss_mib": 501.8,
+            "cpu_seconds": 10.6
+          }
+        },
+        {
+          "graphql": {
+            "open_seconds": 0.127,
+            "in_flight": 1,
+            "publishes": 100,
+            "subscribers": 200,
+            "delivered": 20000,
+            "seconds": 1.61,
+            "delivered_per_s": 12421.8,
+            "e2e_p50_ms": 22.57,
+            "e2e_p99_ms": 156.33
+          },
+          "open_loop": {
+            "ceiling": {
+              "in_flight": 1,
+              "publishes": 100,
+              "subscribers": 200,
+              "delivered": 20000,
+              "seconds": 1.716,
+              "delivered_per_s": 11655.1,
+              "e2e_p50_ms": 22.48,
+              "e2e_p99_ms": 181.11
+            },
+            "steps": [
+              {
+                "in_flight": 1,
+                "publishes": 100,
+                "subscribers": 200,
+                "delivered": 20000,
+                "seconds": 1.716,
+                "delivered_per_s": 11655.1,
+                "e2e_p50_ms": 22.48,
+                "e2e_p99_ms": 181.11
+              },
+              {
+                "in_flight": 2,
+                "publishes": 100,
+                "subscribers": 200,
+                "delivered": 20000,
+                "seconds": 1.788,
+                "delivered_per_s": 11185.0,
+                "e2e_p50_ms": 48.31,
+                "e2e_p99_ms": 205.84
+              },
+              {
+                "in_flight": 4,
+                "publishes": 100,
+                "subscribers": 200,
+                "delivered": 20000,
+                "seconds": 1.778,
+                "delivered_per_s": 11249.9,
+                "e2e_p50_ms": 114.91,
+                "e2e_p99_ms": 325.64
+              }
+            ]
+          },
+          "realtime": null,
+          "unexpected_closes": {
+            "graphql": 0,
+            "realtime": null
+          },
+          "server": {
+            "peak_rss_mib": 331.9,
+            "cpu_seconds": 7.5
+          }
+        },
+        {
+          "graphql": {
+            "open_seconds": 0.123,
+            "in_flight": 1,
+            "publishes": 100,
+            "subscribers": 200,
+            "delivered": 20000,
+            "seconds": 1.609,
+            "delivered_per_s": 12431.6,
+            "e2e_p50_ms": 22.68,
+            "e2e_p99_ms": 145.47
+          },
+          "open_loop": {
+            "ceiling": {
+              "in_flight": 2,
+              "publishes": 100,
+              "subscribers": 200,
+              "delivered": 20000,
+              "seconds": 1.528,
+              "delivered_per_s": 13091.6,
+              "e2e_p50_ms": 46.58,
+              "e2e_p99_ms": 195.85
+            },
+            "steps": [
+              {
+                "in_flight": 1,
+                "publishes": 100,
+                "subscribers": 200,
+                "delivered": 20000,
+                "seconds": 1.796,
+                "delivered_per_s": 11134.6,
+                "e2e_p50_ms": 23.01,
+                "e2e_p99_ms": 180.23
+              },
+              {
+                "in_flight": 2,
+                "publishes": 100,
+                "subscribers": 200,
+                "delivered": 20000,
+                "seconds": 1.528,
+                "delivered_per_s": 13091.6,
+                "e2e_p50_ms": 46.58,
+                "e2e_p99_ms": 195.85
+              },
+              {
+                "in_flight": 4,
+                "publishes": 100,
+                "subscribers": 200,
+                "delivered": 20000,
+                "seconds": 1.752,
+                "delivered_per_s": 11417.9,
+                "e2e_p50_ms": 95.53,
+                "e2e_p99_ms": 345.43
+              },
+              {
+                "in_flight": 8,
+                "publishes": 100,
+                "subscribers": 200,
+                "delivered": 20000,
+                "seconds": 1.66,
+                "delivered_per_s": 12049.1,
+                "e2e_p50_ms": 461.15,
+                "e2e_p99_ms": 837.38
+              }
+            ]
+          },
+          "realtime": null,
+          "unexpected_closes": {
+            "graphql": 0,
+            "realtime": null
+          },
+          "server": {
+            "peak_rss_mib": 469.0,
+            "cpu_seconds": 9.2
+          }
+        }
+      ]
+    },
+    "relation_200_subscribers_10_callers_shared_execution": {
+      "meta": {
+        "date": "2026-12-11T13:32:19+00:00",
+        "commit": "659b3baf",
+        "machine": "Darwin arm64, 10 CPUs",
+        "load_average_before": [
+          5.39,
+          10.56,
+          12.89
+        ],
+        "load_average_after": [
+          5.96,
+          10.12,
+          12.63
+        ],
+        "server": "local Granian, 1 worker, memory broker, SQLite",
+        "args": {
+          "subscribers": 200,
+          "publishes": 100,
+          "open_concurrency": 200,
+          "runs": 3,
+          "selection": "relation",
+          "callers": 10,
+          "open_loop": true,
+          "max_in_flight": 16,
+          "realtime": false
+        },
+        "send_queue": 4096
+      },
+      "median": {
+        "graphql": {
+          "delivered_per_s": 10395.9,
+          "e2e_p50_ms": 41.2,
+          "e2e_p99_ms": 143.5
+        },
+        "open_loop_ceiling": {
+          "delivered_per_s": 10894.9,
+          "e2e_p50_ms": 215.1,
+          "e2e_p99_ms": 413.7,
+          "in_flight": 2
+        },
+        "unexpected_closes": {
+          "graphql": 0,
+          "realtime": 0
+        },
+        "incomplete_rounds": 0,
+        "server": {
+          "peak_rss_mib": 243.1,
+          "cpu_seconds": 11.5
+        }
+      },
+      "runs": [
+        {
+          "graphql": {
+            "open_seconds": 0.24,
+            "in_flight": 1,
+            "publishes": 100,
+            "subscribers": 200,
+            "delivered": 20000,
+            "seconds": 1.959,
+            "delivered_per_s": 10208.1,
+            "e2e_p50_ms": 41.16,
+            "e2e_p99_ms": 124.13
+          },
+          "open_loop": {
+            "ceiling": {
+              "in_flight": 4,
+              "publishes": 100,
+              "subscribers": 200,
+              "delivered": 20000,
+              "seconds": 1.853,
+              "delivered_per_s": 10794.5,
+              "e2e_p50_ms": 315.77,
+              "e2e_p99_ms": 413.66
+            },
+            "steps": [
+              {
+                "in_flight": 1,
+                "publishes": 100,
+                "subscribers": 200,
+                "delivered": 20000,
+                "seconds": 1.913,
+                "delivered_per_s": 10452.8,
+                "e2e_p50_ms": 42.07,
+                "e2e_p99_ms": 115.79
+              },
+              {
+                "in_flight": 2,
+                "publishes": 100,
+                "subscribers": 200,
+                "delivered": 20000,
+                "seconds": 1.922,
+                "delivered_per_s": 10403.5,
+                "e2e_p50_ms": 455.87,
+                "e2e_p99_ms": 857.03
+              },
+              {
+                "in_flight": 4,
+                "publishes": 100,
+                "subscribers": 200,
+                "delivered": 20000,
+                "seconds": 1.853,
+                "delivered_per_s": 10794.5,
+                "e2e_p50_ms": 315.77,
+                "e2e_p99_ms": 413.66
+              }
+            ]
+          },
+          "realtime": null,
+          "unexpected_closes": {
+            "graphql": 0,
+            "realtime": null
+          },
+          "server": {
+            "peak_rss_mib": 247.1,
+            "cpu_seconds": 11.6
+          }
+        },
+        {
+          "graphql": {
+            "open_seconds": 0.231,
+            "in_flight": 1,
+            "publishes": 100,
+            "subscribers": 200,
+            "delivered": 20000,
+            "seconds": 1.924,
+            "delivered_per_s": 10395.9,
+            "e2e_p50_ms": 41.2,
+            "e2e_p99_ms": 162.98
+          },
+          "open_loop": {
+            "ceiling": {
+              "in_flight": 2,
+              "publishes": 100,
+              "subscribers": 200,
+              "delivered": 20000,
+              "seconds": 1.836,
+              "delivered_per_s": 10894.9,
+              "e2e_p50_ms": 215.14,
+              "e2e_p99_ms": 460.0
+            },
+            "steps": [
+              {
+                "in_flight": 1,
+                "publishes": 100,
+                "subscribers": 200,
+                "delivered": 20000,
+                "seconds": 1.877,
+                "delivered_per_s": 10656.6,
+                "e2e_p50_ms": 41.6,
+                "e2e_p99_ms": 122.02
+              },
+              {
+                "in_flight": 2,
+                "publishes": 100,
+                "subscribers": 200,
+                "delivered": 20000,
+                "seconds": 1.836,
+                "delivered_per_s": 10894.9,
+                "e2e_p50_ms": 215.14,
+                "e2e_p99_ms": 460.0
+              },
+              {
+                "in_flight": 4,
+                "publishes": 100,
+                "subscribers": 200,
+                "delivered": 20000,
+                "seconds": 1.866,
+                "delivered_per_s": 10719.7,
+                "e2e_p50_ms": 191.41,
+                "e2e_p99_ms": 731.25
+              }
+            ]
+          },
+          "realtime": null,
+          "unexpected_closes": {
+            "graphql": 0,
+            "realtime": null
+          },
+          "server": {
+            "peak_rss_mib": 243.1,
+            "cpu_seconds": 11.5
+          }
+        },
+        {
+          "graphql": {
+            "open_seconds": 0.236,
+            "in_flight": 1,
+            "publishes": 100,
+            "subscribers": 200,
+            "delivered": 20000,
+            "seconds": 1.908,
+            "delivered_per_s": 10483.7,
+            "e2e_p50_ms": 40.85,
+            "e2e_p99_ms": 143.54
+          },
+          "open_loop": {
+            "ceiling": {
+              "in_flight": 2,
+              "publishes": 100,
+              "subscribers": 200,
+              "delivered": 20000,
+              "seconds": 1.811,
+              "delivered_per_s": 11046.0,
+              "e2e_p50_ms": 86.06,
+              "e2e_p99_ms": 242.83
+            },
+            "steps": [
+              {
+                "in_flight": 1,
+                "publishes": 100,
+                "subscribers": 200,
+                "delivered": 20000,
+                "seconds": 1.875,
+                "delivered_per_s": 10665.4,
+                "e2e_p50_ms": 43.02,
+                "e2e_p99_ms": 118.82
+              },
+              {
+                "in_flight": 2,
+                "publishes": 100,
+                "subscribers": 200,
+                "delivered": 20000,
+                "seconds": 1.811,
+                "delivered_per_s": 11046.0,
+                "e2e_p50_ms": 86.06,
+                "e2e_p99_ms": 242.83
+              },
+              {
+                "in_flight": 4,
+                "publishes": 100,
+                "subscribers": 200,
+                "delivered": 20000,
+                "seconds": 1.903,
+                "delivered_per_s": 10510.8,
+                "e2e_p50_ms": 391.23,
+                "e2e_p99_ms": 759.34
+              }
+            ]
+          },
+          "realtime": null,
+          "unexpected_closes": {
+            "graphql": 0,
+            "realtime": null
+          },
+          "server": {
+            "peak_rss_mib": 201.9,
+            "cpu_seconds": 11.4
+          }
+        }
+      ]
+    },
+    "relation_200_subscribers_10_callers_main": {
+      "meta": {
+        "date": "2026-12-11T13:31:45+00:00",
+        "commit": "8310495d",
+        "machine": "Darwin arm64, 10 CPUs",
+        "load_average_before": [
+          5.7,
+          11.54,
+          13.36
+        ],
+        "load_average_after": [
+          5.39,
+          10.56,
+          12.89
+        ],
+        "server": "local Granian, 1 worker, memory broker, SQLite",
+        "args": {
+          "subscribers": 200,
+          "publishes": 100,
+          "open_concurrency": 200,
+          "runs": 3,
+          "selection": "relation",
+          "callers": 10,
+          "open_loop": true,
+          "max_in_flight": 16,
+          "realtime": false
+        },
+        "send_queue": 4096
+      },
+      "median": {
+        "graphql": {
+          "delivered_per_s": 7448.8,
+          "e2e_p50_ms": 54.2,
+          "e2e_p99_ms": 133.7
+        },
+        "open_loop_ceiling": {
+          "delivered_per_s": 7208.6,
+          "e2e_p50_ms": 235.0,
+          "e2e_p99_ms": 466.7,
+          "in_flight": 4
+        },
+        "unexpected_closes": {
+          "graphql": 0,
+          "realtime": 0
+        },
+        "incomplete_rounds": 0,
+        "server": {
+          "peak_rss_mib": 411.6,
+          "cpu_seconds": 15.6
+        }
+      },
+      "runs": [
+        {
+          "graphql": {
+            "open_seconds": 0.231,
+            "in_flight": 1,
+            "publishes": 100,
+            "subscribers": 200,
+            "delivered": 20000,
+            "seconds": 2.66,
+            "delivered_per_s": 7519.4,
+            "e2e_p50_ms": 52.14,
+            "e2e_p99_ms": 139.09
+          },
+          "open_loop": {
+            "ceiling": {
+              "in_flight": 2,
+              "publishes": 100,
+              "subscribers": 200,
+              "delivered": 20000,
+              "seconds": 2.774,
+              "delivered_per_s": 7208.6,
+              "e2e_p50_ms": 96.78,
+              "e2e_p99_ms": 294.43
+            },
+            "steps": [
+              {
+                "in_flight": 1,
+                "publishes": 100,
+                "subscribers": 200,
+                "delivered": 20000,
+                "seconds": 2.876,
+                "delivered_per_s": 6954.9,
+                "e2e_p50_ms": 53.53,
+                "e2e_p99_ms": 221.7
+              },
+              {
+                "in_flight": 2,
+                "publishes": 100,
+                "subscribers": 200,
+                "delivered": 20000,
+                "seconds": 2.774,
+                "delivered_per_s": 7208.6,
+                "e2e_p50_ms": 96.78,
+                "e2e_p99_ms": 294.43
+              },
+              {
+                "in_flight": 4,
+                "publishes": 100,
+                "subscribers": 200,
+                "delivered": 20000,
+                "seconds": 2.955,
+                "delivered_per_s": 6767.8,
+                "e2e_p50_ms": 232.11,
+                "e2e_p99_ms": 466.71
+              }
+            ]
+          },
+          "realtime": null,
+          "unexpected_closes": {
+            "graphql": 0,
+            "realtime": null
+          },
+          "server": {
+            "peak_rss_mib": 406.8,
+            "cpu_seconds": 15.6
+          }
+        },
+        {
+          "graphql": {
+            "open_seconds": 0.235,
+            "in_flight": 1,
+            "publishes": 100,
+            "subscribers": 200,
+            "delivered": 20000,
+            "seconds": 2.7,
+            "delivered_per_s": 7408.5,
+            "e2e_p50_ms": 54.2,
+            "e2e_p99_ms": 133.74
+          },
+          "open_loop": {
+            "ceiling": {
+              "in_flight": 4,
+              "publishes": 100,
+              "subscribers": 200,
+              "delivered": 20000,
+              "seconds": 2.787,
+              "delivered_per_s": 7175.1,
+              "e2e_p50_ms": 261.4,
+              "e2e_p99_ms": 575.37
+            },
+            "steps": [
+              {
+                "in_flight": 1,
+                "publishes": 100,
+                "subscribers": 200,
+                "delivered": 20000,
+                "seconds": 2.84,
+                "delivered_per_s": 7041.7,
+                "e2e_p50_ms": 50.83,
+                "e2e_p99_ms": 226.46
+              },
+              {
+                "in_flight": 2,
+                "publishes": 100,
+                "subscribers": 200,
+                "delivered": 20000,
+                "seconds": 2.828,
+                "delivered_per_s": 7071.9,
+                "e2e_p50_ms": 277.73,
+                "e2e_p99_ms": 842.92
+              },
+              {
+                "in_flight": 4,
+                "publishes": 100,
+                "subscribers": 200,
+                "delivered": 20000,
+                "seconds": 2.787,
+                "delivered_per_s": 7175.1,
+                "e2e_p50_ms": 261.4,
+                "e2e_p99_ms": 575.37
+              }
+            ]
+          },
+          "realtime": null,
+          "unexpected_closes": {
+            "graphql": 0,
+            "realtime": null
+          },
+          "server": {
+            "peak_rss_mib": 411.6,
+            "cpu_seconds": 15.5
+          }
+        },
+        {
+          "graphql": {
+            "open_seconds": 0.229,
+            "in_flight": 1,
+            "publishes": 100,
+            "subscribers": 200,
+            "delivered": 20000,
+            "seconds": 2.685,
+            "delivered_per_s": 7448.8,
+            "e2e_p50_ms": 54.98,
+            "e2e_p99_ms": 132.55
+          },
+          "open_loop": {
+            "ceiling": {
+              "in_flight": 4,
+              "publishes": 100,
+              "subscribers": 200,
+              "delivered": 20000,
+              "seconds": 2.767,
+              "delivered_per_s": 7227.8,
+              "e2e_p50_ms": 234.97,
+              "e2e_p99_ms": 466.73
+            },
+            "steps": [
+              {
+                "in_flight": 1,
+                "publishes": 100,
+                "subscribers": 200,
+                "delivered": 20000,
+                "seconds": 3.031,
+                "delivered_per_s": 6598.3,
+                "e2e_p50_ms": 58.12,
+                "e2e_p99_ms": 227.26
+              },
+              {
+                "in_flight": 2,
+                "publishes": 100,
+                "subscribers": 200,
+                "delivered": 20000,
+                "seconds": 2.97,
+                "delivered_per_s": 6733.8,
+                "e2e_p50_ms": 402.44,
+                "e2e_p99_ms": 1016.62
+              },
+              {
+                "in_flight": 4,
+                "publishes": 100,
+                "subscribers": 200,
+                "delivered": 20000,
+                "seconds": 2.767,
+                "delivered_per_s": 7227.8,
+                "e2e_p50_ms": 234.97,
+                "e2e_p99_ms": 466.73
+              },
+              {
+                "in_flight": 8,
+                "publishes": 100,
+                "subscribers": 200,
+                "delivered": 20000,
+                "seconds": 2.814,
+                "delivered_per_s": 7107.2,
+                "e2e_p50_ms": 1557.74,
+                "e2e_p99_ms": 1945.72
+              },
+              {
+                "in_flight": 16,
+                "publishes": 100,
+                "subscribers": 200,
+                "delivered": 20000,
+                "seconds": 3.024,
+                "delivered_per_s": 6614.0,
+                "e2e_p50_ms": 1708.82,
+                "e2e_p99_ms": 2981.04
+              }
+            ]
+          },
+          "realtime": null,
+          "unexpected_closes": {
+            "graphql": 0,
+            "realtime": null
+          },
+          "server": {
+            "peak_rss_mib": 428.9,
+            "cpu_seconds": 23.6
+          }
+        }
+      ]
+    },
+    "relation_1000_subscribers_10_callers_shared_execution": {
+      "meta": {
+        "date": "2026-12-11T13:37:51+00:00",
+        "commit": "659b3baf",
+        "machine": "Darwin arm64, 10 CPUs",
+        "load_average_before": [
+          5.15,
+          7.23,
+          10.67
+        ],
+        "load_average_after": [
+          5.99,
+          7.02,
+          10.29
+        ],
+        "server": "local Granian, 1 worker, memory broker, SQLite",
+        "args": {
+          "subscribers": 1000,
+          "publishes": 100,
+          "open_concurrency": 200,
+          "runs": 3,
+          "selection": "relation",
+          "callers": 10,
+          "open_loop": true,
+          "max_in_flight": 16,
+          "realtime": false
+        },
+        "send_queue": 4096
+      },
+      "median": {
+        "graphql": {
+          "delivered_per_s": 19280.9,
+          "e2e_p50_ms": 104.0,
+          "e2e_p99_ms": 264.2
+        },
+        "open_loop_ceiling": {
+          "delivered_per_s": 18944.3,
+          "e2e_p50_ms": 196.7,
+          "e2e_p99_ms": 350.6,
+          "in_flight": 2
+        },
+        "unexpected_closes": {
+          "graphql": 0,
+          "realtime": 0
+        },
+        "incomplete_rounds": 0,
+        "server": {
+          "peak_rss_mib": 505.7,
+          "cpu_seconds": 30.1
+        }
+      },
+      "runs": [
+        {
+          "graphql": {
+            "open_seconds": 0.804,
+            "in_flight": 1,
+            "publishes": 100,
+            "subscribers": 1000,
+            "delivered": 100000,
+            "seconds": 5.186,
+            "delivered_per_s": 19280.9,
+            "e2e_p50_ms": 101.81,
+            "e2e_p99_ms": 264.19
+          },
+          "open_loop": {
+            "ceiling": {
+              "in_flight": 1,
+              "publishes": 100,
+              "subscribers": 1000,
+              "delivered": 100000,
+              "seconds": 5.315,
+              "delivered_per_s": 18813.7,
+              "e2e_p50_ms": 106.88,
+              "e2e_p99_ms": 264.31
+            },
+            "steps": [
+              {
+                "in_flight": 1,
+                "publishes": 100,
+                "subscribers": 1000,
+                "delivered": 100000,
+                "seconds": 5.315,
+                "delivered_per_s": 18813.7,
+                "e2e_p50_ms": 106.88,
+                "e2e_p99_ms": 264.31
+              },
+              {
+                "in_flight": 2,
+                "publishes": 100,
+                "subscribers": 1000,
+                "delivered": 100000,
+                "seconds": 5.363,
+                "delivered_per_s": 18647.1,
+                "e2e_p50_ms": 214.42,
+                "e2e_p99_ms": 367.07
+              },
+              {
+                "in_flight": 4,
+                "publishes": 100,
+                "subscribers": 1000,
+                "delivered": 100000,
+                "seconds": 5.567,
+                "delivered_per_s": 17963.9,
+                "e2e_p50_ms": 986.19,
+                "e2e_p99_ms": 1476.1
+              }
+            ]
+          },
+          "realtime": null,
+          "unexpected_closes": {
+            "graphql": 0,
+            "realtime": null
+          },
+          "server": {
+            "peak_rss_mib": 507.8,
+            "cpu_seconds": 30.1
+          }
+        },
+        {
+          "graphql": {
+            "open_seconds": 0.823,
+            "in_flight": 1,
+            "publishes": 100,
+            "subscribers": 1000,
+            "delivered": 100000,
+            "seconds": 5.099,
+            "delivered_per_s": 19612.2,
+            "e2e_p50_ms": 104.78,
+            "e2e_p99_ms": 252.93
+          },
+          "open_loop": {
+            "ceiling": {
+              "in_flight": 2,
+              "publishes": 100,
+              "subscribers": 1000,
+              "delivered": 100000,
+              "seconds": 5.261,
+              "delivered_per_s": 19007.6,
+              "e2e_p50_ms": 196.65,
+              "e2e_p99_ms": 350.56
+            },
+            "steps": [
+              {
+                "in_flight": 1,
+                "publishes": 100,
+                "subscribers": 1000,
+                "delivered": 100000,
+                "seconds": 5.37,
+                "delivered_per_s": 18621.9,
+                "e2e_p50_ms": 108.14,
+                "e2e_p99_ms": 335.93
+              },
+              {
+                "in_flight": 2,
+                "publishes": 100,
+                "subscribers": 1000,
+                "delivered": 100000,
+                "seconds": 5.261,
+                "delivered_per_s": 19007.6,
+                "e2e_p50_ms": 196.65,
+                "e2e_p99_ms": 350.56
+              },
+              {
+                "in_flight": 4,
+                "publishes": 100,
+                "subscribers": 1000,
+                "delivered": 100000,
+                "seconds": 5.457,
+                "delivered_per_s": 18323.7,
+                "e2e_p50_ms": 965.89,
+                "e2e_p99_ms": 1462.82
+              }
+            ]
+          },
+          "realtime": null,
+          "unexpected_closes": {
+            "graphql": 0,
+            "realtime": null
+          },
+          "server": {
+            "peak_rss_mib": 505.7,
+            "cpu_seconds": 29.9
+          }
+        },
+        {
+          "graphql": {
+            "open_seconds": 0.811,
+            "in_flight": 1,
+            "publishes": 100,
+            "subscribers": 1000,
+            "delivered": 100000,
+            "seconds": 5.326,
+            "delivered_per_s": 18775.9,
+            "e2e_p50_ms": 104.01,
+            "e2e_p99_ms": 274.55
+          },
+          "open_loop": {
+            "ceiling": {
+              "in_flight": 2,
+              "publishes": 100,
+              "subscribers": 1000,
+              "delivered": 100000,
+              "seconds": 5.279,
+              "delivered_per_s": 18944.3,
+              "e2e_p50_ms": 207.47,
+              "e2e_p99_ms": 410.73
+            },
+            "steps": [
+              {
+                "in_flight": 1,
+                "publishes": 100,
+                "subscribers": 1000,
+                "delivered": 100000,
+                "seconds": 5.306,
+                "delivered_per_s": 18847.5,
+                "e2e_p50_ms": 104.71,
+                "e2e_p99_ms": 298.33
+              },
+              {
+                "in_flight": 2,
+                "publishes": 100,
+                "subscribers": 1000,
+                "delivered": 100000,
+                "seconds": 5.279,
+                "delivered_per_s": 18944.3,
+                "e2e_p50_ms": 207.47,
+                "e2e_p99_ms": 410.73
+              },
+              {
+                "in_flight": 4,
+                "publishes": 100,
+                "subscribers": 1000,
+                "delivered": 100000,
+                "seconds": 5.645,
+                "delivered_per_s": 17716.1,
+                "e2e_p50_ms": 979.09,
+                "e2e_p99_ms": 1442.3
+              }
+            ]
+          },
+          "realtime": null,
+          "unexpected_closes": {
+            "graphql": 0,
+            "realtime": null
+          },
+          "server": {
+            "peak_rss_mib": 417.5,
+            "cpu_seconds": 30.1
+          }
+        }
+      ]
+    },
+    "relation_1000_subscribers_10_callers_main": {
+      "meta": {
+        "date": "2026-12-11T13:36:32+00:00",
+        "commit": "8310495d",
+        "machine": "Darwin arm64, 10 CPUs",
+        "load_average_before": [
+          5.96,
+          10.12,
+          12.63
+        ],
+        "load_average_after": [
+          5.15,
+          7.23,
+          10.67
+        ],
+        "server": "local Granian, 1 worker, memory broker, SQLite",
+        "args": {
+          "subscribers": 1000,
+          "publishes": 100,
+          "open_concurrency": 200,
+          "runs": 3,
+          "selection": "relation",
+          "callers": 10,
+          "open_loop": true,
+          "max_in_flight": 16,
+          "realtime": false
+        },
+        "send_queue": 4096
+      },
+      "median": {
+        "graphql": {
+          "delivered_per_s": 8315.1,
+          "e2e_p50_ms": 199.6,
+          "e2e_p99_ms": 581.5
+        },
+        "open_loop_ceiling": {
+          "delivered_per_s": 8442.8,
+          "e2e_p50_ms": 4806.3,
+          "e2e_p99_ms": 7884.4,
+          "in_flight": 8
+        },
+        "unexpected_closes": {
+          "graphql": 0,
+          "realtime": 0
+        },
+        "incomplete_rounds": 0,
+        "server": {
+          "peak_rss_mib": 1872.2,
+          "cpu_seconds": 87.7
+        }
+      },
+      "runs": [
+        {
+          "graphql": {
+            "open_seconds": 0.826,
+            "in_flight": 1,
+            "publishes": 100,
+            "subscribers": 1000,
+            "delivered": 100000,
+            "seconds": 12.251,
+            "delivered_per_s": 8162.3,
+            "e2e_p50_ms": 208.14,
+            "e2e_p99_ms": 581.54
+          },
+          "open_loop": {
+            "ceiling": {
+              "in_flight": 8,
+              "publishes": 100,
+              "subscribers": 1000,
+              "delivered": 100000,
+              "seconds": 11.926,
+              "delivered_per_s": 8385.3,
+              "e2e_p50_ms": 4641.45,
+              "e2e_p99_ms": 7967.93
+            },
+            "steps": [
+              {
+                "in_flight": 1,
+                "publishes": 100,
+                "subscribers": 1000,
+                "delivered": 100000,
+                "seconds": 13.075,
+                "delivered_per_s": 7648.0,
+                "e2e_p50_ms": 182.63,
+                "e2e_p99_ms": 909.81
+              },
+              {
+                "in_flight": 2,
+                "publishes": 100,
+                "subscribers": 1000,
+                "delivered": 100000,
+                "seconds": 12.709,
+                "delivered_per_s": 7868.2,
+                "e2e_p50_ms": 355.95,
+                "e2e_p99_ms": 1323.41
+              },
+              {
+                "in_flight": 4,
+                "publishes": 100,
+                "subscribers": 1000,
+                "delivered": 100000,
+                "seconds": 12.194,
+                "delivered_per_s": 8200.7,
+                "e2e_p50_ms": 2419.11,
+                "e2e_p99_ms": 3376.97
+              },
+              {
+                "in_flight": 8,
+                "publishes": 100,
+                "subscribers": 1000,
+                "delivered": 100000,
+                "seconds": 11.926,
+                "delivered_per_s": 8385.3,
+                "e2e_p50_ms": 4641.45,
+                "e2e_p99_ms": 7967.93
+              },
+              {
+                "in_flight": 16,
+                "publishes": 100,
+                "subscribers": 1000,
+                "delivered": 100000,
+                "seconds": 12.844,
+                "delivered_per_s": 7785.7,
+                "e2e_p50_ms": 6187.6,
+                "e2e_p99_ms": 11959.87
+              }
+            ]
+          },
+          "realtime": null,
+          "unexpected_closes": {
+            "graphql": 0,
+            "realtime": null
+          },
+          "server": {
+            "peak_rss_mib": 1770.5,
+            "cpu_seconds": 87.7
+          }
+        },
+        {
+          "graphql": {
+            "open_seconds": 0.823,
+            "in_flight": 1,
+            "publishes": 100,
+            "subscribers": 1000,
+            "delivered": 100000,
+            "seconds": 12.026,
+            "delivered_per_s": 8315.1,
+            "e2e_p50_ms": 190.11,
+            "e2e_p99_ms": 551.05
+          },
+          "open_loop": {
+            "ceiling": {
+              "in_flight": 8,
+              "publishes": 100,
+              "subscribers": 1000,
+              "delivered": 100000,
+              "seconds": 11.802,
+              "delivered_per_s": 8473.2,
+              "e2e_p50_ms": 4993.89,
+              "e2e_p99_ms": 7851.18
+            },
+            "steps": [
+              {
+                "in_flight": 1,
+                "publishes": 100,
+                "subscribers": 1000,
+                "delivered": 100000,
+                "seconds": 13.121,
+                "delivered_per_s": 7621.1,
+                "e2e_p50_ms": 183.72,
+                "e2e_p99_ms": 1054.07
+              },
+              {
+                "in_flight": 2,
+                "publishes": 100,
+                "subscribers": 1000,
+                "delivered": 100000,
+                "seconds": 12.656,
+                "delivered_per_s": 7901.3,
+                "e2e_p50_ms": 361.78,
+                "e2e_p99_ms": 1375.39
+              },
+              {
+                "in_flight": 4,
+                "publishes": 100,
+                "subscribers": 1000,
+                "delivered": 100000,
+                "seconds": 12.296,
+                "delivered_per_s": 8132.6,
+                "e2e_p50_ms": 2597.6,
+                "e2e_p99_ms": 4583.93
+              },
+              {
+                "in_flight": 8,
+                "publishes": 100,
+                "subscribers": 1000,
+                "delivered": 100000,
+                "seconds": 11.802,
+                "delivered_per_s": 8473.2,
+                "e2e_p50_ms": 4993.89,
+                "e2e_p99_ms": 7851.18
+              },
+              {
+                "in_flight": 16,
+                "publishes": 100,
+                "subscribers": 1000,
+                "delivered": 100000,
+                "seconds": 12.311,
+                "delivered_per_s": 8122.6,
+                "e2e_p50_ms": 6242.98,
+                "e2e_p99_ms": 11473.37
+              }
+            ]
+          },
+          "realtime": null,
+          "unexpected_closes": {
+            "graphql": 0,
+            "realtime": null
+          },
+          "server": {
+            "peak_rss_mib": 1915.5,
+            "cpu_seconds": 87.2
+          }
+        },
+        {
+          "graphql": {
+            "open_seconds": 0.809,
+            "in_flight": 1,
+            "publishes": 100,
+            "subscribers": 1000,
+            "delivered": 100000,
+            "seconds": 12.02,
+            "delivered_per_s": 8319.3,
+            "e2e_p50_ms": 199.61,
+            "e2e_p99_ms": 582.37
+          },
+          "open_loop": {
+            "ceiling": {
+              "in_flight": 8,
+              "publishes": 100,
+              "subscribers": 1000,
+              "delivered": 100000,
+              "seconds": 11.844,
+              "delivered_per_s": 8442.8,
+              "e2e_p50_ms": 4806.28,
+              "e2e_p99_ms": 7884.39
+            },
+            "steps": [
+              {
+                "in_flight": 1,
+                "publishes": 100,
+                "subscribers": 1000,
+                "delivered": 100000,
+                "seconds": 13.449,
+                "delivered_per_s": 7435.4,
+                "e2e_p50_ms": 188.66,
+                "e2e_p99_ms": 940.87
+              },
+              {
+                "in_flight": 2,
+                "publishes": 100,
+                "subscribers": 1000,
+                "delivered": 100000,
+                "seconds": 12.694,
+                "delivered_per_s": 7877.6,
+                "e2e_p50_ms": 363.74,
+                "e2e_p99_ms": 1393.22
+              },
+              {
+                "in_flight": 4,
+                "publishes": 100,
+                "subscribers": 1000,
+                "delivered": 100000,
+                "seconds": 12.509,
+                "delivered_per_s": 7994.4,
+                "e2e_p50_ms": 2460.85,
+                "e2e_p99_ms": 3442.59
+              },
+              {
+                "in_flight": 8,
+                "publishes": 100,
+                "subscribers": 1000,
+                "delivered": 100000,
+                "seconds": 11.844,
+                "delivered_per_s": 8442.8,
+                "e2e_p50_ms": 4806.28,
+                "e2e_p99_ms": 7884.39
+              },
+              {
+                "in_flight": 16,
+                "publishes": 100,
+                "subscribers": 1000,
+                "delivered": 100000,
+                "seconds": 12.328,
+                "delivered_per_s": 8111.5,
+                "e2e_p50_ms": 6213.72,
+                "e2e_p99_ms": 11415.74
+              }
+            ]
+          },
+          "realtime": null,
+          "unexpected_closes": {
+            "graphql": 0,
+            "realtime": null
+          },
+          "server": {
+            "peak_rss_mib": 1872.2,
+            "cpu_seconds": 87.7
+          }
+        }
+      ]
+    },
+    "relation_1000_subscribers_100_callers_shared_execution": {
+      "meta": {
+        "date": "2026-12-11T13:45:50+00:00",
+        "commit": "659b3baf",
+        "machine": "Darwin arm64, 10 CPUs",
+        "load_average_before": [
+          5.8,
+          6.18,
+          8.98
+        ],
+        "load_average_after": [
+          5.99,
+          6.0,
+          8.29
+        ],
+        "server": "local Granian, 1 worker, memory broker, SQLite",
+        "args": {
+          "subscribers": 1000,
+          "publishes": 100,
+          "open_concurrency": 200,
+          "runs": 3,
+          "selection": "relation",
+          "callers": 100,
+          "open_loop": true,
+          "max_in_flight": 16,
+          "realtime": false
+        },
+        "send_queue": 4096
+      },
+      "median": {
+        "graphql": {
+          "delivered_per_s": 6857.9,
+          "e2e_p50_ms": 521.5,
+          "e2e_p99_ms": 2512.0
+        },
+        "open_loop_ceiling": {
+          "delivered_per_s": 6435.9,
+          "e2e_p50_ms": 1003.6,
+          "e2e_p99_ms": 3885.8,
+          "in_flight": 2
+        },
+        "unexpected_closes": {
+          "graphql": 0,
+          "realtime": 0
+        },
+        "incomplete_rounds": 0,
+        "server": {
+          "peak_rss_mib": 550.0,
+          "cpu_seconds": 94.1
+        }
+      },
+      "runs": [
+        {
+          "graphql": {
+            "open_seconds": 0.805,
+            "in_flight": 1,
+            "publishes": 100,
+            "subscribers": 1000,
+            "delivered": 100000,
+            "seconds": 14.582,
+            "delivered_per_s": 6857.9,
+            "e2e_p50_ms": 550.63,
+            "e2e_p99_ms": 3478.85
+          },
+          "open_loop": {
+            "ceiling": {
+              "in_flight": 2,
+              "publishes": 100,
+              "subscribers": 1000,
+              "delivered": 100000,
+              "seconds": 15.434,
+              "delivered_per_s": 6479.4,
+              "e2e_p50_ms": 1003.62,
+              "e2e_p99_ms": 3885.78
+            },
+            "steps": [
+              {
+                "in_flight": 1,
+                "publishes": 100,
+                "subscribers": 1000,
+                "delivered": 100000,
+                "seconds": 15.792,
+                "delivered_per_s": 6332.1,
+                "e2e_p50_ms": 540.86,
+                "e2e_p99_ms": 1702.14
+              },
+              {
+                "in_flight": 2,
+                "publishes": 100,
+                "subscribers": 1000,
+                "delivered": 100000,
+                "seconds": 15.434,
+                "delivered_per_s": 6479.4,
+                "e2e_p50_ms": 1003.62,
+                "e2e_p99_ms": 3885.78
+              },
+              {
+                "in_flight": 4,
+                "publishes": 100,
+                "subscribers": 1000,
+                "delivered": 100000,
+                "seconds": 17.006,
+                "delivered_per_s": 5880.4,
+                "e2e_p50_ms": 4995.27,
+                "e2e_p99_ms": 6550.19
+              }
+            ]
+          },
+          "realtime": null,
+          "unexpected_closes": {
+            "graphql": 0,
+            "realtime": null
+          },
+          "server": {
+            "peak_rss_mib": 550.0,
+            "cpu_seconds": 94.1
+          }
+        },
+        {
+          "graphql": {
+            "open_seconds": 0.825,
+            "in_flight": 1,
+            "publishes": 100,
+            "subscribers": 1000,
+            "delivered": 100000,
+            "seconds": 14.536,
+            "delivered_per_s": 6879.3,
+            "e2e_p50_ms": 521.55,
+            "e2e_p99_ms": 2511.96
+          },
+          "open_loop": {
+            "ceiling": {
+              "in_flight": 2,
+              "publishes": 100,
+              "subscribers": 1000,
+              "delivered": 100000,
+              "seconds": 15.538,
+              "delivered_per_s": 6435.9,
+              "e2e_p50_ms": 1064.96,
+              "e2e_p99_ms": 4822.73
+            },
+            "steps": [
+              {
+                "in_flight": 1,
+                "publishes": 100,
+                "subscribers": 1000,
+                "delivered": 100000,
+                "seconds": 15.629,
+                "delivered_per_s": 6398.3,
+                "e2e_p50_ms": 472.65,
+                "e2e_p99_ms": 1119.38
+              },
+              {
+                "in_flight": 2,
+                "publishes": 100,
+                "subscribers": 1000,
+                "delivered": 100000,
+                "seconds": 15.538,
+                "delivered_per_s": 6435.9,
+                "e2e_p50_ms": 1064.96,
+                "e2e_p99_ms": 4822.73
+              },
+              {
+                "in_flight": 4,
+                "publishes": 100,
+                "subscribers": 1000,
+                "delivered": 100000,
+                "seconds": 16.489,
+                "delivered_per_s": 6064.7,
+                "e2e_p50_ms": 5378.72,
+                "e2e_p99_ms": 7431.54
+              }
+            ]
+          },
+          "realtime": null,
+          "unexpected_closes": {
+            "graphql": 0,
+            "realtime": null
+          },
+          "server": {
+            "peak_rss_mib": 532.5,
+            "cpu_seconds": 93.7
+          }
+        },
+        {
+          "graphql": {
+            "open_seconds": 0.81,
+            "in_flight": 1,
+            "publishes": 100,
+            "subscribers": 1000,
+            "delivered": 100000,
+            "seconds": 14.651,
+            "delivered_per_s": 6825.4,
+            "e2e_p50_ms": 454.4,
+            "e2e_p99_ms": 1337.88
+          },
+          "open_loop": {
+            "ceiling": {
+              "in_flight": 1,
+              "publishes": 100,
+              "subscribers": 1000,
+              "delivered": 100000,
+              "seconds": 15.822,
+              "delivered_per_s": 6320.5,
+              "e2e_p50_ms": 534.29,
+              "e2e_p99_ms": 1311.57
+            },
+            "steps": [
+              {
+                "in_flight": 1,
+                "publishes": 100,
+                "subscribers": 1000,
+                "delivered": 100000,
+                "seconds": 15.822,
+                "delivered_per_s": 6320.5,
+                "e2e_p50_ms": 534.29,
+                "e2e_p99_ms": 1311.57
+              },
+              {
+                "in_flight": 2,
+                "publishes": 100,
+                "subscribers": 1000,
+                "delivered": 100000,
+                "seconds": 15.957,
+                "delivered_per_s": 6266.8,
+                "e2e_p50_ms": 935.76,
+                "e2e_p99_ms": 2664.3
+              },
+              {
+                "in_flight": 4,
+                "publishes": 100,
+                "subscribers": 1000,
+                "delivered": 100000,
+                "seconds": 16.101,
+                "delivered_per_s": 6210.6,
+                "e2e_p50_ms": 5116.51,
+                "e2e_p99_ms": 6455.77
+              }
+            ]
+          },
+          "realtime": null,
+          "unexpected_closes": {
+            "graphql": 0,
+            "realtime": null
+          },
+          "server": {
+            "peak_rss_mib": 552.7,
+            "cpu_seconds": 94.2
+          }
+        }
+      ]
+    },
+    "relation_1000_subscribers_100_callers_main": {
+      "meta": {
+        "date": "2026-12-11T13:42:26+00:00",
+        "commit": "8310495d",
+        "machine": "Darwin arm64, 10 CPUs",
+        "load_average_before": [
+          5.99,
+          7.02,
+          10.29
+        ],
+        "load_average_after": [
+          5.8,
+          6.18,
+          8.98
+        ],
+        "server": "local Granian, 1 worker, memory broker, SQLite",
+        "args": {
+          "subscribers": 1000,
+          "publishes": 100,
+          "open_concurrency": 200,
+          "runs": 3,
+          "selection": "relation",
+          "callers": 100,
+          "open_loop": true,
+          "max_in_flight": 16,
+          "realtime": false
+        },
+        "send_queue": 4096
+      },
+      "median": {
+        "graphql": {
+          "delivered_per_s": 4899.0,
+          "e2e_p50_ms": 601.4,
+          "e2e_p99_ms": 1191.8
+        },
+        "open_loop_ceiling": {
+          "delivered_per_s": 4855.6,
+          "e2e_p50_ms": 5133.8,
+          "e2e_p99_ms": 7456.4,
+          "in_flight": 4
+        },
+        "unexpected_closes": {
+          "graphql": 0,
+          "realtime": 0
+        },
+        "incomplete_rounds": 0,
+        "server": {
+          "peak_rss_mib": 1305.0,
+          "cpu_seconds": 115.6
+        }
+      },
+      "runs": [
+        {
+          "graphql": {
+            "open_seconds": 0.836,
+            "in_flight": 1,
+            "publishes": 100,
+            "subscribers": 1000,
+            "delivered": 100000,
+            "seconds": 20.412,
+            "delivered_per_s": 4899.0,
+            "e2e_p50_ms": 582.98,
+            "e2e_p99_ms": 1160.44
+          },
+          "open_loop": {
+            "ceiling": {
+              "in_flight": 4,
+              "publishes": 100,
+              "subscribers": 1000,
+              "delivered": 100000,
+              "seconds": 20.313,
+              "delivered_per_s": 4923.0,
+              "e2e_p50_ms": 5133.76,
+              "e2e_p99_ms": 7456.41
+            },
+            "steps": [
+              {
+                "in_flight": 1,
+                "publishes": 100,
+                "subscribers": 1000,
+                "delivered": 100000,
+                "seconds": 20.96,
+                "delivered_per_s": 4770.9,
+                "e2e_p50_ms": 594.99,
+                "e2e_p99_ms": 2089.06
+              },
+              {
+                "in_flight": 2,
+                "publishes": 100,
+                "subscribers": 1000,
+                "delivered": 100000,
+                "seconds": 20.624,
+                "delivered_per_s": 4848.8,
+                "e2e_p50_ms": 1384.54,
+                "e2e_p99_ms": 2536.68
+              },
+              {
+                "in_flight": 4,
+                "publishes": 100,
+                "subscribers": 1000,
+                "delivered": 100000,
+                "seconds": 20.313,
+                "delivered_per_s": 4923.0,
+                "e2e_p50_ms": 5133.76,
+                "e2e_p99_ms": 7456.41
+              }
+            ]
+          },
+          "realtime": null,
+          "unexpected_closes": {
+            "graphql": 0,
+            "realtime": null
+          },
+          "server": {
+            "peak_rss_mib": 1207.0,
+            "cpu_seconds": 114.5
+          }
+        },
+        {
+          "graphql": {
+            "open_seconds": 0.812,
+            "in_flight": 1,
+            "publishes": 100,
+            "subscribers": 1000,
+            "delivered": 100000,
+            "seconds": 20.568,
+            "delivered_per_s": 4861.8,
+            "e2e_p50_ms": 607.9,
+            "e2e_p99_ms": 1191.76
+          },
+          "open_loop": {
+            "ceiling": {
+              "in_flight": 2,
+              "publishes": 100,
+              "subscribers": 1000,
+              "delivered": 100000,
+              "seconds": 20.595,
+              "delivered_per_s": 4855.6,
+              "e2e_p50_ms": 1128.41,
+              "e2e_p99_ms": 3918.39
+            },
+            "steps": [
+              {
+                "in_flight": 1,
+                "publishes": 100,
+                "subscribers": 1000,
+                "delivered": 100000,
+                "seconds": 20.871,
+                "delivered_per_s": 4791.3,
+                "e2e_p50_ms": 589.46,
+                "e2e_p99_ms": 2099.98
+              },
+              {
+                "in_flight": 2,
+                "publishes": 100,
+                "subscribers": 1000,
+                "delivered": 100000,
+                "seconds": 20.595,
+                "delivered_per_s": 4855.6,
+                "e2e_p50_ms": 1128.41,
+                "e2e_p99_ms": 3918.39
+              },
+              {
+                "in_flight": 4,
+                "publishes": 100,
+                "subscribers": 1000,
+                "delivered": 100000,
+                "seconds": 21.787,
+                "delivered_per_s": 4589.9,
+                "e2e_p50_ms": 5475.07,
+                "e2e_p99_ms": 9698.61
+              }
+            ]
+          },
+          "realtime": null,
+          "unexpected_closes": {
+            "graphql": 0,
+            "realtime": null
+          },
+          "server": {
+            "peak_rss_mib": 1306.1,
+            "cpu_seconds": 115.9
+          }
+        },
+        {
+          "graphql": {
+            "open_seconds": 0.801,
+            "in_flight": 1,
+            "publishes": 100,
+            "subscribers": 1000,
+            "delivered": 100000,
+            "seconds": 20.285,
+            "delivered_per_s": 4929.8,
+            "e2e_p50_ms": 601.42,
+            "e2e_p99_ms": 1665.79
+          },
+          "open_loop": {
+            "ceiling": {
+              "in_flight": 4,
+              "publishes": 100,
+              "subscribers": 1000,
+              "delivered": 100000,
+              "seconds": 20.599,
+              "delivered_per_s": 4854.5,
+              "e2e_p50_ms": 6210.23,
+              "e2e_p99_ms": 8497.98
+            },
+            "steps": [
+              {
+                "in_flight": 1,
+                "publishes": 100,
+                "subscribers": 1000,
+                "delivered": 100000,
+                "seconds": 20.862,
+                "delivered_per_s": 4793.5,
+                "e2e_p50_ms": 563.62,
+                "e2e_p99_ms": 2124.47
+              },
+              {
+                "in_flight": 2,
+                "publishes": 100,
+                "subscribers": 1000,
+                "delivered": 100000,
+                "seconds": 21.704,
+                "delivered_per_s": 4607.4,
+                "e2e_p50_ms": 954.48,
+                "e2e_p99_ms": 3357.88
+              },
+              {
+                "in_flight": 4,
+                "publishes": 100,
+                "subscribers": 1000,
+                "delivered": 100000,
+                "seconds": 20.599,
+                "delivered_per_s": 4854.5,
+                "e2e_p50_ms": 6210.23,
+                "e2e_p99_ms": 8497.98
+              }
+            ]
+          },
+          "realtime": null,
+          "unexpected_closes": {
+            "graphql": 0,
+            "realtime": null
+          },
+          "server": {
+            "peak_rss_mib": 1305.0,
+            "cpu_seconds": 115.6
+          }
+        }
+      ]
+    },
+    "relation_1000_subscribers_1000_callers_shared_execution": {
+      "meta": {
+        "date": "2026-12-11T14:31:19+00:00",
+        "commit": "659b3baf",
+        "machine": "Darwin arm64, 10 CPUs",
+        "load_average_before": [
+          5.54,
+          5.69,
+          6.19
+        ],
+        "load_average_after": [
+          6.45,
+          5.94,
+          5.95
+        ],
+        "server": "local Granian, 1 worker, memory broker, SQLite",
+        "args": {
+          "subscribers": 1000,
+          "publishes": 100,
+          "open_concurrency": 200,
+          "runs": 3,
+          "selection": "relation",
+          "callers": 1000,
+          "open_loop": true,
+          "max_in_flight": 16,
+          "realtime": false
+        },
+        "send_queue": 4096
+      },
+      "median": {
+        "graphql": {
+          "delivered_per_s": 892.7,
+          "e2e_p50_ms": 57472.9,
+          "e2e_p99_ms": 110512.7
+        },
+        "open_loop_ceiling": {
+          "delivered_per_s": 906.1,
+          "e2e_p50_ms": 55153.4,
+          "e2e_p99_ms": 109048.5,
+          "in_flight": 1
+        },
+        "unexpected_closes": {
+          "graphql": 0,
+          "realtime": 0
+        },
+        "incomplete_rounds": 1,
+        "server": {
+          "peak_rss_mib": 1304.0,
+          "cpu_seconds": 651.4
+        }
+      },
+      "runs": [
+        {
+          "graphql": {
+            "open_seconds": 0.799,
+            "in_flight": 1,
+            "publishes": 100,
+            "subscribers": 1000,
+            "delivered": 100000,
+            "seconds": 112.676,
+            "delivered_per_s": 887.5,
+            "e2e_p50_ms": 58063.23,
+            "e2e_p99_ms": 111107.93
+          },
+          "open_loop": {
+            "ceiling": {
+              "in_flight": 2,
+              "publishes": 100,
+              "subscribers": 1000,
+              "delivered": 100000,
+              "seconds": 110.368,
+              "delivered_per_s": 906.1,
+              "e2e_p50_ms": 56762.22,
+              "e2e_p99_ms": 109507.41
+            },
+            "steps": [
+              {
+                "in_flight": 1,
+                "publishes": 100,
+                "subscribers": 1000,
+                "delivered": 100000,
+                "seconds": 110.622,
+                "delivered_per_s": 904.0,
+                "e2e_p50_ms": 55824.31,
+                "e2e_p99_ms": 109074.07
+              },
+              {
+                "in_flight": 2,
+                "publishes": 100,
+                "subscribers": 1000,
+                "delivered": 100000,
+                "seconds": 110.368,
+                "delivered_per_s": 906.1,
+                "e2e_p50_ms": 56762.22,
+                "e2e_p99_ms": 109507.41
+              },
+              {
+                "in_flight": 4,
+                "publishes": 100,
+                "subscribers": 1000,
+                "delivered": 93094,
+                "seconds": 120.734,
+                "delivered_per_s": 771.1,
+                "e2e_p50_ms": 55004.33,
+                "e2e_p99_ms": 120063.35,
+                "incomplete": true
+              }
+            ]
+          },
+          "realtime": null,
+          "unexpected_closes": {
+            "graphql": 0,
+            "realtime": null
+          },
+          "server": {
+            "peak_rss_mib": 1304.0,
+            "cpu_seconds": 652.1
+          }
+        },
+        {
+          "graphql": {
+            "open_seconds": 0.815,
+            "in_flight": 1,
+            "publishes": 100,
+            "subscribers": 1000,
+            "delivered": 100000,
+            "seconds": 111.206,
+            "delivered_per_s": 899.2,
+            "e2e_p50_ms": 57201.61,
+            "e2e_p99_ms": 109600.86
+          },
+          "open_loop": {
+            "ceiling": {
+              "in_flight": 1,
+              "publishes": 100,
+              "subscribers": 1000,
+              "delivered": 100000,
+              "seconds": 108.938,
+              "delivered_per_s": 917.9,
+              "e2e_p50_ms": 53985.19,
+              "e2e_p99_ms": 107445.03
+            },
+            "steps": [
+              {
+                "in_flight": 1,
+                "publishes": 100,
+                "subscribers": 1000,
+                "delivered": 100000,
+                "seconds": 108.938,
+                "delivered_per_s": 917.9,
+                "e2e_p50_ms": 53985.19,
+                "e2e_p99_ms": 107445.03
+              },
+              {
+                "in_flight": 2,
+                "publishes": 100,
+                "subscribers": 1000,
+                "delivered": 100000,
+                "seconds": 109.566,
+                "delivered_per_s": 912.7,
+                "e2e_p50_ms": 56441.75,
+                "e2e_p99_ms": 108630.73
+              },
+              {
+                "in_flight": 4,
+                "publishes": 100,
+                "subscribers": 1000,
+                "delivered": 100000,
+                "seconds": 110.516,
+                "delivered_per_s": 904.8,
+                "e2e_p50_ms": 55513.55,
+                "e2e_p99_ms": 109920.38
+              }
+            ]
+          },
+          "realtime": null,
+          "unexpected_closes": {
+            "graphql": 0,
+            "realtime": null
+          },
+          "server": {
+            "peak_rss_mib": 1315.7,
+            "cpu_seconds": 646.8
+          }
+        },
+        {
+          "graphql": {
+            "open_seconds": 0.799,
+            "in_flight": 1,
+            "publishes": 100,
+            "subscribers": 1000,
+            "delivered": 100000,
+            "seconds": 112.02,
+            "delivered_per_s": 892.7,
+            "e2e_p50_ms": 57472.92,
+            "e2e_p99_ms": 110512.68
+          },
+          "open_loop": {
+            "ceiling": {
+              "in_flight": 1,
+              "publishes": 100,
+              "subscribers": 1000,
+              "delivered": 100000,
+              "seconds": 110.631,
+              "delivered_per_s": 903.9,
+              "e2e_p50_ms": 55153.43,
+              "e2e_p99_ms": 109048.47
+            },
+            "steps": [
+              {
+                "in_flight": 1,
+                "publishes": 100,
+                "subscribers": 1000,
+                "delivered": 100000,
+                "seconds": 110.631,
+                "delivered_per_s": 903.9,
+                "e2e_p50_ms": 55153.43,
+                "e2e_p99_ms": 109048.47
+              },
+              {
+                "in_flight": 2,
+                "publishes": 100,
+                "subscribers": 1000,
+                "delivered": 100000,
+                "seconds": 111.422,
+                "delivered_per_s": 897.5,
+                "e2e_p50_ms": 55301.6,
+                "e2e_p99_ms": 110318.03
+              },
+              {
+                "in_flight": 4,
+                "publishes": 100,
+                "subscribers": 1000,
+                "delivered": 100000,
+                "seconds": 110.949,
+                "delivered_per_s": 901.3,
+                "e2e_p50_ms": 55590.01,
+                "e2e_p99_ms": 110947.14
+              }
+            ]
+          },
+          "realtime": null,
+          "unexpected_closes": {
+            "graphql": 0,
+            "realtime": null
+          },
+          "server": {
+            "peak_rss_mib": 1237.1,
+            "cpu_seconds": 651.4
+          }
+        }
+      ]
+    },
+    "relation_1000_subscribers_1000_callers_main": {
+      "meta": {
+        "date": "2026-12-11T14:08:22+00:00",
+        "commit": "8310495d",
+        "machine": "Darwin arm64, 10 CPUs",
+        "load_average_before": [
+          5.99,
+          6.0,
+          8.29
+        ],
+        "load_average_after": [
+          5.54,
+          5.69,
+          6.19
+        ],
+        "server": "local Granian, 1 worker, memory broker, SQLite",
+        "args": {
+          "subscribers": 1000,
+          "publishes": 100,
+          "open_concurrency": 200,
+          "runs": 3,
+          "selection": "relation",
+          "callers": 1000,
+          "open_loop": true,
+          "max_in_flight": 16,
+          "realtime": false
+        },
+        "send_queue": 4096
+      },
+      "median": {
+        "graphql": {
+          "delivered_per_s": 910.4,
+          "e2e_p50_ms": 56552.8,
+          "e2e_p99_ms": 108337.5
+        },
+        "open_loop_ceiling": {
+          "delivered_per_s": 927.4,
+          "e2e_p50_ms": 54385.0,
+          "e2e_p99_ms": 106315.9,
+          "in_flight": 1
+        },
+        "unexpected_closes": {
+          "graphql": 0,
+          "realtime": 0
+        },
+        "incomplete_rounds": 0,
+        "server": {
+          "peak_rss_mib": 1244.3,
+          "cpu_seconds": 644.4
+        }
+      },
+      "runs": [
+        {
+          "graphql": {
+            "open_seconds": 0.815,
+            "in_flight": 1,
+            "publishes": 100,
+            "subscribers": 1000,
+            "delivered": 100000,
+            "seconds": 111.59,
+            "delivered_per_s": 896.1,
+            "e2e_p50_ms": 57320.84,
+            "e2e_p99_ms": 110137.28
+          },
+          "open_loop": {
+            "ceiling": {
+              "in_flight": 1,
+              "publishes": 100,
+              "subscribers": 1000,
+              "delivered": 100000,
+              "seconds": 107.795,
+              "delivered_per_s": 927.7,
+              "e2e_p50_ms": 54354.22,
+              "e2e_p99_ms": 106315.94
+            },
+            "steps": [
+              {
+                "in_flight": 1,
+                "publishes": 100,
+                "subscribers": 1000,
+                "delivered": 100000,
+                "seconds": 107.795,
+                "delivered_per_s": 927.7,
+                "e2e_p50_ms": 54354.22,
+                "e2e_p99_ms": 106315.94
+              },
+              {
+                "in_flight": 2,
+                "publishes": 100,
+                "subscribers": 1000,
+                "delivered": 100000,
+                "seconds": 109.073,
+                "delivered_per_s": 916.8,
+                "e2e_p50_ms": 54902.82,
+                "e2e_p99_ms": 106744.9
+              },
+              {
+                "in_flight": 4,
+                "publishes": 100,
+                "subscribers": 1000,
+                "delivered": 100000,
+                "seconds": 110.35,
+                "delivered_per_s": 906.2,
+                "e2e_p50_ms": 57823.79,
+                "e2e_p99_ms": 107169.85
+              }
+            ]
+          },
+          "realtime": null,
+          "unexpected_closes": {
+            "graphql": 0,
+            "realtime": null
+          },
+          "server": {
+            "peak_rss_mib": 1244.3,
+            "cpu_seconds": 645.3
+          }
+        },
+        {
+          "graphql": {
+            "open_seconds": 0.815,
+            "in_flight": 1,
+            "publishes": 100,
+            "subscribers": 1000,
+            "delivered": 100000,
+            "seconds": 109.842,
+            "delivered_per_s": 910.4,
+            "e2e_p50_ms": 56321.78,
+            "e2e_p99_ms": 108337.54
+          },
+          "open_loop": {
+            "ceiling": {
+              "in_flight": 1,
+              "publishes": 100,
+              "subscribers": 1000,
+              "delivered": 100000,
+              "seconds": 107.832,
+              "delivered_per_s": 927.4,
+              "e2e_p50_ms": 54475.59,
+              "e2e_p99_ms": 106267.28
+            },
+            "steps": [
+              {
+                "in_flight": 1,
+                "publishes": 100,
+                "subscribers": 1000,
+                "delivered": 100000,
+                "seconds": 107.832,
+                "delivered_per_s": 927.4,
+                "e2e_p50_ms": 54475.59,
+                "e2e_p99_ms": 106267.28
+              },
+              {
+                "in_flight": 2,
+                "publishes": 100,
+                "subscribers": 1000,
+                "delivered": 100000,
+                "seconds": 109.362,
+                "delivered_per_s": 914.4,
+                "e2e_p50_ms": 56281.17,
+                "e2e_p99_ms": 108395.61
+              },
+              {
+                "in_flight": 4,
+                "publishes": 100,
+                "subscribers": 1000,
+                "delivered": 100000,
+                "seconds": 109.69,
+                "delivered_per_s": 911.7,
+                "e2e_p50_ms": 54741.98,
+                "e2e_p99_ms": 109063.82
+              }
+            ]
+          },
+          "realtime": null,
+          "unexpected_closes": {
+            "graphql": 0,
+            "realtime": null
+          },
+          "server": {
+            "peak_rss_mib": 1197.9,
+            "cpu_seconds": 641.6
+          }
+        },
+        {
+          "graphql": {
+            "open_seconds": 0.823,
+            "in_flight": 1,
+            "publishes": 100,
+            "subscribers": 1000,
+            "delivered": 100000,
+            "seconds": 109.635,
+            "delivered_per_s": 912.1,
+            "e2e_p50_ms": 56552.75,
+            "e2e_p99_ms": 108076.68
+          },
+          "open_loop": {
+            "ceiling": {
+              "in_flight": 1,
+              "publishes": 100,
+              "subscribers": 1000,
+              "delivered": 100000,
+              "seconds": 108.882,
+              "delivered_per_s": 918.4,
+              "e2e_p50_ms": 54385.01,
+              "e2e_p99_ms": 106622.87
+            },
+            "steps": [
+              {
+                "in_flight": 1,
+                "publishes": 100,
+                "subscribers": 1000,
+                "delivered": 100000,
+                "seconds": 108.882,
+                "delivered_per_s": 918.4,
+                "e2e_p50_ms": 54385.01,
+                "e2e_p99_ms": 106622.87
+              },
+              {
+                "in_flight": 2,
+                "publishes": 100,
+                "subscribers": 1000,
+                "delivered": 100000,
+                "seconds": 109.971,
+                "delivered_per_s": 909.3,
+                "e2e_p50_ms": 56837.32,
+                "e2e_p99_ms": 109134.52
+              },
+              {
+                "in_flight": 4,
+                "publishes": 100,
+                "subscribers": 1000,
+                "delivered": 100000,
+                "seconds": 110.605,
+                "delivered_per_s": 904.1,
+                "e2e_p50_ms": 55272.32,
+                "e2e_p99_ms": 109850.68
+              }
+            ]
+          },
+          "realtime": null,
+          "unexpected_closes": {
+            "graphql": 0,
+            "realtime": null
+          },
+          "server": {
+            "peak_rss_mib": 1283.0,
+            "cpu_seconds": 644.4
           }
         }
       ]

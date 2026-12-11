@@ -1,5 +1,6 @@
 """The generated GraphQL door (tests/apps/minishop.py served at /graphql)."""
 
+import asyncio
 import logging
 import os
 import sys
@@ -13,7 +14,7 @@ import httpx
 import pytest
 from pydantic import SecretStr
 from sqlalchemy import event, update
-from sqlalchemy.ext.asyncio import AsyncEngine
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from bast import Action, Bast, Context, Settings, policy, run_action, scope
 from bast.database import engine as bast_db
@@ -1089,6 +1090,52 @@ async def test_relation_batch_takes_a_connection_turn(
     assert held == [True]  # one batch for both orders, read inside a turn
 
 
+@contextmanager
+def held_until_overlap(
+    engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch, wanted: int, timeout: float = 5.0
+) -> Generator[None]:
+    """17tnw2bq75d: hold each count query's connection until `wanted` connections are checked out at once.
+
+    A root field holds its connection only while its query runs, a sliver of its turn, so whether the
+    turns' connections overlap is up to the event loop (a stall on a slow runner left the peak short of the
+    limit). Holding them makes the overlap certain whenever the limit allows it; if `wanted` is never
+    reached, the first wait gives up after `timeout` and the rest pass straight through, so a limit that is
+    too tight shows as a short peak instead of a hang. Only `count(` statements wait: the caller lookup runs
+    alone, under the request's resolve lock, so it must not."""
+    pool = engine.sync_engine.pool
+    now = [0]
+    overlapped = asyncio.Event()
+
+    def on_checkout(*_: Any) -> None:
+        now[0] += 1
+        if now[0] >= wanted:
+            overlapped.set()
+
+    def on_checkin(*_: Any) -> None:
+        now[0] -= 1
+
+    real_execute = AsyncSession.execute
+
+    async def execute(self: AsyncSession, statement: Any, *args: Any, **kwargs: Any) -> Any:
+        result = await real_execute(self, statement, *args, **kwargs)
+        if "count(" in str(statement).lower():
+            try:
+                await asyncio.wait_for(overlapped.wait(), timeout)
+            except TimeoutError:
+                overlapped.set()  # give up once; the peak then tells the limit was not reached
+        return result
+
+    monkeypatch.setattr(AsyncSession, "execute", execute)
+    event.listen(pool, "checkout", on_checkout)
+    event.listen(pool, "checkin", on_checkin)
+    try:
+        yield
+    finally:
+        event.remove(pool, "checkout", on_checkout)
+        event.remove(pool, "checkin", on_checkin)
+        monkeypatch.setattr(AsyncSession, "execute", real_execute)
+
+
 @pytest.mark.parametrize("limit", [2, 3])
 async def test_connection_limit_follows_the_setting(
     app: Bast, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, limit: int
@@ -1098,11 +1145,38 @@ async def test_connection_limit_follows_the_setting(
     org, auth = await make_member("owner@shop.io")
     await make_order(org)
     query = "{ " + " ".join(f"c{i}: countOrders" for i in range(20)) + " }"
-    with peak_connections(app.database.engine) as peak:
+    with held_until_overlap(app.database.engine, monkeypatch, limit), peak_connections(app.database.engine) as peak:
         body = await gql(client, query, auth)
     assert body.get("errors") is None, body
     assert len(body["data"]) == 20
     assert peak == [limit]  # the limit is reached and never passed
+
+
+async def test_connection_limit_is_reached_however_the_fields_interleave(
+    app: Bast, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """17tnw2bq75d: holding a turn is not holding a connection. Here each root field in a turn starts its
+    action a little after the last, so one field's query can end before the next one's begins (what a
+    slow runner did by chance, `[2] == [3]`). The measurement must still see the limit reached."""
+    limit = 3
+    monkeypatch.setattr(app.settings, "graphql_max_connections", limit)
+    org, auth = await make_member("owner@shop.io")
+    await make_order(org)
+    started = [0]
+    real_run_served = graphql_door.run_served
+
+    async def staggered(*args: Any, **kwargs: Any) -> Any:
+        turn = started[0]
+        started[0] += 1
+        await asyncio.sleep(0.05 * (turn % limit))
+        return await real_run_served(*args, **kwargs)
+
+    monkeypatch.setattr(graphql_door, "run_served", staggered)
+    query = "{ " + " ".join(f"c{i}: countOrders" for i in range(6)) + " }"
+    with held_until_overlap(app.database.engine, monkeypatch, limit), peak_connections(app.database.engine) as peak:
+        body = await gql(client, query, auth)
+    assert body.get("errors") is None, body
+    assert peak == [limit]
 
 
 async def test_refused_root_field_releases_its_connection_slot(app: Bast, client: httpx.AsyncClient) -> None:

@@ -93,7 +93,7 @@ nothing is written. See [`worker`](../cli/commands.md#worker) and
 | Variable | Type | Default | Used by | Description |
 |---|---|---|---|---|
 | `QUEUE_DRIVER` | `redis` or `memory` | `redis` | `jobs` | Where work is queued. `memory` is one process, for tests and scripts |
-| `REDIS_URL` | secret text | none | `jobs`, `rate_limits`, `cache`, `views` | The Redis (or Valkey) server. Required with `QUEUE_DRIVER=redis`; also used by `rate_limits`, `cache` and `views` (`SESSION_STORE=redis`). With `rate_limits`, a single Redis or Valkey server, not Cluster |
+| `REDIS_URL` | secret text | none | `jobs`, `rate_limits`, `realtime`, `cache`, `views` | The Redis (or Valkey) server. Required with `QUEUE_DRIVER=redis`; also used by `rate_limits`, `realtime`, `cache` and `views` (`SESSION_STORE=redis`). With `rate_limits`, a single Redis or Valkey server, not Cluster |
 | `JOB_STATUS_RETENTION` | integer (seconds) | `604800` | `jobs` | How long a finished job's status is kept (seven days) |
 | `JOB_VISIBILITY_MARGIN` | integer, at least 10 | `30` | `jobs` | Seconds added to a job's time limit before an unsettled job is delivered again |
 | `JOB_PAYLOAD_MAX_BYTES` | integer, at least 1024 | `1048576` | `jobs` | The largest a job's inputs may be, as compact UTF-8 JSON (1 MiB). Larger is a `ConfigurationError` at `dispatch` and `queue_as`, and nothing is queued. A job's own `payload_max_bytes` replaces it ([the size cap](../features/jobs.md#the-size-cap-on-inputs)) |
@@ -126,6 +126,26 @@ nothing is written. See [`worker`](../cli/commands.md#worker) and
 | `REDIS_URL` | secret text | none | `jobs`, `rate_limits`, `cache` | The Redis (or Valkey) server. Shared with `jobs` and `cache`. Required with `RATE_LIMIT_STORE=redis`. A single Redis or Valkey server, not Cluster |
 
 See [Rate limiting](../features/rate-limiting.md). `TRUSTED_PROXIES`, under Core and security, sets which proxies are believed.
+
+## Realtime
+
+| Variable | Type | Default | Used by | Description |
+|---|---|---|---|---|
+| `REALTIME_BROKER` | `redis` or `memory` | `redis` | `realtime` | How pushes are fanned out. `redis` reaches every process (needs `REDIS_URL`). `memory` reaches only the process that published: for tests, development and one process |
+| `REALTIME_REDIS_CHANNEL` | text | `bast:realtime` | `realtime` | The Redis pub/sub channel. Apps sharing one Redis need different ones |
+| `REALTIME_AUTH_TIMEOUT` | seconds | `5` | `realtime` | How long a new connection has to send its `auth` message; then closed `4408` |
+| `REALTIME_IDLE_TIMEOUT` | seconds | `60` | `realtime` | How long a connection may send nothing (a `ping` counts); then closed `4408` |
+| `REALTIME_MAX_MESSAGE_BYTES` | integer | `65536` | `realtime` | The largest message a client may send; larger closes the connection `1009` |
+| `REALTIME_MAX_CONNECTIONS_PER_USER` | integer | `10` | `realtime` | Open connections one caller may hold, per process; anonymous ones count per client address. More closes `4429` |
+| `REALTIME_MAX_PENDING_PER_ADDRESS` | integer | `10` | `realtime` | Connections one client address (an IPv6 one by its /64) may hold before sending `auth`; more are refused at the handshake (429) |
+| `REALTIME_MAX_PENDING` | integer | `1000` | `realtime` | Connections one process holds before they send `auth`, from every address together; more are refused at the handshake (429) |
+| `REALTIME_MAX_SUBSCRIPTIONS` | integer | `100` | `realtime` | Channels one connection may hold at once |
+| `REALTIME_SEND_QUEUE` | integer | `256` | `realtime` | Messages waiting to be written to one connection; a client too slow to keep below it is closed `1013` |
+| `REALTIME_RECHECK_INTERVAL` | seconds | `30` | `realtime` | How often a connection's credential and membership are checked again |
+| `REDIS_URL` | secret text | none | `jobs`, `rate_limits`, `realtime` | Shared with `jobs` and `rate_limits`. Required with `REALTIME_BROKER=redis`. A single Redis or Valkey server, not Cluster |
+
+See [Realtime](../features/realtime.md). The origin check reads `APP_URL` and `CORS_ALLOWED_ORIGINS`;
+`TRUSTED_PROXIES` sets the address anonymous connections are counted by.
 
 ## Cache
 
@@ -212,6 +232,7 @@ See [Pages and templates](../features/views.md) and [Cookie sign-in](../features
 | `audit` | Nothing of its own (needs `database`) |
 | `jobs` | `REDIS_URL`, unless `QUEUE_DRIVER=memory`. `APP_KEY` for signing envelopes: without it (or if shorter than 32 bytes) envelopes are unsigned |
 | `mail` | `MAIL_MAILER` and what that mailer needs. With `jobs`, also `APP_KEY` and the `cryptography` package |
+| `realtime` | `REDIS_URL`, unless `REALTIME_BROKER=memory` (which fans out within one process only). `APP_URL` and `CORS_ALLOWED_ORIGINS` for browsers on other origins |
 | `rate_limits` | `REDIS_URL`, unless `RATE_LIMIT_STORE=memory`. `TRUSTED_PROXIES` when behind a proxy |
 | `cache` | `REDIS_URL`, unless `CACHE_STORE=memory`. `APP_KEY` (at least 32 bytes), so the keys' digests of an action's inputs are keyed |
 | `storage` | For a local disk, `APP_KEY` of at least 32 bytes (its links are signed with a key derived from it) |

@@ -229,11 +229,23 @@ async def test_store_down_fails_open_through_rest(serve: Served, store_down: Non
 # --- the Redis store, wired by the feature ------------------------------------------------------------
 
 
-async def test_login_brute_force_by_email_in_redis(serve: Served, redis_url: str) -> None:
+async def test_login_brute_force_by_email_in_redis(
+    serve: Served, redis_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     import redis.asyncio as aioredis
 
+    from bast.rate_limits import redis_store
     from bast.rate_limits.redis_store import RedisStore
 
+    class PatientStore(RedisStore):
+        """The app's store with a generous timeout: its production 0.5 s fails fast on a request path, but a full
+        garbage collection or a busy CI runner stalling the event loop would fail this test about something else
+        (see `tests/rate_limits/test_redis_store.py`'s `store`)."""
+
+        def __init__(self, url: str, **options: Any) -> None:
+            super().__init__(url, **{"timeout": 5.0, **options})
+
+    monkeypatch.setattr(redis_store, "RedisStore", PatientStore)  # the feature imports it when it installs
     raw = aioredis.from_url(redis_url)
 
     async def keys(pattern: str) -> list[bytes]:
@@ -256,8 +268,9 @@ async def test_login_brute_force_by_email_in_redis(serve: Served, redis_url: str
         limiter = get_hooks().rate_limiter
         assert limiter is not None
         store = limiter._config.store  # pyright: ignore[reportPrivateUsage]
-        assert isinstance(store, RedisStore)
+        assert isinstance(store, PatientStore)
         pool = store._redis.connection_pool  # pyright: ignore[reportPrivateUsage]
+        assert pool.connection_kwargs["socket_timeout"] == 5.0  # the generous timeout took
         assert any(connection.is_connected for connection in pool._available_connections)  # pyright: ignore[reportPrivateUsage]
         async with running(serve.apps[-1]):
             pass  # startup, then shutdown: the feature's shutdown hook closes the store

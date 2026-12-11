@@ -1,7 +1,7 @@
 # Calling actions through every door
 
-An action is served through four doors: REST, GraphQL, the MCP tool door, and an internal call that
-skips HTTP. The pipeline behind them is the same, so a test of the action should not care which door
+An action is served through five doors: REST, GraphQL, the MCP tool door, the WebSocket door, and an internal
+call that skips HTTP. The pipeline behind them is the same, so a test of the action should not care which door
 it came through. `TestClient.call` makes that true: it runs an action through the door you name and
 answers with the same `Result` from each.
 
@@ -20,8 +20,8 @@ result = await client.call("write_memo", {"text": "Order paper"}, via="graphql")
   string or JSON body for REST, camelCase arguments and `id` for GraphQL, the tool's arguments for
   the tool door. Values may be Python ones (`Decimal`, `datetime`, `UUID`): they are sent the way JSON
   carries them.
-- `via` is `"rest"` (the default), `"graphql"`, `"tool"` or `"internal"`. `bast.testing.ALL_DOORS` lists
-  all four.
+- `via` is `"rest"` (the default), `"graphql"`, `"tool"`, `"websocket"` or `"internal"`. `bast.testing.ALL_DOORS`
+  lists all five.
 
 A test that runs through every door:
 
@@ -29,7 +29,7 @@ A test that runs through every door:
 --8<-- "examples/memos/tests/test_doors.py:every-door"
 ```
 
-The imports are `pytest`, `ALL_DOORS`, `TestClient` and `Via` from `bast.testing`. Each of the four
+The imports are `pytest`, `ALL_DOORS`, `TestClient` and `Via` from `bast.testing`. Each of the five
 parametrized runs makes the call through a different door and checks the same two lines.
 
 ## The same data through every door
@@ -91,8 +91,8 @@ but a mistake in the test raises instead of returning:
 
 | Raises | When |
 |---|---|
-| `LookupError` | The app has no such action, or the door does not serve it: an internal-only action (call it with `via="internal"`), an action that is not a tool, an app without `mcp`, an action with no REST route. |
-| `ValueError` | `via` is not one of the four, `select=` without `via="graphql"`, or a REST call missing the input that fills its URL. |
+| `LookupError` | The app has no such action, or the door does not serve it: an internal-only action (call it with `via="internal"`), an action that is not a tool, an app without `mcp` (or `realtime`, for `via="websocket"`), an action with no REST route. |
+| `ValueError` | `via` is not one of the five, `select=` without `via="graphql"`, or a REST call missing the input that fills its URL. |
 | `RuntimeError` | The client is not running (`async with TestClient(app)`, or the `client` fixture). |
 
 To check which doors serve an action, ask:
@@ -131,6 +131,16 @@ action's name in the schema without hardcoding it, ask `bast.graphql.root_field`
 It answers a `RootField` with the root (`query` or `mutation`), the field name and the argument names.
 It is the rule the schema builder and the client share. An input model field that REST accepts under an
 alias is found by that alias; the field's `bast.graphql.INPUT_KEY` metadata carries the key REST accepts.
+
+## The WebSocket door
+
+`client.call(..., via="websocket")` needs the `realtime` feature. It opens a connection, sends `auth` with the
+view's credential and organization, makes the call, and closes the connection, so each call counts against
+`REALTIME_MAX_CONNECTIONS_PER_USER` only while it runs. Concurrent calls wait their turn to connect and
+authenticate, at most `REALTIME_MAX_PENDING_PER_ADDRESS` at once (every test connection comes from one address,
+and the door caps those waiting for `auth` per address), then run side by side. If the credential is refused at `auth` it does not
+raise: it returns a failed `Result` carrying the error. To make several calls on one connection, or to test
+pushes, use `client.websocket()`: see [Realtime](../features/realtime.md#testing).
 
 ## The tool door
 
@@ -196,5 +206,6 @@ That is the difference from calling the app through a bare `httpx.ASGITransport`
 - [Testing a Bast app](index.md)
 - [Auth, policies and tenancy](auth-and-tenancy.md)
 - [Errors](../reference/errors.md)
-- [REST and GraphQL doors](../architecture/doors.md)
+- [REST, GraphQL, MCP and WebSocket doors](../architecture/doors.md)
+- [Realtime (WebSockets)](../features/realtime.md#testing)
 - [Testing reference](../reference/testing.md)

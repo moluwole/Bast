@@ -149,7 +149,7 @@ async def test_reordering_limits_keeps_each_counter_in_redis(redis_url: str):
     from bast.rate_limits.redis_store import RedisStore
     from tests.conftest import REDIS_PREFIX
 
-    redis_store = RedisStore(redis_url, prefix=f"{REDIS_PREFIX}rl:")
+    redis_store = RedisStore(redis_url, prefix=f"{REDIS_PREFIX}rl:", timeout=5.0)  # see test_redis_store.py's store
     try:
         await reorder_then_call(redis_store)
     finally:
@@ -171,7 +171,7 @@ async def test_limits_resolving_to_one_counter_charge_it_once_in_redis(redis_url
     from bast.rate_limits.redis_store import RedisStore
     from tests.conftest import REDIS_PREFIX
 
-    redis_store = RedisStore(redis_url, prefix=f"{REDIS_PREFIX}rl:")
+    redis_store = RedisStore(redis_url, prefix=f"{REDIS_PREFIX}rl:", timeout=5.0)  # see test_redis_store.py's store
     try:
         await allows_exactly_ten(
             redis_store, (RateLimit("10/minute", by="ip"), RateLimit("10/minute", by="credential")), call("export")

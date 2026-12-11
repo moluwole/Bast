@@ -15,8 +15,15 @@ described, with examples, in [Testing a Bast app](../testing/index.md). The pyte
 
 ::: bast.testing.doors.doors_for
 
-`Via` is `Literal["rest", "graphql", "tool", "internal"]`, and `ALL_DOORS` is the tuple of all four, in
-that order.
+`Via` is `Literal["rest", "graphql", "tool", "websocket", "internal"]`, and `ALL_DOORS` is the tuple of all five,
+in that order.
+
+## The WebSocket door
+
+`TestClient.websocket()` (above) yields a `RealtimeSocket`. See
+[Realtime](../features/realtime.md#testing) for how they are used.
+
+::: bast.testing.websocket.RealtimeSocket
 
 ## Acting as someone
 

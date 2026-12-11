@@ -283,7 +283,7 @@ class Disks:
                 logger.error("Could not close the %r storage disk (%s)", name, type(error).__name__)
 
 
-DOORS: Final = frozenset({"rest", "graphql", "tool", "page"})
+DOORS: Final = frozenset({"rest", "graphql", "tool", "websocket", "page"})
 """The ways in from outside (`Context.via`): a context from one of them without an organization
 gets no disk, when the `organizations` feature is on."""
 

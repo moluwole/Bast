@@ -4,11 +4,11 @@ Middleware is your code running **around every request**, or **around every acti
 has two layers of it:
 
 - **Request middleware** is standard ASGI middleware. It sees every HTTP request before routing: REST,
-  GraphQL, MCP, storage links, `/health` and the 404s. It knows nothing about the caller or the action.
+  GraphQL, MCP, WebSocket connections, storage links, `/health` and the 404s. It knows nothing about the caller or the action.
   Use it for request ids, HTTP timing, compression, body-size limits, trusted hosts, security headers
   and CORS.
 - **Action middleware** is an `async def` function. It runs around each action a door runs (each REST
-  request, each GraphQL root field, each MCP tool call), after the caller is resolved and before the
+  request, each GraphQL root field, each MCP tool call, each WebSocket `call`), after the caller is resolved and before the
   pipeline. It sees who is calling and which action. Use it for per-caller limits, per-action timing or
   spans, and logging who called what.
 
@@ -168,7 +168,7 @@ flowchart LR
     feature --> guard["Built-in cross-site guard<br/>(unless CSRF_PROTECTION=false)"]
     guard --> errors["Bast's JSON 500 handling"]
     errors --> app["Your middleware<br/>(middleware=...)"]
-    app --> routing[Routing] --> door["REST / GraphQL / MCP /<br/>storage / health"]
+    app --> routing[Routing] --> door["REST / GraphQL / MCP / WebSocket /<br/>storage / health"]
 ```
 
 - **Built-in CORS**, when `CORS_ALLOWED_ORIGINS` is set, is the first feature middleware, outside every
@@ -199,6 +199,7 @@ belongs to one of them; every other request goes past it.
 | `"rest"` | `/api` and everything under `/api/` |
 | `"graphql"` | `/graphql` |
 | `"mcp"` | `/mcp` (with the `mcp` feature on) |
+| `"realtime"` | `/realtime`, the WebSocket door (with the `realtime` feature on) |
 | `"storage"` | everything under `/storage/` (with the `storage` feature on) |
 | `"health"` | `/health` |
 
@@ -209,7 +210,7 @@ that strips a prefix) is matched correctly.
   the lifespan** (start-up and shutdown).
 - A middleware **without** `doors` sees every scope, the lifespan included, as ASGI middleware always
   does. Pass anything that is not `"http"` straight through, as `RequestId` does.
-- An unknown door name, a door this app does not serve (`"mcp"` without the `mcp` feature), an empty
+- An unknown door name, a door this app does not serve (`"mcp"` without the `mcp` feature, `"realtime"` without `realtime`), an empty
   `doors`, or a plain string such as `doors="rest"` is a `ConfigurationError` at build.
 - The `"storage"` door covers the signed-link routes of **local** disks. An app whose disks are all S3
   serves no such routes, so a `doors=("storage",)` middleware is accepted there but never runs: S3 links
@@ -255,7 +256,7 @@ them. Build one app per process (as `panther run` does).
 | Field | What it is |
 |---|---|
 | `action` | The action's name, such as `"create_order"` |
-| `via` | The door: `"rest"`, `"graphql"` or `"tool"` (MCP) |
+| `via` | The door: `"rest"`, `"graphql"`, `"tool"` (MCP) or `"websocket"` |
 | `actor` | The resolved caller, an `Actor` (`type`, `id`, `roles`) |
 | `organization_id` | The organization the call acts in, or `None` |
 | `headers` | The request's headers, read-only, with lower-case names. Left out of `repr(call)` |
@@ -264,12 +265,15 @@ them. Build one app per process (as `panther run` does).
 
 ### Where it runs, and where it does not
 
-It runs for the **REST**, **GraphQL** and **MCP** doors only:
+It runs for the **REST**, **GraphQL**, **MCP** and **WebSocket** doors only:
 
 - one call per REST request;
 - one call per **root field** in a GraphQL request, so a query with three root fields passes through
   your middleware three times;
-- one call per MCP tool call.
+- one call per MCP tool call;
+- one call per `call` message on a WebSocket connection. A connection is one HTTP request that stays open, so request
+  middleware sees it once, when it connects (the WebSocket scope), and action middleware sees every call
+  made on it, with `via == "websocket"`.
 
 It runs **after** the caller is resolved (so a request with a bad token is refused before any action
 middleware runs) and **before** the pipeline.
@@ -428,7 +432,7 @@ unless `CSRF_PROTECTION=false` (see [Refuse cross-site requests (CSRF)](../how-t
 | Message | Cause | Fix |
 |---|---|---|
 | `middleware entry ... is neither an ASGI middleware class nor a bast.Middleware` | an instance or a function in `middleware=` | list the class, or `Middleware(cls, ...)` |
-| `middleware entry Middleware(...): unknown door 'api' (doors are rest, graphql, mcp, storage, health)` | a misspelled door | use a name from the list |
+| `middleware entry Middleware(...): unknown door 'api' (doors are rest, graphql, mcp, storage, health, realtime)` | a misspelled door | use a name from the list |
 | `middleware entry Middleware(...): door 'mcp' is not served by this app (its feature is off)` | the door's feature is not in `features` | turn the feature on, or drop the door |
 | `Middleware ...: doors must be a list of door names, not the string 'rest'` | `doors="rest"` | `doors=("rest",)` |
 | `action middleware ... is not an async function (or an object with an async __call__)` | a plain `def`, or a class | make it `async def` |

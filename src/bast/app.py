@@ -302,12 +302,13 @@ class Bast:
 
 
 _GUARDED_DOORS: Final = frozenset({"rest", "graphql", "storage"})
-"""The doors the cross-site guard (`bast.csrf`) covers, when the app serves them."""
+"""The doors the cross-site guard (`bast.csrf`) covers, when the app serves them. Not `/mcp` or `/realtime`:
+each checks the Origin itself."""
 
 
 def _served_doors(features: frozenset[str]) -> frozenset[str]:
     """The doors (`bast.middleware.DOORS`) an app with `features` serves."""
-    return frozenset({"rest", "graphql", "health"} | {door for door in ("mcp", "storage") if door in features})
+    return frozenset({"rest", "graphql", "health"} | {door for door in ("mcp", "storage", "realtime") if door in features})
 
 
 def _starlette_middleware(middleware: Middleware) -> StarletteMiddleware:

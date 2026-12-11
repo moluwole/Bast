@@ -2,7 +2,7 @@
 # Zensical reads this MkDocs-format file. How the site is organised and how to add a page:
 # docs/project/writing-docs.md (on the site: Project > Writing the docs).
 site_name: Bast
-site_description: An async Python framework that serves your models and actions as REST, GraphQL and AI tools (MCP) through one pipeline.
+site_description: An async Python framework that serves your models and actions as REST, GraphQL, AI tools (MCP) and a WebSocket through one pipeline.
 site_url: !ENV [READTHEDOCS_CANONICAL_URL, "https://bast.readthedocs.io/en/latest/"]  # Read the Docs sets it per version
 repo_url: https://github.com/moluwole/Bast
 repo_name: moluwole/Bast
@@ -51,6 +51,7 @@ nav:
       - Middleware: features/middleware.md
       - MCP (AI tools): features/mcp.md
       - Personal MCP tokens: features/mcp-tokens.md
+      - Realtime (WebSockets): features/realtime.md
       - AI safety: ai-safety.md
   - Panther CLI:
       - cli/index.md

@@ -267,3 +267,15 @@ def test_limits_whose_doors_leave_out_pages_are_named() -> None:
         "c": (RateLimit("1/minute"), RateLimit("2/minute", doors=("rest",))),
     }
     assert without_pages(table) == ["b", "c"]
+
+
+def test_limits_whose_doors_leave_out_the_websocket_door_are_named() -> None:
+    from bast.rate_limits.table import without_door
+
+    table = {
+        "a": (RateLimit("1/minute"),),
+        "b": (RateLimit("1/minute", doors=("rest", "graphql", "tool")),),
+        "c": (RateLimit("1/minute", doors=("rest", "websocket")),),
+    }
+    assert without_door(table, "websocket") == ["b"]
+    assert without_door(table, "page") == ["b", "c"]

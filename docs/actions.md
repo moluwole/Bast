@@ -346,7 +346,7 @@ class NoteAction(Action, abstract=True):
 |---|---|
 | `ctx.actor` | Who is calling: an `Actor` with `type`, `id` and `has_role(...)`. See [The actor](policies.md#the-actor) |
 | `ctx.organization_id` | The organization the call acts in, or `None` without the `organizations` feature |
-| `ctx.via` | How the call arrived: `"rest"`, `"graphql"`, `"job"`, `"internal"` or `"tool"` |
+| `ctx.via` | How the call arrived: `"rest"`, `"graphql"`, `"job"`, `"internal"`, `"tool"` or `"websocket"` |
 | `ctx.label` | The action's name |
 | `ctx.features` | The features that are on |
 | `ctx.emit(name, payload)` | Queue an event, delivered after the commit |

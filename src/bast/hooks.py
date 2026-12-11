@@ -57,6 +57,7 @@ if TYPE_CHECKING:
     from bast.mail.mailers import Mailers
     from bast.middleware import ActionMiddleware, Middleware
     from bast.rate_limits.limiter import Limiter
+    from bast.realtime.runtime import Realtime
     from bast.storage.disks import Disks
     from bast.views.runtime import ViewsRuntime
 
@@ -294,6 +295,7 @@ class Hooks:
     mail: "Mailers | None" = None
     storage: "Disks | None" = None
     rate_limiter: "Limiter | None" = None
+    realtime: "Realtime | None" = None
     views: "ViewsRuntime | None" = None
     cache: "CacheRuntime | None" = None
     routes: tuple["BaseRoute", ...] = ()

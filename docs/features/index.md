@@ -1,6 +1,6 @@
 # Features
 
-Bast is a small kernel plus fourteen features. The **kernel** is always there: settings, actions,
+Bast is a small kernel plus fifteen features. The **kernel** is always there: settings, actions,
 policies, the pipeline, the REST and GraphQL doors, validation, errors, in-process
 [events](events.md), [middleware](middleware.md) and the `panther` command. Everything else is **off until you list it** in your
 project's `config/app.py`:
@@ -18,7 +18,7 @@ start with a message naming the fix. It never waits for the first request:
 
 | Mistake | What Bast says (abridged) |
 |---|---|
-| A misspelled feature | `Unknown feature 'databse': the features are observability, database, auth, organizations, audit, jobs, mail, storage, notifications, mcp, views, rate_limits, cache, reports` |
+| A misspelled feature | `Unknown feature 'databse': the features are observability, database, auth, organizations, audit, jobs, mail, storage, notifications, mcp, realtime, views, rate_limits, cache, reports` |
 | A missing dependency | `'auth' needs 'database': add it to features in config/app.py` |
 | A missing setting | `DATABASE_URL is not set: the 'database' feature needs it` |
 | A weak or missing key | `APP_KEY is not set: it signs access tokens`, `APP_KEY must be at least 32 bytes long` |
@@ -49,6 +49,7 @@ and a `.env` with a fresh `APP_KEY`. Every setting, with its default, is in the
 | `storage` | nothing (a local disk needs `APP_KEY`, at least 32 bytes) | none for local disks; `Bast[storage]` for actions that take a file in a multipart request; `Bast[s3]` (which includes it) for S3, Spaces, R2 and MinIO | `STORAGE_DISK`, `STORAGE_ROOT`, `APP_URL`, `APP_KEY`, `SPACES_*`, `UPLOAD_MAX_BYTES`, `REQUEST_UPLOAD_MAX_BYTES`, `UPLOAD_REFERENCE_LIFETIME` |
 | `notifications` | `database` and `auth` | none beyond `auth` | none |
 | `mcp` | nothing (`database` and `auth` if tools need records and callers) | `Bast[mcp]` | `MCP_TOKEN_DEFAULT_TTL_DAYS`, `MCP_TOKEN_MAX_PER_USER` (personal MCP tokens, with `auth`) |
+| `realtime` | nothing (`auth` for signed-in callers, `database` for record channels) | `Bast[realtime]` | `REALTIME_BROKER`, `REALTIME_REDIS_CHANNEL`, `REALTIME_AUTH_TIMEOUT`, `REALTIME_IDLE_TIMEOUT`, `REALTIME_MAX_MESSAGE_BYTES`, `REALTIME_MAX_CONNECTIONS_PER_USER`, `REALTIME_MAX_PENDING_PER_ADDRESS`, `REALTIME_MAX_PENDING`, `REALTIME_MAX_SUBSCRIPTIONS`, `REALTIME_SEND_QUEUE`, `REALTIME_RECHECK_INTERVAL`, `REDIS_URL` (with the default Redis broker) |
 | `views` | nothing (`database` and `auth` for the cookie sign-in) | `Bast[views]` | `VIEWS_TEMPLATES_DIR`, `VIEWS_STATIC_DIR`, `STATIC_URL`, `VIEWS_CSP`, `VIEWS_FORM_MAX_BYTES`, `SESSION_STORE`, `SESSION_IDLE_TIMEOUT`, `SESSION_ABSOLUTE_TIMEOUT`, `SIGN_IN_PATH`, `REDIS_URL` (with `SESSION_STORE=redis`) |
 | `rate_limits` | nothing (`REDIS_URL` with the default Redis store: a single Redis or Valkey server, not Cluster) | `Bast[rate-limits]` with `RATE_LIMIT_STORE=redis` (the default); none with `memory` | `RATE_LIMIT_STORE`, `RATE_LIMIT_FAIL`, `REDIS_URL`, `TRUSTED_PROXIES` |
 | `cache` | nothing (`REDIS_URL` with the default Redis store) | `Bast[cache]` with `CACHE_STORE=redis` (the default); none with `memory` | `CACHE_STORE`, `CACHE_PREFIX`, `CACHE_MAX_VALUE_BYTES`, `CACHE_TIMEOUT`, `CACHE_LOCK_TIMEOUT`, `CACHE_MEMORY_MAX_ENTRIES`, `REDIS_URL` |
@@ -78,6 +79,8 @@ flowchart LR
     notifications -.->|mail channel| mail
     mcp -.-> database
     mcp -.-> auth
+    realtime -.-> auth
+    realtime -.->|record channels| database
     views -.->|cookie sign-in with| auth
     mail -.->|renders templates with| views
     reports --> database
@@ -95,6 +98,9 @@ flowchart LR
   sends mail needs `mail`; with `jobs`, that mail is queued and retried.
 - `mcp` starts alone. Its tools need `database` when they touch records, and `auth` for callers
   other than anonymous ones, exactly as on REST.
+- `realtime` starts alone: anonymous callers and declared topics. With `auth` connections sign in and are
+  closed when their credentials end; record channels need `database`. Its default broker needs Redis;
+  `REALTIME_BROKER=memory` reaches one process only.
 - `views` starts alone: pages for anonymous visitors. With `auth` it adds the cookie sign-in; with `mail`,
   mail can be rendered from its templates.
 - `rate_limits` starts alone. It limits the actions every door serves; the built-in limits on login and
@@ -175,6 +181,14 @@ REST: an agent acts as exactly the caller whose credentials it holds. It needs `
 people can give their AI clients [personal MCP tokens](mcp-tokens.md). [Read the full page](mcp.md), and
 [AI safety](../ai-safety.md) before you mark anything.
 
+## `realtime`
+
+A WebSocket door at `/realtime`: a client signs in with its first message, calls actions through the same
+pipeline as REST, and receives pushes your code publishes to record channels (`orders.42`) and declared
+topics, each receiver seeing only what they could read themselves. Redis fans pushes out across processes;
+`REALTIME_BROKER=memory` reaches one process only. It needs `Bast[realtime]` with Redis. [Read the full
+page](realtime.md).
+
 ## `views`
 
 Server-rendered HTML pages next to the API: a page runs actions through the same pipeline (policies,
@@ -186,8 +200,8 @@ and the [cookie sign-in](sign-in.md).
 ## `rate_limits`
 
 Limits on how often an action may be called, per caller, address, credential, organization or input value.
-A call over a limit is refused with a `429` before the action runs, on REST, GraphQL and the MCP tool
-door. Login, registration and password reset are limited out of the box. The counters live in Redis, or
+A call over a limit is refused with a `429` before the action runs, on REST, GraphQL, the MCP tool
+door and the WebSocket door. Login, registration and password reset are limited out of the box. The counters live in Redis, or
 in the process for tests. [Read the full page](rate-limiting.md).
 
 ## `cache`
@@ -212,7 +226,7 @@ and the scheduler. Every command, its flags and what it needs are in the
 
 ## Not here yet
 
-Only the fourteen features above exist. What is planned but not built is listed on
+Only the fifteen features above exist. What is planned but not built is listed on
 [Not in Bast yet](../project/not-yet.md).
 
 <script>

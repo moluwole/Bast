@@ -42,6 +42,7 @@ from bast._naming import slugify
 from bast._address import check_address
 from bast.hooks import get_hooks
 from bast.errors import InvalidInput, NotFound, PolicyDenied, Unauthenticated
+from bast.events import CREDENTIALS_CHANGED
 from bast.models.base import Model
 from bast.models.query import BIGINT_MAX
 from bast.settings import get_settings
@@ -248,6 +249,8 @@ async def _sign_out_everywhere(
     user = await locked_user(ctx, user_id)
     if user is None:
         return False
+    # Open realtime connections of this user are re-checked (and closed) once this commits.
+    ctx.emit(CREDENTIALS_CHANGED, {"actor_type": "user", "actor_id": str(user_id)})
     if expected_generation is not None:
         table = User.__table__
         current = table.c.session_generation
@@ -622,6 +625,8 @@ class ChangePassword(Action):
         locked.password_hash = password_hash
         locked.session_generation = generation_of(locked) + 1
         await locked.save()
+        # Open realtime connections of this user are re-checked (and closed) once this commits.
+        ctx.emit(CREDENTIALS_CHANGED, {"actor_type": "user", "actor_id": str(user_id)})
         return {"ok": True}
 
 
@@ -745,6 +750,8 @@ async def _delete_api_key(ctx: Context, key: ApiKey) -> None:
     )
     if cast(CursorResult[Any], result).rowcount != 1:
         raise NotFound("API key not found")
+    # Open realtime connections with this key are re-checked (and closed) once this commits.
+    ctx.emit(CREDENTIALS_CHANGED, {"actor_type": "api_key", "actor_id": str(key.id)})
 
 
 def _check_owner_key(ctx: Context, key: ApiKey, verb: str) -> None:

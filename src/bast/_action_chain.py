@@ -31,7 +31,7 @@ class ActionCall:
     action: str
     """The action's name."""
     via: Via
-    """The door: "rest", "graphql", "tool", or "page" (an action a `bast.views` page runs)."""
+    """The door: "rest", "graphql", "tool", "websocket", or "page" (an action a `bast.views` page runs)."""
     actor: Actor
     organization_id: int | None
     """The resolved caller: who, and in which organization."""

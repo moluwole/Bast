@@ -105,7 +105,7 @@ yourself.
 |---|---|
 | To change an action's input or result from outside it | Not from [action middleware](../features/middleware.md#action-middleware): its `call_next()` value is opaque. Do it in the action |
 | Middleware that uses the database | Not supported: action middleware runs while the request holds its connection |
-| Your own door (WebSocket, gRPC, subscriptions) | Bast serves HTTP only. Other ASGI scopes are ignored |
+| Your own door (gRPC, GraphQL subscriptions, your own WebSocket routes) | Bast serves HTTP, and the `realtime` feature's WebSocket at `/realtime`. Other ASGI scopes are ignored |
 | Your own caller step (cookie sessions, OAuth) | It exists internally (`CallerStep`) but is not supported |
 | Your own queue driver | Drivers are `redis` and `memory` only |
 | Your own storage driver | Drivers are `local` and `s3` only |

@@ -8,10 +8,10 @@ from bast.errors import BastError
 if TYPE_CHECKING:
     import httpx
 
-type Via = Literal["rest", "graphql", "tool", "internal"]
+type Via = Literal["rest", "graphql", "tool", "websocket", "internal"]
 """The doors an action is served through; `internal` is the in-process pipeline."""
 
-ALL_DOORS: tuple[Via, ...] = ("rest", "graphql", "tool", "internal")
+ALL_DOORS: tuple[Via, ...] = ("rest", "graphql", "tool", "websocket", "internal")
 
 
 def _subclasses(cls: type[BastError]) -> list[type[BastError]]:

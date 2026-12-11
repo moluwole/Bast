@@ -39,7 +39,7 @@ class RateLimitsModule(Module):
         from bast.config import load_rate_limits_config
         from bast.rate_limits.limiter import Limiter, rate_limit_middleware
         from bast.rate_limits.store import MemoryStore, Store
-        from bast.rate_limits.table import LimiterConfig, resolve_table, without_pages
+        from bast.rate_limits.table import LimiterConfig, resolve_table, without_door, without_pages
 
         settings = app.settings
         # As mail does: read `config/rate_limits.py` from the app's config package; features given in code
@@ -57,6 +57,12 @@ class RateLimitsModule(Module):
                 "Rate limits with a `doors` list that leaves out \"page\" do not count these actions when a page runs "
                 "them: %s. If a page of yours runs one, add \"page\" to its doors (or leave doors out: every door)",
                 ", ".join(open_to_pages),
+            )
+        if "realtime" in hooks.features and (open_to_sockets := without_door(table, "websocket")):
+            logger.warning(
+                "Rate limits with a `doors` list that leaves out \"websocket\" do not count these actions when a "
+                "WebSocket connection calls them: %s. Add \"websocket\" to their doors (or leave doors out: every door)",
+                ", ".join(open_to_sockets),
             )
 
         store: Store

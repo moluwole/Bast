@@ -27,6 +27,7 @@ def test_the_copied_shop_builds_and_reads_its_schedule(tmp_path: Path) -> None:
         "DATABASE_URL": f"sqlite+aiosqlite:///{tmp_path}/shop.db",
         "APP_KEY": "quickstart-copy-test-key-at-least-32-bytes",
         "QUEUE_DRIVER": "memory",
+        "REALTIME_BROKER": "memory",
         "APP_URL": "http://127.0.0.1:8000",
     }
     result = subprocess.run(

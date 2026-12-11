@@ -5,7 +5,7 @@ returns each file's text. The templates are in `bast/templates/docker/`; every i
 digest (`scripts/docker-digests` refreshes them).
 
 The Compose stack is for local development: the `app` service, a one-shot `migrate` and a `db`
-(Postgres or MySQL) with `database`, `redis` with `jobs`, `rate_limits` or `cache`, a `worker` with `jobs` (and a
+(Postgres or MySQL) with `database`, `redis` with `jobs`, `rate_limits`, `cache` or `realtime`, a `worker` with `jobs` (and a
 `scheduler` when `config/schedule.py` has entries), and an `s3` server (SeaweedFS) with a one-shot
 `s3-bucket` with `storage`.
 
@@ -54,6 +54,7 @@ _FEATURE_EXTRAS = {
     "mcp": "mcp",
     "rate_limits": "rate-limits",
     "cache": "cache",
+    "realtime": "realtime",
     "views": "views",
 }
 # What `Bast[all]` and the extras that include others bring, directly or not (pyproject.toml's
@@ -61,11 +62,11 @@ _FEATURE_EXTRAS = {
 _INCLUDED_EXTRAS = {
     "dev": {
         "all", "bench", "docs", "testing", "postgres", "sqlite", "mysql", "auth", "jobs", "rate-limits", "cache",
-        "mailgun", "resend", "ses", "storage", "s3", "otel", "mcp", "views", "database",
+        "mailgun", "resend", "ses", "storage", "s3", "otel", "mcp", "realtime", "views", "database",
     },
     "all": {
         "postgres", "sqlite", "mysql", "auth", "jobs", "rate-limits", "cache", "mailgun", "resend", "ses", "storage",
-        "s3", "otel", "mcp", "views", "database",
+        "s3", "otel", "mcp", "realtime", "views", "database",
     },
     "s3": {"storage"},
     "auth": {"database"},
@@ -123,6 +124,8 @@ def _environment(
         environment["RATE_LIMIT_STORE"] = "redis"
     if "cache" in features and not has_cache_config:  # config/cache.py names its own stores (and the default)
         environment["CACHE_STORE"] = "redis"
+    if "realtime" in features:
+        environment["REALTIME_BROKER"] = "redis"
     if redis:
         environment["REDIS_URL"] = _REDIS_URL
     if "storage" in features:
@@ -162,7 +165,7 @@ def _compose(
 ) -> str:
     has_database = "database" in features
     jobs = "jobs" in features
-    redis = jobs or "rate_limits" in features or "cache" in features
+    redis = jobs or "rate_limits" in features or "cache" in features or "realtime" in features
     storage = "storage" in features
 
     # What a service running the app's image waits for.

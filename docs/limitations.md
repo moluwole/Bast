@@ -1,11 +1,11 @@
 # Known limitations
 
 Bast 2 is a first release. Know these before you depend on it. The list is grouped by where you will meet
-each limit. What Bast does not have at all (sessions, OAuth, WebSockets and the
+each limit. What Bast does not have at all (sessions, OAuth, GraphQL subscriptions and the
 rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that exist but have an edge.
 
-- Fourteen features exist (`observability`, `database`, `auth`, `organizations`, `audit`, `jobs`, `mail`, `storage`,
-  `notifications`, `mcp`, `views`, `rate_limits`, `cache`, `reports`). Reports have no file exports or schedules yet.
+- Fifteen features exist (`observability`, `database`, `auth`, `organizations`, `audit`, `jobs`, `mail`, `storage`,
+  `notifications`, `mcp`, `realtime`, `views`, `rate_limits`, `cache`, `reports`). Reports have no file exports or schedules yet.
 - The `mcp` tool door has no approval step (a mutating tool runs straight away), serves tools only (no resources
   or prompts), and has no OAuth sign-in for MCP clients yet: see [MCP](features/mcp.md#not-built-yet) and
   [AI safety](ai-safety.md).
@@ -26,7 +26,7 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
   the pool size). At the default, its root fields read one after another rather than in parallel.
 - The GraphQL door takes `POST` with a JSON body only, and also multipart (the GraphQL multipart
   request spec) when the `storage` feature is on and an action takes an `Upload`: no `GET` queries, no
-  batching, and no subscriptions or WebSockets. Introspection is always on and cannot be turned off from
+  batching, and no subscriptions (live updates come from the [`realtime`](features/realtime.md) WebSocket door). Introspection is always on and cannot be turned off from
   settings. GraphiQL is served at `GET /graphql` only when `GRAPHQL_IDE` is on, which by default means
   when `DEBUG` is on.
 - GraphQL answers `200` even when a field fails. The errors are in the response body
@@ -51,6 +51,29 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
   types such a reference `JSON`.
 - The relation-load limit counts relation fields resolved, not queries, and there is no finer cost
   analysis.
+
+## Realtime
+
+- **`REALTIME_BROKER=memory` reaches one process only.** A push made in one process is never seen by the
+  connections of another. With several workers or servers, use Redis (`REALTIME_BROKER=redis`).
+- **Pushes have no replay and no delivery guarantee.** The broker is Redis pub/sub (or memory): a client that
+  is disconnected, or too slow (closed `1013`), misses what was published meanwhile, and Bast keeps no
+  history. Read the current state on connect, then subscribe.
+- **Connection limits are counted per process.** `REALTIME_MAX_CONNECTIONS_PER_USER` applies in each
+  process, so a caller can hold that many in each of N processes. Anonymous connections are counted per
+  client address, which is the proxy's own unless it is in `TRUSTED_PROXIES`.
+- **A record push re-reads the record once per (actor, roles) group per process.** A publish costs one read
+  for every distinct group of subscribers in each process, not one per publish. Many subscribers with
+  different actors mean many reads. Pushes are delivered one at a time per process, so a burst waits its
+  turn, and a delivery that falls too far behind drops publications (logged).
+- **A revocation Bast is not told about** (an account your own code deactivates, a membership row deleted by
+  hand) closes the connection at the next periodic re-check, up to `REALTIME_RECHECK_INTERVAL` (30 seconds)
+  later. Known revocations and token expiry are immediate. Calls re-check the caller every time.
+- **A server restart looks like `1006`, not `1001`.** Under Granian (`panther run`), stopping the server drops
+  open WebSocket connections without a close frame, before the app's lifespan can close them with `1001`.
+  Clients should treat `1001` and `1006` alike and reconnect with backoff.
+- **No uploads over a WebSocket**, no presence, and no automatic push when a record is saved: call
+  `realtime.publish_record`. See [Realtime](features/realtime.md).
 
 ## Data and databases
 

@@ -24,7 +24,7 @@ checks the entries for `action` against every filter you give, and answers the e
 |---|---|
 | `outcome` | `"succeeded"` (the default), `"denied"` or `"failed"`. |
 | `actor` | An `Actor`, a `User` or a `TestApiKey`: the actor type and id on the entry. |
-| `via` | The door: `"rest"`, `"graphql"`, `"tool"` or `"internal"`. |
+| `via` | The door: `"rest"`, `"graphql"`, `"tool"`, `"websocket"` or `"internal"`. |
 | `record_id` | The id of the record the action worked on. |
 | `org` | The organization, as an `Organization` or its id. |
 | `count` | Exactly this many entries. Without it, at least one. |

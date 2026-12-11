@@ -323,6 +323,10 @@ async def test_creating_an_api_key_is_audited_without_its_secret(client: TestCli
     assert issued["api_key"] not in str(created_key.inputs)
 
 
+_REFUSED_AS: dict[str, str] = {"websocket": "realtime.connect"}
+"""The action a caller refused through a door is audited as, when it is not the action called."""
+
+
 async def test_refused_caller_is_audited_for_mutations(client: TestClient, door: Via) -> None:
     """A member of org A claiming org B is refused while resolving the caller, and audited (I-2)."""
     acme = await open_shop(client, door, "acme")
@@ -331,7 +335,8 @@ async def test_refused_caller_is_audited_for_mutations(client: TestClient, door:
 
     refused = await claimed.call("create_customer", {"name": "Mallory", "email": "m@acme.test"}, via=door)
     assert refused.failed_with("forbidden"), refused
-    [entry] = await audit_entries(action="create_customer", outcome="denied")
+    # Over a WebSocket the caller is refused at `auth`, before any action: audited as the connection.
+    [entry] = await audit_entries(action=_REFUSED_AS.get(door, "create_customer"), outcome="denied")
     assert (entry.via, entry.error, entry.actor_type) == (door, "PolicyDenied", "user")
     assert entry.actor_id is not None and entry.organization_id is None and entry.record_id is None
     assert entry.inputs == {"claimed_organization": str(globex.org)}
@@ -349,7 +354,7 @@ async def test_bad_credentials_are_audited_for_mutations(client: TestClient, doo
     new_customer = {"name": "M", "email": "m@acme.test"}
     assert (await forged.call("create_customer", new_customer, via=door)).failed_with("unauthenticated")
     assert (await no_such_key.call("create_customer", new_customer, via=door)).failed_with("unauthenticated")
-    entries = await audit_entries(action="create_customer", outcome="denied")
+    entries = await audit_entries(action=_REFUSED_AS.get(door, "create_customer"), outcome="denied")
     assert [(e.actor_type, e.actor_id, e.error, e.via) for e in entries] == [("anonymous", None, "Unauthenticated", door)] * 2
     assert [e.inputs for e in entries] == [{"claimed_organization": str(shop.org)}, {"claimed_organization": None}]
     assert all(e.organization_id is None for e in entries)

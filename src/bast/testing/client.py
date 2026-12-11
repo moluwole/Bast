@@ -1,7 +1,8 @@
 """`TestClient`: an app with its lifespan running, its actions called through any door, and raw HTTP onto it."""
 
-from collections.abc import Mapping
-from contextlib import AsyncExitStack
+import asyncio
+from collections.abc import AsyncGenerator, Mapping
+from contextlib import AsyncExitStack, asynccontextmanager
 from itertools import count
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, Self
@@ -48,6 +49,18 @@ if TYPE_CHECKING:
     from bast.organizations.models import Organization
     from bast.rest import RestRoute
     from bast.testing.browser import Browser
+    from bast.testing.websocket import RealtimeSocket
+
+
+def websocket_result(answer: Mapping[str, Any]) -> Result:
+    """A realtime door's answer to a `call` as a `Result` (status 200: the door carries errors in the body)."""
+    if answer.get("type") == "result":
+        return Result(via="websocket", data=answer.get("data"))
+    failure: Mapping[str, Any] = answer["error"]
+    code = str(failure.get("code"))
+    return Result(
+        via="websocket", error=code, message=failure.get("message"), details=failure.get("details"), status=200
+    )
 
 
 class _ViewHttp:
@@ -84,6 +97,11 @@ class TestClient:
         self._rest: httpx.AsyncClient | None = None
         self._routes: dict[str, RestRoute] | None = None
         self._rpc_ids = count(1)
+        self._websocket_auth = asyncio.Semaphore(
+            max(1, min(app.settings.realtime_max_pending_per_address, app.settings.realtime_max_pending))
+        )
+        """Held from a one-call connection's handshake to its `ready`: the door caps connections waiting for
+        `auth` per address (`REALTIME_MAX_PENDING_PER_ADDRESS`), and every test connection is one address."""
 
     # --- views: acting as someone ------------------------------------------------------------------
 
@@ -189,6 +207,9 @@ class TestClient:
         tool, not served): a mistake in the test, not an outcome. `select` is the GraphQL selection, for
         `via="graphql"` only: it replaces the default (the return type's scalar and enum fields, through
         a page's `items`, no relation fields, so `data` matches REST's).
+        `via="websocket"` opens a connection of its own for each call (and closes it), so it counts against
+        `REALTIME_MAX_CONNECTIONS_PER_USER` only while the call runs; hold one with `websocket()` to make
+        many calls on one connection.
         """
         if via not in ALL_DOORS:
             raise ValueError(f"via must be one of {', '.join(ALL_DOORS)}; got {via!r}")
@@ -208,6 +229,14 @@ class TestClient:
             return await call_graphql(self.rest, self.app, spec, values, select)
         if via == "tool":
             return await call_tool(self.rest, spec.name, values, self._rpc_id)
+        if via == "websocket":
+            async with AsyncExitStack() as stack:
+                async with self._root._websocket_auth:  # within the door's waiting-for-`auth` cap; the calls overlap
+                    socket = await stack.enter_async_context(self.websocket(authenticate=False))
+                    answer = await socket.auth(**await self._credential())
+                if answer["type"] != "ready":  # refused at `auth`: the error REST would answer the call with
+                    return websocket_result(answer)
+                return websocket_result(await socket.call(spec.name, values))
         self._root._require_running()
         if self._acting.kind in ("client", "system"):
             return await call_internal(spec, values, actor=self._actor(), organization_id=self._org_id())
@@ -262,6 +291,55 @@ class TestClient:
         is left as given, so a test can send a deliberately bad credential."""
         for name, value in (await self._headers()).items():
             request.headers.setdefault(name, value)
+
+    @asynccontextmanager
+    async def websocket(
+        self,
+        *,
+        authenticate: bool = True,
+        headers: Mapping[str, str] | None = None,
+        client_address: tuple[str, int] = ("127.0.0.1", 50000),
+    ) -> AsyncGenerator["RealtimeSocket"]:
+        """A connection to the realtime door (the `realtime` feature) as this view's caller, through the whole
+        app (its middleware included). With `authenticate` the view's credential and organization are sent in
+        the `auth` message and the `ready` answer is waited for (AssertionError if it is refused); without, the
+        test sends `auth` itself. `headers` are the handshake's (an `Origin`, say): a credential there is
+        ignored by the door, as from any client."""
+        self._refuse_system()
+        self._root._require_running()
+        if "realtime" not in self.app.features:
+            raise LookupError("The websocket door is not served: this app does not have the 'realtime' feature")
+        from bast.realtime import PATH
+        from bast.testing.websocket import connect_realtime
+
+        async with connect_realtime(self.app, PATH, headers=headers, client=client_address) as socket:
+            if authenticate:
+                credential = await self._credential()
+                answer = await socket.auth(**credential)
+                if answer["type"] != "ready":
+                    raise AssertionError(f"The realtime door refused the connection: {answer!r}")
+            yield socket
+
+    async def websocket_token(self) -> str:
+        """The access token this (`as_user`) view sends: what a realtime `auth` message carries."""
+        authorization = (await self._headers()).get("Authorization", "")
+        if not authorization.startswith("Bearer "):
+            raise ValueError("Only an as_user view has an access token")
+        return authorization.removeprefix("Bearer ")
+
+    async def _credential(self) -> dict[str, Any]:
+        """The `auth` message's fields for this view: its token or API key, and its organization."""
+        headers = {name.lower(): value for name, value in (await self._headers()).items()}
+        credential: dict[str, Any] = {}
+        authorization = headers.get("authorization", "")
+        if authorization.startswith("Bearer "):
+            credential["token"] = authorization.removeprefix("Bearer ")
+        if "x-api-key" in headers:
+            credential["api_key"] = headers["x-api-key"]
+        organization = headers.get(self.app.settings.organization_header.lower())
+        if organization is not None and organization.isdigit():
+            credential["organization"] = int(organization)
+        return credential
 
     def browser(self) -> "Browser":
         """A new browser onto the running app's pages (the `views` feature): its own cookies, signed out.

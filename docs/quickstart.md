@@ -83,7 +83,7 @@ Every module is off until it is listed in `features`. The shop carries its own l
 `shop/config/app.py` (a project of your own puts it in its `config/app.py`):
 
 ```python
-features = ["database", "auth", "organizations", "audit", "jobs", "mail", "storage", "mcp"]
+features = ["database", "auth", "organizations", "audit", "jobs", "mail", "storage", "mcp", "realtime"]
 ```
 
 The `database` feature needs `DATABASE_URL`. A SQLite file keeps the quickstart free of setup; use
@@ -113,6 +113,7 @@ override it.
 ```sh
 echo 'DATABASE_URL=sqlite+aiosqlite:///shop.db' >> .env
 echo 'QUEUE_DRIVER=memory' >> .env
+echo 'REALTIME_BROKER=memory' >> .env
 ```
 
 The shop also lists `jobs`, which queues its customer import. `QUEUE_DRIVER=memory` keeps the queue
@@ -120,6 +121,9 @@ in the server process, so the quickstart needs no Redis. Nothing runs memory-que
 call `/api/customers/import` here: its job would stay `queued` for ever. To see the import
 complete, follow [the shop README](https://github.com/moluwole/Bast/blob/main/examples/shop/README.md#background-jobs) (Redis and
 `panther worker`).
+
+It lists `realtime` too, the WebSocket door at `/realtime` ([Realtime](features/realtime.md)).
+`REALTIME_BROKER=memory` keeps its pushes in the one server process, so it needs no Redis either.
 
 If a feature is missing something, Bast stops at start-up and says what to add: for example
 `'auth' needs 'database': add it to features in config/app.py`, or `APP_KEY must be at least 32

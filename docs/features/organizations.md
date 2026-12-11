@@ -305,6 +305,10 @@ the backfill refuses if other organizations already hold rows. The step-by-step 
   organization or to change a member's role (the models exist; write an action).
 - A member cannot leave an organization on their own: removing yourself is refused, so an owner or admin
   removes you.
+- Removing a member (`remove_member`) also closes their [realtime](realtime.md#how-a-connection-learns-it-must-end)
+  connections in that organization at once (`4442`), in every process. Code of yours that deletes a
+  `Membership` another way should emit the same `member.removed` event, or the connections close only at the
+  next periodic re-check.
 - A member's [personal MCP tokens](mcp-tokens.md#what-cuts-a-token-off) stop working only when their
   `Membership` row is deleted. [Removing a member](#members) does that. An app that "removes" a member by
   changing their role or soft-deleting the row leaves those tokens working. After a deleted membership, the old tokens stay refused even if the user rejoins.

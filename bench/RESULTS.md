@@ -246,6 +246,57 @@ Celery's default for a team that wants job status, kept on purpose rather than h
 lets the worker take several messages ahead and slightly favours Celery's throughput; Bast's worker has no such
 setting.
 
+## The realtime rung: WebSocket connections and messages
+
+The `realtime` feature's WebSocket door, measured on its own (`bench/ladder/realtime.py`, app
+`bench/ladder/realtime_app.py`): the door with no database and the memory broker, under Granian with 1 worker,
+driven by a `websockets` client in another process on the same machine. There is no FastAPI twin: the rung measures
+the door's own cost, not a comparison. On the same connections, in order:
+
+- **connect**: open 1000 sockets (200 handshakes in flight) and authenticate each: connections per second, and the
+  p50/p99 of handshake plus `auth`.
+- **calls**: each connection calls `echo` with one call in flight, for 15 s: calls per second (a message in and one
+  out each), and the round trip.
+- **fan-out**: every connection subscribes to one topic, and another connection publishes 50 ticks: messages
+  delivered per second (50 x 1000 / elapsed), and the delay from publish to receipt.
+
+<!-- realtime:start -->
+Run on 2026-12-06 at commit `1cbe2d0` with `python -m bench.ladder.realtime --connections 1000 --duration 15
+--publishes 50 --runs 3`, on the macOS development machine (10 CPUs), **not in Docker and not on an idle machine: the
+load average was 60 to 65 throughout**, from other work running at the same time. These numbers are a floor, not a
+baseline. Each value is the median of 3 runs, each on a fresh server; every run is in
+`bench/ladder/results-realtime.json`.
+
+| phase | measure | median of 3 | p99 (ms) | the 3 runs |
+|---|---|---|---|---|
+| connect | 1000 connections opened and authenticated | 270.0 /s | 931 | 173.3, 270.0, 356.2 /s |
+| calls | `echo` round trips, 1000 connections, one in flight each | 1300.2 /s | 1311 | 1299.3, 1300.2, 3135.6 /s |
+| fan-out | 50 publishes x 1000 subscribers | 7974.2 msg/s | 590 | 6495.6, 7974.2, 13873.9 msg/s |
+
+Server (Granian's processes together): peak resident memory 247.5 MiB with 1000 connections (median; 233 to 262),
+4.3 CPU seconds per run (median). Unexpected closes: 0 in all three runs.
+<!-- realtime:end -->
+
+What it says, plainly:
+
+- **One process held 1000 connections** in every run and kept answering on all of them; none was closed by the
+  server (no `1013`), and every one of the 50,000 pushes per run arrived.
+- **Fan-out is cheaper than calls** per message: a publication is one pipeline run and one encoded frame queued
+  to every subscriber, where every call is a pipeline run of its own.
+- **The spread between runs is the machine's.** With the load average above 60 on 10 CPUs, the client, the
+  server and unrelated work queued for CPU (one run answered 2.4 times the calls of the others). Re-run it on an
+  idle machine, or in the ladder's Docker VM, before reading anything into the numbers; that run will replace
+  this block.
+- **How to read it.** The loop is closed: each connection has one call in flight, and the publisher waits for each
+  `tick` to be answered, so the rates are what the server answered at that concurrency, not an offered load it
+  kept up with. `echo` and `tick` touch no database, so this is the door's cheapest path. The server ran the
+  memory broker, one worker, `REALTIME_SEND_QUEUE=4096` (not the default 256, so a burst of ticks never closes a
+  slow reader) and the per-caller and waiting-for-`auth` limits lifted (every socket is one anonymous client on
+  127.0.0.1). Fan-out latency is the receiver's clock minus the sender's, both this machine's. Opening many
+  sockets needs file descriptors: the runner stops with the `ulimit -n` to set if it runs out.
+- Not measured: the Redis broker (every process sees every publication), record pushes (a database re-read per
+  receiver group) and many processes. A rung with Redis and several Granian workers is a follow-up.
+
 ## Rung 7: a signed-in page
 
 **Not yet measured.** No run of rung 7 has been made; there are no numbers for it here or in

@@ -29,7 +29,7 @@ def _finished(future: "asyncio.Future[None]") -> None:
         _logger.error("Invalidating the cache after a commit failed; the commit stands", exc_info=future.exception())
 
 ActorType = Literal["user", "api_key", "agent", "system", "anonymous"]
-Via = Literal["rest", "graphql", "tool", "internal", "job", "page"]
+Via = Literal["rest", "graphql", "tool", "websocket", "internal", "job", "page"]
 RequestJoin = Literal["continue", "finish", "follow_up"]
 """How a context joins the REST request's session (see `bast.hooks.SessionProvider.scope`)."""
 

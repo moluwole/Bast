@@ -40,6 +40,7 @@ imported. With no features, Bast is a plain action server, with no database and 
 | `storage` | files on named disks with expiring links, and files as action input | `APP_KEY` for the local disk; `Bast[storage]` for multipart uploads; `Bast[s3]` (which includes it) for S3-compatible disks |
 | `notifications` | notifications by mail and in an in-app list | `database` and `auth`; a mail notification needs `mail` |
 | `rate_limits` | limits on how often an action may be called, with built-in limits on login, registration and password reset ([details](features/rate-limiting.md)) | `REDIS_URL` and `Bast[rate-limits]`, or `RATE_LIMIT_STORE=memory` |
+| `realtime` | a WebSocket door at `/realtime`: calls through the same pipeline, and pushes to channels ([details](features/realtime.md)) | `REDIS_URL` and `Bast[realtime]`, or `REALTIME_BROKER=memory` (one process only) |
 | `cache` | a cache scoped to the organization, tag invalidation, cached read actions and `ETag`/`304` on REST reads ([details](features/cache.md)) | `REDIS_URL` and `Bast[cache]`, or `CACHE_STORE=memory` |
 | `reports` | report classes: policy-checked, organization-scoped dashboard data as rows or series, with an optional short cache ([details](features/reports.md)) | `database` |
 | `mcp` | actions marked `tool = True` served to AI agents as tools at `/mcp` ([details](features/mcp.md)); with `auth`, people can create personal tokens for their AI clients ([details](features/mcp-tokens.md)) | `Bast[mcp]`, and an ASGI server that runs the app's lifespan |
@@ -200,8 +201,9 @@ On by default. See [Refuse cross-site requests (CSRF)](how-to/csrf.md).
 | Setting | Default | Meaning |
 |---|---|---|
 | `QUEUE_DRIVER` | `redis` | `redis` (shared with `panther worker`) or `memory` (this process only) |
-| `REDIS_URL` | none | The Redis server for `QUEUE_DRIVER=redis`, `RATE_LIMIT_STORE=redis` and `CACHE_STORE=redis` |
+| `REDIS_URL` | none | The Redis server for `QUEUE_DRIVER=redis`, `RATE_LIMIT_STORE=redis`, `REALTIME_BROKER=redis` and `CACHE_STORE=redis` |
 | `RATE_LIMIT_STORE` | `redis` | With `rate_limits`: `redis` (uses `REDIS_URL`, shared by every process) or `memory` (counts per process) |
+| `REALTIME_BROKER` | `redis` | With `realtime`: `redis` (uses `REDIS_URL`, reaches every process) or `memory` (one process only). The other `REALTIME_*` settings are in the [settings reference](reference/settings.md#realtime) |
 | `CACHE_STORE` | `redis` | With `cache`: `redis` (uses `REDIS_URL`) or `memory` (this process only), or a store named in `config/cache.py` |
 | `CACHE_PREFIX` | `bast:cache:` | With `cache`: the start of every key the Redis store writes |
 | `CACHE_MAX_VALUE_BYTES` | `1048576` | With `cache`: the largest value stored |

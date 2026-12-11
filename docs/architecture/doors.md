@@ -1,12 +1,19 @@
-# REST and GraphQL doors
+# REST, GraphQL, MCP and WebSocket doors
 
 Bast serves every action through two doors, REST and GraphQL. Neither is hand-written per action.
 Both are generated from the same list of `ActionSpec`s when the app is built, and both call
 `run_action` ([the pipeline](action-pipeline.md)). This page says how the generation works, what the
 two doors have in common and where they differ.
 
-With the [`mcp` feature](../features/mcp.md) on, a third door serves the actions marked as tools at
-`/mcp`. It resolves the caller the same way and calls the same `run_action`, with `via = "tool"`.
+Two more doors exist behind features:
+
+- With the [`mcp` feature](../features/mcp.md) on, a third door serves the actions marked as tools at
+  `/mcp`. It resolves the caller the same way and calls the same `run_action`, with `via = "tool"`.
+- With the [`realtime` feature](../features/realtime.md) on, a fourth door, a WebSocket at `/realtime`,
+  serves any served action as a `call` message, and pushes records and topics to subscribers. It
+  resolves the caller from the first message (`auth`) and again on every call, and runs the same
+  pipeline with `via = "websocket"`. It is the only door that is not a request and a response: see
+  [the WebSocket door](#the-websocket-door).
 
 Source: [`doors.py`](https://github.com/moluwole/Bast/blob/main/src/bast/doors.py),
 [`rest.py`](https://github.com/moluwole/Bast/blob/main/src/bast/rest.py),
@@ -155,8 +162,8 @@ keep it below, since a value equal to the pool lets one request hold every conne
 - **No batching.** One operation per request.
 - **No `GET` queries.** The door is `POST` with a JSON body only.
 - **No multipart uploads.** Files go through [storage](../limitations.md#storage) links.
-- **No subscriptions, and no WebSockets.** Only HTTP requests are served. Other ASGI scopes are
-  ignored.
+- **No subscriptions.** A GraphQL query or mutation is one request and one response. Live updates
+  come from the [WebSocket door](#the-websocket-door); GraphQL subscriptions are planned to build on it.
 - **Introspection is always on.** It cannot be turned off from settings. GraphiQL (the browser IDE) is
   served at `GET /graphql` only when `GRAPHQL_IDE` is on; unset, that follows `DEBUG`, so it is off by
   default and on in a project made by `panther new`.
@@ -174,6 +181,28 @@ GraphQL answers `200` even when a field fails. The errors are in the body:
 
 See the [errors reference](../reference/errors.md) for the full shape.
 
+## The WebSocket door
+
+The [`realtime` feature](../features/realtime.md) adds one route, a WebSocket at `/realtime`, through the
+same list of specs. It differs from the other doors in what it holds, not in the rules it applies.
+
+| | REST, GraphQL, MCP | WebSocket |
+|---|---|---|
+| Unit | one request, one answer | a connection with many messages |
+| Credential | a header on every request | the first message (`auth`), never the URL |
+| Caller resolved | on every request | at `auth`, and again on every `call` |
+| `via` | `rest`, `graphql`, `tool` | `websocket` |
+| Errors | an HTTP status, or a GraphQL error | an `error` message with REST's error body |
+| Server to client | only the answer | the answer, and **pushes** the app publishes |
+| Uploads | multipart (REST, GraphQL) | refused: `unsupported_media_type` |
+
+Every `call` goes through `run_served`, the function REST uses, so the caller steps, organization,
+action middleware (and with it rate limits), policy, transaction, audit and events are the ones REST runs.
+A connection also ends when its credential stops working: see [Ending
+connections](../features/realtime.md#ending-connections). Pushes are the part with no REST counterpart: a
+record push re-reads the record as each receiver and applies their list scopes and `get` policy, so a push
+shows no one more than `get` would.
+
 ## Why one pipeline
 
 Bast could have given each door its own handler and tested them to agree. It did not, for three
@@ -187,7 +216,8 @@ reasons:
    is checked whichever door ran it.
 
 The cost: the doors are as capable as the pipeline and no more. Anything REST or GraphQL could do on
-its own (per-route behaviour, a streaming response, a WebSocket) is something Bast does not offer.
+its own (per-route behaviour, a streaming response) is something Bast does not offer. The WebSocket door
+is a door in this sense: it has no rules of its own.
 [Middleware](../features/middleware.md) runs around the doors, the same for each, not inside one.
 The [design decisions](design-decisions.md) page covers this trade.
 
@@ -195,5 +225,6 @@ The [design decisions](design-decisions.md) page covers this trade.
 
 - [The action pipeline](action-pipeline.md): what both doors call.
 - [Request lifecycle](request-lifecycle.md): REST step by step.
+- [Realtime (WebSockets)](../features/realtime.md): the WebSocket door.
 - [Errors reference](../reference/errors.md): the error body and the GraphQL error shape.
 - [Settings reference](../reference/settings.md): the limit settings.

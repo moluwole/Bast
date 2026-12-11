@@ -135,7 +135,7 @@ For production you build the image and run it on your own platform; see
 | `app` | always | Builds the image and serves it on `127.0.0.1:8000`. |
 | `db` | `database` | PostgreSQL 17, or MySQL 8.4 with `--database mysql`. Data is in the `db` volume. |
 | `migrate` | `database` | Runs `panther migration:run` once and exits. The app, worker and scheduler wait for it to succeed. |
-| `redis` | `jobs`, `rate_limits` or `cache` | Valkey 8 (a Redis-compatible server), with a password. |
+| `redis` | `jobs`, `rate_limits`, `cache` or `realtime` | Valkey 8 (a Redis-compatible server), with a password. |
 | `worker` | `jobs` | `panther worker`, with a heartbeat health check. |
 | `scheduler` | `jobs`, and `config/schedule.py` has entries | `panther scheduler`, with a heartbeat health check. With no entries the scheduler would exit at start, so `panther docker` leaves it out and says so; add entries and run `panther docker --force`. |
 | `s3`, `s3-bucket` | `storage` | An S3 server (SeaweedFS) on `127.0.0.1:8333`, and a one-shot step that creates the bucket `bast-dev`. Data is in the `s3` volume. |

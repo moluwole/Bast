@@ -1,7 +1,7 @@
 # Testing a Bast app
 
 `bast.testing` runs your app in the test process and calls its actions the way a client would. One
-call goes through any of the four doors (REST, GraphQL, the MCP tool door or an internal call) and
+call goes through any of the five doors (REST, GraphQL, the MCP tool door, the WebSocket door or an internal call) and
 answers in one shape, so a test says what it expects once and runs it through every door.
 
 What it gives you:
@@ -144,8 +144,8 @@ def bast_settings(bast_settings: Settings) -> Settings:
 Each test starts from nothing:
 
 - **A new app**, built by your factory with `bast_settings`. The settings use a throwaway database, the
-  memory queue (`QUEUE_DRIVER=memory`), the memory mailer (`MAIL_MAILER=memory`), files under pytest's
-  `tmp_path`, an app key of the plugin's own and `APP_URL=http://test`. `.env` is not read.
+  memory queue (`QUEUE_DRIVER=memory`), the memory mailer (`MAIL_MAILER=memory`), the memory realtime
+  broker (`REALTIME_BROKER=memory`), files under pytest's `tmp_path`, an app key of the plugin's own and `APP_URL=http://test`. `.env` is not read.
 - **Clean tables.** Ids start again at 1 in each test.
 - **Storage under `tmp_path`.** Every disk in `config/storage.py`, an S3 one included, becomes a local
   disk under `tmp_path`, so a test never reaches a bucket.

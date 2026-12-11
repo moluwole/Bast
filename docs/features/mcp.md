@@ -202,6 +202,6 @@ The path is fixed at `/mcp`. The door also reads `APP_URL` (for the `Origin` che
 - Reference: [MCP](../reference/mcp.md), [the kernel](../reference/bast.md) (`Action.tool`,
   `Action.tool_description`).
 - Concepts: [AI safety](../ai-safety.md), [the action pipeline](../architecture/action-pipeline.md),
-  [REST and GraphQL doors](../architecture/doors.md), [actions](../actions.md), [models](../models.md).
+  [REST, GraphQL, MCP and WebSocket doors](../architecture/doors.md), [actions](../actions.md), [models](../models.md).
 - Features: [personal MCP tokens](mcp-tokens.md), [auth](auth.md), [organizations](organizations.md),
   [audit](audit.md).

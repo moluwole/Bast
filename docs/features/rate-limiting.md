@@ -2,7 +2,7 @@
 
 The `rate_limits` feature gives you **limits on how often an action may be called**. You declare
 a limit on an action, such as "10 a minute per caller", and Bast refuses the calls over it with a
-`429` before the action runs. It works the same on REST, GraphQL and the MCP tool door. Login, registration and
+`429` before the action runs. It works the same on REST, GraphQL, the MCP tool door and the WebSocket door. Login, registration and
 password reset are limited out of the box once the feature is on.
 
 Use it to slow password guessing, stop one client from using up a costly action, or cap what an
@@ -84,7 +84,7 @@ A limit is a `RateLimit`. An action takes a tuple of them in `rate_limits`; a ca
 RateLimit("10/minute")                         # 10 a minute per caller
 RateLimit("5/15minutes", by="ip")              # 5 every 15 minutes per client address
 RateLimit("100/hour", by=("organization", "actor"), burst=10)
-RateLimit("20/day", by="credential", doors=("rest", "tool"), fail="closed")
+RateLimit("20/day", by="credential", doors=("rest", "tool", "websocket"), fail="closed")
 ```
 
 | Argument | Default | Meaning |
@@ -92,7 +92,7 @@ RateLimit("20/day", by="credential", doors=("rest", "tool"), fail="closed")
 | `rate` | none, required | `"<count>/<n?><unit>"`: the unit is `second`, `minute`, `hour` or `day` (a trailing `s` is fine), so `"10/minute"` and `"5/15minutes"` |
 | `by` | `"caller"` | what is counted separately: one kind, or a tuple of kinds, which counts each combination ([below](#what-a-limit-counts-by)) |
 | `burst` | the whole `count` | how many calls may arrive back to back before the steady rate applies |
-| `doors` | all four | which doors enforce it: `"rest"`, `"graphql"`, `"tool"` (MCP), `"page"` (the [`views` feature](views.md)'s pages). A list written before pages existed (`("rest", "graphql", "tool")`) leaves pages out: with `views` on, start-up logs a warning naming each such action |
+| `doors` | all five | which doors enforce it: `"rest"`, `"graphql"`, `"tool"` (MCP), `"websocket"` ([Realtime](realtime.md)), `"page"` (the [`views` feature](views.md)'s pages). A list written before pages existed (`("rest", "graphql", "tool")`) leaves pages and WebSocket connections out: with `views` on, start-up logs a warning naming each such action, and with `realtime` on, another for the `"websocket"` door |
 | `fail` | the app's `RATE_LIMIT_FAIL` | `"open"` or `"closed"`: what this limit does when the store is down ([below](#when-the-store-is-down)) |
 
 Everything is checked when the `RateLimit` is built, so a typo such as `"10/minut"` or `by="user"` stops
@@ -312,7 +312,7 @@ TCP (`uvicorn --host 127.0.0.1`) and list it in `TRUSTED_PROXIES`.
   is not counted. The limiter protects the actions, not the credential check. A per-address flood guard on
   the middleware API is planned ([Not in Bast yet](../project/not-yet.md)); until then, limit at the proxy.
 - **Jobs and internal calls.** [Jobs](jobs.md), `bast.run_action` and other calls from code are never
-  limited: no door sits in front of them, and the limiter only runs for calls from REST, GraphQL and MCP.
+  limited: no door sits in front of them, and the limiter only runs for calls from REST, GraphQL, MCP and WebSocket.
 - **Storage links and `/health`.** They are not actions, so they have no limits.
 - **Anything with no limit declared.** An action with no `rate_limits`, no `limits` entry, no built-in limit
   and no `default` is not limited.
@@ -327,8 +327,8 @@ calls there, because the limiter already logs and audits them. It refuses before
 refused call never changes data.
 
 Among features, the order is the install order (`database`, `auth`, `organizations`, `audit`, `jobs`, `mail`,
-`storage`, `notifications`, `mcp`, `views`, `rate_limits`, `cache`), and the first installed is the outermost. `cache` adds no
-middleware, so `rate_limits` is the innermost feature middleware. A feature installed after it would run inside the limiter, not around it.
+`storage`, `notifications`, `mcp`, `realtime`, `views`, `rate_limits`, `cache`, `reports`), and the first installed is the outermost.
+`cache` and `reports` add no middleware, so `rate_limits` is the innermost feature middleware. A feature installed after it would run inside the limiter, not around it.
 
 ## Related
 

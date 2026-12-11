@@ -251,6 +251,36 @@ class Settings(BaseSettings):
     """What a limit does when the store cannot be reached (`RATE_LIMIT_FAIL`): let the call through (open) or refuse it
     (closed). A limit that sets its own `fail` keeps it; the built-in auth limits fail closed."""
 
+    realtime_broker: Literal["redis", "memory"] = "redis"
+    """How the `realtime` feature fans a publication out (`REALTIME_BROKER`): Redis pub/sub (`REDIS_URL`), reaching
+    every process, or memory, which reaches only this process's connections (one worker, tests, development)."""
+    realtime_redis_channel: str = Field(default="bast:realtime", min_length=1)
+    """The Redis pub/sub channel the `realtime` feature publishes on (`REALTIME_REDIS_CHANNEL`); apps sharing one
+    Redis need different ones."""
+    realtime_auth_timeout: float = Field(default=5, gt=0, allow_inf_nan=False)
+    """Seconds a new WebSocket connection has to send its `auth` message (`REALTIME_AUTH_TIMEOUT`); then closed 4408."""
+    realtime_idle_timeout: float = Field(default=60, gt=0, allow_inf_nan=False)
+    """Seconds a connection may stay silent (no message, not even a `ping`) before it is closed 4408
+    (`REALTIME_IDLE_TIMEOUT`)."""
+    realtime_max_message_bytes: int = Field(default=65536, ge=1)
+    """The largest message a client may send (`REALTIME_MAX_MESSAGE_BYTES`); a larger one closes the connection 1009."""
+    realtime_max_connections_per_user: int = Field(default=10, ge=1)
+    """Open connections one actor may hold in one process (`REALTIME_MAX_CONNECTIONS_PER_USER`); anonymous
+    connections count per client address. One more is closed 4429."""
+    realtime_max_pending_per_address: int = Field(default=10, ge=1)
+    """Connections one client address (an IPv6 one by its /64) may hold open before they authenticate
+    (`REALTIME_MAX_PENDING_PER_ADDRESS`); one more is refused at the handshake (429)."""
+    realtime_max_pending: int = Field(default=1000, ge=1)
+    """Connections one process holds open before they authenticate, from every address together
+    (`REALTIME_MAX_PENDING`); one more is refused at the handshake (429)."""
+    realtime_max_subscriptions: int = Field(default=100, ge=1)
+    """Channels one connection may subscribe to at once (`REALTIME_MAX_SUBSCRIPTIONS`)."""
+    realtime_send_queue: int = Field(default=256, ge=1)
+    """Messages waiting to be written to one connection (`REALTIME_SEND_QUEUE`); a client too slow to keep the
+    queue below this is closed 1013, never buffered without limit."""
+    realtime_recheck_interval: float = Field(default=30, gt=0, allow_inf_nan=False)
+    """Seconds between two checks of a connection's credential and membership (`REALTIME_RECHECK_INTERVAL`): the
+    longest a revocation Bast is not told about directly takes to close the connection."""
     cache_store: str = "redis"
     """The default cache store (`CACHE_STORE`, the `cache` feature): a store named in `config/cache.py`, or (without
     that file) `redis` (`REDIS_URL`), shared by every process, or `memory`, one process's own (tests, development)."""

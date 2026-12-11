@@ -51,6 +51,11 @@ def queued_handlers(name: str) -> list[QueuedHandler]:
     return list(_queued.get(name, []))
 
 
+CREDENTIALS_CHANGED: Final = "bast.auth.credentials_changed"
+"""Emitted (by `bast.auth`) when an actor's credential stops working: an API key revoked or rotated, a user
+signed out everywhere. Payload: `{"actor_type": ..., "actor_id": ...}`. The realtime door re-checks their
+open connections on it. Defined here, once, so the emitter and the listener cannot drift apart."""
+
 QUEUED_EVENT: Final = "bast.events.queued"
 """The internal event `Context.emit` raises, once per queued handler, to carry a `Delivery`."""
 

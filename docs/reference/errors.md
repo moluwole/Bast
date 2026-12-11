@@ -122,6 +122,28 @@ until the call can succeed.
 An empty request body for `POST` or `PATCH` is `{}`. A body that is not valid JSON, or is JSON but not an
 object, is a `422`.
 
+## A database refusal
+
+A unique, foreign-key, not-null or check violation, or a value the database rejects, is `InvalidInput`.
+`save()`, `delete()`, a query and an action all answer it this way. A lock wait that timed out is
+`Busy`. The message never quotes the database: it says only that the record conflicts with existing
+data or that the value was invalid. The database's error is not chained either, because SQLAlchemy's
+error holds every bound value of the statement. Both `__cause__` and `__context__` are `None`.
+
+What an operator needs is on the error as `database`, a `DatabaseRefusal` that names no values:
+
+| Field | What it holds |
+|---|---|
+| `error` | SQLAlchemy's class: `IntegrityError`, `DataError`, `OperationalError` or `StatementError` |
+| `code` | The driver's code: the SQLSTATE on PostgreSQL (such as `23505`) and SQL Server (such as `23000`), the result code's name on SQLite (such as `SQLITE_CONSTRAINT_UNIQUE`), or the error number on MySQL (such as `1062`) |
+| `constraint` | The constraint's name (PostgreSQL), or the `table.column` list (SQLite). `None` on MySQL and SQL Server, whose messages quote the row's values beside the name |
+
+`database` is `None` on any error that did not come from the database.
+
+A refusal rolls back the context's transaction. If your code catches the `InvalidInput` from `save()`,
+do not go on using the context's session: SQLAlchemy refuses it with a `PendingRollbackError`, whose
+message repeats the database's error text. Let the error leave the context, or start a new one.
+
 ## The GraphQL error shape
 
 GraphQL answers `200` for a request it could run, even when a field failed. Errors are in the `errors`
@@ -193,6 +215,8 @@ A batched request (a JSON array) is answered `400` with the REST error body and 
 ::: bast.errors.NotFound
 
 ::: bast.errors.InvalidInput
+
+::: bast.errors.DatabaseRefusal
 
 ::: bast.errors.RateLimited
 

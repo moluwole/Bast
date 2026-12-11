@@ -20,7 +20,7 @@ from bast.auth.actions import Login, Refresh, RegisterWithoutOrganizations, Requ
 from bast.auth.models import email_verified
 from bast.auth.verification import ChangeEmail, RequestEmailVerification
 from bast.database import Database
-from bast.errors import ConfigurationError, InvalidInput, PolicyDenied, Unauthenticated
+from bast.errors import ConfigurationError, DatabaseRefusal, InvalidInput, PolicyDenied, Unauthenticated
 from bast.hooks import get_hooks
 from bast.organizations import AcceptInvitation, InviteMember
 from bast.pipeline import run_action
@@ -699,6 +699,7 @@ async def _refused_as_taken(token: str) -> None:
         await run(ConfirmEmail, {"token": token})
     assert refused.value.message == "An account with this email already exists"
     assert refused.value.details == {"email": "Already registered"}
+    assert [refused.value.__cause__, refused.value.__context__] == [None, None]  # not the save's refusal
 
 
 async def test_confirm_change_refused_if_address_taken_meanwhile(database: Database) -> None:
@@ -728,6 +729,29 @@ async def test_confirm_change_unique_violation_refused_as_taken(
     monkeypatch.setattr(verification, "user_by_email", nobody)
     await _refused_as_taken(token)
     await _assert_nothing_changed(before, registered["refresh_token"], token)
+
+
+@pytest.mark.parametrize("refusal", [None, DatabaseRefusal("DataError", "22001")], ids=["not-database", "data-error"])
+async def test_confirm_change_other_refusals_are_not_taken(
+    database: Database, monkeypatch: pytest.MonkeyPatch, refusal: DatabaseRefusal | None
+) -> None:
+    """Only a unique violation is answered as a taken address: any other refusal of the save is raised as it is."""
+    await register()
+    token = await _change_token()
+    save = User.save
+
+    async def refuse(self: User) -> None:
+        if self.email == NEW_EMAIL:
+            error = InvalidInput("Some other refusal")
+            error.database = refusal
+            raise error
+        await save(self)
+
+    monkeypatch.setattr(User, "save", refuse)
+    with pytest.raises(InvalidInput) as refused:
+        await run(ConfirmEmail, {"token": token})
+    assert refused.value.message == "Some other refusal"
+    assert refused.value.database == refusal
 
 
 async def test_second_change_supersedes_first(database: Database) -> None:

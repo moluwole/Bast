@@ -17,6 +17,7 @@ from sqlalchemy import Dialect, insert, select
 from sqlalchemy.exc import IntegrityError
 
 from bast._context import Context, context, current_context, system
+from bast.database.refusal import refused_input, refusal_of
 from bast.errors import BastError, ConfigurationError, InvalidInput, MissingContextError, PolicyDenied
 from bast.hooks import get_hooks
 from bast.models.query import BIGINT_MAX
@@ -150,7 +151,7 @@ async def _insert(ctx: Context, values: list[dict[str, Any]]) -> list[int]:
     is global and refers only to global models, so the flush-time organization rules have nothing to check; the
     session's statement hook still refuses it in a read-only context and records the write for the audit.
     Elsewhere (MySQL) the rows are added and flushed together, one INSERT each. A row the database refuses is
-    `InvalidInput`, as with `save()`."""
+    `InvalidInput`, as with `save()`, chained to nothing (the database's error holds every row's values)."""
     session = ctx.session
     table = InAppNotification.__table__
     try:
@@ -169,7 +170,9 @@ async def _insert(ctx: Context, values: list[dict[str, Any]]) -> list[int]:
             raise
         return [row.id for row in rows]
     except IntegrityError as exc:  # the transaction is rolled back; the context fails as a whole
-        raise InvalidInput("This InAppNotification conflicts with existing data or is missing a required value") from exc
+        refused = refusal_of(exc)
+    # Raised outside the `except`: no __cause__ or __context__ (the IntegrityError holds every row's title, body, data).
+    raise refused_input("This InAppNotification conflicts with existing data or is missing a required value", refused)
 
 
 def _returns_many(dialect: Dialect) -> bool:

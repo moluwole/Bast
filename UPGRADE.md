@@ -15,6 +15,23 @@ the [quickstart](docs/quickstart.md) shows.
 
 ## Unreleased
 
+### Database and SMTP errors are no longer chained to the error raised in their place
+
+**Likelihood of impact: low.**
+
+- **`InvalidInput` and `Busy` for a database refusal have no `__cause__` or `__context__`.** This covers
+  a constraint violation from `save()`, `delete()`, a query or an action, and a lock wait that timed
+  out. SQLAlchemy's error held every bound value of the statement. **If your code read
+  `error.__cause__`** to tell a constraint violation apart, read `error.database` instead. It is a
+  `DatabaseRefusal` (`error`, `code`, `constraint`), for example
+  `error.database is not None and error.database.error == "IntegrityError"`.
+- **A failed SMTP send raises its `MailError` with no `__cause__` or `__context__`**, because smtplib's
+  error held the recipients. Its message still names smtplib's class and the reply code.
+- **A session provider of your own:** the pipeline now raises what `translate_error` returns with no
+  chain. To keep a summary for operators, set it on the result's `database`.
+- Error reporters that capture frame locals (Sentry by default) can still send those values. See
+  [Error reporters and frame locals](docs/deployment/observability.md#error-reporters-and-frame-locals).
+
 ### Mail: background delivery without `jobs`, a max age for queued mail, canonical content types
 
 **Likelihood of impact: low.**

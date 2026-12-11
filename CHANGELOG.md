@@ -15,10 +15,10 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 ### Security
 
 - The GraphiQL page (`GRAPHQL_IDE`) no longer keeps its headers editor, where the bearer token or API key
-  goes, in the browser's `localStorage`: header persistence is off, and the headers GraphiQL saved with each
-  query in its history and favourites are dropped. Clear the site's data in a browser that used GraphiQL
-  before. A Strawberry release whose GraphiQL page Bast cannot change this way is refused when the app is built
-  with `GRAPHQL_IDE` on (`ConfigurationError`).
+  goes, in the browser's `localStorage`: header persistence is off, and the headers GraphiQL saves with each
+  query in its history, favourites and tabs are dropped. The headers 2.0.0a1 saved are removed the next time
+  the page loads on that origin. A Strawberry release whose GraphiQL page Bast cannot change this way is
+  refused when the app is built with `GRAPHQL_IDE` on (`ConfigurationError`).
 
 ## [2.0.0a1] - 2026-12-11
 

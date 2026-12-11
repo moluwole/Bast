@@ -874,36 +874,56 @@ def uploads_served(specs: Iterable[ActionSpec], features: Iterable[str]) -> bool
     return "storage" in features and any(spec.upload_params for spec in served(specs))
 
 
-_PERSIST_HEADERS: Final = re.compile(r"shouldPersistHeaders\s*:\s*\w+,")
+_PERSIST_HEADERS: Final = re.compile(r"shouldPersistHeaders\s*:\s*\w+")
 _HEAD_END: Final = "</head>"
 _STORAGE_SCRIPT: Final = """    <script>
-      // Bast: GraphiQL writes its history and favourites (graphiql:queries, graphiql:favorites) to
-      // localStorage with the headers of each query, whatever shouldPersistHeaders says. The headers are
-      // where the credential goes, so they are dropped before anything is written.
+      // Bast: GraphiQL writes the headers of each query (where the credential goes) to localStorage with its
+      // history, favourites and tabs, whatever shouldPersistHeaders says. This storage drops them before
+      // anything is written, and cleans what an earlier page saved (Bast 2.0.0a1 kept the headers).
       function bastStorageWithoutHeaders() {
-        const withHeaders = /^graphiql:(queries|favorites)$/;
+        // The keys that hold headers inside them, and what each header value becomes there.
+        const withHeaders = { "graphiql:queries": undefined, "graphiql:favorites": undefined, "graphiql:tabState": null };
         let storage;
         try {
           storage = window.localStorage;
         } catch (error) {
           return undefined;
         }
-        function setItem(key, value) {
-          if (!withHeaders.test(key)) {
-            storage.setItem(key, value);
-            return;
-          }
+        // What to write for `key`, or null to write nothing (and remove what is there).
+        function withoutHeaders(key, value) {
+          if (key === "graphiql:headers") return null;
+          if (!Object.hasOwn(withHeaders, key)) return value;
           let saved;
           try {
             saved = JSON.parse(value);
           } catch (error) {
-            return;
+            return null;
           }
-          storage.setItem(key, JSON.stringify(saved, (name, item) => (name === "headers" ? undefined : item)));
+          return JSON.stringify(saved, (name, item) => (name === "headers" ? withHeaders[key] : item));
+        }
+        function setItem(key, value) {
+          const kept = withoutHeaders(String(key), String(value));
+          if (kept === null) storage.removeItem(key);
+          else storage.setItem(key, kept);
+        }
+        try {
+          for (const key of ["graphiql:headers", ...Object.keys(withHeaders)]) {
+            const saved = storage.getItem(key);
+            if (saved !== null) setItem(key, saved);
+          }
+        } catch (error) {
+          return undefined;
+        }
+        // As GraphiQL's own wrapper: "Clear data" and the count reach only GraphiQL's keys, not the app's.
+        const graphiqlKeys = () => Object.keys(storage).filter((key) => key.startsWith("graphiql:"));
+        function clear() {
+          for (const key of graphiqlKeys()) storage.removeItem(key);
         }
         return new Proxy(storage, {
           get(target, name) {
             if (name === "setItem") return setItem;
+            if (name === "clear") return clear;
+            if (name === "length") return graphiqlKeys().length;
             const found = Reflect.get(target, name);
             return typeof found === "function" ? found.bind(target) : found;
           },
@@ -915,9 +935,10 @@ _STORAGE_SCRIPT: Final = """    <script>
 
 def _headers_not_kept(page: str) -> str:
     """Strawberry's GraphiQL page, with nothing from its headers editor (where the credential goes) written to
-    the browser's `localStorage`: `shouldPersistHeaders: false` (GraphiQL's own default; Strawberry's template
-    says `true`), and a `storage` that drops the headers GraphiQL writes with each query in its history and
-    favourites, which `shouldPersistHeaders` does not cover (`_STORAGE_SCRIPT`).
+    the browser's `localStorage`: `shouldPersistHeaders: false` (GraphiQL's own default, which also hides its
+    toggle; Strawberry's template says `true`), and a `storage` that drops the headers GraphiQL writes with each
+    query in its history and favourites, which `shouldPersistHeaders` does not cover, and removes the headers an
+    earlier page saved (`_STORAGE_SCRIPT`). Its "Clear data" and count reach GraphiQL's keys only.
 
     Raises `ConfigurationError` when the template no longer has the GraphiQL props or the `</head>` this
     changes (a Strawberry upgrade), rather than serve a page that keeps the credential."""
@@ -926,7 +947,7 @@ def _headers_not_kept(page: str) -> str:
             "Strawberry's GraphiQL page changed: Bast cannot keep the headers editor out of localStorage. "
             "Set GRAPHQL_IDE=false, or use a strawberry-graphql version Bast supports."
         )
-    page = _PERSIST_HEADERS.sub("shouldPersistHeaders: false,\n          storage: bastStorageWithoutHeaders(),", page)
+    page = _PERSIST_HEADERS.sub("shouldPersistHeaders: false,\n          storage: bastStorageWithoutHeaders()", page)
     return page.replace(_HEAD_END, _STORAGE_SCRIPT + "  " + _HEAD_END)
 
 

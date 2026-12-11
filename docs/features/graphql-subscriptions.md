@@ -560,12 +560,17 @@ the contents of its headers editor as the `connection_init` payload, so put the 
 ```
 
 The headers are not kept. They live in the tab's memory only: Bast's GraphiQL page turns off GraphiQL's
-`shouldPersistHeaders` (Strawberry's own page turns it on), and drops the headers GraphiQL saves with each query
-in its history and favourites. Close or reload the tab and the headers editor is empty again; the query,
-variables, history and favourites are still kept in the browser's `localStorage`. GraphiQL's settings dialog can
-turn header persistence back on for one browser; the credential is then saved in `localStorage` on the app's
-origin until you turn it off or clear the site's data. Bast 2.0.0a1 saved the headers: clear the site's data
-in a browser that used GraphiQL with it.
+`shouldPersistHeaders` (Strawberry's own page turns it on), which also hides its toggle in the settings dialog,
+and drops the headers GraphiQL saves with each query in its history, favourites and tabs. Close or reload the
+tab and the headers editor is empty again. The query, variables, history and favourites are still kept in the
+browser's `localStorage`; two runs of one query with different headers are one history entry.
+
+Bast 2.0.0a1 kept the headers. The page removes what it saved (the headers editor, and the headers in the
+history, favourites and tabs) when it next loads, so open GraphiQL once on each origin you used it on, or clear
+the site's data.
+
+The page does this with a short inline script in its `<head>`. A `Content-Security-Policy` you add in front of
+GraphiQL that allows inline scripts by hash needs that script's hash too.
 
 The browser sends the page's origin, which the origin check compares with `APP_URL`. Open GraphiQL at the
 address `APP_URL` names: with the default `APP_URL=http://127.0.0.1:8000`, a page opened at

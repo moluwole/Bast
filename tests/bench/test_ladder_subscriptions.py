@@ -1,11 +1,15 @@
 """bench/ladder/subscriptions.py: each mode of the rung runs end to end against a local server with tiny numbers
 (no realtime phase) and gives the counts it should; and its pure parts."""
 
+import json
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
-from bench.ladder import commit_publishes, subscriptions
+from bench.ladder import subscriptions
 
 pytest.importorskip("granian")
 pytest.importorskip("websockets")
@@ -121,12 +125,16 @@ def test_trend_is_the_least_squares_slope() -> None:
     assert subscriptions.slope([(0, 5.0)]) == 0.0
 
 
-def test_commit_publishes_with_a_subscriber_delivers_every_row(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("APP_KEY", "bench-" + "k" * 40)
-    monkeypatch.setenv("DATABASE_URL", f"sqlite+aiosqlite:///{tmp_path}/bench.db")
-    monkeypatch.setenv("REALTIME_BROKER", "memory")
-    import asyncio
-
-    results = asyncio.run(commit_publishes._measure([1, 10], 1, 0, subscriber=True))  # pyright: ignore[reportPrivateUsage]
-    assert [row["rows"] for row in results] == [1, 10]
-    assert all(row["subscriber_received"] == row["rows"] for row in results)
+def test_commit_publishes_with_a_subscriber_delivers_every_row(tmp_path: Path) -> None:
+    # In a process of its own: the bench app's models and policies would stay registered in this one.
+    out = tmp_path / "results.json"
+    subprocess.run(
+        [sys.executable, "-m", "bench.ladder.commit_publishes", "--rows", "1", "10", "--repeat", "1", "--single", "0",
+         "--subscriber", "--out", str(out), "--label", "smoke"],
+        cwd=subscriptions.ROOT, env={**os.environ, "PYTHONPATH": str(subscriptions.ROOT)}, check=True,
+        capture_output=True, timeout=120,
+    )
+    report = json.loads(out.read_text())["smoke-subscriber/memory"]
+    assert report["subscriber"] is True and report["peak_rss_mib"] > 0
+    assert [row["rows"] for row in report["results"]] == [1, 10]
+    assert all(row["subscriber_received"] == row["rows"] and row["delivered_ms"] > 0 for row in report["results"])

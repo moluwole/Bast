@@ -24,15 +24,16 @@ root resolver checks the subscription as the caller (`check_subscribe`); a refus
 error (`forbidden`, `not_found`), so codes match queries, and comes back as the stream's one result with
 `data` null and the error's `path` set. Validation errors (depth, root-field count, unknown fields) come back
 the same way with no `path`. Once the check passed the resolver records on the stream the field, its
-arguments and the Hub keys to hold (`stream.keys`), then sets `stream.ready`; from then on each value put into
-the stream (`stream.put`: a `_Row` for a model field, the id for `deleted`, the JSON for a JSON event) is
-executed against the document and yielded, until `stream.close()`. Before each value the relation-load
+arguments and the Hub keys to hold (`stream.keys`), then calls `stream.mark_ready()` (its `on_ready` hook,
+then `stream.ready`); from then on each value put into the stream (`stream.put`: a `_Row` for a model field,
+the id for `deleted`, the JSON for a JSON event) is executed against the document and yielded, until
+`stream.close()`. Before each value the relation-load
 counter is reset, so `GRAPHQL_MAX_RELATION_LOADS` is per event.
 """
 
 import asyncio
 import inspect
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, Optional, cast
 
@@ -131,8 +132,8 @@ class SubscriptionStream:
     """One subscription's queue of values to execute, and what its root resolver learnt when it subscribed.
 
     The connection makes it and puts values in (`put`); the resolver sets `field`, `arguments` and `keys`
-    once the subscribe check passed, then `ready`. A subscription refused never sets `ready`: its result (the
-    error) ends the stream instead."""
+    once the subscribe check passed, then calls `mark_ready`. A subscription refused never sets `ready`: its
+    result (the error) ends the stream instead."""
 
     def __init__(self, maxsize: int) -> None:
         self.events: asyncio.Queue[Any] = asyncio.Queue(maxsize)
@@ -144,8 +145,17 @@ class SubscriptionStream:
         self.arguments: dict[str, Any] = {}
         """Its arguments (`{"id": 42}`, or empty), set before `ready`."""
         self.ready = asyncio.Event()
-        """Set once the subscribe check passed and `keys` are known."""
+        """Set once the subscribe check passed and `keys` are known (`mark_ready`)."""
+        self.on_ready: Callable[[], None] | None = None
+        """Called by `mark_ready` just before `ready` is set, in the same step: the connection holds `keys`
+        there, so no value published once the check passed can miss the stream."""
         self.closed = False
+
+    def mark_ready(self) -> None:
+        """The subscribe check passed and `keys` are set: run `on_ready`, then set `ready`."""
+        if self.on_ready is not None:
+            self.on_ready()
+        self.ready.set()
 
     def put(self, value: Any) -> bool:
         """Queue `value` to be executed; False when the queue is full (the subscriber is too slow). A value put
@@ -214,7 +224,7 @@ def _root_field(builder: _Builder, field: SubscriptionField) -> StrawberryField:
         stream.field = field
         stream.arguments = arguments
         stream.keys = hub_keys(field, arguments)
-        stream.ready.set()
+        stream.mark_ready()
         return _deliver(context)
 
     params = [inspect.Parameter("info", inspect.Parameter.KEYWORD_ONLY, annotation=strawberry.Info)]

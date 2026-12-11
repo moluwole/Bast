@@ -4,8 +4,8 @@ the `realtime` feature when the app is."""
 
 import asyncio
 import logging
-from collections.abc import AsyncGenerator, Sequence
-from typing import TYPE_CHECKING, Any, Final
+from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
+from typing import TYPE_CHECKING, Any, Final, cast
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext
 
 from starlette.datastructures import Headers
@@ -31,6 +31,8 @@ from bast.settings import Settings
 
 if TYPE_CHECKING:
     import strawberry
+
+    from bast.models.base import Model
 
 logger = logging.getLogger("bast.realtime")
 
@@ -167,7 +169,7 @@ class Realtime:
         if published.get("kind") == "recheck":
             self._recheck(published)
             return
-        if not self.hub.has_subscribers(str(published.get("channel"))):
+        if not self._has_receivers(published):
             return  # with Redis every process sees every publication: most have no subscriber here
         try:
             self._inbox.put_nowait(published)
@@ -176,6 +178,14 @@ class Realtime:
             return
         if self._worker is None or self._worker.done():
             self._worker = asyncio.create_task(self._deliver_all())
+
+    def _has_receivers(self, published: dict[str, Any]) -> bool:
+        """Whether a connection of this process holds what `published` is for: its channel, or for a GraphQL
+        subscription message its key (`gql/<key>`) or that key for its one record (`gql/<key>/<id>`)."""
+        if published.get("kind") != "graphql":
+            return self.hub.has_subscribers(str(published.get("channel")))
+        key, record_id = f"gql/{published.get('key')}", published.get("id")
+        return self.hub.has_subscribers(key) or (record_id is not None and self.hub.has_subscribers(f"{key}/{record_id}"))
 
     async def _deliver_all(self) -> None:
         while True:
@@ -187,9 +197,13 @@ class Realtime:
 
     async def deliver(self, published: dict[str, Any]) -> None:
         """Hand a broker message to this process's connections: those in exactly its organization subscribed
-        to its channel; a record re-read per receiver group (see the module docstring)."""
+        to its channel; a record re-read per receiver group (see the module docstring). A GraphQL subscription
+        message goes to `_deliver_graphql`."""
         if published.get("kind") == "recheck":
             self._recheck(published)
+            return
+        if published.get("kind") == "graphql":
+            await self._deliver_graphql(published)
             return
         organization, channel, event = published.get("organization"), published["channel"], published["event"]
         receivers = [
@@ -208,36 +222,69 @@ class Realtime:
         spec = self._records.get(published["model"])
         if spec is None or spec.resource is None:
             return
-        groups: dict[tuple[Actor, int | None], list[BaseConnection]] = {}
+        record_id = published["id"]
+
+        async def read(actor: Actor, org: int | None) -> bytes | None:
+            return await self._read_as(spec, actor, org, record_id)
+
+        def send(members: list[BaseConnection], actor: Actor, org: int | None, body: bytes) -> None:
+            _send(members, channel, push(channel, event, body))  # still subscribed, after the re-read
+
+        await _per_group(receivers, organization, read, send, published["model"], channel)
+
+    async def _deliver_graphql(self, published: dict[str, Any]) -> None:
+        """Hand a GraphQL subscription message (`bast.subscriptions`) to the subscriptions of this process's
+        GraphQL connections in exactly its organization holding its key, or its key for its one record. A record
+        is re-read per receiver group (actor, organization) as `_read_record` does, and queued to each
+        subscription of the group as a `_Row` with the group's caller, which its selection then runs over; one
+        the group cannot read is skipped for it. `deleted` goes to the subscribers of that record only, as its id
+        (it cannot be re-read: they were checked when they subscribed). A JSON event's data goes as it is."""
+        from bast.realtime.graphql_ws import GraphQLConnection
+
+        organization, record_id = published.get("organization"), published.get("id")
+        key = f"gql/{published['key']}"
+        scoped = None if record_id is None else f"{key}/{record_id}"
+        holders = self.hub.subscribers(key)
+        if scoped is not None:
+            holders |= self.hub.subscribers(scoped)
+        receivers = [
+            connection
+            for connection in holders
+            if isinstance(connection, GraphQLConnection)
+            and connection.caller.organization_id == organization
+            and not connection.closing
+        ]
+        field = None
         for connection in receivers:
-            groups.setdefault((connection.caller.actor, organization), []).append(connection)
-        slots = asyncio.Semaphore(_READ_CONCURRENCY)
+            field = connection.field_for(key) or (connection.field_for(scoped) if scoped is not None else None)
+            if field is not None:
+                break
+        if field is None:
+            return
+        if field.model is None:  # a JSON event: no record to re-read
+            data = published.get("data")
+            for connection in receivers:
+                connection.deliver(key, None, data)
+            return
+        if not isinstance(record_id, int) or scoped is None:
+            return
+        if field.by_id == "required":  # deleted: only to the record's own subscribers, never re-read
+            for connection in receivers:
+                connection.deliver(scoped, None, record_id)
+            return
+        get_spec = field.get_spec
+        assert get_spec is not None  # a model field has its served `get`
+        from bast.graphql import _Caller, _Row  # pyright: ignore[reportPrivateUsage]
 
-        async def one(actor: Actor, org: int | None, members: list[BaseConnection]) -> bool:
-            async with slots:
-                try:
-                    body = await asyncio.wait_for(self._read_as(spec, actor, org, published["id"]), _GROUP_TIMEOUT)
-                except TimeoutError:
-                    return False
-                except Exception:
-                    logger.exception("Re-reading a published %s record for its subscribers failed", published["model"])
-                    return False
-            if body is not None:
-                _send(members, channel, push(channel, event, body))  # still subscribed, after the re-read
-            return True
+        async def read(actor: Actor, org: int | None) -> "Model | None":
+            return await self._read_record(get_spec, actor, org, record_id, label="graphql.push")
 
-        tasks = [asyncio.create_task(one(actor, org, members)) for (actor, org), members in groups.items()]
-        finished, late = await asyncio.wait(tasks, timeout=_PUBLICATION_DEADLINE)
-        for task in late:
-            task.cancel()
-        if late:
-            await asyncio.gather(*late, return_exceptions=True)
-        delivered = sum(1 for task in finished if not task.cancelled() and task.exception() is None and task.result())
-        if delivered < len(tasks):
-            logger.warning(
-                "Realtime push on %s delivered to %d of %d receiver groups: the rest timed out or failed",
-                channel, delivered, len(tasks),
-            )
+        def send(members: list[BaseConnection], actor: Actor, org: int | None, record: "Model") -> None:
+            row = _Row(record, _Caller(actor, org))
+            for connection in members:
+                cast(GraphQLConnection, connection).deliver(key, record_id, row)  # what it still holds now
+
+        await _per_group(receivers, organization, read, send, str(published.get("model")), key)
 
     def _recheck(self, published: dict[str, Any]) -> None:
         """Re-check, now, this process's connections of the actor a credential change names (in the
@@ -252,9 +299,18 @@ class Realtime:
 
     async def _read_as(self, spec: ActionSpec, actor: Actor, org: int | None, record_id: int) -> bytes | None:
         """The record rendered as `actor` in `org` would get it from the `get` action; None when they cannot."""
+        record = await self._read_record(spec, actor, org, record_id)
+        return None if record is None else dumps(record)
+
+    async def _read_record(
+        self, spec: ActionSpec, actor: Actor, org: int | None, record_id: int, *, label: str = "realtime.push"
+    ) -> "Model | None":
+        """The record as `actor` in `org` would get it from `spec` (a model's `get`): read in their organization
+        and list scopes, in a read-only context of their own, then checked by the `get` policy. None when they
+        cannot see it or the policy refuses it."""
         assert spec.resource is not None
         async with open_context(
-            actor=actor, org=org, via="websocket", label="realtime.push",
+            actor=actor, org=org, via="websocket", label=label,
             defer_events=True, read_only=True, audit_writes=False,
         ):
             record = await spec.resource.where(id=record_id).first()
@@ -264,7 +320,7 @@ class Realtime:
                 await policies.check(spec.policy, actor, record)
             except PolicyDenied:
                 return None
-            return dumps(record)
+            return record
 
     def recheck_soon(self, connection: BaseConnection) -> None:
         """Check `connection`'s caller again soon (a call was refused as it: the credential may be gone)."""
@@ -359,6 +415,50 @@ async def _refuse_subprotocol(websocket: WebSocket) -> None:
         )
     except Exception:  # the client left, or stalled, in the meantime
         pass
+
+
+async def _per_group[T](
+    receivers: Sequence[BaseConnection],
+    organization: int | None,
+    read: Callable[[Actor, int | None], Awaitable[T | None]],
+    send: Callable[[list[BaseConnection], Actor, int | None, T], None],
+    model: str,
+    where: str,
+) -> None:
+    """Re-read a published record once per receiver group (actor, organization) with `read`, and `send` what
+    each group may see to its members: at most `_READ_CONCURRENCY` groups at a time, each within
+    `_GROUP_TIMEOUT`, all within `_PUBLICATION_DEADLINE`. A group whose read fails or is late misses this
+    publication (logged); one that reads None (cannot see the record) is skipped."""
+    groups: dict[tuple[Actor, int | None], list[BaseConnection]] = {}
+    for connection in receivers:
+        groups.setdefault((connection.caller.actor, organization), []).append(connection)
+    slots = asyncio.Semaphore(_READ_CONCURRENCY)
+
+    async def one(actor: Actor, org: int | None, members: list[BaseConnection]) -> bool:
+        async with slots:
+            try:
+                value = await asyncio.wait_for(read(actor, org), _GROUP_TIMEOUT)
+            except TimeoutError:
+                return False
+            except Exception:
+                logger.exception("Re-reading a published %s record for its subscribers failed", model)
+                return False
+        if value is not None:
+            send(members, actor, org, value)
+        return True
+
+    tasks = [asyncio.create_task(one(actor, org, members)) for (actor, org), members in groups.items()]
+    finished, late = await asyncio.wait(tasks, timeout=_PUBLICATION_DEADLINE)
+    for task in late:
+        task.cancel()
+    if late:
+        await asyncio.gather(*late, return_exceptions=True)
+    delivered = sum(1 for task in finished if not task.cancelled() and task.exception() is None and task.result())
+    if delivered < len(tasks):
+        logger.warning(
+            "Realtime push on %s delivered to %d of %d receiver groups: the rest timed out or failed",
+            where, delivered, len(tasks),
+        )
 
 
 def _send(connections: list[BaseConnection], channel: str, data: bytes) -> None:

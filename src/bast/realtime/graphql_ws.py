@@ -18,13 +18,16 @@ same send queue, limits, authentication, actor count, expiry and re-checks as /r
    (`bast._graphql_subscriptions`): a document the schema refuses (syntax, validation, depth, not a
    subscription) is answered `error` with its errors; a subscribe check that refuses comes back as one result,
    answered `next` (data null and the error) then `complete`; otherwise every result is a `next`. Once its
-   subscribe check passed (`stream.ready`) the subscription holds its `gql/...` keys in the Hub, until it ends.
+   subscribe check passed the subscription holds its `gql/...` keys in the Hub (in the step that sets
+   `stream.ready`), until it ends; `Realtime.deliver` hands it events through `GraphQLConnection.deliver`.
    When it ends on its own the server sends `complete` and the id may be used again; a client's `complete`
    ends it with nothing sent back, and a `complete` for an id not running is ignored.
 4. After half `REALTIME_IDLE_TIMEOUT` with no message from the client the server sends `ping` (graphql-ws
    clients do not ping by default), once per silence; the client's `pong` counts as a message.
 
-Closing the connection cancels every subscription and releases its keys.
+A subscription with `REALTIME_SEND_QUEUE` events waiting to be executed closes the connection 1013 at the next
+one, as a client too slow to read its messages does. Closing the connection cancels every subscription and
+releases its keys.
 """
 
 import asyncio
@@ -41,7 +44,7 @@ from bast.realtime.connection import BaseConnection
 from bast.realtime.protocol import MAX_ID_LENGTH, Auth, ProtocolError
 
 if TYPE_CHECKING:  # strawberry is imported only once a subscription runs
-    from bast._graphql_subscriptions import SubscriptionStream
+    from bast._graphql_subscriptions import SubscriptionField, SubscriptionStream
     from bast.realtime.runtime import Realtime
 
 logger = logging.getLogger("bast.realtime")
@@ -272,6 +275,7 @@ class GraphQLConnection(BaseConnection):
         from bast._graphql_subscriptions import SubscriptionStream
 
         stream = SubscriptionStream(self._settings.realtime_send_queue)
+        stream.on_ready = lambda: self._hold(id, stream)
         self.streams[id] = stream
         self._running[id] = asyncio.create_task(self._run(request, stream))
 
@@ -293,7 +297,6 @@ class GraphQLConnection(BaseConnection):
         id = request.id
         schema = self._runtime.graphql_schema
         assert schema is not None  # the endpoint is only routed when the schema has subscriptions
-        holder = asyncio.create_task(self._hold_when_ready(id, stream))
         try:
             caller = _Caller(self.caller.actor, self.caller.organization_id)
             context = SubscriptionContext(caller, stream, self._settings, self._runtime.graphql_slots)
@@ -326,13 +329,10 @@ class GraphQLConnection(BaseConnection):
                 self.send(_refusal(id, "internal_error", _INTERNAL_MESSAGE))
         finally:
             self._end(id, stream)
-            holder.cancel()
-            await asyncio.gather(holder, return_exceptions=True)  # never left pending, nor its error unread
 
-    async def _hold_when_ready(self, id: str, stream: "SubscriptionStream") -> None:
-        """Hold the subscription's Hub keys once its subscribe check passed, if it is still running. They are
-        held from the loop turn after `ready` is set: a publication delivered within that turn is not seen."""
-        await stream.ready.wait()
+    def _hold(self, id: str, stream: "SubscriptionStream") -> None:
+        """Hold the subscription's Hub keys, if it is still running: its subscribe check just passed (the
+        stream's `on_ready`, called in the step that sets `ready`, so no publication after it is missed)."""
         if self.streams.get(id) is not stream or self.closing:
             return
         for key in stream.keys:
@@ -340,6 +340,31 @@ class GraphQLConnection(BaseConnection):
             if not holders:
                 self._runtime.hub.subscribe(key, self)
             holders.add(id)
+
+    # --- delivering ----------------------------------------------------------------------------------
+
+    def field_for(self, key: str) -> "SubscriptionField | None":
+        """The field of a subscription holding Hub key `key` (every subscription holding it has the same one);
+        None when none does."""
+        for id in self.ids_by_key.get(key, ()):
+            stream = self.streams.get(id)
+            if stream is not None and stream.field is not None:
+                return stream.field
+        return None
+
+    def deliver(self, key: str, record_id: int | None, value: Any) -> None:
+        """Queue `value` to each subscription holding Hub key `key`, or `key/<record_id>` (one record's
+        subscribers). A subscription whose queue is full (`REALTIME_SEND_QUEUE` events not yet executed)
+        closes the connection 1013, as a client too slow to read its messages does."""
+        keys = [key] if record_id is None else [key, f"{key}/{record_id}"]
+        for held in keys:
+            for id in sorted(self.ids_by_key.get(held, ())):
+                stream = self.streams.get(id)
+                if stream is None or stream.put(value):
+                    continue
+                logger.info("A GraphQL subscriber read too slowly: closed (%d events waiting)", stream.events.qsize())
+                self.close_soon(CloseCode.SLOW_CLIENT, "Too slow")
+                return
 
     def _end(self, id: str, stream: "SubscriptionStream") -> bool:
         """Forget subscription `id` (when `stream` is still its stream): close the stream and release the keys

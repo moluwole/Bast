@@ -5,7 +5,6 @@ from decimal import Decimal
 from typing import Any
 
 import pytest
-from sqlalchemy.exc import IntegrityError
 
 from bast import Action, Bast, Context, Settings, run_action
 from bast.actions import spec_for
@@ -219,7 +218,9 @@ async def test_database_errors_become_invalid_input(database: Database) -> None:
     with pytest.raises(InvalidInput) as info:
         await run_action(spec_for(DuplicateSlug), {"slug": "taken"}, actor=SYSTEM, organization_id=None,
                          via="internal")
-    assert isinstance(info.value.__cause__, IntegrityError)  # kept for logs, never in the message
+    # Neither chained (the IntegrityError holds the row's values) nor in the message; the summary names the code.
+    assert [info.value.__cause__, info.value.__context__] == [None, None]
+    assert info.value.database is not None and info.value.database.error == "IntegrityError"
     assert "UNIQUE" not in info.value.message and "slug" not in info.value.message.lower()
     [entry] = await audit_entries()
     assert (entry.outcome, entry.error) == ("failed", "InvalidInput")

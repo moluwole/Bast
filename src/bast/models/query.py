@@ -38,6 +38,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from bast._context import Context, current_context
 from bast.database.dialect import _LIKE_ESCAPE, _ContainsPattern, dialect_name, nulls_last  # pyright: ignore[reportPrivateUsage]
+from bast.database.refusal import refused_input, refusal_of
 from bast.errors import ConfigurationError, InvalidInput, NotFound
 from bast.models.fields import is_json_dict, literal_values
 from bast.settings import get_settings
@@ -413,11 +414,13 @@ async def _execute(session: AsyncSession, statement: Executable) -> Result[Any]:
     try:
         return await session.execute(statement)
     except DataError as exc:
-        raise InvalidInput("Invalid query value") from exc
+        refused = refusal_of(exc)
     except DBAPIError:
         raise
     except StatementError as exc:  # a value could not be bound
-        raise InvalidInput("Invalid query value") from exc
+        refused = refusal_of(exc)
+    # Raised outside the `except`: no __cause__ or __context__ (the error holds the values the query compared).
+    raise refused_input("Invalid query value", refused)
 
 
 class _InvalidFilter:

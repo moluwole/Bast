@@ -643,9 +643,13 @@ async def test_a_row_the_database_refuses_is_invalid_input(shop: Database) -> No
 
     Broken.kind = None  # pyright: ignore[reportAttributeAccessIssue]  (past the class check: the column refuses NULL)
     ada = await make_user("ada@example.com", "ada")
-    with pytest.raises(InvalidInput, match="conflicts with existing data"):
+    with pytest.raises(InvalidInput, match="conflicts with existing data") as raised:
         await notify(ada, Broken())
     assert await rows() == []
+    # The IntegrityError holds every bound value (title, body, data): neither chained nor in the message.
+    assert [raised.value.__cause__, raised.value.__context__] == [None, None]
+    assert "Hi" not in str(raised.value)
+    assert raised.value.database is not None and raised.value.database.error == "IntegrityError"
 
 
 async def test_the_insert_without_a_many_row_returning_writes_the_same_rows(

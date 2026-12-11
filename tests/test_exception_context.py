@@ -26,7 +26,7 @@ from bast.mail import job as mail_job
 from bast.mail import mime, sealed, sending
 from bast.mail.job import SendMail
 from bast.mail.message import Attachment, Message
-from bast.mail.transport import PermanentMailError
+from bast.mail.transport import PermanentMailError, RetryableMailError
 from bast.mail.transports import aws_credentials
 from bast.mail.transports.ses import SesTransport
 from bast.mail.transports.smtp import SmtpTransport
@@ -157,6 +157,33 @@ async def test_a_refused_smtp_login_keeps_no_server_reply(monkeypatch: pytest.Mo
     with pytest.raises(PermanentMailError) as raised:
         await transport.send(Message(to=("a@example.com",), subject="Hi", text="x"), sender="a@example.com")
     assert_unchained(raised.value)
+
+
+@pytest.mark.parametrize(
+    ("error", "kind"),
+    [
+        (smtplib.SMTPRecipientsRefused({"secret-person@example.com": (550, b"no such user secret-person")}), PermanentMailError),
+        (smtplib.SMTPRecipientsRefused({"secret-person@example.com": (450, b"greylisted secret-person")}), RetryableMailError),
+        (smtplib.SMTPSenderRefused(553, b"secret-person not allowed", "secret-person@example.com"), PermanentMailError),
+        (smtplib.SMTPDataError(554, b"rejected for secret-person@example.com"), PermanentMailError),
+        (smtplib.SMTPServerDisconnected("lost while sending to secret-person@example.com"), RetryableMailError),
+        (OSError("unreachable"), RetryableMailError),
+    ],
+    ids=["recipients-refused", "recipients-greylisted", "sender-refused", "data-refused", "disconnected", "os-error"],
+)
+async def test_a_failed_smtp_send_keeps_no_recipient(
+    monkeypatch: pytest.MonkeyPatch, error: Exception, kind: type[Exception]
+) -> None:
+    def fail(*args: Any) -> None:
+        raise error
+
+    transport = SmtpTransport(host="mail")
+    monkeypatch.setattr(transport, "_send", fail)
+    message = Message(to=("secret-person@example.com",), subject="Hi", text="x")
+    with pytest.raises(kind) as raised:
+        await transport.send(message, sender="app@example.com")
+    assert_unchained(raised.value)
+    assert "secret-person" not in str(raised.value)
 
 
 def test_a_parked_mail_that_does_not_open_keeps_no_plaintext(app_key: None, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -67,6 +67,7 @@ from bast._context import Context, RequestJoin
 from bast._redaction import audit_inputs
 from bast.database._writes import is_write_sql
 from bast.database.engine import BastSession, get_database
+from bast.database.refusal import refusal_of
 from bast.errors import BastError, Busy, InvalidInput
 from bast.hooks import AuditRecord, get_hooks
 
@@ -248,12 +249,17 @@ class DatabaseSessions:
 
     def translate_error(self, exc: BaseException) -> BastError | None:
         """InvalidInput for a constraint violation or a value the database rejects; Busy for a lock wait that
-        timed out; else None."""
+        timed out; else None. The result carries `refusal_of(exc)` as its `database`; the pipeline raises it
+        with no `__cause__` or `__context__`, since `exc` holds the statement's bound values."""
+        translated: BastError
         if isinstance(exc, IntegrityError | DataError):
-            return InvalidInput("The request conflicts with existing data or contains an invalid value")
-        if isinstance(exc, DBAPIError) and is_lock_timeout(exc.orig):
-            return Busy()
-        return None
+            translated = InvalidInput("The request conflicts with existing data or contains an invalid value")
+        elif isinstance(exc, DBAPIError) and is_lock_timeout(exc.orig):
+            translated = Busy()
+        else:
+            return None
+        translated.database = refusal_of(exc)  # names and codes only: `exc` itself is never chained to it
+        return translated
 
 
 MYSQL_LOCK_WAIT_TIMEOUT: Final = 1205

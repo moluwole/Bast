@@ -222,7 +222,8 @@ class SessionProvider(Protocol):
     def translate_error(self, exc: BaseException) -> BastError | None:
         """The client error `exc` (escaping an action's context) stands for, if it is a database
         error the caller caused (a constraint violation, a rejected value); else None. The
-        pipeline raises the result from `exc`."""
+        pipeline raises the result outside its `except` block, chained to nothing: `exc` can hold
+        the statement's bound values. Put what operators need on the result instead (`database`)."""
         ...
 
 

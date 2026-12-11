@@ -111,18 +111,41 @@ class and the SMTP reply code.
 An error reporter can still find those values in another place: the local variables of each frame of
 a traceback. While the error was handled, the row, the statement's parameters and the recipient list
 were local variables. A reporter that captures frame locals sends them with the report.
-Sentry captures them by default. Turn that off, together with the request body and personal data:
+Sentry captures them by default. Turn that off, together with the request bodies, the SQL parameters
+on database spans, GraphQL variables and personal data. The option names changed in Sentry's SDK 3.0,
+and an option an SDK does not know stops `sentry_sdk.init` with a `TypeError`, so use the block for
+your version:
 
-```python title="app.py"
-import sentry_sdk
+=== "sentry-sdk 3.x"
 
-sentry_sdk.init(
-    dsn="...",
-    include_local_variables=False,  # frame locals: the rows, inputs and addresses being handled
-    max_request_body_size="never",  # request bodies: passwords, tokens, form values
-    send_default_pii=False,  # the default: no cookies, headers with credentials or user IPs
-)
-```
+    ```python title="app.py"
+    import sentry_sdk
+
+    sentry_sdk.init(
+        dsn="...",
+        max_request_body_size="never",  # request bodies: passwords, tokens, form values
+        data_collection={
+            "stack_frame_variables": False,  # frame locals: the rows, inputs and addresses being handled
+            "database_query_data": False,  # the SQL parameters on database spans: the row's values
+            "http_bodies": [],  # request and response bodies
+            "graphql": {"variables": False},  # GraphQL variables: a mutation's inputs, passwords included
+            "user_info": False,  # the user's IP address and identity
+        },
+    )
+    ```
+
+=== "sentry-sdk 2.x"
+
+    ```python title="app.py"
+    import sentry_sdk
+
+    sentry_sdk.init(
+        dsn="...",
+        include_local_variables=False,  # frame locals: the rows, inputs and addresses being handled
+        max_request_body_size="never",  # request bodies: passwords, tokens, form values
+        send_default_pii=False,  # the 2.x default: no cookies, user IPs or SQL parameters on spans
+    )
+    ```
 
 Other reporters have the same switch under another name. Look for "local variables", "frame locals"
 or "capture locals" in their settings, and turn it off.

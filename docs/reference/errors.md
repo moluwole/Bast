@@ -135,10 +135,14 @@ What an operator needs is on the error as `database`, a `DatabaseRefusal` that n
 | Field | What it holds |
 |---|---|
 | `error` | SQLAlchemy's class: `IntegrityError`, `DataError`, `OperationalError` or `StatementError` |
-| `code` | The driver's code: the SQLSTATE (PostgreSQL, SQL Server, such as `23505`), the result code's name (SQLite, such as `SQLITE_CONSTRAINT_UNIQUE`) or the error number (MySQL, such as `1062`) |
+| `code` | The driver's code: the SQLSTATE on PostgreSQL (such as `23505`) and SQL Server (such as `23000`), the result code's name on SQLite (such as `SQLITE_CONSTRAINT_UNIQUE`), or the error number on MySQL (such as `1062`) |
 | `constraint` | The constraint's name (PostgreSQL), or the `table.column` list (SQLite). `None` on MySQL and SQL Server, whose messages quote the row's values beside the name |
 
 `database` is `None` on any error that did not come from the database.
+
+A refusal rolls back the context's transaction. If your code catches the `InvalidInput` from `save()`,
+do not go on using the context's session: SQLAlchemy refuses it with a `PendingRollbackError`, whose
+message repeats the database's error text. Let the error leave the context, or start a new one.
 
 ## The GraphQL error shape
 

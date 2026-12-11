@@ -315,8 +315,8 @@ closed when the re-check cannot finish:
 
 This holds on `/realtime` and for GraphQL subscriptions, with the memory broker and with Redis. It relies on the
 re-check being published: if Redis cannot be reached for that one publish (it is logged, "a publication was
-dropped") the other processes do not re-check at once, and the periodic re-check closes the connection within
-`REALTIME_RECHECK_INTERVAL`. A role change has no at-once re-check (see below), so this ordering does not cover it.
+dropped"), no process re-checks at once, and the connection may receive publications, including that commit's,
+until the periodic re-check closes it within `REALTIME_RECHECK_INTERVAL`. A role change has no at-once re-check (see below), so this ordering does not cover it.
 
 A pushed record is read once per group of receivers (the same caller in the same organization), up to eight
 groups at a time. A group whose read takes over five seconds misses that push, and so does every group not

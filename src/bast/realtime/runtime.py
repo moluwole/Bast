@@ -4,8 +4,8 @@ the `realtime` feature when the app is."""
 
 import asyncio
 import logging
-from dataclasses import dataclass
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, cast
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext
 
@@ -435,10 +435,10 @@ class Realtime:
                 if task is None:
                     continue
                 known = self.changing.get(connection)
-                # A fresh bound for this change; one done-callback per task.
+                if known is not None and known.task is task:
+                    continue  # that re-check runs again: it keeps its bound, so changes cannot push it back
                 self.changing[connection] = _Change(task, asyncio.get_running_loop().time() + self.event_timeout)
-                if known is None or known.task is not task:
-                    task.add_done_callback(lambda _, connection=connection, task=task: self._changed(connection, task))
+                task.add_done_callback(lambda _, connection=connection, task=task: self._changed(connection, task))
 
     def _changed(self, connection: BaseConnection, task: "asyncio.Task[None] | None") -> None:
         """`task`, `connection`'s re-check after a change, ended: forget the change, unless it ended with the
@@ -473,6 +473,8 @@ class Realtime:
             elif change.task is None and not connection.unresolved:  # resolved by a later re-check since
                 self.changing.pop(connection, None)
         pending = {change.task for _, change in changes if change.task is not None and not change.task.done()}
+        # One wait, until the latest of their bounds: a re-check with an earlier one may be waited for a little
+        # longer than its own, never past `event_timeout` from the latest change.
         deadline = max((change.deadline for _, change in changes if change.task in pending), default=loop.time())
         if pending and deadline > loop.time():
             await asyncio.wait(pending, timeout=deadline - loop.time())
@@ -569,6 +571,7 @@ class Realtime:
             await connection.serve()
         finally:
             self.live.discard(connection)
+            self.changing.pop(connection, None)  # one whose re-check ended unresolved would stay otherwise
             self.authenticated(connection)
 
     async def graphql_endpoint(self, websocket: WebSocket) -> None:

@@ -339,3 +339,65 @@ async def test_a_re_check_that_errors_costs_its_connection_publications_until_on
             await _rename(membership.organization_id, order_id, "resolved again")
             pushed = await ws.next_message(timeout=5.0)
             assert pushed["data"]["item"] == "resolved again"
+
+
+async def test_a_connection_whose_re_check_ended_unresolved_is_forgotten_when_it_closes(
+    shop: AppFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Kept out of publications while unresolved, then gone: nothing is kept for it (and delivery is back on the
+    path that waits for nothing)."""
+    async with shop(realtime_recheck_interval=3600) as client:
+        _, member, _ = await team(client)
+        membership = await _membership(member)
+        found = runtime()
+
+        async def broken(*args: Any) -> Any:
+            raise RuntimeError("caller step bug")
+
+        async with client.as_user(member).websocket() as ws:
+            assert (await ws.ping("p"))["type"] == "pong"
+            (connection,) = [c for c in found.live if c.caller.actor.id == str(member.id)]
+            monkeypatch.setattr(found, "resolve", broken)
+            async with context(actor=system("t"), org=membership.organization_id, label="t") as ctx:
+                ctx.emit("member.removed", {"organization_id": membership.organization_id, "user_id": member.id, "role": "member"})
+
+            def unresolved() -> bool:
+                change = found.changing.get(connection)
+                return change is not None and change.task is None
+
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + 3
+            while not unresolved():
+                assert loop.time() < deadline
+                await asyncio.sleep(0.01)
+        deadline = loop.time() + 3
+        while connection in found.live:
+            assert loop.time() < deadline
+            await asyncio.sleep(0.01)
+        assert found.changing == {}
+
+
+async def test_another_change_does_not_push_a_running_re_checks_bound_back(
+    shop: AppFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Changes arriving while a stalled re-check runs keep its first bound: delivery is held up once."""
+    bound = 1.0
+    async with shop(realtime_recheck_interval=3600) as client:
+        _, member, _ = await team(client)
+        async with client.as_user(member).websocket() as ws:
+            assert (await ws.ping("p"))["type"] == "pong"
+            found = runtime()
+            (connection,) = [c for c in found.live if c.caller.actor.id == str(member.id)]
+            monkeypatch.setattr(found, "event_timeout", bound)
+            never = asyncio.Event()
+
+            async def hang(*args: Any) -> Any:
+                await never.wait()
+
+            monkeypatch.setattr(found, "resolve", hang)
+            recheck = {"kind": "recheck", "actor_type": "user", "actor_id": str(member.id), "organization": None}
+            await found.receive(recheck)
+            first = found.changing[connection].deadline
+            await asyncio.sleep(bound / 2)
+            await found.receive(recheck)
+            assert found.changing[connection].deadline == first

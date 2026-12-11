@@ -1,6 +1,7 @@
 """The Redis store against a real Redis/Valkey (`TEST_REDIS_URL`); it must match the memory store."""
 
 import asyncio
+import time
 from collections.abc import AsyncIterator
 
 import pytest
@@ -17,7 +18,10 @@ PREFIX = f"{REDIS_PREFIX}rl:"
 
 @pytest.fixture
 async def store(redis_url: str) -> AsyncIterator[RedisStore]:
-    s = RedisStore(redis_url, prefix=PREFIX)
+    # A generous timeout: the production default (0.5 s) fails fast on a request path, but here a full garbage
+    # collection or a busy runner stalling the event loop mid-burst would fail a test about something else.
+    # Timeouts themselves are tested with a store of their own (`test_unreachable_raises_store_unavailable`).
+    s = RedisStore(redis_url, prefix=PREFIX, timeout=5.0)
     yield s
     await s.close()
 
@@ -100,6 +104,15 @@ async def test_noscript_reloads(store: RedisStore, redis_url: str):
 
 async def test_concurrent_hits_are_atomic(store: RedisStore):
     hit = Hit("k", 3600.0, 4 * 3600.0)  # room for exactly five
+    results = await asyncio.gather(*(store.hit([hit]) for _ in range(20)))
+    assert sum(r.allowed for r in results) == 5
+
+
+async def test_a_pause_in_the_test_process_does_not_fail_a_burst(store: RedisStore):
+    # A full garbage collection or a busy CI runner can stall the event loop while connections open. The
+    # store's production timeout (0.5 s, to fail fast on a request path) must not make that a test failure.
+    hit = Hit("k", 3600.0, 4 * 3600.0)
+    asyncio.get_running_loop().call_later(0.003, time.sleep, 0.6)  # one synchronous pause mid-burst
     results = await asyncio.gather(*(store.hit([hit]) for _ in range(20)))
     assert sum(r.allowed for r in results) == 5
 

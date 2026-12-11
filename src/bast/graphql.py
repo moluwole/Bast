@@ -77,7 +77,8 @@ spec: `operations`, `map` and the files; each file mapped to at most one path, u
 `Content-Length` and while it is received (413 `too_large`, before Strawberry reads the body); its
 files are closed when the request ends, whatever the outcome. A JSON body is capped at `REQUEST_MAX_BYTES`
 (413 `too_large`, the same way; `bast.body_limit`). GraphiQL at
-GET only when `Settings.graphql_ide_enabled` (`GRAPHQL_IDE`, or `DEBUG` when that is unset);
+GET only when `Settings.graphql_ide_enabled` (`GRAPHQL_IDE`, or `DEBUG` when that is unset), told not to
+keep its headers editor (the credential) in the browser's `localStorage`;
 introspection is on; queries nested deeper than `Settings.graphql_max_depth`, or selecting more than `Settings.graphql_max_root_fields` root fields
 (aliases and root fragments included), are refused before anything runs (`bad_request`); past
 `Settings.graphql_max_relation_loads` relation fields in one request, further relation fields
@@ -111,6 +112,7 @@ from typing import (
     get_args,
     get_origin,
     get_type_hints,
+    override,
 )
 from weakref import WeakKeyDictionary
 
@@ -872,6 +874,62 @@ def uploads_served(specs: Iterable[ActionSpec], features: Iterable[str]) -> bool
     return "storage" in features and any(spec.upload_params for spec in served(specs))
 
 
+_PERSIST_HEADERS: Final = re.compile(r"shouldPersistHeaders\s*:\s*\w+,")
+_HEAD_END: Final = "</head>"
+_STORAGE_SCRIPT: Final = """    <script>
+      // Bast: GraphiQL writes its history and favourites (graphiql:queries, graphiql:favorites) to
+      // localStorage with the headers of each query, whatever shouldPersistHeaders says. The headers are
+      // where the credential goes, so they are dropped before anything is written.
+      function bastStorageWithoutHeaders() {
+        const withHeaders = /^graphiql:(queries|favorites)$/;
+        let storage;
+        try {
+          storage = window.localStorage;
+        } catch (error) {
+          return undefined;
+        }
+        function setItem(key, value) {
+          if (!withHeaders.test(key)) {
+            storage.setItem(key, value);
+            return;
+          }
+          let saved;
+          try {
+            saved = JSON.parse(value);
+          } catch (error) {
+            return;
+          }
+          storage.setItem(key, JSON.stringify(saved, (name, item) => (name === "headers" ? undefined : item)));
+        }
+        return new Proxy(storage, {
+          get(target, name) {
+            if (name === "setItem") return setItem;
+            const found = Reflect.get(target, name);
+            return typeof found === "function" ? found.bind(target) : found;
+          },
+        });
+      }
+    </script>
+"""
+
+
+def _headers_not_kept(page: str) -> str:
+    """Strawberry's GraphiQL page, with nothing from its headers editor (where the credential goes) written to
+    the browser's `localStorage`: `shouldPersistHeaders: false` (GraphiQL's own default; Strawberry's template
+    says `true`), and a `storage` that drops the headers GraphiQL writes with each query in its history and
+    favourites, which `shouldPersistHeaders` does not cover (`_STORAGE_SCRIPT`).
+
+    Raises `ConfigurationError` when the template no longer has the GraphiQL props or the `</head>` this
+    changes (a Strawberry upgrade), rather than serve a page that keeps the credential."""
+    if len(_PERSIST_HEADERS.findall(page)) != 1 or page.count(_HEAD_END) != 1:
+        raise ConfigurationError(
+            "Strawberry's GraphiQL page changed: Bast cannot keep the headers editor out of localStorage. "
+            "Set GRAPHQL_IDE=false, or use a strawberry-graphql version Bast supports."
+        )
+    page = _PERSIST_HEADERS.sub("shouldPersistHeaders: false,\n          storage: bastStorageWithoutHeaders(),", page)
+    return page.replace(_HEAD_END, _STORAGE_SCRIPT + "  " + _HEAD_END)
+
+
 class GraphQLApp(GraphQL[_RequestContext, None]):
     """Strawberry's ASGI view with Bast's transport rules and error format.
 
@@ -889,6 +947,14 @@ class GraphQLApp(GraphQL[_RequestContext, None]):
             multipart_uploads_enabled=uploads,
         )
         self._settings = settings
+        # Built once, so a template Bast cannot change fails the app's construction, not the first page view.
+        self._ide_html = _headers_not_kept(super().graphql_ide_html) if settings.graphql_ide_enabled else ""
+
+    @property
+    @override
+    def graphql_ide_html(self) -> str:
+        """The GraphiQL page, keeping nothing from its headers editor in `localStorage` (`_headers_not_kept`)."""
+        return self._ide_html
 
     async def get_context(self, request: Any, response: Any) -> _RequestContext:
         return _RequestContext(cast(Request, request), self._settings)

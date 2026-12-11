@@ -11,8 +11,9 @@ public API; see the [API stability policy](docs/project/stability.md).
 
 To upgrade, change the Bast version your project requires (in `pyproject.toml`, or with
 `uv add "Bast==2.0.0a1"`), then work through the section for the new version. While Bast 2 is a
-pre-release, pin the exact version: the `Bast` package on PyPI also holds 1.x, and a requirement such as
-`Bast==2.*` or a plain `pip install Bast` does not pick a pre-release.
+pre-release, pin the exact version. The `Bast` package on PyPI also holds 1.x: a plain `Bast` resolves to
+1.x, and a range such as `Bast==2.*` behaves differently per tool until 2.0.0 exists (pip falls back to
+the newest pre-release, uv refuses it unless you pass `--prerelease=allow`).
 
 ## Unreleased
 

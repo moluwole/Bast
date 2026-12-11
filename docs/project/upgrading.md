@@ -21,9 +21,11 @@ To upgrade, change the Bast version your project requires (in `pyproject.toml`, 
 for where the notes are.
 
 !!! warning "Pin the exact version while Bast 2 is a pre-release"
-    The `Bast` package on PyPI also holds 1.x. pip and uv skip pre-releases unless a requirement names
-    one, so `Bast==2.*` or a plain `pip install Bast` still resolves to 1.x until 2.0.0 is released.
-    Require `Bast==2.0.0a1` (with your extras: `Bast[sqlite,auth]==2.0.0a1`).
+    The `Bast` package on PyPI also holds 1.x, and a plain `pip install Bast` resolves to 1.x until 2.0.0
+    is released. A range such as `Bast==2.*` behaves differently per tool until then: pip falls back to
+    the newest pre-release, while uv refuses it unless you pass `--prerelease=allow`. Require the exact
+    version, `Bast==2.0.0a1` (with your extras: `Bast[sqlite,auth]==2.0.0a1`), and move to the next one
+    deliberately.
 
 ## Unreleased
 

@@ -5,7 +5,7 @@ name: Release
 #
 # - pull_request: a dry run. Build, check and smoke test; nothing is published.
 # - workflow_dispatch: the same, then publish to TestPyPI (environment `testpypi`), as a rehearsal.
-# - push of a tag v*: the same, then publish to PyPI (environment `pypi`). The tag must be `v` + the
+# - push of a tag v<digit>*: the same, then publish to PyPI (environment `pypi`). The tag must be `v` + the
 #   package version and must point at a commit on `main`.
 #
 # The maintainer steps, and the one-time Trusted Publisher setup on pypi.org and test.pypi.org, are in
@@ -13,7 +13,7 @@ name: Release
 on:
   pull_request:
   push:
-    tags: ["v*"]
+    tags: ["v[0-9]*"]  # version tags only, not v1-final
   workflow_dispatch:
 
 # A newer push to a pull request cancels its older dry run; a publishing run is never cancelled.
@@ -128,9 +128,9 @@ jobs:
           VENV: ${{ runner.temp }}/smoke-venv
         run: '"$VENV/bin/python" "$GITHUB_WORKSPACE/scripts/smoke_wheel.py" "$VERSION"'
 
-  # Run by hand (Actions > Release > Run workflow). A version can be uploaded to TestPyPI once only.
+  # Run by hand on main (Actions > Release > Run workflow). A version can be uploaded to TestPyPI once only.
   publish-testpypi:
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
     needs: [build, smoke]
     runs-on: ubuntu-latest
     timeout-minutes: 10

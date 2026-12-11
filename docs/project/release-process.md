@@ -15,7 +15,7 @@ else.
 |---|---|---|
 | A pull request | `build`, `smoke` | Nothing: a dry run |
 | Run by hand (Actions > Release > Run workflow) | `build`, `smoke`, `publish-testpypi` | To TestPyPI, through the `testpypi` environment |
-| A pushed tag `v*` | `build`, `smoke`, `publish-pypi` | To PyPI, through the `pypi` environment |
+| A pushed tag `v<digit>…` (`v2.0.0a1`, not `v1-final`) | `build`, `smoke`, `publish-pypi` | To PyPI, through the `pypi` environment |
 
 - **`build`** builds the sdist, then the wheel from that sdist, with the build backend pinned by version
   and hash ([`.github/build-constraints.txt`](https://github.com/moluwole/Bast/blob/main/.github/build-constraints.txt)).
@@ -38,7 +38,14 @@ permissions and pinned actions.
 
 ## One-time setup
 
-Only an owner of the `Bast` project on PyPI can do the PyPI part. Do it once, before the first release.
+Only an owner of the `Bast` project on PyPI can do the PyPI part. Do it once, before the first release,
+**in this order**, and check it (step 4) before the first tag.
+
+!!! warning "Protect first, then trust"
+    Do not add the trusted publishers (step 3) until the environments and the tag ruleset (steps 1 and
+    2) exist. When a job names an environment that does not exist, GitHub creates it with no protection.
+    A publisher added first would let anyone with write access to the repository publish to PyPI by
+    pushing a version tag on a commit of `main`, with nobody approving.
 
 ### 1. GitHub environments
 
@@ -47,16 +54,25 @@ In the repository's **Settings > Environments**, create two environments:
 | Environment | Deployment branches and tags | Required reviewers |
 |---|---|---|
 | `testpypi` | Selected: the branch `main` | Optional |
-| `pypi` | Selected: tags matching `v*` | At least one maintainer, with "Prevent self-review" on |
+| `pypi` | Selected: tags matching `v[0-9]*` | The repository owner (see below) |
 
 The required reviewer means a pushed tag builds and smoke-tests, then waits for a person to approve the
-upload. Add no secrets to either environment: Trusted Publishing needs none.
+upload. Choose one of two set-ups for `pypi`:
+
+- **Two people.** Add a second reviewer and turn **Prevent self-review** on: the person who pushed the
+  tag cannot approve their own upload.
+- **One maintainer.** Leave Prevent self-review off (it would block the only reviewer), and treat the
+  approval as a deliberate pause to check the run before anything is uploaded.
+
+In both, turn **Allow administrators to bypass configured protection rules** off, so an admin cannot
+skip the approval by accident. Add no secrets to either environment: Trusted Publishing needs none.
 
 ### 2. Protect release tags
 
-In **Settings > Rules > Rulesets**, add a tag ruleset for `v*` that restricts creation, update and
-deletion to maintainers. A tag is what starts a PyPI upload, so only a maintainer may push one, and a
-published tag may not move.
+In **Settings > Rules > Rulesets**, add a tag ruleset targeting `v[0-9]*`, enforcement **Active**, with the
+rules **Restrict creations**, **Restrict updates** and **Restrict deletions**, and only the
+**Repository admin** role on the bypass list (not "Maintain" or "Write"). A tag is what starts a PyPI
+upload, so only an admin may push one, and a published tag may not move.
 
 ### 3. Trusted Publishers
 
@@ -70,13 +86,31 @@ On [pypi.org](https://pypi.org/manage/project/Bast/settings/publishing/), in the
 | Workflow name | `release.yml` |
 | Environment name | `pypi` |
 
-On [test.pypi.org](https://test.pypi.org/), do the same with environment `testpypi`. If the `Bast`
-project does not exist on TestPyPI yet, add a **pending publisher** under your account's
-[Publishing](https://test.pypi.org/manage/account/publishing/) page instead, with project name `Bast`;
-the first upload creates the project.
+On [test.pypi.org](https://test.pypi.org/manage/project/Bast/settings/publishing/), do the same in the
+existing `Bast` project with environment `testpypi`. (Were the project missing there, you would add a
+**pending publisher** under your account's Publishing page instead.)
 
 The workflow name is the file name. If `release.yml` is ever renamed, or the environment names change,
 change the trusted publishers to match first, or uploads are refused.
+
+While you are in each project's settings, check **Collaborators** (remove anyone who should no longer
+publish), revoke any old **API tokens** that can upload to `Bast` (Trusted Publishing replaces them),
+and confirm two-factor authentication is on for every owner.
+
+### 4. Check the setup
+
+Before the first tag, with the [GitHub CLI](https://cli.github.com/):
+
+```sh
+gh api repos/moluwole/Bast/environments --jq '.environments[] | {name, protection_rules, deployment_branch_policy}'
+gh api repos/moluwole/Bast/environments/pypi/deployment-branch-policies --jq '.branch_policies[] | {name, type}'
+gh api repos/moluwole/Bast/environments/testpypi/deployment-branch-policies --jq '.branch_policies[] | {name, type}'
+gh api repos/moluwole/Bast/rulesets --jq '.[] | {name, target, enforcement}'
+```
+
+Expect `pypi` with a `required_reviewers` rule and a single policy `v[0-9]*` of type `tag`; `testpypi` with
+a single policy `main` of type `branch`; and an active `tag` ruleset. If any is missing, fix it before
+you push a tag.
 
 ## Make a release
 
@@ -87,6 +121,11 @@ change the trusted publishers to match first, or uploads are refused.
    for the version. Update the version in [Releases](releases.md). Keep `Development Status` in
    `pyproject.toml` in step with the stage (`tests/release` fails if it is not). Merge it once CI passes,
    the `Release` dry run included.
+
+    For 2.0.0a1, the version, metadata and changelog entry are already on `main`. Its preparation pull
+    request only sets the changelog date to the tag date, moves anything added under `Unreleased` since
+    into the `2.0.0a1` section, and names the `Unreleased` section of the upgrade guide `2.0.0a1` (it lists
+    what changed since the development snapshots of `main`).
 2. **Rehearse on TestPyPI.** In Actions > Release, run the workflow on `main`. When it finishes,
    install from TestPyPI in a clean environment; TestPyPI does not have Bast's dependencies, so take
    them from PyPI:
@@ -100,7 +139,8 @@ change the trusted publishers to match first, or uploads are refused.
 
     A version can be uploaded to TestPyPI once only. To rehearse again, bump the version in a pull
     request first.
-3. **Tag the merged commit and push the tag:**
+3. **Tag the merged commit and push the tag**, once `main`'s CI run for that commit has passed (a tag
+   push runs only the Release workflow, not the full test suite):
 
     ```sh
     git switch main && git pull

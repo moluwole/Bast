@@ -41,7 +41,7 @@ def test_every_action_in_every_workflow_is_pinned_to_a_commit() -> None:
 def test_the_triggers() -> None:
     on = _release()["on"]
     assert set(on) == {"pull_request", "push", "workflow_dispatch"}
-    assert on["push"] == {"tags": ["v*"]}
+    assert on["push"] == {"tags": ["v[0-9]*"]}
 
 
 def test_the_default_token_is_read_only() -> None:
@@ -76,7 +76,7 @@ def test_pypi_publishes_only_from_a_version_tag_through_its_environment() -> Non
 def test_testpypi_publishes_only_by_hand_through_its_environment() -> None:
     job = _release()["jobs"]["publish-testpypi"]
     assert job["environment"]["name"] == "testpypi"
-    assert job["if"] == "github.event_name == 'workflow_dispatch'"
+    assert job["if"] == "github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'"
     assert {"build", "smoke"} <= set(job["needs"])
     step = next(s for s in job["steps"] if "gh-action-pypi-publish" in s.get("uses", ""))
     assert step["with"]["repository-url"] == "https://test.pypi.org/legacy/"
@@ -103,3 +103,53 @@ def test_the_publish_jobs_do_not_check_out_or_build() -> None:
         for step in jobs[name]["steps"]:
             assert "run" not in step, name
             assert not step.get("uses", "").startswith(("actions/checkout@", "astral-sh/setup-uv@")), name
+
+
+def _steps(job: str) -> list[dict[str, Any]]:
+    return _release()["jobs"][job]["steps"]
+
+
+def test_a_tag_must_name_the_version_and_point_at_main() -> None:
+    """The guard before an upload: on a push, `build` refuses a tag that is not `v` + the version, or a commit not on main."""
+    guards = [s for s in _steps("build") if s.get("if") == "github.event_name == 'push'"]
+    assert len(guards) == 1
+    script = guards[0]["run"]
+    assert '"$GITHUB_REF_NAME" != "v$VERSION"' in script
+    assert 'git merge-base --is-ancestor "$GITHUB_SHA" origin/main' in script
+    assert _release()["jobs"]["build"]["steps"][0]["with"]["fetch-depth"] == 0
+
+
+def test_the_build_backend_is_installed_by_hash() -> None:
+    builds = [s["run"] for s in _steps("build") if "uv build" in s.get("run", "")]
+    assert len(builds) == 1
+    assert "--build-constraints .github/build-constraints.txt --require-hashes" in builds[0]
+
+
+def test_twine_runs_from_the_lockfile() -> None:
+    checks = [s["run"] for s in _steps("build") if "twine" in s.get("run", "")]
+    assert checks == ["uv run --locked --only-group release twine check --strict dist/*"]
+
+
+def test_no_job_uses_a_cache() -> None:
+    """A cache written by another run (a pull request's, say) must not feed a release build."""
+    for job in _release()["jobs"].values():
+        for step in job.get("steps", []):
+            if step.get("uses", "").startswith("astral-sh/setup-uv@"):
+                assert step["with"]["enable-cache"] is False
+
+
+def test_no_run_script_interpolates_an_expression() -> None:
+    """Values reach scripts through `env:`, never `${{ }}` inside `run:`, so no value is read as shell code."""
+    for job in _release()["jobs"].values():
+        for step in job.get("steps", []):
+            assert "${{" not in step.get("run", "")
+
+
+def test_attestations_are_left_on() -> None:
+    for name in ("publish-pypi", "publish-testpypi"):
+        for step in _steps(name):
+            assert "attestations" not in step.get("with", {}), name
+
+
+def test_only_a_pull_request_run_can_be_cancelled() -> None:
+    assert _release()["concurrency"]["cancel-in-progress"] == "${{ github.event_name == 'pull_request' }}"

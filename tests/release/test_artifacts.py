@@ -1,7 +1,8 @@
 """The wheel and sdist a release uploads, built here the way the release workflow builds them
 (the backend pinned by hash, the wheel built from the sdist).
 
-Skipped when `uv` is not on PATH (CI always has it).
+Skipped when `uv` is not on PATH (CI always has it). The build downloads the pinned hatchling from PyPI,
+so these tests need the network.
 """
 
 import shutil

@@ -361,12 +361,12 @@ async def _check_in_turn(
     if checks is None or seconds is None:
         await check_subscribe(field, arguments, caller)
         return
-    from bast.realtime.connection import CheckTimedOut, turn  # here: bast.realtime imports this module's users
+    from bast.realtime.connection import CheckTimedOut, TurnTimedOut, turn  # avoids a cycle
 
     try:
         async with turn(checks, seconds):
             await check_subscribe(field, arguments, caller)
-    except TimeoutError:
+    except TurnTimedOut:
         logger.warning("Checking a GraphQL subscription ran past %ss", seconds)
         raise _as_graphql_error(CheckTimedOut(), f"subscription {field.name}") from None
 

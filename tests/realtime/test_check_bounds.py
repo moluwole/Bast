@@ -271,3 +271,18 @@ async def test_a_re_check_a_refused_call_asks_for_does_not_wait_for_a_turn(
         connection.recheck_soon()  # best effort: skipped while revocations hold every turn
         await asyncio.wait_for(connection._rechecking, 0.5)  # pyright: ignore[reportPrivateUsage]
         assert slots.locked()
+
+
+async def test_a_timeout_inside_the_check_is_not_taken_for_the_bound(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    owner = await client.users.create(org="Acme")
+    runtime = _runtime(client)
+
+    async def driver_timeout(*args: Any) -> None:
+        raise TimeoutError("the driver's own timeout")
+
+    monkeypatch.setattr(runtime, "check_subscribe", driver_timeout)
+    async with client.as_user(owner).websocket() as ws:
+        answer = await ws.subscribe("lobby")
+        assert answer["error"]["code"] == "internal_error", answer  # an error in the check, not a busy process

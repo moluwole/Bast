@@ -110,14 +110,25 @@ class CheckTimedOut(Busy):
     default_message = CHECK_BUSY
 
 
+class TurnTimedOut(Exception):
+    """`turn`'s own bound passed: no turn, or no answer within it. Not a TimeoutError, so a timeout raised by
+    the work itself (a database driver's) is never taken for a busy process."""
+
+
 @asynccontextmanager
 async def turn(slots: asyncio.Semaphore, seconds: float) -> AsyncGenerator[None]:
     """A turn of the process-wide `slots` for the block, all within `seconds` from now: the wait for the turn
     counts against the bound, so checks stalled on the database holding every turn cannot hold the next one
-    past it. TimeoutError past it (the turn, if taken, is given back)."""
-    async with asyncio.timeout(seconds):
-        async with slots:
-            yield
+    past it. `TurnTimedOut` past it (the turn, if taken, is given back)."""
+    bound = asyncio.timeout(seconds)
+    try:
+        async with bound:
+            async with slots:
+                yield
+    except TimeoutError:
+        if bound.expired():
+            raise TurnTimedOut() from None
+        raise
 
 
 class _Stop(Exception):
@@ -452,7 +463,7 @@ class BaseConnection:
         except PolicyDenied:
             self.close_soon(CloseCode.REMOVED, "No longer allowed in the organization")
             return True
-        except TimeoutError:
+        except TurnTimedOut:
             logger.warning("Re-checking a realtime connection's caller ran past %ss", self._runtime.event_timeout)
             return False
         except Exception:
@@ -564,7 +575,7 @@ class Connection(BaseConnection):
                     )
                     async with session:
                         await runtime.check_subscribe(channel, caller.actor, caller.organization_id)
-            except TimeoutError:
+            except TurnTimedOut:
                 logger.warning("Checking a realtime subscription ran past %ss", runtime.event_timeout)
                 raise CheckTimedOut() from None
             if self.caller is caller:

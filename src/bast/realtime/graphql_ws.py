@@ -49,7 +49,7 @@ import orjson
 from starlette.websockets import WebSocket
 
 from bast.realtime import CloseCode
-from bast.realtime.connection import BaseConnection, turn
+from bast.realtime.connection import BaseConnection, TurnTimedOut, turn
 from bast.realtime.protocol import MAX_ID_LENGTH, Auth, ProtocolError
 
 if TYPE_CHECKING:  # strawberry is imported only once a subscription runs
@@ -512,7 +512,7 @@ class GraphQLConnection(BaseConnection):
             except GraphQLError as error:
                 if not self._stopped and self._stop(id, stream):
                     self.send(_frame(id, "error", [_format_error(error)]))
-            except TimeoutError:
+            except TurnTimedOut:
                 logger.warning("Re-checking a GraphQL subscription ran past %ss; it is ended", timeout)
                 if not self._stopped and self._stop(id, stream):
                     self.send(_refusal(id, "busy", _TOO_LONG))

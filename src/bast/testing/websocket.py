@@ -10,7 +10,8 @@ disconnects the client (code 1000) and waits for the app to finish.
 """
 
 import asyncio
-from collections.abc import AsyncGenerator, Mapping, Sequence
+from collections import deque
+from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from typing import Any, Final
 
@@ -305,4 +306,171 @@ async def connect_realtime(
     """`connect`, answering a `RealtimeSocket`."""
     async with connect(app, path, headers=headers, client=client, timeout=timeout, socket=RealtimeSocket) as socket:
         assert isinstance(socket, RealtimeSocket)
+        yield socket
+
+
+class GraphQLSubscription:
+    """One subscription on a `GraphQLSocket`: its `next` payloads, the `error` that refused its document, or its end.
+
+        sub = await socket.subscribe("subscription { orderCreated { id } }")
+        assert (await sub.next())["data"] == {"orderCreated": {"id": 1}}
+
+    A frame is kept as it arrives on the socket (whichever subscription's `next` was reading), so nothing is lost
+    to another subscription's wait."""
+
+    __test__ = False
+
+    def __init__(self, socket: "GraphQLSocket", id: str) -> None:
+        self._socket = socket
+        self.id = id
+        self.events: list[dict[str, Any]] = []
+        """Every `next` payload (`{"data": ..., "errors"?: ...}`) received, oldest first, taken or not."""
+        self.error: list[dict[str, Any]] | None = None
+        """The payload of the `error` frame (a list of GraphQL errors) once the server refused the document."""
+        self.completed: bool = False
+        """True once the subscription has ended: the server's `complete`, or this client's `complete()`."""
+        self._pending: deque[dict[str, Any]] = deque()
+
+    def _receive(self, frame: dict[str, Any]) -> None:
+        kind = frame.get("type")
+        if kind == "next":
+            self.events.append(frame["payload"])
+        elif kind == "error":
+            self.error = frame["payload"]
+        elif kind == "complete":
+            self.completed = True
+        else:
+            raise AssertionError(f"Unexpected {kind!r} frame for subscription {self.id!r}: {frame!r}")
+        self._pending.append(frame)
+
+    async def next(self, *, timeout: float = DEFAULT_TIMEOUT) -> dict[str, Any]:
+        """The next `next` payload (`{"data": ..., "errors"?: ...}`). AssertionError, carrying the errors, once the
+        server answered `error` (the document was refused), and AssertionError("completed") once it ended;
+        TimeoutError when nothing comes within `timeout`; `WebSocketClosed` when the server closed the socket."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while True:
+            if self._pending:
+                frame = self._pending.popleft()
+                if frame["type"] == "next":
+                    return frame["payload"]
+            if self.error is not None:
+                raise AssertionError(self.error)
+            if self.completed:
+                raise AssertionError("completed")
+            await self._socket._pump(max(0.0, deadline - loop.time()))  # pyright: ignore[reportPrivateUsage]
+
+    async def no_event(self, *, wait: float = 0.1) -> None:
+        """Assert nothing arrives for this subscription (no event, `error` or `complete`) within `wait` seconds."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + wait
+        while True:
+            if self._pending:
+                raise AssertionError(f"Expected no event, got {self._pending[0]!r}")
+            try:
+                await self._socket._pump(max(0.0, deadline - loop.time()))  # pyright: ignore[reportPrivateUsage]
+            except TimeoutError:
+                return
+
+    async def complete(self) -> None:
+        """End the subscription from this side (the server answers nothing)."""
+        if not self.completed:
+            self.completed = True
+            await self._socket.send_json({"id": self.id, "type": "complete"})
+
+
+class GraphQLSocket(TestWebSocket):
+    """A `graphql-transport-ws` connection (`TestClient.graphql_socket()`): `init` sends `connection_init`,
+    `subscribe` opens a `GraphQLSubscription`. Frames are routed to their subscription by id, and the server's
+    `ping` is answered with `pong` while the socket is read."""
+
+    __test__ = False
+
+    def __init__(
+        self, inbox: "asyncio.Queue[Message]", outbox: "asyncio.Queue[Message]", task: "asyncio.Task[None]"
+    ) -> None:
+        super().__init__(inbox, outbox, task)
+        self.ack: dict[str, Any] | None = None
+        """The `connection_ack` once the connection is acknowledged."""
+        self.subscriptions: dict[str, GraphQLSubscription] = {}
+        self._reading = asyncio.Lock()
+        self._ids = 0
+        self._settled: Callable[[str], bool] | None = None
+
+    async def init(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any] | int:
+        """Send `connection_init` with `payload` and wait for the answer: the `connection_ack` message (kept as
+        `.ack`), or the close code (an `int`) when the server closed the connection instead."""
+        message: dict[str, Any] = {"type": "connection_init"}
+        if payload is not None:
+            message["payload"] = dict(payload)
+        await self.send_json(message)
+        while True:
+            try:
+                async with self._reading:
+                    frame: dict[str, Any] = await self.receive_json()
+            except WebSocketClosed as closed:
+                return closed.code
+            if frame.get("type") == "ping":
+                await self.send_json({"type": "pong"})
+            elif frame.get("type") == "connection_ack":
+                self.ack = frame
+                return frame
+            else:
+                raise AssertionError(f"Expected connection_ack, got {frame!r}")
+
+    async def subscribe(
+        self, document: str, variables: Mapping[str, Any] | None = None, *, operation_name: str | None = None
+    ) -> GraphQLSubscription:
+        """Start `document` (with `variables`, as given: camelCase JSON). Where the app's side can be seen (a
+        socket from `TestClient`), this waits until the server has checked the subscription, so an event caused
+        right after is not missed; a refused one returns at once, with its `error` (or `next` and `complete`)."""
+        self._ids += 1
+        id = f"sub{self._ids}"
+        subscription = GraphQLSubscription(self, id)
+        self.subscriptions[id] = subscription
+        payload: dict[str, Any] = {"query": document}
+        if variables:
+            payload["variables"] = dict(variables)
+        if operation_name is not None:
+            payload["operationName"] = operation_name
+        await self.send_json({"id": id, "type": "subscribe", "payload": payload})
+        if self._settled is not None:
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + DEFAULT_TIMEOUT
+            while not self._settled(id) and not subscription._pending and loop.time() < deadline:  # pyright: ignore[reportPrivateUsage]
+                try:
+                    await self._pump(0.005)
+                except TimeoutError:
+                    pass
+        return subscription
+
+    async def _pump(self, timeout: float) -> None:
+        """Read one frame and give it to its subscription; TimeoutError when none comes within `timeout`."""
+        async with self._reading:
+            frame: dict[str, Any] = await self.receive_json(timeout=timeout)
+        kind = frame.get("type")
+        if kind == "ping":
+            await self.send_json({"type": "pong"})
+        elif kind == "pong":
+            return
+        elif (subscription := self.subscriptions.get(str(frame.get("id")))) is not None:
+            subscription._receive(frame)  # pyright: ignore[reportPrivateUsage]
+        else:
+            raise AssertionError(f"Frame for no subscription of this socket: {frame!r}")
+
+
+@asynccontextmanager
+async def connect_graphql(
+    app: ASGIApp,
+    path: str,
+    *,
+    headers: HeaderList | None = None,
+    client: tuple[str, int] = ("127.0.0.1", 50000),
+    timeout: float = DEFAULT_TIMEOUT,
+) -> AsyncGenerator[GraphQLSocket]:
+    """`connect`, offering `graphql-transport-ws`, answering a `GraphQLSocket`."""
+    async with connect(
+        app, path, headers=headers, client=client, timeout=timeout, socket=GraphQLSocket, subprotocols=("graphql-transport-ws",)
+    ) as socket:
+        assert isinstance(socket, GraphQLSocket)
         yield socket

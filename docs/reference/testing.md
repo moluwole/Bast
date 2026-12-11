@@ -25,6 +25,22 @@ in that order.
 
 ::: bast.testing.websocket.RealtimeSocket
 
+## GraphQL subscriptions
+
+`TestClient.subscribe(document, variables=None)` starts a subscription on a socket of its own and ends it on
+leaving the block; `TestClient.graphql_socket()` opens a `graphql-transport-ws` connection to `/graphql` for
+several subscriptions, or (with `authenticate=False`) for a test that sends its own `connection_init` with
+`socket.init(payload)`. Both raise `LookupError` when the app has no `realtime` feature or nothing to subscribe to.
+
+    async with client.as_user(user).subscribe("subscription { orderCreated { id } }") as orders:
+        await place_order()
+        assert (await orders.next())["data"]["orderCreated"]["id"]
+        await orders.no_event()
+
+::: bast.testing.websocket.GraphQLSocket
+
+::: bast.testing.websocket.GraphQLSubscription
+
 ## Acting as someone
 
 ::: bast.testing.acting.TestApiKey
@@ -123,6 +139,8 @@ The test client finds an action in the GraphQL schema with these.
 ::: bast.graphql.root_field
 
 ::: bast.graphql.RootField
+
+::: bast.testing.graphql_docs.subscription_document
 
 `bast.graphql.INPUT_KEY` is the field metadata key under which an action's input model records the key
 REST accepts for a field, so a field REST takes under an alias is found by that alias in GraphQL too.

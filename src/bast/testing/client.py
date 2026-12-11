@@ -49,7 +49,7 @@ if TYPE_CHECKING:
     from bast.organizations.models import Organization
     from bast.rest import RestRoute
     from bast.testing.browser import Browser
-    from bast.testing.websocket import RealtimeSocket
+    from bast.testing.websocket import GraphQLSocket, GraphQLSubscription, RealtimeSocket
 
 
 def websocket_result(answer: Mapping[str, Any]) -> Result:
@@ -319,6 +319,68 @@ class TestClient:
                 if answer["type"] != "ready":
                     raise AssertionError(f"The realtime door refused the connection: {answer!r}")
             yield socket
+
+    def _require_subscriptions(self) -> None:
+        self._refuse_system()
+        self._root._require_running()
+        schema = getattr(self.app, "graphql_schema", None)
+        if "realtime" not in self.app.features or schema is None or schema.get_type_by_name("Subscription") is None:
+            raise LookupError(
+                "GraphQL subscriptions are not served: this app needs the 'realtime' feature and something to subscribe to"
+            )
+
+    @asynccontextmanager
+    async def graphql_socket(
+        self,
+        *,
+        authenticate: bool = True,
+        headers: Mapping[str, str] | None = None,
+        client_address: tuple[str, int] = ("127.0.0.1", 50000),
+    ) -> AsyncGenerator["GraphQLSocket"]:
+        """A `graphql-transport-ws` connection to /graphql as this view's caller, through the whole app. With
+        `authenticate` the view's credential and organization are sent as `connection_init` and the ack is
+        waited for (AssertionError if the server refuses); without, the test sends its own with
+        `socket.init(payload)`, which answers the ack or, if the server closed, its close code.
+        `LookupError` when the app has no `realtime` feature or no Subscription type."""
+        self._require_subscriptions()
+        from bast.graphql import PATH
+        from bast.realtime.graphql_ws import GraphQLConnection
+        from bast.testing.websocket import connect_graphql
+
+        runtime = self.app._hooks.realtime  # pyright: ignore[reportPrivateUsage]
+        before: set[Any] = set(runtime.live) if runtime is not None else set()
+        async with connect_graphql(self.app, PATH, headers=headers, client=client_address) as socket:
+
+            def settled(id: str) -> bool:
+                mine = [c for c in (runtime.live if runtime is not None else ()) if c not in before]
+                connections = [c for c in mine if isinstance(c, GraphQLConnection)]
+                if len(connections) != 1:
+                    return True  # not told apart from another socket's: do not wait on it
+                stream = connections[0].streams.get(id)
+                return stream is not None and stream.ready.is_set()
+
+            socket._settled = settled  # pyright: ignore[reportPrivateUsage]
+            if authenticate:
+                answer = await socket.init(await self._credential())
+                if not isinstance(answer, dict):
+                    raise AssertionError(f"The GraphQL door closed the connection: {answer!r}")
+            yield socket
+
+    @asynccontextmanager
+    async def subscribe(
+        self, document: str, variables: Mapping[str, Any] | None = None, *, operation_name: str | None = None
+    ) -> AsyncGenerator["GraphQLSubscription"]:
+        """Start the subscription `document` on a socket of its own, as this view's caller, and end it on leaving:
+
+            async with client.as_user(user).subscribe("subscription { orderCreated { id } }") as orders:
+                await place_order()
+                assert (await orders.next())["data"]["orderCreated"]["id"]
+
+        For several subscriptions on one connection use `graphql_socket()`."""
+        async with self.graphql_socket() as socket:
+            subscription = await socket.subscribe(document, variables, operation_name=operation_name)
+            yield subscription
+            await subscription.complete()
 
     async def websocket_token(self) -> str:
         """The access token this (`as_user`) view sends: what a realtime `auth` message carries."""

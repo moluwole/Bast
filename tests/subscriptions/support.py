@@ -8,12 +8,11 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
 
-from bast.graphql import PATH
 from bast.hooks import get_hooks
-from bast.realtime.graphql_ws import GRAPHQL_TRANSPORT_WS, GraphQLConnection
+from bast.realtime.graphql_ws import GraphQLConnection
 from bast.realtime.runtime import Realtime
 from bast.testing import TestClient
-from bast.testing.websocket import TestWebSocket, connect
+from bast.testing.websocket import TestWebSocket
 
 
 def runtime() -> Realtime:
@@ -70,10 +69,9 @@ class Socket:
 async def acked(client: TestClient, credential: dict[str, Any]) -> AsyncIterator[Socket]:
     """A socket acked with `credential` (the `connection_init` payload)."""
     before = set(runtime().live)
-    async with connect(client.app, PATH, subprotocols=(GRAPHQL_TRANSPORT_WS,)) as ws:
-        await ws.send_json({"type": "connection_init", "payload": credential})
-        ack = await ws.receive_json()
-        assert ack["type"] == "connection_ack", ack
+    async with client.graphql_socket(authenticate=False) as ws:
+        ack = await ws.init(credential)
+        assert isinstance(ack, dict) and ack["type"] == "connection_ack", ack
         (connection,) = [c for c in runtime().live if c not in before]
         assert isinstance(connection, GraphQLConnection)
         yield Socket(ws, connection)
@@ -82,9 +80,11 @@ async def acked(client: TestClient, credential: dict[str, Any]) -> AsyncIterator
 @asynccontextmanager
 async def graphql(client: TestClient, user: Any) -> AsyncIterator[Socket]:
     """A socket acked as `user` in their only organization."""
-    credential = await client.as_user(user)._credential()  # pyright: ignore[reportPrivateUsage]
-    async with acked(client, credential) as socket:
-        yield socket
+    before = set(runtime().live)
+    async with client.as_user(user).graphql_socket() as ws:
+        (connection,) = [c for c in runtime().live if c not in before]
+        assert isinstance(connection, GraphQLConnection)
+        yield Socket(ws, connection)
 
 
 async def team(client: TestClient, name: str = "Acme") -> tuple[Any, Any, Any]:

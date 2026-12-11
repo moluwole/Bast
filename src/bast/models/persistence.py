@@ -40,6 +40,7 @@ from bast.models import registry
 from bast.models.base import Model
 from bast.models.query import _execute  # pyright: ignore[reportPrivateUsage]
 from bast.settings import get_settings
+from bast.subscriptions import record_change
 
 # Bind-parameter budget: no statement `load_related` runs may send more bind parameters than its
 # database takes. A belongs-to statement sends its keys plus the organization filter's and the policy
@@ -93,6 +94,8 @@ async def save(obj: Model) -> None:
     ctx = current_context()
     session = ctx.session
     was_attached = obj in session
+    watched = bool(type(obj).__bast__.subscriptions)
+    created = watched and sa_inspect(obj).key is None
     try:
         if type(obj).__bast__.tenant:
             # Same rule as the flush check; also refuses a foreign instance with no pending
@@ -107,6 +110,8 @@ async def save(obj: Model) -> None:
         raise InvalidInput(
             f"This {type(obj).__name__} conflicts with existing data or is missing a required value"
         ) from exc
+    if watched:
+        record_change(obj, "created" if created else "updated")
 
 
 async def delete(obj: Model) -> None:
@@ -119,6 +124,7 @@ async def delete(obj: Model) -> None:
         raise InvalidInput(f"This {type(obj).__name__} has not been saved, so it cannot be deleted")
     session = ctx.session
     was_attached = obj in session
+    record_id = obj.id if type(obj).__bast__.subscriptions else None  # before the flush: afterwards it may be gone
     await session.delete(obj)
     try:
         await session.flush()
@@ -128,6 +134,8 @@ async def delete(obj: Model) -> None:
         raise
     except IntegrityError as exc:
         raise InvalidInput(f"This {type(obj).__name__} is still referenced by other records") from exc
+    if record_id is not None:
+        record_change(obj, "deleted", record_id=record_id)
 
 
 async def related(obj: Model, name: str) -> Any:

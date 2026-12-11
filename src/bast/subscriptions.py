@@ -14,17 +14,24 @@ import re
 from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Any, Final, Literal
+
+import orjson
 
 from bast._naming import camel
 from bast.errors import ConfigurationError
+from bast.events import register_builtin
 
 
 if TYPE_CHECKING:
+    from bast._context import Context
     from bast.models.base import Model
 
 MODEL_EVENTS: Final = ("created", "updated", "deleted")
 """The events a model's `Meta.subscriptions` may name, in the order `True` expands to."""
+
+PUBLISH_EVENT: Final = "bast.graphql.publish"
+"""The internal event a subscription message travels as until its transaction commits."""
 
 _EVENT_NAME: Final = re.compile(r"^[a-z][a-z0-9_.:-]{0,63}\Z")
 _FIELD_NAME: Final = re.compile(r"^[_A-Za-z][_0-9A-Za-z]*\Z")
@@ -89,3 +96,88 @@ def _registry_snapshot() -> Generator[None]:
     finally:
         _declared.clear()
         _declared.update(saved)
+
+
+def _organization(record: "Model", ctx: "Context") -> int | None:
+    """The organization a record's message goes to: its own for a tenant model, else the context's."""
+    own: Any = getattr(record, "organization_id", None) if type(record).__bast__.tenant else None
+    return own if isinstance(own, int) else ctx.organization_id
+
+
+def record_change(
+    obj: "Model", event: Literal["created", "updated", "deleted"], *, record_id: int | None = None
+) -> None:
+    """Called by `save` and `delete` once their flush succeeded: when `obj`'s model opted into `event` and the app
+    has `realtime`, queue one broker message (sent after the commit) naming the record, in the record's
+    organization (a tenant model's) or the context's. One message per (model, id, event) per context: a record
+    saved five times in one action is one `updated`. `record_id` is the id read before a delete's flush."""
+    info = type(obj).__bast__
+    if event not in info.subscriptions:  # the common case: a model nobody subscribes to costs one lookup
+        return
+    from bast._context import current_context
+    from bast.hooks import get_hooks
+
+    if get_hooks().realtime is None:
+        return
+    ctx = current_context()
+    identity = record_id if record_id is not None else obj.id
+    seen = (info.plural, identity, event)
+    if seen in ctx.published_changes:
+        return
+    ctx.published_changes.add(seen)
+    organization = _organization(obj, ctx)
+    ctx.emit(
+        PUBLISH_EVENT,
+        {
+            "kind": "graphql",
+            "organization": organization,
+            "key": f"{info.plural}/{event}",
+            "model": info.plural,
+            "id": identity,
+        },
+    )
+
+
+def on_emit(ctx: "Context", name: str, payload: Any) -> None:
+    """Called by `Context.emit`: when `name` is a declared subscription, queue its broker message (sent after the
+    commit). A payload that is not what the declaration says (a saved record of exactly its model, or JSON) is a
+    ConfigurationError, with or without `realtime`, so the mistake shows wherever the code runs."""
+    entry = _declared.get(name)
+    if entry is None:
+        return
+    message: dict[str, Any]
+    if entry.model is not None:
+        info = entry.model.__bast__
+        identity = getattr(payload, "id", None)
+        if type(payload) is not entry.model or not isinstance(identity, int):
+            raise ConfigurationError(
+                f"Event {name!r} is a subscription of {entry.model.__name__}: emit a saved {entry.model.__name__} with it"
+            )
+        organization = _organization(payload, ctx)
+        message = {
+            "kind": "graphql", "organization": organization, "key": f"event/{name}", "model": info.plural, "id": identity,
+        }
+    else:
+        from bast.serialization import dumps
+
+        try:
+            data = orjson.loads(dumps(payload))
+        except Exception:
+            raise ConfigurationError(f"The payload of event {name!r}, a subscription, must be JSON") from None
+        message = {"kind": "graphql", "organization": ctx.organization_id, "key": f"event/{name}", "data": data}
+    from bast.hooks import get_hooks
+
+    if get_hooks().realtime is not None:
+        ctx.emit(PUBLISH_EVENT, message)
+
+
+async def _published(payload: dict[str, Any]) -> None:
+    """After the commit: hand the message to the app's broker (nothing, without the `realtime` feature)."""
+    from bast.hooks import get_hooks
+
+    runtime = get_hooks().realtime
+    if runtime is not None:
+        await runtime.broker.publish(payload)
+
+
+register_builtin(PUBLISH_EVENT, _published)

@@ -4512,6 +4512,100 @@
           }
         }
       ]
+    },
+    "paths_busy_100_subscribers_10_callers": {
+      "meta": {
+        "date": "2026-12-11T21:31:24+00:00",
+        "commit": "07a28efb",
+        "machine": "Darwin arm64, 10 CPUs",
+        "load_average_before": [
+          63.81,
+          66.88,
+          52.97
+        ],
+        "load_average_after": [
+          43.95,
+          58.87,
+          51.84
+        ],
+        "server": "local Granian, 1 worker, memory broker, SQLite",
+        "args": {
+          "mode": "busy",
+          "subscribers": 100,
+          "runs": 3,
+          "callers": 10,
+          "open_concurrency": 200,
+          "cycles": 2,
+          "selection": "relation"
+        },
+        "send_queue": 4096
+      },
+      "median": {
+        "busy_errors": 600,
+        "expected": 600,
+        "unexpected_closes": 0,
+        "to_busy_p50_ms": 5259.9,
+        "to_busy_p99_ms": 5260.7,
+        "probe_ms": 23.8,
+        "failures": [],
+        "server": {
+          "peak_rss_mib": 129.5,
+          "cpu_seconds": 0.7
+        }
+      },
+      "runs": [
+        {
+          "cycles": 2,
+          "subscribers": 100,
+          "open_seconds": 0.374,
+          "expected": 200,
+          "busy_errors": 200,
+          "other_errors": {},
+          "unexpected_closes": 0,
+          "failures": [],
+          "to_busy_p50_ms": 5259.9,
+          "to_busy_p99_ms": 5260.7,
+          "probe_ms": 23.8,
+          "server": {
+            "peak_rss_mib": 129.5,
+            "cpu_seconds": 0.7
+          }
+        },
+        {
+          "cycles": 2,
+          "subscribers": 100,
+          "open_seconds": 0.68,
+          "expected": 200,
+          "busy_errors": 200,
+          "other_errors": {},
+          "unexpected_closes": 0,
+          "failures": [],
+          "to_busy_p50_ms": 5774.6,
+          "to_busy_p99_ms": 5775.2,
+          "probe_ms": 33.0,
+          "server": {
+            "peak_rss_mib": 115.6,
+            "cpu_seconds": 0.8
+          }
+        },
+        {
+          "cycles": 2,
+          "subscribers": 100,
+          "open_seconds": 0.597,
+          "expected": 200,
+          "busy_errors": 200,
+          "other_errors": {},
+          "unexpected_closes": 0,
+          "failures": [],
+          "to_busy_p50_ms": 5084.1,
+          "to_busy_p99_ms": 5085.2,
+          "probe_ms": 13.5,
+          "server": {
+            "peak_rss_mib": 145.8,
+            "cpu_seconds": 0.6
+          }
+        }
+      ]
     }
   }
 }

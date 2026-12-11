@@ -35,7 +35,8 @@ and the load average before and after. With `--out` and `--label` the report is 
   `deleted`: `DELETE /api/ticks/<id>`; `tickDeleted(id)` names one record and ends after it, and a socket may
   start 20 subscriptions at once and 5 a second after, so the deletes go in batches of `DELETE_BATCH`: create
   the batch, every socket subscribes to each record of it (one record at a time, waiting until the server
-  holds them: each check reads the record, and thousands at once can outwait the 5 s bound on a check),
+  holds them: each check reads the record, and a burst can outwait the 5 s bound on a check's turn; one
+  refused `busy` that way is subscribed again after the `retryAfter` it gave, counted in `subscribe_retries`),
   delete them one at a time, wait for the subscribe allowance to refill. `json`: the `ping` action emits a declared JSON
   event, subscribed with `ticksPinged`, its policy checked per receiver group.
 - **What each event costs.** After the commit the server publishes; for a record event it re-reads the record
@@ -350,6 +351,10 @@ class _Fanout:
         """The `n` an incoming frame carries, or None for a frame that is not an event."""
         raise NotImplementedError
 
+    def retry(self, ws: Any, message: dict[str, Any]) -> bool:
+        """Whether `message` is a refusal this fan-out handles by subscribing again (none, here)."""
+        return False
+
     async def subscribe(self) -> None:
         raise NotImplementedError
 
@@ -374,6 +379,8 @@ class _Fanout:
                 return
             if message.get("type") == "ping":
                 await ws.send('{"type":"pong"}')
+                continue
+            if self.retry(ws, message):
                 continue
             try:
                 n = self.decode(message)
@@ -486,6 +493,32 @@ class _GraphQLFanout(_Fanout):
         """`deleted`: the event number of each tick id."""
         self.retries = 0
         """Publishing requests answered 503 (SQLite's lock wait ran out) and sent again."""
+        self.subscribe_retries = 0
+        """`deleted`: subscriptions refused `busy` at their check (the process's checks queued past their bound)
+        and sent again after the `retryAfter` the refusal gave, as a client should."""
+        self.pending: set[asyncio.Task[None]] = set()
+
+    def retry(self, ws: Any, message: dict[str, Any]) -> bool:
+        if self.event != "deleted" or message.get("type") != "next":
+            return False
+        payload = cast("dict[str, Any]", message.get("payload") or {})
+        errors = cast("list[dict[str, Any]]", payload.get("errors") or [])
+        extensions = cast("dict[str, Any]", errors[0].get("extensions") or {}) if errors else {}
+        if payload.get("data") is not None or extensions.get("code") != "busy":
+            return False
+        id = str(message.get("id"))  # `d<n>`: its `complete` follows, freeing the id before the retry
+        n = int(id.removeprefix("d"))
+        self.subscribe_retries += 1
+
+        async def again() -> None:
+            await asyncio.sleep(float(extensions.get("retryAfter") or 1))
+            await ws.send(json.dumps({"id": id, "type": "subscribe",
+                                      "payload": {"query": self.query, "variables": {"id": self.record[n]}}}))
+
+        task = asyncio.create_task(again())
+        self.pending.add(task)
+        task.add_done_callback(self.pending.discard)
+        return True
 
     async def _send(self, method: str, path: str, body: dict[str, Any] | None = None) -> Any:
         """The request, sent again (up to 20 times, 50 ms apart) while the server answers 503: SQLite takes one
@@ -557,6 +590,9 @@ class _GraphQLFanout(_Fanout):
             await self._send("POST", "/api/ping", {"n": n})
 
     async def close(self) -> None:
+        for task in self.pending:
+            task.cancel()
+        await asyncio.gather(*self.pending, return_exceptions=True)
         await self.http.aclose()
 
 
@@ -674,6 +710,7 @@ async def _graphql_phase(
                 if remaining > 0:
                     await asyncio.sleep(SUBSCRIBE_REFILL)
             closed = combine(rounds, [fanout.last[n] - fanout.sent[n] for n in fanout.last])
+            closed["subscribe_retries"] = fanout.subscribe_retries
         else:
             await fanout.start()
             if refused_sockets:

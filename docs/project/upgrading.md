@@ -13,16 +13,19 @@ Bast follows [semantic versioning](https://semver.org) from 2.0.0:
   your application.
 - **Minor** releases (2.1) add features. **Patch** releases (2.0.1) fix bugs. Neither needs changes
   to your application.
-- Until 2.0.0 is released, the `2.0.0.devN` and `2.0.0rcN` releases may change anything.
+- Until 2.0.0 is released, its pre-releases (`2.0.0a1`, then betas and release candidates) may change
+  the public API. [API stability and versioning](stability.md) says what each stage promises.
 
 To upgrade, change the Bast version your project requires (in `pyproject.toml`, or with
-`uv add "Bast==2.*"`), then work through the section for the new version. See [Releases](releases.md)
-for how releases are made and where their notes are.
+`uv add "Bast==2.0.0a1"`), then work through the section for the new version. See [Releases](releases.md)
+for where the notes are.
 
-!!! warning "Bast 2 is not on PyPI yet"
-    The `Bast` package on PyPI is 1.x. Until 2.0.0 is published, install Bast 2 from a git checkout, as
-    the [quickstart](../quickstart.md) shows. A requirement such as `Bast==2.*` will not resolve
-    from PyPI until then.
+!!! warning "Pin the exact version while Bast 2 is a pre-release"
+    The `Bast` package on PyPI also holds 1.x, and a plain `pip install Bast` resolves to 1.x until 2.0.0
+    is released. A range such as `Bast==2.*` behaves differently per tool until then: pip falls back to
+    the newest pre-release, while uv refuses it unless you pass `--prerelease=allow`. Require the exact
+    version, `Bast==2.0.0a1` (with your extras: `Bast[sqlite,auth]==2.0.0a1`), and move to the next one
+    deliberately.
 
 ## Unreleased
 
@@ -104,6 +107,19 @@ price is paid once, when you upgrade: every access token issued before the upgra
 **Likelihood of impact: high.** Bast 2 is a rewrite, not an update. No 1.x application runs on it
 unchanged, and there is no automatic way to port one. If you cannot port yet, stay on 1.x: the last 1.x
 release is preserved at the [`v1-final`](https://github.com/moluwole/Bast/tree/v1-final) tag.
+
+### Installing one series or the other
+
+Both series are the `Bast` package on PyPI. Every Bast 2 version before 2.0.0 is a pre-release, which
+pip and uv install only when asked:
+
+| You want | Require |
+|---|---|
+| To stay on 1.x, now and after 2.0.0 | `Bast<2`, or `Bast==1.0.1`. A plain `Bast` installs 1.0.1 today and Bast 2 once 2.0.0 is out |
+| Bast 2 | `Bast[sqlite,auth]==2.0.0a1` (with your own extras), in a new virtual environment |
+
+1.x and 2.x cannot share an environment: both are the package `bast`, and both install a `panther`
+command.
 
 What 2.0 needs:
 

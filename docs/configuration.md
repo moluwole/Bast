@@ -300,8 +300,8 @@ an extra you install alongside Bast:
 | SQL Server | `mssql+aioodbc://user:password@host:1433/dbname?driver=ODBC+Driver+18+for+SQL+Server` | `pip install 'Bast[mssql]'` and Microsoft's ODBC Driver 18 |
 | Oracle (best-effort) | `oracle+oracledb://user:password@host:1521/?service_name=NAME` | `pip install 'Bast[oracle]'` |
 
-Bast is not on PyPI yet, so while you install from a checkout, the extra goes on the editable
-install instead: `pip install -e ".[postgres]"` from the checkout.
+While Bast 2 is a pre-release, add the version you use: `pip install 'Bast[postgres]==2.0.0a1'`. In a
+checkout of Bast, the extra goes on the editable install instead: `pip install -e ".[postgres]"`.
 
 SQLite is fine for development and small single-server apps. PostgreSQL, MySQL 8.0.24+, MariaDB
 10.6+ and SQL Server 2017+ are supported for production. A user name or password that contains `@`,

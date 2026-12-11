@@ -441,10 +441,12 @@ class BaseConnection:
     async def recheck(self, *, optional: bool = False) -> bool:
         """Resolve the caller again from the connection's headers: refused, the connection closes (4440 past
         the token's expiry, else 4441; 4442 when it may no longer act in the organization). An error that
-        is no refusal (the database down) is logged and the connection kept: every call re-resolves anyway.
-        A caller whose roles changed has its subscriptions checked again; one it may no longer hold is
-        dropped (`unsubscribed` with no id). False when it had no turn and answer within `Realtime.event_timeout`
-        (the caller is then neither refused nor replaced); `optional`: skipped (True) when no turn is free."""
+        is no refusal (the database down) is logged and the connection kept as the caller it had: the next
+        re-check tries again (and sees any role change then), and every call re-resolves anyway.
+        A caller whose roles changed has its subscriptions checked again; one it may no longer hold, or whose
+        check fails with any error, is dropped (`unsubscribed` with no id). False when it had no turn and answer
+        within `Realtime.event_timeout` (the caller is then neither refused nor replaced); `optional`: skipped
+        (True) when no turn is free."""
         if self.closing:
             return True
         if optional and self._runtime.credential_slots.locked():
@@ -535,25 +537,39 @@ class Connection(BaseConnection):
         """Check each channel again for the caller a re-check found with changed roles, one after another, each
         within `Realtime.event_timeout` (its wait for a turn of `recheck_slots` included). Every channel is held
         from the start (`held`, before anything can be delivered as the new caller): a publication on it is
-        not sent until its check passes, so a demoted member receives nothing the old roles allowed meanwhile."""
+        not sent until its check passes, so a demoted member receives nothing the old roles allowed meanwhile.
+        Each subscription refused as the new caller is dropped (`unsubscribed`, id null). One whose check
+        cannot run (the database down, past the bound, any other error) is dropped the same way and logged: it
+        fails closed, since `self.caller` is already the new caller and no later re-check would see a role
+        change to check it again. The client may subscribe again, and is checked then."""
         channels = sorted(self.subscriptions)
         waiting = list(channels)
         self.held.update(channels)
         try:
             for channel in channels:
                 try:
-                    await self._check_channel(channel, self._runtime.recheck_slots)
-                except BastError:  # a refusal, or no answer within the bound (`CheckTimedOut`): fails closed
-                    self._unsubscribe(channel)
-                    self.send(message("unsubscribed", id=None, channel=channel))
-                except Exception:
-                    logger.exception("Re-checking a realtime subscription failed; it is kept")
+                    if not await self._still_allowed(channel) and channel in self.subscriptions:  # not left meanwhile
+                        self._unsubscribe(channel)
+                        self.send(message("unsubscribed", id=None, channel=channel))
                 finally:
                     waiting.remove(channel)
                     self._release(channel)
         finally:
             for channel in waiting:  # cancelled (the connection closing): release what this re-check still holds
                 self._release(channel)
+
+    async def _still_allowed(self, channel: str) -> bool:
+        """Whether `channel` passes its check as the connection's caller, in a turn of `recheck_slots`: False
+        when refused (or no answer within the bound: `CheckTimedOut`), and when the check cannot run at all
+        (logged)."""
+        try:
+            await self._check_channel(channel, self._runtime.recheck_slots)
+        except BastError:
+            return False
+        except Exception:
+            logger.exception("Re-checking a realtime subscription failed; it is dropped")
+            return False
+        return True
 
     def _release(self, channel: str) -> None:
         self.held[channel] -= 1

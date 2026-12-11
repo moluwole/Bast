@@ -130,8 +130,7 @@ re-check. Beyond those:
   to and at a re-check**; each of its events is read again through the model's `get` policy, not the declared
   one.
 - **A re-check that cannot run ends the subscription** (`busy` past 5 seconds, waiting for a turn included, or
-  `internal_error`). The `/realtime` door drops a channel whose re-check takes longer than that too, but still
-  keeps one when a re-check fails with an unexpected error.
+  `internal_error`). The `/realtime` door drops a channel whose re-check cannot run the same way.
 - **One root field per subscription**, as GraphQL requires, and no filter arguments beyond `id`.
 - **WebSocket and `graphql-transport-ws` only.** No server-sent events, no `subscriptions-transport-ws`. A
   browser offering only `graphql-ws` (the older protocol's name) fails at the handshake with `1006`, not

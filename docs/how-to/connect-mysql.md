@@ -11,11 +11,13 @@ tested on every change; the oldest supported are MySQL 8.0.24 and MariaDB 10.6. 
 
 ## Steps
 
-1. **Install the driver.** From a Bast checkout (Bast is not on PyPI yet):
+1. **Install the driver** with the Bast version you use:
 
     ```sh
-    pip install -e ".[mysql]"
+    pip install "Bast[mysql]==2.0.0a1"
     ```
+
+    In a checkout of Bast: `pip install -e ".[mysql]"`.
 
     The `mysql` extra installs `asyncmy` and `cryptography`. MySQL 8's default login
     (`caching_sha2_password`) needs `cryptography`.

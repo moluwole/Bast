@@ -14,9 +14,9 @@ request comes in. See [Concepts](../concepts.md).
 
 ### Can I install it with `pip install Bast`?
 
-Not Bast 2. It is not on PyPI yet, and the `Bast` package there is the old 1.x series, a different
-framework. Install Bast 2 from a git checkout, as the [installation page](../get-started/installation.md)
-shows. When 2.0.0 is published this page will say so.
+Not yet. That installs the old 1.x series, a different framework, which shares the `Bast` name on
+PyPI. Bast 2 is a pre-release until 2.0.0, so name its version: `pip install "Bast[sqlite,auth]==2.0.0a1"`
+(see [Installation](../get-started/installation.md)). From 2.0.0, `pip install Bast` installs Bast 2.
 
 ### Which Python versions does it need?
 
@@ -65,8 +65,8 @@ See [Deploying](../deploying.md) and the [production checklist](../deployment/ch
 
 ### Is it ready for production?
 
-Bast 2 is `2.0.0.dev0`. Until 2.0.0 is released, any change can happen between versions. From 2.0.0
-it follows semantic versioning (see [Releases](releases.md)). Read
+Bast 2 is `2.0.0a1`, an alpha. Until 2.0.0 is released, the public API may change between versions.
+From 2.0.0 it follows semantic versioning (see [API stability and versioning](stability.md)). Read
 [Known limitations](../limitations.md) and [Not in Bast yet](not-yet.md) before you decide.
 
 ### What does Bast do that I would otherwise wire myself?

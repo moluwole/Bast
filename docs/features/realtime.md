@@ -382,19 +382,25 @@ codes](graphql-subscriptions.md#close-codes).)
     {"type": "unsubscribed", "id": null, "channel": "alerts"}
     ```
 
-A credential re-check that fails for a reason that is not a refusal (the database is down) is logged and the
-connection is kept: the door fails open on its own infrastructure, never on a refusal. Credential re-checks take
-turns of their own, at most four at once per process, so subscription re-checks waiting on a stalled database
-never delay noticing a revoked credential. One that has no turn and answer within 5 seconds is tried again,
-waiting half a second and doubling up to 5 seconds between tries, until it runs or the connection closes: a busy
-process delays a revocation, never drops it. The re-check a refused call asks for is skipped while every turn
-is taken, so calls refused in a loop cannot take turns from revocations.
+  A subscription whose check cannot run (the database is down, it times out, any other error) is dropped the
+  same way and logged: it **fails closed**, since the connection already runs as the new caller and no later
+  re-check would see the role change to check it again. The client may subscribe again, and is checked then.
+  (GraphQL subscriptions end the same way, answered with an `error` of `internal_error` or `busy`.)
+
+A re-check of the caller itself that fails for a reason that is not a refusal (the database is down) is logged
+and the connection kept, still as the caller it had: the next re-check tries again and sees any role change
+then. Every `call` resolves the caller again anyway. Credential re-checks take turns of their own, at most four
+at once per process, so subscription re-checks waiting on a stalled database never delay noticing a revoked
+credential. One that has no turn and answer within 5 seconds is tried again, waiting half a second and doubling
+up to 5 seconds between tries, until it runs or the connection closes: a busy process delays a revocation,
+never drops it. The re-check a refused call asks for is skipped while every turn is taken, so calls refused in
+a loop cannot take turns from revocations.
 
 When roles change, each channel is held from that moment until its check passes: a publication on it meanwhile
-is not sent (it is dropped, not queued), so a demoted member never receives what only the old roles allowed. A
-channel whose re-check has no answer within 5 seconds, its wait for one of the eight process-wide turns
-included, is dropped (`unsubscribed`), as a refused one is. The channels are checked one after another, so a
-connection holding many of them on a stalled database takes up to 5 seconds per channel to finish.
+is not sent (it is dropped, not queued), so a demoted member never receives what only the old roles allowed.
+Each check has 5 seconds, its wait for one of the eight process-wide turns included. The channels are checked
+one after another, so a connection holding many of them on a stalled database takes up to 5 seconds per channel
+to finish.
 
 ## Limits
 

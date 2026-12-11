@@ -15,7 +15,7 @@ features = ["database", "auth"]
 ```
 
 ```sh
-pip install -e ".[sqlite,auth]"         # from a git checkout; `auth` brings PyJWT and argon2
+pip install "Bast[sqlite,auth]==2.0.0a1" # `auth` brings PyJWT and argon2
 panther generate:key                    # writes APP_KEY into .env
 panther migration:create -m "auth" && panther migration:run
 ```

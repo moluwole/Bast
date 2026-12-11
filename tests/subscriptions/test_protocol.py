@@ -298,11 +298,11 @@ async def test_a_binary_frame_closes_4400(client: TestClient) -> None:
 async def test_a_subscription_holds_its_hub_key_until_complete(client: TestClient) -> None:
     async with acked(client) as ws:
         await subscribe(ws, "a")
-        await until(lambda: len(hub_holders("gql/notes/created")) == 1)
-        (connection,) = hub_holders("gql/notes/created")
+        await until(lambda: len(hub_holders("gql/model/notes/created")) == 1)
+        (connection,) = hub_holders("gql/model/notes/created")
         assert connection.subscriptions == set()  # never a realtime push
         await ws.send_json({"id": "a", "type": "complete"})
-        await until(lambda: not hub_holders("gql/notes/created"))
+        await until(lambda: not hub_holders("gql/model/notes/created"))
         await pong(ws)  # no `complete` back for a client's own complete
 
 
@@ -310,7 +310,7 @@ async def test_model_and_event_subscriptions_hold_their_keys(client: TestClient)
     async with acked(client) as ws:
         await subscribe(ws, "a", "subscription { noteUpdated { id } }")
         await subscribe(ws, "b", "subscription { alertRaised }")
-        await until(lambda: bool(hub_holders("gql/notes/updated")) and bool(hub_holders("gql/event/alert.raised")))
+        await until(lambda: bool(hub_holders("gql/model/notes/updated")) and bool(hub_holders("gql/event/alert.raised")))
 
 
 async def test_an_id_scoped_subscription_holds_its_record_key(client: TestClient) -> None:
@@ -326,10 +326,10 @@ async def test_an_id_scoped_subscription_holds_its_record_key(client: TestClient
     async with socket(client) as ws:
         await init(ws, {"token": token, "organization": org.id})
         await subscribe(ws, "a", "subscription($id: Int) { noteUpdated(id: $id) { id } }", {"id": note.id})
-        await until(lambda: bool(hub_holders(f"gql/notes/updated/{note.id}")))
-        assert not hub_holders("gql/notes/updated")
+        await until(lambda: bool(hub_holders(f"gql/model/notes/updated/{note.id}")))
+        assert not hub_holders("gql/model/notes/updated")
         await ws.send_json({"id": "a", "type": "complete"})
-        await until(lambda: not hub_holders(f"gql/notes/updated/{note.id}"))
+        await until(lambda: not hub_holders(f"gql/model/notes/updated/{note.id}"))
 
 
 async def test_complete_before_the_check_passes_holds_nothing(client: TestClient) -> None:
@@ -338,17 +338,17 @@ async def test_complete_before_the_check_passes_holds_nothing(client: TestClient
         await ws.send_json({"id": "a", "type": "complete"})  # handled before the subscribe check can finish
         await pong(ws)
         await asyncio.sleep(0.05)
-        assert not hub_holders("gql/notes/created")
+        assert not hub_holders("gql/model/notes/created")
         await subscribe(ws, "a")  # and the id is free
-        await until(lambda: bool(hub_holders("gql/notes/created")))
+        await until(lambda: bool(hub_holders("gql/model/notes/created")))
 
 
 async def test_closing_the_socket_releases_every_key(client: TestClient) -> None:
     async with acked(client) as ws:
         await subscribe(ws, "a")
         await subscribe(ws, "b", "subscription { alertRaised }")
-        await until(lambda: bool(hub_holders("gql/notes/created")) and bool(hub_holders("gql/event/alert.raised")))
-    assert not hub_holders("gql/notes/created")
+        await until(lambda: bool(hub_holders("gql/model/notes/created")) and bool(hub_holders("gql/event/alert.raised")))
+    assert not hub_holders("gql/model/notes/created")
     assert not hub_holders("gql/event/alert.raised")
     runtime = get_hooks().realtime
     assert runtime is not None and not runtime.live
@@ -364,11 +364,11 @@ async def test_a_duplicate_id_closes_4409(client: TestClient) -> None:
 async def test_an_id_may_be_reused_after_complete(client: TestClient) -> None:
     async with acked(client) as ws:
         await subscribe(ws, "a")
-        await until(lambda: bool(hub_holders("gql/notes/created")))
+        await until(lambda: bool(hub_holders("gql/model/notes/created")))
         await ws.send_json({"id": "a", "type": "complete"})
         await subscribe(ws, "a", "subscription { alertRaised }")
         await until(lambda: bool(hub_holders("gql/event/alert.raised")))
-        assert not hub_holders("gql/notes/created")
+        assert not hub_holders("gql/model/notes/created")
         await pong(ws)
 
 
@@ -385,7 +385,7 @@ async def test_an_invalid_document_answers_error_bad_request(client: TestClient)
         assert answer["type"] == "error" and answer["id"] == "a"
         assert [error["extensions"]["code"] for error in answer["payload"]] == ["bad_request"]
         await subscribe(ws, "a")  # the id is free again
-        await until(lambda: bool(hub_holders("gql/notes/created")))
+        await until(lambda: bool(hub_holders("gql/model/notes/created")))
 
 
 async def test_a_query_over_the_socket_is_refused(client: TestClient) -> None:
@@ -428,9 +428,9 @@ async def test_subscribing_too_fast_answers_rate_limited(served: AppFactory) -> 
 
 async def test_a_realtime_connection_cannot_hold_a_graphql_key(client: TestClient) -> None:
     async with client.anonymous().websocket() as ws:
-        answer = await ws.subscribe("gql/notes/created")
+        answer = await ws.subscribe("gql/model/notes/created")
     assert answer["type"] == "error"
-    assert not hub_holders("gql/notes/created")
+    assert not hub_holders("gql/model/notes/created")
 
 
 # --- ping / pong ----------------------------------------------------------------------------------

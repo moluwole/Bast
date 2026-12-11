@@ -32,7 +32,7 @@ async def test_saving_a_subscribed_model_publishes_after_commit(capture: Recordi
         assert capture.messages == []  # not before the commit
         note_id = note.id
     assert capture.messages == [
-        {"kind": "graphql", "organization": org, "key": "notes/created", "model": "notes", "id": note_id}
+        {"kind": "graphql", "organization": org, "key": "model/notes/created", "model": "notes", "id": note_id}
     ]
 
 
@@ -58,7 +58,7 @@ async def test_five_saves_in_one_action_publish_one_update(capture: RecordingBro
         for index in range(5):
             found.text = f"b{index}"
             await found.save()
-    assert [m["key"] for m in capture.messages] == ["notes/updated"]
+    assert [m["key"] for m in capture.messages] == ["model/notes/updated"]
 
 
 async def test_create_then_update_publishes_both(capture: RecordingBroker) -> None:
@@ -69,7 +69,7 @@ async def test_create_then_update_publishes_both(capture: RecordingBroker) -> No
         await note.save()
         note.text = "b"
         await note.save()
-    assert [m["key"] for m in capture.messages] == ["notes/created", "notes/updated"]
+    assert [m["key"] for m in capture.messages] == ["model/notes/created", "model/notes/updated"]
 
 
 async def test_delete_publishes_deleted(capture: RecordingBroker) -> None:
@@ -83,7 +83,7 @@ async def test_delete_publishes_deleted(capture: RecordingBroker) -> None:
     async with context(actor=system("t"), org=org, label="t"):
         await (await note_cls.find(note_id)).delete()
     assert capture.messages == [
-        {"kind": "graphql", "organization": org, "key": "notes/deleted", "model": "notes", "id": note_id}
+        {"kind": "graphql", "organization": org, "key": "model/notes/deleted", "model": "notes", "id": note_id}
     ]
 
 
@@ -103,7 +103,7 @@ async def test_only_the_subscribed_events_publish(capture: RecordingBroker) -> N
         await shared.save()
         shared.text = "b"
         await shared.save()
-    assert [(m["key"], m["organization"]) for m in capture.messages] == [("shareds/created", None)]
+    assert [(m["key"], m["organization"]) for m in capture.messages] == [("model/shareds/created", None)]
 
 
 async def test_tenant_record_publishes_in_its_own_organization(capture: RecordingBroker) -> None:
@@ -208,4 +208,4 @@ async def test_a_save_after_an_autoflush_still_publishes_updated(capture: Record
         found.text = "b"
         await note_cls.query().get()  # the query autoflushes the edit before save() sees it
         await found.save()
-    assert [m["key"] for m in capture.messages] == ["notes/updated"]
+    assert [m["key"] for m in capture.messages] == ["model/notes/updated"]

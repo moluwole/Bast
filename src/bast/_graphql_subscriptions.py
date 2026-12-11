@@ -72,7 +72,7 @@ class SubscriptionField:
     name: str
     """The GraphQL field name (`orderUpdated`, `orderApproved`)."""
     key: str
-    """The broker message key feeding it: `<plural>/<event>` for a model change, `event/<name>` for a declared
+    """The broker message key feeding it: `model/<plural>/<event>` for a model change, `event/<name>` for a declared
     event (`bast.subscriptions`)."""
     model: "type[Model] | None"
     """The model a value is a record of; None for a JSON event."""
@@ -279,7 +279,7 @@ def subscription_fields(
                 continue
             field = SubscriptionField(
                 name=f"{singular}{event.capitalize()}",
-                key=f"{info.plural}/{event}",
+                key=f"model/{info.plural}/{event}",
                 model=model,
                 list_spec=builder.list_specs[model],
                 get_spec=builder.get_specs[model],

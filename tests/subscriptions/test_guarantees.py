@@ -33,7 +33,7 @@ async def _ended(socket: Socket, code: int) -> None:
     assert await socket.ws.closed(timeout=15) == code
     await until(lambda: not socket.connection.streams)
     assert not socket.connection.ids_by_key
-    assert socket.connection not in runtime().hub.subscribers("gql/orders/created")
+    assert socket.connection not in runtime().hub.subscribers("gql/model/orders/created")
 
 
 # --- policy parity ----------------------------------------------------------------------------------

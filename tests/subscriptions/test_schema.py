@@ -179,8 +179,8 @@ async def test_a_subscription_yields_what_is_put_into_its_stream(app: Bast) -> N
     results = await _start(app, ctx, "subscription { noteCreated { id text } }")
     first = asyncio.ensure_future(anext(results))
     await asyncio.wait_for(ctx.stream.ready.wait(), 5)
-    assert ctx.stream.keys == {"gql/notes/created"}
-    assert ctx.stream.field.key == "notes/created"
+    assert ctx.stream.keys == {"gql/model/notes/created"}
+    assert ctx.stream.field.key == "model/notes/created"
     assert ctx.stream.field.name == "noteCreated"
     ctx.relation_loads = 7
     assert ctx.stream.put(_Row(note, caller)) is True
@@ -200,7 +200,7 @@ async def test_an_id_scoped_subscription_holds_the_record_key(app: Bast) -> None
     results = await _start(app, ctx, "subscription S($id: Int!) { noteDeleted(id: $id) }", {"id": note.id})
     first = asyncio.ensure_future(anext(results))
     await asyncio.wait_for(ctx.stream.ready.wait(), 5)
-    assert ctx.stream.keys == {f"gql/notes/deleted/{note.id}"}
+    assert ctx.stream.keys == {f"gql/model/notes/deleted/{note.id}"}
     assert ctx.stream.arguments == {"id": note.id}
     ctx.stream.put(note.id)
     assert (await asyncio.wait_for(first, 5)).data == {"noteDeleted": note.id}
@@ -211,8 +211,8 @@ async def test_updated_with_and_without_an_id(app: Bast) -> None:
     org = await _org("acme")
     note = await _saved_note(org)
     for document, keys in (
-        ("subscription { noteUpdated { id } }", {"gql/notes/updated"}),
-        (f"subscription {{ noteUpdated(id: {note.id}) {{ id }} }}", {f"gql/notes/updated/{note.id}"}),
+        ("subscription { noteUpdated { id } }", {"gql/model/notes/updated"}),
+        (f"subscription {{ noteUpdated(id: {note.id}) {{ id }} }}", {f"gql/model/notes/updated/{note.id}"}),
     ):
         ctx = _subscribe_context(app, _Caller(system("t"), org))
         results = await _start(app, ctx, document)
@@ -303,3 +303,17 @@ async def test_a_full_stream_refuses_more(app: Bast) -> None:
 def test_the_graphql_door_does_not_import_subscriptions() -> None:
     code = "import sys, bast.graphql; assert 'bast._graphql_subscriptions' not in sys.modules"
     subprocess.run([sys.executable, "-c", code], check=True)
+
+
+async def test_model_and_event_keys_cannot_collide(app: Bast, monkeypatch: pytest.MonkeyPatch) -> None:
+    from bast._graphql_subscriptions import subscription_fields
+    from bast.graphql import _Builder, served  # pyright: ignore[reportPrivateUsage]
+
+    # A model whose plural is "event", opted into `created`, beside a declared event named "created".
+    monkeypatch.setattr(_note().__bast__, "plural", "event")
+    subscription("created", policy="alerts.read", field="somethingCreated")
+    exposed = served(app.specs)
+    fields = subscription_fields(_Builder(exposed), exposed)
+    model_key, event_key = fields["noteCreated"][0].key, fields["somethingCreated"][0].key
+    assert model_key != event_key
+    assert (model_key, event_key) == ("model/event/created", "event/created")

@@ -350,7 +350,7 @@ async def test_receive_queues_a_graphql_message_only_with_a_subscriber(client: T
     owner, buyer, _ = await team(client)
     order = await place(client, buyer)
     realtime = runtime()
-    message = {"kind": "graphql", "organization": None, "key": "orders/updated", "model": "orders", "id": order}
+    message = {"kind": "graphql", "organization": None, "key": "model/orders/updated", "model": "orders", "id": order}
     await realtime.receive(message)
     assert realtime._inbox.empty()  # pyright: ignore[reportPrivateUsage]
     async with graphql(client, buyer) as socket:

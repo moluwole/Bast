@@ -131,7 +131,7 @@ def record_change(
         {
             "kind": "graphql",
             "organization": organization,
-            "key": f"{info.plural}/{event}",
+            "key": f"model/{info.plural}/{event}",
             "model": info.plural,
             "id": identity,
         },

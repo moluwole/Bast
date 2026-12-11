@@ -27,8 +27,8 @@ same send queue, limits, authentication, actor count, expiry and re-checks as /r
 5. The credential is held as on /realtime (`BaseConnection`): closed 4440 at the token's expiry, and 4441 / 4442
    when a re-check finds it revoked or the member removed, ending every subscription. A re-check that finds the
    caller's roles changed gives every subscription the new caller and checks each again
-   (`_recheck_subscriptions`): one refused is answered `error` (code `forbidden`, `not_found`, ...) and ended,
-   the connection and the others kept. Relation fields in an event load as the WebSocket door ("websocket"),
+   (`_recheck_subscriptions`): one refused, or whose check cannot run, is answered `error` (code `forbidden`,
+   `not_found`, ..., or `internal_error` / `busy`) and ended, the connection and the others kept. Relation fields in an event load as the WebSocket door ("websocket"),
    as its re-read does.
 
 A subscription with `REALTIME_SEND_QUEUE` events waiting to be executed closes the connection 1013 at the next
@@ -61,8 +61,6 @@ GRAPHQL_TRANSPORT_WS: Final = "graphql-transport-ws"
 _PING: Final = b'{"type":"ping"}'
 _PONG: Final = b'{"type":"pong"}'
 _INTERNAL_MESSAGE: Final = "Internal server error"
-_KEPT_ON_FAILURE: Final = frozenset({"internal_error", "busy"})
-"""Codes of a re-check that could not run (rather than refused): the subscription is kept."""
 
 
 @dataclass(frozen=True)
@@ -423,9 +421,10 @@ class GraphQLConnection(BaseConnection):
         and each one whose subscribe check passed is checked again as it (`check_subscribe`). One refused
         (`forbidden`, `not_found`, ...) is answered `error` with that error and ended: its id is free again and
         its keys released; the connection and its other subscriptions go on. A check that cannot run (the
-        database down: `internal_error`, `busy`) is logged by the check and the subscription kept. A
-        subscription still being subscribed checks itself again as the new caller (its resolver sees the
-        caller replaced). Nothing happens once the connection has stopped."""
+        database down: `internal_error`, `busy`) ends the subscription the same way, with that code: it fails
+        closed, since no later re-check would see a role change to check it again; the client may subscribe
+        again and be checked then. A subscription still being subscribed checks itself again as the new caller
+        (its resolver sees the caller replaced). Nothing happens once the connection has stopped."""
         from graphql import GraphQLError
 
         from bast._graphql_subscriptions import check_subscribe
@@ -444,13 +443,12 @@ class GraphQLConnection(BaseConnection):
             try:
                 await check_subscribe(field, stream.arguments, caller)
             except GraphQLError as error:
-                code = (error.extensions or {}).get("code")
-                if code in _KEPT_ON_FAILURE or self._stopped:
-                    continue
-                if self._stop(id, stream):
+                if not self._stopped and self._stop(id, stream):
                     self.send(_frame(id, "error", [_format_error(error)]))
             except Exception:
-                logger.exception("Re-checking a GraphQL subscription failed; it is kept")
+                logger.exception("Re-checking a GraphQL subscription failed; it is ended")
+                if not self._stopped and self._stop(id, stream):
+                    self.send(_refusal(id, "internal_error", _INTERNAL_MESSAGE))
 
 
 __all__ = ["GRAPHQL_TRANSPORT_WS", "GraphQLConnection", "parse_init", "parse_message"]

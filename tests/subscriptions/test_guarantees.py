@@ -213,7 +213,7 @@ async def test_a_subscription_checked_during_a_role_change_is_checked_as_the_new
             assert len(callers) == 2 and "owner" not in callers[1].actor.roles
 
 
-async def test_a_re_check_that_fails_keeps_the_subscription(
+async def test_a_re_check_that_cannot_run_ends_the_subscription(
     shop: AppFactory, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from bast import policies
@@ -227,13 +227,49 @@ async def test_a_re_check_that_fails_keeps_the_subscription(
                 raise RuntimeError("database down")
 
             original = policies.check
-            monkeypatch.setattr(policies, "check", down)  # the check answers internal_error: not a refusal
+            monkeypatch.setattr(policies, "check", down)  # the check answers internal_error: it could not run
             await _demote(owner)
             await socket.connection.recheck()
             monkeypatch.setattr(policies, "check", original)
-            assert set(socket.connection.streams) == {id}
+            ended = await socket.frame()
+            assert ended["type"] == "error" and ended["id"] == id, ended
+            assert [error["extensions"]["code"] for error in ended["payload"]] == ["internal_error"]
+            assert not socket.connection.streams  # fails closed: the client subscribes again, and is checked
+            assert not runtime().hub.has_subscribers("gql/model/orders/created")
+            again = await socket.subscribed("subscription { orderCreated { id } }")
             order = await place(client, owner)
-            assert await socket.data(id) == {"orderCreated": {"id": order}}
+            assert await socket.data(again) == {"orderCreated": {"id": order}}
+
+
+async def test_a_demoted_member_whose_re_check_failed_gets_no_owner_only_event(
+    shop: AppFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bast import policies
+
+    async with shop(realtime_recheck_interval=3600) as client:
+        owner, buyer, _ = await team(client)
+        async with graphql(client, owner) as socket:
+            id = await socket.subscribed("subscription { alertsRaised }")  # `alerts.read`: the owner role
+            original = policies.check
+            failures = [RuntimeError("database down")]
+
+            async def once(*args: Any, **kwargs: Any) -> None:
+                if failures:
+                    raise failures.pop()
+                await original(*args, **kwargs)
+
+            monkeypatch.setattr(policies, "check", once)
+            await _demote(owner)
+            await socket.connection.recheck()  # roles changed; the subscription's check fails once
+            await socket.connection.recheck()
+            monkeypatch.setattr(policies, "check", original)
+            assert "owner" not in socket.connection.caller.actor.roles
+            (await client.as_user(owner).call("raise_alert", {"text": "owner-only secret"})).ok()
+            ended = await socket.frame()
+            assert ended["type"] == "error" and ended["id"] == id, ended
+            assert [error["extensions"]["code"] for error in ended["payload"]] == ["internal_error"]
+            await socket.ws.send_json({"type": "ping"})
+            assert await socket.frame() == {"type": "pong"}  # and no `next` carrying the alert, before or after
 
 
 async def test_a_re_check_after_the_connection_stopped_does_nothing(

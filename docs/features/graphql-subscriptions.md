@@ -299,6 +299,7 @@ when it happens:
 | An update shows that the record an `orderUpdated(id:)` or `orderDeleted(id:)` watches has left the subscriber's sight | `error`, code `not_found` | as above |
 | One event takes longer than 5 seconds to run for a subscription (its relation loads included; not a setting) | `error`, code `busy`, "An event took too long to run: subscribe again" (and a warning in the log) | as above |
 | A relation field in one event fails or passes `GRAPHQL_MAX_RELATION_LOADS` ("This event loads more than N relations") | `next` with the data, that field `null`, and its error | the subscription goes on |
+| An unexpected error while waiting for or taking the next event (a bug in Bast, not in a field) | `next` with `{"data": null, "errors": [...]}`, code `internal_error`, message "Internal server error" (the exception is logged, with the field, never sent); as with a refused subscribe check, the subscription's last result, not an `error` frame | `complete`; the id is free; the connection and the other subscriptions go on |
 | An unexpected error in the door | `error`, code `internal_error` | the subscription has ended |
 
 A refused subscribe check looks like this:
@@ -408,6 +409,9 @@ Exactly what [the WebSocket door promises](realtime.md#what-delivery-promises): 
 meanwhile. Within one process, the events of one subscription arrive in the order they were published; across
 processes there is no order. When a client (re)connects, have it query the current state, then subscribe, and
 treat an event as "this changed, here is how it looks now".
+
+A commit that also takes someone's access away (a member removed, a key revoked) reaches them with none of its
+changes: [its re-checks win over its data](realtime.md#what-delivery-promises).
 
 Events can be lost under load, with no message to the client:
 

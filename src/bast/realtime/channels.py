@@ -182,5 +182,7 @@ async def _publish_recheck(actor_type: object, actor_id: object, organization: i
 
 
 register_builtin(PUBLISH_EVENT, _published)
-register_builtin(CREDENTIALS_CHANGED, _credentials_changed)
-register_builtin(MEMBER_REMOVED, _member_removed)
+# First: a commit's re-checks reach the broker before its data, so every process starts them before it delivers
+# what the same commit changed (and `Realtime` holds that data for a connection until its re-check ends).
+register_builtin(CREDENTIALS_CHANGED, _credentials_changed, first=True)
+register_builtin(MEMBER_REMOVED, _member_removed, first=True)

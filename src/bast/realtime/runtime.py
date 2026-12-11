@@ -238,7 +238,8 @@ class Realtime:
         is re-read per receiver group (actor, organization) as `_read_record` does, and queued to each
         subscription of the group as a `_Row` with the group's caller, which its selection then runs over; one
         the group cannot read is skipped for it. `deleted` goes to the subscribers of that record only, as its id
-        (it cannot be re-read: they were checked when they subscribed). A JSON event's data goes as it is."""
+        (it cannot be re-read: they were checked when they subscribed). A JSON event's data goes as it is, to the
+        groups its declared policy still lets in, checked once per group (`_allowed`)."""
         from bast.realtime.graphql_ws import GraphQLConnection
 
         organization, record_id = published.get("organization"), published.get("id")
@@ -261,10 +262,18 @@ class Realtime:
                 break
         if field is None:
             return
-        if field.model is None:  # a JSON event: no record to re-read
-            data = published.get("data")
-            for connection in receivers:
-                connection.deliver(key, None, data)
+        if field.model is None:  # a JSON event: no record to re-read, but its policy is checked per group
+            data, policy = published.get("data"), field.policy
+            assert policy is not None  # a JSON event always has one
+
+            async def allowed(actor: Actor, org: int | None) -> bool | None:
+                return await self._allowed(policy, actor, org)
+
+            def send_data(members: list[BaseConnection], actor: Actor, org: int | None, _: bool) -> None:
+                for connection in members:
+                    cast(GraphQLConnection, connection).deliver(key, None, data)
+
+            await _per_group(receivers, organization, allowed, send_data, published["key"], key)
             return
         if not isinstance(record_id, int) or scoped is None:
             return
@@ -321,6 +330,19 @@ class Realtime:
             except PolicyDenied:
                 return None
             return record
+
+    async def _allowed(self, policy: str, actor: Actor, org: int | None) -> bool | None:
+        """True when `policy` (with no record) lets `actor` in `org`, checked in a read-only context of their own
+        (a policy may read the database); None when it refuses."""
+        async with open_context(
+            actor=actor, org=org, via="websocket", label="graphql.push",
+            defer_events=True, read_only=True, audit_writes=False,
+        ):
+            try:
+                await policies.check(policy, actor, None)
+            except PolicyDenied:
+                return None
+            return True
 
     def recheck_soon(self, connection: BaseConnection) -> None:
         """Check `connection`'s caller again soon (a call was refused as it: the credential may be gone)."""

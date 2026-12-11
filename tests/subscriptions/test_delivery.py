@@ -12,7 +12,7 @@ from bast.realtime import CloseCode
 from bast.testing import TestClient
 from bast.testing.websocket import WebSocketClosed
 from tests.subscriptions.conftest import AppFactory
-from tests.subscriptions.support import call, graphql, place, runtime, team
+from tests.subscriptions.support import call, graphql, place, runtime, team, until
 from tests.support.caller_counts import count_request_queries
 
 
@@ -300,6 +300,36 @@ async def test_a_json_event_checks_its_policy_on_subscribe(client: TestClient) -
         assert await socket.data(id) == {"alertsRaised": {"text": "fire"}}
 
 
+async def test_a_json_event_checks_its_policy_per_receiver_group_at_delivery(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bast import policies
+
+    owner, _, _ = await team(client)
+    allowed = {"yes": True}
+    original = policies._policies["alerts.read"]  # pyright: ignore[reportPrivateUsage]
+    calls: list[Any] = []
+
+    def while_allowed(actor: Any, record: Any) -> bool:
+        calls.append(actor)
+        return allowed["yes"] and original(actor, record)
+
+    monkeypatch.setitem(policies._policies, "alerts.read", while_allowed)  # pyright: ignore[reportPrivateUsage]
+    async with graphql(client, owner) as socket, graphql(client, owner) as again:
+        id = await socket.subscribed("subscription { alertsRaised }")
+        other = await again.subscribed("subscription { alertsRaised }")
+        allowed["yes"] = False  # no role change: nothing re-checks the subscription
+        calls.clear()
+        await call(client, owner, "raise_alert", text="hidden")
+        await until(lambda: bool(calls))  # checked at delivery, and refused
+        allowed["yes"] = True
+        calls.clear()
+        await call(client, owner, "raise_alert", text="shown")
+        assert await socket.data(id) == {"alertsRaised": {"text": "shown"}}  # the refused one never came
+        assert await again.data(other) == {"alertsRaised": {"text": "shown"}}
+    assert len(calls) == 1  # once for the receiver group (one actor, two connections), not per subscriber
+
+
 async def test_a_queued_handler_event_still_delivers(client: TestClient) -> None:
     from bast.events import queued_handlers
 
@@ -350,11 +380,8 @@ async def test_a_subscriber_that_does_not_read_is_closed_1013(shop: AppFactory) 
         owner, _, _ = await team(client)
         async with graphql(client, owner) as socket:
             await socket.subscribed("subscription { alertsRaised }")
-            organization = socket.connection.caller.organization_id
-            for number in range(3):  # no await suspends between them: the subscription never runs meanwhile
-                await runtime().deliver(
-                    {"kind": "graphql", "organization": organization, "key": "event/alerts.raised", "data": number}
-                )
+            for number in range(3):  # no await between them: the subscription never runs meanwhile
+                socket.connection.deliver("gql/event/alerts.raised", None, number)
             assert socket.connection.closing
             with pytest.raises(WebSocketClosed) as closed:
                 while True:

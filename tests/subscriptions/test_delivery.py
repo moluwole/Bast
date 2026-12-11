@@ -140,6 +140,78 @@ async def test_order_deleted_needs_a_visible_record_and_delivers_the_id(client: 
         assert await boss.data(theirs) == {"orderDeleted": unwatched}
 
 
+async def test_a_deleted_subscription_completes_once_delivered_and_frees_its_slot(shop: AppFactory) -> None:
+    async with shop(graphql_max_subscriptions=1) as client:
+        owner, buyer, _ = await team(client)
+        order, other = await place(client, buyer), await place(client, buyer)
+        async with graphql(client, buyer) as socket:
+            id = await socket.subscribed("subscription($id: Int!) { orderDeleted(id: $id) }", id=order)
+            await call(client, owner, "cancel_order", order_id=order)
+            assert await socket.data(id) == {"orderDeleted": order}
+            assert await socket.frame() == {"id": id, "type": "complete"}  # it can never fire again
+            assert not socket.connection.streams and not socket.connection.ids_by_key
+            again = await socket.subscribed("subscription($id: Int!) { orderDeleted(id: $id) }", id=other)
+            await call(client, owner, "cancel_order", order_id=other)
+            assert await socket.data(again) == {"orderDeleted": other}
+
+
+async def test_losing_sight_of_a_watched_record_ends_its_subscriptions_with_not_found(client: TestClient) -> None:
+    owner, buyer, _ = await team(client)
+    order = await place(client, buyer)
+    async with graphql(client, buyer) as socket:
+        deleted = await socket.subscribed("subscription($id: Int!) { orderDeleted(id: $id) }", id=order)
+        updated = await socket.subscribed("subscription($id: Int) { orderUpdated(id: $id) { id } }", id=order)
+        await call(client, owner, "reassign_order", order_id=order, owner_id=owner.id)  # out of the buyer's scope
+        ended = {frame["id"]: frame for frame in [await socket.frame(), await socket.frame()]}
+        assert set(ended) == {deleted, updated}
+        for frame in ended.values():
+            assert frame["type"] == "error", frame
+            assert [error["extensions"]["code"] for error in frame["payload"]] == ["not_found"]
+            assert frame["payload"][0]["message"] == "Order not found"  # what `order(id:)` answers
+        assert not socket.connection.streams and not socket.connection.ids_by_key
+        await call(client, owner, "cancel_order", order_id=order)
+        await socket.ws.send_json({"type": "ping"})
+        assert await socket.frame() == {"type": "pong"}  # and the deletion's id never came
+
+
+async def test_a_deleted_subscription_only_watches_updates(client: TestClient) -> None:
+    owner, buyer, _ = await team(client)
+    order = await place(client, buyer)
+    async with graphql(client, buyer) as socket:
+        id = await socket.subscribed("subscription($id: Int!) { orderDeleted(id: $id) }", id=order)
+        await call(client, buyer, "rename_order", order_id=order, item="cake")  # still the buyer's: nothing sent
+        await call(client, owner, "cancel_order", order_id=order)
+        assert await socket.data(id) == {"orderDeleted": order}
+        assert await socket.frame() == {"id": id, "type": "complete"}
+
+
+async def test_an_update_read_after_the_record_was_deleted_does_not_end_the_subscription(client: TestClient) -> None:
+    owner, buyer, _ = await team(client)
+    order = await place(client, buyer)
+    realtime = runtime()
+    async with graphql(client, buyer) as socket:
+        id = await socket.subscribed("subscription($id: Int!) { orderDeleted(id: $id) }", id=order)
+        organization = socket.connection.caller.organization_id
+        held: list[dict[str, Any]] = []
+        publish = realtime.broker.publish
+
+        async def hold(message: dict[str, Any]) -> None:
+            held.append(message)
+
+        realtime.broker.publish = hold  # type: ignore[method-assign]
+        try:
+            await call(client, owner, "cancel_order", order_id=order)
+        finally:
+            realtime.broker.publish = publish  # type: ignore[method-assign]
+        # An `updated` published before the delete, delivered after it: the re-read finds nothing, which is
+        # not the subscriber losing sight of the record.
+        update = {"kind": "graphql", "organization": organization, "key": "model/orders/updated", "model": "orders"}
+        await realtime.deliver({**update, "id": order})
+        for message in held:
+            await realtime.deliver(message)
+        assert await socket.data(id) == {"orderDeleted": order}
+
+
 async def test_a_deleted_change_is_never_re_read(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
     owner, buyer, _ = await team(client)
     order = await place(client, buyer)

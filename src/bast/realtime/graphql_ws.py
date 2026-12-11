@@ -20,8 +20,10 @@ same send queue, limits, authentication, actor count, expiry and re-checks as /r
    answered `next` (data null and the error) then `complete`; otherwise every result is a `next`. Once its
    subscribe check passed the subscription holds its `gql/...` keys in the Hub (in the step that sets
    `stream.ready`), until it ends; `Realtime.deliver` hands it events through `GraphQLConnection.deliver`.
-   When it ends on its own the server sends `complete` and the id may be used again; a client's `complete`
-   ends it with nothing sent back, and a `complete` for an id not running is ignored.
+   When it ends on its own the server sends `complete` and the id may be used again (`<model>Deleted(id)` does
+   once it has delivered the id; an id-scoped subscription whose record its caller can no longer see is answered
+   `error`, code `not_found`, instead); a client's `complete` ends it with nothing sent back, and a `complete`
+   for an id not running is ignored.
 4. After half `REALTIME_IDLE_TIMEOUT` with no message from the client the server sends `ping` (graphql-ws
    clients do not ping by default), once per silence; the client's `pong` counts as a message.
 5. The credential is held as on /realtime (`BaseConnection`): closed 4440 at the token's expiry, and 4441 / 4442
@@ -52,6 +54,7 @@ from bast.realtime.protocol import MAX_ID_LENGTH, Auth, ProtocolError
 
 if TYPE_CHECKING:  # strawberry is imported only once a subscription runs
     from bast._graphql_subscriptions import SubscriptionContext, SubscriptionField, SubscriptionStream
+    from bast.graphql import _Caller  # pyright: ignore[reportPrivateUsage]
     from bast.realtime.runtime import Realtime
 
 logger = logging.getLogger("bast.realtime")
@@ -343,8 +346,9 @@ class GraphQLConnection(BaseConnection):
                     if errors:
                         payload["errors"] = [_format_error(error) for error in errors]
                     self.send(_frame(id, "next", payload))
-            if self._end(id, stream):
-                self.send(_frame(id, "complete"))
+            ending = stream.ending
+            if self._end(id, stream):  # ended on its own: `complete`, or the error it ended with
+                self.send(_frame(id, "complete") if ending is None else _frame(id, "error", [_format_error(ending)]))
         except Exception:
             logger.exception("Unhandled error in a GraphQL subscription")
             if self._end(id, stream):
@@ -387,6 +391,25 @@ class GraphQLConnection(BaseConnection):
                 logger.info("A GraphQL subscriber read too slowly: closed (%d events waiting)", stream.events.qsize())
                 self.close_soon(CloseCode.SLOW_CLIENT, "Too slow")
                 return
+
+    def holds(self, key: str) -> bool:
+        """Whether a subscription of this connection holds Hub key `key`."""
+        return bool(self.ids_by_key.get(key))
+
+    def refuse(self, key: str, caller: "_Caller") -> None:
+        """Tell each subscription holding Hub key `key` (one record's: `gql/.../<id>`) that a re-read as `caller`
+        found the record no longer visible: each ends with `not_found` (`Refused`), unless its caller has
+        changed since. A full queue closes 1013 as `deliver` does."""
+        from bast._graphql_subscriptions import Refused
+
+        refused = Refused(caller)
+        for id in sorted(self.ids_by_key.get(key, ())):
+            stream = self.streams.get(id)
+            if stream is None or stream.put(refused):
+                continue
+            logger.info("A GraphQL subscriber read too slowly: closed (%d events waiting)", stream.events.qsize())
+            self.close_soon(CloseCode.SLOW_CLIENT, "Too slow")
+            return
 
     def _end(self, id: str, stream: "SubscriptionStream") -> bool:
         """Forget subscription `id` (when `stream` is still its stream): close the stream and release the keys

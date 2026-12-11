@@ -39,6 +39,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, Optional, cast
 
 import strawberry
+from graphql import GraphQLError
 from strawberry.scalars import JSON
 from strawberry.types.field import StrawberryField
 
@@ -46,7 +47,7 @@ from bast import policies
 from bast._context import Via, open_context
 from bast._naming import camel, snake_case
 from bast.actions import ActionSpec
-from bast.errors import ConfigurationError
+from bast.errors import ConfigurationError, NotFound
 from bast.graphql import _as_graphql_error, _Builder, _Caller, _check_name, _LoadContext, _Row  # pyright: ignore[reportPrivateUsage]
 from bast.settings import Settings
 from bast.subscriptions import MODEL_EVENTS, declared
@@ -96,11 +97,25 @@ class SubscriptionField:
 
 def hub_keys(field: SubscriptionField, arguments: dict[str, Any]) -> set[str]:
     """The Hub keys a subscription to `field` with `arguments` holds: `gql/<key>`, or `gql/<key>/<id>` for one
-    record (no realtime channel name can contain `/`, so the two doors share one Hub index)."""
+    record (no realtime channel name can contain `/`, so the two doors share one Hub index). A model's `deleted`
+    also holds its record's `updated` key: those rows are re-read as the subscriber, never sent, so the
+    subscription ends (`not_found`) once the subscriber can no longer see the record (`Refused`)."""
     record_id = arguments.get("id")
-    if record_id is not None:
-        return {f"gql/{field.key}/{record_id}"}
-    return {f"gql/{field.key}"}
+    if record_id is None:
+        return {f"gql/{field.key}"}
+    keys = {f"gql/{field.key}/{record_id}"}
+    if field.by_id == "required":
+        keys.add(f"gql/{field.key.removesuffix('/deleted')}/updated/{record_id}")
+    return keys
+
+
+@dataclass(frozen=True)
+class Refused:
+    """Put into an id-scoped subscription's stream when a re-read of its record for `caller` found it no longer
+    visible (out of their scopes, or refused by the `get` policy) though it still exists: the subscription ends
+    with `not_found`, as `<model>(id:)` would answer."""
+
+    caller: _Caller
 
 
 async def check_subscribe(field: SubscriptionField, arguments: dict[str, Any], caller: _Caller) -> None:
@@ -210,6 +225,9 @@ class SubscriptionStream:
         """Called by `mark_ready` just before `ready` is set, in the same step: the connection holds `keys`
         there, so no value published once the check passed can miss the stream."""
         self.closed = False
+        self.ending: GraphQLError | None = None
+        """The error the subscription ended with on its own (`Refused`: `not_found`): answered as an `error`
+        frame instead of `complete`."""
 
     def mark_ready(self) -> None:
         """The subscribe check passed and `keys` are set: run `on_ready`, then set `ready`."""
@@ -221,10 +239,13 @@ class SubscriptionStream:
         """Queue `value` to be executed; False when the queue is full (the subscriber is too slow). For a field
         that coalesces (`SubscriptionField.coalesces`: a model's `updated`), a row of a record that already has
         one waiting replaces it instead, in its place. A value put into a closed stream is dropped (True: there
-        is nothing to slow down)."""
+        is nothing to slow down), as is a row put into a `deleted` subscription (its record's updates are only
+        watched for `Refused`)."""
         if self.closed:
             return True
         field = self.field
+        if field is not None and field.by_id == "required" and isinstance(value, _Row):
+            return True
         record = value.record.id if field is not None and field.coalesces and isinstance(value, _Row) else None
         return self.events.put(value, record if isinstance(record, int) else None)
 
@@ -260,16 +281,24 @@ class SubscriptionContext(_LoadContext):
 async def _deliver(context: SubscriptionContext) -> AsyncGenerator[Any]:
     """Yield each value put into the context's stream until it is closed. A record read for another caller than
     the subscription's current one (read before a re-check replaced it: other roles) is skipped: an event never
-    shows what the caller, as they are now, could not see."""
+    shows what the caller, as they are now, could not see. `Refused` for the current caller ends the stream with
+    `not_found` (`stream.ending`); a `deleted` subscription ends once it has delivered its id (`complete`)."""
     stream = context.stream
     while True:
         value = await stream.events.get()
         if value is _CLOSED or stream.closed:
             return
-        if isinstance(value, _Row) and value.caller != context.caller:
+        if isinstance(value, Refused | _Row) and value.caller != context.caller:
             continue
+        field = stream.field
+        if isinstance(value, Refused):
+            assert field is not None and field.model is not None  # only a record's subscribers are refused
+            stream.ending = _as_graphql_error(NotFound(f"{field.model.__name__} not found"), "subscription")
+            return
         context.relation_loads = 0  # the limit is per event
         yield value
+        if field is not None and field.by_id == "required":
+            return  # the record is gone: this subscription can never fire again
 
 
 def _root_field(builder: _Builder, field: SubscriptionField) -> StrawberryField:
@@ -373,5 +402,6 @@ def subscription_fields(
 
 
 __all__: list[str] = [
-    "SubscriptionContext", "SubscriptionField", "SubscriptionStream", "check_subscribe", "hub_keys", "subscription_fields",
+    "Refused", "SubscriptionContext", "SubscriptionField", "SubscriptionStream", "check_subscribe", "hub_keys",
+    "subscription_fields",
 ]

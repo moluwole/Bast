@@ -56,6 +56,9 @@ _INBOX_SIZE: Final = 10_000
 _REFUSAL_SECONDS: Final = 1.0
 """How long accepting and closing a socket refused for its subprotocol may each take."""
 
+_REFUSED: Final = object()
+"""A GraphQL re-read's answer for a group that can no longer see a record that still exists (`_deliver_graphql`)."""
+
 _GRAPHQL_RELATION_SLOTS: Final = 8
 """Relation loads every GraphQL subscription of this process runs at the same time, at most (each holds a
 database session): a burst of events to many subscribers cannot exhaust the pool."""
@@ -237,8 +240,10 @@ class Realtime:
         GraphQL connections in exactly its organization holding its key, or its key for its one record. A record
         is re-read per receiver group (actor, organization) as `_read_record` does, and queued to each
         subscription of the group as a `_Row` with the group's caller, which its selection then runs over; one
-        the group cannot read is skipped for it. `deleted` goes to the subscribers of that record only, as its id
-        (it cannot be re-read: they were checked when they subscribed). A JSON event's data goes as it is, to the
+        the group cannot read is skipped for it, and when it still exists the group's subscribers of that one
+        record are told (`GraphQLConnection.refuse`: they end with `not_found`). `deleted` goes to the subscribers
+        of that record only, as its id (it cannot be re-read: they were checked when they subscribed, and their
+        subscription watched the record's updates since). A JSON event's data goes as it is, to the
         groups its declared policy still lets in, checked once per group (`_allowed`)."""
         from bast.realtime.graphql_ws import GraphQLConnection
 
@@ -277,23 +282,60 @@ class Realtime:
             return
         if not isinstance(record_id, int) or scoped is None:
             return
-        if field.by_id == "required":  # deleted: only to the record's own subscribers, never re-read
+        message_key = str(published["key"])
+        if message_key.startswith("model/") and message_key.endswith("/deleted"):
+            # Only to the record's own subscribers, as its id, never re-read.
             for connection in receivers:
                 connection.deliver(scoped, None, record_id)
             return
-        get_spec = field.get_spec
+        get_spec, model = field.get_spec, field.model
         assert get_spec is not None  # a model field has its served `get`
         from bast.graphql import _Caller, _Row  # pyright: ignore[reportPrivateUsage]
 
-        async def read(actor: Actor, org: int | None) -> "Model | None":
-            return await self._read_record(get_spec, actor, org, record_id, label="graphql.push")
+        existence: list[asyncio.Task[bool]] = []
 
-        def send(members: list[BaseConnection], actor: Actor, org: int | None, record: "Model") -> None:
-            row = _Row(record, _Caller(actor, org))
+        async def read(actor: Actor, org: int | None) -> "Model | object | None":
+            record = await self._read_record(get_spec, actor, org, record_id, label="graphql.push")
+            if record is not None or not any(c.holds(scoped) for c in receivers):
+                return record
+            if not existence:  # once per publication, whichever group asks first
+                existence.append(asyncio.ensure_future(self._exists(model, org, record_id)))
+            # Gone (deleted since this was published): its `deleted` message follows. Still there: this group
+            # can no longer see it.
+            return _REFUSED if await asyncio.shield(existence[0]) else None
+
+        def send(members: list[BaseConnection], actor: Actor, org: int | None, value: "Model | object") -> None:
+            caller = _Caller(actor, org)
+            if value is _REFUSED:  # only the record's own subscribers learn of it, and end (`not_found`)
+                for connection in members:
+                    cast(GraphQLConnection, connection).refuse(scoped, caller)
+                return
+            row = _Row(cast("Model", value), caller)
             for connection in members:
                 cast(GraphQLConnection, connection).deliver(key, record_id, row)  # what it still holds now
 
-        await _per_group(receivers, organization, read, send, str(published.get("model")), key)
+        try:
+            await _per_group(receivers, organization, read, send, str(published.get("model")), key)
+        finally:
+            for task in existence:
+                task.cancel()
+
+    async def _exists(self, model: "type[Model]", org: int | None, record_id: int) -> bool:
+        """Whether the record `record_id` of `model` still exists, whoever may see it: read as the system in `org`
+        (the published record's own organization), with no scope or policy. Asked only when a subscriber of that
+        record could not re-read it, to tell a record they lost sight of from one deleted meanwhile; the answer
+        is never sent to anyone."""
+        from sqlalchemy import select
+
+        from bast._context import current_context, system
+
+        async with open_context(
+            actor=system("graphql.push"), org=org, via="websocket", label="graphql.push",
+            defer_events=True, read_only=True, audit_writes=False,
+        ):
+            table = model.__table__
+            statement = select(table.c.id).where(table.c.id == record_id).limit(1)
+            return (await current_context().session.execute(statement)).first() is not None
 
     def _recheck(self, published: dict[str, Any]) -> None:
         """Re-check, now, this process's connections of the actor a credential change names (in the

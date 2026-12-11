@@ -200,7 +200,8 @@ async def test_an_id_scoped_subscription_holds_the_record_key(app: Bast) -> None
     results = await _start(app, ctx, "subscription S($id: Int!) { noteDeleted(id: $id) }", {"id": note.id})
     first = asyncio.ensure_future(anext(results))
     await asyncio.wait_for(ctx.stream.ready.wait(), 5)
-    assert ctx.stream.keys == {f"gql/model/notes/deleted/{note.id}"}
+    # It also watches the record's updates (re-read only, never sent) to end when the caller loses sight of it.
+    assert ctx.stream.keys == {f"gql/model/notes/deleted/{note.id}", f"gql/model/notes/updated/{note.id}"}
     assert ctx.stream.arguments == {"id": note.id}
     ctx.stream.put(note.id)
     assert (await asyncio.wait_for(first, 5)).data == {"noteDeleted": note.id}

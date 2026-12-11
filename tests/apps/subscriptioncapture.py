@@ -2,8 +2,8 @@
 
 - `Note`, an organization's row that opted into every change; `Plain`, one that opted into none; `Shared`, a
   global model that opted into `created`.
-- The events `note.pinned` (a `Note` payload), `alert.raised` (JSON) and `note.starred` (a `Note` payload that
-  also has a queued handler).
+- The events `note.pinned` (a `Note` payload), `alert.raised` (JSON), `note.starred` (a `Note` payload that
+  also has a queued handler) and `secret.leaked` (JSON, whose policy refuses everyone).
 """
 
 from typing import Any
@@ -43,9 +43,15 @@ def _anyone(actor: Actor, record: Any | None) -> bool:
     return True
 
 
+@policy("secrets.read")
+def _nobody(actor: Actor, record: Any | None) -> bool:
+    return False
+
+
 subscription("note.pinned", model=Note)
 subscription("note.starred", model=Note)
 subscription("alert.raised", policy="alerts.read")
+subscription("secret.leaked", policy="secrets.read")
 
 
 @on("note.starred", queued=True)

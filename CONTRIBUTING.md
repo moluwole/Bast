@@ -78,11 +78,11 @@ scripts/test-db stop mssql
 
 The script and CI create the SQL Server test database with `READ_COMMITTED_SNAPSHOT ON` (read committed snapshot isolation), which Bast requires on SQL Server: without it a read waits on another transaction's uncommitted write. On SQL Server the test suite also sets `LOCK_TIMEOUT` to 10 seconds on every connection (SQL Server waits forever by default), so a test that blocks on a lock fails with error 1222 instead of hanging. The benchmark ladder tests run only on Postgres and SQLite and are skipped on the others: the benchmark is Postgres-only by design.
 
-The jobs tests run on the in-process queue always, and on Redis too when `TEST_REDIS_URL` is set (without it the Redis ones are skipped). CI sets `TEST_REDIS_URL=redis://localhost:6379/0` against a `redis:7` service. To do the same locally:
+The jobs tests run on the in-process queue always, and on Redis too when `TEST_REDIS_URL` is set (without it the Redis ones are skipped). CI sets `TEST_REDIS_URL=redis://127.0.0.1:6379/0` (an address, so connecting needs no name lookup) against a `redis:7` service. To do the same locally:
 
 ```sh
 docker run -d --rm --name bast-test-redis -p 6379:6379 redis:7
-TEST_REDIS_URL=redis://localhost:6379/0 pytest -q
+TEST_REDIS_URL=redis://127.0.0.1:6379/0 pytest -q
 docker stop bast-test-redis
 ```
 

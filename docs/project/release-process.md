@@ -102,15 +102,23 @@ and confirm two-factor authentication is on for every owner.
 Before the first tag, with the [GitHub CLI](https://cli.github.com/):
 
 ```sh
-gh api repos/moluwole/Bast/environments --jq '.environments[] | {name, protection_rules, deployment_branch_policy}'
+gh api repos/moluwole/Bast/environments --jq '.environments[] | {name, can_admins_bypass, protection_rules, deployment_branch_policy}'
 gh api repos/moluwole/Bast/environments/pypi/deployment-branch-policies --jq '.branch_policies[] | {name, type}'
 gh api repos/moluwole/Bast/environments/testpypi/deployment-branch-policies --jq '.branch_policies[] | {name, type}'
-gh api repos/moluwole/Bast/rulesets --jq '.[] | {name, target, enforcement}'
+gh api repos/moluwole/Bast/rulesets --jq '.[] | {id, name, target, enforcement}'
+gh api repos/moluwole/Bast/rulesets/RULESET_ID --jq '{conditions, rules: [.rules[].type], bypass_actors}'
 ```
 
-Expect `pypi` with a `required_reviewers` rule and a single policy `v[0-9]*` of type `tag`; `testpypi` with
-a single policy `main` of type `branch`; and an active `tag` ruleset. If any is missing, fix it before
-you push a tag.
+Expect:
+
+- `pypi` with `can_admins_bypass: false`, a `required_reviewers` rule, and a single deployment policy
+  `v[0-9]*` of type `tag`;
+- `testpypi` with a single deployment policy `main` of type `branch`;
+- an `active` ruleset with target `tag` (put its `id` in the last command) whose conditions include
+  `refs/tags/v[0-9]*`, whose rules are `creation`, `update` and `deletion`, and whose only bypass actor
+  is the admin repository role.
+
+If any is missing, fix it before you push a tag.
 
 ## Make a release
 

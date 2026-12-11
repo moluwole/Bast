@@ -300,6 +300,41 @@ async def test_a_full_stream_refuses_more(app: Bast) -> None:
     assert stream.events.qsize() == 1  # only the close marker
 
 
+async def test_only_updated_rows_of_one_record_coalesce(app: Bast) -> None:
+    from bast._graphql_subscriptions import SubscriptionStream
+
+    org = await _org("acme")
+    first, second = await _saved_note(org, "a"), await _saved_note(org, "b")
+    caller = _Caller(system("t"), org)
+    fields: dict[str, Any] = {}
+    for document in (
+        "subscription { noteUpdated { id } }", "subscription { noteCreated { id } }", "subscription { notePinned { id } }",
+    ):
+        ctx = _subscribe_context(app, caller, maxsize=3)
+        results = await _start(app, ctx, document)
+        pending = asyncio.ensure_future(anext(results))
+        await asyncio.wait_for(ctx.stream.ready.wait(), 5)
+        fields[document.split()[2]] = ctx.stream.field
+        ctx.stream.close()
+        with pytest.raises(StopAsyncIteration):
+            await asyncio.wait_for(pending, 5)
+
+    stream = SubscriptionStream(3)
+    stream.field = fields["noteUpdated"]
+    rows = [_Row(first, caller), _Row(second, caller), _Row(first, caller), _Row(first, caller)]
+    assert all(stream.put(row) for row in rows)  # the later rows of `first` replace the one waiting
+    assert stream.events.qsize() == 2
+    assert await stream.events.get() is rows[3]  # in the first one's place, as the newest
+    assert await stream.events.get() is rows[1]
+    assert stream.put(rows[0]) and stream.events.qsize() == 1  # taken: a new one waits again
+
+    for name in ("noteCreated", "notePinned"):
+        stream = SubscriptionStream(3)
+        stream.field = fields[name]
+        assert all(stream.put(_Row(first, caller)) for _ in range(3))
+        assert stream.put(_Row(first, caller)) is False  # never coalesced: full, so the 1013 still applies
+
+
 def test_the_graphql_door_does_not_import_subscriptions() -> None:
     code = "import sys, bast.graphql; assert 'bast._graphql_subscriptions' not in sys.modules"
     subprocess.run([sys.executable, "-c", code], check=True)

@@ -389,6 +389,49 @@ async def test_a_subscriber_that_does_not_read_is_closed_1013(shop: AppFactory) 
             assert closed.value.code == CloseCode.SLOW_CLIENT == 1013
 
 
+async def test_a_burst_of_updates_to_one_record_reaches_a_prompt_client(
+    shop: AppFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    from bast._context import context, system
+    from bast.models import persistence
+
+    original = persistence.load_related
+
+    async def slow(*args: Any, **kwargs: Any) -> Any:  # relation loads slower than the writes come
+        await asyncio.sleep(0.01)
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(persistence, "load_related", slow)
+
+    async with shop(realtime_send_queue=16) as client:
+        from tests.apps.subscriptionshop import Order  # the app's models exist only once it is built
+
+        owner, buyer, _ = await team(client)
+        order = await place(client, buyer, "v", skus=["A"])
+        query = "subscription($id: Int) { orderUpdated(id: $id) { item customer { name } lines { sku } } }"
+        async with graphql(client, buyer) as socket:
+            id = await socket.subscribed(query, id=order)
+            organization = socket.connection.caller.organization_id
+            seen: list[str] = []
+
+            async def read() -> None:  # a prompt client: reads every frame as it comes
+                while not seen or seen[-1] != "v599":
+                    seen.append((await socket.data(id))["orderUpdated"]["item"])
+
+            reader = asyncio.create_task(read())
+            for n in range(600):  # one commit, so one publication, each
+                async with context(actor=system("burst"), org=organization, label="burst"):
+                    record = await Order.find_or_fail(order)
+                    record.item = f"v{n}"
+                    await record.save()
+            await asyncio.wait_for(reader, 30)
+            assert not socket.connection.closing  # never closed 1013
+            assert seen[-1] == "v599"  # the last event shows the final state
+            assert seen == sorted(seen, key=lambda item: int(item[1:]))  # in order, none twice
+
+
 async def test_receive_queues_a_graphql_message_only_with_a_subscriber(client: TestClient) -> None:
     owner, buyer, _ = await team(client)
     order = await place(client, buyer)

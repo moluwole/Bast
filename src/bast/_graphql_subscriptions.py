@@ -33,6 +33,7 @@ counter is reset, so `GRAPHQL_MAX_RELATION_LOADS` is per event.
 
 import asyncio
 import inspect
+from collections import deque
 from collections.abc import AsyncGenerator, Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, Optional, cast
@@ -85,6 +86,13 @@ class SubscriptionField:
     by_id: Literal["none", "optional", "required"]
     """Whether the field takes `id` (a record of `model`)."""
 
+    @property
+    def coalesces(self) -> bool:
+        """A model's `updated`: a newer row of a record replaces the one still waiting in a stream (an event
+        shows the record as of delivery, so nothing is lost). `created`, `deleted` and declared events never
+        coalesce."""
+        return self.key.startswith("model/") and self.key.endswith("/updated")
+
 
 def hub_keys(field: SubscriptionField, arguments: dict[str, Any]) -> set[str]:
     """The Hub keys a subscription to `field` with `arguments` holds: `gql/<key>`, or `gql/<key>/<id>` for one
@@ -128,6 +136,58 @@ async def check_subscribe(field: SubscriptionField, arguments: dict[str, Any], c
         raise _as_graphql_error(exc, f"subscription {field.name}") from None
 
 
+class _Pending:
+    """A stream's values waiting to be executed, in order: at most `maxsize`, where a value put with a record id
+    a waiting value already has replaces that one in place (`SubscriptionStream.put`). One consumer."""
+
+    def __init__(self, maxsize: int) -> None:
+        self._maxsize = maxsize
+        self._items: deque[list[Any]] = deque()
+        """Each waiting value and its record id (or None) in a list, so a newer row can replace it in place."""
+        self._by_record: dict[int, list[Any]] = {}
+        """The waiting slot of each record that may be replaced, by record id."""
+        self._waiting = asyncio.Event()
+
+    def qsize(self) -> int:
+        return len(self._items)
+
+    def empty(self) -> bool:
+        return not self._items
+
+    def put(self, value: Any, record: int | None = None) -> bool:
+        """Queue `value` (replacing the waiting value of `record`, if any); False when full."""
+        if record is not None:
+            slot = self._by_record.get(record)
+            if slot is not None:
+                slot[0] = value
+                return True
+        if len(self._items) >= self._maxsize:
+            return False
+        slot = [value, record]
+        self._items.append(slot)
+        if record is not None:
+            self._by_record[record] = slot
+        self._waiting.set()
+        return True
+
+    def end(self, marker: Any) -> None:
+        """Drop every waiting value and queue `marker` alone (room for it whatever `maxsize` is)."""
+        self._items.clear()
+        self._by_record.clear()
+        self._items.append([marker, None])
+        self._waiting.set()
+
+    async def get(self) -> Any:
+        while not self._items:
+            self._waiting.clear()
+            await self._waiting.wait()
+        slot = self._items.popleft()
+        record = slot[1]
+        if record is not None and self._by_record.get(record) is slot:
+            del self._by_record[record]
+        return slot[0]
+
+
 class SubscriptionStream:
     """One subscription's queue of values to execute, and what its root resolver learnt when it subscribed.
 
@@ -136,7 +196,7 @@ class SubscriptionStream:
     result (the error) ends the stream instead."""
 
     def __init__(self, maxsize: int) -> None:
-        self.events: asyncio.Queue[Any] = asyncio.Queue(maxsize)
+        self.events = _Pending(maxsize)
         """Values waiting to be executed, at most `maxsize`."""
         self.keys: set[str] = set()
         """The Hub keys to hold (`hub_keys`), set before `ready`."""
@@ -158,24 +218,22 @@ class SubscriptionStream:
         self.ready.set()
 
     def put(self, value: Any) -> bool:
-        """Queue `value` to be executed; False when the queue is full (the subscriber is too slow). A value put
-        into a closed stream is dropped (True: there is nothing to slow down)."""
+        """Queue `value` to be executed; False when the queue is full (the subscriber is too slow). For a field
+        that coalesces (`SubscriptionField.coalesces`: a model's `updated`), a row of a record that already has
+        one waiting replaces it instead, in its place. A value put into a closed stream is dropped (True: there
+        is nothing to slow down)."""
         if self.closed:
             return True
-        try:
-            self.events.put_nowait(value)
-        except asyncio.QueueFull:
-            return False
-        return True
+        field = self.field
+        record = value.record.id if field is not None and field.coalesces and isinstance(value, _Row) else None
+        return self.events.put(value, record if isinstance(record, int) else None)
 
     def close(self) -> None:
         """End the subscription: the values still waiting are dropped and the generator returns."""
         if self.closed:
             return
         self.closed = True
-        while not self.events.empty():
-            self.events.get_nowait()
-        self.events.put_nowait(_CLOSED)  # room now, whatever `maxsize` is
+        self.events.end(_CLOSED)
 
 
 class SubscriptionContext(_LoadContext):

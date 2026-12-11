@@ -31,7 +31,8 @@ same send queue, limits, authentication, actor count, expiry and re-checks as /r
    `not_found`, ..., or `internal_error` / `busy`) and ended, the connection and the others kept. Relation fields in an event load as the WebSocket door ("websocket"),
    as its re-read does.
 
-A subscription with `REALTIME_SEND_QUEUE` events waiting to be executed closes the connection 1013 at the next
+A subscription with `REALTIME_SEND_QUEUE` events waiting to be executed (a newer `updated` row of a record
+already waiting replaces it, so a burst of updates to one record waits as one) closes the connection 1013 at the next
 one, as a client too slow to read its messages does. Closing the connection cancels every subscription and
 releases its keys.
 """

@@ -19,6 +19,9 @@ def _runner_dockerfile() -> str:
 
 def test_runner_image_installs_git() -> None:
     dockerfile = _runner_dockerfile()
-    installs = re.findall(r"apt-get install -y --no-install-recommends ((?:[^\\\n&]|\\\n)+)", dockerfile)
-    packages = {name for line in installs for name in line.replace("\\\n", " ").split()}
+    # Each `apt-get install` up to the end of its command (`&&`, `;` or an unescaped line end).
+    installs = re.findall(r"apt-get install\b((?:[^\\\n&;]|\\\n)*)", dockerfile)
+    assert installs, "no `apt-get install` line found in the runner Dockerfile"
+    words = {word for command in installs for word in command.replace("\\\n", " ").split()}
+    packages = {word for word in words if not word.startswith("-")}
     assert "git" in packages, packages

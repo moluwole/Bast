@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import os
+import re
 import sys
 from collections.abc import AsyncIterator, Generator
 from contextlib import contextmanager
@@ -1090,6 +1091,9 @@ async def test_relation_batch_takes_a_connection_turn(
     assert held == [True]  # one batch for both orders, read inside a turn
 
 
+_COUNT = re.compile(r"\bcount\(", re.IGNORECASE)
+
+
 @contextmanager
 def held_until_overlap(
     engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch, wanted: int, timeout: float = 5.0
@@ -1100,8 +1104,9 @@ def held_until_overlap(
     turns' connections overlap is up to the event loop (a stall on a slow runner left the peak short of the
     limit). Holding them makes the overlap certain whenever the limit allows it; if `wanted` is never
     reached, the first wait gives up after `timeout` and the rest pass straight through, so a limit that is
-    too tight shows as a short peak instead of a hang. Only `count(` statements wait: the caller lookup runs
-    alone, under the request's resolve lock, so it must not."""
+    too tight shows as a short peak instead of a hang. Only statements calling `count(` wait (so the block's
+    root fields must be the only such queries): the caller lookup runs alone, under the request's resolve lock,
+    so it must not."""
     pool = engine.sync_engine.pool
     now = [0]
     overlapped = asyncio.Event()
@@ -1118,7 +1123,7 @@ def held_until_overlap(
 
     async def execute(self: AsyncSession, statement: Any, *args: Any, **kwargs: Any) -> Any:
         result = await real_execute(self, statement, *args, **kwargs)
-        if "count(" in str(statement).lower():
+        if _COUNT.search(str(statement)):
             try:
                 await asyncio.wait_for(overlapped.wait(), timeout)
             except TimeoutError:
@@ -1157,7 +1162,8 @@ async def test_connection_limit_is_reached_however_the_fields_interleave(
 ) -> None:
     """17tnw2bq75d: holding a turn is not holding a connection. Here each root field in a turn starts its
     action a little after the last, so one field's query can end before the next one's begins (what a
-    slow runner did by chance, `[2] == [3]`). The measurement must still see the limit reached."""
+    slow runner did by chance, `[2] == [3]`). Without `held_until_overlap` this gives `[1]` or `[2]` every run;
+    with it the limit is reached, so the helper is what makes the lower bound hold, not timing."""
     limit = 3
     monkeypatch.setattr(app.settings, "graphql_max_connections", limit)
     org, auth = await make_member("owner@shop.io")

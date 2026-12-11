@@ -605,7 +605,13 @@ async def test_events_keep_their_order(client: TestClient) -> None:
         names = [f"item {n}" for n in range(8)]
         for name in names:
             await call(client, buyer, "rename_order", order_id=order, item=name)
-        assert [(await socket.data(id))["orderUpdated"]["item"] for _ in names] == names
+        # Each event shows the record as it is when delivered (re-read then), and waiting updates of one record
+        # coalesce: so an event may already show a later rename, and some may be folded, but never go back.
+        seen = [(await socket.data(id))["orderUpdated"]["item"]]
+        while seen[-1] != names[-1]:
+            seen.append((await socket.data(id))["orderUpdated"]["item"])
+        positions = [names.index(name) for name in seen]
+        assert positions == sorted(positions), seen
 
 
 async def test_a_subscription_holds_its_keys_in_the_step_it_becomes_ready(

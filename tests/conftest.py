@@ -12,7 +12,7 @@ from sqlalchemy import event
 from sqlalchemy.pool import Pool
 
 from bast import settings as bast_settings
-from bast import actions, events, hooks, policies
+from bast import actions, events, hooks, policies, subscriptions
 from bast.realtime import channels
 from bast import audit as _audit  # noqa: F401  # registers the built-in models and actions before any snapshot
 from bast import auth as _auth  # noqa: F401
@@ -265,6 +265,7 @@ def policy_registry() -> Iterator[None]:
         events._registry_snapshot(),  # pyright: ignore[reportPrivateUsage]
         actions._registry_snapshot(),  # pyright: ignore[reportPrivateUsage]
         channels._registry_snapshot(),  # pyright: ignore[reportPrivateUsage]
+        subscriptions._registry_snapshot(),  # pyright: ignore[reportPrivateUsage]
     ):
         yield
 

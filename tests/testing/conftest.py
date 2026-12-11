@@ -60,3 +60,11 @@ async def plain_auth_client(tmp_path: Path, settings: Settings, fresh_process: N
     async with built_app(AUTH_APP_MODULE, ("database", "auth", "mcp", "realtime"), tmp_path, settings) as built, TestClient(built) as c:
         yield c
 
+
+@pytest.fixture
+async def subscribing(tmp_path: Path, settings: Settings, fresh_process: None) -> AsyncIterator[TestClient]:
+    """The subscription shop (tests/apps/subscriptionshop.py) with real users: something to subscribe to."""
+    features = ("database", "auth", "organizations", "audit", "realtime")
+    configured = settings.model_copy(update={"realtime_broker": "memory", "rate_limit_store": "memory"})
+    async with built_app("tests.apps.subscriptionshop", features, tmp_path, configured) as built, TestClient(built) as c:
+        yield c

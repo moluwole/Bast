@@ -62,7 +62,7 @@ if TYPE_CHECKING:
 Operation = Literal["list", "get", "create", "update", "delete"]
 OPERATIONS: Final[frozenset[str]] = frozenset({"list", "get", "create", "update", "delete"})
 META_OPTIONS: Final[frozenset[str]] = frozenset(
-    {"table", "global_model", "expose", "tools", "plural", "requires", "excluded_by", "cached"}
+    {"table", "global_model", "expose", "tools", "plural", "requires", "excluded_by", "cached", "subscriptions"}
 )
 
 
@@ -101,6 +101,8 @@ class ModelInfo:
     tools: tuple[Operation, ...] = ()
     cached: "dict[str, Cached]" = dataclass_field(default_factory=lambda: {})
     """`Meta.cached`: the cache of the generated `list` and `get`, by operation."""
+    subscriptions: tuple[Literal["created", "updated", "deleted"], ...] = ()
+    """`Meta.subscriptions`: the changes a client may subscribe to over GraphQL."""
     fields: dict[str, FieldSpec] = dataclass_field(default_factory=lambda: {})
     relations: dict[str, Relation] = dataclass_field(default_factory=lambda: {})
     tenant: bool = False
@@ -325,6 +327,35 @@ class _Meta:
     excluded_by: tuple[str, ...]
     tools: tuple[Operation, ...] = ()
     cached: "dict[str, Cached]" = dataclass_field(default_factory=lambda: {})
+    subscriptions: tuple[Literal["created", "updated", "deleted"], ...] = ()
+
+
+def _subscription_events(
+    where: str, raw: Any, expose: tuple[Operation, ...]
+) -> tuple[Literal["created", "updated", "deleted"], ...]:
+    """`Meta.subscriptions` as event names: `True` is all three; False, None or an empty list is none."""
+    from bast.subscriptions import MODEL_EVENTS
+
+    if raw is None or raw is False or (isinstance(raw, list | tuple) and not raw):
+        return ()
+    if raw is True:
+        events = MODEL_EVENTS
+    elif isinstance(raw, list | tuple):
+        items: list[Any] = list(cast(Any, raw))
+        if not all(isinstance(item, str) and item in MODEL_EVENTS for item in items) or len(set(items)) != len(items):
+            raise ConfigurationError(
+                f"{where} must be True or a list of distinct events: {', '.join(MODEL_EVENTS)}"
+            )
+        events = tuple(items)
+    else:
+        raise ConfigurationError(f"{where} must be True or a list of events: {', '.join(MODEL_EVENTS)}")
+    for op in ("list", "get"):
+        if op not in expose:
+            raise ConfigurationError(
+                f"{where} needs {op!r} exposed (subscribing is checked with `list`, delivery with `get`): "
+                f"add {op!r} to Meta.expose"
+            )
+    return cast(tuple[Literal["created", "updated", "deleted"], ...], events)
 
 
 def _cached_ops(where: str, raw: Any, expose: tuple[Operation, ...]) -> "dict[str, Cached]":
@@ -391,7 +422,10 @@ def _parse_meta(cls: type) -> _Meta:
     requires = _feature_names(f"{cls.__name__}.Meta.requires", options.get("requires", ()))
     excluded_by = _feature_names(f"{cls.__name__}.Meta.excluded_by", options.get("excluded_by", ()))
     cached = _cached_ops(f"{cls.__name__}.Meta.cached", options.get("cached"), expose)
-    return _Meta(table, plural, global_model, expose, requires, excluded_by, tools, cached)
+    subscriptions = _subscription_events(
+        f"{cls.__name__}.Meta.subscriptions", options.get("subscriptions"), expose
+    )
+    return _Meta(table, plural, global_model, expose, requires, excluded_by, tools, cached, subscriptions)
 
 
 def _declare(cls: type[Model]) -> None:
@@ -550,6 +584,7 @@ def _declare(cls: type[Model]) -> None:
         excluded_by=meta.excluded_by,
         tools=meta.tools,
         cached=meta.cached,
+        subscriptions=meta.subscriptions,
     )
     registry.register(cls)
 

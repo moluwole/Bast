@@ -17,12 +17,15 @@ if TYPE_CHECKING:
     from bast.testing.factories import Factory, Sequence, SubFactory, reset_all_sequences
     from bast.testing.fakes import JobsFake, MailFake, StorageFake, test_storage_config
     from bast.testing.uploads import TestFile, upload_reference
+    from bast.testing.websocket import GraphQLSocket, GraphQLSubscription
 
 __all__ = [
     "ALL_DOORS",
     "Browser",
     "CapturedEvents",
     "Factory",
+    "GraphQLSocket",
+    "GraphQLSubscription",
     "JobsFake",
     "MailFake",
     "PageResult",
@@ -68,6 +71,10 @@ def __getattr__(name: str) -> Any:
         from bast.testing import browser
 
         return getattr(browser, name)
+    if name in ("GraphQLSocket", "GraphQLSubscription"):
+        from bast.testing import websocket
+
+        return getattr(websocket, name)
     if name in _FACTORY_NAMES:
         from bast.testing import factories
 

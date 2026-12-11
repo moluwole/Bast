@@ -1,0 +1,449 @@
+"""The GraphQL `Subscription` root type: one field per model change a model opted into and per declared domain
+event (`bast.subscriptions`), and the root resolver each subscription runs.
+
+Fields (built by `subscription_fields`, called by `bast.graphql.build_schema` with `subscriptions=True`):
+
+    <singular>Created                   <Type>    subscribe check: the `list` policy, no record
+    <singular>Updated(id: Int)          <Type>    the `list` policy; with `id`: the record visible + `get` policy
+    <singular>Deleted(id: Int!)         Int       the record visible + `get` policy
+    <event field>                       <Type>    a declared event with `model=`: its `list` policy (or `policy=`)
+    <event field>                       JSON      a declared event with `policy=` alone: that policy, no record
+
+A model gets its fields only when its `list` and `get` are both served (exposed and not internal): subscribing
+is checked like `list`, delivery like `get`. A model whose operations a feature turned off simply has none.
+A declared event of a model not served that way is a `ConfigurationError` at build, as is a field name GraphQL
+reserves (`__...`) or two fields with one name (two events `a.b` and `a-b` both default to `aB`): the error
+names both owners, as `Query` clashes do. Every root field is nullable, as in `Query`.
+
+`deleted` requires `id`: a deleted row cannot be re-read, so the only way to never tell a subscriber about a
+record it could not see is to check visibility when it subscribes.
+
+Running one (the WebSocket connection does this): make a `SubscriptionStream` and a `SubscriptionContext`,
+call `schema.subscribe(document, variables, context_value=context, operation_name=...)` and iterate it. The
+root resolver checks the subscription as the caller (`check_subscribe`); a refusal is the pipeline's own
+error (`forbidden`, `not_found`), so codes match queries, and comes back as the stream's one result with
+`data` null and the error's `path` set. Validation errors (depth, root-field count, unknown fields) come back
+the same way with no `path`. Once the check passed the resolver records on the stream the field, its
+arguments and the Hub keys to hold (`stream.keys`), then calls `stream.mark_ready()` (its `on_ready` hook,
+then `stream.ready`); from then on each value put into the stream (`stream.put`: a `_Row` for a model field,
+the id for `deleted`, the JSON for a JSON event, as `Checked`) is executed against the document and yielded, until
+`stream.close()`. Before each value the relation-load counter is reset, so `GRAPHQL_MAX_RELATION_LOADS` is per
+event (and per subscription). The subscriptions of one receiver group share the relation loads of one event
+(`bast.graphql._EventLoads`, on the row the group was given), so an event costs one load per relation and level
+per group, not per subscription. Each event's run is bounded (`SubscriptionContext.event_timeout`); past it the
+connection ends the subscription with `busy`. A `deleted` subscription ends (`complete`) once it has delivered
+its id, an `updated(id)` one when its record is deleted (`GONE`, also `complete`), and an id-scoped one whose record its caller can no longer see ends with `not_found` (`Refused`).
+"""
+
+import asyncio
+import inspect
+from collections import deque
+from collections.abc import AsyncGenerator, Callable, Hashable
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, Optional, cast
+
+import strawberry
+from graphql import GraphQLError
+from strawberry.scalars import JSON
+from strawberry.types.field import StrawberryField
+
+from bast import policies
+from bast._context import Via, open_context
+from bast._naming import camel, snake_case
+from bast.actions import ActionSpec
+from bast.errors import ConfigurationError, NotFound
+from bast.graphql import _as_graphql_error, _Builder, _Caller, _check_name, _LoadContext, _Row  # pyright: ignore[reportPrivateUsage]
+from bast.settings import Settings
+from bast.subscriptions import MODEL_EVENTS, declared
+
+if TYPE_CHECKING:
+    from bast.models.base import Model
+
+_BY_ID: Final[dict[str, Literal["none", "optional", "required"]]] = {
+    "created": "none",
+    "updated": "optional",
+    "deleted": "required",
+}
+"""How each model event takes `id`; see the module docstring."""
+
+_CLOSED: Final = object()
+"""Put into a stream's queue by `close`: ends the generator."""
+
+GONE: Final = object()
+"""Put into a `<model>Updated(id)` subscription's stream when its record was deleted
+(`GraphQLConnection.gone`): it ends (`complete`) once the events before it have run, since it can never fire
+again."""
+
+
+@dataclass(frozen=True)
+class SubscriptionField:
+    """One field of the `Subscription` type: what it is named, which broker messages feed it and how
+    subscribing to it is checked."""
+
+    name: str
+    """The GraphQL field name (`orderUpdated`, `orderApproved`)."""
+    key: str
+    """The broker message key feeding it: `model/<plural>/<event>` for a model change, `event/<name>` for a declared
+    event (`bast.subscriptions`)."""
+    model: "type[Model] | None"
+    """The model a value is a record of; None for a JSON event."""
+    list_spec: ActionSpec | None
+    """The model's served `list` (its policy is the subscribe check with no record); None for a JSON event."""
+    get_spec: ActionSpec | None
+    """The model's served `get` (its policy checks a record); None for a JSON event."""
+    policy: str | None
+    """The subscribe policy instead of the `list` one: a declared event's `policy=`."""
+    by_id: Literal["none", "optional", "required"]
+    """Whether the field takes `id` (a record of `model`)."""
+
+    @property
+    def coalesces(self) -> bool:
+        """A model's `updated`: a newer row of a record replaces the one still waiting in a stream (an event
+        shows the record as of delivery, so nothing is lost). `created`, `deleted` and declared events never
+        coalesce."""
+        return self.key.startswith("model/") and self.key.endswith("/updated")
+
+
+def hub_keys(field: SubscriptionField, arguments: dict[str, Any]) -> set[str]:
+    """The Hub keys a subscription to `field` with `arguments` holds: `gql/<key>`, or `gql/<key>/<id>` for one
+    record (no realtime channel name can contain `/`, so the two doors share one Hub index). A model's `deleted`
+    also holds its record's `updated` key: those rows are re-read as the subscriber, never sent, so the
+    subscription ends (`not_found`) once the subscriber can no longer see the record (`Refused`)."""
+    record_id = arguments.get("id")
+    if record_id is None:
+        return {f"gql/{field.key}"}
+    keys = {f"gql/{field.key}/{record_id}"}
+    if field.by_id == "required":
+        keys.add(f"gql/{field.key.removesuffix('/deleted')}/updated/{record_id}")
+    return keys
+
+
+@dataclass(frozen=True)
+class Refused:
+    """Put into an id-scoped subscription's stream when a re-read of its record for `caller` found it no longer
+    visible (out of their scopes, or refused by the `get` policy) though it still exists: the subscription ends
+    with `not_found`, as `<model>(id:)` would answer."""
+
+    caller: _Caller
+
+
+@dataclass(frozen=True)
+class Checked:
+    """A JSON event's data, put into a subscription's stream once its declared policy let `caller` in
+    (`Realtime._allowed`): skipped, as a `_Row` is, when the subscription's caller has changed since (a re-check
+    replaced it), so data checked for the old caller never reaches the new one."""
+
+    data: Any
+    caller: _Caller
+
+
+async def check_subscribe(field: SubscriptionField, arguments: dict[str, Any], caller: _Caller) -> None:
+    """Raise the GraphQL error (code `forbidden`, `not_found`, ...) refusing `caller` a subscription to `field`
+    with `arguments`; return when it is allowed. Run when subscribing and again on each re-check (a role
+    change), in a read-only context of its own as the caller.
+
+    With `id`: the record, read in the caller's organization and scopes (`NotFound` when it cannot be seen,
+    exactly as `get`), then the `get` policy for it. Without: the field's `policy`, else the model's `list`
+    policy, with no record."""
+    try:
+        async with open_context(
+            actor=caller.actor,
+            org=caller.organization_id,
+            via="websocket",
+            label=f"graphql.subscribe {field.name}",
+            defer_events=True,
+            read_only=True,
+            audit_writes=False,
+        ):
+            record_id = arguments.get("id")
+            if record_id is not None:
+                assert field.model is not None and field.get_spec is not None  # only model fields take `id`
+                record = await field.model.find_or_fail(record_id)
+                await policies.check(field.get_spec.policy, caller.actor, record)
+                return
+            policy = field.policy
+            if policy is None:
+                assert field.list_spec is not None  # a JSON event always has a policy
+                policy = field.list_spec.policy
+            await policies.check(policy, caller.actor, None)
+    except Exception as exc:
+        raise _as_graphql_error(exc, f"subscription {field.name}") from None
+
+
+class _Pending:
+    """A stream's values waiting to be executed, in order: at most `maxsize`, where a value put with a
+    coalescing key (a record and the caller it was read for) a waiting value already has replaces that one in
+    place (`SubscriptionStream.put`). One consumer."""
+
+    def __init__(self, maxsize: int) -> None:
+        self._maxsize = maxsize
+        self._items: deque[list[Any]] = deque()
+        """Each waiting value and its coalescing key (or None) in a list, so a newer row can replace it in place."""
+        self._by_record: dict[Hashable, list[Any]] = {}
+        """The waiting slot of each value that may be replaced, by its coalescing key."""
+        self._waiting = asyncio.Event()
+
+    def qsize(self) -> int:
+        return len(self._items)
+
+    def empty(self) -> bool:
+        return not self._items
+
+    def put(self, value: Any, record: Hashable | None = None) -> bool:
+        """Queue `value` (replacing the waiting value put with the same `record` key, if any); False when full."""
+        if record is not None:
+            slot = self._by_record.get(record)
+            if slot is not None:
+                slot[0] = value
+                return True
+        if len(self._items) >= self._maxsize:
+            return False
+        slot = [value, record]
+        self._items.append(slot)
+        if record is not None:
+            self._by_record[record] = slot
+        self._waiting.set()
+        return True
+
+    def end(self, marker: Any) -> None:
+        """Drop every waiting value and queue `marker` alone (room for it whatever `maxsize` is)."""
+        self._items.clear()
+        self._by_record.clear()
+        self._items.append([marker, None])
+        self._waiting.set()
+
+    async def get(self) -> Any:
+        while not self._items:
+            self._waiting.clear()
+            await self._waiting.wait()
+        slot = self._items.popleft()
+        record = slot[1]
+        if record is not None and self._by_record.get(record) is slot:
+            del self._by_record[record]
+        return slot[0]
+
+
+class SubscriptionStream:
+    """One subscription's queue of values to execute, and what its root resolver learnt when it subscribed.
+
+    The connection makes it and puts values in (`put`); the resolver sets `field`, `arguments` and `keys`
+    once the subscribe check passed, then calls `mark_ready`. A subscription refused never sets `ready`: its
+    result (the error) ends the stream instead."""
+
+    def __init__(self, maxsize: int) -> None:
+        self.events = _Pending(maxsize)
+        """Values waiting to be executed, at most `maxsize`."""
+        self.keys: set[str] = set()
+        """The Hub keys to hold (`hub_keys`), set before `ready`."""
+        self.field: SubscriptionField | None = None
+        """The field subscribed to, set before `ready`."""
+        self.arguments: dict[str, Any] = {}
+        """Its arguments (`{"id": 42}`, or empty), set before `ready`."""
+        self.ready = asyncio.Event()
+        """Set once the subscribe check passed and `keys` are known (`mark_ready`)."""
+        self.on_ready: Callable[[], None] | None = None
+        """Called by `mark_ready` just before `ready` is set, in the same step: the connection holds `keys`
+        there, so no value published once the check passed can miss the stream."""
+        self.closed = False
+        self.ending: GraphQLError | None = None
+        """The error the subscription ended with on its own (`Refused`: `not_found`): answered as an `error`
+        frame instead of `complete`."""
+
+    def mark_ready(self) -> None:
+        """The subscribe check passed and `keys` are set: run `on_ready`, then set `ready`."""
+        if self.on_ready is not None:
+            self.on_ready()
+        self.ready.set()
+
+    def put(self, value: Any) -> bool:
+        """Queue `value` to be executed; False when the queue is full (the subscriber is too slow). For a field
+        that coalesces (`SubscriptionField.coalesces`: a model's `updated`), a row of a record that already has
+        one waiting, read for the same caller, replaces it instead, in its place (rows read for different callers
+        never replace each other: a row read for the caller before a re-check, skipped when its turn comes, must
+        not take the place of one read for the caller now). A value put into a closed stream is dropped (True: there
+        is nothing to slow down), as is a row put into a `deleted` subscription (its record's updates are only
+        watched for `Refused`, and it ends on its own id, not on `GONE`)."""
+        if self.closed:
+            return True
+        field = self.field
+        if field is not None and field.by_id == "required" and (isinstance(value, _Row) or value is GONE):
+            return True
+        record = value.record.id if field is not None and field.coalesces and isinstance(value, _Row) else None
+        return self.events.put(value, (record, value.caller) if isinstance(record, int) else None)
+
+    def close(self) -> None:
+        """End the subscription: the values still waiting are dropped and the generator returns."""
+        if self.closed:
+            return
+        self.closed = True
+        self.events.end(_CLOSED)
+
+
+class SubscriptionContext(_LoadContext):
+    """The GraphQL context of one subscription: its caller (who every event is executed as), its stream, and
+    what relation fields need (`_LoadContext`).
+
+    `slots` is shared by every subscription of the process (whoever makes the contexts makes it, with 8
+    turns): a burst of events to many subscribers cannot take more database connections than that for
+    relation loads. `nested_lock` and the relation-load counter are this subscription's own; the loads
+    themselves are shared with the other subscriptions of its receiver group, per event (`_EventLoads`)."""
+
+    via: Via = "websocket"
+    unit: str = "event"
+
+    def __init__(
+        self,
+        caller: _Caller,
+        stream: SubscriptionStream,
+        settings: Settings,
+        slots: asyncio.Semaphore,
+        event_timeout: float | None = None,
+    ) -> None:
+        super().__init__(slots, settings.graphql_max_relation_loads)
+        self.caller = caller
+        """Who the subscription runs as: replaced by the connection when a re-check finds the caller's roles
+        changed (`GraphQLConnection._recheck_subscriptions`)."""
+        self.stream = stream
+        self.event_timeout = event_timeout
+        """Seconds one event may take to run, from the moment it is taken from the stream; None: no bound."""
+        self.deadline: asyncio.Timeout | None = None
+        """Set by whoever iterates the subscription (`GraphQLConnection._run`), around it: `_deliver` arms it
+        with `event_timeout` as it yields an event, and disarms it when the next is asked for."""
+
+
+async def _deliver(context: SubscriptionContext) -> AsyncGenerator[Any]:
+    """Yield each value put into the context's stream until it is closed. A record read, or JSON data checked
+    (`Checked`), for another caller than the subscription's current one (before a re-check replaced it: other
+    roles) is skipped: an event never
+    shows what the caller, as they are now, could not see. `Refused` for the current caller ends the stream with
+    `not_found` (`stream.ending`); a `deleted` subscription ends once it has delivered its id, and an
+    `updated(id)` one at `GONE` (its record was deleted), both answered `complete`."""
+    stream = context.stream
+    loop = asyncio.get_running_loop()
+    while True:
+        if context.deadline is not None:
+            context.deadline.reschedule(None)  # waiting for an event is not running one
+        value = await stream.events.get()
+        if value is _CLOSED or value is GONE or stream.closed:
+            return
+        if isinstance(value, Refused | _Row | Checked) and value.caller != context.caller:
+            continue
+        field = stream.field
+        if isinstance(value, Refused):
+            assert field is not None and field.model is not None  # only a record's subscribers are refused
+            stream.ending = _as_graphql_error(NotFound(f"{field.model.__name__} not found"), "subscription")
+            return
+        if isinstance(value, Checked):
+            value = value.data
+        context.relation_loads = 0  # the limit is per event
+        if context.deadline is not None and context.event_timeout is not None:
+            context.deadline.reschedule(loop.time() + context.event_timeout)
+        yield value
+        if field is not None and field.by_id == "required":
+            return  # the record is gone: this subscription can never fire again
+
+
+def _root_field(builder: _Builder, field: SubscriptionField) -> StrawberryField:
+    """The `Subscription` field for `field`: its type, its `id` argument and its root resolver."""
+    returns: Any
+    if field.model is None:
+        returns = Optional[JSON]  # noqa: UP045
+    elif field.by_id == "required":  # deleted: the id, since the row cannot be re-read
+        returns = Optional[int]  # noqa: UP045
+    else:
+        returns = Optional[builder.object_class(field.model)]  # noqa: UP045
+
+    async def resolve(info: strawberry.Info, **kwargs: Any) -> AsyncGenerator[Any]:
+        context = cast(SubscriptionContext, info.context)
+        record_id = kwargs.get("record_id")
+        arguments: dict[str, Any] = {"id": record_id} if isinstance(record_id, int) else {}
+        while True:  # again if a re-check replaced the caller meanwhile: it only checks subscriptions ready
+            caller = context.caller
+            await check_subscribe(field, arguments, caller)  # a refusal is this field's error
+            if context.caller is caller:
+                break
+        stream = context.stream
+        stream.field = field
+        stream.arguments = arguments
+        stream.keys = hub_keys(field, arguments)
+        stream.mark_ready()
+        return _deliver(context)
+
+    params = [inspect.Parameter("info", inspect.Parameter.KEYWORD_ONLY, annotation=strawberry.Info)]
+    if field.by_id != "none":
+        required = field.by_id == "required"
+        params.append(
+            inspect.Parameter(
+                "record_id",
+                inspect.Parameter.KEYWORD_ONLY,
+                default=inspect.Parameter.empty if required else strawberry.UNSET,
+                annotation=Annotated[int if required else Optional[int], strawberry.argument(name="id")],  # noqa: UP045
+            )
+        )
+    generator = AsyncGenerator[returns, None]
+    resolve.__signature__ = inspect.Signature(params, return_annotation=generator)  # pyright: ignore[reportFunctionMemberAccess]
+    resolve.__annotations__ = {p.name: p.annotation for p in params} | {"return": generator}
+    return cast(StrawberryField, strawberry.subscription(resolver=resolve, name=field.name))
+
+
+def subscription_fields(
+    builder: _Builder, exposed: tuple[ActionSpec, ...]
+) -> dict[str, tuple[SubscriptionField, StrawberryField]]:
+    """The `Subscription` fields serving `exposed` (the served specs `builder` was made from), by GraphQL name:
+    each model change a model whose `list` and `get` are served opted into, then each declared event. The
+    served `get` and `list` specs are read from `builder` (made from `exposed`). See the module docstring for
+    the refusals."""
+    fields: dict[str, tuple[SubscriptionField, StrawberryField]] = {}
+    owners: dict[str, str] = {}
+
+    def add(field: SubscriptionField, owner: str) -> None:
+        _check_name(field.name, f"subscription field of {owner}")
+        if field.name in owners:
+            raise ConfigurationError(
+                f"GraphQL field name clash: Subscription.{field.name} ({owner} and {owners[field.name]})"
+            )
+        owners[field.name] = owner
+        fields[field.name] = (field, _root_field(builder, field))
+
+    for model in [model for model in builder.list_specs if model in builder.get_specs]:
+        info = model.__bast__
+        singular = camel(snake_case(model.__name__))
+        for event in MODEL_EVENTS:
+            if event not in info.subscriptions:
+                continue
+            field = SubscriptionField(
+                name=f"{singular}{event.capitalize()}",
+                key=f"model/{info.plural}/{event}",
+                model=model,
+                list_spec=builder.list_specs[model],
+                get_spec=builder.get_specs[model],
+                policy=None,
+                by_id=_BY_ID[event],
+            )
+            add(field, f"{model.__name__}.Meta.subscriptions ({event})")
+    entries = declared()
+    policies.ensure_registered(entry.policy for entry in entries.values() if entry.policy is not None)
+    for entry in entries.values():
+        model = entry.model
+        if model is not None and (model not in builder.list_specs or model not in builder.get_specs):
+            raise ConfigurationError(
+                f"Subscription {entry.event!r} delivers {model.__name__} records, but GraphQL does not serve both "
+                f"get and list for {model.__name__} (expose them, and keep them on, or declare it with policy= alone)"
+            )
+        field = SubscriptionField(
+            name=entry.field,
+            key=f"event/{entry.event}",
+            model=model,
+            list_spec=builder.list_specs[model] if model is not None else None,
+            get_spec=builder.get_specs[model] if model is not None else None,
+            policy=entry.policy,
+            by_id="none",
+        )
+        add(field, f"subscription {entry.event!r}")
+    return fields
+
+
+__all__: list[str] = [
+    "GONE", "Checked", "Refused", "SubscriptionContext", "SubscriptionField", "SubscriptionStream", "check_subscribe", "hub_keys",
+    "subscription_fields",
+]

@@ -196,6 +196,7 @@ class Bast:
             self.specs,
             max_depth=self.settings.graphql_max_depth,
             max_root_fields=self.settings.graphql_max_root_fields,
+            subscriptions="realtime" in self.features,
         )
         routes = self._routes()
 

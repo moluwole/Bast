@@ -1,5 +1,6 @@
 """The `realtime` feature: the WebSocket door (`bast.realtime`) and push to channels, fanned out through Redis
-(every process) or memory (this process only)."""
+(every process) or memory (this process only); and, when the GraphQL schema has a `Subscription` type, GraphQL
+subscriptions over WebSocket at /graphql (`bast.realtime.graphql_ws`)."""
 
 from typing import TYPE_CHECKING, Final, override
 
@@ -37,9 +38,14 @@ class RealtimeModule(Module):
         from bast.realtime.channels import topic_policies
 
         policies.ensure_registered(topic_policies())
-        runtime = Realtime(app.settings, app.specs, cors_config(app.settings))
+        from bast.graphql import PATH as GRAPHQL_PATH
+
+        schema = app.graphql_schema if app.graphql_schema.subscription is not None else None
+        runtime = Realtime(app.settings, app.specs, cors_config(app.settings), schema)
         hooks.realtime = runtime
         hooks.routes = (*hooks.routes, WebSocketRoute(PATH, runtime.endpoint))
+        if schema is not None:  # subscriptions over graphql-transport-ws; HTTP POST /graphql is a Route of its own
+            hooks.routes = (*hooks.routes, WebSocketRoute(GRAPHQL_PATH, runtime.graphql_endpoint))
         hooks.lifespans = (*hooks.lifespans, runtime.lifespan)
 
 

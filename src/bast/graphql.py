@@ -6,6 +6,7 @@ Naming (fields and arguments are camelCase: `customer_id` -> `customerId`):
     get     Query     <singular>(id): <Type>!
     other actions that do not mutate         Query     <camel name>(<inputs>)
     every mutating action                    Mutation  <camel name>(<inputs>)
+    model changes and declared events        Subscription  (with `realtime`; see `bast._graphql_subscriptions`)
 
 `id` fills the first record parameter of the generated get/update/delete; other actions take
 their record parameters as `<param>Id`. Two fields or types with the same name are a
@@ -45,7 +46,7 @@ Every action field: the request's caller (resolved at most once per request for 
 and once for the others, see `_RequestContext`) -> `run_served(..., via="graphql")` (`run_action` inside the
 action middleware, see `bast.middleware`, once per root field). Relation fields load in batches: the rows of one
 relation under one root field (its response key, so aliases count apart) join one DataLoader
-(`_RequestContext.relation_loader`), whose batch is read by `load_related` (one statement per level
+(`_LoadContext.relation_loader`), whose batch is read by `load_related` (one statement per level
 and relation, chunked) inside a new read-only context for the same actor and organization as the
 root field, so organization scoping and policy scopes apply exactly as they do to a top-level
 query. The target's own `get` policy is then checked per record (or its `list` policy once per
@@ -119,10 +120,14 @@ from graphql import (
     FieldNode,
     FragmentSpreadNode,
     GraphQLError,
+    GraphQLSyntaxError,
     InlineFragmentNode,
     OperationDefinitionNode,
+    OperationType,
     SelectionSetNode,
     ValidationRule,
+    get_operation_ast,
+    parse,
 )
 from cross_web import AsyncHTTPRequestAdapter
 from starlette.datastructures import UploadFile
@@ -133,7 +138,7 @@ from starlette.types import Receive, Scope, Send
 from strawberry.asgi import GraphQL
 from strawberry.dataloader import DataLoader
 from strawberry.extensions import AddValidationRules, QueryDepthLimiter
-from strawberry.http import GraphQLHTTPResponse
+from strawberry.http import GraphQLHTTPResponse, GraphQLRequestData
 from strawberry.scalars import JSON
 from strawberry.schema.config import StrawberryConfig
 from strawberry.types.scalar import ScalarDefinition
@@ -141,9 +146,9 @@ from strawberry.types import ExecutionContext, ExecutionResult
 from strawberry.types.field import StrawberryField
 
 from bast import policies
-from bast._context import Actor, open_context
+from bast._context import Actor, Via, open_context
 from bast._lazy import is_model_class, page_class
-from bast._naming import snake_case
+from bast._naming import camel, snake_case
 from bast.actions import ActionSpec
 from bast.body_limit import allow_body
 from bast.doors import (
@@ -159,6 +164,7 @@ from bast.errors import BastError, Busy, ConfigurationError, InvalidInput, TooLa
 from bast.hooks import Caller
 from bast.serialization import to_jsonable
 from bast.settings import Settings
+from bast.subscriptions import subscription
 from bast.uploads.multipart import (
     INCOMPLETE_BODY,
     NOT_MULTIPART,
@@ -190,12 +196,6 @@ _NAME_RE: Final = re.compile(r"[_A-Za-z][_0-9A-Za-z]*")
 _RESERVED_TYPE_NAMES: Final = frozenset(
     {"Query", "Mutation", "Subscription", "String", "Int", "Float", "Boolean", "ID", "DateTime", "Date", "JSON"}
 )
-
-
-def camel(name: str) -> str:
-    """`customer_id` -> `customerId`."""
-    head, *rest = name.split("_")
-    return head + "".join(part[:1].upper() + part[1:] for part in rest)
 
 
 # --- scalars --------------------------------------------------------------------------------------
@@ -569,16 +569,41 @@ class _Caller:
     organization_id: int | None
 
 
+class _EventLoads:
+    """The relation loads of one subscription event, shared by every subscription it reaches: one publication's
+    record re-read for one receiver group (one caller) is one `_Row`, queued to each subscription of the group,
+    and this cache (on that row, and on every row a relation of it loads) holds each relation's result by
+    (parent row, relation), so the second and later subscriptions await the first one's load instead of
+    reading again. It lives as long as the group's rows of that one publication: no result outlives the event
+    (relation loaders keep no cache across requests for the same reason, `_LoadContext.relation_loader`), and
+    it only ever serves `caller`'s rows (`_Row.loads`)."""
+
+    __slots__ = ("caller", "results")
+
+    def __init__(self, caller: _Caller) -> None:
+        self.caller = caller
+        self.results: dict[tuple[int, str], tuple[_Row, asyncio.Future[Any]]] = {}
+        """Each load by (id of the parent row, relation name), with the row (kept, so the id stays its own)."""
+
+
+def _retrieved(future: "asyncio.Future[Any]") -> None:
+    if not future.cancelled():
+        future.exception()
+
+
 class _Row:
     """A model instance as GraphQL reads it: its output fields in their JSON spelling (read by
-    `_read_field`), plus the record and caller its relation fields load with."""
+    `_read_field`), plus the record and caller its relation fields load with, and, for a subscription event,
+    the loads its relation fields share (`_EventLoads`)."""
 
-    __slots__ = ("record", "caller", "values")
+    __slots__ = ("record", "caller", "values", "loads")
 
-    def __init__(self, record: "Model", caller: _Caller) -> None:
+    def __init__(self, record: "Model", caller: _Caller, loads: _EventLoads | None = None) -> None:
+        assert loads is None or loads.caller == caller  # a receiver group's loads never serve another caller
         self.record = record
         self.caller = caller
         self.values = cast(dict[str, Any], to_jsonable(record))
+        self.loads = loads
 
 
 def _read_field(root: Any, name: str) -> object:
@@ -722,30 +747,30 @@ def _root_key(path: Any) -> str:
 # --- the request ----------------------------------------------------------------------------------
 
 
-class _RequestContext:
-    """Per-request state: the caller, resolved at most once per request for each kind of field.
+class _LoadContext:
+    """What relation fields need of whatever runs them: a request (`_RequestContext`) or one subscription
+    (`bast._graphql_subscriptions.SubscriptionContext`). Relation resolvers use only these members, so the
+    same generated object types serve queries, mutations and subscription events."""
 
-    The caller depends on the field's action only through whether it is "public" (a public action
-    resolves without the organization header and runs in no organization, ruling R14), so it is
-    cached by that: a request mixing public and other fields resolves at most twice, and no field
-    reuses a caller resolved for the other kind.
-    """
+    multipart: bool = False
+    """A multipart request (uploads on): its arguments may hold files (`_upload_input`)."""
+    via: Via = "graphql"
+    """The door relation loads open their context as: "graphql" for a request, "websocket" for a subscription
+    (whose events arrive through, and are re-read as, the WebSocket door)."""
+    unit: str = "request"
+    """What the relation-load limit counts per, in its refusal: "request", or "event" for a subscription."""
 
-    def __init__(self, request: Request, settings: Settings) -> None:
-        self.request = request
-        self.multipart = _is_multipart(request)
-        """A multipart request (uploads on): its arguments may hold files (`_upload_input`)."""
-        self._settings = settings
-        self._resolved: dict[bool, Caller | BastError] = {}
-        self._resolve_lock = asyncio.Lock()
-        self.slots = asyncio.Semaphore(settings.graphql_max_connections)
-        """A turn to use the database: each root field's work and each relation batch takes one, so a
-        request holds at most `Settings.graphql_max_connections` connections at once, however many root
-        fields run concurrently. Order: `nested_lock`, then a slot, then `_resolve_lock`; nothing waits
-        for `nested_lock` while holding a slot, so turns never wait on each other in a cycle."""
+    def __init__(self, slots: asyncio.Semaphore, max_relation_loads: int) -> None:
+        self.slots = slots
+        """A turn to use the database: each root field's work and each relation batch takes one. Order:
+        `nested_lock`, then a slot, then anything else the owner locks; nothing waits for `nested_lock` while
+        holding a slot, so turns never wait on each other in a cycle."""
         self.nested_lock = asyncio.Lock()
         """Relation fields load one batch at a time (each batch also takes a slot)."""
         self.relation_loads = 0
+        """Relation fields resolved so far, counted by `count_relation_load` (a subscription resets it before
+        each event, so the limit is per event)."""
+        self._max_relation_loads = max_relation_loads
         self._relation_loaders: dict[tuple[str, type[Model], str], DataLoader[_Row, Any]] = {}
 
     def relation_loader(
@@ -763,9 +788,31 @@ class _RequestContext:
     def count_relation_load(self) -> None:
         """Count one relation load; past `Settings.graphql_max_relation_loads` the load is refused."""
         self.relation_loads += 1
-        limit = self._settings.graphql_max_relation_loads
+        limit = self._max_relation_loads
         if self.relation_loads > limit:
-            raise _RequestTooLarge(f"This request loads more than {limit} relations; ask for fewer records or levels")
+            raise _RequestTooLarge(f"This {self.unit} loads more than {limit} relations; ask for fewer records or levels")
+
+
+class _RequestContext(_LoadContext):
+    """Per-request state: the caller, resolved at most once per request for each kind of field.
+
+    The caller depends on the field's action only through whether it is "public" (a public action
+    resolves without the organization header and runs in no organization, ruling R14), so it is
+    cached by that: a request mixing public and other fields resolves at most twice, and no field
+    reuses a caller resolved for the other kind.
+
+    Its `slots` are the request's own, `Settings.graphql_max_connections` of them: a request holds at most
+    that many connections at once, however many root fields run concurrently (`_resolve_lock` is taken
+    after a slot).
+    """
+
+    def __init__(self, request: Request, settings: Settings) -> None:
+        super().__init__(asyncio.Semaphore(settings.graphql_max_connections), settings.graphql_max_relation_loads)
+        self.request = request
+        self.multipart = _is_multipart(request)
+        self._settings = settings
+        self._resolved: dict[bool, Caller | BastError] = {}
+        self._resolve_lock = asyncio.Lock()
 
     async def caller(self, spec: ActionSpec) -> _Caller:
         headers = self.request.headers
@@ -782,6 +829,29 @@ class _RequestContext:
             await audit_refused_caller(spec, headers, self._settings, outcome, "graphql")
             raise outcome
         return _Caller(outcome.actor, outcome.organization_id)
+
+
+_OVER_HTTP: Final = "Subscriptions are served over WebSocket at /graphql."
+
+
+def _is_subscription(request_data: GraphQLRequestData) -> bool:
+    """Whether the operation `request_data` runs is a subscription. Only a document that names the keyword is
+    parsed (a second time: Strawberry parses it again to run it); one that does not parse is left to Strawberry
+    to refuse as it does today."""
+    query = request_data.query
+    if not isinstance(query, str) or "subscription" not in query:  # pyright: ignore[reportUnnecessaryIsInstance]
+        return False
+    try:
+        document = parse(query)
+    except GraphQLSyntaxError:
+        return False
+    operation = get_operation_ast(document, request_data.operation_name)
+    return operation is not None and operation.operation == OperationType.SUBSCRIPTION
+
+
+def _over_http() -> ExecutionResult:
+    """The answer to a subscription sent over HTTP: the error shape of any other bad request."""
+    return ExecutionResult(data=None, errors=[GraphQLError(_OVER_HTTP, extensions={"code": "bad_request"})])
 
 
 _BAD_MAP: Final = "The multipart request's map must give each file at most one path, under `variables.`"
@@ -818,6 +888,39 @@ class GraphQLApp(GraphQL[_RequestContext, None]):
 
     async def get_context(self, request: Any, response: Any) -> _RequestContext:
         return _RequestContext(cast(Request, request), self._settings)
+
+    async def execute_operation(  # noqa: PLR0917
+        self,
+        request: Any,
+        request_adapter: AsyncHTTPRequestAdapter,
+        request_data: GraphQLRequestData | list[GraphQLRequestData],
+        context: _RequestContext,
+        root_value: None,
+        sub_response: Any,
+    ) -> Any:
+        """Strawberry's, except that a subscription operation is answered `bad_request` (`_over_http`), whatever
+        the `Accept` (Strawberry would run it over `multipart/mixed` or `text/event-stream`, or answer it as a
+        query with null data): subscriptions are served over WebSocket only."""
+        if not isinstance(request_data, list) and _is_subscription(request_data):
+            return _over_http()
+        return await super().execute_operation(
+            request, request_adapter, request_data, context, root_value, sub_response
+        )
+
+    async def execute_single(  # noqa: PLR0917
+        self,
+        request: Any,
+        request_adapter: AsyncHTTPRequestAdapter,
+        sub_response: Any,
+        context: _RequestContext,
+        root_value: None,
+        request_data: GraphQLRequestData,
+    ) -> ExecutionResult:
+        """Strawberry's, except that a subscription operation is answered `bad_request` (a batch's items come
+        here too)."""
+        if _is_subscription(request_data):
+            return _over_http()
+        return await super().execute_single(request, request_adapter, sub_response, context, root_value, request_data)
 
     async def process_result(self, request: Request, result: ExecutionResult) -> GraphQLHTTPResponse:
         response: GraphQLHTTPResponse = {"data": result.data}
@@ -1284,24 +1387,24 @@ class _Builder:
                     outcomes[index] = exc
             return outcomes
 
-        def present(caller: _Caller, value: Any) -> Any:
+        def present(caller: _Caller, value: Any, loads: _EventLoads | None) -> Any:
             if value is None:
                 return None
             if many:
-                return [_Row(record, caller) for record in cast("list[Model]", value)]
-            return _Row(cast("Model", value), caller)
+                return [_Row(record, caller, loads) for record in cast("list[Model]", value)]
+            return _Row(cast("Model", value), caller, loads)
 
-        async def load_batch(request: _RequestContext, rows: list[_Row], caller: _Caller) -> list[Any]:
+        async def load_batch(request: _LoadContext, rows: list[_Row], caller: _Caller) -> list[Any]:
             from bast.models.persistence import load_related  # a model exists, so the model layer is loaded
 
             try:
-                async with request.nested_lock, request.slots:  # this order: see `_RequestContext.slots`
+                async with request.nested_lock, request.slots:  # this order: see `_LoadContext.slots`
                     # The parents' context is closed: read in a new one for the same actor and
                     # organization, so org scoping and policy scopes apply as at the top level.
                     async with open_context(
                         actor=caller.actor,
                         org=caller.organization_id,
-                        via="graphql",
+                        via=request.via,
                         label=where,
                         defer_events=False,
                         read_only=True,
@@ -1313,9 +1416,9 @@ class _Builder:
                         # (and log) it once, then give each key its own copy.
                         converted: dict[int, GraphQLError] = {}
                         results: list[Any] = []
-                        for value, refusal in zip(loaded, refusals, strict=True):
+                        for row, value, refusal in zip(rows, loaded, refusals, strict=True):
                             if refusal is None:
-                                results.append(present(caller, value))
+                                results.append(present(caller, value, row.loads))  # nested levels share too
                                 continue
                             if id(refusal) not in converted:
                                 converted[id(refusal)] = _as_graphql_error(refusal, where)
@@ -1325,7 +1428,7 @@ class _Builder:
                 error = _as_graphql_error(exc, where)  # logged once for the whole batch
                 return [_copy_error(error) for _ in rows]
 
-        def make_loader(request: _RequestContext) -> DataLoader[_Row, Any]:
+        def make_loader(request: _LoadContext) -> DataLoader[_Row, Any]:
             async def load(rows: list[_Row]) -> list[Any]:
                 # One root field has one caller; grouping by it anyway keeps a batch from ever
                 # reading with another row's actor or organization.
@@ -1344,14 +1447,30 @@ class _Builder:
 
         async def resolve(root: Any, info: strawberry.Info) -> Any:
             row = cast(_Row, root)
-            request = cast(_RequestContext, info.context)
+            request = cast(_LoadContext, info.context)
             try:
                 request.count_relation_load()  # refused fields never join a batch
             except Exception as exc:
                 raise _as_graphql_error(exc, where) from None
             key = (_root_key(info.path), type(row.record), relation.name)
-            # No await before `load`: sibling rows must all join the batch before it dispatches.
-            return await request.relation_loader(key, lambda: make_loader(request)).load(row)
+            loads = row.loads
+            if loads is None:  # a query or mutation: its own loads
+                # No await before `load`: sibling rows must all join the batch before it dispatches.
+                return await request.relation_loader(key, lambda: make_loader(request)).load(row)
+            # A subscription event: the first subscription of the receiver group to reach this row's relation
+            # loads it (batched with its siblings, as above); the others await that load.
+            shared = loads.results.get((id(row), relation.name))
+            if shared is None:
+                # `load` gives a future (`ensure_future` hands it back as it is), so no await before it either.
+                future = asyncio.ensure_future(request.relation_loader(key, lambda: make_loader(request)).load(row))
+                loads.results[(id(row), relation.name)] = (row, future)
+                future.add_done_callback(_retrieved)  # read by whoever awaits it; never "never retrieved"
+                # Shielded: a subscription ended (or timed out) meanwhile must not cancel the others' result.
+                return await asyncio.shield(future)
+            try:
+                return await asyncio.shield(shared[1])
+            except GraphQLError as error:
+                raise _copy_error(error) from None  # each subscription's error its own
 
         returns: Any = Optional[list[target_cls] if many else target_cls]  # noqa: UP045
         resolve.__annotations__ = {"root": Any, "info": strawberry.Info, "return": returns}
@@ -1476,8 +1595,13 @@ def build_schema(
     *,
     max_depth: int = DEFAULT_MAX_DEPTH,
     max_root_fields: int = DEFAULT_MAX_ROOT_FIELDS,
+    subscriptions: bool = False,
 ) -> strawberry.Schema:
-    """The GraphQL schema serving `specs` (internal actions excluded); see the module docstring."""
+    """The GraphQL schema serving `specs` (internal actions excluded); see the module docstring.
+
+    `subscriptions` (the app has the `realtime` feature, which delivers them) adds the `Subscription` root type
+    when anything can be subscribed to (`bast._graphql_subscriptions.subscription_fields`); the depth and
+    root-field limits apply to subscription documents as to any other."""
     exposed = served(specs)
     builder = _Builder(exposed)
     for model in [*builder.get_specs, *builder.list_specs]:
@@ -1494,15 +1618,22 @@ def build_schema(
             )
         owners[(root, name)] = spec.name
         roots[root][name] = field
+    if subscriptions:
+        # Imported here: the module (and what it imports) only matters to an app delivering subscriptions.
+        from bast._graphql_subscriptions import subscription_fields
+
+        roots["Subscription"] = {name: field for name, (_, field) in subscription_fields(builder, exposed).items()}
     builder.finish_types()
     if not roots["Query"]:  # GraphQL requires a query type
         roots["Query"]["health"] = cast(StrawberryField, strawberry.field(resolver=_health, name="health"))
     query = _root_type("Query", roots["Query"])
     root_limit = _root_field_limit(max_root_fields)
     mutation = _root_type("Mutation", roots["Mutation"]) if roots["Mutation"] else None
+    subscription_root = _root_type("Subscription", roots["Subscription"]) if roots.get("Subscription") else None
     return _Schema(
         query=query,
         mutation=mutation,
+        subscription=subscription_root,
         config=StrawberryConfig(scalar_map=_SCALARS, default_resolver=_read_field),
         extensions=[  # a fresh one per request
             lambda: QueryDepthLimiter(max_depth=max_depth),
@@ -1513,14 +1644,18 @@ def build_schema(
 
 def build_app(specs: Iterable[ActionSpec], settings: Settings, features: Iterable[str] = ()) -> GraphQLApp:
     """The ASGI app serving `build_schema(specs)` (mount it at `PATH`), taking multipart requests
-    when `uploads_served(specs, features)`."""
+    when `uploads_served(specs, features)`; with the `realtime` feature the schema has its subscriptions."""
     specs = tuple(specs)
+    features = frozenset(features)
     schema = build_schema(
-        specs, max_depth=settings.graphql_max_depth, max_root_fields=settings.graphql_max_root_fields
+        specs,
+        max_depth=settings.graphql_max_depth,
+        max_root_fields=settings.graphql_max_root_fields,
+        subscriptions="realtime" in features,
     )
-    return GraphQLApp(schema, settings, uploads=uploads_served(specs, frozenset(features)))
+    return GraphQLApp(schema, settings, uploads=uploads_served(specs, features))
 
 
 __all__: list[str] = [
-    "INPUT_KEY", "PATH", "GraphQLApp", "RootField", "build_app", "build_schema", "camel", "root_field", "uploads_served",
+    "INPUT_KEY", "PATH", "GraphQLApp", "RootField", "build_app", "build_schema", "camel", "root_field", "subscription", "uploads_served",
 ]

@@ -636,3 +636,32 @@ class LookUpThenAnnounce(Action):
     async def handle(self, ctx: Context, email: str) -> str:
         ctx.emit("shop.looked_up", {"email": email})
         return email
+
+
+class Tally(Model):
+    """A model that opted into every change, for the capture tests that need a job (tests/jobs/test_chunks.py)."""
+
+    note: str = model_field(max_length=40)
+
+    class Meta:
+        expose = ["list", "get"]
+        subscriptions = True
+
+
+@policy("tallies.list")
+@policy("tallies.get")
+def _tally_access(actor: Actor, record: Any | None) -> bool:
+    return True
+
+
+class TouchTally(Job):
+    """Save a `Tally`, then change and save it once in each of the `count` chunks of a `ctx.chunks` loop."""
+
+    policy = "jobs.anyone"
+
+    async def handle(self, ctx: Context, count: int = 4) -> None:
+        tally = Tally(note="new")
+        await tally.save()
+        async for batch in ctx.chunks(list(range(count)), size=2):
+            tally.note = f"batch {batch[0]}"
+            await tally.save()

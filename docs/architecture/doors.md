@@ -13,7 +13,8 @@ Two more doors exist behind features:
   serves any served action as a `call` message, and pushes records and topics to subscribers. It
   resolves the caller from the first message (`auth`) and again on every call, and runs the same
   pipeline with `via = "websocket"`. It is the only door that is not a request and a response: see
-  [the WebSocket door](#the-websocket-door).
+  [the WebSocket door](#the-websocket-door). The same feature serves GraphQL subscriptions over a WebSocket at
+  `/graphql`: see [Subscriptions](#subscriptions).
 
 Source: [`doors.py`](https://github.com/moluwole/Bast/blob/main/src/bast/doors.py),
 [`rest.py`](https://github.com/moluwole/Bast/blob/main/src/bast/rest.py),
@@ -95,6 +96,8 @@ Field and argument names are camelCase (`customer_id` becomes `customerId`).
 | Generated get | `Query` | `<singular>(id)`, returning `<Type>!` |
 | Any other action that does not mutate | `Query` | `<camelName>(<inputs>)` |
 | Every mutating action, generated create, update and delete included | `Mutation` | `<camelName>(<inputs>)` |
+| A model change a model opted into (`Meta.subscriptions`), with `realtime` | `Subscription` | `<singular>Created`, `<singular>Updated(id)`, `<singular>Deleted(id)` (`id` optional on updated, required on deleted) |
+| An event declared with `graphql.subscription(...)`, with `realtime` | `Subscription` | its `field=`, or the event name in camelCase |
 
 So the `Query` and `Mutation` split follows `mutates`, not the HTTP method. `<Type>Page` has `items`
 and `nextCursor`. For the generated get, update and delete, `id` fills the first record parameter.
@@ -148,6 +151,7 @@ a request, each taking one of the request's `GRAPHQL_MAX_CONNECTIONS` turns (see
 | Root fields (aliases and root fragments included) | `GRAPHQL_MAX_ROOT_FIELDS` | 20 | Refused before anything runs, `bad_request` |
 | Relation loads per request | `GRAPHQL_MAX_RELATION_LOADS` | 2000 | Further relation fields resolve to `null`, with a `bad_request` error |
 | Database connections held at once | `GRAPHQL_MAX_CONNECTIONS` | 1 | Nothing is refused: root fields and relation loads wait their turn inside the request |
+| Subscriptions per WebSocket connection | `GRAPHQL_MAX_SUBSCRIPTIONS` | 20 | The `subscribe` is answered `error`, `bad_request` |
 
 The limits bound the shape of a query. They are not a cost model: a query within them can still ask
 for 2000 relation loads. `GRAPHQL_MAX_RELATION_LOADS` counts relation fields resolved, not queries run,
@@ -162,11 +166,43 @@ keep it below, since a value equal to the pool lets one request hold every conne
 - **No batching.** One operation per request.
 - **No `GET` queries.** The door is `POST` with a JSON body only.
 - **No multipart uploads.** Files go through [storage](../limitations.md#storage) links.
-- **No subscriptions.** A GraphQL query or mutation is one request and one response. Live updates
-  come from the [WebSocket door](#the-websocket-door); GraphQL subscriptions are planned to build on it.
+- **Subscriptions only over a WebSocket, and only with `realtime`.** No server-sent events, no live
+  queries, no `@defer` or `@stream`. See [Subscriptions](#subscriptions).
 - **Introspection is always on.** It cannot be turned off from settings. GraphiQL (the browser IDE) is
   served at `GET /graphql` only when `GRAPHQL_IDE` is on; unset, that follows `DEBUG`, so it is off by
   default and on in a project made by `panther new`.
+
+### Subscriptions
+
+With the [`realtime` feature](../features/realtime.md) on, the schema has a `Subscription` root type when
+something can be subscribed to: the changes a model opts into with `Meta.subscriptions`, and the domain
+events declared with `graphql.subscription(...)`. They are served over a WebSocket at `/graphql`, with the
+`graphql-transport-ws` protocol; `POST /graphql` is unchanged. The full guide is [GraphQL
+subscriptions](../features/graphql-subscriptions.md).
+
+A subscription is a long-lived query, and it keeps a query's guarantees for its whole life:
+
+- **Subscribing is checked like a query.** Without `id`, with the model's `list` policy and no record; with
+  `id`, the record must be visible to the caller and pass the `get` policy, as `<singular>(id:)` would.
+  A refusal is answered with the body a refused query gets (`data: null`, the same `extensions.code`).
+- **Every event is read again as the subscriber.** A change travels through the broker as the model and id
+  only. Each process re-reads the record once per receiver group (caller and organization) through the
+  caller's organization and list scopes, checks the `get` policy, and runs the subscription's own selection
+  over it with the generated object types, so relation fields load in batches and run their policies, as in
+  a query. A record the subscriber cannot read is not sent. A deleted record cannot be re-read, so
+  `<singular>Deleted` needs `id`, is checked when it subscribes, and ends with `not_found` when an update
+  shows the subscriber has lost sight of the record. A JSON event's declared policy is checked again per
+  receiver group at delivery.
+- **No event crosses organizations.** Delivery goes only to connections authenticated in the event's
+  organization.
+- **The credential is held.** The connection is the WebSocket door's: expiry, revocation, member removal and
+  role changes end it, or the subscriptions the caller may no longer hold.
+
+Changes are captured in `Model.save()` and `Model.delete()` of the models that opted in, and published after
+the transaction commits, so every write path through the model API feeds them; raw SQL does not. Why
+subscriptions are on the WebSocket door rather than Strawberry's own handler: the door already holds the
+caller, counts connections, re-checks them, bounds what it sends and fans out through the broker, and a
+second handler would have to do all of that again.
 
 ### Status codes and errors
 
@@ -184,7 +220,8 @@ See the [errors reference](../reference/errors.md) for the full shape.
 ## The WebSocket door
 
 The [`realtime` feature](../features/realtime.md) adds one route, a WebSocket at `/realtime`, through the
-same list of specs. It differs from the other doors in what it holds, not in the rules it applies.
+same list of specs (and a second, at `/graphql`, for [GraphQL subscriptions](#subscriptions)). It differs from
+the other doors in what it holds, not in the rules it applies.
 
 | | REST, GraphQL, MCP | WebSocket |
 |---|---|---|
@@ -226,5 +263,6 @@ The [design decisions](design-decisions.md) page covers this trade.
 - [The action pipeline](action-pipeline.md): what both doors call.
 - [Request lifecycle](request-lifecycle.md): REST step by step.
 - [Realtime (WebSockets)](../features/realtime.md): the WebSocket door.
+- [GraphQL subscriptions](../features/graphql-subscriptions.md): `Subscription` over the WebSocket door.
 - [Errors reference](../reference/errors.md): the error body and the GraphQL error shape.
 - [Settings reference](../reference/settings.md): the limit settings.

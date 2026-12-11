@@ -79,8 +79,8 @@ links. All of it goes through the one pipeline. See [Architecture](../architectu
 ### What does it not do?
 
 Bast's API takes no cookies (the [cookie sign-in](../features/sign-in.md) is for its pages only), and
-Bast has no OAuth or SSO, no GraphQL subscriptions, no frontend build pipeline, no
-translation (i18n) support. Planned but unbuilt: report exports and schedules, and an
+Bast has no OAuth or SSO, no GraphQL live queries or subscriptions over HTTP, no frontend
+build pipeline, no translation (i18n) support. Planned but unbuilt: report exports and schedules, and an
 approval step and OAuth sign-in for the AI tool door. Each has a line in [Not in Bast yet](not-yet.md), with what to use instead.
 
 ### Can it push live updates to a browser?
@@ -91,6 +91,16 @@ to a record such as `orders.42`, or to a topic you declare. Your code publishes 
 commits, and each receiver gets only what they could read themselves. Fan-out across servers uses Redis;
 `REALTIME_BROKER=memory` reaches one process only. Pushes are not stored and cannot be replayed, so a client
 reads the current state when it connects. See [Realtime (WebSockets)](../features/realtime.md).
+
+### Does the GraphQL API have subscriptions?
+
+Yes, with the `realtime` feature. Set `Meta.subscriptions` on a model (or declare an event with
+`graphql.subscription(...)`) and the schema gets `orderCreated`, `orderUpdated(id)` and `orderDeleted(id)`,
+served over a WebSocket at `/graphql` with the `graphql-transport-ws` protocol that Apollo Client, urql and
+GraphiQL speak. `save()` and `delete()` publish the changes after the transaction commits, and every event is
+read again as the subscriber, with their organization, scopes and `get` policy, so a subscription never shows
+more than a query would. Like pushes, events are not stored or replayed. See [GraphQL
+subscriptions](../features/graphql-subscriptions.md).
 
 ### Does Bast cache?
 

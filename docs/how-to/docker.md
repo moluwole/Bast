@@ -19,8 +19,8 @@ For production you build the image and run it on your own platform; see
   older project needs one; see [Troubleshooting](#troubleshooting).
 - With the `database` feature, a committed migration (`panther migration:create`). The stack's
   `migrate` step runs `panther migration:run` from the image.
-- Network access to GitHub while the image builds. Bast is not on PyPI, so `pyproject.toml` takes it from
-  its GitHub repository, and the commit `uv.lock` pins must be there (see
+- Network access to GitHub while the image builds. The `pyproject.toml` that `panther new` writes takes
+  Bast from its GitHub repository, and the commit `uv.lock` pins must be there (see
   [Official image: not yet](#official-image-not-yet)).
 - A `uv.lock` that pins a Bast with `panther docker` in it. The files call `python -m bast.health` and
   `--heartbeat`, which an older Bast lacks. A project locked before this release must run
@@ -397,8 +397,8 @@ Bast does not publish a Docker image, and `panther docker` does not assume one. 
 `Dockerfile` builds on the official `python` image, pinned by digest, and installs your app and its
 locked dependencies, Bast included.
 
-**Why.** Bast 2 is a pre-release (`2.0.0.dev0`) and is not on PyPI: the `Bast` package there is the
-1.x series. An image of Bast alone would not run an app anyway, because what an app needs is its own
+**Why.** Bast 2 is a pre-release (`2.0.0a1`), and the `pyproject.toml` that `panther new` writes takes it
+from GitHub rather than PyPI. An image of Bast alone would not run an app anyway, because what an app needs is its own
 code and its locked dependencies. So today Bast comes from its GitHub repository, as the
 `[tool.uv.sources]` entry in your `pyproject.toml` says, and `uv.lock` pins the exact commit. Nothing is
 published, signed or pushed to a registry for Bast, and no registry account exists for it.

@@ -904,8 +904,8 @@ Then: docker compose up --build
 
 It never edits `pyproject.toml`. When the features need Bast extras the project does not ask for,
 it prints the `uv add` line that adds them, and when there is no `uv.lock` it says to run `uv lock`.
-Without a `[tool.uv.sources]` entry for Bast, it prints a `uv add` line with `--git` as well, because
-Bast is not on PyPI.
+Without a `[tool.uv.sources]` entry for Bast, it prints a `uv add` line with `--git` as well, so the
+project takes Bast from GitHub as `panther new` sets it up.
 
 With `storage` and a `config/storage.py`, `compose.yaml` sets no `STORAGE_DISK` or `SPACES_*`.
 It passes the server's address as `DEV_S3_*` variables, and `panther docker` prints a snippet to add

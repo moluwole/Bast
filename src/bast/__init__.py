@@ -37,7 +37,7 @@ if TYPE_CHECKING:
     from bast.settings import Settings
     from bast.uploads import Accept, Upload
 
-__version__ = "2.0.0.dev0"
+__version__ = "2.0.0a1"
 
 # Each public name and the module it comes from.
 _EXPORTS: Final[dict[str, str]] = {

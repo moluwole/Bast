@@ -1,7 +1,7 @@
 def test_version() -> None:
     import bast
 
-    assert bast.__version__ == "2.0.0.dev0"
+    assert bast.__version__ == "2.0.0a1"
 
 
 def test_public_api_types_an_app_needs() -> None:

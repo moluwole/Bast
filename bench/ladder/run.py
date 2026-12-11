@@ -814,9 +814,12 @@ def main(argv: list[str] | None = None) -> int:
 
 def tree_dirty(root: Path) -> bool:
     """Whether the checkout at `root` differs from its commit, leaving out what the ladder itself writes:
-    bench/RESULTS.md, bench/ladder/results.json and any failed run's `*.partial.json` under bench/."""
+    bench/RESULTS.md, bench/ladder/results.json, any failed run's `*.partial.json` under bench/, and the top
+    level's noisy-attempt.json, where bench.yml sets aside a noisy shard's first measurement before measuring
+    again (counting it would mark the retry "(dirty)" and `report merge` would refuse the shards)."""
     return bool(sh("git", "-C", str(root), "status", "--porcelain", "--", ".", ":!bench/RESULTS.md",
-                   ":!bench/ladder/results.json", ":(exclude,glob)bench/**/*.partial.json"))
+                   ":!bench/ladder/results.json", ":(exclude,glob)bench/**/*.partial.json",
+                   ":(exclude,top,literal)noisy-attempt.json"))
 
 
 def partial_path(out: Path) -> Path:

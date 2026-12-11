@@ -458,7 +458,13 @@ burst, and any above 20 at 5 a second. The second exists because a document is p
 loop, in time that grows with its size: without it a document could be as large as a message
 (`REALTIME_MAX_MESSAGE_BYTES`, 64 KiB), and one client's burst of 20 could hold the loop, and every other request,
 for seconds. A refused document still spends its subscribe from the pace. Raise it only as far as your largest
-real subscription needs; whichever of it and `REALTIME_MAX_MESSAGE_BYTES` is smaller applies. Everything else is a
+real subscription needs; whichever of it and `REALTIME_MAX_MESSAGE_BYTES` is smaller applies.
+
+The size cap is defence in depth, not a bound on validation time. graphql-core's overlapping-fields rule takes
+time that grows with the square of how many fields share a name in one selection, so a crafted document under
+8 KiB (hundreds of small fragments spread into one selection, say) can still hold the event loop for 0.5 to 2
+seconds, and a connection's burst of 20 for far longer. The same is true of `POST /graphql`, bounded only by
+`REQUEST_MAX_BYTES`. See [Known limitations](../limitations.md#graphql). Everything else is a
 `REALTIME_*` or `GRAPHQL_*` setting: see [Realtime settings](realtime.md#settings) and the [settings
 reference](../reference/settings.md). `REALTIME_MAX_SUBSCRIPTIONS` counts `/realtime` channels and does not apply
 here. How subscription work shares the database pool is in [What it costs](#what-it-costs).

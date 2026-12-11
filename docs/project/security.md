@@ -73,11 +73,14 @@ These behaviours are built in. They are facts about this version, not settings.
   `GRAPHQL_IDE=true`; leave both off in production. [GraphQL
   subscriptions](../features/graphql-subscriptions.md) are bounded per connection (`GRAPHQL_MAX_SUBSCRIPTIONS`,
   20), their documents by the same depth limit and by size (`GRAPHQL_MAX_SUBSCRIPTION_DOCUMENT_BYTES`, 8 KiB,
-  refused before parsing or validation, which run on the event loop), and each event by the relation-load limit and a 5-second run
+  refused before it is parsed or validated), and each event by the relation-load limit and a 5-second run
   time; every record event is read again as the subscriber and checked with their `get` policy before it is
   sent, and a JSON event's declared policy is checked again per receiver group. A re-check that cannot run
   ends the subscription (fails closed), and a subscription to one record ends with `not_found` once an update
   shows the subscriber can no longer see it. A subscription sent over HTTP is refused (`bad_request`).
+  These limits bound a document's size, depth and root fields, not the time it takes to validate: a crafted
+  document of a few kilobytes can still hold the event loop for seconds, on `POST /graphql` and on a
+  subscribe alike ([Known limitations](../limitations.md#graphql)). Rate-limit `/graphql` at your proxy.
 
 ## What Bast leaves to you
 

@@ -15,11 +15,11 @@ same send queue, limits, authentication, actor count, expiry and re-checks as /r
    `subscribe` with the id of a subscription still running closes 4409; faster than the realtime door's subscribe
    token bucket allows, with a document (`query`) over `GRAPHQL_MAX_SUBSCRIPTION_DOCUMENT_BYTES` UTF-8 bytes, or
    over `GRAPHQL_MAX_SUBSCRIPTIONS`, it is answered `error` (code `rate_limited` / `bad_request`); an oversized
-   document is refused before it is parsed or validated (graphql-core's validation runs on the event loop, its
-   time growing with the document), and still spends a subscribe token. Each subscription is a task iterating `schema.subscribe(...)`
-   (`bast._graphql_subscriptions`): a document the schema refuses (syntax, validation, depth, not a
-   subscription) is answered `error` with its errors; a subscribe check that refuses comes back as one result,
-   answered `next` (data null and the error) then `complete`; otherwise every result is a `next`. Once its
+   document is refused before it is parsed or validated (both run on the event loop), and still spends a
+   subscribe token. Each subscription is a task iterating `schema.subscribe(...)` (`bast._graphql_subscriptions`):
+   a document the schema refuses (syntax, validation, depth, not a subscription) is answered `error` with its
+   errors; a subscribe check that refuses comes back as one result, answered `next` (data null and the error)
+   then `complete`; otherwise every result is a `next`. Once its
    subscribe check passed the subscription holds its `gql/...` keys in the Hub (in the step that sets
    `stream.ready`), until it ends; `Realtime.deliver` hands it events through `GraphQLConnection.deliver`.
    When it ends on its own the server sends `complete` and the id may be used again (`<model>Deleted(id)` does

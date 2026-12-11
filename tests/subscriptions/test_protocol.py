@@ -495,7 +495,9 @@ async def test_the_size_cap_counts_utf8_bytes(served: AppFactory, monkeypatch: p
 async def test_the_default_size_cap_is_8_kib(served: AppFactory) -> None:
     assert Settings.model_fields["graphql_max_subscription_document_bytes"].default == 8192
     async with served() as client, acked(client) as ws:
-        await subscribe(ws, "a", padded(8193))
+        await subscribe(ws, "a", padded(8192))
+        await until(lambda: bool(hub_holders("gql/model/notes/created")))
+        await subscribe(ws, "b", padded(8193))
         answer = await ws.receive_json()
         assert answer["type"] == "error" and answer["payload"][0]["extensions"] == {"code": "bad_request"}
 

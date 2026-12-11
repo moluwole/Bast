@@ -442,8 +442,11 @@ async def _deliver(context: SubscriptionContext) -> AsyncGenerator[Any]:
 
     An exception the stream itself raises (a bug in Bast, not a resolver's error, which graphql-core answers
     in the event's own result) is answered as `_as_graphql_error` answers a query's: logged with the field,
-    `internal_error` with no detail. Left to Strawberry, its own message would reach the client, coded
-    `bad_request`."""
+    `internal_error` with no detail (a `BastError` meant for the client keeps its code, a `GraphQLError` is sent as
+    is). Left to Strawberry, its own message would reach the client, coded `bad_request`. Strawberry answers a
+    raised error as the subscription's last result: `next` with `{"data": null, "errors": [...]}`, then
+    `complete`, as a refused subscribe check is answered. The `try` also covers the `yield`; what the consumer
+    throws in there is cancellation or `GeneratorExit` (a `BaseException`), never caught."""
     stream = context.stream
     loop = asyncio.get_running_loop()
     try:
@@ -476,8 +479,9 @@ async def _deliver(context: SubscriptionContext) -> AsyncGenerator[Any]:
     except GraphQLError:
         raise  # already the client's answer
     except Exception as exc:
-        field = stream.field
-        raise _as_graphql_error(exc, f"subscription {field.name if field is not None else '?'}") from None
+        field = stream.field  # set by the root resolver before it returns this generator
+        name = field.name if field is not None else "(no field)"  # not an assert: that would replace `exc`
+        raise _as_graphql_error(exc, f"subscription {name}") from None
 
 
 async def _check_in_turn(

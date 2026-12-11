@@ -7,7 +7,9 @@ side, which every write of a subscribed model pays.
     uv run python -m bench.ladder.commit_publishes [--rows 1 100 500 1000 5000] [--repeat 3]
         [--redis redis://127.0.0.1:6379/0] [--out bench/ladder/results-commit-publishes.json --label after]
 
-Without `--redis` the broker is `memory`; with it, `redis` (one PUBLISH round trip per broker message).
+Without `--redis` the broker is `memory`; with it, `redis` (one PUBLISH round trip per broker message). Rows past
+`bast.subscriptions.CHANGES_PER_COMMIT` (1,000) are not published, so a row above it measures the cap too. The
+`single` line is the common shape, one save per commit: the CPU time of each of `--single` such contexts.
 """
 
 import argparse
@@ -21,9 +23,10 @@ from pathlib import Path
 from typing import Any
 
 
-async def _measure(rows: list[int], repeat: int) -> list[dict[str, Any]]:
+async def _measure(rows: list[int], repeat: int, single: int) -> list[dict[str, Any]]:
     from bast._context import context, system
     from bast.hooks import get_hooks
+    from bast import subscriptions
     from bast.testing import TestClient
     from bast.testing.database import create_tables
     from bench.ladder.subscriptions_app import BOARD_ID, Board, Tick, create_app
@@ -62,12 +65,20 @@ async def _measure(rows: list[int], repeat: int) -> list[dict[str, Any]]:
             total = statistics.median(run["total_s"] for run in runs)
             results.append({
                 "rows": count,
+                # Rows past the cap are not published (a Bast before the cap had none: every row published).
+                "capped": count > getattr(subscriptions, "CHANGES_PER_COMMIT", count),
                 "publishes_per_commit": int(statistics.median(run["publishes"] for run in runs)),
                 "publish_ms": round(statistics.median(run["publish_s"] for run in runs) * 1000, 2),
                 "commit_ms": round(total * 1000, 2),
                 "cpu_ms": round(statistics.median(run["cpu_s"] for run in runs) * 1000, 2),
                 "rows_per_s": round(count / total, 1),
             })
+        if single:
+            cpu = time.process_time()
+            for n in range(single):
+                async with context(actor=system("bench"), org=None, label="bench"):
+                    await Tick(n=n, board_id=BOARD_ID).save()
+            results.append({"single": single, "cpu_us_per_commit": round((time.process_time() - cpu) / single * 1e6, 1)})
     await app.database.engine.dispose()
     return results
 
@@ -76,6 +87,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--rows", type=int, nargs="+", default=[1, 100, 500, 1000, 5000])
     parser.add_argument("--repeat", type=int, default=3)
+    parser.add_argument("--single", type=int, default=400, help="one-save commits for the `single` line (0: none)")
     parser.add_argument("--redis", default=None, help="a Redis URL: use the redis broker (default: memory)")
     parser.add_argument("--out", type=Path, default=None, help="add the result to this JSON file, under --label")
     parser.add_argument("--label", default="run")
@@ -86,7 +98,7 @@ def main() -> None:
         os.environ["REALTIME_BROKER"] = "redis" if args.redis else "memory"
         if args.redis:
             os.environ["REDIS_URL"] = args.redis
-        results = asyncio.run(_measure(args.rows, args.repeat))
+        results = asyncio.run(_measure(args.rows, args.repeat, args.single))
     report = {"broker": os.environ["REALTIME_BROKER"], "results": results}
     print(json.dumps(report, indent=2))
     if args.out is not None:

@@ -633,6 +633,29 @@ async def test_a_slow_cache_after_a_chunk_still_ends_the_job_at_its_time_limit(b
     assert await stored_rows() == [1, 2]
 
 
+async def test_the_cap_on_published_changes_counts_each_chunk_afresh(
+    build: Build, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from bast import subscriptions
+    from tests.subscriptions.conftest import RecordingBroker
+
+    monkeypatch.setattr(subscriptions, "CHANGES_PER_COMMIT", 1)
+    await build((*JOBS, "realtime"), realtime_broker="memory")
+    broker = RecordingBroker()
+    runtime_ = get_hooks().realtime
+    assert runtime_ is not None
+    runtime_.broker = broker
+    await shop().TouchTally.dispatch(count=4)
+
+    with caplog.at_level(logging.WARNING, logger="bast.subscriptions"):
+        assert await run_pending() == 1
+
+    # The first chunk holds the create and an update: one over the cap of 1. The second chunk's update is
+    # published: the count starts again at each chunk's commit.
+    assert [m["key"] for m in broker.changes] == ["model/tallies/created", "model/tallies/updated"]
+    assert ["1 more changes" in r.getMessage() for r in caplog.records if r.name == "bast.subscriptions"] == [True]
+
+
 async def test_a_record_changed_in_two_chunks_is_published_in_each(build: Build) -> None:
     from tests.subscriptions.conftest import RecordingBroker
 

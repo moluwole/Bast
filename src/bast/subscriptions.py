@@ -118,14 +118,19 @@ def _organization(record: "Model", ctx: "Context") -> int | None:
     return own if isinstance(own, int) else ctx.organization_id
 
 
-def queue(ctx: "Context", message: dict[str, Any]) -> None:
-    """Add a subscription message to `ctx`'s commit: the first one queues the commit's one `PUBLISH_EVENT`
-    (sent after the commit, where it was queued among the context's events), and later ones join it."""
+def _batch(ctx: "Context") -> dict[str, Any]:
+    """`ctx`'s batch for this commit: the first call queues it as the commit's one `PUBLISH_EVENT` (sent after
+    the commit, where it was queued among the context's events)."""
     batch = ctx.publish_batch
     if batch is None:
         batch = ctx.publish_batch = {"kind": BATCH, "messages": [], "dropped": 0}
         ctx.pending_events.append((PUBLISH_EVENT, batch))
-    batch["messages"].append(message)
+    return batch
+
+
+def queue(ctx: "Context", message: dict[str, Any]) -> None:
+    """Add a subscription message to `ctx`'s commit: it travels with the commit's others, in order."""
+    _batch(ctx)["messages"].append(message)
 
 
 def committed(ctx: "Context") -> None:
@@ -156,18 +161,20 @@ def record_change(
     if seen in ctx.published_changes:
         return
     if len(ctx.published_changes) >= CHANGES_PER_COMMIT:  # bounded: a bulk write holds at most this many
-        if ctx.publish_batch is not None:  # always, unless the cap is 0
-            ctx.publish_batch["dropped"] += 1
+        _batch(ctx)["dropped"] += 1  # per save or delete: counting distinct changes would need them all held
         return
     ctx.published_changes.add(seen)
     organization = _organization(obj, ctx)
-    queue(ctx, {
-        "kind": "graphql",
-        "organization": organization,
-        "key": f"model/{info.plural}/{event}",
-        "model": info.plural,
-        "id": identity,
-    })
+    queue(
+        ctx,
+        {
+            "kind": "graphql",
+            "organization": organization,
+            "key": f"model/{info.plural}/{event}",
+            "model": info.plural,
+            "id": identity,
+        },
+    )
 
 
 def publication(ctx: "Context", name: str, payload: Any) -> dict[str, Any] | None:
@@ -214,8 +221,8 @@ async def _published(batch: dict[str, Any]) -> None:
     messages: list[dict[str, Any]] = batch["messages"]
     if batch["dropped"]:
         logger.warning(
-            "%d more changes to models with GraphQL subscriptions were not published: one commit publishes at most "
-            "%d. Commit large writes in smaller chunks.", batch["dropped"], CHANGES_PER_COMMIT,
+            "%d more changes (saves and deletes) to models with GraphQL subscriptions were not published: one commit "
+            "publishes at most %d. Commit large writes in smaller chunks.", batch["dropped"], CHANGES_PER_COMMIT,
         )
     for start in range(0, len(messages), MESSAGES_PER_PUBLISH):
         await runtime.broker.publish({"kind": BATCH, "messages": messages[start:start + MESSAGES_PER_PUBLISH]})

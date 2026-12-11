@@ -372,8 +372,11 @@ event handlers.
   chunks sends each chunk's changes when that chunk commits.
 - **One broker message per commit.** Every change and declared event one transaction captures travels in a
   single broker message, sent after the commit, in the order they were captured (a commit with more than 1,000
-  of them is split into messages of 1,000, in order). Each process keeps only the entries it has subscribers
-  for, and delivers them one at a time, each re-read as below.
+  of them is split into messages of 1,000, in order; declared events are not capped, so a commit of large JSON
+  events makes large broker messages). Each process keeps only the entries it has subscribers for, and delivers
+  them one at a time, each re-read as below. Processes of the app must all run a Bast with this message format
+  (`graphql.batch`): during a rolling deploy from an earlier development build with subscriptions, the older
+  processes miss the newer ones' events.
 - **One event per record and change per commit.** A record saved five times in one action is one `updated`;
   created then saved again is one `created` and one `updated`. A job's `ctx.chunks` loop commits each chunk:
   a record changed in two chunks is published in each.
@@ -386,10 +389,11 @@ event handlers.
   which the session then flushed (a query autoflushes it) before `save()`, publishes `updated`, not
   `created`: `orderCreated` subscribers miss it. Save new records with `save()` alone.
 - **At most 1,000 changes per commit are published.** One commit publishes the first 1,000 distinct
-  (model, record, change) of subscribed models. Past that, a `save()` or `delete()` publishes nothing: no
-  subscriber hears of it, and once the commit is out Bast logs one warning (logger `bast.subscriptions`) with the
-  number of saves and deletes left out ("4000 more changes to models with GraphQL subscriptions were not
-  published"). A bulk write of a subscribed model should commit in chunks of at most 1,000: `ctx.chunks`
+  (model, record, change) of subscribed models. Past that, a `save()` or `delete()` publishes nothing, a
+  deletion included: no subscriber hears of it (an `orderUpdated(id:)` of a record deleted past the cap does
+  not complete), and once the commit is out Bast logs one warning (logger `bast.subscriptions`) with the number
+  of saves and deletes left out ("4000 more changes (saves and deletes) to models with GraphQL subscriptions
+  were not published"). A bulk write of a subscribed model should commit in chunks of at most 1,000: `ctx.chunks`
   commits 500 rows at a time by default, so each chunk is published whole. For a write too large for that,
   raise a declared event for the batch (declared events are not capped) and have clients query the current
   state when it arrives. Each published change is still read again for every receiver group.
@@ -406,10 +410,15 @@ treat an event as "this changed, here is how it looks now".
 Events can be lost under load, with no message to the client:
 
 - **A process too far behind drops publications.** Each process holds at most 10,000 publications waiting to be
-  delivered (a commit's message counts as one, whatever it carries); one more is dropped and logged
-  ("Realtime delivery is 10000 publications behind").
+  delivered, counting each change or event a commit's message carries that this process has subscribers for. A
+  message that would pass that is dropped whole and logged with its count ("Realtime delivery is 9998
+  publications behind: 3 were dropped").
 - **Changes past 1,000 in one commit are not published** (logged once per commit): see
-  [What is captured](#what-is-captured) above.
+  [What is captured](#what-is-captured) above. A write past the cap can therefore hide a later change of the
+  same commit from its subscribers: subscriptions are a live view, not an audit trail (that is the
+  [audit log](audit.md)).
+- **A broker message that cannot be sent loses its whole commit.** With Redis down, the publish is logged and
+  dropped, as before; it now carries every change of that commit (up to 1,000) instead of one.
 - **A receiver group whose re-read fails or takes longer than 5 seconds misses that event** (logged), as on
   `/realtime`.
 - **A subscription whose queue fills is closed.** Each subscription holds at most `REALTIME_SEND_QUEUE` events

@@ -133,3 +133,42 @@ async def test_a_rolled_back_batch_publishes_nothing(capture: RecordingBroker) -
         await note_cls(text="b").save()
         assert len(ctx.published_changes) == 1
     assert [len(message["messages"]) for message in capture.messages] == [1]
+
+
+async def test_exactly_the_cap_publishes_everything_and_warns_nothing(
+    capture: RecordingBroker, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(subscriptions, "CHANGES_PER_COMMIT", 3)
+    note_cls = _note()
+    org = await _org("acme")
+    with caplog.at_level(logging.WARNING, logger="bast.subscriptions"):
+        async with context(actor=system("t"), org=org, label="t"):
+            for text in "abc":
+                await note_cls(text=text).save()
+        assert len(capture.changes) == 3 and not [r for r in caplog.records if r.name == "bast.subscriptions"]
+        async with context(actor=system("t"), org=org, label="t"):
+            for text in "defg":
+                await note_cls(text=text).save()
+    assert len(capture.changes) == 6  # the next commit counts afresh: three of its four
+    assert ["1 more changes" in r.getMessage() for r in caplog.records if r.name == "bast.subscriptions"] == [True]
+
+
+async def test_a_delete_past_the_cap_is_counted_and_not_published(
+    capture: RecordingBroker, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    note_cls = _note()
+    org = await _org("acme")
+    async with context(actor=system("t"), org=org, label="t"):
+        kept, gone = note_cls(text="a"), note_cls(text="b")
+        await kept.save()
+        await gone.save()
+    capture.messages.clear()
+    monkeypatch.setattr(subscriptions, "CHANGES_PER_COMMIT", 1)
+    with caplog.at_level(logging.WARNING, logger="bast.subscriptions"):
+        async with context(actor=system("t"), org=org, label="t"):
+            found = await note_cls.find(kept.id)
+            found.text = "a2"
+            await found.save()
+            await (await note_cls.find(gone.id)).delete()
+    assert [(m["key"], m["id"]) for m in capture.changes] == [("model/notes/updated", kept.id)]
+    assert ["1 more changes" in r.getMessage() for r in caplog.records if r.name == "bast.subscriptions"] == [True]

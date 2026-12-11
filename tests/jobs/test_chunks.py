@@ -645,4 +645,4 @@ async def test_a_record_changed_in_two_chunks_is_published_in_each(build: Build)
 
     assert await run_pending() == 1
 
-    assert [m["key"] for m in broker.messages] == ["tallies/created", "tallies/updated", "tallies/updated"]
+    assert [m["key"] for m in broker.messages] == ["model/tallies/created", "model/tallies/updated", "model/tallies/updated"]

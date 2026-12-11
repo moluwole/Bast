@@ -27,6 +27,15 @@ class RecordingBroker:
     def __init__(self) -> None:
         self.messages: list[dict[str, Any]] = []
 
+    @property
+    def changes(self) -> list[dict[str, Any]]:
+        """The subscription messages carried by every broker message so far, in order: the entries of each
+        `graphql.batch` (one per commit), and any other message as it is."""
+        found: list[dict[str, Any]] = []
+        for message in self.messages:
+            found.extend(message["messages"] if message.get("kind") == "graphql.batch" else [message])
+        return found
+
     async def start(self) -> None:
         pass
 

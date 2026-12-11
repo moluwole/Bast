@@ -28,6 +28,7 @@ from bast.realtime.protocol import push
 from bast.serialization import dumps
 from bast.rest import error_body, json_response
 from bast.settings import Settings
+from bast.subscriptions import BATCH, MESSAGES_PER_PUBLISH
 
 if TYPE_CHECKING:
     import strawberry
@@ -60,7 +61,8 @@ _SUBSCRIBE_CONCURRENCY: Final = 8
 (each holds a database session): the per-connection pace alone does not bound many connections at once."""
 
 _INBOX_SIZE: Final = 10_000
-"""Publications waiting for delivery in this process, at most; one more is dropped (and logged)."""
+"""Publications waiting for delivery in this process, at most, each entry of a GraphQL batch counted; a message that
+would pass it is dropped whole (and logged with its count)."""
 
 _REFUSAL_SECONDS: Final = 1.0
 """How long accepting and closing a socket refused for its subprotocol may each take."""
@@ -122,6 +124,8 @@ class Realtime:
             else MemoryBroker(self.receive)
         )
         self._inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=_INBOX_SIZE)
+        self._waiting = 0
+        """Publications waiting in `_inbox`, counting each entry of a GraphQL batch: at most `_INBOX_SIZE`."""
         self._worker: asyncio.Task[None] | None = None
         self.stopping = False
         """Shutting down: a new connection is accepted and closed 1001 at once (a client sees why)."""
@@ -191,13 +195,31 @@ class Realtime:
         if published.get("kind") == "recheck":
             self._recheck(published)
             return
-        if not self._has_receivers(published):
+        if published.get("kind") == BATCH:  # one commit's subscription messages: only those held here wait
+            entries: list[object] = published.get("messages") or []
+            held = [
+                message
+                for message in (cast(dict[str, Any], entry) for entry in entries if isinstance(entry, dict))
+                if message.get("kind") == "graphql" and self._has_receivers(message)
+            ]
+            if not held:
+                return
+            if len(held) > MESSAGES_PER_PUBLISH:  # more than Bast puts in one: not from a Bast sender
+                logger.warning("Realtime: a GraphQL batch of %d messages was cut to %d", len(held), MESSAGES_PER_PUBLISH)
+                held = held[:MESSAGES_PER_PUBLISH]
+            published = {"kind": BATCH, "messages": held}
+        elif not self._has_receivers(published):
             return  # with Redis every process sees every publication: most have no subscriber here
+        count = _size(published)
+        if self._waiting + count > _INBOX_SIZE:
+            logger.warning("Realtime delivery is %d publications behind: %d were dropped", self._waiting, count)
+            return
         try:
             self._inbox.put_nowait(published)
-        except asyncio.QueueFull:
-            logger.warning("Realtime delivery is %d publications behind: one was dropped", _INBOX_SIZE)
+        except asyncio.QueueFull:  # not reached while `_waiting` bounds it; a test may shrink the queue
+            logger.warning("Realtime delivery is %d publications behind: %d were dropped", self._waiting, count)
             return
+        self._waiting += count
         if self._worker is None or self._worker.done():
             self._worker = asyncio.create_task(self._deliver_all())
 
@@ -224,6 +246,8 @@ class Realtime:
                 await self.deliver(published)  # bounded: each re-read has its own cut-off
             except Exception:
                 logger.exception("Delivering a realtime publication failed")
+            finally:
+                self._waiting -= _size(published)
 
     async def deliver(self, published: dict[str, Any]) -> None:
         """Hand a broker message to this process's connections: those in exactly its organization subscribed
@@ -234,6 +258,14 @@ class Realtime:
             return
         if published.get("kind") == "graphql":
             await self._deliver_graphql(published)
+            return
+        if published.get("kind") == BATCH:  # in order; one that fails does not stop the rest
+            messages: list[dict[str, Any]] = published.get("messages") or []
+            for message in messages:
+                try:
+                    await self._deliver_graphql(message)
+                except Exception:
+                    logger.exception("Delivering a GraphQL subscription message failed")
             return
         organization, channel, event = published.get("organization"), published["channel"], published["event"]
         receivers = [
@@ -570,6 +602,11 @@ async def _per_group[T](
             "Realtime push on %s delivered to %d of %d receiver groups: the rest timed out or failed",
             where, delivered, len(tasks),
         )
+
+
+def _size(published: dict[str, Any]) -> int:
+    """How many publications a queued message counts as: a GraphQL batch's entries, else one."""
+    return len(published["messages"]) if published.get("kind") == BATCH else 1
 
 
 def _updated_key(deleted: str, record_id: int) -> str:

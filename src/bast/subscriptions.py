@@ -10,6 +10,7 @@ This module only holds the declarations (it imports no GraphQL library, so the m
 schema is built from them elsewhere.
 """
 
+import logging
 import re
 from collections.abc import Generator
 from contextlib import contextmanager
@@ -31,7 +32,20 @@ MODEL_EVENTS: Final = ("created", "updated", "deleted")
 """The events a model's `Meta.subscriptions` may name, in the order `True` expands to."""
 
 PUBLISH_EVENT: Final = "bast.graphql.publish"
-"""The internal event a subscription message travels as until its transaction commits."""
+"""The internal event a commit's subscription messages travel as, together, until the commit."""
+
+BATCH: Final = "graphql.batch"
+"""The `kind` of the broker message carrying one commit's subscription messages (`messages`, in order)."""
+
+CHANGES_PER_COMMIT = 1_000
+"""The most distinct (model, id, change) one commit publishes. Past it a save or delete of a subscribed model
+publishes nothing: it is counted, and the commit logs one warning with the count."""
+
+MESSAGES_PER_PUBLISH = 1_000
+"""The most subscription messages one broker message carries: a commit with more (declared events are not capped)
+is published in pieces, in order."""
+
+logger = logging.getLogger("bast.subscriptions")
 
 _EVENT_NAME: Final = re.compile(r"^[a-z][a-z0-9_.:-]{0,63}\Z")
 _FIELD_NAME: Final = re.compile(r"^[_A-Za-z][_0-9A-Za-z]*\Z")
@@ -104,13 +118,35 @@ def _organization(record: "Model", ctx: "Context") -> int | None:
     return own if isinstance(own, int) else ctx.organization_id
 
 
+def _batch(ctx: "Context") -> dict[str, Any]:
+    """`ctx`'s batch for this commit: the first call queues it as the commit's one `PUBLISH_EVENT` (sent after
+    the commit, where it was queued among the context's events)."""
+    batch = ctx.publish_batch
+    if batch is None:
+        batch = ctx.publish_batch = {"kind": BATCH, "messages": [], "dropped": 0}
+        ctx.pending_events.append((PUBLISH_EVENT, batch))
+    return batch
+
+
+def queue(ctx: "Context", message: dict[str, Any]) -> None:
+    """Add a subscription message to `ctx`'s commit: it travels with the commit's others, in order."""
+    _batch(ctx)["messages"].append(message)
+
+
+def committed(ctx: "Context") -> None:
+    """`ctx` committed and dispatched its events (a job's chunk): its next changes start a new batch and count."""
+    ctx.published_changes.clear()
+    ctx.publish_batch = None
+
+
 def record_change(
     obj: "Model", event: Literal["created", "updated", "deleted"], *, record_id: int | None = None
 ) -> None:
     """Called by `save` and `delete` once their flush succeeded: when `obj`'s model opted into `event` and the app
-    has `realtime`, queue one broker message (sent after the commit) naming the record, in the record's
-    organization (a tenant model's) or the context's. One message per (model, id, event) per context: a record
-    saved five times in one action is one `updated`. `record_id` is the id read before a delete's flush."""
+    has `realtime`, add a message naming the record, in the record's organization (a tenant model's) or the
+    context's, to the commit's batch (`queue`). One message per (model, id, event) per commit: a record saved five
+    times in one action is one `updated`. Past `CHANGES_PER_COMMIT` of them, nothing more is added: the change is
+    only counted. `record_id` is the id read before a delete's flush."""
     info = type(obj).__bast__
     if event not in info.subscriptions:  # the common case: a model nobody subscribes to costs one lookup
         return
@@ -124,10 +160,13 @@ def record_change(
     seen = (info.plural, identity, event)
     if seen in ctx.published_changes:
         return
+    if len(ctx.published_changes) >= CHANGES_PER_COMMIT:  # bounded: a bulk write holds at most this many
+        _batch(ctx)["dropped"] += 1  # per save or delete: counting distinct changes would need them all held
+        return
     ctx.published_changes.add(seen)
     organization = _organization(obj, ctx)
-    ctx.emit(
-        PUBLISH_EVENT,
+    queue(
+        ctx,
         {
             "kind": "graphql",
             "organization": organization,
@@ -171,13 +210,22 @@ def publication(ctx: "Context", name: str, payload: Any) -> dict[str, Any] | Non
     return message if get_hooks().realtime is not None else None
 
 
-async def _published(payload: dict[str, Any]) -> None:
-    """After the commit: hand the message to the app's broker (nothing, without the `realtime` feature)."""
+async def _published(batch: dict[str, Any]) -> None:
+    """After the commit: hand the commit's messages to the app's broker, as one broker message (or one per
+    `MESSAGES_PER_PUBLISH`), and log the changes past the cap; nothing, without the `realtime` feature."""
     from bast.hooks import get_hooks
 
     runtime = get_hooks().realtime
-    if runtime is not None:
-        await runtime.broker.publish(payload)
+    if runtime is None:
+        return
+    messages: list[dict[str, Any]] = batch["messages"]
+    if batch["dropped"]:
+        logger.warning(
+            "%d more changes (saves and deletes) to models with GraphQL subscriptions were not published: one commit "
+            "publishes at most %d. Commit large writes in smaller chunks.", batch["dropped"], CHANGES_PER_COMMIT,
+        )
+    for start in range(0, len(messages), MESSAGES_PER_PUBLISH):
+        await runtime.broker.publish({"kind": BATCH, "messages": messages[start:start + MESSAGES_PER_PUBLISH]})
 
 
 register_builtin(PUBLISH_EVENT, _published)

@@ -44,6 +44,27 @@ async def test_an_event_published_by_another_process_reaches_a_subscriber_here(
                 await elsewhere.close()
 
 
+async def test_a_commit_of_another_process_arrives_as_one_message_in_order(
+    shop: AppFactory, redis_url: str, channel: str
+) -> None:
+    from bast.realtime.broker import RedisBroker
+
+    async with shop(realtime_broker="redis", redis_url=SecretStr(redis_url), realtime_redis_channel=channel) as client:
+        owner, _, _ = await team(client)
+        async with client.as_user(owner).subscribe("subscription { alertsRaised }") as alerts:
+            organization = (await client.as_user(owner)._credential())["organization"]  # pyright: ignore[reportPrivateUsage]
+            elsewhere = RedisBroker(redis_url, channel, ignore)  # another process's broker
+            try:
+                alert = {"kind": "graphql", "organization": organization, "key": "event/alerts.raised"}
+                await elsewhere.publish({"kind": "graphql.batch", "messages": [
+                    {**alert, "data": 1}, {**alert, "organization": None, "data": 2}, {**alert, "data": 3},
+                ]})
+                got = [(await alerts.next(timeout=5.0))["data"] for _ in range(2)]
+                assert got == [{"alertsRaised": 1}, {"alertsRaised": 3}]
+            finally:
+                await elsewhere.close()
+
+
 async def test_a_re_check_from_another_process_closes_the_subscriber(shop: AppFactory, redis_url: str, channel: str) -> None:
     from bast.organizations.models import Membership
     from bast.realtime.broker import RedisBroker

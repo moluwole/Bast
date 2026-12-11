@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal
 
 from bast.errors import ConfigurationError, MissingContextError
 from bast.events import deliveries, dispatch
-from bast.subscriptions import PUBLISH_EVENT, publication
+from bast.subscriptions import publication, queue
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -89,7 +89,11 @@ class Context:
     """Cache tags to invalidate once the context commits, as (organization segment, tag); segment None: across
     organizations. Filled by the `cache` feature's write listeners; cleared by each commit that invalidates them."""
     published_changes: set[tuple[str, int, str]] = field(default_factory=lambda: set[tuple[str, int, str]](), repr=False)
-    """The (model plural, id, event) changes already handed to GraphQL subscriptions in this context: one each."""
+    """The (model plural, id, event) changes handed to GraphQL subscriptions since the context's last commit: one
+    each, at most `bast.subscriptions.CHANGES_PER_COMMIT`."""
+    publish_batch: dict[str, Any] | None = field(default=None, repr=False)
+    """The commit's GraphQL subscription messages, queued as one event (`bast.subscriptions.queue`); None until
+    the first."""
     declared_invalidates: frozenset[tuple[str | None, str]] = field(default=frozenset(), repr=False)
     """The tags the running action declares in `invalidates`, as `invalidates`: invalidated at every commit of
     the context (a job's `chunks` loop commits more than once), never cleared."""
@@ -131,7 +135,7 @@ class Context:
         if queued:
             self.pending_events.extend(queued)
         if published is not None:
-            self.pending_events.append((PUBLISH_EVENT, published))
+            queue(self, published)
 
     async def progress(self, done: int, total: int | None = None, note: str | None = None) -> None:
         """Report how far the running job has got (`done` of `total`, with an optional note).

@@ -12,7 +12,7 @@ from bast._context import context, system
 from bast.realtime import CloseCode
 from bast.testing import TestClient
 from tests.subscriptions.conftest import AppFactory
-from tests.subscriptions.support import Socket, acked, graphql, place, runtime, team, until
+from tests.subscriptions.support import Socket, acked, call, graphql, place, runtime, team, until
 
 
 @pytest.fixture
@@ -354,3 +354,71 @@ async def test_a_row_read_for_the_old_caller_is_not_delivered_after_a_re_check(
             own = await place(client, owner)
             # The row read as the owner never reaches the member: their first event is their own order.
             assert await socket.data(id) == {"orderCreated": {"id": own}}
+
+
+async def test_a_re_check_that_never_returns_ends_each_subscription_busy_within_the_bound(
+    shop: AppFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    from bast import _graphql_subscriptions as module
+
+    async with shop(realtime_recheck_interval=3600) as client:
+        owner, _, _ = await team(client)
+        async with graphql(client, owner) as socket:
+            first = await socket.subscribed("subscription { orderCreated { id } }")
+            second = await socket.subscribed("subscription { alertsRaised }")
+            stuck = asyncio.Event()
+
+            async def stalls(*args: Any, **kwargs: Any) -> None:
+                await stuck.wait()  # a subscribe check whose database never answers
+
+            await _demote(owner)
+            monkeypatch.setattr(runtime(), "event_timeout", 0.3)
+            monkeypatch.setattr(module, "check_subscribe", stalls)
+            loop = asyncio.get_running_loop()
+            started = loop.time()
+            await asyncio.wait_for(socket.connection.recheck(), 3)
+            frames = {frame["id"]: frame for frame in [await socket.frame(), await socket.frame()]}
+            assert loop.time() - started < 0.9  # both within about the bound, not one bound after the other
+            stuck.set()
+            assert set(frames) == {first, second}
+            for frame in frames.values():
+                assert frame["type"] == "error", frame
+                assert [error["extensions"]["code"] for error in frame["payload"]] == ["busy"]
+            assert not socket.connection.streams  # fails closed, as other re-check failures do
+            assert not socket.connection.ids_by_key
+
+
+async def test_json_data_checked_for_the_old_caller_is_not_delivered_after_a_re_check(
+    shop: AppFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    from bast import policies
+
+    async with shop(realtime_recheck_interval=3600) as client:
+        monkeypatch.setitem(policies._policies, "alerts.read", lambda actor, record: True)  # pyright: ignore[reportPrivateUsage]
+        owner, _, _ = await team(client)
+        async with graphql(client, owner) as socket:
+            id = await socket.subscribed("subscription { alertsRaised }")
+            realtime = runtime()
+            original = realtime._allowed  # pyright: ignore[reportPrivateUsage]
+            started, release = asyncio.Event(), asyncio.Event()
+
+            async def held(*args: Any, **kwargs: Any) -> Any:
+                allowed = await original(*args, **kwargs)  # checked for the owner
+                started.set()
+                await release.wait()
+                return allowed
+
+            monkeypatch.setattr(realtime, "_allowed", held)
+            await call(client, owner, "raise_alert", text="checked for the owner")
+            await asyncio.wait_for(started.wait(), 3)
+            await _demote(owner)
+            await socket.connection.recheck()  # a member now: the subscription is kept, as its new caller
+            monkeypatch.setattr(realtime, "_allowed", original)
+            release.set()
+            await call(client, owner, "raise_alert", text="checked for the member")
+            # The value checked for the owner never reaches the member: their first event is the second one.
+            assert await socket.data(id) == {"alertsRaised": {"text": "checked for the member"}}

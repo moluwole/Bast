@@ -21,7 +21,7 @@ same send queue, limits, authentication, actor count, expiry and re-checks as /r
    subscribe check passed the subscription holds its `gql/...` keys in the Hub (in the step that sets
    `stream.ready`), until it ends; `Realtime.deliver` hands it events through `GraphQLConnection.deliver`.
    When it ends on its own the server sends `complete` and the id may be used again (`<model>Deleted(id)` does
-   once it has delivered the id; an id-scoped subscription whose record its caller can no longer see is answered
+   once it has delivered the id, `<model>Updated(id)` once its record is deleted; an id-scoped subscription whose record its caller can no longer see is answered
    `error`, code `not_found`, instead); a client's `complete` ends it with nothing sent back, and a `complete`
    for an id not running is ignored.
 4. After half `REALTIME_IDLE_TIMEOUT` with no message from the client the server sends `ping` (graphql-ws
@@ -355,6 +355,11 @@ class GraphQLConnection(BaseConnection):
             if self._end(id, stream):  # ended on its own: `complete`, or the error it ended with
                 self.send(_frame(id, "complete") if ending is None else _frame(id, "error", [_format_error(ending)]))
         except TimeoutError:
+            if context.deadline is None or not context.deadline.expired():  # another timeout: not the event's bound
+                logger.exception("Unhandled error in a GraphQL subscription")
+                if self._end(id, stream):
+                    self.send(_refusal(id, "internal_error", _INTERNAL_MESSAGE))
+                return
             logger.warning("A GraphQL subscription event ran past %ss: the subscription was ended", context.event_timeout)
             if self._end(id, stream):
                 self.send(_refusal(id, "busy", _TOO_LONG))
@@ -421,6 +426,21 @@ class GraphQLConnection(BaseConnection):
             self.close_soon(CloseCode.SLOW_CLIENT, "Too slow")
             return
 
+    def gone(self, key: str) -> None:
+        """Tell each subscription holding Hub key `key` (a record's `gql/model/<plural>/updated/<id>`) that the
+        record was deleted: an `updated(id)` subscription ends (`complete`) once the events before it have run
+        (`GONE`); a `deleted` one, which also holds the key, ends on its own id instead. A full queue closes 1013
+        as `deliver` does."""
+        from bast._graphql_subscriptions import GONE
+
+        for id in sorted(self.ids_by_key.get(key, ())):
+            stream = self.streams.get(id)
+            if stream is None or stream.put(GONE):
+                continue
+            logger.info("A GraphQL subscriber read too slowly: closed (%d events waiting)", stream.events.qsize())
+            self.close_soon(CloseCode.SLOW_CLIENT, "Too slow")
+            return
+
     def _end(self, id: str, stream: "SubscriptionStream") -> bool:
         """Forget subscription `id` (when `stream` is still its stream): close the stream and release the keys
         no other subscription of the connection holds. False when it had already ended."""
@@ -455,9 +475,11 @@ class GraphQLConnection(BaseConnection):
         and each one whose subscribe check passed is checked again as it (`check_subscribe`). One refused
         (`forbidden`, `not_found`, ...) is answered `error` with that error and ended: its id is free again and
         its keys released; the connection and its other subscriptions go on. A check that cannot run (the
-        database down: `internal_error`, `busy`) ends the subscription the same way, with that code: it fails
-        closed, since no later re-check would see a role change to check it again; the client may subscribe
-        again and be checked then. A subscription still being subscribed checks itself again as the new caller
+        database down: `internal_error`; past `Realtime.event_timeout`: `busy`) ends the subscription the same
+        way, with that code: it fails closed, since no later re-check would see a role change to check it again;
+        the client may subscribe again and be checked then. The subscriptions are checked at the same time, each
+        within that bound, so a stalled database holds a re-check about one bound, not one per subscription (at
+        most `GRAPHQL_MAX_SUBSCRIPTIONS` checks at once, as when they subscribed). A subscription still being subscribed checks itself again as the new caller
         (its resolver sees the caller replaced). Nothing happens once the connection has stopped."""
         from graphql import GraphQLError
 
@@ -470,19 +492,27 @@ class GraphQLConnection(BaseConnection):
         for context in self._contexts.values():
             context.caller = caller
         ready = [(id, stream) for id, stream in sorted(self.streams.items()) if stream.ready.is_set()]
-        for id, stream in ready:
+        timeout = self._runtime.event_timeout
+
+        async def again(id: str, stream: "SubscriptionStream") -> None:
             field = stream.field
             if field is None or self.streams.get(id) is not stream:
-                continue
+                return
             try:
-                await check_subscribe(field, stream.arguments, caller)
+                async with asyncio.timeout(timeout):
+                    await check_subscribe(field, stream.arguments, caller)
             except GraphQLError as error:
                 if not self._stopped and self._stop(id, stream):
                     self.send(_frame(id, "error", [_format_error(error)]))
+            except TimeoutError:
+                logger.warning("Re-checking a GraphQL subscription ran past %ss; it is ended", timeout)
+                if not self._stopped and self._stop(id, stream):
+                    self.send(_refusal(id, "busy", _TOO_LONG))
             except Exception:
                 logger.exception("Re-checking a GraphQL subscription failed; it is ended")
                 if not self._stopped and self._stop(id, stream):
                     self.send(_refusal(id, "internal_error", _INTERNAL_MESSAGE))
 
+        await asyncio.gather(*(again(id, stream) for id, stream in ready))
 
 __all__ = ["GRAPHQL_TRANSPORT_WS", "GraphQLConnection", "parse_init", "parse_message"]

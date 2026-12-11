@@ -26,19 +26,19 @@ error (`forbidden`, `not_found`), so codes match queries, and comes back as the 
 the same way with no `path`. Once the check passed the resolver records on the stream the field, its
 arguments and the Hub keys to hold (`stream.keys`), then calls `stream.mark_ready()` (its `on_ready` hook,
 then `stream.ready`); from then on each value put into the stream (`stream.put`: a `_Row` for a model field,
-the id for `deleted`, the JSON for a JSON event) is executed against the document and yielded, until
+the id for `deleted`, the JSON for a JSON event, as `Checked`) is executed against the document and yielded, until
 `stream.close()`. Before each value the relation-load counter is reset, so `GRAPHQL_MAX_RELATION_LOADS` is per
 event (and per subscription). The subscriptions of one receiver group share the relation loads of one event
 (`bast.graphql._EventLoads`, on the row the group was given), so an event costs one load per relation and level
 per group, not per subscription. Each event's run is bounded (`SubscriptionContext.event_timeout`); past it the
 connection ends the subscription with `busy`. A `deleted` subscription ends (`complete`) once it has delivered
-its id, and an id-scoped one whose record its caller can no longer see ends with `not_found` (`Refused`).
+its id, an `updated(id)` one when its record is deleted (`GONE`, also `complete`), and an id-scoped one whose record its caller can no longer see ends with `not_found` (`Refused`).
 """
 
 import asyncio
 import inspect
 from collections import deque
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Callable, Hashable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, Optional, cast
 
@@ -68,6 +68,11 @@ _BY_ID: Final[dict[str, Literal["none", "optional", "required"]]] = {
 
 _CLOSED: Final = object()
 """Put into a stream's queue by `close`: ends the generator."""
+
+GONE: Final = object()
+"""Put into a `<model>Updated(id)` subscription's stream when its record was deleted
+(`GraphQLConnection.gone`): it ends (`complete`) once the events before it have run, since it can never fire
+again."""
 
 
 @dataclass(frozen=True)
@@ -122,6 +127,16 @@ class Refused:
     caller: _Caller
 
 
+@dataclass(frozen=True)
+class Checked:
+    """A JSON event's data, put into a subscription's stream once its declared policy let `caller` in
+    (`Realtime._allowed`): skipped, as a `_Row` is, when the subscription's caller has changed since (a re-check
+    replaced it), so data checked for the old caller never reaches the new one."""
+
+    data: Any
+    caller: _Caller
+
+
 async def check_subscribe(field: SubscriptionField, arguments: dict[str, Any], caller: _Caller) -> None:
     """Raise the GraphQL error (code `forbidden`, `not_found`, ...) refusing `caller` a subscription to `field`
     with `arguments`; return when it is allowed. Run when subscribing and again on each re-check (a role
@@ -156,15 +171,16 @@ async def check_subscribe(field: SubscriptionField, arguments: dict[str, Any], c
 
 
 class _Pending:
-    """A stream's values waiting to be executed, in order: at most `maxsize`, where a value put with a record id
-    a waiting value already has replaces that one in place (`SubscriptionStream.put`). One consumer."""
+    """A stream's values waiting to be executed, in order: at most `maxsize`, where a value put with a
+    coalescing key (a record and the caller it was read for) a waiting value already has replaces that one in
+    place (`SubscriptionStream.put`). One consumer."""
 
     def __init__(self, maxsize: int) -> None:
         self._maxsize = maxsize
         self._items: deque[list[Any]] = deque()
-        """Each waiting value and its record id (or None) in a list, so a newer row can replace it in place."""
-        self._by_record: dict[int, list[Any]] = {}
-        """The waiting slot of each record that may be replaced, by record id."""
+        """Each waiting value and its coalescing key (or None) in a list, so a newer row can replace it in place."""
+        self._by_record: dict[Hashable, list[Any]] = {}
+        """The waiting slot of each value that may be replaced, by its coalescing key."""
         self._waiting = asyncio.Event()
 
     def qsize(self) -> int:
@@ -173,8 +189,8 @@ class _Pending:
     def empty(self) -> bool:
         return not self._items
 
-    def put(self, value: Any, record: int | None = None) -> bool:
-        """Queue `value` (replacing the waiting value of `record`, if any); False when full."""
+    def put(self, value: Any, record: Hashable | None = None) -> bool:
+        """Queue `value` (replacing the waiting value put with the same `record` key, if any); False when full."""
         if record is not None:
             slot = self._by_record.get(record)
             if slot is not None:
@@ -242,16 +258,18 @@ class SubscriptionStream:
     def put(self, value: Any) -> bool:
         """Queue `value` to be executed; False when the queue is full (the subscriber is too slow). For a field
         that coalesces (`SubscriptionField.coalesces`: a model's `updated`), a row of a record that already has
-        one waiting replaces it instead, in its place. A value put into a closed stream is dropped (True: there
+        one waiting, read for the same caller, replaces it instead, in its place (rows read for different callers
+        never replace each other: a row read for the caller before a re-check, skipped when its turn comes, must
+        not take the place of one read for the caller now). A value put into a closed stream is dropped (True: there
         is nothing to slow down), as is a row put into a `deleted` subscription (its record's updates are only
-        watched for `Refused`)."""
+        watched for `Refused`, and it ends on its own id, not on `GONE`)."""
         if self.closed:
             return True
         field = self.field
-        if field is not None and field.by_id == "required" and isinstance(value, _Row):
+        if field is not None and field.by_id == "required" and (isinstance(value, _Row) or value is GONE):
             return True
         record = value.record.id if field is not None and field.coalesces and isinstance(value, _Row) else None
-        return self.events.put(value, record if isinstance(record, int) else None)
+        return self.events.put(value, (record, value.caller) if isinstance(record, int) else None)
 
     def close(self) -> None:
         """End the subscription: the values still waiting are dropped and the generator returns."""
@@ -294,25 +312,29 @@ class SubscriptionContext(_LoadContext):
 
 
 async def _deliver(context: SubscriptionContext) -> AsyncGenerator[Any]:
-    """Yield each value put into the context's stream until it is closed. A record read for another caller than
-    the subscription's current one (read before a re-check replaced it: other roles) is skipped: an event never
+    """Yield each value put into the context's stream until it is closed. A record read, or JSON data checked
+    (`Checked`), for another caller than the subscription's current one (before a re-check replaced it: other
+    roles) is skipped: an event never
     shows what the caller, as they are now, could not see. `Refused` for the current caller ends the stream with
-    `not_found` (`stream.ending`); a `deleted` subscription ends once it has delivered its id (`complete`)."""
+    `not_found` (`stream.ending`); a `deleted` subscription ends once it has delivered its id, and an
+    `updated(id)` one at `GONE` (its record was deleted), both answered `complete`."""
     stream = context.stream
     loop = asyncio.get_running_loop()
     while True:
         if context.deadline is not None:
             context.deadline.reschedule(None)  # waiting for an event is not running one
         value = await stream.events.get()
-        if value is _CLOSED or stream.closed:
+        if value is _CLOSED or value is GONE or stream.closed:
             return
-        if isinstance(value, Refused | _Row) and value.caller != context.caller:
+        if isinstance(value, Refused | _Row | Checked) and value.caller != context.caller:
             continue
         field = stream.field
         if isinstance(value, Refused):
             assert field is not None and field.model is not None  # only a record's subscribers are refused
             stream.ending = _as_graphql_error(NotFound(f"{field.model.__name__} not found"), "subscription")
             return
+        if isinstance(value, Checked):
+            value = value.data
         context.relation_loads = 0  # the limit is per event
         if context.deadline is not None and context.event_timeout is not None:
             context.deadline.reschedule(loop.time() + context.event_timeout)
@@ -422,6 +444,6 @@ def subscription_fields(
 
 
 __all__: list[str] = [
-    "Refused", "SubscriptionContext", "SubscriptionField", "SubscriptionStream", "check_subscribe", "hub_keys",
+    "GONE", "Checked", "Refused", "SubscriptionContext", "SubscriptionField", "SubscriptionStream", "check_subscribe", "hub_keys",
     "subscription_fields",
 ]

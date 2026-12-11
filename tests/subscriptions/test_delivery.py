@@ -155,6 +155,41 @@ async def test_a_deleted_subscription_completes_once_delivered_and_frees_its_slo
             assert await socket.data(again) == {"orderDeleted": other}
 
 
+async def test_deleting_a_watched_record_completes_its_updated_subscriptions_and_frees_their_slots(
+    shop: AppFactory,
+) -> None:
+    async with shop(graphql_max_subscriptions=2) as client:
+        owner, buyer, _ = await team(client)
+        order, other = await place(client, buyer), await place(client, buyer)
+        updated = "subscription($id: Int) { orderUpdated(id: $id) { id } }"
+        async with graphql(client, buyer) as socket:
+            watched = await socket.subscribed(updated, id=order)
+            kept = await socket.subscribed(updated, id=other)
+            await call(client, owner, "cancel_order", order_id=order)
+            assert await socket.frame() == {"id": watched, "type": "complete"}  # it can never fire again
+            assert set(socket.connection.streams) == {kept}  # the other record's subscription goes on
+            assert not runtime().hub.has_subscribers(f"gql/model/orders/updated/{order}")
+            again = await socket.subscribed(updated, id=other)  # the slot is free under the limit
+            await call(client, buyer, "rename_order", order_id=other, item="cake")
+            frames = {frame["id"]: frame for frame in [await socket.frame(), await socket.frame()]}
+            assert set(frames) == {kept, again}
+            assert all(frame["payload"] == {"data": {"orderUpdated": {"id": other}}} for frame in frames.values())
+
+
+async def test_deleting_a_record_ends_updated_subscriptions_only_in_its_organization(client: TestClient) -> None:
+    owner, buyer, _ = await team(client)
+    order = await place(client, buyer)
+    realtime = runtime()
+    async with graphql(client, buyer) as socket:
+        id = await socket.subscribed("subscription($id: Int) { orderUpdated(id: $id) { id } }", id=order)
+        organization = socket.connection.caller.organization_id
+        message = {"kind": "graphql", "key": "model/orders/deleted", "model": "orders", "id": order}
+        await realtime.deliver({**message, "organization": organization + 1})  # another organization's record
+        assert set(socket.connection.streams) == {id}
+        await realtime.deliver({**message, "organization": organization})
+        assert await socket.frame() == {"id": id, "type": "complete"}
+
+
 async def test_losing_sight_of_a_watched_record_ends_its_subscriptions_with_not_found(client: TestClient) -> None:
     owner, buyer, _ = await team(client)
     order = await place(client, buyer)
@@ -400,8 +435,35 @@ async def test_an_event_that_runs_too_long_ends_its_subscription_busy(
         ended = frames[slow]
         assert ended["type"] == "error", ended
         assert [error["extensions"]["code"] for error in ended["payload"]] == ["busy"]
+        assert ended["payload"][0]["message"] == "An event took too long to run: subscribe again"
         assert set(socket.connection.streams) == {fast}  # ended; the connection and the other go on
         stuck.set()
+
+
+async def test_a_timeout_that_is_not_the_event_deadline_is_an_internal_error(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from collections.abc import AsyncGenerator
+
+    _, buyer, _ = await team(client)
+    schema = runtime().graphql_schema
+    assert schema is not None
+
+    async def subscribe(*args: Any, **kwargs: Any) -> AsyncGenerator[Any]:
+        async def results() -> AsyncGenerator[Any]:
+            raise TimeoutError  # a driver's own timeout, surfacing as one while the event deadline is unexpired
+            yield
+
+        return results()
+
+    monkeypatch.setattr(schema, "subscribe", subscribe)
+    async with graphql(client, buyer) as socket:
+        id = await socket.subscribe("subscription { orderCreated { id } }")
+        ended = await socket.frame()
+        assert ended["type"] == "error" and ended["id"] == id, ended
+        assert [error["extensions"]["code"] for error in ended["payload"]] == ["internal_error"]
+        assert ended["payload"][0]["message"] == "Internal server error"
+        assert not socket.connection.streams
 
 
 async def test_relation_loads_in_an_event_run_via_websocket(
@@ -620,6 +682,32 @@ async def test_a_burst_of_updates_to_one_record_reaches_a_prompt_client(
             assert not socket.connection.closing  # never closed 1013
             assert seen[-1] == "v599"  # the last event shows the final state
             assert seen == sorted(seen, key=lambda item: int(item[1:]))  # in order, none twice
+
+
+async def test_a_row_for_an_old_caller_never_replaces_a_waiting_row_for_the_current_one() -> None:
+    from types import SimpleNamespace
+
+    from bast._context import Actor
+    from bast._graphql_subscriptions import SubscriptionField, SubscriptionStream
+    from bast.graphql import _Caller, _Row  # pyright: ignore[reportPrivateUsage]
+
+    def row(record_id: int, caller: _Caller, item: str) -> _Row:
+        made = _Row.__new__(_Row)
+        made.record, made.caller, made.values, made.loads = SimpleNamespace(id=record_id), caller, {"item": item}, None
+        return made
+
+    stream = SubscriptionStream(16)
+    stream.field = SubscriptionField(
+        name="orderUpdated", key="model/orders/updated", model=None, list_spec=None, get_spec=None, policy=None,
+        by_id="optional",
+    )
+    owner = _Caller(Actor("user", "1", frozenset({"owner"})), 1)
+    member = _Caller(Actor("user", "1", frozenset({"member"})), 1)  # the same user after a re-check
+    assert stream.put(row(7, member, "new"))  # read for the connection's current caller
+    assert stream.put(row(7, owner, "old"))  # read for the caller before the re-check, delivered late
+    assert stream.put(row(7, member, "newer"))  # the current caller's own rows still coalesce
+    waiting = [await stream.events.get() for _ in range(stream.events.qsize())]
+    assert [(value.caller, value.values["item"]) for value in waiting] == [(member, "newer"), (owner, "old")]
 
 
 async def test_receive_queues_a_graphql_message_only_with_a_subscriber(client: TestClient) -> None:

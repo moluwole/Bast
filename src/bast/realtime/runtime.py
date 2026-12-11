@@ -33,6 +33,7 @@ if TYPE_CHECKING:
     import strawberry
 
     from bast.models.base import Model
+    from bast.realtime.graphql_ws import GraphQLConnection
 
 logger = logging.getLogger("bast.realtime")
 
@@ -190,8 +191,16 @@ class Realtime:
         subscription message its key (`gql/<key>`) or that key for its one record (`gql/<key>/<id>`)."""
         if published.get("kind") != "graphql":
             return self.hub.has_subscribers(str(published.get("channel")))
-        key, record_id = f"gql/{published.get('key')}", published.get("id")
-        return self.hub.has_subscribers(key) or (record_id is not None and self.hub.has_subscribers(f"{key}/{record_id}"))
+        message_key, record_id = str(published.get("key")), published.get("id")
+        key = f"gql/{message_key}"
+        if self.hub.has_subscribers(key):
+            return True
+        if not isinstance(record_id, int):
+            return False
+        if self.hub.has_subscribers(f"{key}/{record_id}"):
+            return True
+        # A record's deletion also ends its `updated(id)` subscribers.
+        return message_key.endswith("/deleted") and self.hub.has_subscribers(_updated_key(message_key, record_id))
 
     async def _deliver_all(self) -> None:
         while True:
@@ -246,23 +255,26 @@ class Realtime:
         the group cannot read is skipped for it, and when it still exists the group's subscribers of that one
         record are told (`GraphQLConnection.refuse`: they end with `not_found`). `deleted` goes to the subscribers
         of that record only, as its id (it cannot be re-read: they were checked when they subscribed, and their
-        subscription watched the record's updates since). A JSON event's data goes as it is, to the
-        groups its declared policy still lets in, checked once per group (`_allowed`)."""
+        subscription watched the record's updates since), and its `updated(id)` subscribers end (`complete`:
+        `GraphQLConnection.gone`). A JSON event's data goes as it is, to the groups its declared policy still lets
+        in, checked once per group (`_allowed`)."""
         from bast.realtime.graphql_ws import GraphQLConnection
 
         organization, record_id = published.get("organization"), published.get("id")
         key = f"gql/{published['key']}"
         scoped = None if record_id is None else f"{key}/{record_id}"
-        holders = self.hub.subscribers(key)
-        if scoped is not None:
-            holders |= self.hub.subscribers(scoped)
-        receivers = [
-            connection
-            for connection in holders
-            if isinstance(connection, GraphQLConnection)
-            and connection.caller.organization_id == organization
-            and not connection.closing
-        ]
+        message_key = str(published["key"])
+        if message_key.startswith("model/") and message_key.endswith("/deleted"):
+            if not isinstance(record_id, int) or scoped is None:
+                return
+            # Only to the record's own subscribers, as its id, never re-read; its `updated(id)` subscribers end.
+            for connection in self._graphql_holders([scoped], organization):
+                connection.deliver(scoped, None, record_id)
+            watched = _updated_key(message_key, record_id)
+            for connection in self._graphql_holders([watched], organization):
+                connection.gone(watched)
+            return
+        receivers = self._graphql_holders([key] if scoped is None else [key, scoped], organization)
         field = None
         for connection in receivers:
             field = connection.field_for(key) or (connection.field_for(scoped) if scoped is not None else None)
@@ -270,6 +282,9 @@ class Realtime:
                 break
         if field is None:
             return
+        from bast._graphql_subscriptions import Checked
+        from bast.graphql import _Caller, _EventLoads, _Row  # pyright: ignore[reportPrivateUsage]
+
         if field.model is None:  # a JSON event: no record to re-read, but its policy is checked per group
             data, policy = published.get("data"), field.policy
             assert policy is not None  # a JSON event always has one
@@ -278,28 +293,24 @@ class Realtime:
                 return await self._allowed(policy, actor, org)
 
             def send_data(members: list[BaseConnection], actor: Actor, org: int | None, _: bool) -> None:
+                checked = Checked(data, _Caller(actor, org))  # skipped by a subscription whose caller changed since
                 for connection in members:
-                    cast(GraphQLConnection, connection).deliver(key, None, data)
+                    cast(GraphQLConnection, connection).deliver(key, None, checked)
 
             await _per_group(receivers, organization, allowed, send_data, published["key"], key)
             return
         if not isinstance(record_id, int) or scoped is None:
             return
-        message_key = str(published["key"])
-        if message_key.startswith("model/") and message_key.endswith("/deleted"):
-            # Only to the record's own subscribers, as its id, never re-read.
-            for connection in receivers:
-                connection.deliver(scoped, None, record_id)
-            return
         get_spec, model = field.get_spec, field.model
         assert get_spec is not None  # a model field has its served `get`
-        from bast.graphql import _Caller, _EventLoads, _Row  # pyright: ignore[reportPrivateUsage]
 
         existence: list[asyncio.Task[bool]] = []
+        # Whether a receiver watches this one record (told when it can no longer see it): once per event.
+        watched = any(connection.holds(scoped) for connection in receivers)
 
         async def read(actor: Actor, org: int | None) -> "Model | object | None":
             record = await self._read_record(get_spec, actor, org, record_id, label="graphql.push")
-            if record is not None or not any(c.holds(scoped) for c in receivers):
+            if record is not None or not watched:
                 return record
             if not existence:  # once per publication, whichever group asks first
                 existence.append(asyncio.ensure_future(self._exists(model, org, record_id)))
@@ -322,6 +333,21 @@ class Realtime:
         finally:
             for task in existence:
                 task.cancel()
+
+    def _graphql_holders(self, keys: list[str], organization: int | None) -> "list[GraphQLConnection]":
+        """This process's GraphQL connections in exactly `organization`, not closing, holding any of `keys`."""
+        from bast.realtime.graphql_ws import GraphQLConnection
+
+        holders: set[BaseConnection] = set()
+        for key in keys:
+            holders |= self.hub.subscribers(key)
+        return [
+            connection
+            for connection in holders
+            if isinstance(connection, GraphQLConnection)
+            and connection.caller.organization_id == organization
+            and not connection.closing
+        ]
 
     async def _exists(self, model: "type[Model]", org: int | None, record_id: int) -> bool:
         """Whether the record `record_id` of `model` still exists, whoever may see it: read as the system in `org`
@@ -526,6 +552,11 @@ async def _per_group[T](
             "Realtime push on %s delivered to %d of %d receiver groups: the rest timed out or failed",
             where, delivered, len(tasks),
         )
+
+
+def _updated_key(deleted: str, record_id: int) -> str:
+    """The Hub key of the `updated(id)` subscribers of the record a `model/<plural>/deleted` message names."""
+    return f"gql/{deleted.removesuffix('/deleted')}/updated/{record_id}"
 
 
 def _send(connections: list[BaseConnection], channel: str, data: bytes) -> None:

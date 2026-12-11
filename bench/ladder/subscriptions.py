@@ -34,8 +34,9 @@ and the load average before and after. With `--out` and `--label` the report is 
   record; the pool keeps two updates of one record from waiting together, which the server folds into one).
   `deleted`: `DELETE /api/ticks/<id>`; `tickDeleted(id)` names one record and ends after it, and a socket may
   start 20 subscriptions at once and 5 a second after, so the deletes go in batches of `DELETE_BATCH`: create
-  the batch, every socket subscribes to each record of it, wait until the server holds them all, delete them
-  one at a time, wait for the subscribe allowance to refill. `json`: the `ping` action emits a declared JSON
+  the batch, every socket subscribes to each record of it (one record at a time, waiting until the server
+  holds them: each check reads the record, and thousands at once can outwait the 5 s bound on a check),
+  delete them one at a time, wait for the subscribe allowance to refill. `json`: the `ping` action emits a declared JSON
   event, subscribed with `ticksPinged`, its policy checked per receiver group.
 - **What each event costs.** After the commit the server publishes; for a record event it re-reads the record
   once for each receiver group (distinct caller: actor and organization) among the subscribers, through their
@@ -295,10 +296,13 @@ async def stats(http: Any) -> dict[str, int]:
     return answer.json()
 
 
-async def wait_ready(http: Any, expected: int, timeout: float = 120.0) -> None:
-    """Until the server holds at least `expected` subscriptions past their subscribe check."""
+async def wait_ready(http: Any, expected: int, timeout: float = 120.0, fanout: "_Fanout | None" = None) -> None:
+    """Until the server holds at least `expected` subscriptions past their subscribe check; the failure of one of
+    `fanout`'s receivers (a subscription refused, say) at once."""
     deadline = time.monotonic() + timeout
     while (await stats(http))["ready"] < expected:
+        if fanout is not None:
+            fanout.raise_failure()
         if time.monotonic() > deadline:
             raise TimeoutError(f"the server did not hold {expected} ready subscriptions within {timeout} s")
         await asyncio.sleep(0.05)
@@ -319,6 +323,12 @@ class _Fanout:
         self.done = asyncio.Event()
         self.next_n = 0
         self.receivers: list[asyncio.Task[None]] = []
+        self.failure: Exception | None = None
+        """The first error a receiver met (an `error` frame, a failed event): the run stops on it."""
+
+    def raise_failure(self) -> None:
+        if self.failure is not None:
+            raise RuntimeError(f"a subscriber failed: {self.failure}") from self.failure
 
     def decode(self, message: dict[str, Any]) -> int | None:
         """The `n` an incoming frame carries, or None for a frame that is not an event."""
@@ -349,7 +359,13 @@ class _Fanout:
             if message.get("type") == "ping":
                 await ws.send('{"type":"pong"}')
                 continue
-            n = self.decode(message)
+            try:
+                n = self.decode(message)
+            except Exception as exc:  # recorded, so the round or the wait stops now rather than at its timeout
+                if self.failure is None:
+                    self.failure = exc
+                self.done.set()
+                return
             if n is None:
                 continue
             warm.set()
@@ -368,6 +384,7 @@ class _Fanout:
         await self.subscribe()
         deadline = time.monotonic() + 120
         while not all(warm.is_set() for warm in self.warm):
+            self.raise_failure()
             if time.monotonic() > deadline:
                 raise TimeoutError("not every subscription received a warm-up event within 120 s")
             await self.publish(-1)
@@ -405,6 +422,7 @@ class _Fanout:
             await asyncio.wait_for(self.done.wait(), ROUND_TIMEOUT)
         except TimeoutError:
             complete = False
+        self.raise_failure()
         delivered = self.received
         self.round = set()
         ends = [self.last[n] for n in numbers if n in self.last]
@@ -497,14 +515,19 @@ class _GraphQLFanout(_Fanout):
             await ws.send(json.dumps({"id": "1", "type": "subscribe", "payload": {"query": self.query}}))
 
     async def subscribe_deleted(self, numbers: list[int]) -> None:
-        """`deleted`: create a tick for each number, and every socket subscribes to each."""
+        """`deleted`: create a tick for each number, and every socket subscribes to each, one record at a time
+        (each subscription's check reads the record, and the process takes a bounded number of checks at once:
+        all of a batch at once can outwait the 5 s bound on a check, and be refused `busy`)."""
         for n in numbers:
             tick = await self._create(n)
             self.record[n], self.number[tick] = tick, n
-        for ws in self.sockets:
-            for n in numbers:
+        held = (await stats(self.http))["ready"]
+        for n in numbers:
+            for ws in self.sockets:
                 await ws.send(json.dumps({"id": f"d{n}", "type": "subscribe",
                                           "payload": {"query": self.query, "variables": {"id": self.record[n]}}}))
+            held += self.alive
+            await wait_ready(self.http, held, fanout=self)
 
     async def publish(self, n: int) -> None:
         if self.event == "created":
@@ -629,7 +652,6 @@ async def _graphql_phase(
                 numbers = fanout.take(min(DELETE_BATCH, remaining))
                 remaining -= len(numbers)
                 await fanout.subscribe_deleted(numbers)
-                await wait_ready(fanout.http, fanout.alive * len(numbers))
                 rounds.append(await fanout.run_round(numbers, 1))
                 if remaining > 0:
                     await asyncio.sleep(SUBSCRIBE_REFILL)
@@ -638,7 +660,7 @@ async def _graphql_phase(
             await fanout.start()
             if refused_sockets:
                 await refused.start(fanout.query)
-                await wait_ready(fanout.http, fanout.alive + len(refused_sockets))
+                await wait_ready(fanout.http, fanout.alive + len(refused_sockets), fanout=fanout)
             closed = await fanout.run_round(publishes, 1)
             if open_loop:
                 steps: list[dict[str, Any]] = []
@@ -859,7 +881,7 @@ async def measure_slow(
     try:
         async with _footprint(pid) as footprint:
             await fanout.start()
-            await wait_ready(fanout.http, subscribers + slow)
+            await wait_ready(fanout.http, subscribers + slow, fanout=fanout)
             before = await stats(fanout.http)
             healthy_connections = before["connections"] - slow
             while published < max_publishes:

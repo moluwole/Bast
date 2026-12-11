@@ -570,7 +570,11 @@ class _GraphQLFanout(_Fanout):
         for n in numbers:
             tick = await self._create(n)
             self.record[n], self.number[tick] = tick, n
-        held = (await stats(self.http))["ready"]
+        deadline = time.monotonic() + 30
+        while (held := (await stats(self.http))["streams"]) and time.monotonic() < deadline:
+            await asyncio.sleep(0.05)  # the last batch's subscriptions end after their `complete`
+        if held:
+            raise RuntimeError(f"{held} subscriptions of the last batch still held after 30 s")
         for n in numbers:
             for ws in self.sockets:
                 await ws.send(json.dumps({"id": f"d{n}", "type": "subscribe",
@@ -1053,7 +1057,7 @@ async def measure_soak(
 
     async def resubscribe(index: int) -> None:
         ws, task = live[index]
-        if task.done():  # the server closed it (counted by its receiver): replace it rather than fail
+        if task.done():  # the server closed it: counted by its receiver (a failure of the soak), and replaced
             await remove(index)
             await add()
             return
@@ -1114,6 +1118,10 @@ async def measure_soak(
                         raise RuntimeError("a soak worker stopped early")
                 await asyncio.sleep(min(sample_every, max(seconds - (time.monotonic() - started), 0)))
             await sample(started)
+            for worker in workers:  # one that failed in the last interval as well
+                if worker.done():
+                    worker.result()
+                    raise RuntimeError("a soak worker stopped early")
         finally:
             stop.set()
             elapsed = time.monotonic() - started

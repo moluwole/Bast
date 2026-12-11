@@ -14,7 +14,7 @@ with `board`, the relation load.
   the GraphQL subscriptions of those connections (and how many have passed their subscribe check), its asyncio
   tasks, the connections it decided to close by close code (1013: too slow; 4408: idle), and its send queue
   and idle timeout. The close count wraps `BaseConnection.close_soon` (bench only): a connection decides once,
-  so it is counted once. The rung waits on it where it cannot tell from events (a refused socket receives
+  so it is counted once (server shutdown's 1001s included; the rung compares counts before and after). The rung waits on it where it cannot tell from events (a refused socket receives
   nothing) and samples it in the soak. It is a bench app: anyone may call it.
 
 With `auth`, subscribers can be signed-in users: the setup step creates `--callers` users, then `--refused` more,

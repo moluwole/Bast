@@ -390,8 +390,8 @@ class BaseConnection:
         """Resolve the caller again from the connection's headers: refused, the connection closes (4440 past
         the token's expiry, else 4441; 4442 when it may no longer act in the organization). An error that
         is no refusal (the database down) is logged and the connection kept: every call re-resolves anyway.
-        A caller whose roles changed has its subscriptions checked again; one it may no longer hold is
-        dropped (`unsubscribed` with no id)."""
+        A caller whose roles changed has its subscriptions checked again; one it may no longer hold, or whose
+        check fails with any error, is dropped (`unsubscribed` with no id)."""
         if self.closing:
             return
         try:
@@ -471,14 +471,20 @@ class Connection(BaseConnection):
     # --- re-checking the caller ---------------------------------------------------------------------
 
     async def _recheck_subscriptions(self) -> None:
+        """Each subscription refused as the new caller is dropped (`unsubscribed`, id null). One whose check
+        cannot run (the database down, a timeout, any other error) is dropped the same way and logged: it
+        fails closed, since `self.caller` is already the new caller and no later re-check would see a role
+        change to check it again. The client may subscribe again, and is checked then."""
         for channel in sorted(self.subscriptions):
             try:
                 await self._check_channel(channel)
-            except BastError:
-                self._unsubscribe(channel)
-                self.send(message("unsubscribed", id=None, channel=channel))
+                continue  # still allowed
+            except BastError:  # refused as the new caller
+                pass
             except Exception:
-                logger.exception("Re-checking a realtime subscription failed; it is kept")
+                logger.exception("Re-checking a realtime subscription failed; it is dropped")
+            self._unsubscribe(channel)
+            self.send(message("unsubscribed", id=None, channel=channel))
 
     async def _check_channel(self, channel: str) -> None:
         """Check `channel` for the connection's caller; again for the new one if a re-check replaced it

@@ -303,3 +303,47 @@ def test_access_token_expiry_reads_only_a_whole_number() -> None:
     assert access_token_expiry("garbage") is None
     assert access_token_expiry(jwt.encode({"exp": True}, "k", algorithm="HS256")) is None  # pyright: ignore[reportUnknownMemberType]
     assert access_token_expiry(jwt.encode({"exp": 1700000000}, "k", algorithm="HS256")) == 1700000000  # pyright: ignore[reportUnknownMemberType]
+
+
+def _database_down() -> Exception:
+    from sqlalchemy.exc import OperationalError
+
+    return OperationalError("SELECT 1", {}, ConnectionRefusedError("database down"))
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [_database_down, lambda: TimeoutError("pool timeout"), lambda: RuntimeError("unexpected")],
+    ids=["database-error", "timeout", "unexpected-error"],
+)
+async def test_a_demoted_member_whose_re_check_failed_gets_no_owner_only_event(
+    shop: ShopFactory, monkeypatch: pytest.MonkeyPatch, failure: Any
+) -> None:
+    from bast import policies
+
+    async with shop(realtime_recheck_interval=3600) as client:
+        owner = await client.users.create(org="Acme")
+        membership = await _membership(owner)
+        async with client.as_user(owner).websocket() as ws:
+            assert (await ws.subscribe("alerts"))["type"] == "subscribed"  # `alerts.read`: the owner role
+            (connection,) = _runtime(client).hub.connections()
+            original = policies.check
+            failures = [failure()]
+
+            async def once(*args: Any, **kwargs: Any) -> None:
+                if failures:
+                    raise failures.pop()
+                await original(*args, **kwargs)
+
+            monkeypatch.setattr(policies, "check", once)
+            async with context(actor=system("t"), org=None, label="t"):
+                membership.role = "member"
+                await membership.save()
+            await connection.recheck()  # roles changed; the subscription's check fails once
+            await connection.recheck()  # roles unchanged since: nothing would check it again
+            monkeypatch.setattr(policies, "check", original)
+            assert not failures and "owner" not in connection.caller.actor.roles
+            assert await ws.receive_json(timeout=3) == {"type": "unsubscribed", "id": None, "channel": "alerts"}
+            assert "alerts" not in connection.subscriptions
+            assert (await ws.call("announce", {"text": "owner-only secret"}))["type"] == "result"
+            await ws.no_message(wait=0.5)  # no `message` carrying the alert, before or after

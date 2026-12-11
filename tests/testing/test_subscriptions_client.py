@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 
 from bast import Settings
+from bast.realtime import CloseCode
 from bast.testing import TestClient
 from bast.testing.graphql_docs import subscription_document
 from bast.testing.websocket import GraphQLSocket, WebSocketClosed
@@ -122,7 +123,7 @@ async def test_graphql_socket_without_authenticating_leaves_init_to_the_test(sub
 async def test_a_second_connection_init_closes_the_socket(subscribing: TestClient) -> None:
     owner, _, _ = await team(subscribing)
     async with subscribing.as_user(owner).graphql_socket() as socket:
-        assert await socket.init({}) != {}
+        assert await socket.init({}) == CloseCode.TOO_MANY_CONNECTIONS == 4429
         with pytest.raises(WebSocketClosed):
             await socket.receive_json()
 
@@ -218,3 +219,23 @@ async def test_a_generated_document_runs(subscribing: TestClient) -> None:
     async with subscribing.as_user(buyer).subscribe(document, variables) as updated:
         await call(subscribing, buyer, "rename_order", order_id=order, item="coffee")
         assert (await updated.next())["data"]["orderUpdated"]["item"] == "coffee"
+
+
+async def test_sockets_opened_one_after_another_each_wait_for_their_own_subscription(subscribing: TestClient) -> None:
+    owner, buyer, other = await team(subscribing)
+    async with subscribing.as_user(buyer).graphql_socket() as first, subscribing.as_user(other).graphql_socket() as second:
+        assert first.subscriptions == {} and second.subscriptions == {}
+        mine = await first.subscribe(ORDERS)
+        order = await place(subscribing, buyer)  # caused at once: the check had passed
+        theirs = await second.subscribe(ORDERS)
+        own = await place(subscribing, other)
+        assert (await mine.next())["data"]["orderCreated"]["id"] == order
+        assert (await theirs.next())["data"]["orderCreated"]["id"] == own
+        assert mine.id.split("-")[0] != theirs.id.split("-")[0]
+
+
+async def test_the_package_exports_the_subscription_helpers() -> None:
+    import bast.testing
+
+    assert bast.testing.GraphQLSocket is GraphQLSocket
+    assert bast.testing.GraphQLSubscription.__name__ == "GraphQLSubscription"

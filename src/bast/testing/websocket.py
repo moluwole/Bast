@@ -10,8 +10,9 @@ disconnects the client (code 1000) and waits for the app to finish.
 """
 
 import asyncio
+import uuid
 from collections import deque
-from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Callable, Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from typing import Any, Final
 
@@ -395,7 +396,10 @@ class GraphQLSocket(TestWebSocket):
         self.subscriptions: dict[str, GraphQLSubscription] = {}
         self._reading = asyncio.Lock()
         self._ids = 0
-        self._settled: Callable[[str], bool] | None = None
+        self._token = uuid.uuid4().hex
+        """Names this socket's subscription ids (`<token>-<n>`), so the server's connection holding one is found."""
+        self.server_connections: Callable[[], Iterable[Any]] | None = None
+        """The server's live connections (set by `TestClient`): what `subscribe` waits on."""
 
     async def init(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any] | int:
         """Send `connection_init` with `payload` and wait for the answer: the `connection_ack` message (kept as
@@ -425,7 +429,7 @@ class GraphQLSocket(TestWebSocket):
         socket from `TestClient`), this waits until the server has checked the subscription, so an event caused
         right after is not missed; a refused one returns at once, with its `error` (or `next` and `complete`)."""
         self._ids += 1
-        id = f"sub{self._ids}"
+        id = f"{self._token}-{self._ids}"
         subscription = GraphQLSubscription(self, id)
         self.subscriptions[id] = subscription
         payload: dict[str, Any] = {"query": document}
@@ -434,15 +438,26 @@ class GraphQLSocket(TestWebSocket):
         if operation_name is not None:
             payload["operationName"] = operation_name
         await self.send_json({"id": id, "type": "subscribe", "payload": payload})
-        if self._settled is not None:
+        if self.server_connections is not None:
             loop = asyncio.get_running_loop()
             deadline = loop.time() + DEFAULT_TIMEOUT
-            while not self._settled(id) and not subscription._pending and loop.time() < deadline:  # pyright: ignore[reportPrivateUsage]
+            while not subscription._pending and not self._ready(id):  # pyright: ignore[reportPrivateUsage]
+                if loop.time() >= deadline:
+                    raise TimeoutError(f"The server did not check subscription {id} within {DEFAULT_TIMEOUT} s")
                 try:
                     await self._pump(0.005)
                 except TimeoutError:
                     pass
         return subscription
+
+    def _ready(self, id: str) -> bool:
+        """Whether the server's connection holding subscription `id` has checked it."""
+        assert self.server_connections is not None
+        for connection in self.server_connections():
+            stream = getattr(connection, "streams", {}).get(id)
+            if stream is not None:
+                return bool(stream.ready.is_set())
+        return False
 
     async def _pump(self, timeout: float) -> None:
         """Read one frame and give it to its subscription; TimeoutError when none comes within `timeout`."""

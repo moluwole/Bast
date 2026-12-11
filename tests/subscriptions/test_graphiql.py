@@ -3,7 +3,6 @@ subscription endpoint through the page's own URL. That a header-style `connectio
 sends, is acked is tests/subscriptions/test_protocol.py::test_connection_init_with_graphiql_headers_is_acked."""
 
 from bast.graphql import PATH
-from bast.testing import TestClient
 from tests.subscriptions.conftest import AppFactory
 
 
@@ -17,12 +16,19 @@ async def test_graphiql_is_served_and_derives_its_subscription_url_from_the_page
 
 async def test_graphiql_is_off_by_default(served: AppFactory) -> None:
     async with served() as client:
-        assert (await client.rest.get(PATH, headers={"Accept": "text/html"})).status_code in (404, 405)
+        assert (await client.rest.get(PATH, headers={"Accept": "text/html"})).status_code == 405
 
 
-async def test_the_subscription_url_matches_the_served_websocket_path(served: AppFactory) -> None:
-    from starlette.routing import WebSocketRoute
+async def test_the_websocket_the_page_derives_is_the_page_path(served: AppFactory) -> None:
+    """The page turns its own URL (`http://host/graphql`) into the ws one; opening that path as the page would
+    speaks the protocol."""
+    from bast.testing.websocket import connect_graphql
 
     async with served(graphql_ide=True) as client:
-        assert PATH in [route.path for route in client.app.routes if isinstance(route, WebSocketRoute)]
-        assert isinstance(client, TestClient)
+        page_url = str(client.rest.base_url).rstrip("/") + PATH
+        derived = "ws" + page_url.removeprefix("http")  # httpUrlToWebSocketUrl: http -> ws, https -> wss
+        assert derived.endswith(PATH)
+        async with connect_graphql(client.app, "/" + derived.split("/", 3)[3]) as socket:
+            assert socket.subprotocol == "graphql-transport-ws"
+            ack = await socket.init({})
+        assert isinstance(ack, dict) and ack["type"] == "connection_ack"

@@ -61,7 +61,6 @@ async def plain_auth_client(tmp_path: Path, settings: Settings, fresh_process: N
         yield c
 
 
-
 @pytest.fixture
 async def subscribing(tmp_path: Path, settings: Settings, fresh_process: None) -> AsyncIterator[TestClient]:
     """The subscription shop (tests/apps/subscriptionshop.py) with real users: something to subscribe to."""

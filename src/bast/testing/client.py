@@ -2,7 +2,7 @@
 
 import asyncio
 from collections.abc import AsyncGenerator, Mapping
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from itertools import count
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, Self
@@ -40,6 +40,7 @@ from bast.testing.doors import (
 )
 from bast.testing.lifespan import running
 from bast.testing.result import ALL_DOORS, Result, Via
+from bast.testing.websocket import WebSocketClosed
 
 if TYPE_CHECKING:
     import httpx
@@ -344,22 +345,12 @@ class TestClient:
         `LookupError` when the app has no `realtime` feature or no Subscription type."""
         self._require_subscriptions()
         from bast.graphql import PATH
-        from bast.realtime.graphql_ws import GraphQLConnection
         from bast.testing.websocket import connect_graphql
 
         runtime = self.app._hooks.realtime  # pyright: ignore[reportPrivateUsage]
-        before: set[Any] = set(runtime.live) if runtime is not None else set()
+        assert runtime is not None
         async with connect_graphql(self.app, PATH, headers=headers, client=client_address) as socket:
-
-            def settled(id: str) -> bool:
-                mine = [c for c in (runtime.live if runtime is not None else ()) if c not in before]
-                connections = [c for c in mine if isinstance(c, GraphQLConnection)]
-                if len(connections) != 1:
-                    return True  # not told apart from another socket's: do not wait on it
-                stream = connections[0].streams.get(id)
-                return stream is not None and stream.ready.is_set()
-
-            socket._settled = settled  # pyright: ignore[reportPrivateUsage]
+            socket.server_connections = lambda: tuple(runtime.live)
             if authenticate:
                 answer = await socket.init(await self._credential())
                 if not isinstance(answer, dict):
@@ -380,7 +371,8 @@ class TestClient:
         async with self.graphql_socket() as socket:
             subscription = await socket.subscribe(document, variables, operation_name=operation_name)
             yield subscription
-            await subscription.complete()
+            with suppress(WebSocketClosed):
+                await subscription.complete()
 
     async def websocket_token(self) -> str:
         """The access token this (`as_user`) view sends: what a realtime `auth` message carries."""

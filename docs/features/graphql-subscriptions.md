@@ -293,7 +293,8 @@ when it happens:
 | `subscribe` sent faster than the connection's pace (a burst of 20, then 5 a second, as on `/realtime`) | `error`, code `rate_limited` | as above; send it again later |
 | The subscribe check refuses: the policy says no (`forbidden`), the record is not visible (`not_found`) | `next` with `{"data": null, "errors": [...]}`, the body a refused query gets | `complete`; the id is free |
 | A re-check after the caller's roles changed refuses a running subscription | `error`, with `forbidden` or `not_found` | it has ended; the connection and the other subscriptions go on |
-| A re-check that cannot run: it takes longer than 5 seconds for that subscription (`busy`; the subscriptions are checked at the same time, each within that bound), or the database is unavailable or an unexpected error occurs (`internal_error`) | `error`, with `busy` or `internal_error` | as above: a subscription that could not be checked again is ended, never kept; subscribe again |
+| The subscribe check has not had a turn and finished within 5 seconds, waiting included (at most eight run at once in a process, across every connection of both doors) | `next` with `{"data": null, "errors": [...]}`, code `busy` (and a warning in the log) | `complete`; the id is free: subscribe again, after a backoff |
+| A re-check that cannot run: it takes longer than 5 seconds for that subscription, waiting for a turn included (`busy`; the subscriptions are checked at the same time, each within that bound), or the database is unavailable or an unexpected error occurs (`internal_error`) | `error`, with `busy` or `internal_error` | as above: a subscription that could not be checked again is ended, never kept; subscribe again |
 | An update shows that the record an `orderUpdated(id:)` or `orderDeleted(id:)` watches has left the subscriber's sight | `error`, code `not_found` | as above |
 | One event takes longer than 5 seconds to run for a subscription (its relation loads included; not a setting) | `error`, code `busy`, "An event took too long to run: subscribe again" (and a warning in the log) | as above |
 | A relation field in one event fails or passes `GRAPHQL_MAX_RELATION_LOADS` ("This event loads more than N relations") | `next` with the data, that field `null`, and its error | the subscription goes on |
@@ -472,11 +473,13 @@ event, in each process that has subscribers for it:
   in order; each re-reads at most eight groups at once, each within 5 seconds, all within 30. A busy model
   with many distinct subscribers therefore delivers on the order of (eight divided by the time of one re-read)
   groups a second in all, and publications past that wait, up to 10,000 (then are dropped).
-- **The database pool is shared with requests.** Group re-reads (and JSON policy checks), relation loads and
-  re-checks (of a connection's caller and of its subscriptions) can each hold up to eight database connections at once, so subscription work can hold
-  24 at a burst, against a default pool of 15 (`DATABASE_POOL_SIZE` 5 plus `DATABASE_MAX_OVERFLOW` 10). Size the
-  pool for your requests plus that, or a burst of events makes requests wait for a connection (up to
-  `DATABASE_POOL_TIMEOUT`).
+- **The database pool is shared with requests.** Group re-reads (and JSON policy checks), relation loads,
+  subscribe checks and subscription re-checks can each hold up to eight database connections at once in a
+  process, and credential re-checks up to four (turns of their own, so a revoked credential is noticed even
+  while subscription re-checks hold theirs), so subscription work can hold 36 at a burst, against a default
+  pool of 15 (`DATABASE_POOL_SIZE` 5 plus `DATABASE_MAX_OVERFLOW` 10). Size the pool for your requests plus
+  that, or a burst makes requests wait for a connection (up to `DATABASE_POOL_TIMEOUT`). A check or re-check
+  waits for its turn within its 5-second bound, so a stalled database cannot queue one past it.
 - **Then each subscription runs its selection** over the shared row, in memory: the cost that grows with the
   number of subscribers, and the one the event loop pays alongside request handling.
 - **Memory**: the benchmark records the server's peak memory per configuration, all at 200 subscribers: 257

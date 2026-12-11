@@ -107,14 +107,19 @@ re-check. Beyond those:
   multiply the cost: a busy model with many different subscribers means many reads, about eight in flight per
   process, and publications past what that sustains wait (up to 10,000, then are dropped). Subscriptions with
   the same document do not share their execution: each runs its selection over the group's shared row.
-- **Subscription work shares the database pool and the event loop with requests.** Re-reads, relation loads
-  and connection re-checks can each hold up to eight connections at once (24 in a burst, against a default
-  pool of 15): size `DATABASE_POOL_SIZE` and `DATABASE_MAX_OVERFLOW` for it. Peak server memory per
-  benchmark configuration is in [What it costs](features/graphql-subscriptions.md#what-it-costs).
-- **Subscribe checks are bounded per connection only, as on `/realtime`**: each connection's pace (20, then
-  5 a second) and `GRAPHQL_MAX_SUBSCRIPTIONS` limit them, but nothing bounds them across the process, so many
-  connections subscribing at once can hold that many database sessions. Re-checks (of a connection's caller
-  and then of each of its subscriptions) share one process-wide bound of eight.
+- **Subscription work shares the database pool and the event loop with requests.** Per process, re-reads,
+  relation loads, subscribe checks (both doors) and subscription re-checks can each hold up to eight
+  connections at once, and credential re-checks up to four: 36 in a burst, against a default pool of 15. Size
+  `DATABASE_POOL_SIZE` and `DATABASE_MAX_OVERFLOW` for it. Peak server memory per benchmark configuration is
+  in [What it costs](features/graphql-subscriptions.md#what-it-costs).
+- **Subscribe checks and re-checks wait their turn, within 5 seconds.** Beside each connection's pace (20,
+  then 5 a second) and `GRAPHQL_MAX_SUBSCRIPTIONS`, at most eight subscribe checks run at once across the
+  process; the others wait. A check that has not had its turn and finished within 5 seconds, waiting included,
+  is answered `busy` (subscribe again, after a backoff). A process therefore admits about eight subscribes
+  per check's latency (some 160 a second at 50 ms per check), shared by every caller and organization: one
+  slow kind of check lowers it for everyone, and a mass reconnect is spread over that rate. Credential
+  re-checks (expiry, revocation, removal) have turns of their own, so subscription re-checks stalled on the
+  database never delay noticing a revoked credential. None of these bounds is a setting.
 - **One event may run for 5 seconds per subscription**, not a setting; past it that subscription ends with
   `busy`.
 - **`<model>Deleted` needs `id`** and sends only the id, then completes. It is checked when it subscribes (and
@@ -128,8 +133,8 @@ re-check. Beyond those:
 - **A declared event with `model=` and `policy=` is checked against its declared policy only when subscribed
   to and at a re-check**; each of its events is read again through the model's `get` policy, not the declared
   one.
-- **A re-check that cannot run ends the subscription** (`busy` past 5 seconds, or `internal_error`). The `/realtime` door still
-  keeps a channel when a re-check fails with an unexpected error.
+- **A re-check that cannot run ends the subscription** (`busy` past 5 seconds, waiting for a turn included, or
+  `internal_error`). The `/realtime` door drops a channel whose re-check cannot run the same way.
 - **One root field per subscription**, as GraphQL requires, and no filter arguments beyond `id`.
 - **WebSocket and `graphql-transport-ws` only.** No server-sent events, no `subscriptions-transport-ws`. A
   browser offering only `graphql-ws` (the older protocol's name) fails at the handshake with `1006`, not

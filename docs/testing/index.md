@@ -28,8 +28,9 @@ pip install "bast[sqlite,testing]"
 ```
 
 The `testing` extra adds `httpx`, `pytest` and `pytest-asyncio`. `sqlite` is the driver of the default
-test database; add the extras your app uses too (`auth`, `jobs`, `mcp` and so on). From a checkout of
-Bast, which is how Bast 2 is installed until it is released: `pip install -e ".[sqlite,auth,testing]"`.
+test database; add the extras your app uses too (`auth`, `jobs`, `mcp` and so on). While Bast 2 is a pre-release, name
+the version: `pip install "bast[sqlite,testing]==2.0.0a1"`. From a checkout of Bast:
+`pip install -e ".[sqlite,auth,testing]"`.
 
 `import bast.testing` imports no optional package. Building a `TestClient` is what needs `httpx`.
 

@@ -1,19 +1,20 @@
 # Installation
 
-Bast 2 is `2.0.0.dev0` and is **not on PyPI yet**. You install it from a checkout of the repository.
-This page gets you to a working `panther` command, and lists what each extra installs.
+Bast 2 is `2.0.0a1`, an alpha published on PyPI as a **pre-release** of the `Bast` package. This page
+gets you to a working `panther` command, and lists what each extra installs.
 
-!!! warning "Do not run `pip install Bast`"
-    The `Bast` package on PyPI is the old 1.x line (the newest release there is 1.0.1). It is a different
-    framework with a different API, and none of this documentation applies to it. Until 2.0 is
-    released, install from the repository as shown below.
+!!! warning "`pip install Bast` on its own installs 1.x"
+    The `Bast` package on PyPI also holds the old 1.x line (the newest release there is 1.0.1). It is a
+    different framework with a different API, and none of this documentation applies to it. pip and uv
+    skip pre-releases unless asked, so until 2.0.0 is released, name the Bast 2 version you want, as
+    below.
 
 ## What you need
 
 | You need | Why |
 |---|---|
 | Python 3.12 or newer | Bast uses current typing features. `requires-python` is `>=3.12`, and older Pythons are refused (see [errors](#common-install-errors)) |
-| `git` | To get the code |
+| `git` (only to install from a checkout) | To get the code |
 | `curl` and `jq` (optional) | The tutorial calls the API with `curl` and picks values out of responses with `jq` |
 
 Check your Python:
@@ -33,9 +34,50 @@ Check your Python:
 If it prints a version below 3.12, install a newer Python first from
 [python.org](https://www.python.org/downloads/) or your system's package manager.
 
+## Install from PyPI
+
+Make a virtual environment, so that Bast's packages stay out of your system Python, and install Bast
+with the extras you need (here `sqlite` and `auth`, for the tutorial):
+
+=== "venv"
+
+    === "macOS / Linux"
+
+        ```sh
+        python3 -m venv .venv && . .venv/bin/activate
+        pip install "Bast[sqlite,auth]==2.0.0a1"
+        ```
+
+    === "Windows"
+
+        ```text
+        py -m venv .venv
+        .venv\Scripts\activate
+        pip install "Bast[sqlite,auth]==2.0.0a1"
+        ```
+
+=== "uv"
+
+    In a uv project (a folder with a `pyproject.toml`, which `uv init` or `panther new` makes):
+
+    ```sh
+    uv add "Bast[sqlite,auth]==2.0.0a1"
+    ```
+
+    Or in a plain virtual environment: `uv venv`, activate it, then `uv pip install "Bast[sqlite,auth]==2.0.0a1"`.
+
+[uv](https://docs.astral.sh/uv/) is an alternative to pip and venv. Use whichever you have.
+
+The version is pinned on purpose. While Bast 2 is a pre-release, any version may change the public API
+([API stability](../project/stability.md)), so move to the next one deliberately, with the
+[upgrade guide](../project/upgrading.md). `pip install --pre "Bast[sqlite,auth]"` also works and takes
+the newest pre-release, but `--pre` lets pip pick pre-releases of Bast's dependencies too. uv's
+equivalent is `--prerelease allow`.
+
 ## Install from a checkout
 
-Get the code and make a virtual environment, so that Bast's packages stay out of your system Python.
+To work on Bast itself, or to run the newest code on `main` before it is released, install from a
+checkout of the repository instead. Get the code and make a virtual environment, so that Bast's packages stay out of your system Python.
 
 === "venv"
 
@@ -82,17 +124,18 @@ Get the code and make a virtual environment, so that Bast's packages stay out of
 [uv](https://docs.astral.sh/uv/) is an alternative to pip and venv. Use whichever you have.
 
 `-e` means editable: the installed `bast` is the code in your checkout, so a `git pull` updates it.
-Until 2.0 is released its code lives on the integration branch: if the default branch does not
-have it yet, check that branch out after cloning.
 
 !!! note "How these steps were checked"
-    The macOS/Linux steps with `venv` and `uv` were run on macOS. The Windows tabs show the
+    The checkout steps with `venv` and `uv` were run on macOS. The PyPI steps were run against the
+    2.0.0a1 wheel the release workflow builds, installed from the file; every release also installs its
+    own wheel in a clean environment and runs `panther` before it is uploaded. The Windows tabs show the
     standard commands for Windows; they were not run on Windows.
 
 ## Choose extras
 
 Bast's base install is only the **kernel**. Each feature brings its own packages as an *extra*, so
-you install what you use. An extra goes in the brackets, separated by commas: `".[sqlite,auth,jobs]"`.
+you install what you use. An extra goes in the brackets, separated by commas: `"Bast[sqlite,auth,jobs]==2.0.0a1"`
+from PyPI, or `".[sqlite,auth,jobs]"` from a checkout.
 These are the extras `pyproject.toml` defines:
 
 | Extra | Adds | Use it for |
@@ -108,9 +151,15 @@ These are the extras `pyproject.toml` defines:
 | `mailgun` | httpx | The Mailgun mail transport |
 | `resend` | httpx | The Resend mail transport |
 | `ses` | httpx and aiobotocore | The Amazon SES mail transport |
-| `s3` | aiobotocore | The S3 storage disk (S3, Spaces, R2, MinIO) |
+| `storage` | python-multipart | Actions that take an `Upload` from a multipart request body |
+| `s3` | `storage` and aiobotocore | The S3 storage disk (S3, Spaces, R2, MinIO) |
 | `otel` | opentelemetry-api | The `observability` feature. Your app picks the SDK and exporter |
-| `all` | `postgres`, `sqlite`, `mysql`, `auth`, `jobs`, `mailgun`, `resend`, `ses`, `s3`, `otel` | Everything a deployment might need (not `mssql` or `oracle`) |
+| `mcp` | mcp (the official MCP SDK) | The `mcp` feature: the MCP tool door for AI clients |
+| `cache` | redis | The `cache` feature with Redis (the default store) |
+| `rate-limits` | redis | The `rate_limits` feature with Redis (the default store) |
+| `realtime` | redis | The `realtime` feature with Redis (the default broker), across processes |
+| `views` | Jinja2 | The `views` feature: server-rendered pages, templates and cookie sign-in |
+| `all` | `postgres`, `sqlite`, `mysql`, `auth`, `jobs`, `rate-limits`, `realtime`, `cache`, `mailgun`, `resend`, `ses`, `storage`, `s3`, `otel`, `mcp`, `views` | Everything a deployment might need (not `mssql` or `oracle`) |
 | `testing` | httpx, pytest and pytest-asyncio | `bast.testing`: the test client, fakes and pytest plugin. See [Testing](../testing/index.md) |
 | `bench` | FastAPI, Celery, psycopg2 | The benchmark apps, for contributors |
 | `docs` | Zensical, mkdocstrings, sybil | Building this documentation site |
@@ -167,6 +216,16 @@ it. [Panther CLI](../cli/index.md) lists every command.
     Install Python 3.12 or newer and make the virtual environment again with it. (Only the 3.9 message was
     captured. Python 3.10 and 3.11 are refused the same way, with their own version in the text.)
 
+`ERROR: No matching distribution found for Bast==2.0.0a1`
+:   pip found no Bast 2 it may install. Usually your Python is older than 3.12: pip leaves out a release
+    whose `requires-python` your Python does not meet, so it lists only 1.x versions. Check
+    `python --version`. Otherwise check the version you typed against the
+    [releases page](../project/releases.md).
+
+`pip show Bast` says 1.0.1, or `panther --help` lists commands this page does not
+:   You installed the 1.x series: `pip install Bast` without a version or `--pre` does that until 2.0.0.
+    Run `pip uninstall Bast`, then install with the version, as above.
+
 `panther: command not found`
 :   The virtual environment is not active in this terminal, so the shell cannot find the command. Run
     the activation line again (`. .venv/bin/activate`, or `.venv\Scripts\activate` on Windows). You
@@ -179,8 +238,9 @@ it. [Panther CLI](../cli/index.md) lists every command.
 
 `'database' needs: pip install 'Bast[sqlite]' (DATABASE_URL uses aiosqlite)`
 :   Start-up error from `panther run`: a feature is on whose extra is not installed. Each feature names
-    the extra it needs (`'auth' needs: pip install 'Bast[auth]'`). Install it with the checkout form,
-    for example `pip install -e ".[sqlite,auth]"`. Start-up errors are listed in
+    the extra it needs (`'auth' needs: pip install 'Bast[auth]'`). Install it with the version you
+    have, for example `pip install "Bast[sqlite,auth]==2.0.0a1"`, or `pip install -e ".[sqlite,auth]"` in
+    a checkout. Start-up errors are listed in
     [Configuration](../configuration.md#start-up-errors).
 
 `ModuleNotFoundError: No module named 'bast'`

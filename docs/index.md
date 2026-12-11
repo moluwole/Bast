@@ -14,11 +14,12 @@ Bast is an async Python framework for building APIs. You write your **models**, 
 same validation, authorization, organization scoping, transaction, audit and events, whichever
 door a request comes through.
 
-!!! info "Status: `2.0.0.dev0`, in development"
-    Bast 2 is a rewrite and is not on PyPI yet; you install it from a git checkout. Anything may
-    change before 2.0.0. The `Bast` package on PyPI is the old 1.x series, a different framework
-    (see [Upgrading from 1.x](project/upgrading.md)). Bast 2 needs **Python 3.12 or newer**; CI
-    tests 3.12 and 3.13.
+!!! info "Status: `2.0.0a1`, an alpha"
+    Bast 2 is a rewrite, on PyPI as a pre-release: install it by version,
+    `pip install "Bast[sqlite,auth]==2.0.0a1"` ([Installation](get-started/installation.md)). Its API may
+    change before 2.0.0 ([API stability](project/stability.md)). A plain `pip install Bast` still gets
+    the old 1.x series, a different framework (see [Upgrading from 1.x](project/upgrading.md)). Bast 2
+    needs **Python 3.12 or newer**; CI tests 3.12 and 3.13.
 
 ## A first look
 

@@ -4,6 +4,7 @@ the `realtime` feature when the app is."""
 
 import asyncio
 import logging
+from dataclasses import dataclass
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from typing import TYPE_CHECKING, Any, Final, cast
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext
@@ -106,9 +107,10 @@ class Realtime:
         `event_timeout` covers the wait for it as well as the check."""
         self.live: set[BaseConnection] = set()
         """Every connection being served, authenticated or not."""
-        self.changing: dict[BaseConnection, asyncio.Task[None]] = {}
-        """Connections re-checking because a broker message said their credential or membership changed, and that
-        re-check (`_recheck`), until it ends: a publication waits for it before it reaches them (`_settled`)."""
+        self.changing: dict[BaseConnection, _Change] = {}
+        """Connections re-checking because a broker message said their credential or membership changed (`_recheck`):
+        a publication waits for that re-check, within its bound, before it reaches them (`_settled`). Kept after it
+        ended with an error (the caller unresolved) until a later re-check resolves it."""
         self._pending: dict[str, int] = {}
         """Connections not yet authenticated, per client address bucket (`address_bucket`)."""
         self._pending_total = 0
@@ -430,35 +432,63 @@ class Realtime:
             if organization is None or connection.caller.organization_id == organization:
                 connection.recheck_soon(force=True)
                 task = connection.rechecking  # the one just started, or the one running, which runs again
-                if task is not None:
-                    self.changing[connection] = task
+                if task is None:
+                    continue
+                known = self.changing.get(connection)
+                # A fresh bound for this change; one done-callback per task.
+                self.changing[connection] = _Change(task, asyncio.get_running_loop().time() + self.event_timeout)
+                if known is None or known.task is not task:
                     task.add_done_callback(lambda _, connection=connection, task=task: self._changed(connection, task))
 
-    def _changed(self, connection: BaseConnection, task: "asyncio.Task[None]") -> None:
-        if self.changing.get(connection) is task:
+    def _changed(self, connection: BaseConnection, task: "asyncio.Task[None] | None") -> None:
+        """`task`, `connection`'s re-check after a change, ended: forget the change, unless it ended with the
+        caller unresolved (an error that is no refusal): then the connection gets no publication until a later
+        re-check resolves it (`_settled` asks again)."""
+        change = self.changing.get(connection)
+        if change is None or change.task is not task:
+            return
+        if connection.unresolved and not connection.closing:
+            change.task = None
+        else:
             del self.changing[connection]
 
     async def _settled[C: BaseConnection](self, receivers: list[C]) -> list[C]:
-        """`receivers` once the re-checks a credential or membership change started for any of them have ended
-        (`changing`; at most `event_timeout`), minus those that closed meanwhile or are still re-checking. A
-        commit's re-checks reach the broker before its data (`bast.realtime.channels`), so its data is never read
-        as a caller the same commit revoked: the caller is the re-checked one, or the connection is gone. One
-        still re-checking past the bound misses this publication (fails closed). Nothing to wait for (no change
+        """`receivers`, minus those a credential or membership change makes wait (`changing`): the publication
+        waits for their re-checks to end, each until its own bound (`event_timeout` from the change, so a stalled
+        re-check holds the worker up once, not once per publication). Then those that closed meanwhile, are still
+        re-checking past their bound, or ended with the caller unresolved are left out of this publication: they
+        fail closed. A commit's re-checks reach the broker before its data (`bast.realtime.channels`), so its data
+        is never read as a caller the same commit revoked. The list is filtered, not collected again: the send
+        steps check each connection's subscriptions and caller as they are then. Nothing to wait for (no change
         under way in this process, the common case): `receivers`, as they are."""
         if not self.changing:
             return receivers
-        pending = {task for connection in receivers if (task := self.changing.get(connection)) is not None}
-        if not pending:
+        changes = [(connection, change) for connection in receivers if (change := self.changing.get(connection))]
+        if not changes:
             return receivers
-        _, late = await asyncio.wait(pending, timeout=self.event_timeout)
+        loop = asyncio.get_running_loop()
+        for connection, change in changes:
+            if change.task is not None and change.task.done():  # its done-callback has not run yet
+                self._changed(connection, change.task)
+            elif change.task is None and not connection.unresolved:  # resolved by a later re-check since
+                self.changing.pop(connection, None)
+        pending = {change.task for _, change in changes if change.task is not None and not change.task.done()}
+        deadline = max((change.deadline for _, change in changes if change.task in pending), default=loop.time())
+        if pending and deadline > loop.time():
+            await asyncio.wait(pending, timeout=deadline - loop.time())
+        late = 0
+        for connection, change in changes:
+            if change.task is not None and change.task.done():
+                self._changed(connection, change.task)
+            elif change.task is not None and not change.reported:
+                change.reported = True
+                late += 1
         if late:
             logger.warning(
-                "Realtime: %d re-checks of a changed credential ran past %ss; their connections miss a publication",
-                len(late), self.event_timeout,
+                "Realtime: %d re-checks of a changed credential ran past %ss; their connections get no publication "
+                "until they end", late, self.event_timeout,
             )
-        return [
-            connection for connection in receivers if not connection.closing and connection not in self.changing
-        ]
+        return [connection for connection in receivers if not connection.closing and connection not in self.changing]
 
     async def _read_as(self, spec: ActionSpec, actor: Actor, org: int | None, record_id: int) -> bytes | None:
         """The record rendered as `actor` in `org` would get it from the `get` action; None when they cannot."""
@@ -635,6 +665,17 @@ async def _per_group[T](
             "Realtime push on %s delivered to %d of %d receiver groups: the rest timed out or failed",
             where, delivered, len(tasks),
         )
+
+
+@dataclass(slots=True)
+class _Change:
+    """A connection's re-check after a credential or membership change (`Realtime.changing`): the task (None once
+    it ended with the caller unresolved), when publications stop waiting for it, and whether running past that
+    was logged."""
+
+    task: "asyncio.Task[None] | None"
+    deadline: float
+    reported: bool = False
 
 
 def _size(published: dict[str, Any]) -> int:

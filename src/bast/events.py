@@ -286,7 +286,9 @@ def register_builtin(name: str, handler: Handler, *, first: bool = False) -> Non
 
     `first`: it runs for each `name` event of a dispatch before any other handler of that dispatch runs (in
     event order among themselves), and not again with the rest. The realtime re-checks use it, so the broker
-    gets a commit's re-checks before its data, whatever order the commit emitted them in."""
+    gets a commit's re-checks before its data, whatever order the commit emitted them in. The order holds within
+    one `dispatch` (one commit's events, or one chunk's in a job's `chunks` loop); separate dispatches run one
+    after another anyway."""
     if not inspect.iscoroutinefunction(handler):
         raise ConfigurationError(f"Event handler for {name!r} must be an async function")
     if first:

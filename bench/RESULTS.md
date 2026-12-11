@@ -334,50 +334,65 @@ back to back at a load of 7 to 11:
 - **The events differ in what the publish does, so this is not a ranking of events.** `created` and
   `updated` ranges do not overlap (a `PATCH` loads its record before the save; the pool keeps two updates
   of a record apart). `json` publishes from an action without an INSERT and with no re-read (one policy check
-  per group): its range overlaps `created`'s. `deleted` is not like-for-like: each record is its own
+  per group): it was higher than `created` in every run (by 15% at the median), but its publish does less, so
+  that is the path, not the event. `deleted` is not like-for-like: each record is its own
   subscription per socket, subscribed before its delete (200 subscribe checks a record, the cost of this row;
   the server CPU of the run is 29 s against 1.2 s for `created`), and the event carries only the id. No
   subscription was refused `busy` in these runs (`subscribe_retries` 0); the rung subscribes again after the
   `retryAfter` if one is.
 - **Burst at the default send queue** (`created`, open loop, 1 000 publishes a step, 1, 2, 4, ... in flight,
-  commit `27d74626`, load 4 to 7): the delivered rate rose to 27,520 events/s at 8 in flight (median; p50
-  194 ms), and at 16 in flight in every run the server closed the subscribers 1013 (593 of the 600 sockets of
-  the three runs, counted by the server per connection): the load client, one process reading 200 sockets,
-  fell more than 256 frames behind (about 2 s of events at that rate). That is the send queue doing its job:
-  a client that far behind is closed rather than waited for, so past the ceiling a burst at the default ends
-  the subscriptions of whoever reads slowest. The 4096-frame `flat_open_loop` line (another day, another load)
-  also peaked at 8 in flight; whether it closed anyone past that was not recorded then.
+  stopping at the first step in which the server closes a subscriber; commit `fbd0e3e6`, load 5 to 6): the
+  rate was flat from 2 in flight on (26,317 events/s at 4, p50 49 ms, the median of the runs' best intact
+  steps), and two runs stopped there. The third went on, rose to 28,562 events/s at 8 in flight (p50 231 ms),
+  and at 16 in flight the server closed all 200 subscribers 1013 (counted by the server per connection). The
+  run before this one (at commit `27d74626`, stored in `22d0b311`; its sweep did not stop at a closing step) went to 16 in all three
+  runs and lost 193, 200 and 200 there. So at the default send queue a burst of 16 publishes in flight to 200
+  subscribers ends their subscriptions. Why is not measured: the load client is one process reading 200
+  sockets, and these numbers cannot tell a client that fell behind from a server that could not write fast
+  enough; splitting the client over processes, or the server reporting its queue depths, would.
 
-**The busy bound** (100 sockets over 10 callers, 2 cycles x 3 runs, commit `27d74626`, load 4 to 5): all 600
+**The busy bound** (100 sockets over 10 callers, 2 cycles x 3 runs, commit `fbd0e3e6`, load 4 to 6): all 600
 subscriptions whose event ran past 5 s (a relation whose `get` policy takes 6 s) ended `error`, code `busy`,
-at 5.01 s (p50; the slowest 5.03 s), and no socket closed. During each stall 10 healthy sockets subscribed to
-the ordinary board received a tick in 9 to 12 ms, and a REST request answered in 3 to 9 ms. After the run the
-server held nothing over its start (one task); that took 6.5 to 6.9 s, because the 6 s policy checks of the
-last stall run to their end after the subscriptions they served have been refused. Limits: the stall is an
-`asyncio.sleep` in a policy, which does not hold a database connection or the CPU; a stall that does (a slow
-query) is not measured here.
+at 5.01 s (p50; the slowest 5.02 s), and no socket closed. During each stall 10 healthy sockets subscribed to
+the ordinary board received a tick in 9 to 10 ms, and a REST request answered in 3 to 7 ms. After the run the
+server held nothing over its start (one task, 5 descriptors); that took 6.5 s, because the 6 s policy checks
+of the last stall run to their end after the subscriptions they served have been refused. Limits: the stall is
+an `asyncio.sleep` in a policy, which holds neither a database connection nor the CPU; a stall that does (a
+slow query) is not measured here.
 
 **Slow consumers** (10 sockets with a 4 KiB receive buffer that never read, beside 100 that do; 20,000
 creates at 8 in flight per arm; each run pairs a control arm without the slow sockets on a server of its own,
-in alternating order; commit `27d74626`, load 4 to 7): the server decided to close all 30 slow sockets with
-1013 (counted per connection, by code; none for idling, the idle timeout being raised for every mode) within
+in alternating order; commit `fbd0e3e6`, load 4 to 7): the server decided to close all 30 slow sockets with
+1013 (counted per connection, by code; none for idling, the idle timeout being raised for every mode) by
 6,100 creates in every run (read once per 100 creates, so exact to 100). The slow clients, reading at last,
 found no close frame: the server gave up writing it to a client that does not read. The 100 healthy
-subscribers lost nothing (no close, no incomplete round), and the slow sockets cost them little: p50 70.2,
-70.3 and 70.9 ms against 69.0, 67.7 and 67.5 ms in the control arms, 19,647 to 19,980 events/s against 19,957
-to 20,479, and 64.8 µs of server CPU per delivered event against 63.9.
+subscribers lost nothing (no close, no incomplete round). Over the 6,100 creates the slow sockets were open
+for, compared with the same creates of the control arm, run by run:
+
+| Run (order) | Healthy events/s, slow / control | Median of the p50s, slow / control | Server CPU per event, slow / control |
+|---|---|---|---|
+| 1 (slow first) | 19,798 / 21,975 | 94.8 / 76.9 ms | 65.2 / 62.3 µs |
+| 2 (control first) | 19,476 / 19,825 | 99.4 / 76.1 ms | 66.1 / 62.7 µs |
+| 3 (slow first) | 19,888 / 20,137 | 112.7 / 79.4 ms | 65.9 / 63.2 µs |
+
+While they were open the slow sockets made the healthy subscribers' p50 23 to 42% higher, with about 5% more
+server CPU per event and a rate 1 to 10% lower; over all 20,000 creates, 70% of them after the slow sockets
+were gone, the differences shrink (p50 79 to 89 against 72 to 80 ms, 63.9 against 62.7 µs).
 
 **Soak, 600 s** (100 sockets over 10 callers; each second 5 replaced, every other one by dropping the TCP
-connection without a close frame, 5 resubscribed on their socket, and one client that subscribes and drops at
-once; 20 creates a second; commit `7ed27b26`, load 6 to 7): 3,100 sockets opened and closed (1,800 aborted),
-3,000 resubscribes, 600 clients gone mid-subscribe, 12,000 creates and 1.2 million events delivered, with no
-error and no unexpected close. At most 100 subscriptions and 1 Hub key held at once; asyncio tasks 903 to 905
-and file descriptors 121 to 126 over the samples. After the last socket closed the server held no connection,
-subscription or Hub key, 1 task and 6 descriptors over its counts before the first socket. Resident memory:
-150 MiB before the first socket, 174 at the first sample, 116 at the last, 124 after the last close; fitted
-from the first minute on (55 samples, one each 10 s), -1.46 MiB a minute, standard error 0.60, upper end of
-the 95% interval -0.28: no growth seen over ten minutes, which does not rule out a leak slower than the run
-can see.
+connection without a close frame, 5 resubscribed on their socket, and one client that sends a subscribe and
+drops at once; 20 creates a second; commit `fbd0e3e6`, load 4 to 6): 3,100 sockets opened and closed (1,800
+aborted), 3,000 resubscribes, 600 clients dropped as they subscribed (attempts: the frame may not reach the
+server), 12,000 creates and 1.2 million events delivered, with no error and no unexpected close. At most 100
+subscriptions and 1 Hub key held at once; asyncio tasks 892 to 914 and file descriptors 121 to 127 over the
+samples, with no drift. After the last socket closed the server held no connection, subscription or Hub key,
+1 task and 6 descriptors over its counts before the first socket. Resident memory: 149.8 MiB before the first
+socket, 173.5 at the first sample, between 123 and 150 for the rest of the run (mostly 143 to 148), 147.4 at
+the last, 147.9 after the last close. A line fitted from 5 minutes on (31 samples, one each 10 s) rises 1.69
+MiB a minute (standard error 0.44; upper end of the 95% interval, Student's t, 2.57), but it is drawn by dips
+to 130 to 137 MiB between 300 and 450 s, while the highs moved from 145 to 148; the run before this one
+(at commit `7ed27b26`, stored in `22d0b311`, fitted from 1 minute) fell 1.46 MiB a minute. Ten minutes do not settle a slow growth
+either way: what they show is memory after the run no higher than before it, and every count flat.
 
 **Commit publishes with a subscriber** (`bench/ladder/commit_publishes.py`, in process, memory broker, 5
 repeats, `results-commit-publishes.json` keys `paths/memory` and `paths-subscriber/memory`, run back to back
@@ -393,8 +408,9 @@ at load 7 to 8, commit `7ed27b26`). The subscriber shares the process and its lo
 Each commit is one broker message. Past the cap the subscriber received its 1,000 events and no more. The
 commit itself barely changes with a subscriber present; delivering to it costs about 0.5 ms of CPU an event
 in this one process (the re-read as its receiver group, the query, the frame), which doubled the CPU of a
-one-save commit taken with its delivery (604 to 1,182 µs). Peak resident memory of the process: 99.3 MiB
-without, 110.2 MiB with.
+one-save commit taken with its delivery (604 to 1,182 µs). Peak resident memory of the process was 99.3 MiB without
+and 110.2 MiB with, one process each; the review's reruns of the same configuration with a subscriber gave 98.8 to
+109.4 MiB, so this shows no memory cost of the subscriber either way.
 
 ## Rung 7: a signed-in page
 

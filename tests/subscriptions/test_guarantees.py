@@ -258,3 +258,32 @@ async def test_a_re_check_after_the_connection_stopped_does_nothing(
             assert checked == []
             assert not connection._contexts  # pyright: ignore[reportPrivateUsage]
 
+
+
+async def test_a_watched_record_the_get_policy_refuses_is_forbidden(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bast import policies
+
+    owner, buyer, _ = await team(client)
+    order = await place(client, buyer, "hidden")
+    original = policies._policies["orders.get"]  # pyright: ignore[reportPrivateUsage]
+
+    def unless_hidden(actor: Any, record: Any) -> bool:
+        return record is not None and record.item != "hidden" and original(actor, record)
+
+    # In the buyer's list scope (their own order), but the `get` policy refuses it.
+    monkeypatch.setitem(policies._policies, "orders.get", unless_hidden)  # pyright: ignore[reportPrivateUsage]
+    query = await client.as_user(buyer).graphql("query($id: Int!) { order(id: $id) { id } }", {"id": order})
+    assert query["errors"][0]["extensions"]["code"] == "forbidden"
+    async with graphql(client, buyer) as socket:
+        for document in (
+            "subscription($id: Int) { orderUpdated(id: $id) { id } }",
+            "subscription($id: Int!) { orderDeleted(id: $id) }",
+        ):
+            id = await socket.subscribe(document, id=order)
+            refused = await socket.frame()
+            assert refused["type"] == "next" and refused["id"] == id and refused["payload"]["data"] is None
+            assert [error["extensions"]["code"] for error in refused["payload"]["errors"]] == ["forbidden"]
+            assert await socket.frame() == {"id": id, "type": "complete"}
+        assert not socket.connection.streams

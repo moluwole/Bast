@@ -317,7 +317,7 @@ With `realtime` on, a model that sets `Meta.subscriptions`, or an event declared
 - **The same limits.** `REALTIME_MAX_CONNECTIONS_PER_USER` counts `/realtime` and `/graphql` connections
   together. `REALTIME_AUTH_TIMEOUT`, `REALTIME_IDLE_TIMEOUT`, `REALTIME_MAX_MESSAGE_BYTES`, `REALTIME_SEND_QUEUE`
   and the subscribe pace apply as here. `GRAPHQL_MAX_SUBSCRIPTIONS` (20) takes the place of
-  `REALTIME_MAX_SUBSCRIPTIONS`.
+  `REALTIME_MAX_SUBSCRIPTIONS`, and `GRAPHQL_MAX_SUBSCRIPTION_DOCUMENT_BYTES` (8 KiB) bounds a subscribe's document.
 - **The same close codes**, plus the protocol's own: `4406` (no `graphql-transport-ws` subprotocol), `4409`
   (a subscription id already running) and `4429` also for a second `connection_init`.
 - **The same delivery.** Through the same broker, after the commit, re-read as each receiver, with no replay.
@@ -463,8 +463,9 @@ The path is fixed at `/realtime`. The door also reads `APP_URL` and `CORS_ALLOWE
 check), `TRUSTED_PROXIES` (anonymous connection counting), `REDIS_URL`, and, with `organizations` on,
 `ORGANIZATION_HEADER`.
 
-GraphQL subscriptions read these settings too, and one of their own, `GRAPHQL_MAX_SUBSCRIPTIONS` (20, the
-subscriptions one `/graphql` connection may hold). `REALTIME_MAX_SUBSCRIPTIONS` counts `/realtime` channels only.
+GraphQL subscriptions read these settings too, and two of their own, `GRAPHQL_MAX_SUBSCRIPTIONS` (20, the
+subscriptions one `/graphql` connection may hold) and `GRAPHQL_MAX_SUBSCRIPTION_DOCUMENT_BYTES` (8192, the largest
+document one `subscribe` may carry). `REALTIME_MAX_SUBSCRIPTIONS` counts `/realtime` channels only.
 
 ## Testing
 

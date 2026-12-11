@@ -152,6 +152,7 @@ a request, each taking one of the request's `GRAPHQL_MAX_CONNECTIONS` turns (see
 | Relation loads per request | `GRAPHQL_MAX_RELATION_LOADS` | 2000 | Further relation fields resolve to `null`, with a `bad_request` error |
 | Database connections held at once | `GRAPHQL_MAX_CONNECTIONS` | 1 | Nothing is refused: root fields and relation loads wait their turn inside the request |
 | Subscriptions per WebSocket connection | `GRAPHQL_MAX_SUBSCRIPTIONS` | 20 | The `subscribe` is answered `error`, `bad_request` |
+| Document size of a WebSocket `subscribe` (UTF-8 bytes) | `GRAPHQL_MAX_SUBSCRIPTION_DOCUMENT_BYTES` | 8192 | The `subscribe` is answered `error`, `bad_request`, before parsing or validation |
 
 The limits bound the shape of a query. They are not a cost model: a query within them can still ask
 for 2000 relation loads. `GRAPHQL_MAX_RELATION_LOADS` counts relation fields resolved, not queries run,

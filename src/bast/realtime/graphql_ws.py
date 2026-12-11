@@ -12,9 +12,11 @@ same send queue, limits, authentication, actor count, expiry and re-checks as /r
    frame before `connection_ack`), and is audited as on /realtime. Accepted: `connection_ack` with payload
    `{"actor": {"type", "id"}, "organization": n}`. A second `connection_init`: 4429.
 3. Then `subscribe`, `complete`, `ping` and `pong`; anything else, or a malformed message, closes 4400.
-   `subscribe` with the id of a subscription still running closes 4409; over `GRAPHQL_MAX_SUBSCRIPTIONS`, or
-   faster than the realtime door's subscribe token bucket allows, it is answered `error` (code `bad_request` /
-   `rate_limited`). Each subscription is a task iterating `schema.subscribe(...)`
+   `subscribe` with the id of a subscription still running closes 4409; faster than the realtime door's subscribe
+   token bucket allows, with a document (`query`) over `GRAPHQL_MAX_SUBSCRIPTION_DOCUMENT_BYTES` UTF-8 bytes, or
+   over `GRAPHQL_MAX_SUBSCRIPTIONS`, it is answered `error` (code `rate_limited` / `bad_request`); an oversized
+   document is refused before it is parsed or validated (graphql-core's validation runs on the event loop, its
+   time growing with the document), and still spends a subscribe token. Each subscription is a task iterating `schema.subscribe(...)`
    (`bast._graphql_subscriptions`): a document the schema refuses (syntax, validation, depth, not a
    subscription) is answered `error` with its errors; a subscribe check that refuses comes back as one result,
    answered `next` (data null and the error) then `complete`; otherwise every result is a `next`. Once its
@@ -281,6 +283,10 @@ class GraphQLConnection(BaseConnection):
             self._refuse(CloseCode.DUPLICATE_ID, "bad_request", f"Subscriber for {id} already exists")
         if not self._take_subscribe_token():
             self.send(_refusal(id, "rate_limited", "Too many subscribe messages: slow down"))
+            return
+        cap = self._settings.graphql_max_subscription_document_bytes
+        if len(request.query.encode()) > cap:  # before it is parsed and validated
+            self.send(_refusal(id, "bad_request", f"A subscription document may be at most {cap} bytes"))
             return
         limit = self._settings.graphql_max_subscriptions
         if len(self.streams) >= limit:

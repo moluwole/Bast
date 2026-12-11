@@ -231,6 +231,7 @@ On by default. See [Refuse cross-site requests (CSRF)](how-to/csrf.md).
 | `GRAPHQL_MAX_RELATION_LOADS` | `2000` | Most relation fields one GraphQL request may resolve (batching does not change the count) |
 | `GRAPHQL_MAX_CONNECTIONS` | `1` | Most database connections one GraphQL request holds at once; root fields and relation loads past it wait their turn. At most `DATABASE_POOL_SIZE` + `DATABASE_MAX_OVERFLOW`; keep it below, or one request can hold every connection |
 | `GRAPHQL_MAX_SUBSCRIPTIONS` | `20` | Most GraphQL subscriptions one WebSocket connection to `/graphql` may have running at once (with `realtime`; see [GraphQL subscriptions](features/graphql-subscriptions.md)). Past the first 20, subscribes are paced at 5 a second. Subscription delivery shares the database pool with requests: see [What it costs](features/graphql-subscriptions.md#what-it-costs) |
+| `GRAPHQL_MAX_SUBSCRIPTION_DOCUMENT_BYTES` | `8192` | The largest document (the `query` string, in UTF-8 bytes) a GraphQL `subscribe` on `/graphql` may carry (with `realtime`); larger is answered `error` with `bad_request` before it is parsed or validated |
 | `GRAPHQL_IDE` | follows `DEBUG` | Serve the GraphiQL page at `GET /graphql`. Unset or empty, it follows `DEBUG`; `true` or `false` overrides it. Queries are never served over `GET` either way |
 
 ### Reading settings in your code

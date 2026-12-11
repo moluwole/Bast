@@ -72,7 +72,8 @@ These behaviours are built in. They are facts about this version, not settings.
   pool size). The GraphiQL page is on when `DEBUG` is on, unless `GRAPHQL_IDE=false`, or when
   `GRAPHQL_IDE=true`; leave both off in production. [GraphQL
   subscriptions](../features/graphql-subscriptions.md) are bounded per connection (`GRAPHQL_MAX_SUBSCRIPTIONS`,
-  20), their documents by the same depth limit, and each event by the relation-load limit and a 5-second run
+  20), their documents by the same depth limit and by size (`GRAPHQL_MAX_SUBSCRIPTION_DOCUMENT_BYTES`, 8 KiB,
+  refused before parsing or validation, which run on the event loop), and each event by the relation-load limit and a 5-second run
   time; every record event is read again as the subscriber and checked with their `get` policy before it is
   sent, and a JSON event's declared policy is checked again per receiver group. A re-check that cannot run
   ends the subscription (fails closed), and a subscription to one record ends with `not_found` once an update

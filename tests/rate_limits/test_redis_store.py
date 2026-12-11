@@ -109,10 +109,12 @@ async def test_concurrent_hits_are_atomic(store: RedisStore):
 
 
 async def test_a_pause_in_the_test_process_does_not_fail_a_burst(store: RedisStore):
-    # A full garbage collection or a busy CI runner can stall the event loop while connections open. The
-    # store's production timeout (0.5 s, to fail fast on a request path) must not make that a test failure.
+    # Guards the `store` fixture's generous timeout: a full garbage collection or a busy CI runner can stall the
+    # event loop while connections open, and with the production timeout (0.5 s) that failed unrelated tests.
     hit = Hit("k", 3600.0, 4 * 3600.0)
-    asyncio.get_running_loop().call_later(0.003, time.sleep, 0.6)  # one synchronous pause mid-burst
+    # One synchronous pause mid-burst. If it lands after the burst finished, the test passes without exercising
+    # anything: acceptable (it cannot fail falsely), so do not tighten the 3 ms.
+    asyncio.get_running_loop().call_later(0.003, time.sleep, 0.6)
     results = await asyncio.gather(*(store.hit([hit]) for _ in range(20)))
     assert sum(r.allowed for r in results) == 5
 

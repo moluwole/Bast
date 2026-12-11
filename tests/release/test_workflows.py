@@ -153,3 +153,12 @@ def test_attestations_are_left_on() -> None:
 
 def test_only_a_pull_request_run_can_be_cancelled() -> None:
     assert _release()["concurrency"]["cancel-in-progress"] == "${{ github.event_name == 'pull_request' }}"
+
+
+def test_the_smoke_job_runs_the_smoke_script_on_the_installed_wheel() -> None:
+    steps = _steps("smoke")
+    installs = [s["run"] for s in steps if "uv pip install" in s.get("run", "")]
+    assert len(installs) == 1 and '"${wheels[0]}[sqlite,testing]"' in installs[0]
+    smokes = [s["run"] for s in steps if "smoke_wheel.py" in s.get("run", "")]
+    assert smokes == ['"$VENV/bin/python" "$GITHUB_WORKSPACE/scripts/smoke_wheel.py" "$VERSION"']
+    assert _release()["jobs"]["smoke"]["strategy"]["matrix"]["python-version"] == ["3.12", "3.13"]

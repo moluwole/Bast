@@ -58,6 +58,19 @@ def test_refused_groups_need_a_record_event() -> None:
     subscriptions.check_options(event="updated", refused_groups=2, url=None, callers=1, open_loop=True)
 
 
+@pytest.mark.parametrize(("slow", "url", "callers", "refused", "message"), [
+    (0, None, 1, 0, "at least 1"), (2, "ws://x/graphql", 1, 0, "local server"), (2, None, 3, 0, "anonymous"),
+    (2, None, 1, 2, "anonymous"),
+])
+def test_slow_consumers_need_their_own_anonymous_servers(
+    slow: int, url: str | None, callers: int, refused: int, message: str,
+) -> None:
+    with pytest.raises(SystemExit, match=message):
+        subscriptions.check_options(event="created", refused_groups=refused, url=url, callers=callers,
+                                    open_loop=False, slow=slow)
+    subscriptions.check_options(event="created", refused_groups=0, url=None, callers=1, open_loop=False, slow=2)
+
+
 async def test_busy_ends_every_subscription_and_keeps_the_sockets() -> None:
     async with subscriptions._server(2) as server:  # pyright: ignore[reportPrivateUsage]
         run = await subscriptions.measure_busy(server.url, 4, 1, 4, tokens=server.tokens)
@@ -88,6 +101,7 @@ async def test_slow_consumers_are_closed_1013_at_the_default_send_queue() -> Non
     assert run["published"] == 12000
     assert run["server_cpu_us_per_event"] is not None and run["server_cpu_us_per_event"] > 0
     assert run["after"]["connections"] == 0
+    assert len(run["per_round"]) == 120 and run["per_round"][-1]["published"] == 12000
     assert run["failures"] == []
 
 
@@ -123,6 +137,7 @@ def test_leftovers_fail_on_anything_held_past_the_slack() -> None:
     clean = {"connections": 0, "streams": 0, "hub_keys": 0, "tasks_over_baseline": subscriptions.TASK_SLACK,
              "fds_over_baseline": subscriptions.FD_SLACK}
     assert subscriptions.leftovers(clean) == []
+    assert subscriptions.leftovers({**clean, "fds_over_baseline": subscriptions.FEW_FD_SLACK + 1}, subscriptions.FEW_FD_SLACK)
     for key, value in (("connections", 1), ("streams", 1), ("hub_keys", 1),
                        ("tasks_over_baseline", subscriptions.TASK_SLACK + 1),
                        ("fds_over_baseline", subscriptions.FD_SLACK + 1)):
@@ -165,6 +180,13 @@ def test_trend_gives_the_slope_and_its_standard_error() -> None:
     assert subscriptions.trend([(0, 1.0), (1, 2.0)]) == (0.0, 0.0)
 
 
+def test_the_interval_factor_is_students_t() -> None:
+    assert subscriptions.t_975(1) == pytest.approx(12.706)
+    assert subscriptions.t_975(20) == pytest.approx(2.086)
+    assert subscriptions.t_975(53) == pytest.approx(2.006, abs=0.003)
+    assert subscriptions.t_975(0) == float("inf")
+
+
 def test_commit_publishes_with_a_subscriber_delivers_every_row(tmp_path: Path) -> None:
     # In a process of its own: the bench app's models and policies would stay registered in this one.
     out = tmp_path / "results.json"
@@ -182,3 +204,16 @@ def test_commit_publishes_with_a_subscriber_delivers_every_row(tmp_path: Path) -
         low, high = row["delivered_range_ms"]
         assert low <= row["delivered_ms"] <= high and row["delivered_cpu_ms"] > 0
     assert set(report["load_average"]) == {"before", "after"}
+
+
+def test_the_slow_window_compares_only_the_creates_the_slow_sockets_were_open_for() -> None:
+    per_round = [
+        {"published": 100, "delivered": 1000, "seconds": 1.0, "e2e_p50_ms": 10.0, "cpu_s": 0.5},
+        {"published": 200, "delivered": 1000, "seconds": 1.0, "e2e_p50_ms": 30.0, "cpu_s": 1.5},
+        {"published": 300, "delivered": 1000, "seconds": 0.5, "e2e_p50_ms": 5.0, "cpu_s": 1.8},
+    ]
+    assert subscriptions.window(per_round, 200) == {
+        "creates": 200, "rounds": 2, "delivered_per_s": 1000.0, "e2e_p50_ms_median": 20.0,
+        "server_cpu_us_per_event": 750.0,
+    }
+    assert subscriptions.window(per_round, 50) is None

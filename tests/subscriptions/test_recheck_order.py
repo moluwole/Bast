@@ -185,7 +185,8 @@ async def test_an_api_key_revoked_in_the_commit_that_changes_a_record_gets_none_
     shop: AppFactory, broker: dict[str, Any], monkeypatch: pytest.MonkeyPatch, revoke_first: bool
 ) -> None:
     """The credential path (`CREDENTIALS_CHANGED`, as `revoke_api_key` emits it): the key's connections close 4441
-    with none of the commit's change."""
+    with none of the commit's change. The action commits on its own, so the test deletes the key and emits the
+    action's event itself, in a commit that also changes the record."""
     from bast.events import CREDENTIALS_CHANGED
 
     async with shop(realtime_recheck_interval=3600, **broker) as client:

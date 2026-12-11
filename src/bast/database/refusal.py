@@ -17,6 +17,8 @@ _SQLITE_CONSTRAINT: Final = re.compile(r"(?:UNIQUE|NOT NULL|CHECK) constraint fa
 """SQLite's constraint message names the columns (or a CHECK constraint's name), never a value. An unnamed
 CHECK constraint is named by its expression, which this does not match: that one is left out."""
 
+_SQLSTATE: Final = re.compile(r"[0-9A-Z]{5}")
+
 _NAME: Final = re.compile(r"[\w.$]{1,128}")
 """A code or constraint name kept: identifier characters only, so nothing else ever rides along in it."""
 
@@ -45,8 +47,8 @@ def _code(orig: BaseException) -> str | None:
     args = getattr(orig, "args", ())
     if args and isinstance(args[0], int) and not isinstance(args[0], bool):  # MySQL: the error number
         return str(args[0])
-    if len(args) > 1 and isinstance(args[0], str) and len(args[0]) == 5:  # SQL Server (pyodbc): the SQLSTATE
-        return _plain(args[0])
+    if len(args) > 1 and isinstance(args[0], str) and _SQLSTATE.fullmatch(args[0]):  # SQL Server (pyodbc)
+        return args[0]
     return None
 
 

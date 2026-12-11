@@ -50,7 +50,8 @@ class BastError(Exception):
     status: int = 500
     database: DatabaseRefusal | None = None
     """For an error raised in place of a database refusal (a constraint violation, a rejected value, a lock
-    timeout): what it was, with no values. Set by Bast where it translates one; None otherwise."""
+    timeout): what it was, with no values. Set by Bast where it translates one; None otherwise. It is set after
+    the error is built, so a pickled or copied error does not keep it."""
 
     def __init__(self, message: str = "") -> None:
         super().__init__(message or self.default_message)

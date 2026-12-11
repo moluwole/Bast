@@ -34,6 +34,7 @@ from typing import Annotated, Any, Final, Literal, cast
 
 from pydantic import Field
 from sqlalchemy import CursorResult, Select, Table, select, update
+from sqlalchemy.exc import IntegrityError
 
 from bast._context import Context, current_context
 from bast.actions import Action
@@ -287,7 +288,7 @@ async def _confirm_change(ctx: Context, row: EmailVerification, now: datetime) -
         await user.save()
     except InvalidInput as error:
         # `save` turns a unique violation into a generic answer, naming the refusal in `database`.
-        if error.database is None or error.database.error != "IntegrityError":
+        if error.database is None or error.database.error != IntegrityError.__name__:
             raise
         taken = True
     if taken:  # raised outside the `except`: Register's answer, chained to nothing

@@ -17,6 +17,22 @@ def channel() -> str:
     return f"bast:realtime:test:{uuid.uuid4().hex}"
 
 
+@pytest.fixture(autouse=True)
+def patient_brokers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every Redis broker here, the app's included, gets a generous timeout: its production 2 s bounds the
+    connect and how long `start` waits to be subscribed, and a full garbage collection or a busy CI runner
+    stalling the event loop would otherwise miss a publication a test makes once (as with the rate limiter's
+    store in `tests/rate_limits/test_redis_store.py`). A test that passes its own timeout keeps it."""
+    from bast.realtime import broker, runtime
+
+    class PatientBroker(broker.RedisBroker):
+        def __init__(self, url: str, channel: str, deliver: Any, **options: Any) -> None:
+            super().__init__(url, channel, deliver, **{"timeout": 5.0, **options})
+
+    monkeypatch.setattr(broker, "RedisBroker", PatientBroker)  # the tests below import it when they run
+    monkeypatch.setattr(runtime, "RedisBroker", PatientBroker)  # what the app builds
+
+
 async def test_every_broker_on_the_channel_receives_a_publication(redis_url: str, channel: str) -> None:
     from bast.realtime.broker import RedisBroker
 
@@ -51,6 +67,8 @@ async def test_a_publication_in_another_process_reaches_this_ones_connections(
         pass
 
     async with shop(realtime_broker="redis", redis_url=SecretStr(redis_url), realtime_redis_channel=channel) as client:
+        runtime = client.app._hooks.realtime  # pyright: ignore[reportPrivateUsage]
+        assert runtime is not None and runtime.broker._timeout == 5.0  # pyright: ignore[reportPrivateUsage]
         owner = await client.users.create(org="Acme")
         async with client.as_user(owner).websocket() as ws:
             await ws.subscribe("alerts")
@@ -134,7 +152,7 @@ async def test_an_unexpected_error_in_the_subscriber_is_retried(
     monkeypatch.setattr(broker, "_handle", once_broken)
     await broker.start()
     try:
-        async with asyncio.timeout(5):
+        async with asyncio.timeout(10):  # a bound, as above
             while not received:
                 await broker.publish({"n": 2})
                 await asyncio.sleep(0.1)

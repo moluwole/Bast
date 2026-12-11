@@ -96,6 +96,7 @@ async def save(obj: Model) -> None:
     was_attached = obj in session
     watched = bool(type(obj).__bast__.subscriptions)
     created = watched and sa_inspect(obj).key is None
+    unchanged = watched and not created and was_attached and not session.is_modified(obj)  # nothing to announce
     try:
         if type(obj).__bast__.tenant:
             # Same rule as the flush check; also refuses a foreign instance with no pending
@@ -110,7 +111,7 @@ async def save(obj: Model) -> None:
         raise InvalidInput(
             f"This {type(obj).__name__} conflicts with existing data or is missing a required value"
         ) from exc
-    if watched:
+    if watched and not unchanged:
         record_change(obj, "created" if created else "updated")
 
 

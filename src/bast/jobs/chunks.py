@@ -247,6 +247,7 @@ class _Loop[T]:
             await dispatch(events)
         # In place: the pipeline holds this list for the job's final dispatch.
         del ctx.pending_events[: len(events)]
+        ctx.published_changes.clear()  # this chunk's changes went out: the next chunk may publish the same record
         self._committed_rows += self._handed
         self._handed = 0
         running = self._running

@@ -631,3 +631,18 @@ async def test_a_slow_cache_after_a_chunk_still_ends_the_job_at_its_time_limit(b
     assert (status.state, status.error, status.checkpoint) == ("retrying", "TimeoutError", 2)
     assert batches() == [[1, 2]]  # chunk [3, 4] never started
     assert await stored_rows() == [1, 2]
+
+
+async def test_a_record_changed_in_two_chunks_is_published_in_each(build: Build) -> None:
+    from tests.subscriptions.conftest import RecordingBroker
+
+    await build((*JOBS, "realtime"), realtime_broker="memory")
+    broker = RecordingBroker()
+    runtime_ = get_hooks().realtime
+    assert runtime_ is not None
+    runtime_.broker = broker
+    await shop().TouchTally.dispatch(count=4)
+
+    assert await run_pending() == 1
+
+    assert [m["key"] for m in broker.messages] == ["tallies/created", "tallies/updated", "tallies/updated"]

@@ -195,3 +195,17 @@ async def test_a_rolled_back_declared_event_publishes_nothing(capture: Recording
             ctx.emit("alert.raised", {"level": 1})
             raise RuntimeError("fail")
     assert capture.messages == []
+
+
+async def test_a_save_that_changed_nothing_publishes_nothing(capture: RecordingBroker) -> None:
+    note_cls, _, _ = _models()
+    org = await _org("acme")
+    async with context(actor=system("t"), org=org, label="t"):
+        await note_cls(text="a").save()
+    capture.messages.clear()
+    async with context(actor=system("t"), org=org, label="t"):
+        found = await note_cls.find(1)
+        await found.save()
+        found.text = "a"  # the same value: still nothing changed
+        await found.save()
+    assert capture.messages == []

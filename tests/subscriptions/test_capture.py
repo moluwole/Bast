@@ -197,7 +197,7 @@ async def test_a_rolled_back_declared_event_publishes_nothing(capture: Recording
     assert capture.messages == []
 
 
-async def test_a_save_that_changed_nothing_publishes_nothing(capture: RecordingBroker) -> None:
+async def test_a_save_after_an_autoflush_still_publishes_updated(capture: RecordingBroker) -> None:
     note_cls, _, _ = _models()
     org = await _org("acme")
     async with context(actor=system("t"), org=org, label="t"):
@@ -205,7 +205,7 @@ async def test_a_save_that_changed_nothing_publishes_nothing(capture: RecordingB
     capture.messages.clear()
     async with context(actor=system("t"), org=org, label="t"):
         found = await note_cls.find(1)
+        found.text = "b"
+        await note_cls.query().get()  # the query autoflushes the edit before save() sees it
         await found.save()
-        found.text = "a"  # the same value: still nothing changed
-        await found.save()
-    assert capture.messages == []
+    assert [m["key"] for m in capture.messages] == ["notes/updated"]

@@ -1634,11 +1634,11 @@ def build_schema(
     root_limit = _root_field_limit(max_root_fields)
     mutation = _root_type("Mutation", roots["Mutation"]) if roots["Mutation"] else None
     subscription_root = _root_type("Subscription", roots["Subscription"]) if roots.get("Subscription") else None
-    executor: dict[str, Any] = {}
+    executor = None
     if subscription_root is not None:
         from bast._graphql_subscriptions import SharedEventExecutor
 
-        executor["execution_context_class"] = SharedEventExecutor  # one run per receiver group and document
+        executor = SharedEventExecutor  # one run of an event per receiver group and document
     return _Schema(
         query=query,
         mutation=mutation,
@@ -1648,7 +1648,7 @@ def build_schema(
             lambda: QueryDepthLimiter(max_depth=max_depth),
             lambda: AddValidationRules([root_limit]),
         ],
-        **executor,
+        execution_context_class=executor,
     )
 
 

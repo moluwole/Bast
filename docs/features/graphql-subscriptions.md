@@ -458,9 +458,10 @@ event, in each process that has subscribers for it:
 - **Then the selection runs once per group and document** over the shared row, in memory: the group's
   subscriptions with the same document, variables and operation name share one run and its result, and each
   other document runs its own. Two different callers never share a run, even when their roles and policies
-  would give the same answer: a policy or list scope may read anything about the actor (its id, as `orders.get`
-  does), so only one caller's subscriptions are known to see the same thing. What still grows with every
-  subscriber is sending the result: one frame per subscription.
+  would give the same answer: a policy or list scope may read the actor's id as well as its roles (as an
+  owner check does), so only one caller (the same actor type, id and roles, in the same organization) is known to
+  see the same thing. Policies and scopes must decide from those and the record alone. What still grows with every
+  subscriber is handing the result over: Strawberry's per-event result handling and one frame per subscription.
 - **Memory**: the benchmark records the server's peak memory per configuration, all at 200 subscribers: 257
   MiB with a flat selection and events sent one at a time (that run also served 200 `/realtime` sockets), and
   474 MiB (flat), 657 MiB (one relation) and 423 MiB (ten callers) when events were sent with up to 200 in

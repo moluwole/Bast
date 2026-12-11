@@ -28,7 +28,7 @@ arguments and the Hub keys to hold (`stream.keys`), then calls `stream.mark_read
 then `stream.ready`); from then on each value put into the stream (`stream.put`: a `_Row` for a model field,
 the id for `deleted`, the JSON for a JSON event, as `Checked`) is executed against the document and yielded, until
 `stream.close()`. Before each value the relation-load counter is reset, so `GRAPHQL_MAX_RELATION_LOADS` is per
-event (and per subscription). The subscriptions of one receiver group share the relation loads of one event
+event (counted by the subscription that runs it: those sharing its run share its result, refusal included). The subscriptions of one receiver group share the relation loads of one event
 (`bast.graphql._EventLoads`, on the row the group was given), so an event costs one load per relation and level
 per group, not per subscription. Its subscriptions with the same document, variables and operation name
 (`document_key`) also share one run of the selection and its result (`SharedEventExecutor`, the schema's
@@ -41,7 +41,7 @@ its id, an `updated(id)` one when its record is deleted (`GONE`, also `complete`
 import asyncio
 import inspect
 from collections import deque
-from collections.abc import AsyncGenerator, Callable, Hashable
+from collections.abc import AsyncGenerator, Awaitable, Callable, Hashable
 from dataclasses import dataclass, field as dataclass_field
 from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, Optional, cast
 
@@ -132,6 +132,10 @@ class Refused:
     caller: _Caller
 
 
+type Executions = dict[Hashable, "asyncio.Future[Any]"]
+"""A receiver group's executions of one event, by share key (`SharedEventExecutor`)."""
+
+
 @dataclass(frozen=True)
 class Checked:
     """A JSON event's data, put into a subscription's stream once its declared policy let `caller` in
@@ -140,9 +144,7 @@ class Checked:
 
     data: Any
     caller: _Caller
-    executions: dict[Hashable, "asyncio.Future[Any]"] = dataclass_field(
-        default_factory=lambda: dict[Hashable, "asyncio.Future[Any]"](), compare=False, repr=False
-    )
+    executions: "Executions" = dataclass_field(default_factory=lambda: dict[Hashable, "asyncio.Future[Any]"](), compare=False, repr=False)
     """The receiver group's executions of this event (`SharedEventExecutor`), as `_EventLoads.executions`."""
 
 
@@ -322,16 +324,22 @@ class SubscriptionContext(_LoadContext):
         self.document = document
         """What, besides the caller, decides an event's result: the document, variables and operation name
         (`document_key`). None: this subscription never shares an execution."""
-        self.shared: tuple[_Caller, dict[Hashable, asyncio.Future[Any]]] | None = None
+        self.shared: tuple[_Caller, Executions] | None = None
         """Set by `_deliver` as it yields an event: the caller the event was read or checked for, and the receiver
         group's executions of it (`SharedEventExecutor`); None for an event that is not shared (`deleted`'s id)."""
 
 
-def document_key(query: str, variables: dict[str, Any] | None, operation_name: str | None) -> Hashable:
+def document_key(query: str, variables: dict[str, Any] | None, operation_name: str | None) -> Hashable | None:
     """The part of a subscription's share key that is not its caller: the document as sent, its variables (in
     one canonical spelling) and the operation name. Two subscriptions share an event's execution only when
-    this and the caller are equal; anything else that differs (even spelling) runs apart."""
-    return (query, orjson.dumps(variables or {}, option=orjson.OPT_SORT_KEYS), operation_name)
+    this and the caller are equal; anything else that differs (even spelling) runs apart. None (the
+    subscription never shares) for variables that cannot be spelled so: nested deeper than orjson writes,
+    though the message's JSON parsed."""
+    try:
+        spelled = orjson.dumps(variables or {}, option=orjson.OPT_SORT_KEYS)
+    except orjson.JSONEncodeError:
+        return None
+    return (query, spelled, operation_name)
 
 
 class SharedEventExecutor(StrawberryGraphQLCoreExecutionContext):
@@ -345,44 +353,75 @@ class SharedEventExecutor(StrawberryGraphQLCoreExecutionContext):
     its `Checked`), which no other caller holds. The key repeats the caller, and the event is shared only
     while the subscription's caller is the one the event was read for, so a result never reaches anyone it
     was not computed for. If the subscription running it ends first (its client's `complete`, its deadline,
-    the connection closing), the next one waiting runs it. Every other operation (queries, mutations, an
+    the connection closing), the next one waiting runs it (`run_shared`). Every other operation (queries, mutations, an
     event not shared) runs as Strawberry's executor runs it."""
 
     def execute_operation(self, serially: bool | None = None) -> Any:
         context = self.context_value
         if self.operation.operation is OperationType.SUBSCRIPTION and isinstance(context, SubscriptionContext):
-            shared, context.shared = context.shared, None
-            if shared is not None and context.document is not None and shared[0] == context.caller:
-                return self._shared(shared[1], (shared[0], context.document), serially)
+            shared = take_share(context)
+            if shared is not None:
+                executions, key = shared
+                return run_shared(executions, key, lambda: self._execute_here(serially))
         return super().execute_operation(serially)
 
-    async def _alone(self, serially: bool | None) -> Any:
+    async def _execute_here(self, serially: bool | None) -> Any:
+        """Run the event in this subscription, as Strawberry's executor would."""
         result: Any = super().execute_operation(serially)
         return await result if inspect.isawaitable(result) else result
 
-    async def _shared(
-        self, executions: dict[Hashable, "asyncio.Future[Any]"], key: Hashable, serially: bool | None
-    ) -> Any:
-        while True:
-            future = executions.get(key)
-            if future is None:
-                future = executions[key] = asyncio.get_running_loop().create_future()
-                try:
-                    result = await self._alone(serially)
-                except BaseException:
-                    if executions.get(key) is future:
-                        del executions[key]
-                    future.cancel()  # those waiting run it themselves
-                    raise
-                future.set_result(result)
-                return result
+
+def take_share(context: SubscriptionContext) -> tuple[Executions, Hashable] | None:
+    """The receiver group's executions of the event `_deliver` just yielded and this subscription's share key in
+    them, `(caller, document_key)`; None when the event is not to be shared: none was marked (`deleted`'s id),
+    the subscription has no document key, or its caller is not the one the event was read for (a re-check
+    replaced it). Clears the mark, so it serves one execution only."""
+    shared, context.shared = context.shared, None
+    if shared is None or context.document is None:
+        return None
+    caller, executions = shared
+    if caller != context.caller:
+        return None
+    return executions, (caller, context.document)
+
+
+async def run_shared(executions: Executions, key: Hashable, execute: Callable[[], Awaitable[Any]]) -> Any:
+    """`execute()`'s result, run once for every subscription sharing `key` in `executions`: the first to come
+    runs it and leaves a future there, the others await that future.
+
+    A waiter's own cancellation (its client's `complete`, its deadline, its connection closing) ends only that
+    waiter. The runner's ends the shared run: the future is cancelled and dropped, and the waiters take it
+    over (the first runs it, the rest wait for that one). An error from `execute()` is shared like a result:
+    every subscription waiting fails with it, and it runs once."""
+    while True:
+        future = executions.get(key)
+        if future is not None and future.cancelled():  # a run that ended: never awaited again (no busy loop)
+            del executions[key]
+            future = None
+        if future is None:
+            future = executions[key] = asyncio.get_running_loop().create_future()
             try:
-                return await asyncio.shield(future)  # this subscription's own end never cancels the shared run
-            except asyncio.CancelledError:
-                task = asyncio.current_task()
-                if not future.cancelled() or (task is not None and task.cancelling()):
-                    raise  # this subscription itself was cancelled
-            # The subscription running it ended first: run it here (or wait for whoever took it over).
+                result = await execute()
+            except Exception as exc:
+                future.set_exception(exc)
+                future.exception()  # retrieved: with no one waiting, asyncio must not log it as lost
+                raise
+            except BaseException:
+                if executions.get(key) is future:
+                    del executions[key]
+                future.cancel()  # those waiting take it over
+                raise
+            if not future.cancelled():
+                future.set_result(result)
+            return result
+        try:
+            # Shielded: cancelling this waiter must not cancel the future the others wait on.
+            return await asyncio.shield(future)
+        except asyncio.CancelledError:
+            task = asyncio.current_task()
+            if not future.cancelled() or (task is not None and task.cancelling()):
+                raise  # this subscription itself was cancelled
+        # The subscription running it ended first: take it over (or wait for whoever did).
 
 
 async def _deliver(context: SubscriptionContext) -> AsyncGenerator[Any]:
@@ -523,6 +562,6 @@ def subscription_fields(
 
 
 __all__: list[str] = [
-    "GONE", "Checked", "Refused", "SharedEventExecutor", "SubscriptionContext", "SubscriptionField", "SubscriptionStream",
-    "check_subscribe", "document_key", "hub_keys", "subscription_fields",
+    "GONE", "Checked", "Executions", "Refused", "SharedEventExecutor", "SubscriptionContext", "SubscriptionField",
+    "SubscriptionStream", "check_subscribe", "document_key", "hub_keys", "run_shared", "subscription_fields", "take_share",
 ]

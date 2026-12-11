@@ -4,6 +4,7 @@ selection once, and each gets that result. Callers never share: an actor whose p
 differently gets their own run, and their own result."""
 
 import asyncio
+import json
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, replace
 from typing import Any
@@ -211,3 +212,259 @@ async def test_a_subscription_ended_while_running_the_shared_event_leaves_the_ot
     expected = {"orderCreated": {"id": order, "item": "tea", "customer": {"name": "Bo"}}}
     assert {id: frame["payload"] for id, frame in frames.items()} == {id: {"data": expected} for id in rest}
 
+
+
+async def test_a_waiter_ending_while_another_subscription_runs_the_event_leaves_the_rest_their_result(
+    client: TestClient, runs: list[Run], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bast.models import persistence
+
+    owner, buyer, _ = await team(client)
+    original = persistence.load_related
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def stalls(records: Any, name: str) -> Any:
+        entered.set()
+        await release.wait()
+        return await original(records, name)
+
+    monkeypatch.setattr(persistence, "load_related", stalls)
+    async with graphql(client, buyer) as socket:
+        ids = [await socket.subscribed(ORDER) for _ in range(3)]
+        runs.clear()
+        order = await place(client, buyer, "tea", customer="Bo")
+        await asyncio.wait_for(entered.wait(), 3)
+        running = socket.connection._running  # pyright: ignore[reportPrivateUsage]
+        runner = next(id for id, task in running.items() if task is runs[0].task)
+        waiter = next(id for id in ids if id != runner)
+        await socket.ws.send_json({"id": waiter, "type": "complete"})
+        await until(lambda: waiter not in socket.connection.streams)
+        release.set()
+        rest = [id for id in ids if id != waiter]
+        frames = {frame["id"]: frame for frame in [await socket.frame() for _ in rest]}
+    expected = {"orderCreated": {"id": order, "item": "tea", "customer": {"name": "Bo"}}}
+    assert {id: frame["payload"] for id, frame in frames.items()} == {id: {"data": expected} for id in rest}
+    assert len(runs) == 1  # the waiter leaving neither failed the run nor made another one
+
+
+async def test_deleted_events_are_not_shared(client: TestClient, runs: list[Run]) -> None:
+    owner, buyer, _ = await team(client)
+    order = await place(client, buyer)
+    async with graphql(client, owner) as socket:
+        ids = [await socket.subscribed("subscription($id: Int!) { orderDeleted(id: $id) }", id=order) for _ in range(2)]
+        runs.clear()
+        await call(client, owner, "cancel_order", order_id=order)
+        frames = [await socket.frame() for _ in range(4)]  # each: its id, then `complete`
+    nexts = {frame["id"]: frame["payload"]["data"] for frame in frames if frame["type"] == "next"}
+    assert nexts == {id: {"orderDeleted": order} for id in ids}
+    assert len(runs) == 2  # an id per subscription: nothing to share
+
+
+async def test_queries_run_through_the_subscription_executor_as_before(client: TestClient) -> None:
+    from bast._graphql_subscriptions import SharedEventExecutor
+    from tests.subscriptions.support import runtime
+
+    owner, buyer, _ = await team(client)
+    order = await place(client, buyer, "tea")
+    schema = runtime().graphql_schema
+    assert schema is not None and schema.execution_context_class is SharedEventExecutor
+    answer = await client.as_user(buyer).graphql("query($id: Int!) { order(id: $id) { id item } }", {"id": order})
+    assert answer == {"data": {"order": {"id": order, "item": "tea"}}}
+
+
+# --- the sharing itself, alone ----------------------------------------------------------------------
+
+
+async def test_run_shared_runs_once_for_every_waiter() -> None:
+    async with asyncio.timeout(3):  # a broken share hangs: fail instead
+        from bast._graphql_subscriptions import Executions, run_shared
+
+        executions: Executions = {}
+        calls = 0
+        gate = asyncio.Event()
+
+        async def execute() -> str:
+            nonlocal calls
+            calls += 1
+            await gate.wait()
+            return "result"
+
+        tasks = [asyncio.create_task(run_shared(executions, "k", execute)) for _ in range(4)]
+        await asyncio.sleep(0)
+        gate.set()
+        assert await asyncio.gather(*tasks) == ["result"] * 4
+        assert calls == 1
+
+
+async def test_run_shared_a_cancelled_waiter_never_cancels_the_run() -> None:
+    async with asyncio.timeout(3):  # a broken share hangs: fail instead
+        from bast._graphql_subscriptions import Executions, run_shared
+
+        executions: Executions = {}
+        gate = asyncio.Event()
+        calls = 0
+
+        async def execute() -> str:
+            nonlocal calls
+            calls += 1
+            await gate.wait()
+            return "result"
+
+        runner = asyncio.create_task(run_shared(executions, "k", execute))
+        await asyncio.sleep(0)
+        waiter = asyncio.create_task(run_shared(executions, "k", execute))
+        other = asyncio.create_task(run_shared(executions, "k", execute))
+        await asyncio.sleep(0)
+        waiter.cancel()
+        await asyncio.sleep(0)
+        gate.set()
+        assert await runner == "result" and await other == "result"
+        assert waiter.cancelled()
+        assert calls == 1
+
+
+async def test_run_shared_a_waiter_cancelled_as_the_runner_ends_does_not_take_it_over() -> None:
+    async with asyncio.timeout(3):  # a broken share hangs: fail instead
+        from bast._graphql_subscriptions import Executions, run_shared
+
+        executions: Executions = {}
+        gate = asyncio.Event()
+        calls = 0
+
+        async def execute() -> str:
+            nonlocal calls
+            calls += 1
+            await gate.wait()
+            return "result"
+
+        runner = asyncio.create_task(run_shared(executions, "k", execute))
+        await asyncio.sleep(0)
+        waiter = asyncio.create_task(run_shared(executions, "k", execute))
+        await asyncio.sleep(0)
+        runner.cancel()  # the runner's end, and the waiter's own, in one step
+        waiter.cancel()
+        await asyncio.gather(runner, waiter, return_exceptions=True)
+        assert runner.cancelled() and waiter.cancelled()
+        assert calls == 1  # the cancelled waiter did not run the event after its subscription ended
+        assert executions == {}
+
+
+async def test_run_shared_the_runner_ending_hands_the_run_to_a_waiter() -> None:
+    async with asyncio.timeout(3):  # a broken share hangs: fail instead
+        from bast._graphql_subscriptions import Executions, run_shared
+
+        executions: Executions = {}
+        gate = asyncio.Event()
+        calls = 0
+
+        async def execute() -> int:
+            nonlocal calls
+            calls += 1
+            await gate.wait()
+            return calls
+
+        runner = asyncio.create_task(run_shared(executions, "k", execute))
+        await asyncio.sleep(0)
+        waiters = [asyncio.create_task(run_shared(executions, "k", execute)) for _ in range(3)]
+        await asyncio.sleep(0)
+        runner.cancel()
+        await asyncio.sleep(0)
+        gate.set()
+        assert await asyncio.gather(*waiters) == [2, 2, 2]  # one of them ran it again, for all three
+        assert calls == 2
+
+
+async def test_run_shared_an_error_is_shared_and_raised_once_per_waiter() -> None:
+    async with asyncio.timeout(3):  # a broken share hangs: fail instead
+        from bast._graphql_subscriptions import Executions, run_shared
+
+        executions: Executions = {}
+        gate = asyncio.Event()
+        calls = 0
+
+        async def execute() -> str:
+            nonlocal calls
+            calls += 1
+            await gate.wait()
+            raise RuntimeError("broken")
+
+        tasks = [asyncio.create_task(run_shared(executions, "k", execute)) for _ in range(3)]
+        await asyncio.sleep(0)
+        gate.set()
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        assert all(isinstance(result, RuntimeError) for result in results)
+        assert calls == 1
+
+
+async def test_take_share_refuses_an_event_read_for_another_caller(settings: Any) -> None:
+    from bast._context import Actor
+    from bast._graphql_subscriptions import SubscriptionContext, SubscriptionStream, document_key, take_share
+    from bast.graphql import _Caller  # pyright: ignore[reportPrivateUsage]
+
+    reader = _Caller(Actor(type="user", id="7", roles=frozenset({"member"})), 1)
+    promoted = _Caller(Actor(type="user", id="7", roles=frozenset({"member", "owner"})), 1)
+    elsewhere = _Caller(Actor(type="user", id="7", roles=frozenset({"member"})), 2)
+    document = document_key("subscription { orderCreated { id } }", None, None)
+    executions: dict[Any, Any] = {}
+
+    def context(caller: Any) -> SubscriptionContext:
+        made = SubscriptionContext(caller, SubscriptionStream(4), settings, asyncio.Semaphore(1), document=document)
+        made.shared = (reader, executions)
+        return made
+
+    assert take_share(context(reader)) == (executions, (reader, document))
+    assert take_share(context(promoted)) is None  # other roles: never the reader's result
+    assert take_share(context(elsewhere)) is None  # another organization
+    unkeyed = context(reader)
+    unkeyed.document = None
+    assert take_share(unkeyed) is None
+    once = context(reader)
+    assert take_share(once) is not None and take_share(once) is None  # one execution per mark
+
+
+def test_document_keys_differ_by_document_variables_and_operation_name() -> None:
+    from bast._graphql_subscriptions import document_key
+
+    query = "subscription($x: Int) { orderUpdated(id: $x) { id } }"
+    assert document_key(query, {"x": 1, "y": {"b": 1, "a": 2}}, None) == document_key(
+        query, {"y": {"a": 2, "b": 1}, "x": 1}, None
+    )
+    assert document_key(query, None, None) == document_key(query, {}, None)
+    assert len({
+        document_key(query, {"x": 1}, None),
+        document_key(query, {"x": 2}, None),
+        document_key(query, {"x": 1}, "Named"),
+        document_key(query + " ", {"x": 1}, None),
+    }) == 4
+
+
+def test_variables_too_deep_to_key_never_share() -> None:
+    from bast._graphql_subscriptions import document_key
+
+    deep: Any = 1
+    for _ in range(300):  # parsed from JSON, but deeper than orjson will write
+        deep = [deep]
+    assert document_key("subscription { orderCreated { id } }", {"x": deep}, None) is None
+
+
+async def test_a_subscribe_with_variables_too_deep_to_key_is_answered_not_closed(
+    client: TestClient, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+
+    owner, buyer, _ = await team(client)
+    deep: Any = 1
+    for _ in range(300):
+        deep = [deep]
+    async with graphql(client, buyer) as socket:
+        with caplog.at_level(logging.ERROR, logger="bast"):
+            message = {"id": "deep", "type": "subscribe", "payload": {"query": ORDER, "variables": {"x": deep}}}
+            await socket.ws.send_text(json.dumps(message))  # the stdlib writes what orjson will not
+            id = await socket.subscribed(ORDER)  # the connection goes on
+        assert not [record for record in caplog.records if record.levelno >= logging.ERROR]
+        order = await place(client, buyer, "tea", customer="Bo")
+        frames = {frame["id"]: frame for frame in [await socket.frame(), await socket.frame()]}
+    expected = {"orderCreated": {"id": order, "item": "tea", "customer": {"name": "Bo"}}}
+    assert frames[id]["payload"] == {"data": expected}
+    assert frames["deep"]["payload"] == {"data": expected}  # unused variables are allowed; it just never shares

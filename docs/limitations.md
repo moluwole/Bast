@@ -104,7 +104,7 @@ re-check. Beyond those:
   process, and publications past what that sustains wait (up to 10,000, then are dropped). Within a group,
   subscriptions with the same document, variables and operation name run their selection once per event and
   share the result; a group is never merged with another caller's, even one whose policies would answer the
-  same, because a policy or scope may read anything about the actor.
+  same, because a policy or scope may read the actor's id, not only its roles.
 - **Subscription work shares the database pool and the event loop with requests.** Re-reads, relation loads
   and connection re-checks can each hold up to eight connections at once (24 in a burst, against a default
   pool of 15): size `DATABASE_POOL_SIZE` and `DATABASE_MAX_OVERFLOW` for it. Peak server memory per

@@ -77,6 +77,9 @@ class Realtime:
         self.settings = settings
         self.graphql_schema = graphql_schema
         """The schema GraphQL subscriptions run against (`graphql_endpoint`); None when it has none."""
+        self.event_timeout: float = _GROUP_TIMEOUT
+        """Seconds one GraphQL subscription may take to run one event (its selection and relation loads); past
+        it the subscription ends with `error`, code `busy` (`GraphQLConnection._run`)."""
         self.graphql_slots = asyncio.Semaphore(_GRAPHQL_RELATION_SLOTS)
         """Shared by every GraphQL subscription's context (`SubscriptionContext`) for its relation loads."""
         self.specs: dict[str, ActionSpec] = {spec.name: spec for spec in specs}
@@ -290,7 +293,7 @@ class Realtime:
             return
         get_spec, model = field.get_spec, field.model
         assert get_spec is not None  # a model field has its served `get`
-        from bast.graphql import _Caller, _Row  # pyright: ignore[reportPrivateUsage]
+        from bast.graphql import _Caller, _EventLoads, _Row  # pyright: ignore[reportPrivateUsage]
 
         existence: list[asyncio.Task[bool]] = []
 
@@ -310,7 +313,7 @@ class Realtime:
                 for connection in members:
                     cast(GraphQLConnection, connection).refuse(scoped, caller)
                 return
-            row = _Row(cast("Model", value), caller)
+            row = _Row(cast("Model", value), caller, _EventLoads(caller))  # the group's relation loads, shared
             for connection in members:
                 cast(GraphQLConnection, connection).deliver(key, record_id, row)  # what it still holds now
 

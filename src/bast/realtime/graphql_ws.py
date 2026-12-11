@@ -65,6 +65,7 @@ GRAPHQL_TRANSPORT_WS: Final = "graphql-transport-ws"
 _PING: Final = b'{"type":"ping"}'
 _PONG: Final = b'{"type":"pong"}'
 _INTERNAL_MESSAGE: Final = "Internal server error"
+_TOO_LONG: Final = "An event took too long to run: subscribe again"
 
 
 @dataclass(frozen=True)
@@ -291,7 +292,9 @@ class GraphQLConnection(BaseConnection):
         stream = SubscriptionStream(self._settings.realtime_send_queue)
         stream.on_ready = lambda: self._hold(id, stream)
         caller = _Caller(self.caller.actor, self.caller.organization_id)
-        context = SubscriptionContext(caller, stream, self._settings, self._runtime.graphql_slots)
+        context = SubscriptionContext(
+            caller, stream, self._settings, self._runtime.graphql_slots, self._runtime.event_timeout
+        )
         self.streams[id] = stream
         self._contexts[id] = context
         self._running[id] = asyncio.create_task(self._run(request, context))
@@ -331,7 +334,9 @@ class GraphQLConnection(BaseConnection):
             )
             # A refused subscribe check is one result (data null, the error with its `path`) after which the
             # generator ends (Strawberry 0.345 / graphql-core 3.3): answered `next`, then `complete` below.
-            async with aclosing(results):
+            # The deadline bounds each event's run (armed by the stream as it hands one over), not the waits.
+            async with asyncio.timeout(None) as deadline, aclosing(results):
+                context.deadline = deadline
                 first = True
                 async for result in results:
                     errors = result.errors or []
@@ -349,11 +354,16 @@ class GraphQLConnection(BaseConnection):
             ending = stream.ending
             if self._end(id, stream):  # ended on its own: `complete`, or the error it ended with
                 self.send(_frame(id, "complete") if ending is None else _frame(id, "error", [_format_error(ending)]))
+        except TimeoutError:
+            logger.warning("A GraphQL subscription event ran past %ss: the subscription was ended", context.event_timeout)
+            if self._end(id, stream):
+                self.send(_refusal(id, "busy", _TOO_LONG))
         except Exception:
             logger.exception("Unhandled error in a GraphQL subscription")
             if self._end(id, stream):
                 self.send(_refusal(id, "internal_error", _INTERNAL_MESSAGE))
         finally:
+            context.deadline = None
             self._end(id, stream)
 
     def _hold(self, id: str, stream: "SubscriptionStream") -> None:

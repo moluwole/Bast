@@ -569,16 +569,41 @@ class _Caller:
     organization_id: int | None
 
 
+class _EventLoads:
+    """The relation loads of one subscription event, shared by every subscription it reaches: one publication's
+    record re-read for one receiver group (one caller) is one `_Row`, queued to each subscription of the group,
+    and this cache (on that row, and on every row a relation of it loads) holds each relation's result by
+    (parent row, relation), so the second and later subscriptions await the first one's load instead of
+    reading again. It lives as long as the group's rows of that one publication: no result outlives the event
+    (relation loaders keep no cache across requests for the same reason, `_LoadContext.relation_loader`), and
+    it only ever serves `caller`'s rows (`_Row.loads`)."""
+
+    __slots__ = ("caller", "results")
+
+    def __init__(self, caller: _Caller) -> None:
+        self.caller = caller
+        self.results: dict[tuple[int, str], tuple[_Row, asyncio.Future[Any]]] = {}
+        """Each load by (id of the parent row, relation name), with the row (kept, so the id stays its own)."""
+
+
+def _retrieved(future: "asyncio.Future[Any]") -> None:
+    if not future.cancelled():
+        future.exception()
+
+
 class _Row:
     """A model instance as GraphQL reads it: its output fields in their JSON spelling (read by
-    `_read_field`), plus the record and caller its relation fields load with."""
+    `_read_field`), plus the record and caller its relation fields load with, and, for a subscription event,
+    the loads its relation fields share (`_EventLoads`)."""
 
-    __slots__ = ("record", "caller", "values")
+    __slots__ = ("record", "caller", "values", "loads")
 
-    def __init__(self, record: "Model", caller: _Caller) -> None:
+    def __init__(self, record: "Model", caller: _Caller, loads: _EventLoads | None = None) -> None:
+        assert loads is None or loads.caller == caller  # a receiver group's loads never serve another caller
         self.record = record
         self.caller = caller
         self.values = cast(dict[str, Any], to_jsonable(record))
+        self.loads = loads
 
 
 def _read_field(root: Any, name: str) -> object:
@@ -1362,12 +1387,12 @@ class _Builder:
                     outcomes[index] = exc
             return outcomes
 
-        def present(caller: _Caller, value: Any) -> Any:
+        def present(caller: _Caller, value: Any, loads: _EventLoads | None) -> Any:
             if value is None:
                 return None
             if many:
-                return [_Row(record, caller) for record in cast("list[Model]", value)]
-            return _Row(cast("Model", value), caller)
+                return [_Row(record, caller, loads) for record in cast("list[Model]", value)]
+            return _Row(cast("Model", value), caller, loads)
 
         async def load_batch(request: _LoadContext, rows: list[_Row], caller: _Caller) -> list[Any]:
             from bast.models.persistence import load_related  # a model exists, so the model layer is loaded
@@ -1391,9 +1416,9 @@ class _Builder:
                         # (and log) it once, then give each key its own copy.
                         converted: dict[int, GraphQLError] = {}
                         results: list[Any] = []
-                        for value, refusal in zip(loaded, refusals, strict=True):
+                        for row, value, refusal in zip(rows, loaded, refusals, strict=True):
                             if refusal is None:
-                                results.append(present(caller, value))
+                                results.append(present(caller, value, row.loads))  # nested levels share too
                                 continue
                             if id(refusal) not in converted:
                                 converted[id(refusal)] = _as_graphql_error(refusal, where)
@@ -1428,8 +1453,24 @@ class _Builder:
             except Exception as exc:
                 raise _as_graphql_error(exc, where) from None
             key = (_root_key(info.path), type(row.record), relation.name)
-            # No await before `load`: sibling rows must all join the batch before it dispatches.
-            return await request.relation_loader(key, lambda: make_loader(request)).load(row)
+            loads = row.loads
+            if loads is None:  # a query or mutation: its own loads
+                # No await before `load`: sibling rows must all join the batch before it dispatches.
+                return await request.relation_loader(key, lambda: make_loader(request)).load(row)
+            # A subscription event: the first subscription of the receiver group to reach this row's relation
+            # loads it (batched with its siblings, as above); the others await that load.
+            shared = loads.results.get((id(row), relation.name))
+            if shared is None:
+                # `load` gives a future (`ensure_future` hands it back as it is), so no await before it either.
+                future = asyncio.ensure_future(request.relation_loader(key, lambda: make_loader(request)).load(row))
+                loads.results[(id(row), relation.name)] = (row, future)
+                future.add_done_callback(_retrieved)  # read by whoever awaits it; never "never retrieved"
+                # Shielded: a subscription ended (or timed out) meanwhile must not cancel the others' result.
+                return await asyncio.shield(future)
+            try:
+                return await asyncio.shield(shared[1])
+            except GraphQLError as error:
+                raise _copy_error(error) from None  # each subscription's error its own
 
         returns: Any = Optional[list[target_cls] if many else target_cls]  # noqa: UP045
         resolve.__annotations__ = {"root": Any, "info": strawberry.Info, "return": returns}

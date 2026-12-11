@@ -27,8 +27,12 @@ the same way with no `path`. Once the check passed the resolver records on the s
 arguments and the Hub keys to hold (`stream.keys`), then calls `stream.mark_ready()` (its `on_ready` hook,
 then `stream.ready`); from then on each value put into the stream (`stream.put`: a `_Row` for a model field,
 the id for `deleted`, the JSON for a JSON event) is executed against the document and yielded, until
-`stream.close()`. Before each value the relation-load
-counter is reset, so `GRAPHQL_MAX_RELATION_LOADS` is per event.
+`stream.close()`. Before each value the relation-load counter is reset, so `GRAPHQL_MAX_RELATION_LOADS` is per
+event (and per subscription). The subscriptions of one receiver group share the relation loads of one event
+(`bast.graphql._EventLoads`, on the row the group was given), so an event costs one load per relation and level
+per group, not per subscription. Each event's run is bounded (`SubscriptionContext.event_timeout`); past it the
+connection ends the subscription with `busy`. A `deleted` subscription ends (`complete`) once it has delivered
+its id, and an id-scoped one whose record its caller can no longer see ends with `not_found` (`Refused`).
 """
 
 import asyncio
@@ -263,19 +267,30 @@ class SubscriptionContext(_LoadContext):
 
     `slots` is shared by every subscription of the process (whoever makes the contexts makes it, with 8
     turns): a burst of events to many subscribers cannot take more database connections than that for
-    relation loads. `nested_lock` and the relation-load counter are this subscription's own."""
+    relation loads. `nested_lock` and the relation-load counter are this subscription's own; the loads
+    themselves are shared with the other subscriptions of its receiver group, per event (`_EventLoads`)."""
 
     via: Via = "websocket"
     unit: str = "event"
 
     def __init__(
-        self, caller: _Caller, stream: SubscriptionStream, settings: Settings, slots: asyncio.Semaphore
+        self,
+        caller: _Caller,
+        stream: SubscriptionStream,
+        settings: Settings,
+        slots: asyncio.Semaphore,
+        event_timeout: float | None = None,
     ) -> None:
         super().__init__(slots, settings.graphql_max_relation_loads)
         self.caller = caller
         """Who the subscription runs as: replaced by the connection when a re-check finds the caller's roles
         changed (`GraphQLConnection._recheck_subscriptions`)."""
         self.stream = stream
+        self.event_timeout = event_timeout
+        """Seconds one event may take to run, from the moment it is taken from the stream; None: no bound."""
+        self.deadline: asyncio.Timeout | None = None
+        """Set by whoever iterates the subscription (`GraphQLConnection._run`), around it: `_deliver` arms it
+        with `event_timeout` as it yields an event, and disarms it when the next is asked for."""
 
 
 async def _deliver(context: SubscriptionContext) -> AsyncGenerator[Any]:
@@ -284,7 +299,10 @@ async def _deliver(context: SubscriptionContext) -> AsyncGenerator[Any]:
     shows what the caller, as they are now, could not see. `Refused` for the current caller ends the stream with
     `not_found` (`stream.ending`); a `deleted` subscription ends once it has delivered its id (`complete`)."""
     stream = context.stream
+    loop = asyncio.get_running_loop()
     while True:
+        if context.deadline is not None:
+            context.deadline.reschedule(None)  # waiting for an event is not running one
         value = await stream.events.get()
         if value is _CLOSED or stream.closed:
             return
@@ -296,6 +314,8 @@ async def _deliver(context: SubscriptionContext) -> AsyncGenerator[Any]:
             stream.ending = _as_graphql_error(NotFound(f"{field.model.__name__} not found"), "subscription")
             return
         context.relation_loads = 0  # the limit is per event
+        if context.deadline is not None and context.event_timeout is not None:
+            context.deadline.reschedule(loop.time() + context.event_timeout)
         yield value
         if field is not None and field.by_id == "required":
             return  # the record is gone: this subscription can never fire again

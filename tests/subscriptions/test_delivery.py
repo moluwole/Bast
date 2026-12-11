@@ -286,6 +286,124 @@ async def test_nested_relations_in_a_payload_load_one_batch_per_level(client: Te
     assert relations == {"relation lines": 1, "relation order": 1, "relation customer": 1}
 
 
+@pytest.fixture
+def loads(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str, int]]:
+    """Every `load_related` call while the test runs: (relation, actor id, records)."""
+    from bast._context import current_context
+    from bast.models import persistence
+
+    calls: list[tuple[str, str, int]] = []
+    original = persistence.load_related
+
+    async def counted(records: Any, name: str) -> Any:
+        calls.append((name, str(current_context().actor.id), len(records)))
+        return await original(records, name)
+
+    monkeypatch.setattr(persistence, "load_related", counted)
+    return calls
+
+
+async def _relation_loads_for(client: TestClient, user: Any, queries: list[str], calls: list[Any]) -> list[Any]:
+    """The relation loads one `place_order` by `user` costs with `queries` subscribed (as `user`, on one socket)."""
+    async with graphql(client, user) as socket:
+        ids = [await socket.subscribed(query) for query in queries]
+        calls.clear()
+        await place(client, user, "tea", customer="Bo", skus=["A", "B"])
+        frames = [await socket.frame() for _ in ids]
+        assert sorted(frame["id"] for frame in frames) == sorted(ids)
+        assert all(frame["type"] == "next" and "errors" not in frame["payload"] for frame in frames), frames
+        return sorted(calls)
+
+
+async def test_identical_subscriptions_share_their_relation_loads(
+    client: TestClient, loads: list[tuple[str, str, int]]
+) -> None:
+    owner, buyer, _ = await team(client)
+    query = "subscription { orderCreated { id customer { name } lines { sku order { item customer { name } } } } }"
+    one = await _relation_loads_for(client, buyer, [query], loads)
+    many = await _relation_loads_for(client, buyer, [query] * 6, loads)
+    assert one == many  # one statement per relation and level, however many subscribe
+    assert [name for name, _, _ in one] == ["customer", "customer", "lines", "order"]
+
+
+async def test_different_selections_of_one_caller_share_their_relation_loads(
+    client: TestClient, loads: list[tuple[str, str, int]]
+) -> None:
+    owner, buyer, _ = await team(client)
+    queries = [
+        "subscription { orderCreated { customer { name } } }",
+        "subscription { orderCreated { id customer { id } lines { sku } } }",
+        "subscription { orderCreated { item lines { id order { id } } } }",
+        "subscription { orderCreated { lines { sku } } }",
+    ]
+    assert [name for name, _, _ in await _relation_loads_for(client, buyer, queries, loads)] == [
+        "customer", "lines", "order",
+    ]
+
+
+async def test_receiver_groups_never_share_relation_loads(
+    client: TestClient, loads: list[tuple[str, str, int]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bast.realtime.graphql_ws import GraphQLConnection
+
+    owner, buyer, _ = await team(client)
+    rows: list[Any] = []
+    original = GraphQLConnection.deliver
+
+    def deliver(self: GraphQLConnection, key: str, record_id: int | None, value: Any) -> None:
+        rows.append(value)
+        original(self, key, record_id, value)
+
+    monkeypatch.setattr(GraphQLConnection, "deliver", deliver)
+    query = "subscription { orderCreated { customer { name } } }"
+    async with graphql(client, owner) as boss, graphql(client, buyer) as socket:
+        seen = [await boss.subscribed(query), await boss.subscribed(query)]
+        theirs = [await socket.subscribed(query), await socket.subscribed(query)]
+        loads.clear()
+        await place(client, buyer, customer="Bo")
+        for id in seen:
+            assert await boss.data(id) == {"orderCreated": {"customer": {"name": "Bo"}}}
+        for id in theirs:
+            assert await socket.data(id) == {"orderCreated": {"customer": {"name": "Bo"}}}
+    # One load per receiver group, each as its own actor: never one group's result for the other.
+    assert sorted(loads) == sorted([("customer", str(owner.id), 1), ("customer", str(buyer.id), 1)])
+    by_caller = {row.caller: row.loads for row in rows}
+    caches = list(by_caller.values())
+    assert len(caches) == 2 and caches[0] is not caches[1]
+    assert all(cache.caller == caller for caller, cache in by_caller.items())
+
+
+async def test_an_event_that_runs_too_long_ends_its_subscription_busy(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    from bast.models import persistence
+
+    owner, buyer, _ = await team(client)
+    original = persistence.load_related
+    stuck = asyncio.Event()
+
+    async def hangs(records: Any, name: str) -> Any:
+        if name == "lines":
+            await stuck.wait()  # a stalled database call
+        return await original(records, name)
+
+    monkeypatch.setattr(persistence, "load_related", hangs)
+    monkeypatch.setattr(runtime(), "event_timeout", 0.3)
+    async with graphql(client, buyer) as socket:
+        slow = await socket.subscribed("subscription { orderCreated { lines { sku } } }")
+        fast = await socket.subscribed("subscription { orderCreated { id } }")
+        order = await place(client, buyer, skus=["A"])
+        frames = {frame["id"]: frame for frame in [await socket.frame(), await socket.frame()]}
+        assert frames[fast]["payload"] == {"data": {"orderCreated": {"id": order}}}
+        ended = frames[slow]
+        assert ended["type"] == "error", ended
+        assert [error["extensions"]["code"] for error in ended["payload"]] == ["busy"]
+        assert set(socket.connection.streams) == {fast}  # ended; the connection and the other go on
+        stuck.set()
+
+
 async def test_relation_loads_in_an_event_run_via_websocket(
     client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:

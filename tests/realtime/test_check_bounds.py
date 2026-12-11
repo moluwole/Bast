@@ -191,7 +191,7 @@ async def _hang_checks(runtime: Any, monkeypatch: pytest.MonkeyPatch) -> tuple[a
 async def test_a_demoted_member_receives_no_push_while_their_re_check_is_pending(
     shop: ShopFactory, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from tests.realtime.test_push import _member
+    from tests.realtime.test_push import _member  # pyright: ignore[reportPrivateUsage]
 
     async with shop(realtime_recheck_interval=3600) as client:
         owner = await client.users.create(org="Acme")

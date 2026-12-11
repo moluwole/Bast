@@ -323,3 +323,34 @@ async def test_a_watched_record_the_get_policy_refuses_is_forbidden(
             assert [error["extensions"]["code"] for error in refused["payload"]["errors"]] == ["forbidden"]
             assert await socket.frame() == {"id": id, "type": "complete"}
         assert not socket.connection.streams
+
+
+async def test_a_row_read_for_the_old_caller_is_not_delivered_after_a_re_check(
+    shop: AppFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    async with shop(realtime_recheck_interval=3600) as client:
+        owner, buyer, _ = await team(client)
+        async with graphql(client, owner) as socket:
+            id = await socket.subscribed("subscription { orderCreated { id } }")
+            realtime = runtime()
+            original = realtime._read_record  # pyright: ignore[reportPrivateUsage]
+            started, release = asyncio.Event(), asyncio.Event()
+
+            async def held(*args: Any, **kwargs: Any) -> Any:
+                record = await original(*args, **kwargs)  # read as the owner, who sees every order
+                started.set()
+                await release.wait()
+                return record
+
+            monkeypatch.setattr(realtime, "_read_record", held)
+            await place(client, buyer)
+            await asyncio.wait_for(started.wait(), 3)
+            await _demote(owner)
+            await socket.connection.recheck()  # a member now: the buyer's order is no longer theirs to see
+            monkeypatch.setattr(realtime, "_read_record", original)
+            release.set()
+            own = await place(client, owner)
+            # The row read as the owner never reaches the member: their first event is their own order.
+            assert await socket.data(id) == {"orderCreated": {"id": own}}

@@ -46,7 +46,7 @@ from bast._context import Via, open_context
 from bast._naming import camel, snake_case
 from bast.actions import ActionSpec
 from bast.errors import ConfigurationError
-from bast.graphql import _as_graphql_error, _Builder, _Caller, _check_name, _LoadContext  # pyright: ignore[reportPrivateUsage]
+from bast.graphql import _as_graphql_error, _Builder, _Caller, _check_name, _LoadContext, _Row  # pyright: ignore[reportPrivateUsage]
 from bast.settings import Settings
 from bast.subscriptions import MODEL_EVENTS, declared
 
@@ -200,12 +200,16 @@ class SubscriptionContext(_LoadContext):
 
 
 async def _deliver(context: SubscriptionContext) -> AsyncGenerator[Any]:
-    """Yield each value put into the context's stream until it is closed."""
+    """Yield each value put into the context's stream until it is closed. A record read for another caller than
+    the subscription's current one (read before a re-check replaced it: other roles) is skipped: an event never
+    shows what the caller, as they are now, could not see."""
     stream = context.stream
     while True:
         value = await stream.events.get()
         if value is _CLOSED or stream.closed:
             return
+        if isinstance(value, _Row) and value.caller != context.caller:
+            continue
         context.relation_loads = 0  # the limit is per event
         yield value
 

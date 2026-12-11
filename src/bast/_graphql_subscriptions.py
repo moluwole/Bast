@@ -187,6 +187,7 @@ class SubscriptionContext(_LoadContext):
     relation loads. `nested_lock` and the relation-load counter are this subscription's own."""
 
     via: Via = "websocket"
+    unit: str = "event"
 
     def __init__(
         self, caller: _Caller, stream: SubscriptionStream, settings: Settings, slots: asyncio.Semaphore

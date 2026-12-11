@@ -254,6 +254,22 @@ async def test_relation_load_limit_is_per_event(shop: AppFactory) -> None:
             assert frames[id]["payload"] == {"data": {"orderCreated": {"lines": [{"sku": "D"}]}}}
             errors = frames[two]["payload"]["errors"]
             assert [error["extensions"]["code"] for error in errors] == ["bad_request"]
+            assert errors[0]["message"].startswith("This event loads more than 1 relations"), errors
+
+
+async def test_the_depth_limit_applies_through_the_socket(shop: AppFactory) -> None:
+    async with shop(graphql_max_depth=1) as client:
+        owner, buyer, _ = await team(client)
+        async with graphql(client, buyer) as socket:
+            id = await socket.subscribe("subscription { orderCreated { customer { name } } }")
+            answer = await socket.frame()
+            assert answer["type"] == "error" and answer["id"] == id, answer
+            assert [error["extensions"]["code"] for error in answer["payload"]] == ["bad_request"]
+            assert "exceeds maximum operation depth of 1" in answer["payload"][0]["message"]
+            assert not socket.connection.streams
+            shallow = await socket.subscribed("subscription { orderCreated { id } }")  # within the limit
+            order = await place(client, buyer)
+            assert await socket.data(shallow) == {"orderCreated": {"id": order}}
 
 
 # --- declared events ----------------------------------------------------------------------------------

@@ -732,6 +732,8 @@ class _LoadContext:
     via: Via = "graphql"
     """The door relation loads open their context as: "graphql" for a request, "websocket" for a subscription
     (whose events arrive through, and are re-read as, the WebSocket door)."""
+    unit: str = "request"
+    """What the relation-load limit counts per, in its refusal: "request", or "event" for a subscription."""
 
     def __init__(self, slots: asyncio.Semaphore, max_relation_loads: int) -> None:
         self.slots = slots
@@ -763,7 +765,7 @@ class _LoadContext:
         self.relation_loads += 1
         limit = self._max_relation_loads
         if self.relation_loads > limit:
-            raise _RequestTooLarge(f"This request loads more than {limit} relations; ask for fewer records or levels")
+            raise _RequestTooLarge(f"This {self.unit} loads more than {limit} relations; ask for fewer records or levels")
 
 
 class _RequestContext(_LoadContext):

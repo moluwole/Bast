@@ -471,6 +471,16 @@ def test_a_retried_shard_is_not_marked_dirty_by_its_noisy_attempt(tmp_path: Path
     assert run.tree_dirty(tmp_path) is True
 
 
+def test_the_noisy_attempt_is_still_uploaded_and_ignored_by_git() -> None:
+    # Left out of the dirty check, it must still reach the shard's artifact for a person to look at, and the
+    # repository's .gitignore keeps it out of `git status` too.
+    repo = Path(__file__).resolve().parents[2]
+    name = _noisy_attempt_name()
+    workflow = (repo / ".github" / "workflows" / "bench.yml").read_text()
+    assert f"\n            {name}\n" in workflow, f"{name} is not in the shard upload's path list"
+    assert f"/{name}" in (repo / ".gitignore").read_text().splitlines()
+
+
 def test_only_the_noisy_attempt_at_the_top_is_left_out(tmp_path: Path) -> None:
     _git(tmp_path, "init", "-q")
     (tmp_path / "keep.txt").write_text("k\n")

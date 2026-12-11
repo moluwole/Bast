@@ -816,7 +816,8 @@ def tree_dirty(root: Path) -> bool:
     """Whether the checkout at `root` differs from its commit, leaving out what the ladder itself writes:
     bench/RESULTS.md, bench/ladder/results.json, any failed run's `*.partial.json` under bench/, and the top
     level's noisy-attempt.json, where bench.yml sets aside a noisy shard's first measurement before measuring
-    again (counting it would mark the retry "(dirty)" and `report merge` would refuse the shards)."""
+    again (counting it would mark the retry "(dirty)" and `report merge` would refuse the shards). .gitignore
+    lists it too; the exclusion here also covers a checkout whose .gitignore does not. Nothing reads that file."""
     return bool(sh("git", "-C", str(root), "status", "--porcelain", "--", ".", ":!bench/RESULTS.md",
                    ":!bench/ladder/results.json", ":(exclude,glob)bench/**/*.partial.json",
                    ":(exclude,top,literal)noisy-attempt.json"))

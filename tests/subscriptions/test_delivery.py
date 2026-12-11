@@ -467,6 +467,45 @@ async def test_a_timeout_that_is_not_the_event_deadline_is_an_internal_error(
         assert not socket.connection.streams
 
 
+async def test_a_failure_in_the_source_stream_is_an_internal_error_logged_with_its_field(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+
+    from bast import _graphql_subscriptions as subscriptions
+
+    _, buyer, _ = await team(client)
+    secret = "postgres://admin:hunter2@db.internal/shop"
+    boom = object()
+    original = subscriptions._Pending.get  # pyright: ignore[reportPrivateUsage]
+
+    async def fails_on_boom(self: Any) -> Any:
+        value = await original(self)
+        if value is boom:
+            raise RuntimeError(f"connection to {secret} lost")  # a bug inside Bast's own stream
+        return value
+
+    monkeypatch.setattr(subscriptions._Pending, "get", fails_on_boom)  # pyright: ignore[reportPrivateUsage]
+    caplog.set_level(logging.ERROR, logger="bast.graphql")
+    async with graphql(client, buyer) as socket:
+        id = await socket.subscribed("subscription { orderCreated { id } }")
+        socket.connection.streams[id].put(boom)
+        failed = await socket.frame()
+        # Exactly this, so nothing of the exception (message, type, traceback) is in the frame.
+        assert failed == {
+            "id": id,
+            "type": "next",
+            "payload": {"data": None, "errors": [{"message": "Internal server error", "extensions": {"code": "internal_error"}}]},
+        }, failed
+        assert await socket.frame() == {"id": id, "type": "complete"}
+        assert not socket.connection.streams
+        await socket.ws.send_json({"type": "ping"})
+        assert await socket.frame() == {"type": "pong"}  # the connection goes on
+    logged = [record for record in caplog.records if record.name == "bast.graphql" and record.exc_info]
+    assert [record.getMessage() for record in logged] == ["Unhandled error in subscription orderCreated"]
+    assert secret in str(logged[0].exc_info[1])  # the detail stays server-side  # pyright: ignore[reportOptionalSubscript]
+
+
 async def test_relation_loads_in_an_event_run_via_websocket(
     client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:

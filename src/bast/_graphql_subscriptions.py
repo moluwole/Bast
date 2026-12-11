@@ -438,35 +438,46 @@ async def _deliver(context: SubscriptionContext) -> AsyncGenerator[Any]:
     roles) is skipped: an event never
     shows what the caller, as they are now, could not see. `Refused` for the current caller ends the stream with
     `not_found` (`stream.ending`); a `deleted` subscription ends once it has delivered its id, and an
-    `updated(id)` one at `GONE` (its record was deleted), both answered `complete`."""
+    `updated(id)` one at `GONE` (its record was deleted), both answered `complete`.
+
+    An exception the stream itself raises (a bug in Bast, not a resolver's error, which graphql-core answers
+    in the event's own result) is answered as `_as_graphql_error` answers a query's: logged with the field,
+    `internal_error` with no detail. Left to Strawberry, its own message would reach the client, coded
+    `bad_request`."""
     stream = context.stream
     loop = asyncio.get_running_loop()
-    while True:
-        if context.deadline is not None:
-            context.deadline.reschedule(None)  # waiting for an event is not running one
-        value = await stream.events.get()
-        if value is _CLOSED or value is GONE or stream.closed:
-            return
-        if isinstance(value, Refused | _Row | Checked) and value.caller != context.caller:
-            continue
+    try:
+        while True:
+            if context.deadline is not None:
+                context.deadline.reschedule(None)  # waiting for an event is not running one
+            value = await stream.events.get()
+            if value is _CLOSED or value is GONE or stream.closed:
+                return
+            if isinstance(value, Refused | _Row | Checked) and value.caller != context.caller:
+                continue
+            field = stream.field
+            if isinstance(value, Refused):
+                assert field is not None and field.model is not None  # only a record's subscribers are refused
+                stream.ending = _as_graphql_error(NotFound(f"{field.model.__name__} not found"), "subscription")
+                return
+            if isinstance(value, Checked):
+                context.shared = (value.caller, value.executions)
+                value = value.data
+            elif isinstance(value, _Row) and value.loads is not None:
+                context.shared = (value.caller, value.loads.executions)
+            else:
+                context.shared = None
+            context.relation_loads = 0  # the limit is per event
+            if context.deadline is not None and context.event_timeout is not None:
+                context.deadline.reschedule(loop.time() + context.event_timeout)
+            yield value
+            if field is not None and field.by_id == "required":
+                return  # the record is gone: this subscription can never fire again
+    except GraphQLError:
+        raise  # already the client's answer
+    except Exception as exc:
         field = stream.field
-        if isinstance(value, Refused):
-            assert field is not None and field.model is not None  # only a record's subscribers are refused
-            stream.ending = _as_graphql_error(NotFound(f"{field.model.__name__} not found"), "subscription")
-            return
-        if isinstance(value, Checked):
-            context.shared = (value.caller, value.executions)
-            value = value.data
-        elif isinstance(value, _Row) and value.loads is not None:
-            context.shared = (value.caller, value.loads.executions)
-        else:
-            context.shared = None
-        context.relation_loads = 0  # the limit is per event
-        if context.deadline is not None and context.event_timeout is not None:
-            context.deadline.reschedule(loop.time() + context.event_timeout)
-        yield value
-        if field is not None and field.by_id == "required":
-            return  # the record is gone: this subscription can never fire again
+        raise _as_graphql_error(exc, f"subscription {field.name if field is not None else '?'}") from None
 
 
 async def _check_in_turn(

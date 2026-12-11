@@ -131,8 +131,9 @@ class _Diag:
             DatabaseRefusal("IntegrityError", "23000", None),
         ),
         (_Orig(f"something odd about {SECRET_EMAIL}"), DatabaseRefusal("IntegrityError", None, None)),
+        (_Orig("alice", "a five-letter value first"), DatabaseRefusal("IntegrityError", None, None)),  # not a SQLSTATE
     ],
-    ids=["asyncpg", "psycopg", "sqlite-unique", "sqlite-not-null", "sqlite-foreign-key", "mysql", "mssql", "unknown"],
+    ids=["asyncpg", "psycopg", "sqlite-unique", "sqlite-not-null", "sqlite-foreign-key", "mysql", "mssql", "unknown", "not-a-sqlstate"],
 )
 def test_the_refusal_names_the_code_and_constraint_only(orig: Exception, expected: DatabaseRefusal) -> None:
     refusal = refusal_of(IntegrityError("INSERT INTO users VALUES (?)", (SECRET_EMAIL,), orig))

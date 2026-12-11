@@ -289,6 +289,7 @@ when it happens:
 | What | Sent | Then |
 |---|---|---|
 | The document is refused before anything runs: a syntax error, an unknown field, wrong variables, past `GRAPHQL_MAX_DEPTH`, more than one root field, not a subscription | `error`, a list of errors with code `bad_request` | the subscription never started; the id is free |
+| The document (`query`) is over `GRAPHQL_MAX_SUBSCRIPTION_DOCUMENT_BYTES` (8 KiB): refused before it is parsed or validated | `error`, code `bad_request` | as above |
 | More than `GRAPHQL_MAX_SUBSCRIPTIONS` subscriptions at once | `error`, code `bad_request` | as above |
 | `subscribe` sent faster than the connection's pace (a burst of 20, then 5 a second, as on `/realtime`) | `error`, code `rate_limited` | as above; send it again later |
 | The subscribe check refuses: the policy says no (`forbidden`), the record is not visible (`not_found`) | `next` with `{"data": null, "errors": [...]}`, the body a refused query gets | `complete`; the id is free |
@@ -444,6 +445,7 @@ and TLS: see [Security](../project/security.md#what-bast-leaves-to-you).
 | Limit | Setting (default) | What happens past it |
 |---|---|---|
 | Subscriptions per connection | `GRAPHQL_MAX_SUBSCRIPTIONS` (20) | the `subscribe` is answered `error`, `bad_request` |
+| Size of a subscription's document (the `query` string, in UTF-8 bytes) | `GRAPHQL_MAX_SUBSCRIPTION_DOCUMENT_BYTES` (8192) | the `subscribe` is answered `error`, `bad_request`, before the document is parsed or validated |
 | Selection depth of a subscription | `GRAPHQL_MAX_DEPTH` (10) | the `subscribe` is answered `error`, `bad_request` |
 | Root fields | one per subscription (GraphQL's rule; `GRAPHQL_MAX_ROOT_FIELDS` cannot raise it) | the `subscribe` is answered `error`, `bad_request` |
 | Relation loads | `GRAPHQL_MAX_RELATION_LOADS` (2000), **per event** | further relation fields in that event are `null` with a `bad_request` error |
@@ -454,8 +456,19 @@ and TLS: see [Security](../project/security.md#what-bast-leaves-to-you).
 | Connections per caller | `REALTIME_MAX_CONNECTIONS_PER_USER` (10), counted with `/realtime` connections, per process | the new connection is closed `4429` |
 | Message size, silence, time to `connection_init`, connections waiting for it | `REALTIME_MAX_MESSAGE_BYTES`, `REALTIME_IDLE_TIMEOUT`, `REALTIME_AUTH_TIMEOUT`, `REALTIME_MAX_PENDING_PER_ADDRESS`, `REALTIME_MAX_PENDING` | as on [`/realtime`](realtime.md#limits) |
 
-`GRAPHQL_MAX_SUBSCRIPTIONS` is the one setting of its own (at least 1). The subscribe pace still applies to it:
-a connection reaches its first 20 subscriptions in a burst, and any above 20 at 5 a second. Everything else is a
+`GRAPHQL_MAX_SUBSCRIPTIONS` and `GRAPHQL_MAX_SUBSCRIPTION_DOCUMENT_BYTES` are the two settings of their own (each at
+least 1). The subscribe pace still applies to the first: a connection reaches its first 20 subscriptions in a
+burst, and any above 20 at 5 a second. The second exists because a document is parsed and validated on the event
+loop, in time that grows with its size and faster still with its shape: without it a document could be as large as a message
+(`REALTIME_MAX_MESSAGE_BYTES`, 64 KiB), and one client's burst of 20 could hold the loop, and every other request,
+for seconds. A refused document still spends its subscribe from the pace. Raise it only as far as your largest
+real subscription needs; whichever of it and `REALTIME_MAX_MESSAGE_BYTES` is smaller applies.
+
+The size cap is defence in depth, not a bound on validation time. graphql-core's overlapping-fields rule takes
+time that grows with the square of how many fields share a name in one selection, so a crafted document under
+8 KiB (hundreds of small fragments spread into one selection, say) can still hold the event loop for 0.5 to 2
+seconds, and a connection's burst of 20 for far longer. The same is true of `POST /graphql`, bounded only by
+`REQUEST_MAX_BYTES`. See [Known limitations](../limitations.md#graphql). Everything else is a
 `REALTIME_*` or `GRAPHQL_*` setting: see [Realtime settings](realtime.md#settings) and the [settings
 reference](../reference/settings.md). `REALTIME_MAX_SUBSCRIPTIONS` counts `/realtime` channels and does not apply
 here. How subscription work shares the database pool is in [What it costs](#what-it-costs).

@@ -21,6 +21,17 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
   cap (100 records per parent). Relation fields are loaded in batches (one query per relation per level
   within a root field), but the relation-load limit still counts relation fields, not queries. There is
   no finer cost analysis.
+- **A crafted document can hold the event loop while it is validated, on both doors.** graphql-core parses
+  and validates a document on the event loop, and one of its rules (overlapping fields) takes time that grows
+  with the square of how many fields share a name in one selection, fragments included. A document of a few
+  kilobytes, such as hundreds of small fragments spread into one selection, can take 0.5 to 2 seconds, during
+  which no other request in that process runs. A GraphQL subscribe over the WebSocket is capped at
+  `GRAPHQL_MAX_SUBSCRIPTION_DOCUMENT_BYTES` (8 KiB), refused before it is validated (measured: about 0.5 to 2
+  seconds at 8 KiB, against 2 to 6 seconds at the 64 KiB message size); an HTTP `POST /graphql` is bounded only by
+  `REQUEST_MAX_BYTES` (1 MiB), where larger documents of the same shapes can cost longer still. Neither is a bound on the shape:
+  anonymous callers can send such documents, a subscribe at the connection's pace (20, then 5 a second). Until
+  Bast bounds a document's shape before validation, put a rate limit or a request-size limit for `/graphql` at
+  your proxy.
 - A GraphQL request holds at most `GRAPHQL_MAX_CONNECTIONS` (1) database connections at once: root fields
   and relation loads wait their turn, so a wide query cannot take the pool (while the setting stays below
   the pool size). At the default, its root fields read one after another rather than in parallel.
@@ -84,6 +95,8 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
 replay, connection limits are per process, and revocations Bast is not told about wait for the periodic
 re-check. Beyond those:
 
+- **A crafted subscribe document can hold the event loop while it is validated**, within the 8 KiB
+  `GRAPHQL_MAX_SUBSCRIPTION_DOCUMENT_BYTES` cap: see [GraphQL](#graphql) above.
 - **Only `save()` and `delete()` publish model changes.** Raw SQL, statements built on the session, changes
   the session flushes without a `save()`, and rows a database cascade deletes publish nothing. Every `save()`
   of a saved record publishes `updated`, even when nothing changed; repeated saves of one record in one action

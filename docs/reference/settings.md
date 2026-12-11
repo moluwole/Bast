@@ -87,6 +87,7 @@ nothing is written. See [`worker`](../cli/commands.md#worker) and
 | `GRAPHQL_MAX_RELATION_LOADS` | integer | `2000` | GraphQL | Most relation fields one request may load. Past it, further ones are `null` with a `bad_request` error |
 | `GRAPHQL_MAX_CONNECTIONS` | integer, at least 1 and at most `DATABASE_POOL_SIZE` + `DATABASE_MAX_OVERFLOW` | `1` | GraphQL | Most database connections one request holds at once. Root fields and relation loads past it wait their turn inside the request; none is refused. A larger value is refused when settings load; keep it below the pool, or one request can hold every connection |
 | `GRAPHQL_MAX_SUBSCRIPTIONS` | integer, at least 1 | `20` | GraphQL subscriptions (`realtime`) | Most [GraphQL subscriptions](../features/graphql-subscriptions.md) one WebSocket connection to `/graphql` may have running at once; one more is answered `error` with `bad_request`. The subscribe pace (a burst of 20, then 5 a second) still applies, so a value above 20 is reached at 5 subscribes a second after the first 20. `GRAPHQL_MAX_DEPTH` applies to each subscription's document and `GRAPHQL_MAX_RELATION_LOADS` to each event |
+| `GRAPHQL_MAX_SUBSCRIPTION_DOCUMENT_BYTES` | integer, at least 1 | `8192` | GraphQL subscriptions (`realtime`) | The largest document (the `query` string, counted in UTF-8 bytes) one WebSocket `subscribe` to `/graphql` may carry. A larger one is answered `error` with `bad_request` before it is parsed or validated, both of which run on the event loop. Whichever of it and `REALTIME_MAX_MESSAGE_BYTES` is smaller applies. It bounds size, not validation time: a crafted document under it can still hold the loop for seconds (see [Known limitations](../limitations.md#graphql)). HTTP GraphQL requests are bounded only by `REQUEST_MAX_BYTES` |
 | `GRAPHQL_IDE` | true or false | none | GraphQL | Serve GraphiQL at `GET /graphql`. No fixed default: unset or empty, it follows `DEBUG`; `true` or `false` overrides it. Introspection is always on |
 
 ## Jobs
@@ -148,7 +149,7 @@ See [Rate limiting](../features/rate-limiting.md). `TRUSTED_PROXIES`, under Core
 See [Realtime](../features/realtime.md). The origin check reads `APP_URL` and `CORS_ALLOWED_ORIGINS`;
 `TRUSTED_PROXIES` sets the address anonymous connections are counted by. [GraphQL
 subscriptions](../features/graphql-subscriptions.md) at `/graphql` read every `REALTIME_*` setting above except
-`REALTIME_MAX_SUBSCRIPTIONS`, and `GRAPHQL_MAX_SUBSCRIPTIONS`.
+`REALTIME_MAX_SUBSCRIPTIONS`, and `GRAPHQL_MAX_SUBSCRIPTIONS` and `GRAPHQL_MAX_SUBSCRIPTION_DOCUMENT_BYTES`.
 
 Subscription delivery uses the app's database pool, beside requests: group re-reads, relation loads, subscribe
 checks and subscription re-checks can each hold up to eight connections at once in each process, and credential

@@ -120,10 +120,14 @@ from graphql import (
     FieldNode,
     FragmentSpreadNode,
     GraphQLError,
+    GraphQLSyntaxError,
     InlineFragmentNode,
     OperationDefinitionNode,
+    OperationType,
     SelectionSetNode,
     ValidationRule,
+    get_operation_ast,
+    parse,
 )
 from cross_web import AsyncHTTPRequestAdapter
 from starlette.datastructures import UploadFile
@@ -134,7 +138,7 @@ from starlette.types import Receive, Scope, Send
 from strawberry.asgi import GraphQL
 from strawberry.dataloader import DataLoader
 from strawberry.extensions import AddValidationRules, QueryDepthLimiter
-from strawberry.http import GraphQLHTTPResponse
+from strawberry.http import GraphQLHTTPResponse, GraphQLRequestData
 from strawberry.scalars import JSON
 from strawberry.schema.config import StrawberryConfig
 from strawberry.types.scalar import ScalarDefinition
@@ -800,6 +804,29 @@ class _RequestContext(_LoadContext):
         return _Caller(outcome.actor, outcome.organization_id)
 
 
+_OVER_HTTP: Final = "Subscriptions are served over WebSocket at /graphql."
+
+
+def _is_subscription(request_data: GraphQLRequestData) -> bool:
+    """Whether the operation `request_data` runs is a subscription. Only a document that names the keyword is
+    parsed (a second time: Strawberry parses it again to run it); one that does not parse is left to Strawberry
+    to refuse as it does today."""
+    query = request_data.query
+    if not isinstance(query, str) or "subscription" not in query:  # pyright: ignore[reportUnnecessaryIsInstance]
+        return False
+    try:
+        document = parse(query)
+    except GraphQLSyntaxError:
+        return False
+    operation = get_operation_ast(document, request_data.operation_name)
+    return operation is not None and operation.operation == OperationType.SUBSCRIPTION
+
+
+def _over_http() -> ExecutionResult:
+    """The answer to a subscription sent over HTTP: the error shape of any other bad request."""
+    return ExecutionResult(data=None, errors=[GraphQLError(_OVER_HTTP, extensions={"code": "bad_request"})])
+
+
 _BAD_MAP: Final = "The multipart request's map must give each file at most one path, under `variables.`"
 _NOT_A_FILE: Final = "The multipart request's map names a part that is not a file"
 
@@ -834,6 +861,39 @@ class GraphQLApp(GraphQL[_RequestContext, None]):
 
     async def get_context(self, request: Any, response: Any) -> _RequestContext:
         return _RequestContext(cast(Request, request), self._settings)
+
+    async def execute_operation(  # noqa: PLR0917
+        self,
+        request: Any,
+        request_adapter: AsyncHTTPRequestAdapter,
+        request_data: GraphQLRequestData | list[GraphQLRequestData],
+        context: _RequestContext,
+        root_value: None,
+        sub_response: Any,
+    ) -> Any:
+        """Strawberry's, except that a subscription operation is answered `bad_request` (`_over_http`), whatever
+        the `Accept` (Strawberry would run it over `multipart/mixed` or `text/event-stream`, or answer it as a
+        query with null data): subscriptions are served over WebSocket only."""
+        if not isinstance(request_data, list) and _is_subscription(request_data):
+            return _over_http()
+        return await super().execute_operation(
+            request, request_adapter, request_data, context, root_value, sub_response
+        )
+
+    async def execute_single(  # noqa: PLR0917
+        self,
+        request: Any,
+        request_adapter: AsyncHTTPRequestAdapter,
+        sub_response: Any,
+        context: _RequestContext,
+        root_value: None,
+        request_data: GraphQLRequestData,
+    ) -> ExecutionResult:
+        """Strawberry's, except that a subscription operation is answered `bad_request` (a batch's items come
+        here too)."""
+        if _is_subscription(request_data):
+            return _over_http()
+        return await super().execute_single(request, request_adapter, sub_response, context, root_value, request_data)
 
     async def process_result(self, request: Request, result: ExecutionResult) -> GraphQLHTTPResponse:
         response: GraphQLHTTPResponse = {"data": result.data}

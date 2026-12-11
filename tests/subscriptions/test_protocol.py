@@ -134,6 +134,24 @@ async def test_http_graphql_is_unchanged(client: TestClient) -> None:
     assert (await client.graphql("{ __typename }"))["data"] == {"__typename": "Query"}
 
 
+@pytest.mark.parametrize(
+    "accept",
+    [None, "application/json", 'multipart/mixed;subscriptionSpec="1.0", application/json', "text/event-stream"],
+)
+async def test_a_subscription_over_http_is_refused(client: TestClient, accept: str | None) -> None:
+    headers = {} if accept is None else {"Accept": accept}
+    for document in ("subscription { alertRaised }", "subscription Named { noteCreated { id } }"):
+        response = await client.anonymous().rest.post(PATH, json={"query": document}, headers=headers)
+        assert response.headers["content-type"].startswith("application/json"), response.text
+        body = response.json()
+        assert body.get("data") is None, body
+        assert body["errors"] == [
+            {"message": "Subscriptions are served over WebSocket at /graphql.", "extensions": {"code": "bad_request"}}
+        ]
+    # A query naming a subscription field nowhere, or a mutation, is unaffected.
+    assert (await client.graphql("query { __typename }"))["data"] == {"__typename": "Query"}
+
+
 # --- connection_init ------------------------------------------------------------------------------
 
 

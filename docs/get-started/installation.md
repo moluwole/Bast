@@ -71,7 +71,8 @@ with the extras you need (here `sqlite` and `auth`, for the tutorial):
 The version is pinned on purpose. While Bast 2 is a pre-release, any version may change the public API
 ([API stability](../project/stability.md)), so move to the next one deliberately, with the
 [upgrade guide](../project/upgrading.md). `pip install --pre "Bast[sqlite,auth]"` also works and takes
-the newest pre-release, but `--pre` lets pip pick pre-releases of Bast's dependencies too.
+the newest pre-release, but `--pre` lets pip pick pre-releases of Bast's dependencies too. uv's
+equivalent is `--prerelease allow`.
 
 ## Install from a checkout
 

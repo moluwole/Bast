@@ -27,7 +27,7 @@ uv skip pre-releases unless asked:
 | You run | You get |
 |---|---|
 | `pip install Bast` | 1.0.1, until 2.0.0 is released |
-| `pip install --pre Bast` | The newest Bast 2 pre-release, and pre-releases of its dependencies where there are any |
+| `pip install --pre Bast` (uv: `uv pip install --prerelease allow Bast`) | The newest Bast 2 pre-release, and pre-releases of its dependencies where there are any |
 | `pip install "Bast==2.0.0a1"` | Exactly 2.0.0a1 |
 | `uv add "Bast==2.0.0a1"` | Exactly 2.0.0a1 (uv accepts a pinned pre-release without a flag) |
 

@@ -899,7 +899,7 @@ async def test_the_inbox_bound_counts_each_entry_of_a_batch(
 
 
 async def test_a_batch_received_is_cut_to_what_one_sender_message_holds(
-    client: TestClient, monkeypatch: pytest.MonkeyPatch
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     from bast import subscriptions
 
@@ -920,3 +920,4 @@ async def test_a_batch_received_is_cut_to_what_one_sender_message_holds(
         await realtime.receive({"kind": "graphql.batch", "messages": alerts})
         await until(lambda: len(held) == 1)
         assert held[0]["messages"] == alerts[:2]
+        assert "cut to 2" in caplog.text

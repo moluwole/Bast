@@ -189,7 +189,10 @@ class Realtime:
             ]
             if not held:
                 return
-            published = {"kind": BATCH, "messages": held[:MESSAGES_PER_PUBLISH]}  # what a sender puts in one
+            if len(held) > MESSAGES_PER_PUBLISH:  # more than Bast puts in one: not from a Bast sender
+                logger.warning("Realtime: a GraphQL batch of %d messages was cut to %d", len(held), MESSAGES_PER_PUBLISH)
+                held = held[:MESSAGES_PER_PUBLISH]
+            published = {"kind": BATCH, "messages": held}
         elif not self._has_receivers(published):
             return  # with Redis every process sees every publication: most have no subscriber here
         count = _size(published)

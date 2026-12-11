@@ -95,10 +95,10 @@ re-check. Beyond those:
   bulk writes in chunks (`ctx.chunks`, 500 a chunk by default), or raise a declared event for the batch. Not a
   setting. Each published change is read again per receiver group.
 - **At most once.** Events can be dropped under load with no word to the client: a process with 10,000
-  publications waiting (each change of a commit's message counted) drops the next message whole (logged with
-  its count), a broker that cannot be reached loses that commit's message, a receiver group whose re-read fails or takes over 5 seconds
-  misses that event, and a subscription whose queue of `REALTIME_SEND_QUEUE` events is full closes its
-  connection `1013`. Waiting `updated` events of one record are coalesced into the latest; `created`,
+  publications waiting (each change of a commit's message counted) drops the next message whole (logged with its
+  count), a broker that cannot be reached loses that commit's message, a receiver group whose re-read fails or
+  takes over 5 seconds misses that event, and a subscription whose queue of `REALTIME_SEND_QUEUE` events is full
+  closes its connection `1013`. Waiting `updated` events of one record are coalesced into the latest; `created`,
   `deleted` and declared events are not.
 - **An event shows the record as it is at delivery,** read again then, not as it was at the change: two quick
   updates may arrive showing the same, later state.

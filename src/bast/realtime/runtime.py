@@ -575,7 +575,7 @@ def _updated_key(deleted: str, record_id: int) -> str:
 
 
 def _send(connections: list[BaseConnection], channel: str, data: bytes) -> None:
-    """Queue `data` to each of `connections` still subscribed to `channel` now."""
+    """Queue `data` to each of `connections` still subscribed to `channel` now, and not re-checking it (`held`)."""
     for connection in connections:
-        if channel in connection.subscriptions:
+        if channel in connection.subscriptions and channel not in connection.held:
             connection.send(data)

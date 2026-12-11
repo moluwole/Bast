@@ -361,7 +361,7 @@ async def _check_in_turn(
     if checks is None or seconds is None:
         await check_subscribe(field, arguments, caller)
         return
-    from bast.realtime.connection import CheckTimedOut, turn
+    from bast.realtime.connection import CheckTimedOut, turn  # here: bast.realtime imports this module's users
 
     try:
         async with turn(checks, seconds):

@@ -382,12 +382,19 @@ codes](graphql-subscriptions.md#close-codes).)
     {"type": "unsubscribed", "id": null, "channel": "alerts"}
     ```
 
-A re-check that fails for a reason that is not a refusal (the database is down, or no answer within 5
-seconds) is logged and the connection is kept: the door fails open on its own infrastructure, never on a
-refusal. Credential re-checks take turns of their own, at most four at once per process, so subscription
-re-checks waiting on a stalled database never delay noticing a revoked credential. A subscription re-check that
-has no answer within 5 seconds, its wait for one of the eight process-wide turns included, drops that channel
-(`unsubscribed`), as a refusal does.
+A credential re-check that fails for a reason that is not a refusal (the database is down) is logged and the
+connection is kept: the door fails open on its own infrastructure, never on a refusal. Credential re-checks take
+turns of their own, at most four at once per process, so subscription re-checks waiting on a stalled database
+never delay noticing a revoked credential. One that has no turn and answer within 5 seconds is tried again,
+waiting half a second and doubling up to 5 seconds between tries, until it runs or the connection closes: a busy
+process delays a revocation, never drops it. The re-check a refused call asks for is skipped while every turn
+is taken, so calls refused in a loop cannot take turns from revocations.
+
+When roles change, each channel is held from that moment until its check passes: a publication on it meanwhile
+is not sent (it is dropped, not queued), so a demoted member never receives what only the old roles allowed. A
+channel whose re-check has no answer within 5 seconds, its wait for one of the eight process-wide turns
+included, is dropped (`unsubscribed`), as a refused one is. The channels are checked one after another, so a
+connection holding many of them on a stalled database takes up to 5 seconds per channel to finish.
 
 ## Limits
 
@@ -401,7 +408,7 @@ has no answer within 5 seconds, its wait for one of the eight process-wide turns
 | Waiting for `auth`, per client address | `REALTIME_MAX_PENDING_PER_ADDRESS` (10) | the handshake is refused `429` |
 | Waiting for `auth`, per process | `REALTIME_MAX_PENDING` (1000) | the handshake is refused `429` |
 | Subscribes | a burst of 20, then 5 a second | the `subscribe` is answered `rate_limited` |
-| Subscribe checks across the process | eight at once, each within 5 s, waiting for a turn included | the `subscribe` is answered `busy`; send it again |
+| Subscribe checks across the process | eight at once, each within 5 s, waiting for a turn included | the `subscribe` is answered `busy`; send it again after a backoff |
 | Unsent messages | `REALTIME_SEND_QUEUE` (256) | a slow client is closed `1013`; Bast never buffers without limit |
 
 - **Connections are counted per caller, per process.** Run four processes and one caller may hold up to four

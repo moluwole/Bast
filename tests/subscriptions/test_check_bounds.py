@@ -56,7 +56,8 @@ async def test_subscribe_checks_never_exceed_the_bound_across_connections(
         async with AsyncExitStack() as stack:
             sockets = [await stack.enter_async_context(graphql(client, owner)) for _ in range(4)]
             ids = [await socket.subscribe(ORDERS) for socket in sockets]
-            await asyncio.sleep(0.3)
+            await until(lambda: running == 2)
+            await asyncio.sleep(0.2)
             assert most == 2  # four connections subscribing at once: two checks run, the others wait their turn
             release.set()
             for socket, id in zip(sockets, ids, strict=True):

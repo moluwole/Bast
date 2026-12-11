@@ -1,14 +1,38 @@
 [build-system]
-requires = ["hatchling"]
+# Pinned: the release workflow builds with exactly this version. Raise it on purpose, after reading its changelog.
+requires = ["hatchling==1.33.0"]
 build-backend = "hatchling.build"
 
 [project]
 name = "Bast"
-version = "2.0.0.dev0"
-description = "Bast 2.0: an async Python framework that serves your models and actions as REST, GraphQL and AI tools."
+# The version lives in one place, `__version__` in src/bast/__init__.py (see [tool.hatch.version]).
+# Every 2.0.0 version before the final one must be a pre-release (2.0.0aN, 2.0.0bN, 2.0.0rcN): the name
+# `Bast` on PyPI also holds the 1.x series, and `pip install Bast` must keep resolving 1.x until 2.0.0.
+dynamic = ["version"]
+description = "Bast 2: an async Python framework that serves your models and actions as REST, GraphQL and AI tools."
 readme = "README.md"
 requires-python = ">=3.12"
-license = { file = "LICENSE" }
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Majiyagbe Oluwole" }]
+maintainers = [{ name = "Majiyagbe Oluwole" }]
+keywords = ["web framework", "async", "rest", "graphql", "mcp", "api", "laravel", "starlette", "sqlalchemy", "pydantic"]
+# The Python versions are the ones CI tests (.github/workflows/ci.yml); tests/release checks they agree.
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Web Environment",
+    "Framework :: AsyncIO",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Internet :: WWW/HTTP :: Dynamic Content",
+    "Topic :: Internet :: WWW/HTTP :: HTTP Servers",
+    "Topic :: Software Development :: Libraries :: Application Frameworks",
+    "Typing :: Typed",
+]
 # Floors are the versions the test suite runs against. Ceilings guard what Bast reaches into:
 # SQLAlchemy's lazy-loader strategy class (models/registry.py) and Strawberry's view internals
 # (graphql.py); raise them only after the suite passes on the new versions.
@@ -62,12 +86,37 @@ dev = [
     "pyyaml>=6.0",  # the `panther docker` tests read the compose.yaml they render
 ]
 
+[project.urls]
+Homepage = "https://github.com/moluwole/Bast"
+Documentation = "https://bast.readthedocs.io/"
+Source = "https://github.com/moluwole/Bast"
+Issues = "https://github.com/moluwole/Bast/issues"
+Changelog = "https://github.com/moluwole/Bast/blob/main/CHANGELOG.md"
+
 [project.scripts]
 panther = "bast.cli:main"
 bast = "bast.cli:main"
 
+[dependency-groups]
+# What the release workflow runs besides the build (.github/workflows/release.yml), locked in uv.lock
+# with hashes: `uv run --locked --only-group release twine check --strict dist/*`.
+release = ["twine>=6.1"]
+
+[tool.hatch.version]
+path = "src/bast/__init__.py"
+
+# The version is read from src/bast/__init__.py, so uv must rebuild the editable install's metadata when
+# that file changes, not only when pyproject.toml does.
+[tool.uv]
+cache-keys = [{ file = "pyproject.toml" }, { file = "src/bast/__init__.py" }]
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/bast"]
+
+# The sdist is the package and the files PyPI and a rebuild need; the repository's tests, docs, examples
+# and tooling stay on GitHub.
+[tool.hatch.build.targets.sdist]
+only-include = ["src/bast", "CHANGELOG.md", "UPGRADE.md"]
 
 [tool.pyright]
 typeCheckingMode = "strict"

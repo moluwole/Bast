@@ -178,7 +178,7 @@ A first test and the setup that gives every test a fresh app with a throwaway da
 ### `pyproject.toml`
 
 `pyproject.toml` is for [uv](https://docs.astral.sh/uv/) and for `panther docker`. It names the project,
-asks for Python 3.12 or newer, and depends on `Bast[sqlite]`. Because Bast is not on PyPI, it also has a
+asks for Python 3.12 or newer, and depends on `Bast[sqlite]`. It also has a
 `[tool.uv.sources]` entry that fetches Bast from its GitHub repository: pinned to the commit you installed
 from when that is a GitHub install, otherwise to the `main` branch, with a comment to pin a commit.
 Nothing reads it until you build an image: see [Deploy with Docker](how-to/docker.md).

@@ -113,9 +113,9 @@ re-check. Beyond those:
   process; the others wait. A check that has not had its turn and finished within 5 seconds, waiting included,
   is answered `busy` (subscribe again, after a backoff). A process therefore admits about eight subscribes
   per check's latency (some 160 a second at 50 ms per check), shared by every caller and organization: one
-  slow kind of check lowers it for everyone, and a mass reconnect is spread over that rate. Credential re-checks (expiry, revocation, removal) have turns of their
-  own, so subscription re-checks stalled on the database never delay noticing a revoked credential. None of
-  these bounds is a setting.
+  slow kind of check lowers it for everyone, and a mass reconnect is spread over that rate. Credential
+  re-checks (expiry, revocation, removal) have turns of their own, so subscription re-checks stalled on the
+  database never delay noticing a revoked credential. None of these bounds is a setting.
 - **One event may run for 5 seconds per subscription**, not a setting; past it that subscription ends with
   `busy`.
 - **`<model>Deleted` needs `id`** and sends only the id, then completes. It is checked when it subscribes (and

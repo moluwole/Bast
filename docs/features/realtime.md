@@ -382,8 +382,14 @@ codes](graphql-subscriptions.md#close-codes).)
     {"type": "unsubscribed", "id": null, "channel": "alerts"}
     ```
 
-A re-check that fails for a reason that is not a refusal (the database is down) is logged and the connection
-is kept: the door fails open on its own infrastructure, never on a refusal.
+  A subscription whose check cannot run (the database is down, it times out, any other error) is dropped the
+  same way and logged: it **fails closed**, since the connection already runs as the new caller and no later
+  re-check would see the role change to check it again. The client may subscribe again, and is checked then.
+  (GraphQL subscriptions end the same way, answered with an `error` of `internal_error` or `busy`.)
+
+A re-check of the caller itself that fails for a reason that is not a refusal (the database is down) is logged
+and the connection kept, still as the caller it had: the next re-check tries again and sees any role change
+then. Every `call` resolves the caller again anyway.
 
 ## Limits
 

@@ -20,6 +20,8 @@ htmlcov/
 bench/ladder/results.json
 # What a failed ladder run gathered (bench/ladder/run.py writes it next to --out)
 bench/**/*.partial.json
+# A noisy shard's first measurement, set aside before it measures again (.github/workflows/bench.yml)
+/noisy-attempt.json
 
 # Local settings (APP_KEY, DATABASE_URL, mail credentials) and what running the shop writes
 .env

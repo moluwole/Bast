@@ -286,3 +286,35 @@ async def test_a_timeout_inside_the_check_is_not_taken_for_the_bound(
     async with client.as_user(owner).websocket() as ws:
         answer = await ws.subscribe("lobby")
         assert answer["error"]["code"] == "internal_error", answer  # an error in the check, not a busy process
+
+
+async def test_a_record_read_for_the_old_roles_is_not_sent_after_they_changed(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import dataclasses
+
+    from tests.realtime.test_push import _order  # pyright: ignore[reportPrivateUsage]
+
+    owner = await client.users.create(org="Acme")
+    order = await _order(client, owner)
+    runtime = _runtime(client)
+    original = runtime._read_as  # pyright: ignore[reportPrivateUsage]
+    reading, release = asyncio.Event(), asyncio.Event()
+
+    async def read_as(*args: Any) -> Any:
+        read = await original(*args)  # read as the owner, with the owner's roles
+        reading.set()
+        await release.wait()
+        return read
+
+    async with client.as_user(owner).websocket() as ws:
+        assert (await ws.subscribe(f"orders.{order}"))["type"] == "subscribed"
+        (connection,) = runtime.hub.connections()
+        monkeypatch.setattr(runtime, "_read_as", read_as)
+        await client.as_user(owner).call("touch", {"order_id": order})
+        await asyncio.wait_for(reading.wait(), 3)
+        actor = connection.caller.actor  # the roles change, and the channel's re-check passes, meanwhile
+        connection.caller = dataclasses.replace(connection.caller, actor=dataclasses.replace(actor, roles=frozenset()))
+        release.set()
+        with pytest.raises(TimeoutError):
+            await ws.receive_json(timeout=0.5)  # what the old roles could read is never sent

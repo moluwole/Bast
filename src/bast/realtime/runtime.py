@@ -258,7 +258,10 @@ class Realtime:
             return await self._read_as(spec, actor, org, record_id)
 
         def send(members: list[BaseConnection], actor: Actor, org: int | None, body: bytes) -> None:
-            _send(members, channel, push(channel, event, body))  # still subscribed, after the re-read
+            # Still subscribed after the re-read, and still the caller it was read for: one whose roles changed
+            # meanwhile (its channel re-checked and passed already) never gets what the old roles could see.
+            current = [member for member in members if member.caller.actor == actor]
+            _send(current, channel, push(channel, event, body))
 
         await _per_group(receivers, organization, read, send, published["model"], channel)
 

@@ -166,3 +166,32 @@ async def test_a_queued_handler_event_also_publishes(capture: RecordingBroker) -
         await note.save()
         ctx.emit("note.starred", note)
     assert [m["key"] for m in capture.messages if m["key"].startswith("event/")] == ["event/note.starred"]
+
+
+async def test_a_refused_declared_event_is_not_dispatched_to_anyone(capture: RecordingBroker) -> None:
+    from bast import on
+
+    seen: list[object] = []
+
+    @on("note.pinned")
+    async def _pinned(payload: object) -> None:
+        seen.append(payload)
+
+    _, plain_cls, _ = _models()
+    org = await _org("acme")
+    async with context(actor=system("t"), org=org, label="t") as ctx:
+        plain = plain_cls(text="a")
+        await plain.save()
+        with pytest.raises(ConfigurationError):
+            ctx.emit("note.pinned", plain)
+        assert ctx.pending_events == []
+    assert seen == []
+    assert capture.messages == []
+
+
+async def test_a_rolled_back_declared_event_publishes_nothing(capture: RecordingBroker) -> None:
+    with pytest.raises(RuntimeError):
+        async with context(actor=system("t"), org=None, label="t") as ctx:
+            ctx.emit("alert.raised", {"level": 1})
+            raise RuntimeError("fail")
+    assert capture.messages == []

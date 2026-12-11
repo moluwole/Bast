@@ -138,13 +138,14 @@ def record_change(
     )
 
 
-def on_emit(ctx: "Context", name: str, payload: Any) -> None:
-    """Called by `Context.emit`: when `name` is a declared subscription, queue its broker message (sent after the
-    commit). A payload that is not what the declaration says (a saved record of exactly its model, or JSON) is a
-    ConfigurationError, with or without `realtime`, so the mistake shows wherever the code runs."""
+def publication(ctx: "Context", name: str, payload: Any) -> dict[str, Any] | None:
+    """Called by `Context.emit` before it queues anything: the broker message (sent after the commit) for `name`
+    when it is a declared subscription and the app has `realtime`, else None. A payload that is not what the
+    declaration says (a saved record of exactly its model, or JSON) is a ConfigurationError, with or without
+    `realtime`, so the mistake shows wherever the code runs and the emit queues nothing."""
     entry = _declared.get(name)
     if entry is None:
-        return
+        return None
     message: dict[str, Any]
     if entry.model is not None:
         info = entry.model.__bast__
@@ -167,8 +168,7 @@ def on_emit(ctx: "Context", name: str, payload: Any) -> None:
         message = {"kind": "graphql", "organization": ctx.organization_id, "key": f"event/{name}", "data": data}
     from bast.hooks import get_hooks
 
-    if get_hooks().realtime is not None:
-        ctx.emit(PUBLISH_EVENT, message)
+    return message if get_hooks().realtime is not None else None
 
 
 async def _published(payload: dict[str, Any]) -> None:

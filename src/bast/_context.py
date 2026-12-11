@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal
 
 from bast.errors import ConfigurationError, MissingContextError
 from bast.events import deliveries, dispatch
-from bast.subscriptions import on_emit
+from bast.subscriptions import PUBLISH_EVENT, publication
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -121,12 +121,17 @@ class Context:
         A handler registered with `on(name, queued=True)` gets the payload encoded now, so a payload
         it cannot carry (see `bast.events.encode_payload`) is a ConfigurationError here, which fails and
         rolls back the action. Queued handlers run as this context's actor, in its organization.
+
+        An event declared as a GraphQL subscription also goes to the realtime broker after the commit; a payload
+        that does not fit its declaration is a ConfigurationError, and nothing is queued.
         """
         queued = deliveries(name, payload, self.actor, self.organization_id)
+        published = publication(self, name, payload)  # a refusal queues nothing
         self.pending_events.append((name, payload))
         if queued:
             self.pending_events.extend(queued)
-        on_emit(self, name, payload)
+        if published is not None:
+            self.pending_events.append((PUBLISH_EVENT, published))
 
     async def progress(self, done: int, total: int | None = None, note: str | None = None) -> None:
         """Report how far the running job has got (`done` of `total`, with an optional note).

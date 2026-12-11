@@ -28,9 +28,12 @@ arguments and the Hub keys to hold (`stream.keys`), then calls `stream.mark_read
 then `stream.ready`); from then on each value put into the stream (`stream.put`: a `_Row` for a model field,
 the id for `deleted`, the JSON for a JSON event, as `Checked`) is executed against the document and yielded, until
 `stream.close()`. Before each value the relation-load counter is reset, so `GRAPHQL_MAX_RELATION_LOADS` is per
-event (and per subscription). The subscriptions of one receiver group share the relation loads of one event
+event (counted by the subscription that runs it: those sharing its run share its result, refusal included). The subscriptions of one receiver group share the relation loads of one event
 (`bast.graphql._EventLoads`, on the row the group was given), so an event costs one load per relation and level
-per group, not per subscription. Each event's run is bounded (`SubscriptionContext.event_timeout`); past it the
+per group, not per subscription. Its subscriptions with the same document, variables and operation name
+(`document_key`) also share one run of the selection and its result (`SharedEventExecutor`, the schema's
+executor), so an event is executed once per group and document, not once per subscription; two callers never
+share one. Each event's run is bounded (`SubscriptionContext.event_timeout`); past it the
 connection ends the subscription with `busy`. A `deleted` subscription ends (`complete`) once it has delivered
 its id, an `updated(id)` one when its record is deleted (`GONE`, also `complete`), and an id-scoped one whose record its caller can no longer see ends with `not_found` (`Refused`).
 """
@@ -39,13 +42,15 @@ import asyncio
 import inspect
 import logging
 from collections import deque
-from collections.abc import AsyncGenerator, Callable, Hashable
-from dataclasses import dataclass
+from collections.abc import AsyncGenerator, Awaitable, Callable, Hashable
+from dataclasses import dataclass, field as dataclass_field
 from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, Optional, cast
 
 import strawberry
-from graphql import GraphQLError
+import orjson
+from graphql import GraphQLError, OperationType
 from strawberry.scalars import JSON
+from strawberry.schema.schema import StrawberryGraphQLCoreExecutionContext
 from strawberry.types.field import StrawberryField
 
 from bast import policies
@@ -130,6 +135,10 @@ class Refused:
     caller: _Caller
 
 
+type Executions = dict[Hashable, "asyncio.Future[Any]"]
+"""A receiver group's executions of one event, by share key (`SharedEventExecutor`)."""
+
+
 @dataclass(frozen=True)
 class Checked:
     """A JSON event's data, put into a subscription's stream once its declared policy let `caller` in
@@ -138,6 +147,8 @@ class Checked:
 
     data: Any
     caller: _Caller
+    executions: "Executions" = dataclass_field(default_factory=lambda: dict[Hashable, "asyncio.Future[Any]"](), compare=False, repr=False)
+    """The receiver group's executions of this event (`SharedEventExecutor`), as `_EventLoads.executions`."""
 
 
 async def check_subscribe(field: SubscriptionField, arguments: dict[str, Any], caller: _Caller) -> None:
@@ -301,6 +312,7 @@ class SubscriptionContext(_LoadContext):
         settings: Settings,
         slots: asyncio.Semaphore,
         event_timeout: float | None = None,
+        document: Hashable | None = None,
         *,
         checks: asyncio.Semaphore | None = None,
     ) -> None:
@@ -317,6 +329,107 @@ class SubscriptionContext(_LoadContext):
         self.deadline: asyncio.Timeout | None = None
         """Set by whoever iterates the subscription (`GraphQLConnection._run`), around it: `_deliver` arms it
         with `event_timeout` as it yields an event, and disarms it when the next is asked for."""
+        self.document = document
+        """What, besides the caller, decides an event's result: the document, variables and operation name
+        (`document_key`). None: this subscription never shares an execution."""
+        self.shared: tuple[_Caller, Executions] | None = None
+        """Set by `_deliver` as it yields an event: the caller the event was read or checked for, and the receiver
+        group's executions of it (`SharedEventExecutor`); None for an event that is not shared (`deleted`'s id)."""
+
+
+def document_key(query: str, variables: dict[str, Any] | None, operation_name: str | None) -> Hashable | None:
+    """The part of a subscription's share key that is not its caller: the document as sent, its variables (in
+    one canonical spelling) and the operation name. Two subscriptions share an event's execution only when
+    this and the caller are equal; anything else that differs (even spelling) runs apart. None (the
+    subscription never shares) for variables that cannot be spelled so: nested deeper than orjson writes,
+    though the message's JSON parsed."""
+    try:
+        spelled = orjson.dumps(variables or {}, option=orjson.OPT_SORT_KEYS)
+    except orjson.JSONEncodeError:
+        return None
+    return (query, spelled, operation_name)
+
+
+class SharedEventExecutor(StrawberryGraphQLCoreExecutionContext):
+    """Strawberry's executor, which runs a subscription event once per receiver group and document.
+
+    graphql-core runs each subscription's events in that subscription's own loop (its `execute_operation`,
+    with the event as root value). For a `SubscriptionContext` whose event `_deliver` marked as shared, the
+    first subscription of the group to run it with a given share key, `(caller, document_key)`, runs it and
+    leaves a future in the group's `executions`. The others with that key await it and get the same result.
+    The executions live on what the group was given for that one publication (`_EventLoads` of its `_Row`, or
+    its `Checked`), which no other caller holds. The key repeats the caller, and the event is shared only
+    while the subscription's caller is the one the event was read for, so a result never reaches anyone it
+    was not computed for. If the subscription running it ends first (its client's `complete`, its deadline,
+    the connection closing), the next one waiting runs it (`run_shared`). Every other operation (queries, mutations, an
+    event not shared) runs as Strawberry's executor runs it."""
+
+    def execute_operation(self, serially: bool | None = None) -> Any:
+        context = self.context_value
+        if self.operation.operation is OperationType.SUBSCRIPTION and isinstance(context, SubscriptionContext):
+            shared = take_share(context)
+            if shared is not None:
+                executions, key = shared
+                return run_shared(executions, key, lambda: self._execute_here(serially))
+        return super().execute_operation(serially)
+
+    async def _execute_here(self, serially: bool | None) -> Any:
+        """Run the event in this subscription, as Strawberry's executor would."""
+        result: Any = super().execute_operation(serially)
+        return await result if inspect.isawaitable(result) else result
+
+
+def take_share(context: SubscriptionContext) -> tuple[Executions, Hashable] | None:
+    """The receiver group's executions of the event `_deliver` just yielded and this subscription's share key in
+    them, `(caller, document_key)`; None when the event is not to be shared: none was marked (`deleted`'s id),
+    the subscription has no document key, or its caller is not the one the event was read for (a re-check
+    replaced it). Clears the mark, so it serves one execution only."""
+    shared, context.shared = context.shared, None
+    if shared is None or context.document is None:
+        return None
+    caller, executions = shared
+    if caller != context.caller:
+        return None
+    return executions, (caller, context.document)
+
+
+async def run_shared(executions: Executions, key: Hashable, execute: Callable[[], Awaitable[Any]]) -> Any:
+    """`execute()`'s result, run once for every subscription sharing `key` in `executions`: the first to come
+    runs it and leaves a future there, the others await that future.
+
+    A waiter's own cancellation (its client's `complete`, its deadline, its connection closing) ends only that
+    waiter. The runner's ends the shared run: the future is cancelled and dropped, and the waiters take it
+    over (the first runs it, the rest wait for that one). An error from `execute()` is shared like a result:
+    every subscription waiting fails with it, and it runs once."""
+    while True:
+        future = executions.get(key)
+        if future is not None and future.cancelled():  # a run that ended: never awaited again (no busy loop)
+            del executions[key]
+            future = None
+        if future is None:
+            future = executions[key] = asyncio.get_running_loop().create_future()
+            try:
+                result = await execute()
+            except Exception as exc:
+                future.set_exception(exc)
+                future.exception()  # retrieved: with no one waiting, asyncio must not log it as lost
+                raise
+            except BaseException:
+                if executions.get(key) is future:
+                    del executions[key]
+                future.cancel()  # those waiting take it over
+                raise
+            if not future.cancelled():
+                future.set_result(result)
+            return result
+        try:
+            # Shielded: cancelling this waiter must not cancel the future the others wait on.
+            return await asyncio.shield(future)
+        except asyncio.CancelledError:
+            task = asyncio.current_task()
+            if not future.cancelled() or (task is not None and task.cancelling()):
+                raise  # this subscription itself was cancelled
+        # The subscription running it ended first: take it over (or wait for whoever did).
 
 
 async def _deliver(context: SubscriptionContext) -> AsyncGenerator[Any]:
@@ -342,7 +455,12 @@ async def _deliver(context: SubscriptionContext) -> AsyncGenerator[Any]:
             stream.ending = _as_graphql_error(NotFound(f"{field.model.__name__} not found"), "subscription")
             return
         if isinstance(value, Checked):
+            context.shared = (value.caller, value.executions)
             value = value.data
+        elif isinstance(value, _Row) and value.loads is not None:
+            context.shared = (value.caller, value.loads.executions)
+        else:
+            context.shared = None
         context.relation_loads = 0  # the limit is per event
         if context.deadline is not None and context.event_timeout is not None:
             context.deadline.reschedule(loop.time() + context.event_timeout)
@@ -472,6 +590,6 @@ def subscription_fields(
 
 
 __all__: list[str] = [
-    "GONE", "Checked", "Refused", "SubscriptionContext", "SubscriptionField", "SubscriptionStream", "check_subscribe", "hub_keys",
-    "subscription_fields",
+    "GONE", "Checked", "Executions", "Refused", "SharedEventExecutor", "SubscriptionContext", "SubscriptionField",
+    "SubscriptionStream", "check_subscribe", "document_key", "hub_keys", "run_shared", "subscription_fields", "take_share",
 ]

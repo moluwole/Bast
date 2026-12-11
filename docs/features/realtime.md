@@ -9,6 +9,9 @@ caller may read what it carries.
 Use it for live updates: an order's status, a notification, a dashboard, output that is produced over time. It
 is a push channel, not a message queue: see [What it does not do](#what-it-does-not-do).
 
+The same feature serves [GraphQL subscriptions](graphql-subscriptions.md) at `/graphql`, on the same
+connections, limits and broker: see [GraphQL subscriptions](#graphql-subscriptions) below.
+
 ## Turning it on
 
 ```python
@@ -301,6 +304,27 @@ groups at a time. A group whose read takes over five seconds misses that push, a
 read 30 seconds after the publication's delivery began; the others do not wait for them, and the miss is
 logged with the channel and how many groups got it.
 
+## GraphQL subscriptions
+
+With `realtime` on, a model that sets `Meta.subscriptions`, or an event declared with
+`graphql.subscription(...)`, can be subscribed to over GraphQL: a WebSocket at `/graphql` speaking
+`graphql-transport-ws` (Apollo Client, urql, GraphiQL). It is this door with another protocol:
+
+- **The same connection.** The credential arrives in the first message (`connection_init` instead of `auth`),
+  is resolved by the same steps, and is held the same way: expiry `4440`, revocation `4441`, removal `4442`,
+  the periodic and forced re-checks. The origin check and the caps on connections waiting to authenticate are
+  the same.
+- **The same limits.** `REALTIME_MAX_CONNECTIONS_PER_USER` counts `/realtime` and `/graphql` connections
+  together. `REALTIME_AUTH_TIMEOUT`, `REALTIME_IDLE_TIMEOUT`, `REALTIME_MAX_MESSAGE_BYTES`, `REALTIME_SEND_QUEUE`
+  and the subscribe pace apply as here. `GRAPHQL_MAX_SUBSCRIPTIONS` (20) takes the place of
+  `REALTIME_MAX_SUBSCRIPTIONS`.
+- **The same close codes**, plus the protocol's own: `4406` (no `graphql-transport-ws` subprotocol), `4409`
+  (a subscription id already running) and `4429` also for a second `connection_init`.
+- **The same delivery.** Through the same broker, after the commit, re-read as each receiver, with no replay.
+
+Unlike a record channel, nothing is published by hand: `save()` and `delete()` of a model that opted in publish
+its changes. See [GraphQL subscriptions](graphql-subscriptions.md).
+
 ## Ending connections
 
 The server ends a connection with a close code. A client should read it to decide whether to reconnect.
@@ -328,7 +352,9 @@ see `1006`, not `1001`. `1001` is what the app sends when its own lifespan shuts
 depend on receiving it.
 
 The names are the members of `bast.realtime.CloseCode`. When the server refuses a connection it also sends an
-`error` message first, so the reason is in the body as well as the code.
+`error` message first, so the reason is in the body as well as the code. (GraphQL subscriptions at `/graphql`
+use these codes too, with `4406` and `4409` of their own, and send nothing before closing: see [their close
+codes](graphql-subscriptions.md#close-codes).)
 
 ### How a connection learns it must end
 
@@ -419,6 +445,9 @@ The path is fixed at `/realtime`. The door also reads `APP_URL` and `CORS_ALLOWE
 check), `TRUSTED_PROXIES` (anonymous connection counting), `REDIS_URL`, and, with `organizations` on,
 `ORGANIZATION_HEADER`.
 
+GraphQL subscriptions read these settings too, and one of their own, `GRAPHQL_MAX_SUBSCRIPTIONS` (20, the
+subscriptions one `/graphql` connection may hold). `REALTIME_MAX_SUBSCRIPTIONS` counts `/realtime` channels only.
+
 ## Testing
 
 `TestClient` drives the door in process: no server, no network, through the whole app and its middleware.
@@ -488,9 +517,10 @@ Granian must run the ASGI lifespan, because the broker starts and stops with it.
 - **No replay and no delivery guarantee.** See [What delivery promises](#what-delivery-promises).
 - **No presence** (who is online).
 - **No uploads** over the socket.
-- **No automatic publishing.** Saving a record does not push; you call `publish_record`.
+- **No automatic publishing on `/realtime`.** Saving a record does not push to its channel; you call
+  `publish_record`. ([GraphQL subscriptions](graphql-subscriptions.md) are published by `save()` and `delete()`
+  for the models that opt in.)
 - **No personal MCP tokens.** The door resolves callers as REST does (access tokens and API keys).
-- **GraphQL subscriptions are planned, not available.** They will be built on this door.
 
 ## Common errors
 
@@ -509,8 +539,8 @@ Granian must run the ASGI lifespan, because the broker starts and stops with it.
 
 ## Related
 
-- Features: [Auth](auth.md), [Organizations](organizations.md), [Audit](audit.md), [Rate limiting](rate-limiting.md),
-  [Middleware](middleware.md), [MCP (AI tools)](mcp.md).
+- Features: [GraphQL subscriptions](graphql-subscriptions.md), [Auth](auth.md), [Organizations](organizations.md),
+  [Audit](audit.md), [Rate limiting](rate-limiting.md), [Middleware](middleware.md), [MCP (AI tools)](mcp.md).
 - Concepts: [REST, GraphQL, MCP and WebSocket doors](../architecture/doors.md), [the action
   pipeline](../architecture/action-pipeline.md), [Known limitations](../limitations.md#realtime).
 - Reference: [Settings](../reference/settings.md), [Errors](../reference/errors.md).

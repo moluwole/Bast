@@ -52,6 +52,7 @@ nav:
       - MCP (AI tools): features/mcp.md
       - Personal MCP tokens: features/mcp-tokens.md
       - Realtime (WebSockets): features/realtime.md
+      - GraphQL subscriptions: features/graphql-subscriptions.md
       - AI safety: ai-safety.md
   - Panther CLI:
       - cli/index.md

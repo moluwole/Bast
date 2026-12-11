@@ -144,6 +144,64 @@ kebab-case (`order_items` becomes `order-items`).
 - A pydantic or `TypedDict` parameter becomes an input type named `<ClassName>Input`.
 - A record parameter becomes `<param>Id` on an action (`pinNote(noteId: 1)`) and `id` on a model's `get`.
 - The query is `POST /graphql` with a JSON body holding `query` and optionally `variables`.
+- With the `realtime` feature, a model that sets `Meta.subscriptions` also has `Subscription` fields
+  (`noteCreated`, `noteUpdated(id)`, `noteDeleted(id)`), served over a WebSocket at `/graphql`. See below.
+
+## Subscribe to changes over GraphQL
+
+Queries and mutations answer once. To have a screen update when a note changes, subscribe.
+
+1. **Turn on `realtime`** in `config/app.py` and set up its broker (`REDIS_URL`, or `REALTIME_BROKER=memory` for
+   one process). See [Realtime](../features/realtime.md#turning-it-on).
+
+2. **Opt the model in.** It needs `list` and `get` exposed: subscribing is checked with the `list` policy, and
+   each event with the `get` policy.
+
+    ```python title="models/notes.py"
+    from bast import Model
+
+
+    class Note(Model):
+        title: str
+        body: str = ""
+        # ... the other fields stay as they are
+
+        class Meta:
+            expose = ["list", "get", "update"]
+            subscriptions = True  # noteCreated, noteUpdated, noteDeleted
+    ```
+
+3. **Restart the app and subscribe** from the client with the `graphql-ws` library (Apollo Client's
+   `GraphQLWsLink` and urql use it). The credential goes in `connectionParams`, never in the URL:
+
+    ```js
+    import { createClient } from "graphql-ws";
+
+    const client = createClient({
+      url: "ws://localhost:8000/graphql",
+      connectionParams: () => ({ token: accessToken }),
+    });
+
+    client.subscribe(
+      { query: "subscription { noteCreated { id title } }" },
+      { next: (event) => console.log(event.data), error: console.error, complete: () => {} },
+    );
+    ```
+
+4. **Verify.** Create a note through either door (the `importNotes` call above). The subscriber receives
+   it, read as itself:
+
+    ```json
+    {"noteCreated": {"id": 3, "title": "One"}}
+    ```
+
+    A subscriber that may not read the note receives nothing. A subscription the `list` policy refuses gets
+    `data: null` and the error a refused query gets, then ends.
+
+Every `save()` and `delete()` of the model publishes after its transaction commits, whichever action made it.
+Events you raise yourself can be subscriptions too (`graphql.subscription("note.pinned", model=Note)`). The
+protocol, the guarantees, the close codes and the test helpers are in [GraphQL
+subscriptions](../features/graphql-subscriptions.md).
 
 ## The same error over both doors
 
@@ -176,10 +234,14 @@ Both calls above answer `imported: 2` and the notes appear in `GET /api/notes`.
 | `422` `... is given by the URL and may not be sent again` | Take the id out of the body |
 | GraphQL `bad_request`: `Cannot query field ...` | The field is not in the schema. Names are camelCase, and a write is under `mutation` |
 | GraphQL `200` but `data` is `null` | The field failed. Read `errors[0].extensions.code` |
+| A subscription WebSocket closes `4406`, or fails at once in a browser | The client did not offer `graphql-transport-ws`. Use the `graphql-ws` library, not `subscriptions-transport-ws` |
+| A subscription WebSocket is refused with HTTP `403` | The page's origin is not `APP_URL` or in `CORS_ALLOWED_ORIGINS` |
+| Subscribed, but nothing arrives | `realtime` is off, the model has no `Meta.subscriptions`, the change was rolled back or made with raw SQL, or the subscriber may not read the record |
 
 ## Related
 
 - [Actions](../actions.md) and [Policies](../policies.md)
 - [REST and GraphQL doors](../architecture/doors.md): how the two are built
+- [GraphQL subscriptions](../features/graphql-subscriptions.md): live updates over `/graphql`
 - [Calling actions through every door](../testing/http.md): the same two calls as tests
 - [Protect an action](protect-an-action.md)

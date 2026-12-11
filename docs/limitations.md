@@ -1,7 +1,7 @@
 # Known limitations
 
 Bast 2 is a first release. Know these before you depend on it. The list is grouped by where you will meet
-each limit. What Bast does not have at all (sessions, OAuth, GraphQL subscriptions and the
+each limit. What Bast does not have at all (sessions, OAuth, live queries and the
 rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that exist but have an edge.
 
 - Fifteen features exist (`observability`, `database`, `auth`, `organizations`, `audit`, `jobs`, `mail`, `storage`,
@@ -26,7 +26,8 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
   the pool size). At the default, its root fields read one after another rather than in parallel.
 - The GraphQL door takes `POST` with a JSON body only, and also multipart (the GraphQL multipart
   request spec) when the `storage` feature is on and an action takes an `Upload`: no `GET` queries, no
-  batching, and no subscriptions (live updates come from the [`realtime`](features/realtime.md) WebSocket door). Introspection is always on and cannot be turned off from
+  batching. Subscriptions are served over a WebSocket at `/graphql` only, with the [`realtime`](features/realtime.md)
+  feature ([below](#graphql-subscriptions)). Introspection is always on and cannot be turned off from
   settings. GraphiQL is served at `GET /graphql` only when `GRAPHQL_IDE` is on, which by default means
   when `DEBUG` is on.
 - GraphQL answers `200` even when a field fails. The errors are in the response body
@@ -72,8 +73,37 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
 - **A server restart looks like `1006`, not `1001`.** Under Granian (`panther run`), stopping the server drops
   open WebSocket connections without a close frame, before the app's lifespan can close them with `1001`.
   Clients should treat `1001` and `1006` alike and reconnect with backoff.
-- **No uploads over a WebSocket**, no presence, and no automatic push when a record is saved: call
-  `realtime.publish_record`. See [Realtime](features/realtime.md).
+- **No uploads over a WebSocket**, no presence, and no automatic push to a `/realtime` record channel when a
+  record is saved: call `realtime.publish_record`. See [Realtime](features/realtime.md). (GraphQL
+  subscriptions are published by `save()` and `delete()`: below.)
+
+## GraphQL subscriptions
+
+[GraphQL subscriptions](features/graphql-subscriptions.md) run on the realtime door, so every limit of the
+[Realtime](#realtime) section above applies to them too: the memory broker reaches one process, there is no
+replay, connection limits are per process, and revocations Bast is not told about wait for the periodic
+re-check. Beyond those:
+
+- **Only `save()` and `delete()` publish model changes.** Raw SQL, statements built on the session, changes
+  the session flushes without a `save()`, and rows a database cascade deletes publish nothing. Every `save()`
+  of a saved record publishes `updated`, even when nothing changed; repeated saves of one record in one action
+  are one event.
+- **An event shows the record as it is at delivery,** read again then, not as it was at the change: two quick
+  updates may arrive showing the same, later state.
+- **One read per receiver group per event.** Each event costs a read for every distinct (caller,
+  organization) among its subscribers in each process, like a record push. A busy model with many different
+  subscribers means many reads.
+- **`<model>Deleted` needs `id`** and is checked only when it subscribes (and again when the caller's roles
+  change). It sends only the id.
+- **A JSON event is not filtered per subscriber.** Everyone whose subscribe passed its policy receives the same
+  data. Declare the event with `model=` for per-subscriber reads.
+- **One root field per subscription**, as GraphQL requires, and no filter arguments beyond `id`.
+- **WebSocket and `graphql-transport-ws` only.** No server-sent events, no `subscriptions-transport-ws`. A
+  browser offering only `graphql-ws` (the older protocol's name) fails at the handshake with `1006`, not
+  `4406`.
+- **GraphiQL's subscriptions pass the origin check only at `APP_URL`'s origin** (or one in
+  `CORS_ALLOWED_ORIGINS`). With the default `APP_URL=http://127.0.0.1:8000`, a page opened at
+  `http://localhost:8000` is refused.
 
 ## Data and databases
 

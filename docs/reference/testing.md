@@ -27,15 +27,19 @@ in that order.
 
 ## GraphQL subscriptions
 
-`TestClient.subscribe(document, variables=None)` starts a subscription on a socket of its own and ends it on
-leaving the block; `TestClient.graphql_socket()` opens a `graphql-transport-ws` connection to `/graphql` for
-several subscriptions, or (with `authenticate=False`) for a test that sends its own `connection_init` with
-`socket.init(payload)`. Both raise `LookupError` when the app has no `realtime` feature or nothing to subscribe to.
+`TestClient.subscribe(document, variables=None, *, operation_name=None)` starts a subscription on a socket of
+its own, waits until the server has checked it, and ends it on leaving the block; it yields a
+`GraphQLSubscription`. `TestClient.graphql_socket()` opens a `graphql-transport-ws` connection to `/graphql`
+for several subscriptions, or (with `authenticate=False`) for a test that sends its own `connection_init` with
+`socket.init(payload)`. Both raise `LookupError` when the app has no `realtime` feature or nothing to subscribe
+to. See [GraphQL subscriptions](../features/graphql-subscriptions.md#testing) for how they are used.
 
-    async with client.as_user(user).subscribe("subscription { orderCreated { id } }") as orders:
-        await place_order()
-        assert (await orders.next())["data"]["orderCreated"]["id"]
-        await orders.no_event()
+```python
+async with client.as_user(user).subscribe("subscription { orderCreated { id } }") as orders:
+    await place_order()
+    assert (await orders.next())["data"]["orderCreated"]["id"]
+    await orders.no_event()
+```
 
 ::: bast.testing.websocket.GraphQLSocket
 

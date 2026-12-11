@@ -142,6 +142,11 @@ and the door caps those waiting for `auth` per address), then run side by side. 
 raise: it returns a failed `Result` carrying the error. To make several calls on one connection, or to test
 pushes, use `client.websocket()`: see [Realtime](../features/realtime.md#testing).
 
+GraphQL subscriptions have their own helpers: `client.subscribe(document, variables)` opens one and collects its
+events, `client.graphql_socket()` holds several on one connection, and
+`bast.testing.graphql_docs.subscription_document` writes the document. See [GraphQL
+subscriptions](../features/graphql-subscriptions.md#testing).
+
 ## The tool door
 
 `client.call(..., via="tool")` finds the tool for the action and calls it. Two methods give you the

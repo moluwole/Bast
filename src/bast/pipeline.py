@@ -132,6 +132,7 @@ async def run_action(
     opened: Context | None = None
     leaving = _LeavingFollowUps()
     try:
+        translated: BastError | None = None
         try:
             # A non-mutating action runs read-only: it cannot write unaudited. The pipeline audits
             # the action itself, so the context does not record an entry of its own. Inside a REST
@@ -202,7 +203,12 @@ async def run_action(
             translated = None if provider is None else provider.translate_error(exc)
             if translated is None:
                 raise
-            raise translated from exc
+        if translated is not None:
+            # Raised outside the `except`, so it has no __cause__ or __context__: the database's error holds
+            # the statement's bound values (the row's personal data, password hashes). `translated.database`
+            # names the refusal for operators.
+            raise translated
+        assert opened is not None  # the action ran in its context (an error leaving it was raised above)
     except PolicyDenied as exc:
         name = type(exc).__name__
         chunks = None if opened is None else opened.chunks_committed

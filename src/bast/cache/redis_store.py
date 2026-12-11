@@ -73,6 +73,8 @@ class RedisStore:
             raise StoreUnavailable("the cache store failed moments ago; not retried yet")
         try:
             return await operation()
+        # Chained on purpose: redis-py's errors hold the host and port and the server's reply, never a command's
+        # keys or values (the cache keys and entries).
         except (RedisConnectionError, RedisTimeoutError, OSError, TimeoutError) as exc:
             self._down_until = self._clock() + self._retry_after  # unreachable: do not try again at once
             raise StoreUnavailable(type(exc).__name__) from exc

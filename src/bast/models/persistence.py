@@ -34,8 +34,9 @@ from sqlalchemy.sql.elements import BindParameter, ColumnClause
 from bast._context import Context, current_context
 from bast.database.dialect import dialect_name
 from bast.database.engine import BastSession
+from bast.database.refusal import refused_input, refusal_of
 from bast.database.session import SESSION_CONTEXT_KEY
-from bast.errors import BastError, ConfigurationError, InvalidInput, MissingContextError, PolicyDenied
+from bast.errors import BastError, ConfigurationError, DatabaseRefusal, InvalidInput, MissingContextError, PolicyDenied
 from bast.models import registry
 from bast.models.base import Model
 from bast.models.query import _execute  # pyright: ignore[reportPrivateUsage]
@@ -93,6 +94,7 @@ async def save(obj: Model) -> None:
     ctx = current_context()
     session = ctx.session
     was_attached = obj in session
+    refused: DatabaseRefusal | None = None
     try:
         if type(obj).__bast__.tenant:
             # Same rule as the flush check; also refuses a foreign instance with no pending
@@ -104,9 +106,9 @@ async def save(obj: Model) -> None:
         await _undo_save(session, obj, was_attached)
         raise
     except IntegrityError as exc:  # the transaction is rolled back; the context fails as a whole
-        raise InvalidInput(
-            f"This {type(obj).__name__} conflicts with existing data or is missing a required value"
-        ) from exc
+        refused = refusal_of(exc)
+    if refused is not None:  # raised outside the `except`: no __cause__ or __context__ (the row's values)
+        raise refused_input(f"This {type(obj).__name__} conflicts with existing data or is missing a required value", refused)
 
 
 async def delete(obj: Model) -> None:
@@ -120,6 +122,7 @@ async def delete(obj: Model) -> None:
     session = ctx.session
     was_attached = obj in session
     await session.delete(obj)
+    refused: DatabaseRefusal | None = None
     try:
         await session.flush()
     except BastError:
@@ -127,7 +130,9 @@ async def delete(obj: Model) -> None:
             session.expunge(obj)
         raise
     except IntegrityError as exc:
-        raise InvalidInput(f"This {type(obj).__name__} is still referenced by other records") from exc
+        refused = refusal_of(exc)
+    if refused is not None:  # raised outside the `except`: no __cause__ or __context__ (the row's values)
+        raise refused_input(f"This {type(obj).__name__} is still referenced by other records", refused)
 
 
 async def related(obj: Model, name: str) -> Any:

@@ -23,6 +23,23 @@ class FollowUp:
     org: int | None = None
 
 
+@dataclass(frozen=True)
+class DatabaseRefusal:
+    """What a database refusal leaves on the error raised in its place (`BastError.database`): names and codes,
+    never values. The refusal itself is not chained: SQLAlchemy's error holds every bound value of the statement
+    (`.params`), and the driver's own error can quote the conflicting key."""
+
+    error: str
+    """SQLAlchemy's class for it: `IntegrityError`, `DataError`, `OperationalError`, `StatementError`."""
+    code: str | None = None
+    """The driver's code: the SQLSTATE (PostgreSQL, SQL Server), the extended result code's name (SQLite,
+    `SQLITE_CONSTRAINT_UNIQUE`) or the error number (MySQL, `1062`); None if it gives none."""
+    constraint: str | None = None
+    """The constraint refused, where the driver names it apart from the values: PostgreSQL's constraint name,
+    SQLite's `table.column` list (or a CHECK constraint's name). MySQL and SQL Server quote the row's values in
+    the same text, so it is None there."""
+
+
 class BastError(Exception):
     """The base of every Bast error: a message, a stable machine `code` and an HTTP `status`.
 
@@ -31,6 +48,10 @@ class BastError(Exception):
 
     code: str = "internal_error"
     status: int = 500
+    database: DatabaseRefusal | None = None
+    """For an error raised in place of a database refusal (a constraint violation, a rejected value, a lock
+    timeout): what it was, with no values. Set by Bast where it translates one; None otherwise. It is set after
+    the error is built, so a pickled or copied error does not keep it."""
 
     def __init__(self, message: str = "") -> None:
         super().__init__(message or self.default_message)

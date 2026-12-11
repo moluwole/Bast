@@ -5,14 +5,14 @@ from decimal import Decimal
 from typing import Any
 
 import pytest
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import OperationalError
 
 from bast import Action, Bast, Context, Settings, run_action
 from bast.actions import spec_for
 from bast.audit import AuditEntry
 from bast._context import Actor, context, system
 from bast.database import Database
-from bast.errors import ConfigurationError, InvalidInput, NotFound, PolicyDenied, Unauthenticated
+from bast.errors import Busy, ConfigurationError, InvalidInput, NotFound, PolicyDenied, Unauthenticated
 from bast.pipeline import _sole_refusal  # pyright: ignore[reportPrivateUsage]
 from bast.policies import policy
 from bast.organizations import Organization
@@ -219,10 +219,32 @@ async def test_database_errors_become_invalid_input(database: Database) -> None:
     with pytest.raises(InvalidInput) as info:
         await run_action(spec_for(DuplicateSlug), {"slug": "taken"}, actor=SYSTEM, organization_id=None,
                          via="internal")
-    assert isinstance(info.value.__cause__, IntegrityError)  # kept for logs, never in the message
+    # Neither chained (the IntegrityError holds the row's values) nor in the message; the summary names the code.
+    assert [info.value.__cause__, info.value.__context__] == [None, None]
+    assert info.value.database is not None and info.value.database.error == "IntegrityError"
     assert "UNIQUE" not in info.value.message and "slug" not in info.value.message.lower()
     [entry] = await audit_entries()
     assert (entry.outcome, entry.error) == ("failed", "InvalidInput")
+
+
+async def test_a_lock_timeout_becomes_busy_chained_to_nothing(database: Database) -> None:
+    class Locked(Action):
+        """Fail as a lock wait that timed out, holding a bound value."""
+
+        policy = "public"
+
+        async def handle(self, ctx: Context) -> None:
+            raise OperationalError("UPDATE users SET email = ?", ("secret-person@example.com",), _Locked("database is locked"))
+
+    with pytest.raises(Busy) as info:
+        await run_action(spec_for(Locked), {}, actor=SYSTEM, organization_id=None, via="internal")
+    assert [info.value.__cause__, info.value.__context__] == [None, None]
+    assert info.value.database is not None and info.value.database.error == "OperationalError"
+    assert "secret-person" not in f"{info.value} {info.value.database!r}"
+
+
+class _Locked(Exception):
+    """A driver error saying the database is locked (SQLite's busy timeout)."""
 
 
 async def test_optional_record_param_none_skips_load(database: Database) -> None:

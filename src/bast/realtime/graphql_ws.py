@@ -286,7 +286,7 @@ class GraphQLConnection(BaseConnection):
         if len(self.streams) >= limit:
             self.send(_refusal(id, "bad_request", f"At most {limit} subscriptions per connection"))
             return
-        from bast._graphql_subscriptions import SubscriptionContext, SubscriptionStream
+        from bast._graphql_subscriptions import SubscriptionContext, SubscriptionStream, document_key
         from bast.graphql import _Caller  # pyright: ignore[reportPrivateUsage]
 
         stream = SubscriptionStream(self._settings.realtime_send_queue)
@@ -298,6 +298,7 @@ class GraphQLConnection(BaseConnection):
             self._settings,
             self._runtime.graphql_slots,
             self._runtime.event_timeout,
+            document=document_key(request.query, request.variables, request.operation_name),
             checks=self._runtime.subscribe_slots,
         )
         self.streams[id] = stream

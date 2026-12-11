@@ -105,8 +105,10 @@ re-check. Beyond those:
 - **One read per receiver group per event.** Each event costs a re-read, and one load of each selected
   relation, for every distinct (caller, organization) among its subscribers in each process. Distinct callers
   multiply the cost: a busy model with many different subscribers means many reads, about eight in flight per
-  process, and publications past what that sustains wait (up to 10,000, then are dropped). Subscriptions with
-  the same document do not share their execution: each runs its selection over the group's shared row.
+  process, and publications past what that sustains wait (up to 10,000, then are dropped). Within a group,
+  subscriptions with the same document, variables and operation name run their selection once per event and
+  share the result; a group is never merged with another caller's, even one whose policies would answer the
+  same, because a policy or scope may read the actor's id, not only its roles.
 - **Subscription work shares the database pool and the event loop with requests.** Per process, re-reads,
   relation loads, subscribe checks (both doors) and subscription re-checks can each hold up to eight
   connections at once, and credential re-checks up to four: 36 in a burst, against a default pool of 15. Size

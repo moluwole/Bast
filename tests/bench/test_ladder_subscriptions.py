@@ -65,13 +65,18 @@ async def test_busy_ends_every_subscription_and_keeps_the_sockets() -> None:
     assert run["expected"] == 4
     assert run["unexpected_closes"] == 0
     assert 4500 <= run["to_busy_p50_ms"] <= 9000
-    assert run["probe_ms"] < 4000  # the process still answers while the event is stalled
+    assert max(run["probe_ms"]) < 4000  # the process still answers while the event is stalled
+    assert len(run["healthy_during_stall_ms"]) == 1  # healthy subscribers still receive during the stall
+    assert max(run["healthy_during_stall_ms"]) < 4000
+    assert {key: run["after"][key] for key in ("connections", "streams", "hub_keys")} == {
+        "connections": 0, "streams": 0, "hub_keys": 0
+    }
     assert run["failures"] == []
 
 
 async def test_slow_consumers_are_closed_1013_at_the_default_send_queue() -> None:
     async with subscriptions._server(1, send_queue=None) as server:  # pyright: ignore[reportPrivateUsage]
-        run = await subscriptions.measure_slow(server.url, 3, 2, max_publishes=20000, in_flight=8)
+        run = await subscriptions.measure_slow(server.url, 3, 2, publishes=12000, in_flight=8, pid=server.pid)
     assert run["send_queue"] == 256  # as the server reports it: the default
     assert run["server_close_decisions"] == {"1013": 2}  # each connection once, and none for idling (4408)
     assert sum(run["slow_close_codes"].values()) == 2
@@ -79,6 +84,18 @@ async def test_slow_consumers_are_closed_1013_at_the_default_send_queue() -> Non
     assert run["publishes_until_all_closed"] is not None
     assert run["healthy"]["unexpected_closes"] == 0
     assert run["healthy"]["subscribers"] == 3
+    assert run["published"] == 12000
+    assert run["server_cpu_us_per_event"] is not None and run["server_cpu_us_per_event"] > 0
+    assert run["after"]["connections"] == 0
+    assert run["failures"] == []
+
+
+async def test_the_slow_control_arm_has_no_slow_socket() -> None:
+    async with subscriptions._server(1, send_queue=None) as server:  # pyright: ignore[reportPrivateUsage]
+        run = await subscriptions.measure_slow(server.url, 3, 0, publishes=200, in_flight=8)
+    assert run["server_close_decisions"] == {}
+    assert run["publishes_until_all_closed"] is None
+    assert run["healthy"]["delivered"] == 600
     assert run["failures"] == []
 
 
@@ -87,14 +104,28 @@ async def test_soak_churns_and_leaves_nothing_behind() -> None:
         run = await subscriptions.measure_soak(server.url, seconds=4, base=6, churn=2, rate=10,
                                                tokens=server.tokens, pid=server.pid, sample_every=1)
     assert run["opened"] > 6 and run["resubscribed"] > 0
+    assert run["aborted"] > 0 and run["died_subscribing"] > 0
     assert run["errors"] == 0
     assert {key: run["after"][key] for key in ("connections", "streams", "hub_keys")} == {
         "connections": 0, "streams": 0, "hub_keys": 0
     }
-    assert run["after"]["tasks_over_baseline"] <= 2
+    assert run["after"]["tasks_over_baseline"] <= subscriptions.TASK_SLACK
+    assert run["after"]["fds_over_baseline"] <= subscriptions.FD_SLACK
     assert run["failures"] == []
     assert len(run["samples"]) >= 3
     assert run["samples"][0]["rss_mib"] is not None and run["samples"][0]["tasks"] > 0
+    assert run["samples"][0]["fds"] > 0
+    assert set(run["rss_trend"]) >= {"mib_per_min", "standard_error", "upper_95_mib_per_min"}
+
+
+def test_leftovers_fail_on_anything_held_past_the_slack() -> None:
+    clean = {"connections": 0, "streams": 0, "hub_keys": 0, "tasks_over_baseline": subscriptions.TASK_SLACK,
+             "fds_over_baseline": subscriptions.FD_SLACK}
+    assert subscriptions.leftovers(clean) == []
+    for key, value in (("connections", 1), ("streams", 1), ("hub_keys", 1),
+                       ("tasks_over_baseline", subscriptions.TASK_SLACK + 1),
+                       ("fds_over_baseline", subscriptions.FD_SLACK + 1)):
+        assert subscriptions.leftovers({**clean, key: value}), key
 
 
 def test_a_summary_with_a_failure_fails_the_command() -> None:
@@ -123,6 +154,14 @@ def test_saturated_once_two_steps_in_a_row_do_not_rise() -> None:
 def test_trend_is_the_least_squares_slope() -> None:
     assert subscriptions.slope([(0, 1.0), (1, 2.0), (2, 3.0)]) == pytest.approx(1.0)
     assert subscriptions.slope([(0, 5.0)]) == 0.0
+
+
+def test_trend_gives_the_slope_and_its_standard_error() -> None:
+    assert subscriptions.trend([(0, 1.0), (1, 2.0), (2, 3.0)]) == (pytest.approx(1.0), pytest.approx(0.0))
+    fitted, error = subscriptions.trend([(0, 0.0), (1, 2.0), (2, 1.0), (3, 3.0)])
+    assert fitted == pytest.approx(0.8)
+    assert error > 0
+    assert subscriptions.trend([(0, 1.0), (1, 2.0)]) == (0.0, 0.0)
 
 
 def test_commit_publishes_with_a_subscriber_delivers_every_row(tmp_path: Path) -> None:

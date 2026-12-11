@@ -12,7 +12,7 @@ with `board`, the relation load.
   ends the subscription with `error`, code `busy`. The rung's other modes only use board `BOARD_ID`.
 - **What the server holds.** `POST /api/bench-stats` answers the process's open realtime connections, Hub keys,
   the GraphQL subscriptions of those connections (and how many have passed their subscribe check), its asyncio
-  tasks, the connections it decided to close by close code (1013: too slow; 4408: idle), and its send queue
+  tasks and open file descriptors, the connections it decided to close by close code (1013: too slow; 4408: idle), and its send queue
   and idle timeout. The close count wraps `BaseConnection.close_soon` (bench only): a connection decides once,
   so it is counted once (server shutdown's 1001s included; the rung compares counts before and after). The rung waits on it where it cannot tell from events (a refused socket receives
   nothing) and samples it in the soak. It is a bench app: anyone may call it.
@@ -143,7 +143,7 @@ def _count_closes() -> None:
 
 class BenchStats(Action):
     """What this process holds: realtime connections, Hub keys, GraphQL subscriptions of those connections
-    (ready: past their subscribe check), the asyncio tasks of the process (a leak of a subscription's task
+    (ready: past their subscribe check), its open file descriptors, the asyncio tasks of the process (a leak of a subscription's task
     outlives its connection, so it shows here, not in `streams`), the close decisions by code, and the send
     queue and idle timeout it runs with. For the rung only."""
 
@@ -163,6 +163,7 @@ class BenchStats(Action):
             "streams": len(streams),
             "ready": sum(1 for stream in streams if stream.ready.is_set()),
             "tasks": len(asyncio.all_tasks()),
+            "fds": len(os.listdir("/dev/fd")),  # the process's open file descriptors (sockets included)
             "closes": dict(_closes),
             "send_queue": runtime.settings.realtime_send_queue,
             "idle_timeout": runtime.settings.realtime_idle_timeout,

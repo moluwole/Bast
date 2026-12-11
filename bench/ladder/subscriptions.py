@@ -7,7 +7,8 @@ long an event takes to reach the last of them; and the paths around it: refused 
         [--open-loop [--max-in-flight 64]] [--no-realtime]
         [--url ws://host:port/graphql] [--out bench/ladder/results-subscriptions.json --label NAME]
     python -m bench.ladder.subscriptions --busy 3 --subscribers 50 [--callers N]
-    python -m bench.ladder.subscriptions --slow-consumers 10 --subscribers 100 [--slow-publishes 20000]
+    python -m bench.ladder.subscriptions --slow-consumers 10 --subscribers 100 [--slow-publishes 5000]
+        [--in-flight 8]
     python -m bench.ladder.subscriptions --soak 600 --subscribers 100 [--churn 5] [--rate 20] [--callers N]
 
 Without `--url` it starts the rung's app (`bench.ladder.subscriptions_app`, SQLite) under Granian with one
@@ -18,12 +19,13 @@ only from run to run on the same quiet machine, and are not a gate. With `--url`
 `Tick` model with a `board`, `bump` and `bench_stats` actions, realtime door), and `--callers` must be 1, with
 no `--refused-groups`.
 
-Each run starts a fresh server (a fresh database); the report gives every run and the median of each measure,
-and the load average before and after. With `--out` and `--label` the report is stored under
+Each run starts a fresh server (a fresh database); the report gives every run, with the load average before and
+after it, and the median of each measure. With `--out` and `--label` the report is stored under
 `configurations.<label>` of that file, beside the others. Read the numbers as:
 
 - **Latency is end to end.** For each publish: from just before the publishing request is sent until the last
-  of the N subscribers has received the event (`e2e_p50_ms`, `e2e_p99_ms`), on this machine's one clock.
+  of the N subscribers has received the event (`e2e_p50_ms`, `e2e_p95_ms`, `e2e_p99_ms`), on this machine's
+  one clock. The median of each measure comes with its `range` over the runs.
 - **Closed loop.** One publisher sends a request and waits for the answer before the next: the rate is what the
   server delivered at that pace, not a ceiling.
 - **Open loop** (`--open-loop`, not with `deleted`). The same publishes with 1, 2, 4, ... in flight, until the
@@ -47,8 +49,8 @@ and the load average before and after. With `--out` and `--label` the report is 
   anonymous, one group, the cheapest case. `--refused-groups N` (`created` and `updated`) adds N sockets, each
   signed in as a user whom `ticks.get` refuses: N more re-reads per event that find nothing to deliver. They
   must receive nothing (`refused.received`).
-- **The cheapest transport.** The server runs the memory broker, one worker, and `REALTIME_SEND_QUEUE=4096`
-  (but in the slow-consumer mode, which keeps the default, 256); the per-caller and pending-handshake limits
+- **The cheapest transport.** The server runs the memory broker, one worker, and the default send queue (256
+  frames a connection; `--send-queue N` sets `REALTIME_SEND_QUEUE`, and the report records it); the per-caller and pending-handshake limits
   are lifted, because every socket comes from 127.0.0.1, and a socket may hold `DELETE_BATCH` subscriptions.
 - **The server's footprint.** With a local server, its processes' peak resident memory and CPU seconds.
 - **Retries.** SQLite takes one writer at a time: a publishing request answered 503 (its lock wait ran out) is
@@ -75,23 +77,34 @@ The other modes, one each:
 - **`--busy CYCLES`**: the event's run outlasts its 5 s bound. Every socket subscribes to `tickCreated` with the
   tick's `board`; after a warm-up on the ordinary board, one tick is created on the slow board, whose `get`
   policy takes 6 s: every subscription must end with `error`, code `busy`, about 5 s later
-  (`to_busy_p50_ms`), and every socket must stay open. A REST request sent a second into the stall shows the
-  process still answers (`probe_ms`). Then the sockets subscribe again, for the next cycle.
-- **`--slow-consumers N`**: at the default send queue (256), N more sockets (with a 4 KiB receive buffer)
-  subscribe and never read, while the subscribers read as usual and ticks are created (`--in-flight` at a
-  time) until the server has decided to close all N 1013 or `--slow-publishes` were created. Counted: the
+  (`to_busy_p50_ms`, `to_busy_max_ms`), and every socket must stay open. A tenth as many healthy sockets
+  subscribe to the ordinary board's ticks without the relation; a second into each stall a tick is created on
+  that board, and the time until every healthy socket has it is `healthy_during_stall_ms`; a REST request
+  sent at the same moment shows the process still answers (`probe_ms`, one per cycle). Then the sockets
+  subscribe again, for the next cycle. After the run the server must hold nothing more than before (`after`).
+- **`--slow-consumers N`**: N more sockets (with a 4 KiB receive buffer) subscribe and never read, while the
+  subscribers read as usual and `--slow-publishes` ticks are created (`--in-flight` at a time). Each run has a
+  control arm on a server of its own, the same without the N slow sockets, in alternating order, so what the
+  slow sockets cost the healthy ones shows as the difference (delivery latency and the server's CPU per
+  event, `server_cpu_us_per_event`). `publishes_until_all_closed` is the number of creates after which the
+  server had decided every close, read after each batch of 100 creates, so it is exact only to a batch. Counted: the
   server's close decisions by code (`server_close_decisions`: each connection once, from `bench_stats`; all
   N must be 1013), and the close code each slow socket finds when it finally reads (1013, or none when the
   server gave up writing the close frame to a client that does not read). The idle timeout is an hour for
   every mode, since a socket that never reads never answers the server's ping and would be closed 4408 at
-  60 s. The healthy subscribers' delivery is measured as in the closed loop.
+  60 s. The healthy subscribers' delivery is measured as in the closed loop. After each arm the server must
+  hold nothing more than before (`after`).
 - **`--soak SECONDS`**: `--subscribers` sockets over `--callers` callers; every second `--churn` of them are
-  closed and as many opened and subscribed, and `--churn` others end their subscription and subscribe again on
-  the same socket, while `--rate` ticks a second are created (the achieved rates are reported). Every 10 s the
-  server's connections, subscriptions, Hub keys, asyncio tasks and resident memory are sampled. At the end
-  every socket is closed and the server must hold no connection, subscription or Hub key, and no more than 2
-  tasks over its count before the first socket (`after`; a subscription's task that outlived its connection
-  shows there); the memory's slope over the run is reported.
+  closed (half cleanly, half by dropping the TCP connection with no close frame, `aborted`) and as many opened
+  and subscribed, `--churn` others end their subscription and subscribe again on the same socket, and one
+  socket is dropped right after it subscribes (`died_subscribing`), while `--rate` ticks a second are created
+  (the achieved rates are reported). Every 10 s the server's connections, subscriptions, Hub keys, asyncio
+  tasks, open file descriptors and resident memory are sampled. At the end every socket is closed and the
+  server must hold no connection, subscription or Hub key, and no more than `TASK_SLACK` tasks and `FD_SLACK`
+  descriptors over its counts before the first socket (`after`; a subscription's task that outlived its
+  connection shows there). The memory's trend (`rss_trend`) is a least-squares slope over the samples after
+  the first minute (or the first half of a shorter run), with its standard error and the upper end of a 95%
+  interval, in MiB a minute; a sample is taken every 10 s, so a run shorter than a few minutes says little.
 
 The busy, slow-consumer and soak modes list what went wrong in `failures`, and the command exits 1 when a run
 has any (after storing the report); the fan-out exits 1 on an incomplete round, an unexpected close or an
@@ -114,7 +127,7 @@ import sys
 import tempfile
 import time
 from collections import Counter
-from collections.abc import AsyncGenerator, Callable, Iterable
+from collections.abc import AsyncGenerator, Iterable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -169,6 +182,7 @@ def query(event: str, selection: str = "flat") -> str:
 def _ms(values: list[float]) -> dict[str, float]:
     return {
         "e2e_p50_ms": round(_percentile(values, 0.50) * 1000, 2),
+        "e2e_p95_ms": round(_percentile(values, 0.95) * 1000, 2),
         "e2e_p99_ms": round(_percentile(values, 0.99) * 1000, 2),
     }
 
@@ -184,7 +198,7 @@ class Server:
 
 
 @asynccontextmanager
-async def _server(callers: int = 1, refused: int = 0, send_queue: int | None = 4096) -> AsyncGenerator[Server]:
+async def _server(callers: int = 1, refused: int = 0, send_queue: int | None = None) -> AsyncGenerator[Server]:
     """A local server on a fresh database, with `callers` signed-in users (none for 1: anonymous) and `refused`
     more whom `ticks.get` refuses; `send_queue` None keeps the default `REALTIME_SEND_QUEUE`."""
     from websockets.exceptions import ConnectionClosed, InvalidHandshake
@@ -643,6 +657,20 @@ def saturated(rates: Iterable[float]) -> bool:
     return all(rate < best * 1.05 for rate in rates[-2:])
 
 
+def trend(points: list[tuple[float, float]]) -> tuple[float, float]:
+    """The least-squares slope of `points` and its standard error (0, 0 for fewer than three)."""
+    if len(points) < 3:
+        return 0.0, 0.0
+    fitted = slope(points)
+    xs, ys = [x for x, _ in points], [y for _, y in points]
+    mean_x, mean_y = statistics.fmean(xs), statistics.fmean(ys)
+    spread = sum((x - mean_x) ** 2 for x in xs)
+    if spread == 0:
+        return 0.0, 0.0
+    residual = sum((y - (mean_y + fitted * (x - mean_x))) ** 2 for x, y in points)
+    return fitted, (residual / (len(points) - 2) / spread) ** 0.5
+
+
 def slope(points: list[tuple[float, float]]) -> float:
     """The least-squares slope of `points` (x, y); 0 for fewer than two distinct x."""
     if len(points) < 2:
@@ -827,22 +855,65 @@ def _code(message: dict[str, Any]) -> str | None:
     return code if isinstance(code, str) else None
 
 
+async def settle(http: Any, baseline: dict[str, Any], timeout: float = 15.0) -> dict[str, Any]:
+    """Once every socket is closed: wait until the server's connections are back to `baseline`'s, give a closing
+    connection a second more, and answer what it holds over `baseline` (connections, streams, Hub keys, tasks,
+    file descriptors)."""
+    deadline = time.monotonic() + timeout
+    while (await stats(http))["connections"] > baseline["connections"] and time.monotonic() < deadline:
+        await asyncio.sleep(0.2)
+    await asyncio.sleep(1.0)
+    held = await stats(http)
+    return {
+        "connections": held["connections"] - baseline["connections"],
+        "streams": held["streams"] - baseline["streams"],
+        "hub_keys": held["hub_keys"] - baseline["hub_keys"],
+        "tasks_over_baseline": held["tasks"] - baseline["tasks"],
+        "fds_over_baseline": held["fds"] - baseline["fds"],
+    }
+
+
+TASK_SLACK: Final = 2
+"""Tasks over the baseline `leftovers` lets pass: the stats request's own, and one finishing."""
+FD_SLACK: Final = 3 * (5 + 10)
+"""File descriptors over the baseline `leftovers` lets pass: the database connections the pool may have opened
+meanwhile and keeps (`DATABASE_POOL_SIZE` 5 + `DATABASE_MAX_OVERFLOW` 10 by default), each with up to three (the
+database, its WAL and shared-memory files). A descriptor leaked per connection or subscription passes it within
+seconds of churn; the soak's samples show the count over the run."""
+
+
+def leftovers(left: dict[str, Any]) -> list[str]:
+    """The failure for what `settle` found left behind, if anything is: a connection, a stream or a Hub key, or
+    more tasks or file descriptors than the slack allows."""
+    if (left["connections"] or left["streams"] or left["hub_keys"] or left["tasks_over_baseline"] > TASK_SLACK
+            or left["fds_over_baseline"] > FD_SLACK):
+        return [f"left behind: {left}"]
+    return []
+
+
 async def measure_busy(
     url: str, subscribers: int, cycles: int, concurrency: int, *, tokens: list[str] | None = None,
     pid: int | None = None,
 ) -> dict[str, Any]:
     """`cycles` times: subscribe every socket to `tickCreated { ... board }`, warm up on the ordinary board, then
-    create one tick on the slow board: each subscription must end `error`, code `busy`."""
+    create one tick on the slow board: each subscription must end `error`, code `busy`. Beside them a tenth as
+    many sockets subscribe without `board` (healthy): a second into the stall a tick is created on the ordinary
+    board, and they must all receive it (`healthy_during_stall_ms`); a REST read is timed then too
+    (`probe_ms`). After the run the server must hold nothing more than before it (`after`)."""
     import httpx
     from websockets.exceptions import ConnectionClosed
 
     document = query("created", "relation")
-    sockets, opened = await _open_all(_open, url, subscribers, concurrency, tokens or [])
-    warm = [asyncio.Event() for _ in sockets]
+    healthy_count = max(1, subscribers // 10)
+    warm = [asyncio.Event() for _ in range(subscribers)]
     busy_at: dict[int, float] = {}
     counts = Counter[str]()
-    alive = [True] * len(sockets)
+    alive = [True] * subscribers
     all_busy = asyncio.Event()
+    marker = [0]
+    healthy_got: set[int] = set()
+    healthy_all = asyncio.Event()
+    healthy_warm = [asyncio.Event() for _ in range(healthy_count)]
 
     def check() -> None:
         if len(busy_at) >= sum(alive):
@@ -873,65 +944,116 @@ async def measure_busy(
                 else:
                     counts[f"error:{code}"] += 1
 
-    receivers = [asyncio.create_task(receive(index, ws)) for index, ws in enumerate(sockets)]
+    async def receive_healthy(index: int, ws: Any) -> None:
+        while True:
+            try:
+                message = json.loads(await ws.recv())
+            except ConnectionClosed:
+                counts["unexpected_closes"] += 1
+                return
+            kind = message.get("type")
+            if kind == "ping":
+                await ws.send('{"type":"pong"}')
+            elif kind == "next":
+                n = message["payload"]["data"]["tickCreated"]["n"]
+                if n == -1:
+                    healthy_warm[index].set()
+                elif marker[0] and n == marker[0]:
+                    healthy_got.add(index)
+                    if len(healthy_got) >= healthy_count:
+                        healthy_all.set()
+            else:
+                counts[f"healthy_{kind}"] += 1
+
     to_busy: list[float] = []
     probes: list[float] = []
-    try:
-        async with _footprint(pid) as footprint, httpx.AsyncClient(base_url=_base(url), timeout=60) as http:
-            for _ in range(cycles):
-                for event in warm:
-                    event.clear()
-                busy_at.clear()
-                all_busy.clear()
-                for index, ws in enumerate(sockets):
-                    if alive[index]:
-                        await ws.send(json.dumps({"id": "1", "type": "subscribe", "payload": {"query": document}}))
-                deadline = time.monotonic() + 120
-                while not all(event.is_set() for event in warm):
-                    if time.monotonic() > deadline:
-                        raise TimeoutError("not every subscription received a warm-up event within 120 s")
-                    await http.post("/api/ticks", json={"n": -1, "board_id": BOARD_ID})
-                    await asyncio.sleep(0.25)
-                started = time.perf_counter()
-                answer = await http.post("/api/ticks", json={"n": 0, "board_id": SLOW_BOARD_ID})
-                answer.raise_for_status()
-                await asyncio.sleep(1.0)
-                probe = time.perf_counter()
-                (await http.get(f"/api/boards/{BOARD_ID}")).raise_for_status()
-                probes.append(time.perf_counter() - probe)
-                with contextlib.suppress(TimeoutError):
-                    await asyncio.wait_for(all_busy.wait(), 30)
-                to_busy += [at - started for at in busy_at.values()]
-    finally:
-        for task in receivers:
-            task.cancel()
-        await asyncio.gather(*receivers, return_exceptions=True)
-        await asyncio.gather(*(ws.close() for ws in sockets), return_exceptions=True)
-    other = {key: value for key, value in counts.items() if key.startswith("error:")}
-    failures: list[str] = []
+    healthy_ms: list[float] = []
+    sockets: list[Any] = []
+    healthy: list[Any] = []
+    receivers: list[asyncio.Task[None]] = []
+    async with httpx.AsyncClient(base_url=_base(url), timeout=60) as http:
+        baseline = await stats(http)
+        try:
+            sockets, opened = await _open_all(_open, url, subscribers, concurrency, tokens or [])
+            healthy = (await _open_all(_open, url, healthy_count, concurrency, tokens or []))[0]
+            receivers = [asyncio.create_task(receive(index, ws)) for index, ws in enumerate(sockets)]
+            receivers += [asyncio.create_task(receive_healthy(index, ws)) for index, ws in enumerate(healthy)]
+            for ws in healthy:
+                await ws.send(json.dumps({"id": "h", "type": "subscribe", "payload": {"query": query("created")}}))
+            async with _footprint(pid) as footprint:
+                for cycle in range(cycles):
+                    for event in warm:
+                        event.clear()
+                    busy_at.clear()
+                    all_busy.clear()
+                    for index, ws in enumerate(sockets):
+                        if alive[index]:
+                            await ws.send(json.dumps({"id": "1", "type": "subscribe", "payload": {"query": document}}))
+                    deadline = time.monotonic() + 120
+                    while not all(event.is_set() for event in [*warm, *healthy_warm]):
+                        if time.monotonic() > deadline:
+                            raise TimeoutError("not every subscription received a warm-up event within 120 s")
+                        await http.post("/api/ticks", json={"n": -1, "board_id": BOARD_ID})
+                        await asyncio.sleep(0.25)
+                    started = time.perf_counter()
+                    answer = await http.post("/api/ticks", json={"n": 0, "board_id": SLOW_BOARD_ID})
+                    answer.raise_for_status()
+                    await asyncio.sleep(1.0)
+                    probe = time.perf_counter()
+                    (await http.get(f"/api/boards/{BOARD_ID}")).raise_for_status()
+                    probes.append(time.perf_counter() - probe)
+                    healthy_got.clear()
+                    healthy_all.clear()
+                    marker[0] = 1_000_000 + cycle
+                    sent = time.perf_counter()
+                    (await http.post("/api/ticks", json={"n": marker[0], "board_id": BOARD_ID})).raise_for_status()
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(healthy_all.wait(), 10)
+                    if healthy_all.is_set():
+                        healthy_ms.append(time.perf_counter() - sent)
+                    else:
+                        counts["healthy_missed"] += healthy_count - len(healthy_got)
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(all_busy.wait(), 30)
+                    to_busy += [at - started for at in busy_at.values()]
+        finally:
+            for task in receivers:
+                task.cancel()
+            await asyncio.gather(*receivers, return_exceptions=True)
+            await asyncio.gather(*(ws.close() for ws in [*sockets, *healthy]), return_exceptions=True)
+        left = await settle(http, baseline)
+    other = {key: value for key, value in counts.items() if key.startswith(("error:", "healthy_"))}
+    failures: list[str] = leftovers(left)
     if counts["busy_errors"] != subscribers * cycles:
         failures.append(f"{counts['busy_errors']} busy errors, expected {subscribers * cycles}")
     if other or counts["unexpected_closes"]:
         failures.append(f"other errors {other}, unexpected closes {counts['unexpected_closes']}")
     return {
-        "cycles": cycles, "subscribers": subscribers, "open_seconds": round(opened, 3),
+        "cycles": cycles, "subscribers": subscribers, "healthy_subscribers": healthy_count,
+        "open_seconds": round(opened, 3),
         "expected": subscribers * cycles, "busy_errors": counts["busy_errors"],
         "other_errors": other, "unexpected_closes": counts["unexpected_closes"], "failures": failures,
         "to_busy_p50_ms": round(_percentile(to_busy, 0.50) * 1000, 1) if to_busy else None,
-        "to_busy_p99_ms": round(_percentile(to_busy, 0.99) * 1000, 1) if to_busy else None,
-        "probe_ms": round(max(probes) * 1000, 1) if probes else None,
+        "to_busy_max_ms": round(max(to_busy) * 1000, 1) if to_busy else None,
+        "probe_ms": [round(probe * 1000, 1) for probe in probes],
+        "healthy_during_stall_ms": [round(ms * 1000, 1) for ms in healthy_ms],
+        "after": left,
         "server": footprint["server"],
     }
 
 
 async def measure_slow(
-    url: str, subscribers: int, slow: int, *, max_publishes: int = 20000, in_flight: int = 8, concurrency: int = 200,
-    pid: int | None = None, batch: int = 500,
+    url: str, subscribers: int, slow: int, *, publishes: int = 5000, in_flight: int = 8, concurrency: int = 200,
+    pid: int | None = None, batch: int = 100,
 ) -> dict[str, Any]:
-    """`slow` sockets that never read beside `subscribers` that do, while ticks are created in rounds of `batch`
-    until the server has decided to close every slow socket 1013 or `max_publishes` were created. The server
+    """One arm of the slow-consumer comparison: `slow` sockets that never read (0: the control arm) beside
+    `subscribers` that do, while `publishes` ticks are created in rounds of `batch`, `in_flight` at a time; the
+    same number either way, so the arms compare. `publishes_until_all_closed` is the first round end at which
+    the server had decided to close every slow socket 1013: an upper bound at `batch` resolution. The server
     must run with an idle timeout longer than the run (`_server` sets an hour): a socket that never reads never
-    answers the server's idle ping either, and would otherwise be closed 4408 first."""
+    answers the server's idle ping either, and would otherwise be closed 4408 first. After the run the server
+    must hold nothing more than before it (`after`)."""
+    import httpx
     from websockets.exceptions import ConnectionClosed
 
     _closed[0] = 0
@@ -943,60 +1065,64 @@ async def measure_slow(
     published = 0
     until_closed: int | None = None
     codes = Counter[str]()
-    try:
-        for _ in range(slow):
-            slow_sockets.append(await _open(url, slow=True))
-        for ws in slow_sockets:
-            await ws.send(json.dumps({"id": "1", "type": "subscribe", "payload": {"query": document}}))
-        sockets, opened = await _open_all(_open, url, subscribers, concurrency, [])
-        fanout = _GraphQLFanout(sockets, _base(url))
-        async with _footprint(pid) as footprint:
+    async with httpx.AsyncClient(base_url=_base(url), timeout=60) as http:
+        baseline = await stats(http)
+        try:
+            for _ in range(slow):
+                slow_sockets.append(await _open(url, slow=True))
+            for ws in slow_sockets:
+                await ws.send(json.dumps({"id": "1", "type": "subscribe", "payload": {"query": document}}))
+            sockets, opened = await _open_all(_open, url, subscribers, concurrency, [])
+            fanout = _GraphQLFanout(sockets, _base(url))
             await fanout.start()
             await wait_ready(fanout.http, subscribers + slow, fanout=fanout)
             before = await stats(fanout.http)
-            while published < max_publishes:
-                rounds.append(await fanout.run_round(min(batch, max_publishes - published), in_flight))
-                published += rounds[-1]["publishes"]
-                if _closes(await stats(fanout.http), before).get("1013", 0) >= slow:
-                    until_closed = published
-                    break
+            async with _footprint(pid) as footprint:
+                while published < publishes:
+                    rounds.append(await fanout.run_round(min(batch, publishes - published), in_flight))
+                    published += rounds[-1]["publishes"]
+                    if slow and until_closed is None and _closes(await stats(fanout.http), before).get("1013", 0) >= slow:
+                        until_closed = published
             after = await stats(fanout.http)
 
-        async def drain(ws: Any) -> None:
-            try:
-                async with asyncio.timeout(30):
-                    while True:
-                        await ws.recv()
-            except ConnectionClosed as exc:
-                codes[str(exc.rcvd.code) if exc.rcvd is not None else "none"] += 1
-            except TimeoutError:
-                codes["still_open"] += 1
+            async def drain(ws: Any) -> None:
+                try:
+                    async with asyncio.timeout(30):
+                        while True:
+                            await ws.recv()
+                except ConnectionClosed as exc:
+                    codes[str(exc.rcvd.code) if exc.rcvd is not None else "none"] += 1
+                except TimeoutError:
+                    codes["still_open"] += 1
 
-        await asyncio.gather(*(drain(ws) for ws in slow_sockets))
-    finally:
-        if fanout is not None:
-            await fanout.stop()
-            await fanout.close()
-        await asyncio.gather(*(ws.close() for ws in [*sockets, *slow_sockets]), return_exceptions=True)
+            await asyncio.gather(*(drain(ws) for ws in slow_sockets))
+        finally:
+            if fanout is not None:
+                await fanout.stop()
+                await fanout.close()
+            await asyncio.gather(*(ws.close() for ws in [*sockets, *slow_sockets]), return_exceptions=True)
+        left = await settle(http, baseline)
     assert fanout is not None  # set before anything that could fail without raising out of here
     decided = _closes(after, before)
     healthy = combine(rounds, [fanout.last[n] - fanout.sent[n] for n in fanout.last])
-    failures: list[str] = []
+    failures: list[str] = leftovers(left)
     if decided.get("1013", 0) != slow or set(decided) - {"1013"}:
         failures.append(f"the server's close decisions were {decided}, expected {slow} x 1013")
     if set(codes) - {"1013", "none"}:
         failures.append(f"the slow sockets read close codes {dict(codes)}")
     if _closed[0] or healthy.get("incomplete"):
         failures.append(f"healthy subscribers: {_closed[0]} closed, incomplete: {bool(healthy.get('incomplete'))}")
+    server = footprint["server"]
     return {
         "send_queue": after["send_queue"], "idle_timeout": after["idle_timeout"],
-        "slow_consumers": slow, "published": published, "publishes_until_all_closed": until_closed,
+        "slow_consumers": slow, "published": published, "batch": batch, "publishes_until_all_closed": until_closed,
         "server_close_decisions": decided, "slow_closed_1013": decided.get("1013", 0),
         "slow_close_codes": dict(codes),
         "healthy": {**healthy, "open_seconds": round(opened, 3), "unexpected_closes": _closed[0],
                     "busy_retries": fanout.retries},
-        "failures": failures,
-        "server": footprint["server"],
+        "server_cpu_us_per_event": (round(server["cpu_seconds"] / healthy["delivered"] * 1e6, 1)
+                                    if server is not None and healthy["delivered"] else None),
+        "after": left, "failures": failures, "server": server,
     }
 
 
@@ -1011,10 +1137,14 @@ async def measure_soak(
     pid: int | None = None, sample_every: float = 10.0,
 ) -> dict[str, Any]:
     """`base` subscribed sockets for `seconds`, `churn` of them replaced and `churn` resubscribed each second, a
-    tick created `rate` times a second (both scheduled on the clock, not after the work); the server's holdings,
-    tasks and memory sampled every `sample_every` s. A worker (publisher, churner) that fails ends the soak with
-    its error. After every socket is closed the server must hold no connection, subscription or Hub key, and
-    its task count must be back near the one before the first socket opened (`after`)."""
+    tick created `rate` times a second (both scheduled on the clock, not after the work); half the replaced
+    sockets are aborted (no close frame) and each second one more client subscribes and is aborted at once. The
+    server's holdings, tasks, file descriptors and memory are sampled every `sample_every` s. A worker
+    (publisher, churner) that fails ends the soak with its error. After every socket is closed the server must
+    hold no connection, subscription or Hub key, and its tasks and file descriptors must be back near their
+    count before the first socket opened (`after`, `leftovers`). The memory trend is fitted from the first
+    minute on, with its standard error and an upper bound: macOS resident memory swings by tens of MiB from
+    sample to sample, so a 10-minute soak cannot see a leak of a few MiB."""
     import httpx
     from websockets.exceptions import ConnectionClosed
 
@@ -1048,12 +1178,25 @@ async def measure_soak(
         live[index] = (ws, task)
         counts["opened"] += 1
 
-    async def remove(index: int) -> None:
+    async def remove(index: int, abrupt: bool = False) -> None:
+        """Close socket `index`: cleanly, or `abrupt`ly (the transport aborted: no close frame, a reset)."""
         ws, task = live.pop(index)
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
-        await ws.close()
+        if abrupt:
+            ws.transport.abort()
+            counts["aborted"] += 1
+        else:
+            await ws.close()
         counts["closed"] += 1
+
+    async def die_subscribing() -> None:
+        """A client that subscribes and is gone at once (aborted before its subscription can be checked)."""
+        index = next(serial)
+        ws = await _open(url, tokens[index % len(tokens)] if tokens else None)
+        await ws.send(json.dumps({"id": "1", "type": "subscribe", "payload": {"query": document}}))
+        ws.transport.abort()
+        counts["died_subscribing"] += 1
 
     async def resubscribe(index: int) -> None:
         ws, task = live[index]
@@ -1087,10 +1230,11 @@ async def measure_soak(
                 at += 1.0
                 await asyncio.sleep(max(at - time.monotonic(), 0))
                 chosen = chooser.sample(sorted(live), min(2 * churn, len(live)))
-                for index in chosen[:churn]:
-                    await remove(index)
+                for turn, index in enumerate(chosen[:churn]):
+                    await remove(index, abrupt=turn % 2 == 0)  # half of them without a close frame
                 for _ in range(churn):
                     await add()
+                await die_subscribing()
                 for index in chosen[churn:]:
                     await resubscribe(index)
 
@@ -1099,11 +1243,13 @@ async def measure_soak(
             held = await stats(http)
             samples.append({
                 "t": round(time.monotonic() - started, 1), "connections": held["connections"],
-                "streams": held["streams"], "hub_keys": held["hub_keys"], "tasks": held["tasks"],
+                "streams": held["streams"], "hub_keys": held["hub_keys"], "tasks": held["tasks"], "fds": held["fds"],
                 "rss_mib": round(usage[0] / 1024, 1) if usage is not None else None,
             })
 
         baseline = await stats(http)
+        usage = _usage(pid) if pid is not None else None
+        rss_before = round(usage[0] / 1024, 1) if usage is not None else None
         for _ in range(base):
             await add()
         await wait_ready(http, base)
@@ -1128,17 +1274,15 @@ async def measure_soak(
             await asyncio.gather(*workers, return_exceptions=True)
             for index in list(live):
                 await remove(index)
-        deadline = time.monotonic() + 15
-        while (await stats(http))["connections"] > baseline["connections"] and time.monotonic() < deadline:
-            await asyncio.sleep(0.2)
-        await asyncio.sleep(1.0)  # what a closing connection leaves behind has had its moment to go
-        held = await stats(http)
-    rss = [(s["t"], s["rss_mib"]) for s in samples if s["rss_mib"] is not None]
-    after = {"connections": held["connections"], "streams": held["streams"], "hub_keys": held["hub_keys"],
-             "tasks_over_baseline": held["tasks"] - baseline["tasks"]}
-    failures: list[str] = []
-    if after["connections"] or after["streams"] or after["hub_keys"] or after["tasks_over_baseline"] > 2:
-        failures.append(f"left behind: {after}")
+        after = await settle(http, baseline)
+        usage = _usage(pid) if pid is not None else None
+        rss_after = round(usage[0] / 1024, 1) if usage is not None else None
+    # The trend leaves out the first minute (or half of a shorter soak): the server settles in after the base
+    # sockets open, and that is not a trend.
+    skip = min(60.0, seconds / 2)
+    rss = [(s["t"], s["rss_mib"]) for s in samples if s["rss_mib"] is not None and s["t"] >= skip]
+    rss_slope, rss_error = trend(rss)
+    failures: list[str] = leftovers(after)
     if counts["errors"] or counts["unexpected_closes"]:
         failures.append(f"{counts['errors']} errors, {counts['unexpected_closes']} unexpected closes")
     return {
@@ -1152,14 +1296,18 @@ async def measure_soak(
         "streams_max": max((s["streams"] for s in samples), default=0),
         "hub_keys_max": max((s["hub_keys"] for s in samples), default=0),
         "tasks_max": max((s["tasks"] for s in samples), default=0),
-        "rss_mib_first": rss[0][1] if rss else None, "rss_mib_last": rss[-1][1] if rss else None,
-        "rss_mib_per_min": round(slope(rss) * 60, 2) if rss else None,
+        "fds_max": max((s["fds"] for s in samples), default=0),
+        "aborted": counts["aborted"], "died_subscribing": counts["died_subscribing"],
+        "rss_mib_before": rss_before, "rss_mib_after": rss_after,
+        "rss_trend": {"from_s": skip, "points": len(rss), "mib_per_min": round(rss_slope * 60, 2),
+                      "standard_error": round(rss_error * 60, 2),
+                      "upper_95_mib_per_min": round((rss_slope + 1.96 * rss_error) * 60, 2)},
         "after": after, "failures": failures,
         "samples": samples,
     }
 
 
-HEADLINE: Final = ("delivered_per_s", "e2e_p50_ms", "e2e_p99_ms")
+HEADLINE: Final = ("delivered_per_s", "e2e_p50_ms", "e2e_p95_ms", "e2e_p99_ms")
 
 
 def _median(runs: list[dict[str, Any]]) -> dict[str, Any]:
@@ -1168,6 +1316,9 @@ def _median(runs: list[dict[str, Any]]) -> dict[str, Any]:
     for phase in ("graphql", "realtime"):
         if all(run[phase] is not None for run in runs):
             medians[phase] = {key: round(statistics.median(run[phase][key] for run in runs), 1) for key in HEADLINE}
+            medians[phase]["range"] = {  # the runs' lowest and highest: three runs on a shared machine vary
+                key: [min(run[phase][key] for run in runs), max(run[phase][key] for run in runs)] for key in HEADLINE
+            }
     if all(run["open_loop"] is not None for run in runs):
         ceilings = [run["open_loop"]["ceiling"] for run in runs]
         medians["open_loop_ceiling"] = {
@@ -1196,37 +1347,50 @@ def _server_median(runs: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def _mode_median(mode: str, runs: list[dict[str, Any]]) -> dict[str, Any]:
-    """The summary of `runs` of the busy, slow or soak mode: medians of their measures, sums of their counts."""
-    def med(get: Callable[[dict[str, Any]], Any]) -> Any:
-        values = [get(run) for run in runs if get(run) is not None]
-        return round(statistics.median(values), 1) if values else None
+    """The summary of `runs` of the busy, slow or soak mode: medians (and every run's value, where they vary) of
+    their measures, totals of their counts, and every failure."""
+    def med(values: Iterable[Any]) -> Any:
+        present = [value for value in values if value is not None]
+        return round(statistics.median(present), 1) if present else None
 
     if mode == "busy":
-        summary = {
-            "busy_errors": sum(run["busy_errors"] for run in runs), "expected": sum(run["expected"] for run in runs),
-            "unexpected_closes": sum(run["unexpected_closes"] for run in runs),
-            "to_busy_p50_ms": med(lambda run: run["to_busy_p50_ms"]),
-            "to_busy_p99_ms": med(lambda run: run["to_busy_p99_ms"]),
-            "probe_ms": med(lambda run: run["probe_ms"]),
+        summary: dict[str, Any] = {
+            "busy_errors_total": sum(run["busy_errors"] for run in runs),
+            "expected_total": sum(run["expected"] for run in runs),
+            "unexpected_closes_total": sum(run["unexpected_closes"] for run in runs),
+            "to_busy_p50_ms": med(run["to_busy_p50_ms"] for run in runs),
+            "to_busy_max_ms": max((run["to_busy_max_ms"] or 0 for run in runs), default=None),
+            "probe_ms_all": [ms for run in runs for ms in run["probe_ms"]],
+            "healthy_during_stall_ms_all": [ms for run in runs for ms in run["healthy_during_stall_ms"]],
         }
+        failures = [failure for run in runs for failure in run["failures"]]
     elif mode == "slow":
-        summary = {
-            "slow_consumers": sum(run["slow_consumers"] for run in runs),
-            "slow_closed_1013": sum(run["slow_closed_1013"] for run in runs),
-            "publishes_until_all_closed": med(lambda run: run["publishes_until_all_closed"]),
-            "healthy": {key: med(lambda run, key=key: run["healthy"][key]) for key in HEADLINE},
-            "healthy_unexpected_closes": sum(run["healthy"]["unexpected_closes"] for run in runs),
-            "healthy_incomplete_rounds": sum(1 for run in runs if run["healthy"].get("incomplete")),
-        }
+        summary = {}
+        failures: list[str] = []
+        for arm in ("slow", "control"):
+            arms = [run[arm] for run in runs]
+            summary[arm] = {
+                "slow_consumers_total": sum(a["slow_consumers"] for a in arms),
+                "slow_closed_1013_total": sum(a["slow_closed_1013"] for a in arms),
+                "publishes_until_all_closed_all": [a["publishes_until_all_closed"] for a in arms],
+                "healthy_delivered_per_s_all": [a["healthy"]["delivered_per_s"] for a in arms],
+                "healthy_e2e_p50_ms_all": [a["healthy"]["e2e_p50_ms"] for a in arms],
+                "server_cpu_us_per_event_all": [a["server_cpu_us_per_event"] for a in arms],
+                "server_cpu_us_per_event": med(a["server_cpu_us_per_event"] for a in arms),
+                "healthy_unexpected_closes_total": sum(a["healthy"]["unexpected_closes"] for a in arms),
+                "healthy_incomplete_rounds_total": sum(1 for a in arms if a["healthy"].get("incomplete")),
+            }
+            failures += [f"{arm}: {failure}" for a in arms for failure in a["failures"]]
+        return {**summary, "failures": failures}
     else:
         summary = {
-            "errors": sum(run["errors"] for run in runs),
-            "unexpected_closes": sum(run["unexpected_closes"] for run in runs),
+            "errors_total": sum(run["errors"] for run in runs),
+            "unexpected_closes_total": sum(run["unexpected_closes"] for run in runs),
             "after": [run["after"] for run in runs],
-            "rss_mib_per_min": med(lambda run: run["rss_mib_per_min"]),
+            "rss_trend": [run["rss_trend"] for run in runs],
         }
-    summary["failures"] = [failure for run in runs for failure in run["failures"]]
-    return {**summary, **_server_median(runs)}
+        failures = [failure for run in runs for failure in run["failures"]]
+    return {**summary, "failures": failures, **_server_median(runs)}
 
 
 def _rounds(run: dict[str, Any]) -> list[dict[str, Any]]:
@@ -1258,7 +1422,7 @@ def check_options(*, event: str, refused_groups: int, url: str | None, callers: 
 def _mode(args: argparse.Namespace) -> str:
     if args.busy:
         return "busy"
-    if args.slow_consumers:
+    if args.slow_consumers is not None:
         return "slow"
     if args.soak:
         return "soak"
@@ -1269,10 +1433,6 @@ async def _run_once(args: argparse.Namespace, mode: str, server: Server) -> dict
     if mode == "busy":
         return await measure_busy(server.url, args.subscribers, args.busy, args.open_concurrency,
                                   tokens=server.tokens, pid=server.pid)
-    if mode == "slow":
-        return await measure_slow(server.url, args.subscribers, args.slow_consumers,
-                                  max_publishes=args.slow_publishes, in_flight=args.in_flight,
-                                  concurrency=args.open_concurrency, pid=server.pid)
     if mode == "soak":
         return await measure_soak(server.url, seconds=args.soak, base=args.subscribers, churn=args.churn,
                                   rate=args.rate, tokens=server.tokens, pid=server.pid)
@@ -1286,15 +1446,26 @@ async def _main(args: argparse.Namespace) -> dict[str, Any]:
     check_options(event=args.event, refused_groups=args.refused_groups, url=args.url, callers=args.callers,
                   open_loop=args.open_loop)
     mode = _mode(args)
-    send_queue = DEFAULT_SEND_QUEUE if mode == "slow" else 4096
+    send_queue = args.send_queue
     load_before = _load()
     runs: list[dict[str, Any]] = []
-    for _ in range(args.runs):
-        if args.url:
-            runs.append(await _run_once(args, mode, Server(args.url, None, [], [])))
+    for index in range(args.runs):
+        before = _load()
+        if mode == "slow":  # each run: both arms, each on a server of its own, the order alternating
+            run: dict[str, Any] = {"order": ["slow", "control"] if index % 2 == 0 else ["control", "slow"]}
+            for arm in run["order"]:
+                async with _server(1, 0, send_queue) as server:
+                    run[arm] = await measure_slow(
+                        server.url, args.subscribers, args.slow_consumers if arm == "slow" else 0,
+                        publishes=args.slow_publishes, in_flight=args.in_flight, concurrency=args.open_concurrency,
+                        pid=server.pid)
+        elif args.url:
+            run = await _run_once(args, mode, Server(args.url, None, [], []))
         else:
-            async with _server(args.callers, args.refused_groups, None if mode == "slow" else send_queue) as server:
-                runs.append(await _run_once(args, mode, server))
+            async with _server(args.callers, args.refused_groups, send_queue) as server:
+                run = await _run_once(args, mode, server)
+        run["load_average"] = {"before": before, "after": _load()}
+        runs.append(run)
     commit = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
     arguments: dict[str, Any] = {"mode": mode, "subscribers": args.subscribers, "runs": args.runs,
                                  "callers": args.callers, "open_concurrency": args.open_concurrency}
@@ -1320,6 +1491,7 @@ async def _main(args: argparse.Namespace) -> dict[str, Any]:
             "server": args.url or "local Granian, 1 worker, memory broker, SQLite",
             "args": arguments,
             "send_queue": None if args.url else send_queue,
+            "idle_timeout": None if args.url else 3600,
         },
         "median": _median(runs) if mode == "fanout" else _mode_median(mode, runs),
         "runs": runs,
@@ -1380,10 +1552,13 @@ def main() -> None:
     parser.add_argument("--no-realtime", action="store_true", help="skip the realtime door's phase")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--busy", type=int, default=0, metavar="CYCLES", help="the per-event busy bound, CYCLES times")
-    modes.add_argument("--slow-consumers", type=int, default=0, metavar="N",
-                       help="N sockets that never read, at the default send queue")
+    modes.add_argument("--slow-consumers", type=int, default=None, metavar="N",
+                       help="N sockets that never read, each run beside a control arm without them")
     modes.add_argument("--soak", type=float, default=0, metavar="SECONDS", help="a soak with churn, SECONDS long")
-    parser.add_argument("--slow-publishes", type=int, default=20000, help="--slow-consumers: the most ticks created")
+    parser.add_argument("--slow-publishes", type=int, default=5000,
+                        help="--slow-consumers: ticks created in each arm")
+    parser.add_argument("--send-queue", type=int, default=DEFAULT_SEND_QUEUE,
+                        help="the server's REALTIME_SEND_QUEUE (default: Bast's default, 256)")
     parser.add_argument("--in-flight", type=int, default=8, help="--slow-consumers: creates in flight")
     parser.add_argument("--churn", type=int, default=5, help="--soak: sockets replaced and resubscribed a second")
     parser.add_argument("--rate", type=float, default=20, help="--soak: ticks created a second")

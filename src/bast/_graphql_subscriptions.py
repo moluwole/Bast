@@ -42,7 +42,7 @@ from strawberry.scalars import JSON
 from strawberry.types.field import StrawberryField
 
 from bast import policies
-from bast._context import open_context
+from bast._context import Via, open_context
 from bast._naming import camel, snake_case
 from bast.actions import ActionSpec
 from bast.errors import ConfigurationError
@@ -186,11 +186,15 @@ class SubscriptionContext(_LoadContext):
     turns): a burst of events to many subscribers cannot take more database connections than that for
     relation loads. `nested_lock` and the relation-load counter are this subscription's own."""
 
+    via: Via = "websocket"
+
     def __init__(
         self, caller: _Caller, stream: SubscriptionStream, settings: Settings, slots: asyncio.Semaphore
     ) -> None:
         super().__init__(slots, settings.graphql_max_relation_loads)
         self.caller = caller
+        """Who the subscription runs as: replaced by the connection when a re-check finds the caller's roles
+        changed (`GraphQLConnection._recheck_subscriptions`)."""
         self.stream = stream
 
 
@@ -219,7 +223,11 @@ def _root_field(builder: _Builder, field: SubscriptionField) -> StrawberryField:
         context = cast(SubscriptionContext, info.context)
         record_id = kwargs.get("record_id")
         arguments: dict[str, Any] = {"id": record_id} if isinstance(record_id, int) else {}
-        await check_subscribe(field, arguments, context.caller)  # a refusal is this field's error
+        while True:  # again if a re-check replaced the caller meanwhile: it only checks subscriptions ready
+            caller = context.caller
+            await check_subscribe(field, arguments, caller)  # a refusal is this field's error
+            if context.caller is caller:
+                break
         stream = context.stream
         stream.field = field
         stream.arguments = arguments

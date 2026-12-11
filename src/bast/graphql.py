@@ -142,7 +142,7 @@ from strawberry.types import ExecutionContext, ExecutionResult
 from strawberry.types.field import StrawberryField
 
 from bast import policies
-from bast._context import Actor, open_context
+from bast._context import Actor, Via, open_context
 from bast._lazy import is_model_class, page_class
 from bast._naming import camel, snake_case
 from bast.actions import ActionSpec
@@ -725,6 +725,9 @@ class _LoadContext:
 
     multipart: bool = False
     """A multipart request (uploads on): its arguments may hold files (`_upload_input`)."""
+    via: Via = "graphql"
+    """The door relation loads open their context as: "graphql" for a request, "websocket" for a subscription
+    (whose events arrive through, and are re-read as, the WebSocket door)."""
 
     def __init__(self, slots: asyncio.Semaphore, max_relation_loads: int) -> None:
         self.slots = slots
@@ -1314,7 +1317,7 @@ class _Builder:
                     async with open_context(
                         actor=caller.actor,
                         org=caller.organization_id,
-                        via="graphql",
+                        via=request.via,
                         label=where,
                         defer_events=False,
                         read_only=True,

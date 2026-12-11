@@ -299,6 +299,26 @@ buffered for ([Limits](#limits)). Bast keeps no history and has no replay. When 
 read the current state (with a `call`, or over REST) and then subscribe. Treat a push as "something changed,
 look again", not as the only record of it.
 
+One ordering is guaranteed everywhere: **a commit's re-checks win over its data.** When one commit both changes
+data and changes someone's access (it removes a member, revokes or rotates an API key, signs a user out
+everywhere, resets a password), the re-check reaches the broker before any of that commit's publications,
+whatever order your code made the changes in. Each process starts the re-check as soon as it arrives, and a
+publication for a connection being re-checked waits until that re-check ends. So the person whose access the
+commit took away never receives what the same commit changed: their connection has closed by then. It fails
+closed when the re-check cannot finish:
+
+- A re-check still running 5 seconds after the change arrived (a stalled database) costs its connection every
+  publication until it ends, and is logged once. Publications wait for it only within those 5 seconds, so it
+  never holds up delivery to everyone else for longer.
+- A re-check that fails with an error that is no refusal (see below: the connection is kept) costs its
+  connection every publication until a later re-check succeeds.
+
+This holds on `/realtime` and for GraphQL subscriptions, with the memory broker and with Redis. It relies on the
+re-check being published: if Redis cannot be reached for that one publish (it is logged, "a publication was
+dropped"), no process re-checks at once, and the connection may receive publications, including that commit's,
+until the periodic re-check closes it within `REALTIME_RECHECK_INTERVAL`. A role change has no at-once re-check
+(see below), so this ordering does not cover it.
+
 A pushed record is read once per group of receivers (the same caller in the same organization), up to eight
 groups at a time. A group whose read takes over five seconds misses that push, and so does every group not
 read 30 seconds after the publication's delivery began; the others do not wait for them, and the miss is
@@ -317,7 +337,7 @@ With `realtime` on, a model that sets `Meta.subscriptions`, or an event declared
 - **The same limits.** `REALTIME_MAX_CONNECTIONS_PER_USER` counts `/realtime` and `/graphql` connections
   together. `REALTIME_AUTH_TIMEOUT`, `REALTIME_IDLE_TIMEOUT`, `REALTIME_MAX_MESSAGE_BYTES`, `REALTIME_SEND_QUEUE`
   and the subscribe pace apply as here. `GRAPHQL_MAX_SUBSCRIPTIONS` (20) takes the place of
-  `REALTIME_MAX_SUBSCRIPTIONS`.
+  `REALTIME_MAX_SUBSCRIPTIONS`, and `GRAPHQL_MAX_SUBSCRIPTION_DOCUMENT_BYTES` (8 KiB) bounds a subscribe's document.
 - **The same close codes**, plus the protocol's own: `4406` (no `graphql-transport-ws` subprotocol), `4409`
   (a subscription id already running) and `4429` also for a second `connection_init`.
 - **The same delivery.** Through the same broker, after the commit, re-read as each receiver, with no replay.
@@ -364,7 +384,8 @@ codes](graphql-subscriptions.md#close-codes).)
   password reset) trigger a re-check of the affected connections **in every process** as soon as the change
   commits.
 - **Removing a member is immediate.** Bast's `remove_member` action emits `member.removed`, and the member's
-  connections in that organization close `4442` in every process as soon as it commits. Code of yours that
+  connections in that organization close `4442` in every process as soon as it commits. Nothing that commit
+  changed reaches them first ([What delivery promises](#what-delivery-promises)). Code of yours that
   deletes a `Membership` another way should emit the same event in the same action
   (`ctx.emit("member.removed", {"organization_id": org_id, "user_id": user_id, "role": role})`); without it,
   the periodic re-check closes them.
@@ -463,8 +484,9 @@ The path is fixed at `/realtime`. The door also reads `APP_URL` and `CORS_ALLOWE
 check), `TRUSTED_PROXIES` (anonymous connection counting), `REDIS_URL`, and, with `organizations` on,
 `ORGANIZATION_HEADER`.
 
-GraphQL subscriptions read these settings too, and one of their own, `GRAPHQL_MAX_SUBSCRIPTIONS` (20, the
-subscriptions one `/graphql` connection may hold). `REALTIME_MAX_SUBSCRIPTIONS` counts `/realtime` channels only.
+GraphQL subscriptions read these settings too, and two of their own, `GRAPHQL_MAX_SUBSCRIPTIONS` (20, the
+subscriptions one `/graphql` connection may hold) and `GRAPHQL_MAX_SUBSCRIPTION_DOCUMENT_BYTES` (8192, the largest
+document one `subscribe` may carry). `REALTIME_MAX_SUBSCRIPTIONS` counts `/realtime` channels only.
 
 ## Testing
 

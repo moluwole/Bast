@@ -169,6 +169,9 @@ class BaseConnection:
         """When the access token the connection authenticated with expires (Unix seconds)."""
         self._watchers: list[asyncio.Task[None]] = []
         self._rechecking: asyncio.Task[None] | None = None
+        self.unresolved = False
+        """The last re-check of the caller ended with an error that is no refusal (the database down): the
+        connection is kept as the caller it had until one succeeds (`recheck`)."""
         self._recheck_again = False
         self._last_recheck = float("-inf")
         self._stopped = False
@@ -178,6 +181,12 @@ class BaseConnection:
     @property
     def closing(self) -> bool:
         return self._closing is not None
+
+    @property
+    def rechecking(self) -> "asyncio.Task[None] | None":
+        """The re-check of the caller running now (`recheck_soon`), until it ends; else None."""
+        task = self._rechecking
+        return task if task is not None and not task.done() else None
 
     async def serve(self) -> None:
         await self._ws.accept(subprotocol=self.subprotocol)
@@ -470,7 +479,9 @@ class BaseConnection:
             return False
         except Exception:
             logger.exception("Re-checking a realtime connection's caller failed; the connection is kept")
+            self.unresolved = True
             return True
+        self.unresolved = False
         if caller.actor != self.caller.actor or caller.organization_id != self.caller.organization_id:
             if (caller.actor.type, caller.actor.id, caller.organization_id) != (
                 self.caller.actor.type, self.caller.actor.id, self.caller.organization_id

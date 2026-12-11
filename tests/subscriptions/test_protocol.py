@@ -435,6 +435,73 @@ async def test_too_many_subscriptions_answer_bad_request(served: AppFactory) -> 
         assert "1" in answer["payload"][0]["message"]
 
 
+def padded(size: int, query: str = CREATED) -> str:
+    """`query` padded with trailing spaces to exactly `size` UTF-8 bytes."""
+    assert len(query.encode()) <= size
+    return query + " " * (size - len(query.encode()))
+
+
+def count_subscribe_calls(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Every document handed to the schema's `subscribe` (which parses and validates it), from now on."""
+    runtime = get_hooks().realtime
+    assert runtime is not None and runtime.graphql_schema is not None
+    schema = runtime.graphql_schema
+    seen: list[str] = []
+    original = schema.subscribe
+
+    async def spy(query: str, *args: Any, **kwargs: Any) -> Any:
+        seen.append(query)
+        return await original(query, *args, **kwargs)
+
+    monkeypatch.setattr(schema, "subscribe", spy)
+    return seen
+
+
+async def test_a_document_at_the_size_cap_is_served(served: AppFactory, monkeypatch: pytest.MonkeyPatch) -> None:
+    async with served(graphql_max_subscription_document_bytes=200) as client, acked(client) as ws:
+        seen = count_subscribe_calls(monkeypatch)
+        await subscribe(ws, "a", padded(200))
+        await until(lambda: bool(hub_holders("gql/model/notes/created")))
+        assert len(seen) == 1
+
+
+async def test_a_document_over_the_size_cap_answers_bad_request_unvalidated(
+    served: AppFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with served(graphql_max_subscription_document_bytes=200) as client, acked(client) as ws:
+        seen = count_subscribe_calls(monkeypatch)
+        await subscribe(ws, "a", padded(201))
+        answer = await ws.receive_json()
+        assert answer["type"] == "error" and answer["id"] == "a"
+        assert answer["payload"][0]["extensions"] == {"code": "bad_request"}
+        assert "200" in answer["payload"][0]["message"]
+        await pong(ws)
+        assert seen == []  # never parsed nor validated
+        assert not hub_holders("gql/model/notes/created")
+        await subscribe(ws, "a")  # the connection and the id are kept
+        await until(lambda: bool(hub_holders("gql/model/notes/created")))
+
+
+async def test_the_size_cap_counts_utf8_bytes(served: AppFactory, monkeypatch: pytest.MonkeyPatch) -> None:
+    query = "subscription { noteCreated { id } } # " + "é" * 60  # 98 characters, 158 bytes
+    async with served(graphql_max_subscription_document_bytes=120) as client, acked(client) as ws:
+        seen = count_subscribe_calls(monkeypatch)
+        await subscribe(ws, "a", query)
+        answer = await ws.receive_json()
+        assert answer["type"] == "error" and answer["payload"][0]["extensions"] == {"code": "bad_request"}
+        assert seen == []
+
+
+async def test_the_default_size_cap_is_8_kib(served: AppFactory) -> None:
+    assert Settings.model_fields["graphql_max_subscription_document_bytes"].default == 8192
+    async with served() as client, acked(client) as ws:
+        await subscribe(ws, "a", padded(8192))
+        await until(lambda: bool(hub_holders("gql/model/notes/created")))
+        await subscribe(ws, "b", padded(8193))
+        answer = await ws.receive_json()
+        assert answer["type"] == "error" and answer["payload"][0]["extensions"] == {"code": "bad_request"}
+
+
 async def test_subscribing_too_fast_answers_rate_limited(served: AppFactory) -> None:
     async with served(graphql_max_subscriptions=100) as client, acked(client) as ws:
         for n in range(30):

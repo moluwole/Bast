@@ -95,7 +95,7 @@ The other modes, one each:
   60 s. The healthy subscribers' delivery is measured as in the closed loop. After each arm the server must
   hold nothing more than before (`after`).
 - **`--soak SECONDS`**: `--subscribers` sockets over `--callers` callers; every second `--churn` of them are
-  closed (half cleanly, half by dropping the TCP connection with no close frame, `aborted`) and as many opened
+  closed (every other one by dropping the TCP connection with no close frame, `aborted`) and as many opened
   and subscribed, `--churn` others end their subscription and subscribe again on the same socket, and one
   socket is dropped right after it subscribes (`died_subscribing`), while `--rate` ticks a second are created
   (the achieved rates are reported). Every 10 s the server's connections, subscriptions, Hub keys, asyncio
@@ -1146,8 +1146,8 @@ async def measure_soak(
     pid: int | None = None, sample_every: float = 10.0,
 ) -> dict[str, Any]:
     """`base` subscribed sockets for `seconds`, `churn` of them replaced and `churn` resubscribed each second, a
-    tick created `rate` times a second (both scheduled on the clock, not after the work); half the replaced
-    sockets are aborted (no close frame) and each second one more client subscribes and is aborted at once. The
+    tick created `rate` times a second (both scheduled on the clock, not after the work); every other replaced
+    socket (the first, third, ...) is aborted (no close frame) and each second one more client subscribes and is aborted at once. The
     server's holdings, tasks, file descriptors and memory are sampled every `sample_every` s. A worker
     (publisher, churner) that fails ends the soak with its error. After every socket is closed the server must
     hold no connection, subscription or Hub key, and its tasks and file descriptors must be back near their
@@ -1240,7 +1240,7 @@ async def measure_soak(
                 await asyncio.sleep(max(at - time.monotonic(), 0))
                 chosen = chooser.sample(sorted(live), min(2 * churn, len(live)))
                 for turn, index in enumerate(chosen[:churn]):
-                    await remove(index, abrupt=turn % 2 == 0)  # half of them without a close frame
+                    await remove(index, abrupt=turn % 2 == 0)  # every other one (3 of 5) without a close frame
                 for _ in range(churn):
                     await add()
                 await die_subscribing()

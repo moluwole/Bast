@@ -90,49 +90,210 @@
   "paths-subscriber/memory": {
     "broker": "memory",
     "subscriber": true,
-    "load_average": [
-      19.23,
-      28.67,
-      38.12
-    ],
-    "peak_rss_mib": 109.4,
+    "load_average": {
+      "before": [
+        7.71,
+        7.8,
+        9.85
+      ],
+      "after": [
+        7.19,
+        7.68,
+        9.77
+      ]
+    },
+    "peak_rss_mib": 110.2,
     "results": [
       {
         "rows": 1,
         "capped": false,
         "publishes_per_commit": 1,
         "publish_ms": 0.01,
-        "commit_ms": 1.19,
-        "cpu_ms": 1.03,
-        "rows_per_s": 837.2,
-        "delivered_ms": 2.23,
+        "commit_ms": 0.89,
+        "commit_range_ms": [
+          0.86,
+          0.97
+        ],
+        "cpu_ms": 0.74,
+        "cpu_range_ms": [
+          0.72,
+          0.83
+        ],
+        "rows_per_s": 1128.8,
+        "delivered_ms": 1.94,
+        "delivered_range_ms": [
+          1.9,
+          2.02
+        ],
+        "delivered_cpu_ms": 1.43,
         "subscriber_received": 1
       },
       {
         "rows": 100,
         "capped": false,
         "publishes_per_commit": 1,
-        "publish_ms": 0.05,
-        "commit_ms": 35.31,
-        "cpu_ms": 30.73,
-        "rows_per_s": 2832.3,
-        "delivered_ms": 118.1,
+        "publish_ms": 0.03,
+        "commit_ms": 27.19,
+        "commit_range_ms": [
+          26.27,
+          32.82
+        ],
+        "cpu_ms": 21.84,
+        "cpu_range_ms": [
+          21.18,
+          27.45
+        ],
+        "rows_per_s": 3678.5,
+        "delivered_ms": 86.94,
+        "delivered_range_ms": [
+          85.04,
+          97.28
+        ],
+        "delivered_cpu_ms": 68.01,
         "subscriber_received": 100
       },
       {
         "rows": 1000,
         "capped": false,
         "publishes_per_commit": 1,
-        "publish_ms": 0.46,
-        "commit_ms": 388.65,
-        "cpu_ms": 328.1,
-        "rows_per_s": 2573.0,
-        "delivered_ms": 1323.7,
+        "publish_ms": 0.25,
+        "commit_ms": 269.79,
+        "commit_range_ms": [
+          258.86,
+          305.55
+        ],
+        "cpu_ms": 220.41,
+        "cpu_range_ms": [
+          209.9,
+          248.5
+        ],
+        "rows_per_s": 3706.6,
+        "delivered_ms": 883.47,
+        "delivered_range_ms": [
+          842.84,
+          903.16
+        ],
+        "delivered_cpu_ms": 699.4,
+        "subscriber_received": 1000
+      },
+      {
+        "rows": 5000,
+        "capped": true,
+        "publishes_per_commit": 1,
+        "publish_ms": 0.24,
+        "commit_ms": 1327.42,
+        "commit_range_ms": [
+          1279.63,
+          1368.95
+        ],
+        "cpu_ms": 1072.22,
+        "cpu_range_ms": [
+          1035.95,
+          1093.36
+        ],
+        "rows_per_s": 3766.7,
+        "delivered_ms": 1968.0,
+        "delivered_range_ms": [
+          1877.5,
+          2009.81
+        ],
+        "delivered_cpu_ms": 1562.69,
         "subscriber_received": 1000
       },
       {
         "single": 400,
-        "cpu_us_per_commit": 1997.3
+        "cpu_us_per_commit": 1182.3
+      }
+    ]
+  },
+  "paths/memory": {
+    "broker": "memory",
+    "subscriber": false,
+    "load_average": {
+      "before": [
+        8.2,
+        7.89,
+        9.91
+      ],
+      "after": [
+        7.71,
+        7.8,
+        9.85
+      ]
+    },
+    "peak_rss_mib": 99.3,
+    "results": [
+      {
+        "rows": 1,
+        "capped": false,
+        "publishes_per_commit": 1,
+        "publish_ms": 0.0,
+        "commit_ms": 0.95,
+        "commit_range_ms": [
+          0.83,
+          1.29
+        ],
+        "cpu_ms": 0.82,
+        "cpu_range_ms": [
+          0.71,
+          1.16
+        ],
+        "rows_per_s": 1057.9
+      },
+      {
+        "rows": 100,
+        "capped": false,
+        "publishes_per_commit": 1,
+        "publish_ms": 0.04,
+        "commit_ms": 26.34,
+        "commit_range_ms": [
+          25.86,
+          27.6
+        ],
+        "cpu_ms": 21.35,
+        "cpu_range_ms": [
+          20.92,
+          22.67
+        ],
+        "rows_per_s": 3796.2
+      },
+      {
+        "rows": 1000,
+        "capped": false,
+        "publishes_per_commit": 1,
+        "publish_ms": 0.33,
+        "commit_ms": 258.53,
+        "commit_range_ms": [
+          254.42,
+          277.83
+        ],
+        "cpu_ms": 209.81,
+        "cpu_range_ms": [
+          205.16,
+          225.42
+        ],
+        "rows_per_s": 3868.0
+      },
+      {
+        "rows": 5000,
+        "capped": true,
+        "publishes_per_commit": 1,
+        "publish_ms": 0.33,
+        "commit_ms": 1317.21,
+        "commit_range_ms": [
+          1258.82,
+          1392.14
+        ],
+        "cpu_ms": 1071.14,
+        "cpu_range_ms": [
+          1013.06,
+          1119.38
+        ],
+        "rows_per_s": 3795.9
+      },
+      {
+        "single": 400,
+        "cpu_us_per_commit": 604.4
       }
     ]
   }

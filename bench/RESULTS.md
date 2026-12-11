@@ -301,51 +301,100 @@ What it says, plainly:
 
 `bench/ladder/subscriptions.py` (app `bench/ladder/subscriptions_app.py`) measured only `tickCreated` at
 `REALTIME_SEND_QUEUE=4096`. It now also covers the other events, receiver groups that cannot see the record,
-the 5 s bound on one event, slow consumers at the default send queue, and a soak; the module docstring says
-what each mode does and how to read it. Run on 2026-12-11 on the macOS development machine (10 CPUs), one
-Granian worker, SQLite, memory broker, the load client on the same machine. **The machine was shared**: the
-load average is stored with every configuration in `bench/ladder/results-subscriptions.json` (keys `paths_*`).
-The six fan-out lines were run back to back at a load of 6 to 10, so they compare with each other; the others
-ran at loads from 12 to 65, so read them for counts and orders of magnitude, not rates. Medians of 3 runs.
+the 5 s bound on one event, slow consumers, and a soak. Every mode runs at the default send queue (256 frames
+a connection); the module docstring says what each mode does and how to read it. Run on 2026-12-11 and 12 on
+the macOS development machine (10 CPUs), one Granian worker, SQLite, memory broker, the load client on the same
+machine. **The machine was shared**: the load average before and after every run is stored with it in
+`bench/ladder/results-subscriptions.json` (keys `paths_*`, each with the commit it ran at). Medians of 3 runs,
+with the range over the runs; three runs are few, so read a difference smaller than the ranges as none.
 
-| Fan-out, 200 subscribers, one publish in flight | Events/s | p50 to the last | p99 |
-|---|---|---|---|
-| `created` (`POST /api/ticks`) | 19,476 | 14.5 ms | 124 ms |
-| `updated` (`PATCH`, every record) | 18,599 | 14.0 ms | 113 ms |
-| `deleted` (`tickDeleted(id)`, batches of 20 records) | 15,094 | 20.2 ms | 46 ms |
-| `json` (a declared JSON event, `ping` action) | 25,922 | 10.5 ms | 132 ms |
-| `created` + 10 refused groups | 11,221 | 24.6 ms | 126 ms |
-| `updated` + 10 refused groups | 10,660 | 25.6 ms | 128 ms |
-| `created` + 100 refused groups | 3,384 | 2,610 ms | 4,575 ms |
+**Fan-out**, 200 subscribers, closed loop (one publish in flight, so the rate is what the server delivered at
+that pace, not a ceiling), 100 publishes a run (p99 of 100 is close to the largest), commit `7ed27b26`, run
+back to back at a load of 7 to 11:
 
-- **Refused groups cost as much as delivering groups.** A socket whose caller `ticks.get` refuses still makes
-  its group re-read every event, and receives nothing (0 in every run). Ten such callers beside the 200
-  anonymous sockets cost 42% of the rate; a hundred, 83%, with events queuing for seconds. Many signed-in
-  subscribers who cannot see most records of a busy model pay the per-group re-read for nothing.
-- **JSON events are the cheapest**: no re-read, one policy check per group. `deleted` delivers the id without
-  a re-read, but each event is one subscription per record and socket, so subscribing is its cost: 200 sockets
-  subscribing at once queue 200 subscribe checks, and on a loaded machine (load 25+) some outwaited the 5 s
-  bound on a check's turn and were refused `busy` with `retryAfter` (the rung subscribes again, as a client
-  should, and counts it; none were needed at load 12).
-- **The busy bound holds** (100 sockets, 10 callers, 2 cycles x 3 runs): all 600 subscriptions whose event
-  ran past 5 s (a relation whose `get` policy takes 6 s) ended `error`, code `busy`, at 5.26 s (p50 and p99),
-  no socket closed, and a REST request a second into the stall answered in 24 ms.
-- **Slow consumers at the default send queue (256)**: 10 sockets with a 4 KiB receive buffer that never read,
-  beside 100 that do (3 runs): the server decided to close all 30 with 1013 (counted per connection, by code;
-  none for idling, the idle timeout being raised for the run) within 6,500 creates. The slow clients, reading
-  at last, found no close frame (the server gave up writing it to a client that does not read). The 100
-  healthy subscribers lost nothing (no close, no incomplete round); their latency (p50 2.4 s, at 8 creates
-  in flight on a machine at load 40 to 60) was not compared with a run without slow sockets, so it says
-  nothing yet about what the slow sockets cost them.
-- **Soak, 600 s** (100 sockets over 10 callers, 5 replaced and 5 resubscribed a second, 20 creates a second):
-  3,100 sockets opened and closed, 3,000 resubscribes, 12,000 creates and 1.2 million events delivered, with no
-  error and no unexpected close. At most 100 subscriptions and 1 Hub key held at once; after the last socket
-  closed the server held no connection, subscription or Hub key, and 1 asyncio task over its count before the
-  first socket. Resident memory went from 158 MiB to 105 MiB (slope -0.7 MiB a minute): no leak seen.
-- **Commit publishes with a subscriber** (`bench/ladder/commit_publishes.py --subscriber`, in process, memory
-  broker, 3 repeats, `results-commit-publishes.json` key `paths-subscriber/memory`): a commit of 1,000 rows is
-  one broker message, and its one subscriber had all 1,000 events 1.32 s after the context began (the commit
-  itself 389 ms); 100 rows, 118 ms. Peak resident memory of the process: 109 MiB.
+| Line | Events/s (range) | p50 to the last | p95 | p99 |
+|---|---|---|---|---|
+| `created` (`POST /api/ticks`) | 24,172 (23,766–26,040) | 13.2 ms | 18.7 ms | 106 ms |
+| `updated` (`PATCH`, every record) | 15,714 (15,116–20,480) | 18.8 ms | 25.4 ms | 130 ms |
+| `json` (a declared JSON event, `ping` action) | 27,864 (26,610–31,821) | 10.8 ms | 15.4 ms | 111 ms |
+| `deleted` (`tickDeleted(id)`, 3 batches of 20 records) | 12,000 (10,714–13,544) | 24.8 ms | 38.6 ms | 137 ms |
+| `created` + 10 refused groups | 8,868 (8,056–9,423) | 33.9 ms | 128 ms | 161 ms |
+| `created`, 210 sockets over 11 signed-in callers (control) | 8,537 (8,035–9,624) | 38.3 ms | 132 ms | 158 ms |
+| `updated` + 10 refused groups | 9,129 (7,457–9,471) | 31.2 ms | 131 ms | 231 ms |
+| `created` + 100 refused groups | 2,932 (2,871–2,956) | 2,809 ms | 4,882 ms | 5,159 ms |
+| `created`, 300 sockets over 101 callers (control) | 3,674 (3,615–3,798) | 3,516 ms | 6,255 ms | 6,588 ms |
+
+- **A refused group costs about what a delivering group does.** A socket whose caller `ticks.get` refuses
+  still makes its group re-read every event, and receives nothing (0 in every run). Compared per publish (the
+  rows deliver to different socket counts): 200 anonymous sockets plus 10 refused callers made 44 publishes a
+  second, 210 sockets over 11 delivering callers 41; with 100 refused, 15, against 12 for 101 delivering
+  callers over 300 sockets. The cost is the groups, delivered to or not: many signed-in subscribers who cannot
+  see most records of a busy model pay the per-group re-read for nothing, and at a hundred groups events queue
+  for seconds.
+- **The events differ in what the publish does, so this is not a ranking of events.** `created` and
+  `updated` ranges do not overlap (a `PATCH` loads its record before the save; the pool keeps two updates
+  of a record apart). `json` publishes from an action without an INSERT and with no re-read (one policy check
+  per group): its range overlaps `created`'s. `deleted` is not like-for-like: each record is its own
+  subscription per socket, subscribed before its delete (200 subscribe checks a record, the cost of this row;
+  the server CPU of the run is 29 s against 1.2 s for `created`), and the event carries only the id. No
+  subscription was refused `busy` in these runs (`subscribe_retries` 0); the rung subscribes again after the
+  `retryAfter` if one is.
+- **Burst at the default send queue** (`created`, open loop, 1 000 publishes a step, 1, 2, 4, ... in flight,
+  commit `27d74626`, load 4 to 7): the delivered rate rose to 27,520 events/s at 8 in flight (median; p50
+  194 ms), and at 16 in flight in every run the server closed the subscribers 1013 (593 of the 600 sockets of
+  the three runs, counted by the server per connection): the load client, one process reading 200 sockets,
+  fell more than 256 frames behind (about 2 s of events at that rate). That is the send queue doing its job:
+  a client that far behind is closed rather than waited for, so past the ceiling a burst at the default ends
+  the subscriptions of whoever reads slowest. The 4096-frame `flat_open_loop` line (another day, another load)
+  also peaked at 8 in flight; whether it closed anyone past that was not recorded then.
+
+**The busy bound** (100 sockets over 10 callers, 2 cycles x 3 runs, commit `27d74626`, load 4 to 5): all 600
+subscriptions whose event ran past 5 s (a relation whose `get` policy takes 6 s) ended `error`, code `busy`,
+at 5.01 s (p50; the slowest 5.03 s), and no socket closed. During each stall 10 healthy sockets subscribed to
+the ordinary board received a tick in 9 to 12 ms, and a REST request answered in 3 to 9 ms. After the run the
+server held nothing over its start (one task); that took 6.5 to 6.9 s, because the 6 s policy checks of the
+last stall run to their end after the subscriptions they served have been refused. Limits: the stall is an
+`asyncio.sleep` in a policy, which does not hold a database connection or the CPU; a stall that does (a slow
+query) is not measured here.
+
+**Slow consumers** (10 sockets with a 4 KiB receive buffer that never read, beside 100 that do; 20,000
+creates at 8 in flight per arm; each run pairs a control arm without the slow sockets on a server of its own,
+in alternating order; commit `27d74626`, load 4 to 7): the server decided to close all 30 slow sockets with
+1013 (counted per connection, by code; none for idling, the idle timeout being raised for every mode) within
+6,100 creates in every run (read once per 100 creates, so exact to 100). The slow clients, reading at last,
+found no close frame: the server gave up writing it to a client that does not read. The 100 healthy
+subscribers lost nothing (no close, no incomplete round), and the slow sockets cost them little: p50 70.2,
+70.3 and 70.9 ms against 69.0, 67.7 and 67.5 ms in the control arms, 19,647 to 19,980 events/s against 19,957
+to 20,479, and 64.8 µs of server CPU per delivered event against 63.9.
+
+**Soak, 600 s** (100 sockets over 10 callers; each second 5 replaced, every other one by dropping the TCP
+connection without a close frame, 5 resubscribed on their socket, and one client that subscribes and drops at
+once; 20 creates a second; commit `7ed27b26`, load 6 to 7): 3,100 sockets opened and closed (1,800 aborted),
+3,000 resubscribes, 600 clients gone mid-subscribe, 12,000 creates and 1.2 million events delivered, with no
+error and no unexpected close. At most 100 subscriptions and 1 Hub key held at once; asyncio tasks 903 to 905
+and file descriptors 121 to 126 over the samples. After the last socket closed the server held no connection,
+subscription or Hub key, 1 task and 6 descriptors over its counts before the first socket. Resident memory:
+150 MiB before the first socket, 174 at the first sample, 116 at the last, 124 after the last close; fitted
+from the first minute on (55 samples, one each 10 s), -1.46 MiB a minute, standard error 0.60, upper end of
+the 95% interval -0.28: no growth seen over ten minutes, which does not rule out a leak slower than the run
+can see.
+
+**Commit publishes with a subscriber** (`bench/ladder/commit_publishes.py`, in process, memory broker, 5
+repeats, `results-commit-publishes.json` keys `paths/memory` and `paths-subscriber/memory`, run back to back
+at load 7 to 8, commit `7ed27b26`). The subscriber shares the process and its loop with the writer:
+
+| Rows in one commit | Commit, no subscriber | Commit, with one | All delivered (range) | CPU to delivery |
+|---|---|---|---|---|
+| 1 | 0.95 ms | 0.89 ms | 1.9 ms (1.9–2.0) | 1.4 ms |
+| 100 | 26.3 ms | 27.2 ms | 86.9 ms (85.0–97.3) | 68 ms |
+| 1,000 | 259 ms | 270 ms | 883 ms (843–903) | 699 ms |
+| 5,000 (past the 1,000-row cap) | 1,317 ms | 1,327 ms | 1,968 ms (1,878–2,010) | 1,563 ms |
+
+Each commit is one broker message. Past the cap the subscriber received its 1,000 events and no more. The
+commit itself barely changes with a subscriber present; delivering to it costs about 0.5 ms of CPU an event
+in this one process (the re-read as its receiver group, the query, the frame), which doubled the CPU of a
+one-save commit taken with its delivery (604 to 1,182 µs). Peak resident memory of the process: 99.3 MiB
+without, 110.2 MiB with.
 
 ## Rung 7: a signed-in page
 

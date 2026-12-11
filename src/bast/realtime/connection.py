@@ -31,8 +31,8 @@ import dataclasses
 import logging
 import random
 import time
-from collections.abc import Iterator
-from contextlib import AbstractAsyncContextManager, nullcontext
+from collections.abc import AsyncGenerator, Iterator
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext
 from typing import TYPE_CHECKING, Any, ClassVar, Final, NoReturn, cast
 
 from pydantic import BaseModel
@@ -92,6 +92,27 @@ _SUBSCRIBE_BURST: Final = 20
 """Subscribe messages a connection may send at once before `_SUBSCRIBES_PER_SECOND` paces it."""
 _SUBSCRIBES_PER_SECOND: Final = 5.0
 """Subscribe messages a connection may send per second, sustained; past it one is answered `rate_limited`."""
+
+
+CHECK_BUSY: Final = "Too many checks are waiting for the database; try again in a moment"
+"""The message of a subscribe check, or a subscription re-check, that had no turn and answer within the bound."""
+
+
+class CheckTimedOut(Busy):
+    """A subscribe check or subscription re-check did not get a turn and finish within the bound (`turn`):
+    answered `busy`, as a busy database is, but logged where it timed out rather than as a lock wait."""
+
+    default_message = CHECK_BUSY
+
+
+@asynccontextmanager
+async def turn(slots: asyncio.Semaphore, seconds: float) -> AsyncGenerator[None]:
+    """A turn of the process-wide `slots` for the block, all within `seconds` from now: the wait for the turn
+    counts against the bound, so checks stalled on the database holding every turn cannot hold the next one
+    past it. TimeoutError past it (the turn, if taken, is given back)."""
+    async with asyncio.timeout(seconds):
+        async with slots:
+            yield
 
 
 class _Stop(Exception):
@@ -395,7 +416,9 @@ class BaseConnection:
         if self.closing:
             return
         try:
-            async with self._runtime.recheck_slots:  # a process-wide bound: a burst of re-checks queues
+            # Turns of their own, process-wide: subscription re-checks holding every `recheck_slots` turn on a
+            # stalled database never make a revoked credential wait. The bound covers the wait for the turn.
+            async with turn(self._runtime.credential_slots, self._runtime.event_timeout):
                 caller = await self._runtime.resolve(self.headers, RECHECK_SPEC)
         except Unauthenticated:
             if self.expires_at is not None and time.time() >= self.expires_at:
@@ -405,6 +428,12 @@ class BaseConnection:
             return
         except PolicyDenied:
             self.close_soon(CloseCode.REMOVED, "No longer allowed in the organization")
+            return
+        except TimeoutError:
+            logger.warning(
+                "Re-checking a realtime connection's caller ran past %ss; the connection is kept",
+                self._runtime.event_timeout,
+            )
             return
         except Exception:
             logger.exception("Re-checking a realtime connection's caller failed; the connection is kept")
@@ -473,22 +502,31 @@ class Connection(BaseConnection):
     async def _recheck_subscriptions(self) -> None:
         for channel in sorted(self.subscriptions):
             try:
-                await self._check_channel(channel)
-            except BastError:
+                await self._check_channel(channel, self._runtime.recheck_slots)
+            except BastError:  # a refusal, or no answer within the bound (`CheckTimedOut`): fails closed
                 self._unsubscribe(channel)
                 self.send(message("unsubscribed", id=None, channel=channel))
             except Exception:
                 logger.exception("Re-checking a realtime subscription failed; it is kept")
 
-    async def _check_channel(self, channel: str) -> None:
-        """Check `channel` for the connection's caller; again for the new one if a re-check replaced it
-        meanwhile (a re-check only sees the subscriptions held when it started)."""
+    async def _check_channel(self, channel: str, slots: asyncio.Semaphore) -> None:
+        """Check `channel` for the connection's caller in a turn of the process-wide `slots`; again for the new
+        one if a re-check replaced it meanwhile (a re-check only sees the subscriptions held when it started).
+        `CheckTimedOut` when the turn and the check took longer than `Realtime.event_timeout`."""
+        runtime = self._runtime
         provider = get_hooks().session
         while True:
             caller = self.caller
-            session: AbstractAsyncContextManager[None] = nullcontext() if provider is None else provider.request()
-            async with session:
-                await self._runtime.check_subscribe(channel, caller.actor, caller.organization_id)
+            try:
+                async with turn(slots, runtime.event_timeout):
+                    session: AbstractAsyncContextManager[None] = (
+                        nullcontext() if provider is None else provider.request()
+                    )
+                    async with session:
+                        await runtime.check_subscribe(channel, caller.actor, caller.organization_id)
+            except TimeoutError:
+                logger.warning("Checking a realtime subscription ran past %ss", runtime.event_timeout)
+                raise CheckTimedOut() from None
             if self.caller is caller:
                 return
 
@@ -528,7 +566,7 @@ class Connection(BaseConnection):
                 self.send(error(request.id, "bad_request", f"At most {limit} subscriptions per connection", None))
                 return
             try:
-                await self._check_channel(channel)
+                await self._check_channel(channel, self._runtime.subscribe_slots)
             except BastError as exc:
                 self._send_error(request.id, exc, f"subscribe {channel}")
                 return
@@ -589,7 +627,7 @@ class Connection(BaseConnection):
         """REST's error body for `exc` (`bast.rest.error_response`'s rules): a server error never shows its
         message; Busy is answered as it is and logged without a traceback; `retry_after` is in the details."""
         if isinstance(exc, Busy):
-            if not isinstance(exc, RateLimitUnavailable):
+            if not isinstance(exc, RateLimitUnavailable | CheckTimedOut):  # those are logged where they happen
                 logger.warning("Action %s: the database was busy (lock wait timed out)", action)
             self.send(error(id, exc.code, exc.message, {"retry_after": exc.retry_after}))
             return

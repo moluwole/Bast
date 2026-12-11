@@ -382,8 +382,12 @@ codes](graphql-subscriptions.md#close-codes).)
     {"type": "unsubscribed", "id": null, "channel": "alerts"}
     ```
 
-A re-check that fails for a reason that is not a refusal (the database is down) is logged and the connection
-is kept: the door fails open on its own infrastructure, never on a refusal.
+A re-check that fails for a reason that is not a refusal (the database is down, or no answer within 5
+seconds) is logged and the connection is kept: the door fails open on its own infrastructure, never on a
+refusal. Credential re-checks take turns of their own, at most four at once per process, so subscription
+re-checks waiting on a stalled database never delay noticing a revoked credential. A subscription re-check that
+has no answer within 5 seconds, its wait for one of the eight process-wide turns included, drops that channel
+(`unsubscribed`), as a refusal does.
 
 ## Limits
 
@@ -397,6 +401,7 @@ is kept: the door fails open on its own infrastructure, never on a refusal.
 | Waiting for `auth`, per client address | `REALTIME_MAX_PENDING_PER_ADDRESS` (10) | the handshake is refused `429` |
 | Waiting for `auth`, per process | `REALTIME_MAX_PENDING` (1000) | the handshake is refused `429` |
 | Subscribes | a burst of 20, then 5 a second | the `subscribe` is answered `rate_limited` |
+| Subscribe checks across the process | eight at once, each within 5 s, waiting for a turn included | the `subscribe` is answered `busy`; send it again |
 | Unsent messages | `REALTIME_SEND_QUEUE` (256) | a slow client is closed `1013`; Bast never buffers without limit |
 
 - **Connections are counted per caller, per process.** Run four processes and one caller may hold up to four

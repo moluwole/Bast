@@ -150,8 +150,9 @@ See [Realtime](../features/realtime.md). The origin check reads `APP_URL` and `C
 subscriptions](../features/graphql-subscriptions.md) at `/graphql` read every `REALTIME_*` setting above except
 `REALTIME_MAX_SUBSCRIPTIONS`, and `GRAPHQL_MAX_SUBSCRIPTIONS`.
 
-Subscription delivery uses the app's database pool, beside requests: group re-reads, relation loads and
-connection re-checks can each hold up to eight connections at once in each process (24 in a burst). Size
+Subscription delivery uses the app's database pool, beside requests: group re-reads, relation loads, subscribe
+checks and subscription re-checks can each hold up to eight connections at once in each process, and credential
+re-checks up to four (36 in a burst). Size
 `DATABASE_POOL_SIZE` plus `DATABASE_MAX_OVERFLOW` (15 by default) for your requests plus that. One event may run
 for 5 seconds per subscription before it is ended with `busy`; that bound is not a setting. See [What it
 costs](../features/graphql-subscriptions.md#what-it-costs).

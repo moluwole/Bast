@@ -190,7 +190,9 @@ A subscription is a long-lived query, and it keeps a query's guarantees for its 
   caller's organization and list scopes, checks the `get` policy, and runs the subscription's own selection
   over it with the generated object types, so relation fields load in batches and run their policies, as in
   a query. A record the subscriber cannot read is not sent. A deleted record cannot be re-read, so
-  `<singular>Deleted` needs `id` and is checked when it subscribes.
+  `<singular>Deleted` needs `id`, is checked when it subscribes, and ends with `not_found` when an update
+  shows the subscriber has lost sight of the record. A JSON event's declared policy is checked again per
+  receiver group at delivery.
 - **No event crosses organizations.** Delivery goes only to connections authenticated in the event's
   organization.
 - **The credential is held.** The connection is the WebSocket door's: expiry, revocation, member removal and

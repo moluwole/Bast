@@ -72,8 +72,11 @@ These behaviours are built in. They are facts about this version, not settings.
   pool size). The GraphiQL page is on when `DEBUG` is on, unless `GRAPHQL_IDE=false`, or when
   `GRAPHQL_IDE=true`; leave both off in production. [GraphQL
   subscriptions](../features/graphql-subscriptions.md) are bounded per connection (`GRAPHQL_MAX_SUBSCRIPTIONS`,
-  20), their documents by the same depth limit, and each event by the relation-load limit; every event is read
-  again as the subscriber and checked with their `get` policy before it is sent.
+  20), their documents by the same depth limit, and each event by the relation-load limit and a 5-second run
+  time; every record event is read again as the subscriber and checked with their `get` policy before it is
+  sent, and a JSON event's declared policy is checked again per receiver group. A re-check that cannot run
+  ends the subscription (fails closed), and a subscription to one record ends with `not_found` once an update
+  shows the subscriber can no longer see it. A subscription sent over HTTP is refused (`bad_request`).
 
 ## What Bast leaves to you
 
@@ -87,6 +90,12 @@ These behaviours are built in. They are facts about this version, not settings.
 - **Redis.** Keep it private and password-protected. Jobs are signed, not encrypted (mail jobs
   and [secret inputs](../features/jobs.md#secret-inputs) excepted): their inputs sit in it as plain JSON. Without an `APP_KEY`, nothing is signed, and anyone who
   can write to Redis can run any job as a system actor with every role.
+- **The realtime broker is inside your trust boundary.** With `REALTIME_BROKER=redis`, broker messages are
+  neither signed nor encrypted. A model change carries only the model and id (each receiver reads the record
+  again), but a JSON event of a [GraphQL subscription](../features/graphql-subscriptions.md), and a
+  `/realtime` topic message, carries its data in clear, and anyone who can publish to the channel can send an
+  event to any organization's subscribers. Use Redis with a password (or ACL user) and TLS (`rediss://`),
+  reachable only from your app.
 - **Introspection.** GraphQL introspection is always on: treat your schema as public.
 - **Logs.** Tracebacks can hold details of your environment, and access logs record storage links.
   Keep logs private. [Observability](../deployment/observability.md).

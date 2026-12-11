@@ -86,7 +86,7 @@ nothing is written. See [`worker`](../cli/commands.md#worker) and
 | `GRAPHQL_MAX_ROOT_FIELDS` | integer | `20` | GraphQL | Most root fields (aliases and fragments counted) in one operation; a larger operation is refused before it runs, as `bad_request` |
 | `GRAPHQL_MAX_RELATION_LOADS` | integer | `2000` | GraphQL | Most relation fields one request may load. Past it, further ones are `null` with a `bad_request` error |
 | `GRAPHQL_MAX_CONNECTIONS` | integer, at least 1 and at most `DATABASE_POOL_SIZE` + `DATABASE_MAX_OVERFLOW` | `1` | GraphQL | Most database connections one request holds at once. Root fields and relation loads past it wait their turn inside the request; none is refused. A larger value is refused when settings load; keep it below the pool, or one request can hold every connection |
-| `GRAPHQL_MAX_SUBSCRIPTIONS` | integer, at least 1 | `20` | GraphQL subscriptions (`realtime`) | Most [GraphQL subscriptions](../features/graphql-subscriptions.md) one WebSocket connection to `/graphql` may have running at once; one more is answered `error` with `bad_request`. `GRAPHQL_MAX_DEPTH` applies to each subscription's document and `GRAPHQL_MAX_RELATION_LOADS` to each event |
+| `GRAPHQL_MAX_SUBSCRIPTIONS` | integer, at least 1 | `20` | GraphQL subscriptions (`realtime`) | Most [GraphQL subscriptions](../features/graphql-subscriptions.md) one WebSocket connection to `/graphql` may have running at once; one more is answered `error` with `bad_request`. The subscribe pace (a burst of 20, then 5 a second) still applies, so a value above 20 is reached at 5 subscribes a second after the first 20. `GRAPHQL_MAX_DEPTH` applies to each subscription's document and `GRAPHQL_MAX_RELATION_LOADS` to each event |
 | `GRAPHQL_IDE` | true or false | none | GraphQL | Serve GraphiQL at `GET /graphql`. No fixed default: unset or empty, it follows `DEBUG`; `true` or `false` overrides it. Introspection is always on |
 
 ## Jobs
@@ -141,7 +141,7 @@ See [Rate limiting](../features/rate-limiting.md). `TRUSTED_PROXIES`, under Core
 | `REALTIME_MAX_PENDING_PER_ADDRESS` | integer | `10` | `realtime` | Connections one client address (an IPv6 one by its /64) may hold before sending `auth`; more are refused at the handshake (429) |
 | `REALTIME_MAX_PENDING` | integer | `1000` | `realtime` | Connections one process holds before they send `auth`, from every address together; more are refused at the handshake (429) |
 | `REALTIME_MAX_SUBSCRIPTIONS` | integer | `100` | `realtime` | Channels one `/realtime` connection may hold at once (GraphQL subscriptions count against `GRAPHQL_MAX_SUBSCRIPTIONS` instead) |
-| `REALTIME_SEND_QUEUE` | integer | `256` | `realtime` | Messages waiting to be written to one connection; a client too slow to keep below it is closed `1013` |
+| `REALTIME_SEND_QUEUE` | integer | `256` | `realtime` | Messages waiting to be written to one connection; a client too slow to keep below it is closed `1013`. Also the events waiting to be run per GraphQL subscription (a waiting `updated` of one record is replaced by the next, not added); full closes `1013` |
 | `REALTIME_RECHECK_INTERVAL` | seconds | `30` | `realtime` | How often a connection's credential and membership are checked again |
 | `REDIS_URL` | secret text | none | `jobs`, `rate_limits`, `realtime` | Shared with `jobs` and `rate_limits`. Required with `REALTIME_BROKER=redis`. A single Redis or Valkey server, not Cluster |
 
@@ -149,6 +149,12 @@ See [Realtime](../features/realtime.md). The origin check reads `APP_URL` and `C
 `TRUSTED_PROXIES` sets the address anonymous connections are counted by. [GraphQL
 subscriptions](../features/graphql-subscriptions.md) at `/graphql` read every `REALTIME_*` setting above except
 `REALTIME_MAX_SUBSCRIPTIONS`, and `GRAPHQL_MAX_SUBSCRIPTIONS`.
+
+Subscription delivery uses the app's database pool, beside requests: group re-reads, relation loads and
+connection re-checks can each hold up to eight connections at once in each process (24 in a burst). Size
+`DATABASE_POOL_SIZE` plus `DATABASE_MAX_OVERFLOW` (15 by default) for your requests plus that. One event may run
+for 5 seconds per subscription before it is ended with `busy`; that bound is not a setting. See [What it
+costs](../features/graphql-subscriptions.md#what-it-costs).
 
 ## Cache
 

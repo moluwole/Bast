@@ -758,3 +758,49 @@ def test_without_jobs_a_queued_handler_s_payload_is_not_capped() -> None:
     assert get_hooks().jobs is None
     big = {"label": "x" * 2_000_000}  # over the 1 MiB default
     assert len(deliveries("big", big, system("test"), None)) == 1
+
+
+async def test_a_built_in_handler_registered_first_runs_before_the_batchs_other_handlers() -> None:
+    """`register_builtin(..., first=True)`: run for every event of a dispatch, in event order, before any other
+    handler of that dispatch (the realtime re-checks, so a commit's data never reaches the broker ahead of them).
+    Every other handler, and observers, keep event order; the first one is not run again with the rest."""
+    ran: list[str] = []
+
+    async def early(payload: Any) -> None:
+        ran.append(f"first:{payload}")
+
+    @on("test.first.data")
+    async def data(payload: Any) -> None:
+        ran.append(f"data:{payload}")
+
+    @on("test.first.change")
+    async def change(payload: Any) -> None:
+        ran.append(f"change:{payload}")
+
+    stop = events.observe(lambda name, payload: ran.append(f"observed:{payload}"))
+    events.register_builtin("test.first.change", early, first=True)
+    try:
+        await dispatch([("test.first.data", 1), ("test.first.change", 2), ("test.first.change", 3)])
+    finally:
+        stop()
+        events._first_handlers.pop("test.first.change")  # pyright: ignore[reportPrivateUsage]
+    assert ran == ["first:2", "first:3", "observed:1", "data:1", "observed:2", "change:2", "observed:3", "change:3"]
+
+
+async def test_a_failing_first_handler_is_logged_and_the_rest_still_run(caplog: pytest.LogCaptureFixture) -> None:
+    ran: list[str] = []
+
+    async def broken(payload: Any) -> None:
+        raise RuntimeError("broken")
+
+    @on("test.first.other")
+    async def other(payload: Any) -> None:
+        ran.append(f"other:{payload}")
+
+    events.register_builtin("test.first.broken", broken, first=True)
+    try:
+        await dispatch([("test.first.other", 1), ("test.first.broken", 2)])
+    finally:
+        events._first_handlers.pop("test.first.broken")  # pyright: ignore[reportPrivateUsage]
+    assert ran == ["other:1"]
+    assert "failed for 'test.first.broken'" in caplog.text

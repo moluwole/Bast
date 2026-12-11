@@ -293,7 +293,17 @@ A subscriber sees:
 
 Within one process, pushes reach a connection **in the order they were published** (one worker delivers them,
 one at a time). Across processes there is no order guarantee, and **there is no guarantee of delivery at
-all**. Pub/sub is fire-and-forget: a client that is disconnected misses what was published meanwhile, a
+all**.
+
+One ordering is guaranteed everywhere: **a commit's re-checks win over its data.** When one commit both changes
+data and changes someone's access (it removes a member, revokes an API key, signs a user out everywhere), the
+re-check reaches the broker before any of that commit's publications, whatever order your code made the changes
+in. Each process starts the re-check as soon as it arrives, and holds that commit's publications for the
+connections being re-checked until their re-check ends (at most 5 seconds). So the person whose access the
+commit took away never receives what the same commit changed: their connection has closed by then, or runs as
+the re-checked caller. A re-check still running after 5 seconds (a stalled database) fails closed: its
+connection misses that publication, and a warning is logged. This holds on `/realtime` and for GraphQL
+subscriptions, with the memory broker and with Redis. Pub/sub is fire-and-forget: a client that is disconnected misses what was published meanwhile, a
 process that restarts misses what it was not subscribed for, and a client that is too slow is closed, not
 buffered for ([Limits](#limits)). Bast keeps no history and has no replay. When a client reconnects, have it
 read the current state (with a `call`, or over REST) and then subscribe. Treat a push as "something changed,
@@ -364,7 +374,8 @@ codes](graphql-subscriptions.md#close-codes).)
   password reset) trigger a re-check of the affected connections **in every process** as soon as the change
   commits.
 - **Removing a member is immediate.** Bast's `remove_member` action emits `member.removed`, and the member's
-  connections in that organization close `4442` in every process as soon as it commits. Code of yours that
+  connections in that organization close `4442` in every process as soon as it commits. Nothing that commit
+  changed reaches them first ([What delivery promises](#what-delivery-promises)). Code of yours that
   deletes a `Membership` another way should emit the same event in the same action
   (`ctx.emit("member.removed", {"organization_id": org_id, "user_id": user_id, "role": role})`); without it,
   the periodic re-check closes them.

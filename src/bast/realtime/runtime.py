@@ -106,6 +106,9 @@ class Realtime:
         `event_timeout` covers the wait for it as well as the check."""
         self.live: set[BaseConnection] = set()
         """Every connection being served, authenticated or not."""
+        self.changing: dict[BaseConnection, asyncio.Task[None]] = {}
+        """Connections re-checking because a broker message said their credential or membership changed, and that
+        re-check (`_recheck`), until it ends: a publication waits for it before it reaches them (`_settled`)."""
         self._pending: dict[str, int] = {}
         """Connections not yet authenticated, per client address bucket (`address_bucket`)."""
         self._pending_total = 0
@@ -268,11 +271,11 @@ class Realtime:
                     logger.exception("Delivering a GraphQL subscription message failed")
             return
         organization, channel, event = published.get("organization"), published["channel"], published["event"]
-        receivers = [
+        receivers = await self._settled([
             connection
             for connection in self.hub.subscribers(channel)
             if connection.caller.organization_id == organization and not connection.closing
-        ]
+        ])
         if not receivers:
             return
         if published["kind"] == "topic":
@@ -318,13 +321,13 @@ class Realtime:
             if not isinstance(record_id, int) or scoped is None:
                 return
             # Only to the record's own subscribers, as its id, never re-read; its `updated(id)` subscribers end.
-            for connection in self._graphql_holders([scoped], organization):
+            for connection in await self._settled(self._graphql_holders([scoped], organization)):
                 connection.deliver(scoped, None, record_id)
             watched = _updated_key(message_key, record_id)
-            for connection in self._graphql_holders([watched], organization):
+            for connection in await self._settled(self._graphql_holders([watched], organization)):
                 connection.gone(watched)
             return
-        receivers = self._graphql_holders([key] if scoped is None else [key, scoped], organization)
+        receivers = await self._settled(self._graphql_holders([key] if scoped is None else [key, scoped], organization))
         field = None
         for connection in receivers:
             field = connection.field_for(key) or (connection.field_for(scoped) if scoped is not None else None)
@@ -426,6 +429,36 @@ class Realtime:
         for connection in self.hub.of_actor(actor_type, actor_id):
             if organization is None or connection.caller.organization_id == organization:
                 connection.recheck_soon(force=True)
+                task = connection.rechecking  # the one just started, or the one running, which runs again
+                if task is not None:
+                    self.changing[connection] = task
+                    task.add_done_callback(lambda _, connection=connection, task=task: self._changed(connection, task))
+
+    def _changed(self, connection: BaseConnection, task: "asyncio.Task[None]") -> None:
+        if self.changing.get(connection) is task:
+            del self.changing[connection]
+
+    async def _settled[C: BaseConnection](self, receivers: list[C]) -> list[C]:
+        """`receivers` once the re-checks a credential or membership change started for any of them have ended
+        (`changing`; at most `event_timeout`), minus those that closed meanwhile or are still re-checking. A
+        commit's re-checks reach the broker before its data (`bast.realtime.channels`), so its data is never read
+        as a caller the same commit revoked: the caller is the re-checked one, or the connection is gone. One
+        still re-checking past the bound misses this publication (fails closed). Nothing to wait for (no change
+        under way in this process, the common case): `receivers`, as they are."""
+        if not self.changing:
+            return receivers
+        pending = {task for connection in receivers if (task := self.changing.get(connection)) is not None}
+        if not pending:
+            return receivers
+        _, late = await asyncio.wait(pending, timeout=self.event_timeout)
+        if late:
+            logger.warning(
+                "Realtime: %d re-checks of a changed credential ran past %ss; their connections miss a publication",
+                len(late), self.event_timeout,
+            )
+        return [
+            connection for connection in receivers if not connection.closing and connection not in self.changing
+        ]
 
     async def _read_as(self, spec: ActionSpec, actor: Actor, org: int | None, record_id: int) -> bytes | None:
         """The record rendered as `actor` in `org` would get it from the `get` action; None when they cannot."""

@@ -179,6 +179,12 @@ class BaseConnection:
     def closing(self) -> bool:
         return self._closing is not None
 
+    @property
+    def rechecking(self) -> "asyncio.Task[None] | None":
+        """The re-check of the caller running now (`recheck_soon`), until it ends; else None."""
+        task = self._rechecking
+        return task if task is not None and not task.done() else None
+
     async def serve(self) -> None:
         await self._ws.accept(subprotocol=self.subprotocol)
         writer = asyncio.create_task(self._write())

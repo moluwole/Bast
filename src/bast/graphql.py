@@ -91,7 +91,7 @@ import inspect
 import logging
 import re
 import types
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
@@ -576,14 +576,18 @@ class _EventLoads:
     (parent row, relation), so the second and later subscriptions await the first one's load instead of
     reading again. It lives as long as the group's rows of that one publication: no result outlives the event
     (relation loaders keep no cache across requests for the same reason, `_LoadContext.relation_loader`), and
-    it only ever serves `caller`'s rows (`_Row.loads`)."""
+    it only ever serves `caller`'s rows (`_Row.loads`). It also holds the group's executions of the event
+    (`executions`: `bast._graphql_subscriptions.SharedEventExecutor`), so subscriptions of the group with one
+    document, variables and operation name run the selection once."""
 
-    __slots__ = ("caller", "results")
+    __slots__ = ("caller", "executions", "results")
 
     def __init__(self, caller: _Caller) -> None:
         self.caller = caller
         self.results: dict[tuple[int, str], tuple[_Row, asyncio.Future[Any]]] = {}
         """Each load by (id of the parent row, relation name), with the row (kept, so the id stays its own)."""
+        self.executions: dict[Hashable, asyncio.Future[Any]] = {}
+        """Each execution of the event's selection for `caller`, by (caller, document key)."""
 
 
 def _retrieved(future: "asyncio.Future[Any]") -> None:
@@ -1630,6 +1634,11 @@ def build_schema(
     root_limit = _root_field_limit(max_root_fields)
     mutation = _root_type("Mutation", roots["Mutation"]) if roots["Mutation"] else None
     subscription_root = _root_type("Subscription", roots["Subscription"]) if roots.get("Subscription") else None
+    executor: dict[str, Any] = {}
+    if subscription_root is not None:
+        from bast._graphql_subscriptions import SharedEventExecutor
+
+        executor["execution_context_class"] = SharedEventExecutor  # one run per receiver group and document
     return _Schema(
         query=query,
         mutation=mutation,
@@ -1639,6 +1648,7 @@ def build_schema(
             lambda: QueryDepthLimiter(max_depth=max_depth),
             lambda: AddValidationRules([root_limit]),
         ],
+        **executor,
     )
 
 

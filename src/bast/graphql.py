@@ -143,7 +143,7 @@ from strawberry.types.field import StrawberryField
 from bast import policies
 from bast._context import Actor, open_context
 from bast._lazy import is_model_class, page_class
-from bast._naming import snake_case
+from bast._naming import camel, snake_case
 from bast.actions import ActionSpec
 from bast.body_limit import allow_body
 from bast.doors import (
@@ -159,6 +159,7 @@ from bast.errors import BastError, Busy, ConfigurationError, InvalidInput, TooLa
 from bast.hooks import Caller
 from bast.serialization import to_jsonable
 from bast.settings import Settings
+from bast.subscriptions import subscription
 from bast.uploads.multipart import (
     INCOMPLETE_BODY,
     NOT_MULTIPART,
@@ -190,12 +191,6 @@ _NAME_RE: Final = re.compile(r"[_A-Za-z][_0-9A-Za-z]*")
 _RESERVED_TYPE_NAMES: Final = frozenset(
     {"Query", "Mutation", "Subscription", "String", "Int", "Float", "Boolean", "ID", "DateTime", "Date", "JSON"}
 )
-
-
-def camel(name: str) -> str:
-    """`customer_id` -> `customerId`."""
-    head, *rest = name.split("_")
-    return head + "".join(part[:1].upper() + part[1:] for part in rest)
 
 
 # --- scalars --------------------------------------------------------------------------------------
@@ -1522,5 +1517,5 @@ def build_app(specs: Iterable[ActionSpec], settings: Settings, features: Iterabl
 
 
 __all__: list[str] = [
-    "INPUT_KEY", "PATH", "GraphQLApp", "RootField", "build_app", "build_schema", "camel", "root_field", "uploads_served",
+    "INPUT_KEY", "PATH", "GraphQLApp", "RootField", "build_app", "build_schema", "camel", "root_field", "subscription", "uploads_served",
 ]

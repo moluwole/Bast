@@ -167,6 +167,9 @@ class Settings(BaseSettings):
     and relation loads past it wait their turn inside the request. At most `database_pool_size` +
     `database_max_overflow` (refused above it). Keep it below the pool: equal to it, one request can still
     hold every connection."""
+    graphql_max_subscriptions: int = Field(default=20, ge=1)
+    """Most GraphQL subscriptions one connection may have active at once (`GRAPHQL_MAX_SUBSCRIPTIONS`); a
+    further one is refused with `bad_request`."""
     graphql_ide: Annotated[bool | None, BeforeValidator(_empty_is_unset)] = None
     """Serve GraphiQL at GET /graphql; unset (or empty), it follows `debug`. Read `graphql_ide_enabled`, the
     effective value, rather than this field. Introspection is always on."""

@@ -213,7 +213,6 @@ async def test_a_subscription_ended_while_running_the_shared_event_leaves_the_ot
     assert {id: frame["payload"] for id, frame in frames.items()} == {id: {"data": expected} for id in rest}
 
 
-
 async def test_a_waiter_ending_while_another_subscription_runs_the_event_leaves_the_rest_their_result(
     client: TestClient, runs: list[Run], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -468,3 +467,177 @@ async def test_a_subscribe_with_variables_too_deep_to_key_is_answered_not_closed
     expected = {"orderCreated": {"id": order, "item": "tea", "customer": {"name": "Bo"}}}
     assert frames[id]["payload"] == {"data": expected}
     assert frames["deep"]["payload"] == {"data": expected}  # unused variables are allowed; it just never shares
+
+
+# --- QA round 1: exploratory additions ---------------------------------------------------------------
+
+
+async def test_many_subscriptions_of_mixed_documents_run_once_per_distinct_document(
+    client: TestClient, runs: list[Run]
+) -> None:
+    owner, buyer, _ = await team(client)
+    documents = {
+        "a": "subscription { orderCreated { id } }",
+        "b": "subscription { orderCreated { id item } }",
+        "c": "subscription { orderCreated { id customer { name } } }",
+        "d": "subscription { orderCreated { id lines { sku } } }",
+    }
+    async with graphql(client, buyer) as first, graphql(client, buyer) as second:
+        ids: dict[tuple[int, str], list[str]] = {}
+        for number, socket in enumerate((first, second)):
+            for name, query in documents.items():
+                ids[(number, name)] = [await socket.subscribed(query) for _ in range(3)]
+        runs.clear()
+        order = await place(client, buyer, "tea", customer="Bo", skus=["A"])
+        expected = {
+            "a": {"id": order},
+            "b": {"id": order, "item": "tea"},
+            "c": {"id": order, "customer": {"name": "Bo"}},
+            "d": {"id": order, "lines": [{"sku": "A"}]},
+        }
+        for number, socket in enumerate((first, second)):
+            frames = {frame["id"]: frame for frame in [await socket.frame() for _ in range(12)]}
+            for name in documents:
+                for id in ids[(number, name)]:
+                    assert frames[id]["payload"] == {"data": {"orderCreated": expected[name]}}
+    assert len(runs) == 4  # 24 subscriptions, 4 documents, one caller
+
+
+async def test_updated_with_and_without_an_id_on_one_row_each_get_their_own_answer(
+    client: TestClient, runs: list[Run]
+) -> None:
+    owner, buyer, _ = await team(client)
+    mine = await place(client, buyer, "tea")
+    other = await place(client, buyer, "pie")
+    query = "subscription($id: Int) { orderUpdated(id: $id) { id item } }"
+    async with graphql(client, buyer) as socket:
+        watching = await socket.subscribed(query, id=mine)
+        everything = await socket.subscribed(query)
+        everything_again = await socket.subscribed(query)
+        runs.clear()
+        await call(client, buyer, "rename_order", order_id=mine, item="coffee")
+        frames = {frame["id"]: frame["payload"] for frame in [await socket.frame() for _ in range(3)]}
+        expected = {"data": {"orderUpdated": {"id": mine, "item": "coffee"}}}
+        assert frames == {watching: expected, everything: expected, everything_again: expected}
+        assert len(runs) == 2  # by-id and unscoped differ in variables: one run each, the unscoped pair shared
+        await call(client, buyer, "rename_order", order_id=other, item="cake")
+        frames = [await socket.frame() for _ in range(2)]  # the by-id one never sees the other order
+        assert {frame["id"] for frame in frames} == {everything, everything_again}
+
+
+async def test_a_refused_by_id_subscriber_does_not_take_its_neighbours_result(
+    client: TestClient, runs: list[Run]
+) -> None:
+    owner, buyer, stranger = await team(client)
+    order = await place(client, buyer, "tea")
+    query = "subscription($id: Int) { orderUpdated(id: $id) { id item } }"
+    async with graphql(client, buyer) as mine, graphql(client, stranger) as theirs:
+        watching = await mine.subscribed(query, id=order)
+        watching_too = await mine.subscribed(query, id=order)
+        runs.clear()
+        # Another caller's by-id subscribe to an order they cannot see is refused at the door (not_found).
+        refused = await theirs.subscribe(query, id=order)
+        frame = await theirs.frame()
+        assert frame["id"] == refused and frame["type"] in {"error", "next"}
+        await call(client, buyer, "rename_order", order_id=order, item="coffee")
+        expected = {"data": {"orderUpdated": {"id": order, "item": "coffee"}}}
+        frames = {frame["id"]: frame["payload"] for frame in [await mine.frame(), await mine.frame()]}
+        assert frames == {watching: expected, watching_too: expected}
+    assert len(runs) == 1
+
+
+async def test_the_relation_load_limit_refuses_a_shared_run_for_every_subscription_of_it(
+    shop: AppFactory,
+) -> None:
+    query = "subscription { orderCreated { id customer { name } lines { sku } } }"
+    async with shop(graphql_max_relation_loads=1) as client:
+        owner, buyer, _ = await team(client)
+        async with graphql(client, buyer) as socket:
+            ids = [await socket.subscribed(query) for _ in range(3)]
+            await place(client, buyer, "tea", skus=["A"])
+            frames = {frame["id"]: frame for frame in [await socket.frame() for _ in ids]}
+            assert set(frames) == set(ids)
+            shapes = {json.dumps(frame["payload"], sort_keys=True) for frame in frames.values()}
+            assert len(shapes) == 1 and all(frame["payload"].get("errors") for frame in frames.values())
+            # The limit is per event: the next event is judged afresh and refused the same way, connection alive.
+            await place(client, buyer, "cake", skus=["B"])
+            again = [await socket.frame() for _ in ids]
+            assert {frame["id"] for frame in again} == set(ids)
+
+
+async def test_a_run_past_the_event_deadline_ends_every_subscription_sharing_it_busy(
+    client: TestClient, runs: list[Run], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bast.models import persistence
+    from tests.subscriptions.support import runtime
+
+    owner, buyer, _ = await team(client)
+    original = persistence.load_related
+    stalled = asyncio.Event()
+
+    async def stalls(records: Any, name: str) -> Any:
+        await stalled.wait()
+        return await original(records, name)
+
+    monkeypatch.setattr(persistence, "load_related", stalls)
+    monkeypatch.setattr(runtime(), "event_timeout", 0.3)
+    async with graphql(client, buyer) as socket:
+        ids = [await socket.subscribed(ORDER) for _ in range(3)]
+        await place(client, buyer, "tea")
+        frames = {frame["id"]: frame for frame in [await socket.frame() for _ in ids]}
+        stalled.set()
+    assert set(frames) == set(ids)
+    for frame in frames.values():
+        assert frame["type"] == "error"
+        assert [error["extensions"]["code"] for error in frame["payload"]] == ["busy"]
+
+
+async def test_a_waiter_with_a_later_deadline_does_not_outlive_its_own_bound(
+    client: TestClient, runs: list[Run], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The runner stalls; every waiter's own deadline runs while it waits, so none hangs past the bound."""
+    from bast.models import persistence
+    from tests.subscriptions.support import runtime
+
+    owner, buyer, _ = await team(client)
+    original = persistence.load_related
+    never = asyncio.Event()
+
+    async def stalls(records: Any, name: str) -> Any:
+        await never.wait()
+        return await original(records, name)
+
+    monkeypatch.setattr(persistence, "load_related", stalls)
+    monkeypatch.setattr(runtime(), "event_timeout", 0.3)
+    async with graphql(client, buyer) as socket:
+        first = await socket.subscribed(ORDER)
+        await place(client, buyer, "tea")
+        await asyncio.sleep(0.15)
+        second = await socket.subscribed(ORDER)  # joins late: after the first event was handed out
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        ended = await socket.frame()
+        assert ended["id"] == first and ended["payload"][0]["extensions"]["code"] == "busy"
+        assert loop.time() - started < 1
+        never.set()
+        assert second in socket.connection.streams  # a later subscription never saw that event
+
+
+async def test_json_events_of_two_owners_run_apart_and_a_member_gets_nothing(
+    client: TestClient, runs: list[Run]
+) -> None:
+    org = await client.orgs.create("Acme")
+    boss = await client.users.create(org=org, role="owner")
+    deputy = await client.users.create(org=org, role="owner")
+    member = await client.users.create(org=org, role="member")
+    query = "subscription { alertsRaised }"
+    async with graphql(client, boss) as a, graphql(client, deputy) as b:
+        first = [await a.subscribed(query), await a.subscribed(query)]
+        second = [await b.subscribed(query), await b.subscribed(query)]
+        runs.clear()
+        await call(client, member, "raise_alert", text="hi")
+        for id in first:
+            assert await a.data(id) == {"alertsRaised": {"text": "hi"}}
+        for id in second:
+            assert await b.data(id) == {"alertsRaised": {"text": "hi"}}
+    assert len(runs) == 2  # one per actor, though the policy reads only roles: grouping stays per caller

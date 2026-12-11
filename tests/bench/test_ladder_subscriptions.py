@@ -177,3 +177,7 @@ def test_commit_publishes_with_a_subscriber_delivers_every_row(tmp_path: Path) -
     assert report["subscriber"] is True and report["peak_rss_mib"] > 0
     assert [row["rows"] for row in report["results"]] == [1, 10]
     assert all(row["subscriber_received"] == row["rows"] and row["delivered_ms"] > 0 for row in report["results"])
+    for row in report["results"]:
+        low, high = row["delivered_range_ms"]
+        assert low <= row["delivered_ms"] <= high and row["delivered_cpu_ms"] > 0
+    assert set(report["load_average"]) == {"before", "after"}

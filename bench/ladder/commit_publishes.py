@@ -7,8 +7,12 @@ every write of a subscribed model pays.
 With `--subscriber`, one anonymous graphql-transport-ws subscriber to `tickCreated { id n }` is connected in the
 same process (the test client's socket) and reads every event in the background, so the delivery (the re-read
 as its receiver group, the query's run, the frame) shares the measured loop; `delivered_ms` is the time from the
-start of the context until it has received every row the commit published, and `subscriber_received` the events
-it received per commit. The report gives the process's peak resident memory. Stored under `<label>-subscriber/<broker>`.
+start of the context until it has received every row the commit published, `delivered_cpu_ms` the process CPU
+time to that point, and `subscriber_received` the events it received per commit. The subscriber shares the loop and
+the process with the writer, so the delivery's cost lands in the same numbers: compare with a run without it, under
+the same label, run back to back (`<label>/<broker>` beside `<label>-subscriber/<broker>`). Each median comes with
+its range over the repeats (`*_range_ms`). The report gives the process's peak resident memory (for the whole run,
+`ru_maxrss`) and the load average before and after.
 
     uv run python -m bench.ladder.commit_publishes [--rows 1 100 500 1000 5000] [--repeat 3] [--subscriber]
         [--redis redis://127.0.0.1:6379/0] [--out bench/ladder/results-commit-publishes.json --label after]
@@ -26,6 +30,7 @@ import statistics
 import tempfile
 import time
 from pathlib import Path
+from collections.abc import Iterable
 from typing import Any
 
 
@@ -82,11 +87,11 @@ async def _measure(rows: list[int], repeat: int, single: int, subscriber: bool =
             for _ in range(repeat):
                 counted.update(publishes=0, seconds=0.0)
                 received[0] = 0
-                started, cpu = time.perf_counter(), time.process_time()
+                started, cpu_started = time.perf_counter(), time.process_time()
                 async with context(actor=system("bench"), org=None, label="bench"):
                     for n in range(count):
                         await Tick(n=n, board_id=BOARD_ID).save()
-                elapsed, cpu = time.perf_counter() - started, time.process_time() - cpu
+                elapsed, cpu = time.perf_counter() - started, time.process_time() - cpu_started
                 run = {
                     "publishes": counted["publishes"], "publish_s": counted["seconds"], "total_s": elapsed, "cpu_s": cpu,
                 }
@@ -101,6 +106,7 @@ async def _measure(rows: list[int], repeat: int, single: int, subscriber: bool =
                             raise RuntimeError(f"the subscriber received {received[0]} of {expected} events in 120 s")
                         await asyncio.sleep(0.001)
                     run["delivered_s"] = time.perf_counter() - started
+                    run["delivered_cpu_s"] = time.process_time() - cpu_started
                     run["received"] = received[0]
                 runs.append(run)
             total = statistics.median(run["total_s"] for run in runs)
@@ -111,11 +117,16 @@ async def _measure(rows: list[int], repeat: int, single: int, subscriber: bool =
                 "publishes_per_commit": int(statistics.median(run["publishes"] for run in runs)),
                 "publish_ms": round(statistics.median(run["publish_s"] for run in runs) * 1000, 2),
                 "commit_ms": round(total * 1000, 2),
+                "commit_range_ms": _range(run["total_s"] for run in runs),
                 "cpu_ms": round(statistics.median(run["cpu_s"] for run in runs) * 1000, 2),
+                "cpu_range_ms": _range(run["cpu_s"] for run in runs),
                 "rows_per_s": round(count / total, 1),
             })
             if subscriber:
                 results[-1]["delivered_ms"] = round(statistics.median(run["delivered_s"] for run in runs) * 1000, 2)
+                results[-1]["delivered_range_ms"] = _range(run["delivered_s"] for run in runs)
+                results[-1]["delivered_cpu_ms"] = round(
+                    statistics.median(run["delivered_cpu_s"] for run in runs) * 1000, 2)
                 results[-1]["subscriber_received"] = int(statistics.median(run["received"] for run in runs))
         if single:
             cpu = time.process_time()
@@ -125,6 +136,12 @@ async def _measure(rows: list[int], repeat: int, single: int, subscriber: bool =
             results.append({"single": single, "cpu_us_per_commit": round((time.process_time() - cpu) / single * 1e6, 1)})
     await app.database.engine.dispose()
     return results
+
+
+def _range(seconds: Iterable[float]) -> list[float]:
+    """The smallest and largest of `seconds`, in milliseconds."""
+    values = list(seconds)
+    return [round(min(values) * 1000, 2), round(max(values) * 1000, 2)]
 
 
 def _peak_rss_mib() -> float:
@@ -150,6 +167,7 @@ def main() -> None:
     parser.add_argument("--out", type=Path, default=None, help="add the result to this JSON file, under --label")
     parser.add_argument("--label", default="run")
     args = parser.parse_args()
+    load_before = _load()
     with tempfile.TemporaryDirectory() as folder:
         os.environ.setdefault("APP_KEY", "bench-" + "k" * 40)
         os.environ["DATABASE_URL"] = f"sqlite+aiosqlite:///{folder}/bench.db"
@@ -157,7 +175,8 @@ def main() -> None:
         if args.redis:
             os.environ["REDIS_URL"] = args.redis
         results = asyncio.run(_measure(args.rows, args.repeat, args.single, args.subscriber))
-    report = {"broker": os.environ["REALTIME_BROKER"], "subscriber": args.subscriber, "load_average": _load(),
+    report = {"broker": os.environ["REALTIME_BROKER"], "subscriber": args.subscriber,
+              "load_average": {"before": load_before, "after": _load()},
               "peak_rss_mib": _peak_rss_mib(), "results": results}
     print(json.dumps(report, indent=2))
     if args.out is not None:

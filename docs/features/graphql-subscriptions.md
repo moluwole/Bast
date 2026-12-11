@@ -452,7 +452,7 @@ event, in each process that has subscribers for it:
   with many distinct subscribers therefore delivers on the order of (eight divided by the time of one re-read)
   groups a second in all, and publications past that wait, up to 10,000 (then are dropped).
 - **The database pool is shared with requests.** Group re-reads (and JSON policy checks), relation loads and
-  connection re-checks can each hold up to eight database connections at once, so subscription work can hold
+  re-checks (of a connection's caller and of its subscriptions) can each hold up to eight database connections at once, so subscription work can hold
   24 at a burst, against a default pool of 15 (`DATABASE_POOL_SIZE` 5 plus `DATABASE_MAX_OVERFLOW` 10). Size the
   pool for your requests plus that, or a burst of events makes requests wait for a connection (up to
   `DATABASE_POOL_TIMEOUT`).

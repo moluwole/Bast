@@ -390,6 +390,40 @@ async def test_a_re_check_that_never_returns_ends_each_subscription_busy_within_
             assert not socket.connection.ids_by_key
 
 
+async def test_subscription_re_checks_share_the_process_wide_re_check_slots(
+    shop: AppFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    from bast import _graphql_subscriptions as module
+
+    async with shop(realtime_recheck_interval=3600) as client:
+        owner, _, _ = await team(client)
+        async with graphql(client, owner) as socket:
+            for document in (
+                "subscription { orderCreated { id } }",
+                "subscription { alertsRaised }",
+                "subscription { orderUpdated { id } }",
+            ):
+                await socket.subscribed(document)
+            running = 0
+            most = 0
+
+            async def counts(*args: Any, **kwargs: Any) -> None:
+                nonlocal running, most
+                running += 1
+                most = max(most, running)
+                await asyncio.sleep(0.05)
+                running -= 1
+
+            await _demote(owner)
+            monkeypatch.setattr(runtime(), "recheck_slots", asyncio.Semaphore(1))
+            monkeypatch.setattr(module, "check_subscribe", counts)
+            await asyncio.wait_for(socket.connection.recheck(), 5)
+            assert most == 1  # no more subscription checks at once than the process allows
+            assert len(socket.connection.streams) == 3  # every check passed: all kept
+
+
 async def test_json_data_checked_for_the_old_caller_is_not_delivered_after_a_re_check(
     shop: AppFactory, monkeypatch: pytest.MonkeyPatch
 ) -> None:

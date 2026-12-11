@@ -107,9 +107,10 @@ re-check. Beyond those:
   and connection re-checks can each hold up to eight connections at once (24 in a burst, against a default
   pool of 15): size `DATABASE_POOL_SIZE` and `DATABASE_MAX_OVERFLOW` for it. Peak server memory per
   benchmark configuration is in [What it costs](features/graphql-subscriptions.md#what-it-costs).
-- **Subscribe checks and re-checks are bounded per connection only, as on `/realtime`**: each connection's
-  pace (20, then 5 a second) and `GRAPHQL_MAX_SUBSCRIPTIONS` limit them, but nothing bounds them across the
-  process, so many connections subscribing at once can hold that many database sessions.
+- **Subscribe checks are bounded per connection only, as on `/realtime`**: each connection's pace (20, then
+  5 a second) and `GRAPHQL_MAX_SUBSCRIPTIONS` limit them, but nothing bounds them across the process, so many
+  connections subscribing at once can hold that many database sessions. Re-checks (of a connection's caller
+  and then of each of its subscriptions) share one process-wide bound of eight.
 - **One event may run for 5 seconds per subscription**, not a setting; past it that subscription ends with
   `busy`.
 - **`<model>Deleted` needs `id`** and sends only the id, then completes. It is checked when it subscribes (and

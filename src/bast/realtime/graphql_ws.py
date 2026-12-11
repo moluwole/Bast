@@ -478,8 +478,9 @@ class GraphQLConnection(BaseConnection):
         database down: `internal_error`; past `Realtime.event_timeout`: `busy`) ends the subscription the same
         way, with that code: it fails closed, since no later re-check would see a role change to check it again;
         the client may subscribe again and be checked then. The subscriptions are checked at the same time, each
-        within that bound, so a stalled database holds a re-check about one bound, not one per subscription (at
-        most `GRAPHQL_MAX_SUBSCRIPTIONS` checks at once, as when they subscribed). A subscription still being subscribed checks itself again as the new caller
+        within that bound once it has a turn of the process-wide `recheck_slots`, so a stalled database holds a
+        re-check about one bound per turn, and no burst takes more than those turns of the pool. A subscription
+        still being subscribed checks itself again as the new caller
         (its resolver sees the caller replaced). Nothing happens once the connection has stopped."""
         from graphql import GraphQLError
 
@@ -499,7 +500,9 @@ class GraphQLConnection(BaseConnection):
             if field is None or self.streams.get(id) is not stream:
                 return
             try:
-                async with asyncio.timeout(timeout):
+                # A process-wide turn, as for the caller's own re-check: a burst queues here instead of taking
+                # the pool. The bound runs from the turn, so waiting for one is not counted against the check.
+                async with self._runtime.recheck_slots, asyncio.timeout(timeout):
                     await check_subscribe(field, stream.arguments, caller)
             except GraphQLError as error:
                 if not self._stopped and self._stop(id, stream):

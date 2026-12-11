@@ -467,6 +467,90 @@ async def test_a_timeout_that_is_not_the_event_deadline_is_an_internal_error(
         assert not socket.connection.streams
 
 
+def _stream_fails_on(monkeypatch: pytest.MonkeyPatch, marker: object, error: Exception) -> None:
+    """Make every subscription's stream raise `error` when it takes `marker` from its queue: a failure inside
+    Bast's own source stream (`_deliver`), not in a field."""
+    from bast import _graphql_subscriptions as subscriptions
+
+    original = subscriptions._Pending.get  # pyright: ignore[reportPrivateUsage]
+
+    async def fails_on_marker(self: Any) -> Any:
+        value = await original(self)
+        if value is marker:
+            raise error
+        return value
+
+    monkeypatch.setattr(subscriptions._Pending, "get", fails_on_marker)  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_a_failure_in_the_source_stream_is_an_internal_error_logged_with_its_field(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+
+    _, buyer, _ = await team(client)
+    secret = "postgres://admin:hunter2@db.internal/shop"
+    boom = object()
+    _stream_fails_on(monkeypatch, boom, RuntimeError(f"connection to {secret} lost"))
+    caplog.set_level(logging.ERROR, logger="bast.graphql")
+    async with graphql(client, buyer) as socket:
+        id = await socket.subscribed("subscription { orderCreated { id } }")
+        other = await socket.subscribed("subscription { orderCreated { item } }")
+        socket.connection.streams[id].put(boom)
+        failed = await socket.frame()
+        # Exactly this, so nothing of the exception (message, type, traceback) is in the frame.
+        internal = {"message": "Internal server error", "extensions": {"code": "internal_error"}}
+        assert failed == {"id": id, "type": "next", "payload": {"data": None, "errors": [internal]}}, failed
+        assert await socket.frame() == {"id": id, "type": "complete"}
+        assert set(socket.connection.streams) == {other}
+        await place(client, buyer, "tea")
+        assert await socket.data(other) == {"orderCreated": {"item": "tea"}}  # the others go on
+    logged = [record for record in caplog.records if record.name == "bast.graphql" and record.exc_info]
+    assert [record.getMessage() for record in logged] == ["Unhandled error in subscription orderCreated"]
+    exc_info = logged[0].exc_info
+    assert exc_info is not None and secret in str(exc_info[1])  # the detail stays server-side
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        pytest.param(
+            "not_found", {"message": "Order not found", "extensions": {"code": "not_found"}}, id="client BastError"
+        ),
+        pytest.param(
+            "graphql", {"message": "Refused here", "extensions": {"code": "forbidden"}}, id="GraphQLError as is"
+        ),
+    ],
+)
+async def test_an_error_the_source_stream_raises_for_the_client_keeps_its_code(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    error: str,
+    expected: dict[str, Any],
+) -> None:
+    import logging
+
+    from graphql import GraphQLError
+
+    from bast.errors import NotFound
+
+    _, buyer, _ = await team(client)
+    boom = object()
+    raised: Exception = NotFound("Order not found")
+    if error == "graphql":
+        raised = GraphQLError("Refused here", extensions={"code": "forbidden"})
+    _stream_fails_on(monkeypatch, boom, raised)
+    caplog.set_level(logging.ERROR, logger="bast.graphql")
+    async with graphql(client, buyer) as socket:
+        id = await socket.subscribed("subscription { orderCreated { id } }")
+        socket.connection.streams[id].put(boom)
+        failed = await socket.frame()
+        assert failed == {"id": id, "type": "next", "payload": {"data": None, "errors": [expected]}}, failed
+        assert await socket.frame() == {"id": id, "type": "complete"}
+    assert not [record for record in caplog.records if record.name == "bast.graphql" and record.levelno >= logging.ERROR]
+
+
 async def test_relation_loads_in_an_event_run_via_websocket(
     client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:

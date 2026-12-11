@@ -96,6 +96,37 @@ The clients never see these details. A server error is answered with the fixed m
     log service. Keep application logs somewhere only your team can read, and send them to a third
     party only after you have thought about what is in them.
 
+### Error reporters and frame locals
+
+When Bast answers a client error in place of a database or mail error, it raises that error with
+no `__cause__` and no `__context__`. A database refusal (a unique or foreign-key violation, a value
+the database rejects, a lock wait that timed out) becomes `InvalidInput` or `Busy`. A failed SMTP send
+becomes a `MailError`. The original is not kept because it holds values: SQLAlchemy's error holds every
+bound value of the statement in `.params`, such as a user's email and password hash. smtplib's errors
+hold the recipients' addresses and the server's reply. What an operator needs is on the error instead.
+A database refusal's `database` names its class, the driver's code and the constraint
+(see [Errors](../reference/errors.md#a-database-refusal)). A mail error's message names smtplib's
+class and the SMTP reply code.
+
+An error reporter can still find those values in another place: the local variables of each frame of
+a traceback. While the error was handled, the row, the statement's parameters and the recipient list
+were local variables. A reporter that captures frame locals sends them with the report.
+Sentry captures them by default. Turn that off, together with the request body and personal data:
+
+```python title="app.py"
+import sentry_sdk
+
+sentry_sdk.init(
+    dsn="...",
+    include_local_variables=False,  # frame locals: the rows, inputs and addresses being handled
+    max_request_body_size="never",  # request bodies: passwords, tokens, form values
+    send_default_pii=False,  # the default: no cookies, headers with credentials or user IPs
+)
+```
+
+Other reporters have the same switch under another name. Look for "local variables", "frame locals"
+or "capture locals" in their settings, and turn it off.
+
 ## Configure logging
 
 Bast installs no handler. With no logging configuration, Python prints records at `WARNING` and

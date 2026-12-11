@@ -1,9 +1,11 @@
-"""bench/ladder/subscriptions.py: the rung runs end to end against a local server (5 subscribers, 5 publishes,
-no realtime phase) and no socket is closed under it; and its pure parts."""
+"""bench/ladder/subscriptions.py: each mode of the rung runs end to end against a local server with tiny numbers
+(no realtime phase) and gives the counts it should; and its pure parts."""
+
+from pathlib import Path
 
 import pytest
 
-from bench.ladder import subscriptions
+from bench.ladder import commit_publishes, subscriptions
 
 pytest.importorskip("granian")
 pytest.importorskip("websockets")
@@ -11,15 +13,76 @@ pytest.importorskip("websockets")
 
 @pytest.mark.parametrize(("selection", "callers"), [("flat", 1), ("relation", 2)])
 async def test_the_rung_runs_and_loses_no_socket(selection: str, callers: int) -> None:
-    async with subscriptions._server(callers) as (url, pid, tokens):  # pyright: ignore[reportPrivateUsage]
-        assert len(tokens) == (callers if callers > 1 else 0)
-        run = await subscriptions.measure(url, 5, 5, 5, realtime=False, pid=pid, selection=selection, tokens=tokens,
-                                          open_loop=True, max_in_flight=2)
+    async with subscriptions._server(callers) as server:  # pyright: ignore[reportPrivateUsage]
+        assert len(server.tokens) == (callers if callers > 1 else 0)
+        run = await subscriptions.measure(server.url, 5, 5, 5, realtime=False, pid=server.pid, selection=selection,
+                                          tokens=server.tokens, open_loop=True, max_in_flight=2)
     assert run["unexpected_closes"]["graphql"] == 0
     assert run["graphql"]["delivered"] == 25
     assert run["realtime"] is None
     assert [step["in_flight"] for step in run["open_loop"]["steps"]] == [1, 2]
     assert all(step["delivered"] == 25 and "incomplete" not in step for step in run["open_loop"]["steps"])
+
+
+@pytest.mark.parametrize("event", ["updated", "deleted", "json"])
+async def test_each_event_reaches_every_subscriber(event: str) -> None:
+    async with subscriptions._server(2) as server:  # pyright: ignore[reportPrivateUsage]
+        run = await subscriptions.measure(server.url, 4, 5, 4, realtime=False, pid=server.pid, tokens=server.tokens,
+                                          event=event)
+    assert run["event"] == event
+    assert run["unexpected_closes"]["graphql"] == 0
+    assert run["graphql"]["delivered"] == 20
+    assert "incomplete" not in run["graphql"]
+
+
+@pytest.mark.parametrize("event", ["created", "updated"])
+async def test_refused_groups_receive_nothing_and_cost_a_read(event: str) -> None:
+    async with subscriptions._server(1, refused=3) as server:  # pyright: ignore[reportPrivateUsage]
+        assert len(server.refused_tokens) == 3
+        run = await subscriptions.measure(server.url, 3, 4, 3, realtime=False, pid=server.pid, event=event,
+                                          refused_tokens=server.refused_tokens)
+    assert run["graphql"]["delivered"] == 12
+    assert run["refused"] == {"groups": 3, "sockets": 3, "received": 0}
+
+
+def test_refused_groups_need_a_record_event() -> None:
+    with pytest.raises(SystemExit, match="refused"):
+        subscriptions.check_options(event="json", refused_groups=2, url=None, callers=1, open_loop=False)
+    with pytest.raises(SystemExit, match="open-loop"):
+        subscriptions.check_options(event="deleted", refused_groups=0, url=None, callers=1, open_loop=True)
+    subscriptions.check_options(event="updated", refused_groups=2, url=None, callers=1, open_loop=True)
+
+
+async def test_busy_ends_every_subscription_and_keeps_the_sockets() -> None:
+    async with subscriptions._server(2) as server:  # pyright: ignore[reportPrivateUsage]
+        run = await subscriptions.measure_busy(server.url, 4, 1, 4, tokens=server.tokens)
+    assert run["cycles"] == 1
+    assert run["busy_errors"] == 4
+    assert run["expected"] == 4
+    assert run["unexpected_closes"] == 0
+    assert 4500 <= run["to_busy_p50_ms"] <= 9000
+    assert run["probe_ms"] < 4000  # the process still answers while the event is stalled
+
+
+async def test_slow_consumers_are_closed_1013_at_the_default_send_queue() -> None:
+    async with subscriptions._server(1, send_queue=None) as server:  # pyright: ignore[reportPrivateUsage]
+        run = await subscriptions.measure_slow(server.url, 3, 2, max_publishes=20000, in_flight=8)
+    assert run["send_queue"] == 256
+    assert run["slow_closed_by_server"] == 2
+    assert run["server_1013_decisions"] >= 2
+    assert run["healthy"]["unexpected_closes"] == 0
+    assert run["healthy"]["subscribers"] == 3
+
+
+async def test_soak_churns_and_leaves_nothing_behind() -> None:
+    async with subscriptions._server(2) as server:  # pyright: ignore[reportPrivateUsage]
+        run = await subscriptions.measure_soak(server.url, seconds=4, base=6, churn=2, rate=10,
+                                               tokens=server.tokens, pid=server.pid, sample_every=1)
+    assert run["opened"] > 6 and run["resubscribed"] > 0
+    assert run["errors"] == 0
+    assert run["after"] == {"connections": 0, "streams": 0, "hub_keys": 0}
+    assert len(run["samples"]) >= 3
+    assert run["samples"][0]["rss_mib"] is not None
 
 
 def test_in_flight_steps_double_up_to_the_maximum() -> None:
@@ -34,3 +97,19 @@ def test_saturated_once_two_steps_in_a_row_do_not_rise() -> None:
     assert not subscriptions.saturated([100, 200, 202, 400])
     assert subscriptions.saturated([100, 200, 202, 204])
     assert subscriptions.saturated([100, 200, 150, 120])
+
+
+def test_trend_is_the_least_squares_slope() -> None:
+    assert subscriptions.slope([(0, 1.0), (1, 2.0), (2, 3.0)]) == pytest.approx(1.0)
+    assert subscriptions.slope([(0, 5.0)]) == 0.0
+
+
+def test_commit_publishes_with_a_subscriber_delivers_every_row(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("APP_KEY", "bench-" + "k" * 40)
+    monkeypatch.setenv("DATABASE_URL", f"sqlite+aiosqlite:///{tmp_path}/bench.db")
+    monkeypatch.setenv("REALTIME_BROKER", "memory")
+    import asyncio
+
+    results = asyncio.run(commit_publishes._measure([1, 10], 1, 0, subscriber=True))  # pyright: ignore[reportPrivateUsage]
+    assert [row["rows"] for row in results] == [1, 10]
+    assert all(row["subscriber_received"] == row["rows"] for row in results)

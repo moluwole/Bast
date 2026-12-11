@@ -5,6 +5,7 @@ the `realtime` feature when the app is."""
 import asyncio
 import logging
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, cast
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext
 
@@ -106,6 +107,10 @@ class Realtime:
         `event_timeout` covers the wait for it as well as the check."""
         self.live: set[BaseConnection] = set()
         """Every connection being served, authenticated or not."""
+        self.changing: dict[BaseConnection, _Change] = {}
+        """Connections re-checking because a broker message said their credential or membership changed (`_recheck`):
+        a publication waits for that re-check, within its bound, before it reaches them (`_settled`). Kept after it
+        ended with an error (the caller unresolved) until a later re-check resolves it."""
         self._pending: dict[str, int] = {}
         """Connections not yet authenticated, per client address bucket (`address_bucket`)."""
         self._pending_total = 0
@@ -268,11 +273,11 @@ class Realtime:
                     logger.exception("Delivering a GraphQL subscription message failed")
             return
         organization, channel, event = published.get("organization"), published["channel"], published["event"]
-        receivers = [
+        receivers = await self._settled([
             connection
             for connection in self.hub.subscribers(channel)
             if connection.caller.organization_id == organization and not connection.closing
-        ]
+        ])
         if not receivers:
             return
         if published["kind"] == "topic":
@@ -318,13 +323,13 @@ class Realtime:
             if not isinstance(record_id, int) or scoped is None:
                 return
             # Only to the record's own subscribers, as its id, never re-read; its `updated(id)` subscribers end.
-            for connection in self._graphql_holders([scoped], organization):
+            for connection in await self._settled(self._graphql_holders([scoped], organization)):
                 connection.deliver(scoped, None, record_id)
             watched = _updated_key(message_key, record_id)
-            for connection in self._graphql_holders([watched], organization):
+            for connection in await self._settled(self._graphql_holders([watched], organization)):
                 connection.gone(watched)
             return
-        receivers = self._graphql_holders([key] if scoped is None else [key, scoped], organization)
+        receivers = await self._settled(self._graphql_holders([key] if scoped is None else [key, scoped], organization))
         field = None
         for connection in receivers:
             field = connection.field_for(key) or (connection.field_for(scoped) if scoped is not None else None)
@@ -426,6 +431,66 @@ class Realtime:
         for connection in self.hub.of_actor(actor_type, actor_id):
             if organization is None or connection.caller.organization_id == organization:
                 connection.recheck_soon(force=True)
+                task = connection.rechecking  # the one just started, or the one running, which runs again
+                if task is None:
+                    continue
+                known = self.changing.get(connection)
+                if known is not None and known.task is task:
+                    continue  # that re-check runs again: it keeps its bound, so changes cannot push it back
+                self.changing[connection] = _Change(task, asyncio.get_running_loop().time() + self.event_timeout)
+                task.add_done_callback(lambda _, connection=connection, task=task: self._changed(connection, task))
+
+    def _changed(self, connection: BaseConnection, task: "asyncio.Task[None] | None") -> None:
+        """`task`, `connection`'s re-check after a change, ended: forget the change, unless it ended with the
+        caller unresolved (an error that is no refusal): then the connection gets no publication until a later
+        re-check resolves it (`_settled` asks again)."""
+        change = self.changing.get(connection)
+        if change is None or change.task is not task:
+            return
+        if connection.unresolved and not connection.closing:
+            change.task = None
+        else:
+            del self.changing[connection]
+
+    async def _settled[C: BaseConnection](self, receivers: list[C]) -> list[C]:
+        """`receivers`, minus those a credential or membership change makes wait (`changing`): the publication
+        waits for their re-checks to end, each until its own bound (`event_timeout` from the change, so a stalled
+        re-check holds the worker up once, not once per publication). Then those that closed meanwhile, are still
+        re-checking past their bound, or ended with the caller unresolved are left out of this publication: they
+        fail closed. A commit's re-checks reach the broker before its data (`bast.realtime.channels`), so its data
+        is never read as a caller the same commit revoked. The list is filtered, not collected again: the send
+        steps check each connection's subscriptions and caller as they are then. Nothing to wait for (no change
+        under way in this process, the common case): `receivers`, as they are."""
+        if not self.changing:
+            return receivers
+        changes = [(connection, change) for connection in receivers if (change := self.changing.get(connection))]
+        if not changes:
+            return receivers
+        loop = asyncio.get_running_loop()
+        for connection, change in changes:
+            if change.task is not None and change.task.done():  # its done-callback has not run yet
+                self._changed(connection, change.task)
+            elif change.task is None and not connection.unresolved:  # resolved by a later re-check since
+                self.changing.pop(connection, None)
+        pending = {change.task for _, change in changes if change.task is not None and not change.task.done()}
+        # One wait, until the latest of their bounds: a re-check with an earlier one may be waited for a little
+        # longer than its own, never past `event_timeout` from the latest change.
+        deadline = max((change.deadline for _, change in changes if change.task in pending), default=loop.time())
+        if pending and deadline > loop.time():
+            await asyncio.wait(pending, timeout=deadline - loop.time())
+        late = 0
+        for connection, change in changes:
+            if change.task is not None and change.task.done():
+                self._changed(connection, change.task)
+            elif change.task is not None and not change.reported:
+                change.reported = True
+                late += 1
+        if late:
+            logger.warning(
+                "Realtime: %d re-checks of a changed credential ran past %ss; their connections get no publication "
+                "until they end", late, self.event_timeout,
+            )
+        return [connection for connection in receivers if not connection.closing and connection not in self.changing]
 
     async def _read_as(self, spec: ActionSpec, actor: Actor, org: int | None, record_id: int) -> bytes | None:
         """The record rendered as `actor` in `org` would get it from the `get` action; None when they cannot."""
@@ -506,6 +571,7 @@ class Realtime:
             await connection.serve()
         finally:
             self.live.discard(connection)
+            self.changing.pop(connection, None)  # one whose re-check ended unresolved would stay otherwise
             self.authenticated(connection)
 
     async def graphql_endpoint(self, websocket: WebSocket) -> None:
@@ -602,6 +668,17 @@ async def _per_group[T](
             "Realtime push on %s delivered to %d of %d receiver groups: the rest timed out or failed",
             where, delivered, len(tasks),
         )
+
+
+@dataclass(slots=True)
+class _Change:
+    """A connection's re-check after a credential or membership change (`Realtime.changing`): the task (None once
+    it ended with the caller unresolved), when publications stop waiting for it, and whether running past that
+    was logged."""
+
+    task: "asyncio.Task[None] | None"
+    deadline: float
+    reported: bool = False
 
 
 def _size(published: dict[str, Any]) -> int:

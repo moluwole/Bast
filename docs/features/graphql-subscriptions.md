@@ -409,6 +409,9 @@ meanwhile. Within one process, the events of one subscription arrive in the orde
 processes there is no order. When a client (re)connects, have it query the current state, then subscribe, and
 treat an event as "this changed, here is how it looks now".
 
+A commit that also takes someone's access away (a member removed, a key revoked) reaches them with none of its
+changes: [its re-checks win over its data](realtime.md#what-delivery-promises).
+
 Events can be lost under load, with no message to the client:
 
 - **A process too far behind drops publications.** Each process holds at most 10,000 publications waiting to be

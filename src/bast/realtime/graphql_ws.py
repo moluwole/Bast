@@ -306,6 +306,7 @@ class GraphQLConnection(BaseConnection):
             self._runtime.event_timeout,
             document=document_key(request.query, request.variables, request.operation_name),
             checks=self._runtime.subscribe_slots,
+            statement_timeout=self._runtime.statement_timeout,
         )
         self.streams[id] = stream
         self._contexts[id] = context

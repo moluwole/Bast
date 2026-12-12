@@ -15,6 +15,7 @@ from sqlalchemy.exc import DBAPIError
 
 from bast._context import current_context, open_context, system
 from bast.database import Database
+from bast.database.session import is_statement_timeout
 from bast.database.dialect import (  # pyright: ignore[reportPrivateUsage]
     _bounded_statement,  # pyright: ignore[reportPrivateUsage]
     _odbc_timeout,  # pyright: ignore[reportPrivateUsage]
@@ -49,8 +50,8 @@ async def test_a_stalled_statement_is_stopped_near_the_bound(database: Database)
         async with timed():  # pyright: ignore[reportGeneralTypeIssues]
             # The test fails, not hangs, without the bound.
             await asyncio.wait_for(_run(sql), 20)
-    except DBAPIError:
-        pass  # the database's own refusal: PostgreSQL 57014, MySQL 3024, MariaDB 1969, SQL Server HYT00
+    except DBAPIError as refused:  # the database's own refusal: PostgreSQL 57014, MySQL 3024, MariaDB 1969, SQL Server HYT00
+        assert is_statement_timeout(refused.orig), refused  # told apart (`translate_error`: Busy)
     except TimeoutError:
         pytest.fail("the stalled statement was not stopped")
     else:  # MySQL's SLEEP() alone answers 1 when interrupted, rather than an error
@@ -104,6 +105,13 @@ def test_the_statement_postgres_runs_at_begin(dialect: str, seconds: float, expe
         ("SAVEPOINT sa_1", False, "SAVEPOINT sa_1"),  # only a SELECT is bounded: all a read-only context reads
         ("SAVEPOINT sa_1", True, "SAVEPOINT sa_1"),
         ("SELECTED", False, "SELECTED"),
+        # MySQL takes the hint only in the top-level SELECT: a CTE or a parenthesised query goes unbounded.
+        ("WITH x AS (SELECT 1) SELECT * FROM x", False, "WITH x AS (SELECT 1) SELECT * FROM x"),
+        (
+            "WITH x AS (SELECT 1) SELECT * FROM x", True,
+            "SET STATEMENT max_statement_time=5.5 FOR WITH x AS (SELECT 1) SELECT * FROM x",
+        ),
+        ("(SELECT 1) UNION (SELECT 2)", True, "SET STATEMENT max_statement_time=5.5 FOR (SELECT 1) UNION (SELECT 2)"),
     ],
 )
 def test_how_mysql_and_mariadb_bound_a_statement(statement: str, mariadb: bool, expected: str) -> None:
@@ -112,3 +120,46 @@ def test_how_mysql_and_mariadb_bound_a_statement(statement: str, mariadb: bool, 
 
 def test_sql_server_counts_whole_seconds_rounded_up() -> None:
     assert [_odbc_timeout(seconds) for seconds in (0.1, 1.0, 5.5)] == [1, 1, 6]
+
+
+async def test_a_context_joining_the_request_cannot_bound_its_statements(database: Database) -> None:
+    """Its transaction began before it: PostgreSQL and SQL Server could not bound it, MySQL would."""
+    from bast.errors import ConfigurationError
+
+    with pytest.raises(ConfigurationError, match="cannot bound its statements"):
+        async with open_context(
+            actor=system("t"), org=None, via="internal", label="t", defer_events=True, read_only=True,
+            audit_writes=False, join_request="continue", statement_timeout=TIMEOUT,
+        ):
+            pass
+
+
+def test_the_pyodbc_connection_is_found_under_both_adapters() -> None:
+    from types import ModuleType
+
+    from bast.database.session import _odbc_connection  # pyright: ignore[reportPrivateUsage]
+
+    fake = ModuleType("pyodbc")
+    exec("class Connection:\n    timeout = 0\n", fake.__dict__)
+    driver = fake.Connection()
+
+    class Aioodbc:
+        _conn = driver
+
+    class Adapter:
+        _connection = Aioodbc()
+
+    assert _odbc_connection(Adapter()) is driver
+    assert _odbc_connection(driver) is driver
+    assert _odbc_connection(object()) is None  # unknown: left unbounded, never an error
+
+
+@pytest.mark.parametrize(
+    ("args", "pgcode", "expected"),
+    [((3024, "x"), None, True), ((1969, "x"), None, True), (("HYT00", "x"), None, True), ((), "57014", True),
+     ((1205, "x"), None, False), ((), "55P03", False)],
+)
+def test_a_statement_timeout_is_told_apart(args: tuple[object, ...], pgcode: str | None, expected: bool) -> None:
+    error = Exception(*args)
+    error.pgcode = pgcode  # pyright: ignore[reportAttributeAccessIssue]
+    assert is_statement_timeout(error) is expected

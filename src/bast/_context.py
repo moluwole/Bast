@@ -278,11 +278,13 @@ async def open_context(
     on the dialects that can (`bast.database.dialect`: PostgreSQL, MySQL, MariaDB, SQL Server; SQLite cannot):
     the statement fails with the database's own error. GraphQL subscription delivery passes it, so a statement
     an event's bound gave up on does not keep its connection. Applied when the context's own transaction begins:
-    a context that joins a request's transaction (`join_request`) must not pass it.
+    a context that joins a request's transaction (`join_request`) cannot have one (ConfigurationError).
     """
     from bast.hooks import get_hooks  # bast.hooks imports this module
 
     hooks = get_hooks()
+    if statement_timeout is not None and join_request is not None:
+        raise ConfigurationError("a context that joins the request's transaction cannot bound its statements")
     if org is not None and "organizations" not in hooks.features:
         raise ConfigurationError(
             f"organizations are not enabled in this app: a context cannot act in organization {org} "

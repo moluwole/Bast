@@ -116,7 +116,7 @@ async def test_a_stalled_group_re_read_is_stopped_near_the_bound(
     except TimeoutError:
         pytest.fail("the stalled statement was not stopped")
     except Exception:
-        pass  # the database's own refusal of the statement (MySQL's interrupted SLEEP() answers 1 instead)
+        pass  # the database's own refusal of the statement
     assert time.monotonic() - started < runtime().statement_timeout + SLACK
 
 
@@ -145,3 +145,30 @@ async def test_every_delivery_context_asks_for_the_bound(
     assert await found._exists(Order, org, order)  # pyright: ignore[reportPrivateUsage]
     await found._allowed("alerts.read", reader, org)  # pyright: ignore[reportPrivateUsage]
     assert asked == [found.statement_timeout] * 3, asked
+
+
+async def test_a_load_the_database_stopped_is_busy_for_who_still_waits(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A subscriber whose own event bound has not passed yet (here: a statement bound well inside it) gets the
+    stopped load as `busy`, retryable, not as an internal error."""
+    from bast.models import persistence
+    from bast.realtime.runtime import Realtime
+
+    _stall_sql()
+    _, buyer, _ = await team(client)
+    original = persistence.load_related
+
+    async def stalls(records: Any, name: str) -> Any:
+        if name == "lines":
+            await _stalls()
+        return await original(records, name)
+
+    monkeypatch.setattr(persistence, "load_related", stalls)
+    monkeypatch.setattr(Realtime, "statement_timeout", property(lambda self: BOUND))
+    async with graphql(client, buyer) as socket:
+        id = await socket.subscribed("subscription { orderCreated { lines { sku } } }")
+        await place(client, buyer, skus=["A"])
+        frame = await socket.frame(timeout=10)
+        assert frame["id"] == id and frame["type"] == "next", frame
+        assert [error["extensions"]["code"] for error in frame["payload"]["errors"]] == ["busy"], frame

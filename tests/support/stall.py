@@ -27,4 +27,7 @@ def stalled_read(dialect: Dialect) -> str | None:
     """A read (allowed in a read-only context) that takes far longer than any test waits; None on SQLite."""
     if dialect.name == "mssql":
         return _SQLSERVER_LONG_READ
+    if dialect.name in ("mysql", "mariadb"):
+        # Over two rows: a SLEEP() that is the whole query answers 1 when MySQL interrupts it, not an error.
+        return "SELECT SLEEP(30) FROM (SELECT 1 UNION ALL SELECT 2) AS t"
     return stall(dialect, 30)

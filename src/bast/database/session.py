@@ -68,7 +68,7 @@ from bast._dialects import MYSQL_FAMILY
 from bast._redaction import audit_inputs
 from bast.database._writes import is_write_sql
 from bast.database.dialect import (
-    STATEMENT_TIMEOUT_PREFIX,
+    _STATEMENT_TIMEOUT_PREFIX,  # pyright: ignore[reportPrivateUsage]
     _bounded_statement,  # pyright: ignore[reportPrivateUsage]
     _odbc_timeout,  # pyright: ignore[reportPrivateUsage]
     _statement_timeout_sql,  # pyright: ignore[reportPrivateUsage]
@@ -259,13 +259,13 @@ class DatabaseSessions:
         await ctx.session.commit()
 
     def translate_error(self, exc: BaseException) -> BastError | None:
-        """InvalidInput for a constraint violation or a value the database rejects; Busy for a lock wait that
-        timed out; else None. The result carries `refusal_of(exc)` as its `database`; the pipeline raises it
+        """InvalidInput for a constraint violation or a value the database rejects; Busy for a lock wait or a
+        statement that timed out; else None. The result carries `refusal_of(exc)` as its `database`; the pipeline raises it
         with no `__cause__` or `__context__`, since `exc` holds the statement's bound values."""
         translated: BastError
         if isinstance(exc, IntegrityError | DataError):
             translated = InvalidInput("The request conflicts with existing data or contains an invalid value")
-        elif isinstance(exc, DBAPIError) and is_lock_timeout(exc.orig):
+        elif isinstance(exc, DBAPIError) and (is_lock_timeout(exc.orig) or is_statement_timeout(exc.orig)):
             translated = Busy()
         else:
             return None
@@ -276,6 +276,24 @@ class DatabaseSessions:
 MYSQL_LOCK_WAIT_TIMEOUT: Final = 1205
 POSTGRES_LOCK_NOT_AVAILABLE: Final = "55P03"
 SQLSERVER_LOCK_TIMEOUT: Final = "(1222)"
+
+
+POSTGRES_QUERY_CANCELED: Final = "57014"
+MYSQL_QUERY_TIMEOUT: Final = 3024
+MARIADB_STATEMENT_TIMEOUT: Final = 1969
+ODBC_QUERY_TIMEOUT: Final = "HYT00"
+
+
+def is_statement_timeout(orig: BaseException | None) -> bool:
+    """Whether the driver error `orig` is a statement the database stopped at its bound (`open_context(
+    statement_timeout=...)`): PostgreSQL SQLSTATE 57014 (query_canceled), MySQL 3024, MariaDB 1969, ODBC SQLSTATE
+    HYT00 (SQL Server's query timeout)."""
+    if orig is None:
+        return False
+    args = getattr(orig, "args", ())
+    if args and args[0] in (MYSQL_QUERY_TIMEOUT, MARIADB_STATEMENT_TIMEOUT, ODBC_QUERY_TIMEOUT):
+        return True
+    return POSTGRES_QUERY_CANCELED in (getattr(orig, "pgcode", None), getattr(orig, "sqlstate", None))
 
 
 def is_lock_timeout(orig: BaseException | None) -> bool:
@@ -429,7 +447,9 @@ def _bound_statements(connection: Connection, seconds: float) -> None:
     """Have the database stop any statement of the transaction `connection` just began past `seconds`: on
     PostgreSQL by `SET LOCAL statement_timeout` (one statement, after the read-only flag so asyncpg still sends
     `BEGIN READ ONLY`), on SQL Server by the driver's query timeout (no statement; undone in `_on_begin` and
-    `_on_checkin`). MySQL and MariaDB bound each statement as it is sent (`_before_cursor_execute`); SQLite cannot."""
+    `_on_checkin`). MySQL and MariaDB bound each statement as it is sent (`_before_cursor_execute`); SQLite cannot.
+    A PostgreSQL connection the app put in autocommit has no transaction for `SET LOCAL` to last: it is unbounded
+    (Bast's own engine never does that)."""
     name = connection.dialect.name
     sql = _statement_timeout_sql(name, seconds)
     if sql is not None:
@@ -446,16 +466,14 @@ def _bound_statements(connection: Connection, seconds: float) -> None:
 
 
 def _odbc_connection(dbapi_connection: Any) -> Any:
-    """The pyodbc connection under SQLAlchemy's (and aioodbc's) adapters, whose `timeout` applies to the cursors
-    it creates from then on; None when there is none."""
+    """The pyodbc connection under SQLAlchemy's adapter (`_connection`) and aioodbc's (`_conn`), whose `timeout`
+    applies to the cursors it creates from then on; None when there is none (the statements are then unbounded)."""
     candidate = dbapi_connection
     for _ in range(3):  # SQLAlchemy's adapter, aioodbc's connection, pyodbc's
-        if candidate is None:
-            return None
-        if type(candidate).__module__ == "pyodbc":
+        if candidate is None or type(candidate).__module__ == "pyodbc":
             return candidate
         candidate = getattr(candidate, "_connection", None) or getattr(candidate, "_conn", None)
-    return candidate if candidate is not None and type(candidate).__module__ == "pyodbc" else None
+    return None
 
 
 def _restore_odbc_timeout(dbapi_connection: Any, info: dict[Any, Any]) -> None:
@@ -568,7 +586,7 @@ def _before_cursor_execute(
     the session's connection): a write is refused in a read-only context, else noted (`ctx.wrote`). On MySQL
     and MariaDB a SELECT of a context that bounds its statements is sent bounded (`_bounded_statement`)."""
     ctx = _connection_context(conn)
-    if ctx is None or statement == _SET_READ_ONLY or statement.startswith(STATEMENT_TIMEOUT_PREFIX):
+    if ctx is None or statement == _SET_READ_ONLY or statement.startswith(_STATEMENT_TIMEOUT_PREFIX):
         return statement, parameters  # Bast's own: they only make the transaction safer
     if _statement_writes(statement, context, conn.dialect.name):
         if ctx.read_only:

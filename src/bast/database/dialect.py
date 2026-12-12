@@ -22,7 +22,8 @@ Internal: `_ddl_warning` (before a migration on a database whose DDL cannot be r
 runs on), `_require_server_settings` (SQL Server without read committed snapshot isolation is refused,
 once, when the engine first connects), `_lock_timeout_statements` (`DATABASE_LOCK_TIMEOUT`), and the bound on
 each statement of a context that asks for one (`open_context(statement_timeout=...)`): `_statement_timeout_sql`
-(PostgreSQL), `_bounded_statement` (MySQL, MariaDB) and `_odbc_timeout` (SQL Server).
+and `_STATEMENT_TIMEOUT_PREFIX` (PostgreSQL), `_bounded_statement` (MySQL, MariaDB) and `_odbc_timeout` (SQL
+Server).
 """
 
 import math
@@ -181,22 +182,28 @@ def _statement_timeout_sql(dialect_name: str, seconds: float) -> str | None:  # 
     return None
 
 
-STATEMENT_TIMEOUT_PREFIX: Final = "SET LOCAL statement_timeout = "
+_STATEMENT_TIMEOUT_PREFIX: Final = "SET LOCAL statement_timeout = "
 """How `_statement_timeout_sql`'s statement starts: Bast's own, never counted as a write."""
 
 _SELECT: Final = re.compile(r"\s*SELECT\b", re.IGNORECASE)
+_READ: Final = re.compile(r"\s*(SELECT\b|WITH\b|\()", re.IGNORECASE)
+"""A read MariaDB's `SET STATEMENT ... FOR` can wrap: a SELECT, a CTE (`WITH ...`) or a parenthesised query."""
 
 
 def _bounded_statement(statement: str, mariadb: bool, seconds: float) -> str:  # pyright: ignore[reportUnusedFunction]  (bast.database.session)
-    """`statement` as sent on MySQL or MariaDB in a context bounded to `seconds` a statement: a top-level SELECT
-    (all a read-only context runs; anything else is sent as it is). MariaDB: prefixed `SET STATEMENT
-    max_statement_time=<seconds> FOR` (error 1969 past it). MySQL: the `MAX_EXECUTION_TIME(<ms>)` optimizer hint
-    (error 3024 past it). Per statement, so nothing is left on the connection for whoever uses it next."""
+    """`statement` as sent on MySQL or MariaDB in a context bounded to `seconds` a statement. MariaDB: a read (a
+    SELECT, a CTE starting `WITH`, or a parenthesised query) is prefixed `SET STATEMENT max_statement_time=<seconds>
+    FOR` (error 1969 past it). MySQL: a statement starting with SELECT gets the `MAX_EXECUTION_TIME(<ms>)`
+    optimizer hint (error 3024 past it); MySQL takes the hint only in the top-level SELECT, so a CTE or a
+    parenthesised query is sent unbounded (Bast's own reads are plain SELECTs). Anything else (a savepoint) is sent
+    as it is. Per statement, so nothing is left on the connection for whoever uses it next."""
+    if mariadb:
+        if _READ.match(statement) is None:
+            return statement
+        return f"SET STATEMENT max_statement_time={_timeout_ms(seconds) / 1000:g} FOR {statement}"
     matched = _SELECT.match(statement)
     if matched is None:
         return statement
-    if mariadb:
-        return f"SET STATEMENT max_statement_time={_timeout_ms(seconds) / 1000:g} FOR {statement}"
     return f"SELECT /*+ MAX_EXECUTION_TIME({_timeout_ms(seconds)}) */{statement[matched.end():]}"
 
 

@@ -496,6 +496,29 @@ event, in each process that has subscribers for it:
   pool of 15 (`DATABASE_POOL_SIZE` 5 plus `DATABASE_MAX_OVERFLOW` 10). Size the pool for your requests plus
   that, or a burst makes requests wait for a connection (up to `DATABASE_POOL_TIMEOUT`). A check or re-check
   waits for its turn within its 5-second bound, so a stalled database cannot queue one past it.
+- **A statement that outlives its event is stopped by the database.** An event that takes more than 5 seconds
+  ends its subscription with `busy`, but its relation loads are shared by the receiver group, so ending one
+  subscription cannot cancel them. So every read-only context delivery opens (group re-reads, the existence check
+  for a subscriber that lost sight of its record, JSON policy checks, and relation loads) asks the database to
+  stop any one of its statements after 5.5 seconds (the event bound plus half a second). The statement fails,
+  and its relation-load slot and pool connection are free again about half a second after the event bound,
+  however long the stalled query would have taken. The bound is per statement, not per event: a load made of
+  several statements can hold its slot for 5.5 seconds from the start of the last one. How each database stops
+  a statement:
+
+  | Database | How | Past the bound |
+  |---|---|---|
+  | PostgreSQL | `SET LOCAL statement_timeout` at the start of the context's transaction (one statement more per context) | error 57014 (query canceled) |
+  | MySQL | the `MAX_EXECUTION_TIME` optimizer hint on each SELECT | error 3024; a statement that is only `SLEEP()` returns 1 instead |
+  | MariaDB | `SET STATEMENT max_statement_time=5.5 FOR` before each SELECT | error 1969 |
+  | SQL Server | the ODBC driver's query timeout (whole seconds: 6), which cancels the statement on the server | `HYT00` (query timeout expired) |
+  | SQLite | not bounded: it runs in the app's own process, with no server-side statement to stop | (a lock wait is bounded by `DATABASE_LOCK_TIMEOUT`) |
+
+  Nothing is left on the connection for the next context to use it: the PostgreSQL setting ends with the
+  transaction, MySQL's and MariaDB's travel with each statement, and the SQL Server timeout is put back when the
+  connection next begins a transaction or goes back to the pool. Requests, jobs, subscribe checks and re-checks
+  are not bounded this way: the last two are cancelled at their own 5-second bound, which does not, on every
+  database, stop a statement already sent.
 - **Then the selection runs once per group and document** over the shared row, in memory: the group's
   subscriptions with the same document, variables and operation name share one run and its result, and each
   other document runs its own. Two different callers never share a run, even when their roles and policies

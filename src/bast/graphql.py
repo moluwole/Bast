@@ -765,6 +765,10 @@ class _LoadContext:
     (whose events arrive through, and are re-read as, the WebSocket door)."""
     unit: str = "request"
     """What the relation-load limit counts per, in its refusal: "request", or "event" for a subscription."""
+    statement_timeout: float | None = None
+    """Seconds the database may take over any one statement of a relation load (`open_context(statement_timeout=
+    ...)`): None for a request, `Realtime.statement_timeout` for a subscription, whose loads are shared by its
+    receiver group and shielded, so its event bound cannot stop them."""
 
     def __init__(self, slots: asyncio.Semaphore, max_relation_loads: int) -> None:
         self.slots = slots
@@ -1508,6 +1512,7 @@ class _Builder:
                         defer_events=False,
                         read_only=True,
                         audit_writes=True,
+                        statement_timeout=request.statement_timeout,
                     ):
                         loaded = await load_related([row.record for row in rows], relation.name)
                         refusals = await authorize(caller.actor, loaded)

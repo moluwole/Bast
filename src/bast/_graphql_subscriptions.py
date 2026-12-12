@@ -315,8 +315,12 @@ class SubscriptionContext(_LoadContext):
         document: Hashable | None = None,
         *,
         checks: asyncio.Semaphore | None = None,
+        statement_timeout: float | None = None,
     ) -> None:
         super().__init__(slots, settings.graphql_max_relation_loads)
+        self.statement_timeout = statement_timeout
+        """Seconds the database may take over any one statement of its relation loads (`_LoadContext`); None: no
+        bound. The connection passes `Realtime.statement_timeout`."""
         self.checks = checks
         """The process-wide turns its subscribe check takes (`Realtime.subscribe_slots`), within `event_timeout`
         (the wait for a turn included); None: the check runs at once, unbounded."""

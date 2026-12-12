@@ -20,10 +20,13 @@ Everything else here (underscored) is framework-internal and may change without 
 Internal: `_ddl_warning` (before a migration on a database whose DDL cannot be rolled back),
 `_ContainsPattern` (binds a value as `like_contains` for the database the statement
 runs on), `_require_server_settings` (SQL Server without read committed snapshot isolation is refused,
-once, when the engine first connects) and `_lock_timeout_statements` (`DATABASE_LOCK_TIMEOUT`).
+once, when the engine first connects), `_lock_timeout_statements` (`DATABASE_LOCK_TIMEOUT`), and the bound on
+each statement of a context that asks for one (`open_context(statement_timeout=...)`): `_statement_timeout_sql`
+(PostgreSQL), `_bounded_statement` (MySQL, MariaDB) and `_odbc_timeout` (SQL Server).
 """
 
 import math
+import re
 from typing import Any, Final, cast
 
 from sqlalchemy import ColumnElement, Integer, Select, String, Table, UnaryExpression, case, literal_column
@@ -162,3 +165,42 @@ def _lock_timeout_statements(dialect_name: str, seconds: float) -> list[str]:  #
     if dialect_name == "sqlite":
         return [f"PRAGMA busy_timeout = {ms}"]
     return []
+
+
+def _timeout_ms(seconds: float) -> int:
+    return max(1, round(seconds * 1000))  # never 0: that means no limit on every database here
+
+
+def _statement_timeout_sql(dialect_name: str, seconds: float) -> str | None:  # pyright: ignore[reportUnusedFunction]  (bast.database.session)
+    """What a transaction runs first, on PostgreSQL, so that the database stops any one of its statements past
+    `seconds` (SQLSTATE 57014). Scoped to the transaction (`SET LOCAL`): nothing to undo on its connection after.
+    None elsewhere (MySQL and MariaDB bound each statement, `_bounded_statement`; SQL Server through the driver,
+    `_odbc_timeout`; SQLite has none)."""
+    if dialect_name == "postgresql":
+        return f"SET LOCAL statement_timeout = {_timeout_ms(seconds)}"
+    return None
+
+
+STATEMENT_TIMEOUT_PREFIX: Final = "SET LOCAL statement_timeout = "
+"""How `_statement_timeout_sql`'s statement starts: Bast's own, never counted as a write."""
+
+_SELECT: Final = re.compile(r"\s*SELECT\b", re.IGNORECASE)
+
+
+def _bounded_statement(statement: str, mariadb: bool, seconds: float) -> str:  # pyright: ignore[reportUnusedFunction]  (bast.database.session)
+    """`statement` as sent on MySQL or MariaDB in a context bounded to `seconds` a statement: a top-level SELECT
+    (all a read-only context runs; anything else is sent as it is). MariaDB: prefixed `SET STATEMENT
+    max_statement_time=<seconds> FOR` (error 1969 past it). MySQL: the `MAX_EXECUTION_TIME(<ms>)` optimizer hint
+    (error 3024 past it). Per statement, so nothing is left on the connection for whoever uses it next."""
+    matched = _SELECT.match(statement)
+    if matched is None:
+        return statement
+    if mariadb:
+        return f"SET STATEMENT max_statement_time={_timeout_ms(seconds) / 1000:g} FOR {statement}"
+    return f"SELECT /*+ MAX_EXECUTION_TIME({_timeout_ms(seconds)}) */{statement[matched.end():]}"
+
+
+def _odbc_timeout(seconds: float) -> int:  # pyright: ignore[reportUnusedFunction]  (bast.database.session)
+    """The ODBC query timeout (whole seconds, rounded up, at least 1) for a bound of `seconds` on SQL Server,
+    which has no statement timeout of its own: past it the driver cancels the statement on the server."""
+    return max(1, math.ceil(seconds))

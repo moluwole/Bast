@@ -64,8 +64,15 @@ from sqlalchemy.pool import ConnectionPoolEntry, Pool
 from sqlalchemy.sql.elements import ReleaseSavepointClause, RollbackToSavepointClause, SavepointClause
 
 from bast._context import Context, RequestJoin
+from bast._dialects import MYSQL_FAMILY
 from bast._redaction import audit_inputs
 from bast.database._writes import is_write_sql
+from bast.database.dialect import (
+    STATEMENT_TIMEOUT_PREFIX,
+    _bounded_statement,  # pyright: ignore[reportPrivateUsage]
+    _odbc_timeout,  # pyright: ignore[reportPrivateUsage]
+    _statement_timeout_sql,  # pyright: ignore[reportPrivateUsage]
+)
 from bast.database.engine import BastSession, get_database
 from bast.database.refusal import refusal_of
 from bast.errors import BastError, Busy, InvalidInput
@@ -86,6 +93,10 @@ _FLAGGED_READ_ONLY: Final = "bast_asyncpg_read_only"
 """Pool record `info` key: Bast set asyncpg's read-only flag on this connection (to be reset)."""
 
 _SET_READ_ONLY: Final = "SET TRANSACTION READ ONLY"
+
+_ODBC_TIMEOUT: Final = "bast_odbc_timeout"
+"""Pool record `info` key: the driver's query timeout before Bast bounded this connection's statements (SQL
+Server, `open_context(statement_timeout=...)`), put back when it next begins or goes back to the pool."""
 
 READ_ONLY_TRANSACTION: Final = "25006"
 """PostgreSQL's SQLSTATE read_only_sql_transaction."""
@@ -402,11 +413,62 @@ def _connection_context(conn: Connection) -> Context | None:
 
 
 def _after_begin(session: Session, transaction: SessionTransaction, connection: Connection) -> None:
-    """A session began a transaction on `connection`: statements on it now belong to the session, and
-    on PostgreSQL the transaction is read-only when the session's context is (`READ_ONLY_KEY`)."""
+    """A session began a transaction on `connection`: statements on it now belong to the session; on
+    PostgreSQL the transaction is read-only when the session's context is (`READ_ONLY_KEY`); and each of its
+    statements is bounded when the context asks for that (`Context.statement_timeout`)."""
     if transaction.nested:
         return  # a savepoint, inside a transaction already set up
     _sessions[connection] = weakref.ref(session)
+    _begin_read_only(session, connection)
+    ctx = owning_context(session)
+    if ctx is not None and ctx.statement_timeout is not None:
+        _bound_statements(connection, ctx.statement_timeout)
+
+
+def _bound_statements(connection: Connection, seconds: float) -> None:
+    """Have the database stop any statement of the transaction `connection` just began past `seconds`: on
+    PostgreSQL by `SET LOCAL statement_timeout` (one statement, after the read-only flag so asyncpg still sends
+    `BEGIN READ ONLY`), on SQL Server by the driver's query timeout (no statement; undone in `_on_begin` and
+    `_on_checkin`). MySQL and MariaDB bound each statement as it is sent (`_before_cursor_execute`); SQLite cannot."""
+    name = connection.dialect.name
+    sql = _statement_timeout_sql(name, seconds)
+    if sql is not None:
+        connection.exec_driver_sql(sql)
+        return
+    if name == "mssql":
+        driver = _odbc_connection(connection.connection.dbapi_connection)
+        if driver is None:
+            return
+        record = connection.connection.info
+        if _ODBC_TIMEOUT not in record:
+            record[_ODBC_TIMEOUT] = driver.timeout
+        driver.timeout = _odbc_timeout(seconds)
+
+
+def _odbc_connection(dbapi_connection: Any) -> Any:
+    """The pyodbc connection under SQLAlchemy's (and aioodbc's) adapters, whose `timeout` applies to the cursors
+    it creates from then on; None when there is none."""
+    candidate = dbapi_connection
+    for _ in range(3):  # SQLAlchemy's adapter, aioodbc's connection, pyodbc's
+        if candidate is None:
+            return None
+        if type(candidate).__module__ == "pyodbc":
+            return candidate
+        candidate = getattr(candidate, "_connection", None) or getattr(candidate, "_conn", None)
+    return candidate if candidate is not None and type(candidate).__module__ == "pyodbc" else None
+
+
+def _restore_odbc_timeout(dbapi_connection: Any, info: dict[Any, Any]) -> None:
+    if _ODBC_TIMEOUT not in info:
+        return
+    previous = info.pop(_ODBC_TIMEOUT)
+    driver = _odbc_connection(dbapi_connection)
+    if driver is not None:
+        driver.timeout = previous
+
+
+def _begin_read_only(session: Session, connection: Connection) -> None:
+    """On PostgreSQL, make the transaction `connection` just began read-only when the session's context is."""
     read_only = bool(session.info.get(READ_ONLY_KEY)) and connection.dialect.name == "postgresql"
     session.info[_TRANSACTION_READ_ONLY] = read_only
     if not read_only:
@@ -441,12 +503,16 @@ def _on_begin(conn: Connection) -> None:
     if record.info.pop(_FLAGGED_READ_ONLY, False) and record.dbapi_connection is not None:
         dialect: Any = conn.dialect
         dialect.set_readonly(record.dbapi_connection, False)
+    if _ODBC_TIMEOUT in record.info:  # and unbounded, unless its context asks again (`_after_begin`)
+        _restore_odbc_timeout(record.dbapi_connection, record.info)
 
 
 def _on_checkin(dbapi_connection: Any, connection_record: ConnectionPoolEntry) -> None:
     """A connection goes back to the pool read-write (asyncpg's flag would otherwise stay on it)."""
     if connection_record.info.pop(_FLAGGED_READ_ONLY, False) and dbapi_connection is not None:
         dbapi_connection.readonly = False  # what the asyncpg dialect's `set_readonly(.., False)` does
+    if _ODBC_TIMEOUT in connection_record.info:  # a SQL Server connection Bast bounded (`_bound_statements`)
+        _restore_odbc_timeout(dbapi_connection, connection_record.info)
 
 
 def _handle_error(exception_context: ExceptionContext) -> None:
@@ -497,22 +563,26 @@ def _before_cursor_execute(
     parameters: Any,
     context: DefaultExecutionContext | None,
     executemany: bool,
-) -> None:
+) -> tuple[str, Any]:
     """Every statement sent on a context's connection, whatever sent it (the ORM, `session.execute`,
-    the session's connection): a write is refused in a read-only context, else noted (`ctx.wrote`)."""
+    the session's connection): a write is refused in a read-only context, else noted (`ctx.wrote`). On MySQL
+    and MariaDB a SELECT of a context that bounds its statements is sent bounded (`_bounded_statement`)."""
     ctx = _connection_context(conn)
-    if ctx is None or statement == _SET_READ_ONLY:  # Bast's own: it only makes the transaction safer
-        return
-    if not _statement_writes(statement, context, conn.dialect.name):
-        return
-    if ctx.read_only:
-        raise ctx.refuse_write()
-    ctx.wrote = True
+    if ctx is None or statement == _SET_READ_ONLY or statement.startswith(STATEMENT_TIMEOUT_PREFIX):
+        return statement, parameters  # Bast's own: they only make the transaction safer
+    if _statement_writes(statement, context, conn.dialect.name):
+        if ctx.read_only:
+            raise ctx.refuse_write()
+        ctx.wrote = True
+    if ctx.statement_timeout is not None and conn.dialect.name in MYSQL_FAMILY:
+        dialect: Any = conn.dialect
+        statement = _bounded_statement(statement, bool(dialect.is_mariadb), ctx.statement_timeout)
+    return statement, parameters
 
 
 event.listen(BastSession, "after_flush", _after_flush)
 event.listen(BastSession, "after_begin", _after_begin)
-event.listen(Engine, "before_cursor_execute", _before_cursor_execute)
+event.listen(Engine, "before_cursor_execute", _before_cursor_execute, retval=True)
 event.listen(Engine, "begin", _on_begin)
 event.listen(Engine, "handle_error", _handle_error)
 event.listen(Pool, "checkin", _on_checkin)

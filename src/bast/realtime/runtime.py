@@ -71,6 +71,11 @@ _REFUSAL_SECONDS: Final = 1.0
 _REFUSED: Final = object()
 """A GraphQL re-read's answer for a group that can no longer see a record that still exists (`_deliver_graphql`)."""
 
+_STATEMENT_GRACE: Final = 0.5
+"""Seconds past `Realtime.event_timeout` the database lets any one statement of subscription delivery run
+(`Realtime.statement_timeout`): the event's own bound ends it first (`busy`), and the database then stops a
+statement that bound could not (a shared, shielded relation load), freeing its slot and connection."""
+
 _GRAPHQL_RELATION_SLOTS: Final = 8
 """Relation loads every GraphQL subscription of this process runs at the same time, at most (each holds a
 database session): a burst of events to many subscribers cannot exhaust the pool."""
@@ -134,6 +139,14 @@ class Realtime:
         self._worker: asyncio.Task[None] | None = None
         self.stopping = False
         """Shutting down: a new connection is accepted and closed 1001 at once (a client sees why)."""
+
+    @property
+    def statement_timeout(self) -> float:
+        """Seconds the database may take over any one statement of the read-only contexts subscription delivery
+        opens (group re-reads, record-existence checks, JSON policy checks, and relation loads through
+        `SubscriptionContext`), on the dialects that can stop one (`open_context(statement_timeout=...)`):
+        `event_timeout` plus `_STATEMENT_GRACE`."""
+        return self.event_timeout + _STATEMENT_GRACE
 
     def origin_allowed(self, origin: str | None) -> bool:
         """A browser's `Origin` must be the app's own (`APP_URL`) or one CORS allows; no `Origin` (not a
@@ -416,6 +429,7 @@ class Realtime:
         async with open_context(
             actor=system("graphql.push"), org=org, via="websocket", label="graphql.push",
             defer_events=True, read_only=True, audit_writes=False,
+            statement_timeout=self.statement_timeout,
         ):
             table = model.__table__
             statement = select(table.c.id).where(table.c.id == record_id).limit(1)
@@ -507,6 +521,7 @@ class Realtime:
         async with open_context(
             actor=actor, org=org, via="websocket", label=label,
             defer_events=True, read_only=True, audit_writes=False,
+            statement_timeout=self.statement_timeout,
         ):
             record = await spec.resource.where(id=record_id).first()
             if record is None:
@@ -523,6 +538,7 @@ class Realtime:
         async with open_context(
             actor=actor, org=org, via="websocket", label="graphql.push",
             defer_events=True, read_only=True, audit_writes=False,
+            statement_timeout=self.statement_timeout,
         ):
             try:
                 await policies.check(policy, actor, None)

@@ -667,7 +667,7 @@ _T_975: Final = (12.706, 4.303, 3.182, 2.776, 2.571, 2.447, 2.365, 2.306, 2.262,
 
 def t_975(freedom: int) -> float:
     """Student's t at 97.5% with `freedom` degrees of freedom (the two-sided 95% factor): a table to 20, then
-    1.96 + 2.4/freedom (within 0.003 of it past 20). Samples taken 10 s apart are correlated, which this does not
+    1.96 + 2.4/freedom (within 0.006 of it past 20). Samples taken 10 s apart are correlated, which this does not
     allow for: read the interval as approximate."""
     if freedom < 1:
         return float("inf")
@@ -1357,8 +1357,10 @@ async def measure_soak(
         "aborted": counts["aborted"], "died_subscribing": counts["died_subscribing"],
         "rss_mib_before": rss_before, "rss_mib_after": rss_after,
         "rss_trend": {"from_s": skip, "points": len(rss), "mib_per_min": round(rss_slope * 60, 2),
-                      "standard_error": round(rss_error * 60, 2),
-                      "upper_95_mib_per_min": round((rss_slope + t_975(len(rss) - 2) * rss_error) * 60, 2)},
+                      # Fewer than three points have no error to speak of: None, not 0 or NaN.
+                      "standard_error": round(rss_error * 60, 2) if len(rss) >= 3 else None,
+                      "upper_95_mib_per_min": (round((rss_slope + t_975(len(rss) - 2) * rss_error) * 60, 2)
+                                               if len(rss) >= 3 else None)},
         "after": after, "failures": failures,
         "samples": samples,
     }

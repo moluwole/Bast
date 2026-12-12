@@ -341,9 +341,10 @@ back to back at a load of 7 to 11:
   subscription was refused `busy` in these runs (`subscribe_retries` 0); the rung subscribes again after the
   `retryAfter` if one is.
 - **Burst at the default send queue** (`created`, open loop, 1 000 publishes a step, 1, 2, 4, ... in flight,
-  stopping at the first step in which the server closes a subscriber; commit `fbd0e3e6`, load 5 to 6): the
-  rate was flat from 2 in flight on (26,317 events/s at 4, p50 49 ms, the median of the runs' best intact
-  steps), and two runs stopped there. The third went on, rose to 28,562 events/s at 8 in flight (p50 231 ms),
+  stopping at the first step in which the server closes a subscriber; commit `fbd0e3e6`, load 5 to 6): two
+  runs stopped at 4 in flight by the saturation rule (two steps under 5% above the best; 26,317 events/s at 4,
+  p50 49 ms, is the median of the runs' best intact steps), which on this machine's noise stops early, so it
+  understates the ceiling. The third went on, rose to 28,562 events/s at 8 in flight (p50 231 ms),
   and at 16 in flight the server closed all 200 subscribers 1013 (counted by the server per connection). The
   run before this one (at commit `27d74626`, stored in `22d0b311`; its sweep did not stop at a closing step) went to 16 in all three
   runs and lost 193, 200 and 200 there. So at the default send queue a burst of 16 publishes in flight to 200
@@ -375,7 +376,9 @@ for, compared with the same creates of the control arm, run by run:
 | 2 (control first) | 19,476 / 19,825 | 99.4 / 76.1 ms | 66.1 / 62.7 µs |
 | 3 (slow first) | 19,888 / 20,137 | 112.7 / 79.4 ms | 65.9 / 63.2 µs |
 
-While they were open the slow sockets made the healthy subscribers' p50 23 to 42% higher, with about 5% more
+While they were open (the slow arm serving 110 sockets to the control's 100, so this is the cost of having
+them, of which serving 10 more sockets is a part) the slow sockets made the healthy subscribers' p50 23 to 42%
+higher, with about 5% more
 server CPU per event and a rate 1 to 10% lower; over all 20,000 creates, 70% of them after the slow sockets
 were gone, the differences shrink (p50 79 to 89 against 72 to 80 ms, 63.9 against 62.7 µs).
 
@@ -388,11 +391,11 @@ subscriptions and 1 Hub key held at once; asyncio tasks 892 to 914 and file desc
 samples, with no drift. After the last socket closed the server held no connection, subscription or Hub key,
 1 task and 6 descriptors over its counts before the first socket. Resident memory: 149.8 MiB before the first
 socket, 173.5 at the first sample, between 123 and 150 for the rest of the run (mostly 143 to 148), 147.4 at
-the last, 147.9 after the last close. A line fitted from 5 minutes on (31 samples, one each 10 s) rises 1.69
-MiB a minute (standard error 0.44; upper end of the 95% interval, Student's t, 2.57), but it is drawn by dips
-to 130 to 137 MiB between 300 and 450 s, while the highs moved from 145 to 148; the run before this one
-(at commit `7ed27b26`, stored in `22d0b311`, fitted from 1 minute) fell 1.46 MiB a minute. Ten minutes do not settle a slow growth
-either way: what they show is memory after the run no higher than before it, and every count flat.
+the last, 147.9 after the last close. The means of each 100 s of the run are 149.4 (146.7 without the first sample), 144.5, 142.2, 140.3, 142.6 and 146.3 MiB: a
+trough and back, not a line. A straight line fitted to it says little (stored as `rss_trend`: from 5 minutes
+on, +1.69 MiB a minute, standard error 0.44; the run before this one, at commit `7ed27b26` and fitted from 1
+minute, -1.46). What the run shows is memory after it no higher than before it, and every count flat; ten
+minutes do not settle a slow growth either way.
 
 **Commit publishes with a subscriber** (`bench/ladder/commit_publishes.py`, in process, memory broker, 5
 repeats, `results-commit-publishes.json` keys `paths/memory` and `paths-subscriber/memory`, run back to back
@@ -409,8 +412,8 @@ Each commit is one broker message. Past the cap the subscriber received its 1,00
 commit itself barely changes with a subscriber present; delivering to it costs about 0.5 ms of CPU an event
 in this one process (the re-read as its receiver group, the query, the frame), which doubled the CPU of a
 one-save commit taken with its delivery (604 to 1,182 µs). Peak resident memory of the process was 99.3 MiB without
-and 110.2 MiB with, one process each; the review's reruns of the same configuration with a subscriber gave 98.8 to
-109.4 MiB, so this shows no memory cost of the subscriber either way.
+and 110.2 MiB with, one process each; with one process per variant and peaks that vary by several MiB from run to run,
+that is not shown to be the subscriber's cost.
 
 ## Rung 7: a signed-in page
 

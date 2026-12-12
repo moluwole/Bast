@@ -217,3 +217,18 @@ def test_the_slow_window_compares_only_the_creates_the_slow_sockets_were_open_fo
         "server_cpu_us_per_event": 750.0,
     }
     assert subscriptions.window(per_round, 50) is None
+
+
+def test_the_slow_window_skips_a_missing_cpu_and_an_empty_round() -> None:
+    per_round = [
+        {"published": 100, "delivered": 0, "seconds": 1.0, "e2e_p50_ms": float("nan"), "cpu_s": None},
+        {"published": 200, "delivered": 500, "seconds": 1.0, "e2e_p50_ms": 12.0, "cpu_s": None},
+    ]
+    result = subscriptions.window(per_round, 200)
+    assert result is not None
+    assert result["e2e_p50_ms_median"] == 12.0 and result["server_cpu_us_per_event"] is None
+
+
+def test_a_short_soak_reports_no_interval_rather_than_nan() -> None:
+    assert subscriptions.trend([(300.0, 140.0), (310.0, 141.0)]) == (0.0, 0.0)
+    assert subscriptions.t_975(0) == float("inf")  # what the soak would multiply 0.0 by: it reports None instead

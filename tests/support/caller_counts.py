@@ -18,6 +18,7 @@ from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from bast._context import Context, current_context
+from bast.database.dialect import _STATEMENT_TIMEOUT_PREFIX  # pyright: ignore[reportPrivateUsage]
 from bast.errors import MissingContextError
 
 CALLER_LABELS: Final = frozenset({"caller.resolve", "auth.resolve", "organizations.resolve", "mcp.resolve", "jobs.resolve_actor"})
@@ -96,7 +97,8 @@ class RequestCounts:
 
 @contextmanager
 def count_request_queries(engine: AsyncEngine) -> Generator[RequestCounts]:
-    """Count every checkout, transaction (BEGIN) and statement on `engine` while open."""
+    """Count every checkout, transaction (BEGIN) and statement on `engine` while open (but the `SET LOCAL
+    statement_timeout` that bounds a subscription delivery context's statements on PostgreSQL)."""
     counts = RequestCounts()
     sync_engine = engine.sync_engine
     pool = sync_engine.pool
@@ -107,7 +109,9 @@ def count_request_queries(engine: AsyncEngine) -> Generator[RequestCounts]:
     def on_begin(*_: Any) -> None:
         counts.transactions += 1
 
-    def on_statement(*_: Any) -> None:
+    def on_statement(_conn: Any, _cursor: Any, statement: str, *_: Any) -> None:
+        if statement.startswith(_STATEMENT_TIMEOUT_PREFIX):
+            return  # Bast's own bound on a subscription context's statements (PostgreSQL), not a query of it
         counts.statements += 1
         try:
             label = current_context().label

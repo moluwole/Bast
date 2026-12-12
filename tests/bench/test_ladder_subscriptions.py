@@ -90,7 +90,10 @@ async def test_busy_ends_every_subscription_and_keeps_the_sockets() -> None:
 
 async def test_slow_consumers_are_closed_1013_at_the_default_send_queue() -> None:
     async with subscriptions._server(1, send_queue=None) as server:  # pyright: ignore[reportPrivateUsage]
-        run = await subscriptions.measure_slow(server.url, 3, 2, publishes=12000, in_flight=8, pid=server.pid)
+        # Stop once both are closed: the creates that takes depend on the OS's socket buffers (about 6,000 on
+        # macOS, more on Linux, whose loopback buffers grow larger).
+        run = await subscriptions.measure_slow(server.url, 3, 2, publishes=200_000, in_flight=8, pid=server.pid,
+                                               stop_when_closed=True)
     assert run["send_queue"] == 256  # as the server reports it: the default
     assert run["server_close_decisions"] == {"1013": 2}  # each connection once, and none for idling (4408)
     assert sum(run["slow_close_codes"].values()) == 2
@@ -98,10 +101,10 @@ async def test_slow_consumers_are_closed_1013_at_the_default_send_queue() -> Non
     assert run["publishes_until_all_closed"] is not None
     assert run["healthy"]["unexpected_closes"] == 0
     assert run["healthy"]["subscribers"] == 3
-    assert run["published"] == 12000
+    assert run["published"] == run["publishes_until_all_closed"]
     assert run["server_cpu_us_per_event"] is not None and run["server_cpu_us_per_event"] > 0
     assert run["after"]["connections"] == 0
-    assert len(run["per_round"]) == 120 and run["per_round"][-1]["published"] == 12000
+    assert run["per_round"][-1]["published"] == run["published"]
     assert run["failures"] == []
 
 

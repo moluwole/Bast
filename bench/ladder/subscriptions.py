@@ -1088,7 +1088,7 @@ async def measure_busy(
 
 async def measure_slow(
     url: str, subscribers: int, slow: int, *, publishes: int = 20000, in_flight: int = 8, concurrency: int = 200,
-    pid: int | None = None, batch: int = 100,
+    pid: int | None = None, batch: int = 100, stop_when_closed: bool = False,
 ) -> dict[str, Any]:
     """One arm of the slow-consumer comparison: `slow` sockets that never read (0: the control arm) beside
     `subscribers` that do, while `publishes` ticks are created in rounds of `batch`, `in_flight` at a time; the
@@ -1096,7 +1096,8 @@ async def measure_slow(
     the server had decided to close every slow socket 1013: an upper bound at `batch` resolution. The server
     must run with an idle timeout longer than the run (`_server` sets an hour): a socket that never reads never
     answers the server's idle ping either, and would otherwise be closed 4408 first. After the run the server
-    must hold nothing more than before it (`after`)."""
+    must hold nothing more than before it (`after`). With `stop_when_closed` the arm ends once every close is
+    decided (or at `publishes`), as a smoke test wants."""
     import httpx
     from websockets.exceptions import ConnectionClosed
 
@@ -1138,6 +1139,8 @@ async def measure_slow(
                     decided_now = _closes(await stats(fanout.http), before)  # in both arms: the same requests
                     if slow and until_closed is None and decided_now.get("1013", 0) >= slow:
                         until_closed = published
+                        if stop_when_closed:  # how many creates that takes depends on the OS's socket buffers
+                            break
             after = await stats(fanout.http)
 
             async def drain(ws: Any) -> None:

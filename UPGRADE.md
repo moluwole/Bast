@@ -17,6 +17,20 @@ the newest pre-release, uv refuses it unless you pass `--prerelease=allow`).
 
 ## Unreleased
 
+### A document of several operations must name the one to run
+
+**Likelihood of impact: low.**
+
+A GraphQL document defining more than one operation, sent without `operationName`, is now answered 400
+`bad_request` on `POST /graphql` (`error`, `bad_request`, for a WebSocket `subscribe`) instead of running its
+first operation. **If a client of yours keeps several operations in one document,** send `operationName` with
+each request. A document of one operation is unchanged.
+
+## 2.0.0a1
+
+These changes are between the development snapshots of `main` and 2.0.0a1. A project started on 2.0.0a1
+has nothing to do here; a project built on an earlier snapshot of `main` works through them.
+
 ### GraphQL documents have a shape bound, on HTTP and the WebSocket
 
 **Likelihood of impact: low.**
@@ -34,15 +48,6 @@ describes. Each limit is explained with the [GraphQL door's limits](docs/archite
 
 **With `DEBUG` off, a GraphQL error for an unknown name no longer ends in "Did you mean ...?".** A test that
 matches the whole message needs the suggestion dropped, or `DEBUG` on.
-
-### A document of several operations must name the one to run
-
-**Likelihood of impact: low.**
-
-A GraphQL document defining more than one operation, sent without `operationName`, is now answered 400
-`bad_request` on `POST /graphql` (`error`, `bad_request`, for a WebSocket `subscribe`) instead of running its
-first operation. **If a client of yours keeps several operations in one document,** send `operationName` with
-each request. A document of one operation is unchanged.
 
 ### Database and SMTP errors are no longer chained to the error raised in their place
 

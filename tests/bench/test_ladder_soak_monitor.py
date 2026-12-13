@@ -418,6 +418,7 @@ async def test_a_short_soak_samples_every_metric_and_passes_its_checks() -> None
     assert run["p99_last_ms"] is not None and run["p99_last_ms"] > 0
     assert run["opened"] > 6 and run["resubscribed"] > 0 and run["aborted"] > 0
     assert run["errors"] == 0 and run["unexpected_closes"] == 0 and run["publish_errors"] == 0
+    assert run["client_errors"] == 0 and run["crash"] is None
     assert run["server_closes"] == {}
     assert run["log_problems"] == []
     assert {key: run["after"][key] for key in ("connections", "streams", "hub_keys")} == {
@@ -454,3 +455,304 @@ def test_the_page_shows_a_failure_escaped_and_survives_gaps() -> None:
     assert "FAIL" in page
     assert "&lt;script&gt;x&lt;/script&gt; ERROR" in page
     assert "<script>x</script>" not in page
+
+
+# --- round 2: the verdict's edges -------------------------------------------------------------------------------
+
+def _short_run(warmup: float) -> dict[str, Any]:
+    run = _clean_run()
+    run["seconds"], run["warmup"] = 1200, warmup
+    run["samples"] = [s for s in run["samples"] if s["t"] <= 1200]
+    for sample in run["samples"]:
+        sample["rss_mib"] = 50.0 + sample["t"] / 300 * 50 if sample["t"] < 300 else 100.0  # settles at warm-up
+    return run
+
+
+def test_the_verdict_ignores_the_warm_up() -> None:
+    verdict = soak_monitor.verdict(_short_run(warmup=300))
+    assert verdict["series"]["rss_mib"]["flat"] is True
+    assert verdict["series"]["rss_mib"]["points"] == 91
+    assert verdict["controls"]["rss_change_after_warmup_mib"] == 0.0
+    control = soak_monitor.verdict(_short_run(warmup=0))  # the same data, the climb in the window: it rises
+    assert any(failure.startswith("rss_mib rises") for failure in control["failures"])
+
+
+@pytest.mark.parametrize("key", sorted(soak_monitor.LATENCY))
+@pytest.mark.parametrize(("rise", "flat"), [(0.14, True), (0.30, False)])
+def test_a_latency_series_is_held_to_twenty_percent(key: str, rise: float, flat: bool) -> None:
+    run = _clean_run()
+    for sample in run["samples"]:
+        sample[key] = 20.0 * (1 + rise * max(0.0, sample["t"] - 2100) / 1800)
+    verdict = soak_monitor.verdict(run)
+    assert verdict["series"][key]["flat"] is flat
+    assert any(failure.startswith(f"{key} rises") for failure in verdict["failures"]) is not flat
+
+
+def _rising_load(run: dict[str, Any], top: float = 6.0) -> None:
+    for sample in run["samples"]:
+        sample["load_1m"] = 2.0 + max(0.0, sample["t"] - 2100) / 1800 * (top - 2.0)
+
+
+def test_latency_series_and_the_p99_failing_together_under_load_are_inconclusive() -> None:
+    run = _clean_run()
+    _latency_failure(run)
+    for sample in run["samples"]:
+        sample["latency_p99_ms"] = 20.0 * (1 + 0.5 * max(0.0, sample["t"] - 2100) / 1800)
+    _rising_load(run)
+    verdict = soak_monitor.verdict(run)
+    assert len(verdict["failures"]) == 2
+    assert verdict["outcome"] == "inconclusive"
+
+
+def test_a_missing_p99_window_under_load_fails() -> None:
+    run = _clean_run()
+    run["p99_first_ms"] = None
+    _rising_load(run)
+    assert soak_monitor.verdict(run)["outcome"] == "fail"
+
+
+@pytest.mark.parametrize(("path", "value"), [
+    ("stale", 1), ("errors", 1), ("busy_503", 1000), ("achieved.publishes_per_s", 10.0), ("crash", "boom"),
+])
+def test_a_latency_failure_with_any_other_under_load_fails(path: str, value: Any) -> None:
+    run = _clean_run()
+    _latency_failure(run)
+    _rising_load(run)
+    _set(run, path, value)
+    assert soak_monitor.verdict(run)["outcome"] == "fail"
+
+
+@pytest.mark.parametrize(("top", "rose"), [(2.3, False), (2.5, True)])
+def test_the_load_must_rise_by_a_fifth(top: float, rose: bool) -> None:
+    run = _clean_run()
+    _latency_failure(run)
+    _rising_load(run, top)
+    verdict = soak_monitor.verdict(run)
+    assert verdict["load_rose"] is rose
+    assert verdict["outcome"] == ("inconclusive" if rose else "fail")
+
+
+def test_a_load_step_inside_the_tail_counts_by_the_fit() -> None:
+    run = _clean_run()
+    _latency_failure(run)
+    for sample in run["samples"]:  # a step from 2 to 2.39 halfway through the tail: the fit rises by about 0.58,
+        sample["load_1m"] = 2.39 if sample["t"] >= 3000 else 2.0  # but the last window's mean is under 1.2 x 2
+    verdict = soak_monitor.verdict(run)
+    assert verdict["controls"]["last"]["load_1m_mean"] == 2.39
+    assert verdict["load_rose"] is True
+
+
+def test_a_load_higher_only_in_the_last_window_counts_by_the_means() -> None:
+    run = _clean_run()
+    _latency_failure(run)
+    for sample in run["samples"]:  # flat but for the last p99 window: the means differ
+        sample["load_1m"] = 3.0 if sample["t"] >= 3300 else 2.0
+    assert soak_monitor.verdict(run)["load_rose"] is True
+
+
+def test_a_load_that_fell_after_the_warm_up_does_not_count() -> None:
+    run = _clean_run()
+    _latency_failure(run)
+    for sample in run["samples"]:
+        sample["load_1m"] = 6.0 if sample["t"] < 300 else 2.0
+    verdict = soak_monitor.verdict(run)
+    assert verdict["load_rose"] is False and verdict["outcome"] == "fail"
+
+
+@pytest.mark.parametrize(("achieved", "passed"), [(19.0, True), (18.99, False)])
+def test_the_achieved_rate_boundary(achieved: float, passed: bool) -> None:
+    run = _clean_run()
+    run["achieved"]["publishes_per_s"] = achieved
+    assert soak_monitor.verdict(run)["passed"] is passed
+
+
+@pytest.mark.parametrize(("share", "passed"), [(0.95, True), (0.949, False)])
+def test_the_delivery_ratio_boundary(share: float, passed: bool) -> None:
+    run = _clean_run()
+    for sample in run["samples"]:
+        sample["received"] = round(sample["t"] * 20 * 100 * share)
+    assert soak_monitor.verdict(run)["passed"] is passed
+
+
+@pytest.mark.parametrize(("busy", "passed"), [(1000, True), (1001, False)])
+def test_the_503_boundary(busy: int, passed: bool) -> None:
+    run = _clean_run()
+    run["published"], run["busy_503"] = 1_000_000 - busy, busy  # 1,000 of 1,000,000 attempts: exactly 0.1%
+    assert soak_monitor.verdict(run)["passed"] is passed
+
+
+def test_a_run_without_a_rate_or_an_achieved_rate_skips_the_check() -> None:
+    run = _clean_run()
+    run["publish_rate"] = 0
+    del run["achieved"]
+    assert not [failure for failure in soak_monitor.verdict(run)["failures"] if "achieved" in failure]
+
+
+def test_a_delivery_ratio_that_cannot_be_computed_fails() -> None:
+    run = _clean_run()
+    for sample in run["samples"]:
+        del sample["published"]
+    failures = soak_monitor.verdict(run)["failures"]
+    assert failures == ["the delivery ratio could not be computed (no published, received or streams after warm-up)"]
+
+
+def test_the_delivery_ratio_skips_the_warm_up_and_gaps_and_tolerates_churn() -> None:
+    samples = [{"t": 0.0, "published": 0, "received": 0, "streams": 100},
+               {"t": 10.0, "published": 200, "received": 0, "streams": 100},  # nothing arrived in the warm-up
+               {"t": 20.0, "published": 400, "received": 20000, "streams": None},  # a gap: skipped
+               {"t": 30.0, "published": 600, "received": 39800, "streams": 99}]
+    assert soak_monitor.delivery_ratio(samples, warmup=10) == pytest.approx(39800 / (400 * 99), abs=1e-4)
+    still = [{"t": 0.0, "published": 5, "received": 0, "streams": 100},
+             {"t": 10.0, "published": 5, "received": 0, "streams": 100}]
+    assert soak_monitor.delivery_ratio(still, warmup=0) is None
+    wobbling = [{"t": 10.0 * i, "published": 200 * i, "received": 199 * 100 * i, "streams": 100 + (2 if i % 2 else -2)}
+                for i in range(30)]
+    assert soak_monitor.delivery_ratio(wobbling, warmup=0) == pytest.approx(0.995, abs=0.003)
+
+
+def test_the_smallest_detectable_rise_includes_the_interval() -> None:
+    run = _clean_run()
+    for i, sample in enumerate(run["samples"]):
+        sample["rss_mib"] = 100.0 + (20 if i % 2 else -20)  # macOS-like noise
+    fit = soak_monitor.verdict(run)["series"]["rss_mib"]
+    assert fit["bar"] == 5.0
+    assert fit["detectable"] >= fit["bar"]
+
+
+def test_more_real_log_lines() -> None:
+    log = "\n".join([
+        "Checking a realtime subscription ran past 5.0s",
+        "Re-checking a realtime connection's caller ran past 5.0s",
+        '[INFO] 127.0.0.1 - "GET /graphql HTTP/1.1" 101',
+        "[INFO] forwarded past proxy",
+    ])
+    assert soak_monitor.log_problems(log) == ["Checking a realtime subscription ran past 5.0s",
+                                              "Re-checking a realtime connection's caller ran past 5.0s"]
+
+
+def test_an_inconclusive_run_is_labelled_so() -> None:
+    run = _clean_run()
+    _latency_failure(run)
+    _rising_load(run)
+    page = _rendered(run)
+    assert "INCONCLUSIVE" in page
+    assert "**INCONCLUSIVE**" in soak_monitor.summary_markdown(run)
+    assert "Reading the p99 comparison" in page
+
+
+def test_a_rendered_verdict_names_both_commits() -> None:
+    run = _clean_run()
+    page = _rendered(run)
+    run["meta"] |= {"measurement_commit": "aaa111", "rendered_commit": "bbb222"}
+    page = soak_monitor.render_html(run)
+    assert "aaa111" in page and "bbb222" in page and "`" not in page.split("<main", 1)[1].split("</p>", 2)[1]
+
+
+# --- round 2: the soak's own failure paths, against stand-ins (no server) -----------------------------------------
+
+class _FakeWS:
+    def __init__(self, fail_send: bool = False) -> None:
+        self.fail_send = fail_send
+        self.aborted = False
+        self.closed = False
+        self.transport = self
+        self.sent: list[str] = []
+
+    async def recv(self) -> str:
+        await asyncio.Event().wait()  # nothing ever arrives
+        return ""
+
+    async def send(self, text: str) -> None:
+        if self.fail_send:
+            raise OSError("broken pipe")
+        self.sent.append(text)
+
+    async def close(self) -> None:
+        self.closed = True
+
+    def abort(self) -> None:
+        self.aborted = True
+
+
+def _stats(base: int) -> dict[str, Any]:
+    keys = ("connections", "streams", "ready", "hub_keys", "hub_members", "inbox", "outbox_sum", "outbox_max",
+            "pending_sum", "pending_max", "queue_depth", "tasks", "fds")
+    return dict.fromkeys(keys, 0) | {"ready": base, "closes": {}}
+
+
+async def _fake_soak(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, stats_fail_after: int | None = None,
+    settle_fails: bool = False, open_fails_at: int | None = None, send_fails_at: int | None = None,
+) -> tuple[dict[str, Any], list[_FakeWS]]:
+    import httpx
+
+    calls = {"soak": 0, "open": 0}
+    opened: list[_FakeWS] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/ticks":
+            return httpx.Response(201, json={})
+        if request.url.path == "/api/soak-stats":
+            calls["soak"] += 1
+            if stats_fail_after is not None and calls["soak"] > stats_fail_after:
+                return httpx.Response(500)
+            return httpx.Response(200, json=_stats(2))
+        if request.url.path == "/api/bench-stats":  # wait_ready's first, then settle's
+            calls["bench"] = calls.get("bench", 0) + 1
+            return httpx.Response(500) if settle_fails and calls["bench"] > 1 else httpx.Response(200, json=_stats(2))
+        return httpx.Response(404)
+
+    async def fake_open(url: str, token: str | None = None) -> _FakeWS:
+        calls["open"] += 1
+        if calls["open"] == open_fails_at:
+            raise OSError("connection refused")
+        ws = _FakeWS(fail_send=calls["open"] == send_fails_at)
+        opened.append(ws)
+        return ws
+
+    monkeypatch.setattr(soak_monitor, "_open", fake_open)
+    def usage(pid: int) -> tuple[int, float]:
+        return 102400, 1.0
+
+    monkeypatch.setattr(soak_monitor, "_usage", usage)
+    log = tmp_path / "server.log"
+    log.write_text("[INFO] Started worker-1\n")
+    target = soak_monitor.SoakServer("ws://127.0.0.1:1/graphql", 1, [], log)
+    async with asyncio.timeout(60):
+        run = await soak_monitor.soak(target, seconds=2.5, warmup=0.5, span=0.5, base=2, churn=1, rate=10,
+                                      sample_every=0.5, transport=httpx.MockTransport(handler))
+    return run, opened
+
+
+async def test_a_soak_whose_sampling_fails_still_reports(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    run, _ = await _fake_soak(monkeypatch, tmp_path, stats_fail_after=3)  # the baseline, then two samples
+    assert run["crash"] is not None and run["crash"].startswith("sampling failed")
+    assert len(run["samples"]) == 2
+    verdict = soak_monitor.verdict(run)
+    assert verdict["outcome"] == "fail"
+    assert any("ended early" in failure for failure in verdict["failures"])
+
+
+async def test_a_soak_whose_settle_fails_reports_it(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    run, _ = await _fake_soak(monkeypatch, tmp_path, settle_fails=True)
+    assert set(run["after"]) == {"unavailable"}
+    assert any("could not be read" in failure for failure in soak_monitor.verdict(run)["failures"])
+
+
+async def test_a_socket_that_cannot_open_is_counted_and_the_soak_goes_on(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    run, _ = await _fake_soak(monkeypatch, tmp_path, open_fails_at=3)  # the first churn's new socket
+    assert run["client_errors"] == 1
+    assert run["crash"] is None
+    assert run["elapsed_s"] >= 2.5
+
+
+async def test_a_subscribe_that_cannot_be_sent_leaves_no_socket(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    run, opened = await _fake_soak(monkeypatch, tmp_path, send_fails_at=3)
+    assert run["client_errors"] == 1
+    failed = opened[2]
+    assert failed.aborted and not failed.sent
+    assert run["crash"] is None

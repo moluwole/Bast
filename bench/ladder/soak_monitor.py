@@ -246,11 +246,16 @@ def verdict(run: dict[str, Any]) -> dict[str, Any]:
             series[key] = {"points": len(points), "flat": False}
             failures.append(f"{key}: {len(points)} samples in the last {TAIL:.0f} s, too few to tell")
             continue
-        fitted, _ = trend(points)
+        fitted, error = trend(points)
+        span = points[-1][0] - points[0][0]
         mean = statistics.fmean(v for _, v in points)
         up = rising(points, floor=floor, share=share)
         series[key] = {"points": len(points), "slope_per_min": round(fitted * 60, 4), "mean": round(mean, 2),
-                       "detectable": round(max(floor, share * abs(mean)), 2), "flat": up is None}
+                       "bar": round(max(floor, share * abs(mean)), 2),
+                       # a rise counts once past the bar and once its fit's 95% interval clears 0: the larger of the
+                       # two is the smallest rise this window could show
+                       "detectable": round(max(floor, share * abs(mean), t_975(len(points) - 2) * error * span), 2),
+                       "flat": up is None}
         if up is not None:
             series[key] |= up
             latency_failures += key in LATENCY
@@ -285,7 +290,9 @@ def verdict(run: dict[str, Any]) -> dict[str, Any]:
         failures += leftovers(run["after"])
     extra = controls(run)
     ratio = extra["delivery_ratio"]
-    if ratio is not None and ratio < DELIVERY_SHARE:
+    if ratio is None and any(s["t"] > warmup for s in run["samples"]):
+        failures.append("the delivery ratio could not be computed (no published, received or streams after warm-up)")
+    elif ratio is not None and ratio < DELIVERY_SHARE:
         failures.append(f"deliveries after warm-up were {ratio:.1%} of those expected (at least {DELIVERY_SHARE:.0%})")
     load = tail(run["samples"], "load_1m", seconds=seconds, warmup=warmup)
     load_rose = rising(load, floor=0.5, share=P99_GROWTH - 1) is not None
@@ -383,11 +390,13 @@ def _closes(now: dict[str, int], before: dict[str, int]) -> dict[str, int]:
 async def soak(
     target: SoakServer, *, seconds: float, warmup: float = 300.0, span: float = 600.0, base: int = 100,
     churn: int = 5, rate: float = 20.0, sample_every: float = 10.0, progress: TextIO | None = None,
+    transport: Any = None,
 ) -> dict[str, Any]:
     """The soak against `target` for `seconds`: the churn and publishes of `subscriptions.measure_soak`, every
     delivery timed, the server sampled every `sample_every` s (each sample also written to `progress` as a JSON
     line). Answers the run: the samples, the counts, the pooled p99 of the two windows (`Windows`), the server's
-    close decisions over the run, the problem lines of its log, and what it held once every socket closed."""
+    close decisions over the run, the problem lines of its log, and what it held once every socket closed.
+    `transport` is the HTTP client's (an `httpx` transport: the tests' stand-in for the server; None, the network)."""
     import httpx
     from websockets.exceptions import ConnectionClosed, InvalidHandshake
 
@@ -475,7 +484,7 @@ async def soak(
     samples: list[dict[str, Any]] = []
     stop = asyncio.Event()
     async with httpx.AsyncClient(base_url=url.replace("ws://", "http://", 1).removesuffix("/graphql"),
-                                 timeout=60) as http:
+                                 timeout=60, transport=transport) as http:
 
         async def publisher() -> None:
             at = time.monotonic()
@@ -736,7 +745,16 @@ CAVEATS: Final = (
     "exercised. `hub_members` (connection-key entries in the Hub) stands in for broker subscriptions, over one "
     "channel; the queue depths are read once a sample, so a backlog shorter than the interval does not show.",
     "Churn replaces about 5% of the sockets a second, so a socket lives about 20 s: per-connection-age growth "
-    "(state kept for as long as a connection lives) is not what this soak tests.",
+    "(state kept for as long as a connection lives) is not what this soak tests. The churn runs in lockstep, once a "
+    "second, and the socket dropped while subscribing has no receiver: what the server sends it is unseen.",
+    "The load average counts the soak's own server and client, so it is a weak control; a latency failure is only "
+    "called inconclusive when the load rose and the server's own CPU did not. The first p99 window (5 to 15 "
+    "minutes) and the last (55 to 65) can sit under different loads on a shared machine.",
+    "The delivery ratio is approximate: each interval is weighed by the subscriptions held at its end, and a socket "
+    "between its unsubscribe and subscribe misses the ticks in flight. Its value is quoted; under 99% is worth "
+    "explaining even where it passes.",
+    "The ticks table and SQLite's WAL grow by about 72,000 rows over the hour: a slow latency creep may be a real "
+    "signal of the product, not noise. A matched server-log line is read by hand before it is called a defect.",
 )
 """What every summary of the soak says beside its verdict."""
 _OUTCOME: Final = {"pass": "PASS", "fail": "FAIL", "inconclusive": "INCONCLUSIVE"}
@@ -792,7 +810,8 @@ def report_tables(run: dict[str, Any]) -> list[tuple[str, str, list[str], list[l
 
     reading = [window("first"), window("last")]
     series = [[f"`{key}`", str(fit["points"]), str(fit.get("mean", "")), str(fit.get("slope_per_min", "")),
-               str(fit.get("detectable", "")), _yes(fit["flat"])] for key, fit in result["series"].items()]
+               str(fit.get("bar", "")), str(fit.get("detectable", "")), _yes(fit["flat"])]
+              for key, fit in result["series"].items()]
     return [
         ("Pass criteria", "", ["Criterion", "Result"], criteria),
         ("Reading the p99 comparison",
@@ -805,9 +824,17 @@ def report_tables(run: dict[str, Any]) -> list[tuple[str, str, list[str], list[l
         ("Each series over the last 30 minutes",
          "The least-squares slope, with the samples' mean. A series rises only if its slope is significant (the "
          "95% interval lies above 0) and material: the rise over the window is more than the minimum detectable "
-         "rise, which is the larger of the series' floor and 5% of its mean (20% for the latency series).",
-         ["Series", "Points", "Mean", "Slope a minute", "Minimum detectable rise", "Flat"], series),
+         "bar: the larger of the series' floor and 5% of its mean (20% for the latency series). The smallest rise "
+         "this window could show is the larger of that bar and the rise its fit's 95% interval must clear.",
+         ["Series", "Points", "Mean", "Slope a minute", "Materiality bar", "Smallest detectable rise", "Flat"],
+         series),
     ]
+
+
+def _verdict_note(meta: dict[str, Any]) -> str:
+    """Where the verdict came from, when it was written again (`--render`) by other code than measured the run."""
+    rendered = meta.get("rendered_commit")
+    return f" (verdict and summary written at `{rendered}` with `--render`)" if rendered else ""
 
 
 def _lede(run: dict[str, Any]) -> str:
@@ -826,7 +853,8 @@ def summary_markdown(run: dict[str, Any]) -> str:
     meta = run["meta"]
     outcome = _OUTCOME[result.get("outcome", "pass" if result["passed"] else "fail")]
     lines = ["# One-hour soak: GraphQL subscriptions", "",
-             f"**{outcome}**: {meta['date']}, commit `{meta['commit']}`, {meta['machine']}. Ticket 17tnw2bt8fk.", "",
+             f"**{outcome}**: {meta['date']}, measured at commit `{meta.get('measurement_commit') or meta['commit']}`"
+             f"{_verdict_note(meta)}, {meta['machine']}. Ticket 17tnw2bt8fk.", "",
              _lede(run), ""]
     if result["failures"]:
         lines += ["## Failures", ""] + [f"- {failure}" for failure in result["failures"]] + [""]
@@ -931,7 +959,8 @@ def render_html(run: dict[str, Any]) -> str:
 <body><main class="viz-root">
 <h1>One-hour soak: GraphQL subscriptions</h1>
 <p><span class="verdict {'pass' if outcome == 'pass' else 'fail'}">{_OUTCOME[outcome]}</span>
-<span class="muted">{html.escape(meta['date'])} · commit <code>{html.escape(meta['commit'])}</code> ·
+<span class="muted">{html.escape(meta['date'])} · measured at commit
+<code>{html.escape(meta.get('measurement_commit') or meta['commit'])}</code>{_cell(_verdict_note(meta))} ·
 {html.escape(meta['machine'])} · ticket 17tnw2bt8fk</span></p>
 <p>{_cell(_lede(run))}</p>
 {f'<h2>Failures</h2><ul>{failures}</ul>' if failures else ''}
@@ -958,17 +987,21 @@ def write_outputs(run: dict[str, Any], directory: Path) -> None:
     (directory / "report.html").write_text(render_html(run))
 
 
+def _commit() -> str:
+    return subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=ROOT, capture_output=True,
+                          text=True).stdout.strip()
+
+
 async def _main(args: argparse.Namespace) -> dict[str, Any]:
     args.out.mkdir(parents=True, exist_ok=True)
     load_before = os.getloadavg()[0]
+    measured = _commit()  # the code that runs: HEAD may move while an hour goes by
     with (args.out / "progress.jsonl").open("w") as progress:
         async with server(args.callers, args.out / "server.log") as target:
             run = await soak(target, seconds=args.seconds, warmup=args.warmup, span=args.span, base=args.subscribers,
                              churn=args.churn, rate=args.rate, sample_every=args.sample_every, progress=progress)
-    commit = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=ROOT, capture_output=True,
-                            text=True).stdout.strip()
     run["meta"] = {
-        "date": datetime.now(UTC).isoformat(timespec="seconds"), "commit": commit,
+        "date": datetime.now(UTC).isoformat(timespec="seconds"), "commit": measured, "measurement_commit": measured,
         "machine": f"{platform.system()} {platform.machine()}, {os.cpu_count()} CPUs",
         "server": "local Granian, 1 worker, memory broker, SQLite, default send queue",
         "load_average_before": round(load_before, 2), "load_average_after": round(os.getloadavg()[0], 2),
@@ -991,9 +1024,14 @@ def main() -> None:
     parser.add_argument("--out", type=Path, default=ROOT / "bench" / "ladder" / "soak-1h")
     parser.add_argument("--render", type=Path, default=None, metavar="DIR",
                         help="write the summary and charts again from DIR/results.json; run nothing")
+    parser.add_argument("--measured-at", default=None, metavar="COMMIT",
+                        help="with --render: the commit whose code measured the run, where results.json does not say")
     args = parser.parse_args()
     if args.render is not None:
         run = json.loads((args.render / "results.json").read_text())
+        run["meta"]["rendered_commit"] = _commit()
+        if args.measured_at:
+            run["meta"]["measurement_commit"] = args.measured_at
         write_outputs(run, args.render)
     else:
         if args.seconds < args.warmup + 2 * args.span:

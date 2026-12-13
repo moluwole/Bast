@@ -14,7 +14,8 @@ are normalised away:
   a nested list) at the item's text, 2 spaces in for ``- ``. The site's Markdown needs 4 spaces per level.
   So each block is compared by how deep it is nested, not by its spaces, and on the page every block in a
   list must sit at exactly 4 spaces per level. Inside a nested code block only the fence's own indentation
-  is taken off, so the code's indentation still counts. A wrapped line of a paragraph may be indented any way.
+  is taken off, so the code's indentation still counts. A wrapped line of a paragraph may be indented any way;
+  so may any line straight after paragraph text with no blank line (a table row, a quote), whose text still counts.
 
 A blank line between paragraphs counts (a run of them counts as one); one before a list item or a heading,
 or after a code block, does not, since it changes nothing on either site. Sections only the page has (its

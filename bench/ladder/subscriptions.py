@@ -436,6 +436,21 @@ class _Fanout:
             task.cancel()
         await asyncio.gather(*self.receivers, return_exceptions=True)
 
+    async def arm(self, numbers: list[int]) -> None:
+        """Make `numbers` the round the receivers count, before the first of them is published."""
+        self.received = 0
+        self.done.clear()
+        self.round = set(numbers)
+
+    async def collect(self, numbers: list[int]) -> bool:
+        """Once the round is published: wait until every live subscriber has every event of it (`received`,
+        `last` and `alive` then hold the round's counts); False after `ROUND_TIMEOUT`."""
+        try:
+            await asyncio.wait_for(self.done.wait(), ROUND_TIMEOUT)
+        except TimeoutError:
+            return False
+        return True
+
     def take(self, count: int) -> list[int]:
         """The next `count` event numbers."""
         numbers = list(range(self.next_n, self.next_n + count))
@@ -446,9 +461,7 @@ class _Fanout:
         """Publish `publishes` events (that many new numbers, or these) with at most `in_flight` publishing
         requests outstanding."""
         numbers = self.take(publishes) if isinstance(publishes, int) else publishes
-        self.received = 0
-        self.done.clear()
-        self.round = set(numbers)
+        await self.arm(numbers)
         gate = asyncio.Semaphore(in_flight)
 
         async def one(n: int) -> None:
@@ -458,11 +471,7 @@ class _Fanout:
 
         started = time.perf_counter()
         await asyncio.gather(*(one(n) for n in numbers))
-        complete = True
-        try:
-            await asyncio.wait_for(self.done.wait(), ROUND_TIMEOUT)
-        except TimeoutError:
-            complete = False
+        complete = await self.collect(numbers)
         self.raise_failure()
         delivered = self.received
         self.round = set()
@@ -641,6 +650,218 @@ class _RealtimeFanout(_Fanout):
             raise RuntimeError(f"bump failed: {answer}")
 
 
+def split(count: int, parts: int) -> list[list[int]]:
+    """Socket indices 0 .. `count` - 1 dealt round-robin into `parts` lists (sizes differ by at most one)."""
+    return [list(range(part, count, parts)) for part in range(parts)]
+
+
+def clock_agrees(before: float, theirs: float, after: float) -> bool:
+    """Whether a client process's `time.perf_counter`, read while the parent waited between `before` and
+    `after`, is the parent's clock: latency across processes is measured on it."""
+    return before <= theirs <= after
+
+
+WORKER_REPLY_LIMIT: Final = 64 * 1024 * 1024
+"""Bytes a line between the parent and a client process may take (a round's last arrivals, one per event)."""
+WORKER_TIMEOUT: Final = ROUND_TIMEOUT + 60.0
+"""Seconds the parent waits for a client process's answer (a round's answer waits up to `ROUND_TIMEOUT`)."""
+
+
+class _Worker:
+    """A client process holding some of the subscribers (`client_worker`): one JSON line in, one out."""
+
+    def __init__(self, index: int, process: asyncio.subprocess.Process, count: int) -> None:
+        self.index = index
+        self.process = process
+        self.count = count
+        self.closed = 0
+        """Sockets of this process the server closed, as its last answer to `stop` said."""
+
+    @classmethod
+    async def spawn(cls, index: int, count: int) -> "_Worker":
+        process = await asyncio.create_subprocess_exec(
+            sys.executable, "-c", "from bench.ladder.subscriptions import client_worker; client_worker()",
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, cwd=ROOT,
+            env={**os.environ, "PYTHONPATH": str(ROOT)}, limit=WORKER_REPLY_LIMIT,
+        )
+        return cls(index, process, count)
+
+    async def ask(self, command: str, timeout: float = WORKER_TIMEOUT, **fields: Any) -> dict[str, Any]:
+        """Send `command` and answer the process's reply; RuntimeError when it failed, exited or timed out."""
+        stdin, stdout = self.process.stdin, self.process.stdout
+        assert stdin is not None and stdout is not None
+        try:
+            stdin.write((json.dumps({"cmd": command, **fields}) + "\n").encode())
+            await stdin.drain()
+            line = await asyncio.wait_for(stdout.readline(), timeout)
+        except (OSError, TimeoutError) as exc:
+            raise RuntimeError(f"client process {self.index} did not answer {command!r}: {exc!r}") from exc
+        if not line:
+            await self.process.wait()
+            raise RuntimeError(f"client process {self.index} exited ({self.process.returncode}) on {command!r}; "
+                               "its output is above")
+        reply = json.loads(line)
+        if "error" in reply:
+            raise RuntimeError(f"client process {self.index} failed on {command!r}: {reply['error']}")
+        return reply
+
+    async def end(self) -> None:
+        """Stop the process: its sockets closed (`stop`), or killed when it does not answer."""
+        if self.process.returncode is None:
+            with contextlib.suppress(RuntimeError):
+                self.closed = int((await self.ask("stop", timeout=30))["closed"])
+            if self.process.stdin is not None:
+                self.process.stdin.close()
+            try:
+                await asyncio.wait_for(self.process.wait(), 10)
+            except TimeoutError:
+                self.process.kill()
+                await self.process.wait()
+
+
+async def _open_workers(
+    url: str, subscribers: int, processes: int, concurrency: int, tokens: list[str], event: str, selection: str,
+) -> tuple[list[_Worker], float]:
+    """`processes` client processes holding `subscribers` sockets between them (socket i signs in as it would in
+    one process: `tokens[i % len(tokens)]`), each past its clock check, and the seconds the sockets took to open."""
+    shares = split(subscribers, processes)
+    workers = [await _Worker.spawn(index, len(share)) for index, share in enumerate(shares)]
+    try:
+        for worker in workers:
+            before = time.perf_counter()
+            theirs = (await worker.ask("clock"))["clock"]
+            after = time.perf_counter()
+            if not clock_agrees(before, theirs, after):
+                raise RuntimeError(f"client process {worker.index}'s perf_counter ({theirs}) is not this process's "
+                                   f"({before} .. {after}): latency across processes cannot be measured here")
+        started = time.perf_counter()
+        await asyncio.gather(*(
+            worker.ask("open", url=url, count=len(share), concurrency=max(1, -(-concurrency // processes)), event=event,
+                       selection=selection, tokens=[tokens[i % len(tokens)] for i in share] if tokens else [])
+            for worker, share in zip(workers, shares, strict=True)
+        ))
+        return workers, time.perf_counter() - started
+    except BaseException:
+        await asyncio.gather(*(worker.end() for worker in workers), return_exceptions=True)
+        raise
+
+
+class _ProcessFanout(_GraphQLFanout):
+    """The GraphQL fan-out with its subscribers in client processes of their own (`--client-processes`): this
+    process publishes and keeps the clock; each process receives, and answers a round with what it received and
+    the last arrival of each event, which are merged here."""
+
+    def __init__(self, workers: list[_Worker], base: str, event: str = "created", selection: str = "flat") -> None:
+        super().__init__([], base, event, selection)
+        self.workers = workers
+        self.alive = sum(worker.count for worker in workers)
+        self.cpu: list[tuple[float, float]] = [(0.0, 0.0)] * len(workers)
+        """Each process's CPU seconds (`time.process_time`) when the last round was armed and when it was
+        collected."""
+
+    async def _all(self, command: str, **fields: Any) -> list[dict[str, Any]]:
+        return list(await asyncio.gather(*(worker.ask(command, **fields) for worker in self.workers)))
+
+    def listen(self) -> None:
+        """The processes listen from the moment they open their sockets."""
+
+    async def subscribe(self) -> None:
+        await self._all("subscribe")
+
+    async def start(self) -> None:
+        await self.subscribe()
+        deadline = time.monotonic() + 120
+        while not all(reply["warm"] for reply in await self._all("warm")):
+            if time.monotonic() > deadline:
+                raise TimeoutError("not every subscription received a warm-up event within 120 s")
+            await self.publish(-1)
+            await asyncio.sleep(0.25)
+
+    async def arm(self, numbers: list[int]) -> None:
+        await super().arm(numbers)
+        armed = await self._all("round", numbers=numbers)
+        self.cpu = [(reply["cpu"], reply["cpu"]) for reply in armed]
+
+    async def collect(self, numbers: list[int]) -> bool:
+        replies = await self._all("collect")
+        self.received = sum(reply["received"] for reply in replies)
+        self.alive = sum(reply["alive"] for reply in replies)
+        for reply in replies:
+            for n, at in reply["last"].items():
+                self.last[int(n)] = max(self.last.get(int(n), 0.0), at)
+        self.cpu = [(start, reply["cpu"]) for (start, _), reply in zip(self.cpu, replies, strict=True)]
+        failures = [reply["failure"] for reply in replies if reply.get("failure")]
+        if failures and self.failure is None:
+            self.failure = RuntimeError(failures[0])
+        return all(reply["complete"] for reply in replies)
+
+    async def stop(self) -> None:
+        await asyncio.gather(*(worker.end() for worker in self.workers), return_exceptions=True)
+        _closed[0] += sum(worker.closed for worker in self.workers)
+
+
+def client_worker() -> None:
+    """A client process of `--client-processes` (run as `python -c`): commands on stdin, answers on stdout."""
+    asyncio.run(_serve_worker())
+
+
+async def _serve_worker() -> None:
+    loop = asyncio.get_running_loop()
+    reader = asyncio.StreamReader(limit=WORKER_REPLY_LIMIT)
+    await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), sys.stdin)
+    fanout: _GraphQLFanout | None = None
+
+    async def handle(command: dict[str, Any]) -> dict[str, Any]:
+        nonlocal fanout
+        kind = command["cmd"]
+        if kind == "clock":
+            return {"clock": time.perf_counter()}
+        if kind == "open":
+            sockets, _ = await _open_all(_open, command["url"], command["count"], command["concurrency"],
+                                         command["tokens"])
+            fanout = _GraphQLFanout(sockets, _base(command["url"]), command["event"], command["selection"])
+            fanout.listen()
+            return {"opened": len(sockets)}
+        if kind == "stop":
+            if fanout is not None:
+                await fanout.stop()
+                await fanout.close()
+                await asyncio.gather(*(ws.close() for ws in fanout.sockets), return_exceptions=True)
+            return {"closed": _closed[0]}
+        if fanout is None:
+            raise RuntimeError(f"{kind!r} before 'open'")
+        if kind == "subscribe":
+            await fanout.subscribe()
+            return {}
+        if kind == "warm":
+            fanout.raise_failure()
+            return {"warm": all(warm.is_set() for warm in fanout.warm)}
+        if kind == "round":
+            await fanout.arm(command["numbers"])
+            return {"cpu": time.process_time()}
+        if kind == "collect":
+            fanout._check()  # pyright: ignore[reportPrivateUsage]  # a process whose sockets all closed is done
+            complete = await fanout.collect(sorted(fanout.round))
+            reply = {"complete": complete, "received": fanout.received, "alive": fanout.alive,
+                     "last": {str(n): fanout.last[n] for n in fanout.round if n in fanout.last},
+                     "cpu": time.process_time(),
+                     "failure": None if fanout.failure is None else f"a subscriber failed: {fanout.failure}"}
+            fanout.round = set()
+            return reply
+        raise RuntimeError(f"unknown command {kind!r}")
+
+    while line := await reader.readline():
+        command = json.loads(line)
+        try:
+            reply = await handle(command)
+        except (Exception, SystemExit) as exc:  # SystemExit: `_open_all` out of file descriptors
+            reply = {"error": f"{type(exc).__name__}: {exc}"}
+        sys.stdout.write(json.dumps(reply) + "\n")
+        sys.stdout.flush()
+        if command["cmd"] == "stop":
+            break
+
+
 def in_flight_steps(maximum: int) -> list[int]:
     """1, 2, 4, ... up to and including `maximum`."""
     steps = [1]
@@ -736,12 +957,20 @@ class _Refused:
 
 async def _graphql_phase(
     url: str, subscribers: int, publishes: int, concurrency: int, selection: str, tokens: list[str], open_loop: bool,
-    max_in_flight: int, event: str = "created", refused_tokens: list[str] | None = None,
-) -> tuple[dict[str, Any], dict[str, Any] | None, dict[str, Any] | None]:
-    sockets, opened = await _open_all(_open, url, subscribers, concurrency, tokens)
-    fanout = _GraphQLFanout(sockets, _base(url), event, selection)
+    max_in_flight: int, event: str = "created", refused_tokens: list[str] | None = None, *,
+    client_processes: int = 1, burst: int | None = None, pid: int | None = None,
+) -> tuple[dict[str, Any], dict[str, Any] | None, dict[str, Any] | None, dict[str, Any] | None]:
+    if client_processes > 1:
+        workers, opened = await _open_workers(url, subscribers, client_processes, concurrency, tokens, event,
+                                              selection)
+        sockets: list[Any] = []
+        fanout: _GraphQLFanout = _ProcessFanout(workers, _base(url), event, selection)
+    else:
+        sockets, opened = await _open_all(_open, url, subscribers, concurrency, tokens)
+        fanout = _GraphQLFanout(sockets, _base(url), event, selection)
     refused = _Refused([])
     saturation: dict[str, Any] | None = None
+    bursting: dict[str, Any] | None = None
     try:
         if refused_tokens:
             refused.sockets = (await _open_all(_open, url, len(refused_tokens), concurrency, refused_tokens))[0]
@@ -782,6 +1011,8 @@ async def _graphql_phase(
                 intact = [step for step in steps if "closed_subscribers" not in step]
                 ceiling = max(intact, key=lambda step: step["delivered_per_s"]) if intact else None
                 saturation = {"ceiling": ceiling, "steps": steps, "stopped_by_closes": stopped}
+            if burst is not None:
+                bursting = await _burst(fanout, publishes, burst, pid)
         await asyncio.sleep(0.2)  # a refused socket's stray event would have come by now
         decided = dict((await stats(fanout.http))["closes"])  # the server's own closes so far, by code
     finally:
@@ -792,8 +1023,41 @@ async def _graphql_phase(
     refusal = None
     if refused_tokens:
         refusal = {"groups": len(set(refused_tokens)), "sockets": len(refused_sockets), "received": refused.received}
-    return ({"open_seconds": round(opened, 3), **closed, "busy_retries": fanout.retries,
-             "server_close_decisions": decided}, saturation, refusal)
+    return ({"open_seconds": round(opened, 3), "client_processes": client_processes, **closed,
+             "busy_retries": fanout.retries, "server_close_decisions": decided}, saturation, refusal, bursting)
+
+
+async def _burst(fanout: _GraphQLFanout, publishes: int, in_flight: int, pid: int | None) -> dict[str, Any]:
+    """One round of `publishes` at `in_flight` (`--burst`), with what it cost each side: the subscribers the
+    server closed in it and its close decisions by code, and the CPU seconds of the server and of each client
+    process over the round, each also as a share of the round's wall time (1.0: one core all the time)."""
+    alive = fanout.alive
+    decided_before: dict[str, int] = dict((await stats(fanout.http))["closes"])
+    server_before = _usage(pid) if pid is not None else None
+    parent_before = time.process_time()
+    started = time.perf_counter()
+    step = await fanout.run_round(publishes, in_flight)
+    wall = max(time.perf_counter() - started, 1e-9)
+    parent_cpu = time.process_time() - parent_before
+    server_after = _usage(pid) if pid is not None else None
+    decided_after: dict[str, int] = dict((await stats(fanout.http))["closes"])
+    if isinstance(fanout, _ProcessFanout):
+        clients = [end - start for start, end in fanout.cpu]
+    else:  # one process: the receivers and the publisher share it
+        clients = [parent_cpu]
+    server_cpu = server_after[1] - server_before[1] if server_before is not None and server_after is not None else None
+    return {
+        **step,
+        "closed_subscribers": alive - fanout.alive,
+        "server_close_decisions": {code: count - decided_before.get(code, 0) for code, count in decided_after.items()
+                                   if count > decided_before.get(code, 0)},
+        "wall_s": round(wall, 3),
+        "server_cpu_s": None if server_cpu is None else round(server_cpu, 2),
+        "server_cpu_share": None if server_cpu is None else round(server_cpu / wall, 2),
+        "client_cpu_s": [round(cpu, 2) for cpu in clients],
+        "client_cpu_share": [round(cpu / wall, 2) for cpu in clients],
+        "publisher_cpu_s": round(parent_cpu, 2),
+    }
 
 
 async def _realtime_phase(url: str, subscribers: int, publishes: int, concurrency: int) -> dict[str, Any]:
@@ -859,17 +1123,20 @@ async def measure(
     max_in_flight: int = 64,
     event: str = "created",
     refused_tokens: list[str] | None = None,
+    client_processes: int = 1,
+    burst: int | None = None,
 ) -> dict[str, Any]:
     _closed[0] = 0
     async with _footprint(pid) as footprint:
-        graphql, saturation, refusal = await _graphql_phase(
+        graphql, saturation, refusal, bursting = await _graphql_phase(
             url, subscribers, publishes, open_concurrency, selection, tokens or [], open_loop, max_in_flight,
-            event, refused_tokens,
+            event, refused_tokens, client_processes=client_processes, burst=burst, pid=pid,
         )
         graphql_closed, _closed[0] = _closed[0], 0
         comparison = await _realtime_phase(url, subscribers, publishes, open_concurrency) if realtime else None
         realtime_closed = _closed[0]
-    return {"event": event, "graphql": graphql, "open_loop": saturation, "realtime": comparison, "refused": refusal,
+    return {"event": event, "graphql": graphql, "open_loop": saturation, "burst": bursting, "realtime": comparison,
+            "refused": refusal,
             "unexpected_closes": {"graphql": graphql_closed, "realtime": realtime_closed if realtime else None},
             "server": footprint["server"]}
 
@@ -1388,6 +1655,8 @@ def _median(runs: list[dict[str, Any]]) -> dict[str, Any]:
                 key: round(statistics.median(c[key] for c in ceilings), 1) for key in (*HEADLINE, "in_flight")
             }
         medians["open_loop_stopped_by_closes"] = [run["open_loop"].get("stopped_by_closes") for run in runs]
+    if all(run.get("burst") is not None for run in runs):
+        medians["burst"] = burst_summary([run["burst"] for run in runs])
     medians["unexpected_closes"] = {
         phase: sum(run["unexpected_closes"][phase] or 0 for run in runs) for phase in ("graphql", "realtime")
     }
@@ -1398,6 +1667,27 @@ def _median(runs: list[dict[str, Any]]) -> dict[str, Any]:
     )
     medians.update(_server_median(runs))
     return medians
+
+
+def burst_summary(bursts: list[dict[str, Any]]) -> dict[str, Any]:
+    """The bursts of the runs taken together: the in-flight count, the closes summed (and by code), and the
+    median of the latency and of each side's CPU share (for the clients, the busiest process of each run)."""
+    def med(values: Iterable[Any]) -> Any:
+        present = [value for value in values if value is not None]
+        return round(statistics.median(present), 2) if present else None
+
+    decisions: Counter[str] = Counter()
+    for burst in bursts:
+        decisions.update(burst["server_close_decisions"])
+    return {
+        "in_flight": bursts[0]["in_flight"],
+        "closed_subscribers_all": [burst["closed_subscribers"] for burst in bursts],
+        "server_close_decisions_total": dict(decisions),
+        "delivered_all": [burst["delivered"] for burst in bursts],
+        **{key: med(burst[key] for burst in bursts) for key in HEADLINE},
+        "server_cpu_share": med(burst["server_cpu_share"] for burst in bursts),
+        "busiest_client_cpu_share": med(max(burst["client_cpu_share"]) for burst in bursts),
+    }
 
 
 def _server_median(runs: list[dict[str, Any]]) -> dict[str, Any]:
@@ -1485,6 +1775,8 @@ def _rounds(run: dict[str, Any]) -> list[dict[str, Any]]:
     rounds = [run["graphql"]]
     if run["open_loop"] is not None:
         rounds += run["open_loop"]["steps"]
+    if run.get("burst") is not None:
+        rounds.append(run["burst"])
     if run["realtime"] is not None:
         rounds.append(run["realtime"])
     return rounds
@@ -1496,6 +1788,7 @@ def _load() -> list[float] | None:
 
 def check_options(
     *, event: str, refused_groups: int, url: str | None, callers: int, open_loop: bool, slow: int | None = None,
+    client_processes: int = 1, burst: int | None = None, subscribers: int | None = None, mode: str = "fanout",
 ) -> None:
     """SystemExit for options that do not go together."""
     if slow is not None:
@@ -1514,6 +1807,23 @@ def check_options(
         raise SystemExit("--refused-groups needs the local server (it creates the refused users): drop --url")
     if open_loop and event == "deleted":
         raise SystemExit("--open-loop does not go with --event deleted (its subscriptions are made per batch)")
+    if client_processes < 1:
+        raise SystemExit("--client-processes must be at least 1")
+    if client_processes > 1:
+        if mode != "fanout":
+            raise SystemExit("--client-processes goes with the fan-out only (not --busy, --slow-consumers or --soak)")
+        if event == "deleted":
+            raise SystemExit("--client-processes does not go with --event deleted (its subscriptions are made per "
+                             "batch, from this process)")
+        if subscribers is not None and client_processes > subscribers:
+            raise SystemExit("more client processes than subscribers: lower --client-processes")
+    if burst is not None:
+        if mode != "fanout":
+            raise SystemExit("--burst goes with the fan-out only (not --busy, --slow-consumers or --soak)")
+        if burst < 1:
+            raise SystemExit("--burst needs at least 1 in flight")
+        if event == "deleted":
+            raise SystemExit("--burst does not go with --event deleted (its subscriptions are made per batch)")
 
 
 def _mode(args: argparse.Namespace) -> str:
@@ -1536,13 +1846,15 @@ async def _run_once(args: argparse.Namespace, mode: str, server: Server) -> dict
     return await measure(server.url, args.subscribers, args.publishes, args.open_concurrency, not args.no_realtime,
                          server.pid, tokens=server.tokens, selection=args.selection, open_loop=args.open_loop,
                          max_in_flight=args.max_in_flight, event=args.event,
-                         refused_tokens=server.refused_tokens or None)
+                         refused_tokens=server.refused_tokens or None, client_processes=args.client_processes,
+                         burst=args.burst)
 
 
 async def _main(args: argparse.Namespace) -> dict[str, Any]:
-    check_options(event=args.event, refused_groups=args.refused_groups, url=args.url, callers=args.callers,
-                  open_loop=args.open_loop, slow=args.slow_consumers)
     mode = _mode(args)
+    check_options(event=args.event, refused_groups=args.refused_groups, url=args.url, callers=args.callers,
+                  open_loop=args.open_loop, slow=args.slow_consumers, client_processes=args.client_processes,
+                  burst=args.burst, subscribers=args.subscribers, mode=mode)
     send_queue = args.send_queue
     load_before = _load()
     runs: list[dict[str, Any]] = []
@@ -1570,6 +1882,7 @@ async def _main(args: argparse.Namespace) -> dict[str, Any]:
         arguments |= {"event": args.event, "publishes": args.publishes, "selection": args.selection,
                       "refused_groups": args.refused_groups, "open_loop": args.open_loop,
                       "max_in_flight": args.max_in_flight if args.open_loop else None,
+                      "burst": args.burst, "client_processes": args.client_processes,
                       "realtime": not args.no_realtime}
     elif mode == "busy":
         arguments |= {"cycles": args.busy, "selection": "relation"}
@@ -1613,6 +1926,11 @@ def _summary_line(args: argparse.Namespace, mode: str, summary: dict[str, Any]) 
         ceiling = summary["open_loop_ceiling"]
         line += (f"; open-loop ceiling: {ceiling['delivered_per_s']} events/s at {ceiling['in_flight']} in flight "
                  f"(e2e p50 {ceiling['e2e_p50_ms']} ms, p99 {ceiling['e2e_p99_ms']} ms)")
+    if "burst" in summary:
+        burst = summary["burst"]
+        line += (f"; burst at {burst['in_flight']} in flight: closed {burst['closed_subscribers_all']} "
+                 f"(server: {burst['server_close_decisions_total']}), e2e p50 {burst['e2e_p50_ms']} ms, CPU share "
+                 f"server {burst['server_cpu_share']}, busiest client process {burst['busiest_client_cpu_share']}")
     if "realtime" in summary:
         line += (f"; realtime (not like-for-like): {summary['realtime']['delivered_per_s']} msg/s "
                  f"(e2e p50 {summary['realtime']['e2e_p50_ms']} ms, p99 {summary['realtime']['e2e_p99_ms']} ms)")
@@ -1646,6 +1964,10 @@ def main() -> None:
     parser.add_argument("--open-loop", action="store_true",
                         help="after the closed loop, raise the publishes in flight until the delivered rate stops rising")
     parser.add_argument("--max-in-flight", type=int, default=64)
+    parser.add_argument("--burst", type=int, default=None, metavar="IN_FLIGHT",
+                        help="after the closed loop, one round of --publishes at IN_FLIGHT in flight, with each side's CPU")
+    parser.add_argument("--client-processes", type=int, default=1, metavar="N",
+                        help="spread the fan-out's subscribers over N client processes (this one publishes)")
     parser.add_argument("--no-realtime", action="store_true", help="skip the realtime door's phase")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--busy", type=int, default=0, metavar="CYCLES", help="the per-event busy bound, CYCLES times")

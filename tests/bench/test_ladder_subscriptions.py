@@ -1,11 +1,14 @@
 """bench/ladder/subscriptions.py: each mode of the rung runs end to end against a local server with tiny numbers
 (no realtime phase) and gives the counts it should; and its pure parts."""
 
+import asyncio
 import json
 import os
+import socket
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -27,6 +30,90 @@ async def test_the_rung_runs_and_loses_no_socket(selection: str, callers: int) -
     assert run["realtime"] is None
     assert [step["in_flight"] for step in run["open_loop"]["steps"]] == [1, 2]
     assert all(step["delivered"] == 25 and "incomplete" not in step for step in run["open_loop"]["steps"])
+
+
+async def test_the_fan_out_over_client_processes_reaches_every_subscriber() -> None:
+    # 7 sockets over 3 processes (3, 2, 2) and 2 callers: socket i keeps the token it has in one process.
+    async with subscriptions._server(2) as server:  # pyright: ignore[reportPrivateUsage]
+        run = await subscriptions.measure(server.url, 7, 5, 7, realtime=False, pid=server.pid, selection="relation",
+                                          tokens=server.tokens, open_loop=True, max_in_flight=2, client_processes=3,
+                                          burst=4)
+    assert run["unexpected_closes"]["graphql"] == 0
+    assert run["graphql"]["client_processes"] == 3
+    assert run["graphql"]["delivered"] == 35
+    assert run["graphql"]["server_close_decisions"] == {}
+    assert all(step["delivered"] == 35 and "incomplete" not in step for step in run["open_loop"]["steps"])
+    assert run["graphql"]["e2e_p50_ms"] > 0  # one clock: a worker's arrival is after the parent's send
+    burst = run["burst"]
+    assert burst["in_flight"] == 4 and burst["publishes"] == 5 and burst["delivered"] == 35
+    assert burst["closed_subscribers"] == 0 and "incomplete" not in burst
+    assert len(burst["client_cpu_s"]) == 3 and len(burst["client_cpu_share"]) == 3
+    assert all(cpu >= 0 for cpu in burst["client_cpu_s"])
+    assert burst["server_cpu_s"] is not None and burst["server_cpu_s"] >= 0
+
+
+@pytest.mark.parametrize("event", ["updated", "json"])
+async def test_each_event_reaches_every_subscriber_over_client_processes(event: str) -> None:
+    async with subscriptions._server(1, refused=2 if event == "updated" else 0) as server:  # pyright: ignore[reportPrivateUsage]
+        run = await subscriptions.measure(server.url, 4, 5, 4, realtime=False, pid=server.pid, event=event,
+                                          refused_tokens=server.refused_tokens or None, client_processes=2)
+    assert run["unexpected_closes"]["graphql"] == 0
+    assert run["graphql"]["delivered"] == 20
+    assert run["burst"] is None
+    if event == "updated":
+        assert run["refused"] == {"groups": 2, "sockets": 2, "received": 0}
+
+
+async def test_a_burst_in_one_process_reports_its_cpu() -> None:
+    async with subscriptions._server(1) as server:  # pyright: ignore[reportPrivateUsage]
+        run = await subscriptions.measure(server.url, 3, 4, 3, realtime=False, pid=server.pid, burst=2)
+    assert run["graphql"]["client_processes"] == 1
+    burst = run["burst"]
+    assert burst["in_flight"] == 2 and burst["delivered"] == 12 and burst["closed_subscribers"] == 0
+    assert burst["server_close_decisions"] == {}
+    assert len(burst["client_cpu_s"]) == 1 and burst["client_cpu_share"][0] >= 0
+    assert burst["server_cpu_share"] is not None
+
+
+async def test_a_client_process_that_cannot_connect_fails_the_run() -> None:
+    with socket.socket() as probe:  # a port nothing listens on
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    with pytest.raises(RuntimeError, match="client process"):
+        await asyncio.wait_for(subscriptions.measure(f"ws://127.0.0.1:{port}/graphql", 2, 1, 2, realtime=False,
+                                                     client_processes=2), 60)
+
+
+def test_split_deals_the_sockets_round_robin() -> None:
+    assert subscriptions.split(7, 3) == [[0, 3, 6], [1, 4], [2, 5]]
+    assert subscriptions.split(2, 2) == [[0], [1]]
+    assert subscriptions.split(5, 1) == [[0, 1, 2, 3, 4]]
+
+
+def test_a_clock_agrees_when_it_reads_between_the_parents_two_reads() -> None:
+    assert subscriptions.clock_agrees(1.0, 1.5, 2.0)
+    assert not subscriptions.clock_agrees(1.0, 0.5, 2.0)
+    assert not subscriptions.clock_agrees(1.0, 2.5, 2.0)
+
+
+@pytest.mark.parametrize(("options", "message"), [
+    ({"client_processes": 0}, "at least 1"),
+    ({"client_processes": 4, "subscribers": 3}, "more client processes"),
+    ({"client_processes": 2, "event": "deleted"}, "deleted"),
+    ({"client_processes": 2, "mode": "busy"}, "fan-out"),
+    ({"client_processes": 2, "mode": "soak"}, "fan-out"),
+    ({"client_processes": 2, "mode": "slow", "slow": 2}, "fan-out"),
+    ({"burst": 0}, "--burst"),
+    ({"burst": 4, "event": "deleted"}, "--burst"),
+    ({"burst": 4, "mode": "soak"}, "fan-out"),
+])
+def test_client_processes_and_burst_go_with_the_fan_out_only(options: dict[str, Any], message: str) -> None:
+    arguments: dict[str, Any] = {"event": "created", "refused_groups": 0, "url": None, "callers": 1,
+                                 "open_loop": False, "subscribers": 200, **options}
+    with pytest.raises(SystemExit, match=message):
+        subscriptions.check_options(**arguments)
+    subscriptions.check_options(event="created", refused_groups=0, url=None, callers=1, open_loop=False,
+                                client_processes=8, subscribers=200, burst=16)
 
 
 @pytest.mark.parametrize("event", ["updated", "deleted", "json"])

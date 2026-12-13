@@ -47,6 +47,8 @@ after it, and the median of each measure. With `--out` and `--label` the report 
   (`client_unread_max_bytes`, read every 50 ms with FIONREAD, beside `client_receive_buffer_bytes`): the
   server's writes stall, and its send queue fills to a 1013, only once a socket's receive buffer is full, so a
   socket near its buffer was not read fast enough, and closes while every socket stays near 0 are the server's.
+  A client process runs the stall and unread measures over every round (it cannot tell the burst from the
+  others), about 1% more work in its loop; this process runs them over the burst only.
 - **Client processes** (`--client-processes N`, the fan-out only, not with `deleted`). The fan-out's sockets are
   dealt round-robin to N processes (`python -c`, commands and answers as JSON lines on their stdin and
   stdout; socket i signs in as it would in one process); this process publishes, keeps the refused sockets
@@ -718,7 +720,8 @@ UNREAD_EVERY: Final = 0.05
 
 
 def unread(sock: Any) -> int:
-    """The bytes waiting in the kernel for `sock` (a socket, or anything with `fileno()`) to read: FIONREAD."""
+    """The bytes waiting in the kernel for `sock` (a socket, or anything with `fileno()`) to read: FIONREAD
+    (POSIX only, as the bench is)."""
     import fcntl
     import struct
     import termios

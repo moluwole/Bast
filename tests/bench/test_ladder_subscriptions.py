@@ -217,6 +217,40 @@ async def test_a_client_process_that_does_not_answer_times_out_and_is_killed() -
     assert process.returncode is not None
 
 
+async def test_a_client_process_left_with_a_question_unanswered_is_asked_nothing_more() -> None:
+    process = await asyncio.create_subprocess_exec(
+        sys.executable, "-c", "import time; time.sleep(120)", stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE)
+    worker = subscriptions._Worker(0, process, 1)  # pyright: ignore[reportPrivateUsage]
+    with pytest.raises(RuntimeError, match="did not answer"):
+        await worker.ask("clock", timeout=0.2)
+    assert worker.broken  # its answer may still come: the next would be read as another's
+    with pytest.raises(RuntimeError, match="left an earlier question unanswered"):
+        await worker.ask("clock", timeout=0.2)
+    await worker.end(stop_timeout=5, exit_timeout=0.5)  # not asked to stop: ended at once
+    assert worker.closed is None and process.returncode is not None
+
+
+async def test_the_first_failing_client_process_cancels_the_others_questions() -> None:
+    hanging = asyncio.Event()
+
+    async def fail() -> dict[str, Any]:
+        await asyncio.sleep(0.05)
+        raise RuntimeError("client process 0 failed on 'round'")
+
+    async def hang() -> dict[str, Any]:
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            hanging.set()
+            raise
+        return {}
+
+    with pytest.raises(RuntimeError, match="client process 0"):
+        await asyncio.wait_for(subscriptions._ask_all([fail(), hang()]), 10)  # pyright: ignore[reportPrivateUsage]
+    assert hanging.is_set()
+
+
 def test_the_bursts_of_the_runs_sum_their_closes_and_take_the_medians() -> None:
     def burst(closed: int, decided: dict[str, int], p50: float, server: float | None, clients: list[float],
               lags: list[float]) -> dict[str, Any]:
@@ -242,13 +276,13 @@ async def test_the_loop_lag_is_the_longest_stall_of_this_process() -> None:
     lag = subscriptions.LoopLag()
     lag.start()
     await asyncio.sleep(0.05)
-    time.sleep(0.3)  # the loop stalled 300 ms
+    time.sleep(0.6)  # the loop stalled 600 ms
     await asyncio.sleep(0.05)
     stalled = lag.stop()
-    assert 250 <= stalled <= 2000
+    assert stalled >= 550
     lag.start()
-    await asyncio.sleep(0.1)
-    assert lag.stop() < stalled  # `start` begins again from nothing
+    assert lag.worst == 0.0  # `start` begins again from nothing
+    lag.stop()
 
 
 async def test_unread_counts_the_bytes_waiting_in_the_kernel_for_a_socket() -> None:
@@ -271,7 +305,9 @@ async def test_the_unread_sampler_outlives_its_sockets_closing() -> None:
     sampler = subscriptions.UnreadSampler([connection])
     sampler.start()
     right.sendall(b"x" * 500)
-    await asyncio.sleep(0.2)
+    deadline = time.monotonic() + 10
+    while sampler.worst < 500 and time.monotonic() < deadline:
+        await asyncio.sleep(0.02)
     left.close()  # as the server closing it would leave it
     right.close()
     await asyncio.sleep(0.1)

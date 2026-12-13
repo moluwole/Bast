@@ -430,7 +430,7 @@ for it:
 | `this needs the 'database' feature` | `ctx.session` read in an app without `database` | turn the feature on |
 | `SQL Server database <name> has READ_COMMITTED_SNAPSHOT off; Bast requires it on ...` | SQL Server without RCSI | run the `ALTER DATABASE` statement it prints, when the database is quiet |
 | `SQL Server's TLS certificate could not be verified ...` | ODBC Driver 18 does not trust the server's certificate | give the server a trusted certificate; for a local container only, `TrustServerCertificate=yes` |
-| REST 503 `busy`, GraphQL code `busy`: "The database is busy; try again in a moment" | a lock wait timed out | retry; find the transaction that holds the lock |
+| REST 503 `busy`, GraphQL code `busy`: "The database is busy; try again in a moment" | a lock wait timed out, or the database stopped a statement at its time limit (its own `statement_timeout`, or the bound GraphQL subscription delivery sets) | retry; find the transaction that holds the lock, or the slow query |
 | `InvalidInput`: "This Customer conflicts with existing data or is missing a required value" | a unique, foreign-key or not-null constraint failed on save | send a value that satisfies the constraint |
 
 ## Settings

@@ -74,7 +74,7 @@ configures them all, and you can set one subtree (`bast.jobs`) on its own.
 | Logger | What it records |
 |---|---|
 | `bast` | Start-up warnings: no `config/app.py` found (so every feature is off), or `DATABASE_URL` set with the `database` feature off. Also a shutdown callback that failed. |
-| `bast.rest` | A server error (5xx) from a REST request, with its traceback, and a request answered 503 because the database was busy (a lock wait timed out). |
+| `bast.rest` | A server error (5xx) from a REST request, with its traceback, and a request answered 503 because the database was busy (a lock wait or a statement timed out). |
 | `bast.graphql` | An unhandled error in a GraphQL operation or field, with its traceback. |
 | `bast.pipeline` | An audit entry that could not be written, and a follow-up of a failed action that failed. |
 | `bast.events` | An event handler that raised. |

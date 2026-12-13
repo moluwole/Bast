@@ -706,7 +706,7 @@ class Connection(BaseConnection):
         message; Busy is answered as it is and logged without a traceback; `retry_after` is in the details."""
         if isinstance(exc, Busy):
             if not isinstance(exc, RateLimitUnavailable | CheckTimedOut):  # those are logged where they happen
-                logger.warning("Action %s: the database was busy (lock wait timed out)", action)
+                logger.warning("Action %s: the database was busy (a lock wait or a statement timed out)", action)
             self.send(error(id, exc.code, exc.message, {"retry_after": exc.retry_after}))
             return
         if exc.status >= 500:

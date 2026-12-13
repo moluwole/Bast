@@ -14,11 +14,12 @@ with `board`, the relation load.
   the GraphQL subscriptions of those connections (and how many have passed their subscribe check), its asyncio
   tasks and open file descriptors, the connections it decided to close by close code (1013: too slow; 4408: idle), and its send queue
   and idle timeout. The close count wraps `BaseConnection.close_soon` (bench only): a connection decides once,
-  so it is counted once (server shutdown's 1001s included; the rung compares counts before and after). It also
-  answers the receiver-group pushes the server reported missed (`missed_pushes`): a group whose re-read of a
-  published record failed or outlasted its bound misses that push, by design, and the server logs it; a filter
-  on the `bast.realtime` logger (bench only) counts the groups each such warning names as missed. The rung waits on it where it cannot tell from events (a refused socket receives
-  nothing) and samples it in the soak. It is a bench app: anyone may call it.
+  so it is counted once (server shutdown's 1001s included; the rung compares counts before and after). The rung
+  waits on it where it cannot tell from events (a refused socket receives nothing) and samples it in the soak.
+  It is a bench app: anyone may call it.
+- **Missed pushes.** A receiver group whose re-read of a published record fails or outlasts its bound misses
+  that push, by design, and the server logs it. A filter on the `bast.realtime` logger (bench only) counts the
+  groups each such warning names, and bench-stats answers the count as `missed_pushes`.
 
 With `auth`, subscribers can be signed-in users: the setup step creates `--callers` users, then `--refused` more,
 and prints an access token for each, so the rung can spread its sockets over that many distinct callers (receiver
@@ -149,7 +150,9 @@ _missed: list[int] = [0]
 """Receiver-group pushes this process reported missed (`_per_group`'s warning: `total - delivered` of them)."""
 
 MISSED_PUSH_MESSAGE: Final = "Realtime push on %s delivered to %d of %d receiver groups: the rest timed out or failed"
-"""The warning `bast.realtime.runtime._per_group` logs when a publication missed some of its receiver groups."""
+"""The warning `bast.realtime.runtime._per_group` logs when a publication missed some of its receiver groups. A
+copy, matched exactly: `test_the_bench_app_counts_the_pushes_the_server_reports_missed` drives the real
+`_per_group`, so it fails if the server's wording changes (and a starved run would then fail, not pass)."""
 
 
 class _MissedPushes(logging.Filter):

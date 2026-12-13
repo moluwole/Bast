@@ -5,6 +5,7 @@ import asyncio
 
 import pytest
 
+from bast.json_depth import too_deep_message
 from bast.realtime import PATH, CloseCode
 from bast.testing import TestClient
 from bast.testing.websocket import WebSocketClosed, WebSocketRejected
@@ -98,7 +99,7 @@ async def test_a_malformed_message_after_auth_is_answered_not_closed(client: Tes
         assert await ws.ping("p1") == {"type": "pong", "id": "p1"}
 
 
-TOO_DEEP = "The JSON is nested more deeply than allowed (64 levels)"
+TOO_DEEP = too_deep_message(64)
 
 
 @pytest.mark.parametrize("depth", [65, 300, 1025, 30_000])

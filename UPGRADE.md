@@ -31,6 +31,9 @@ later, also as a `500`. **If a client of yours sends deeper JSON** (a tree store
 the setting, up to 200. A GraphQL variable's value sits two levels below the body's root, so it has 62 of the
 64; a `/graphql` WebSocket variable sits three levels down.
 
+**A JSON body to `POST /graphql` must be UTF-8**, without a byte order mark: a body in UTF-16 or UTF-32, or
+starting with a UTF-8 BOM, is now `400` "Unable to parse request body as JSON", as it already was over REST.
+
 ### GraphQL documents have a shape bound, on HTTP and the WebSocket
 
 **Likelihood of impact: low.**

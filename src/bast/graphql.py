@@ -156,7 +156,6 @@ from bast._lazy import is_model_class, page_class
 from bast._naming import camel, snake_case
 from bast.actions import ActionSpec
 from bast.body_limit import allow_body
-from bast.json_depth import too_deep, too_deep_message
 from bast.doors import (
     audit_refused_caller,
     error_details,
@@ -168,6 +167,7 @@ from bast.doors import (
 )
 from bast.errors import BastError, Busy, ConfigurationError, InvalidInput, TooLarge
 from bast.hooks import Caller
+from bast.json_depth import too_deep, too_deep_message
 from bast.serialization import to_jsonable
 from bast.settings import Settings
 from bast.subscriptions import subscription
@@ -1062,8 +1062,14 @@ class GraphQLApp(GraphQL[_RequestContext, None]):
         """Strawberry's (the standard library's `json`), except that JSON nested past `REQUEST_MAX_JSON_DEPTH`
         is refused (400 `bad_request`) before it is decoded: `json` would recurse on it, and past some thousand
         levels raise `RecursionError` (a 500). Every JSON the HTTP door reads comes here: a JSON body, and a
-        multipart request's `operations` and `map`."""
+        multipart request's `operations` and `map`. Bytes are decoded as strict UTF-8 first (RFC 8259), and
+        measured as text: `json` would also take UTF-16 and UTF-32, whose bytes the depth scan does not read."""
         max_depth = self._settings.request_max_json_depth
+        if isinstance(data, bytes):
+            text = _utf8(data)
+            if text is None:  # refused outside the `except`, so the error has no __context__ (the body)
+                raise StrawberryHTTPException(400, _NOT_JSON)
+            data = text
         if too_deep(data, max_depth):
             raise StrawberryHTTPException(400, too_deep_message(max_depth))
         return super().decode_json(data)
@@ -1150,6 +1156,17 @@ class GraphQLApp(GraphQL[_RequestContext, None]):
             if multipart:
                 await request.close()  # every file of the form: nothing spooled outlives the request
         await response(scope, receive, send)
+
+
+_NOT_JSON: Final = "Unable to parse request body as JSON"
+"""Strawberry's own answer to a body it cannot decode."""
+
+
+def _utf8(data: bytes) -> str | None:
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
 
 
 # --- building the schema --------------------------------------------------------------------------

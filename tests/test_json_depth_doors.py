@@ -82,6 +82,19 @@ async def test_graphql_refuses_any_part_of_the_body_nested_past_the_cap(app: Bas
     assert (sent.status, sent.json()["error"]["message"]) == (400, TOO_DEEP)
 
 
+@pytest.mark.parametrize("encoding", ["utf-16", "utf-16-le", "utf-32-le"])
+async def test_graphql_refuses_a_body_not_in_utf8(app: Bast, no_errors: None, encoding: str) -> None:
+    """The standard library's `json` would decode these, and a byte of a character could hide a quote from the
+    depth scan (U+2241 is `41 22` in UTF-16-LE): the body is decoded as strict UTF-8 first."""
+    deep = "[" * 100_000 + '"\u2241"' + "]" * 100_000
+    text = '{"query": "{ __typename }", "extensions": {"a": "\u2241", "b": ' + deep + "}}"
+    sent = await drive(app, "/graphql", [text.encode(encoding)], headers=JSON)
+    assert (sent.status, sent.json()) == (
+        400,
+        {"error": {"code": "bad_request", "message": "Unable to parse request body as JSON", "details": None}},
+    )
+
+
 async def test_graphql_serves_variables_at_the_cap(app: Bast, no_errors: None) -> None:
     # The body is `{"variables": {"t": …}}`: the variable's value sits two levels below the root.
     sent = await drive(app, "/graphql", [graphql(tree(62))], headers=JSON)

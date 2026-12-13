@@ -12,18 +12,27 @@ Depth counts from the text's root: `[]` and `{}` are depth 1, and a GraphQL vari
 levels below the body's root (`{"variables": {"v": …}}`).
 
 The check costs two `count` calls on an ordinary body: a text with no more brackets than the cap
-cannot nest past it. Only one with more is measured, with C-level scans (no Python loop per byte):
-its strings are cut out, the brackets left are kept, and the deepest point of their running sum is
-taken. An unterminated string counts its brackets: such a text is not JSON, refused either way.
+cannot nest past it. Only one with more is measured, in time linear in its length and with C-level scans
+(no Python loop per byte): its strings are cut out (by splitting on `"` when the text has no backslash, so
+no string can hold an escaped quote; else by a regular expression that cannot fail once a string starts,
+and so never retries), the brackets left are kept, and their running depth is followed until it first
+passes the cap. A text whose last string is unterminated is not JSON, and the door's decode refuses it
+whatever is counted after that quote.
+
+Bytes are measured as UTF-8, the only encoding these doors decode (RFC 8259): a door whose decoder would
+take another (the standard library's `json` detects UTF-16 and UTF-32 in bytes) decodes the bytes as
+strict UTF-8 first and measures the `str`.
 """
 
 import re
-from itertools import accumulate, count
-from operator import sub
+from itertools import accumulate, count, repeat
+from operator import ge, sub
 from typing import Final
 
-_STRING: Final = re.compile(rb'"[^"\\]*(?:\\.[^"\\]*)*"', re.DOTALL)
-"""A JSON string, escapes and all (the unrolled form: no backtracking per character)."""
+_STRING: Final = re.compile(rb'"(?:[^"\\]++|\\.)*+(?:"|\\?\Z)', re.DOTALL)
+"""A JSON string, escapes and all, or an unterminated one to the end of the text. Possessive, and it always
+matches from a quote, so `sub` scans the text once: a pattern that could fail would be retried from every
+later quote (quadratic, on a string of escaped quotes left unterminated)."""
 
 _NOT_BRACKET: Final = bytes(b for b in range(256) if b not in b"[]{}")
 _WEIGHT: Final = bytes.maketrans(b"[{]}", b"\x02\x02\x00\x00")
@@ -44,5 +53,6 @@ def too_deep(data: bytes | str, max_depth: int) -> bool:
         data = data.encode("utf-8", "surrogatepass")
     elif data.count(b"[") + data.count(b"{") <= max_depth:
         return False
-    brackets = _STRING.sub(b"", data).translate(_WEIGHT, _NOT_BRACKET)
-    return max(map(sub, accumulate(brackets), count(1)), default=0) > max_depth
+    outside = b"".join(data.split(b'"')[::2]) if b"\\" not in data else _STRING.sub(b"", data)
+    depths = map(sub, accumulate(outside.translate(_WEIGHT, _NOT_BRACKET)), count(1))
+    return any(map(ge, depths, repeat(max_depth + 1)))

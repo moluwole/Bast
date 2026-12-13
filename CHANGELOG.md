@@ -20,6 +20,10 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   messages, and `/mcp` (`-32700`). A GraphQL body or `variables` nested about 100,000 levels deep, inside
   `REQUEST_MAX_BYTES`, was a `500 internal_error` with a traceback (Python's `json` raised `RecursionError`),
   and anyone could send it; a REST input nested 255 to 1024 levels deep was decoded, then failed as a `500`.
+  A JSON body to `POST /graphql` must now be UTF-8 (`400` otherwise, as for any body Strawberry cannot parse):
+  Python's `json` also took UTF-16 and UTF-32. A pagination cursor (`after`) nested deeply, or not UTF-8, is an
+  invalid cursor (`422`) instead of a `500`. A text with more brackets than the cap (a list of a hundred
+  objects, say) is scanned once before it is decoded, in time linear in its size.
 
 - A GraphQL document's shape is bounded before it is validated, on `POST /graphql` and on a WebSocket
   `subscribe`: at most `GRAPHQL_MAX_TOKENS` tokens (1000; parsing stops at the first one over), at most

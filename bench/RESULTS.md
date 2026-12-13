@@ -408,7 +408,7 @@ connection's queue 0 or 1, and nothing held after the last close beyond the slac
 error, unexpected close, failed or 503 publish or server-decided close, 99.6% of the expected deliveries, none later
 than 120 s. What failed is delivery latency and queue depth: in 15 episodes (18.5 of the 65 minutes with a p50 over 200 ms) the server's
 delivery inbox backed up, to 806 publications and 62 s of latency at worst, and drained again, to a calm p50 of 14 ms
-and p99 of 63 ms. The episodes follow the machine's load (24.3 on average in them against 14.9 outside; 6 of the 148
+and p99 of 58 ms. The episodes follow the machine's load (24.3 on average in them against 14.9 outside; 6 of the 148
 samples under 15 stalled), and while the inbox grew the server got 0.33 cores against 0.43 steady: the server's own CPU was low while work waited. That is consistent
 with machine contention (CPU, and possibly memory or disk, which the run did not separate). Calm intervals show no
 creep (post hoc), but the frozen latency criteria need a run on a quiet machine.

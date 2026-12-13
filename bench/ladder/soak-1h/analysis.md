@@ -43,10 +43,10 @@ The verdict is `fail`, not `inconclusive`. A queue-depth rise is not a latency f
 **The rises come from 15 stall episodes, 18.5 of the 65 minutes.** A stall here is a 10-second sample whose p50 delivery latency is over 200 ms; an episode is a run of consecutive stalled samples. (Counting a non-empty inbox as stalled too gives 20 episodes and 22 minutes.)
 - In each, the server's delivery inbox (publications waiting to be fanned out) backs up and every subscriber's delivery waits behind it. p50 and p99 move together, which is a queue, not a tail.
 - The two large episodes reached 806 publications and 62 s of latency (minutes 12 to 18), and 688 publications and 37 s (minutes 52 to 56).
-- Every episode drained back to an empty inbox and to around 14 ms p50 and 63 ms p99, the medians of the calm intervals.
+- Every episode drained back to an empty inbox and to around 14 ms p50 and 58 ms p99, the medians of the calm intervals.
 - The last episode was still building when the run ended (254 publications at minute 65). That end-of-run stall is what tips the queue-depth fit.
 
-**The stalls follow the machine's load, not the server's work.**
+**The stalls appear to follow the machine's load.**
 - The load average (1 minute, 10 CPUs) was 8.5 when the run started and 23.4 when it ended. It averaged 24.3 during the stalls and 14.9 outside them, and it peaked at 42.
 - The share of stalled samples rises with the load: 0 of 53 under 10, 6 of 95 from 10 to 15, 15 of 74 from 15 to 20, 40 of 60 from 20 to 25 and 37 of 49 from 25 to 30 (post-warm-up samples).
 - While the inbox was growing, the server got 0.33 cores on average. Its steady state is about 0.43 cores. With work waiting, a server that had the CPU would use more, not less. Low CPU with work waiting fits a process that is runnable but not scheduled; it fits a process blocked on I/O or page faults equally well (each tick re-reads the database through aiosqlite's thread hop). The run recorded no run-queue, disk or memory-pressure data, so these cannot be told apart.

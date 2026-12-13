@@ -5,10 +5,15 @@ person in with **OAuth**. With the `oauth` feature on, your app is its own OAuth
 its [MCP door](mcp.md): the client sends the person's browser to your app, the person approves it, and the
 client gets tokens that act **as that person**, in the organization they chose, through `/mcp` only.
 
-Bast is headless, so **it serves no page and sets no cookie**. The sign-in and consent pages are your own
+The `oauth` feature **serves no page and sets no cookie**. The sign-in and consent pages are your own
 front end's, in whatever stack you use. Bast gives that front end ordinary actions to call (read the
 request, approve, deny, list, disconnect) and redirects the browser to it. This page says what the page must
 do and shows a minimal one in plain HTML and `fetch`.
+
+A consent page built with the [`views`](views.md) feature is not supported yet: the consent actions need
+the person's Bast access token, which a page's cookie sign-in does not give, and a page cannot redirect to
+the client's `redirect_to`, which is on another site. Serve the consent page from a front end that signs in
+with Bast's access token.
 
 A connection has the person's full rights, with no read-only mode and no per-tool permissions, exactly like a
 [personal MCP token](mcp-tokens.md). [AI safety](../ai-safety.md) applies to it as it does to any credential.
@@ -167,7 +172,7 @@ sign-in failed: the person sees it on your page, and the client sees no answer.
 
 ### The consent actions
 
-They are ordinary actions: REST and GraphQL, **never tools**. Each takes `request`, the key from the page's
+They are ordinary actions: REST, GraphQL and the [`/realtime`](realtime.md) door, **never tools**. Each takes `request`, the key from the page's
 query. Only a **person signed in with Bast's own access token** may call them: an API key, an OAuth or personal
 token and an anonymous caller are refused. Send `Authorization: Bearer <access token>`; no organization header
 is needed.
@@ -319,7 +324,7 @@ the app.
 
 ## Listing and disconnecting
 
-A person sees and ends their own connections with two more ordinary actions (REST and GraphQL, never tools),
+A person sees and ends their own connections with two more ordinary actions (REST, GraphQL and `/realtime`, never tools),
 under the same rule: a person signed in with Bast's own access token. With `organizations` they act in the
 organization named by the organization header and see that organization's connections.
 
@@ -351,7 +356,7 @@ With `oauth` on, the connected client acts as the person who approved it:
 - **In the organization they chose** (with `organizations`), with that membership's role as it is **on each
   call**: a changed role applies at once. Without `organizations`, in no organization, with the person's
   app-wide roles.
-- **Through `/mcp` only.** REST and GraphQL refuse an OAuth token (`401 unauthenticated`).
+- **Through `/mcp` only.** REST, GraphQL and both WebSocket doors refuse an OAuth token (`unauthenticated`).
 - With every policy, validation and audit rule that applies to the person. A header naming another
   organization is `forbidden` ("This token belongs to another organization"), as for a personal token.
 
@@ -452,6 +457,9 @@ how desktop clients work; your consent page warns about it.
   authorize and token endpoints, whose actions run internally. A proxy, or unscoped request middleware, is
   the place for these limits.
 - Keep `/.well-known/*` and `/oauth/*` reachable on the public host, and use TLS everywhere.
+- A client that runs in a browser reads the metadata documents and the token endpoint's answers only if its
+  origin is in `CORS_ALLOWED_ORIGINS` ([CORS](../how-to/cors.md)). Clients that run on a server, such as
+  ChatGPT and Claude, need no CORS.
 - A person who is not signed in to your app is sent to your own sign-in by your consent page, as in the example.
 
 ## Common errors

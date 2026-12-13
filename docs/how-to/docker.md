@@ -197,6 +197,25 @@ services:
       CACHE_STORE: main
 ```
 
+## OAuth in the stack
+
+With the `oauth` feature, every service refuses to start without `OAUTH_CONSENT_URL`, `migrate` included,
+and `compose.yaml` does not set it. Set it, and the public https `APP_URL` if you need one, for each service
+that shares the `x-app` block:
+
+```yaml
+# compose.override.yaml
+services:
+  app:
+    environment:
+      OAUTH_CONSENT_URL: http://localhost:3000/connect
+  migrate:
+    environment:
+      OAUTH_CONSENT_URL: http://localhost:3000/connect
+```
+
+Add `worker` and `scheduler` the same way when the stack runs them.
+
 ## S3 in the stack
 
 With the `storage` feature, the stack runs an S3 server so uploads and links work on your machine. Two

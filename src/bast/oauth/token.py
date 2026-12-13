@@ -41,7 +41,7 @@ from starlette.routing import BaseRoute, Route
 from bast._context import Context, context, system
 from bast.actions import Action, spec_for
 from bast.auth.tokens import hash_token
-from bast.errors import BastError, InvalidInput
+from bast.errors import BastError, InvalidInput, TooLarge
 from bast.hooks import get_hooks
 from bast.oauth import ACCESS_TOKEN_TTL, REFRESH_TOKEN_TTL, TOKEN_PATH, resource
 from bast.oauth.accounts import connection_account
@@ -270,15 +270,18 @@ class _BadForm(Exception):
 
 async def _form(request: Request) -> dict[str, str]:
     """The form's fields, without empty ones (RFC 6749 3.1: a parameter without a value is omitted).
-    `_BadForm` for another content type, a body over MAX_BODY, bytes that are not UTF-8, or a repeated field."""
+    `_BadForm` for another content type, a body over MAX_BODY (or over REQUEST_MAX_BYTES), bytes that are not UTF-8, or a repeated field."""
     content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
     if content_type != _FORM:
         raise _BadForm
     body = b""
-    async for chunk in request.stream():
-        body += chunk
-        if len(body) > MAX_BODY:
-            raise _BadForm
+    try:
+        async for chunk in request.stream():
+            body += chunk
+            if len(body) > MAX_BODY:
+                raise _BadForm
+    except TooLarge:  # the app-wide REQUEST_MAX_BYTES, when it is below MAX_BODY: still an OAuth error
+        raise _BadForm from None
     try:
         pairs = parse_qsl(body.decode("utf-8"), keep_blank_values=True, encoding="utf-8", errors="strict")
     except (UnicodeDecodeError, ValueError):

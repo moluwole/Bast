@@ -525,3 +525,11 @@ async def test_without_organizations(plain: httpx.AsyncClient) -> None:
         user.is_active = False
         await user.save()
     _assert_error(await _refresh(plain, rotated.json()["refresh_token"]), "invalid_grant")
+
+
+async def test_a_body_over_the_app_cap_is_an_oauth_error(tmp_path: Path, fresh_process: None) -> None:
+    # REQUEST_MAX_BYTES below the endpoint's own MAX_BODY: the app-wide cap refuses first, still in OAuth's shape.
+    settings = oauth_app(tmp_path).settings.model_copy(update={"request_max_bytes": 1024})
+    async for ready in built(Bast(features=FEATURES, settings=settings)):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=ready), base_url=APP_URL) as http:
+            _assert_error(await _post(http, {"grant_type": "refresh_token", "refresh_token": "x" * 2048}), "invalid_request")

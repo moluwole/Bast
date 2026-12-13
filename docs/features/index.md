@@ -188,8 +188,8 @@ people can give their AI clients [personal MCP tokens](mcp-tokens.md). [Read the
 ## `oauth`
 
 Sign-in for MCP clients that cannot send a header, such as ChatGPT and Claude workspaces: the app is its own
-OAuth authorization server for `/mcp`, and your own front end renders the consent page. Bast serves no HTML
-and sets no cookie. It needs `auth` and `mcp`, `Bast[oauth]`, a public https `APP_URL` and an
+OAuth authorization server for `/mcp`, and your own front end renders the consent page. The feature serves no
+page and sets no cookie. It needs `auth` and `mcp`, `Bast[oauth]`, a public https `APP_URL` and an
 `OAUTH_CONSENT_URL`. [Read the full page](mcp-oauth.md).
 ## `realtime`
 

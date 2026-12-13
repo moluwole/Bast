@@ -561,7 +561,7 @@ Granian must run the ASGI lifespan, because the broker starts and stops with it.
 - **No automatic publishing on `/realtime`.** Saving a record does not push to its channel; you call
   `publish_record`. ([GraphQL subscriptions](graphql-subscriptions.md) are published by `save()` and `delete()`
   for the models that opt in.)
-- **No personal MCP tokens.** The door resolves callers as REST does (access tokens and API keys).
+- **No personal MCP tokens or OAuth tokens.** The door resolves callers as REST does (access tokens and API keys).
 
 ## Common errors
 

@@ -177,6 +177,7 @@ const response = await fetch("https://api.example.com/api/notes", {
 | GraphiQL, `GET /graphql` when it is on | Covered |
 | Storage links, under `/storage` | Covered. A browser upload to a local disk is a `PUT` to one of these, so it needs a preflight answer |
 | `GET /health` | Covered |
+| `/oauth/*` and `/.well-known/*`, with [`oauth`](../features/mcp-oauth.md) | Covered. A client that runs in a browser needs its origin here to read the metadata and the token answers |
 | The AI tool door, `/mcp` | Not covered. It keeps its own check and accepts only the origin of `APP_URL`; see [AI tool door](../features/mcp.md#security-considerations) |
 
 Links to an S3, Spaces or MinIO bucket point at the provider, not at Bast. The bucket needs its own CORS

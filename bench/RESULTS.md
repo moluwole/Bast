@@ -349,7 +349,7 @@ back to back at a load of 7 to 11:
   run before this one (at commit `27d74626`, stored in `22d0b311`; its sweep did not stop at a closing step) went to 16 in all three
   runs and lost 193, 200 and 200 there. So at the default send queue a burst of 16 publishes in flight to 200
   subscribers ends their subscriptions.
-- **Why the burst closes subscribers: the server's write path, not the client** (17tnw2bt8fm; `--burst 16`,
+- **Why the burst closes subscribers: the server, not the client** (17tnw2bt8fm; `--burst 16`,
   200 subscribers, 1 000 creates, default send queue of 256; commits `b92cf415` to `4b8e2213`). The machine
   was busy throughout (load 7 to 28: three stray test processes at a core each, the 1 h soak, other sessions'
   tests), so the evidence is the counts and the queue depths, not the rates. Every burst run stored under
@@ -372,17 +372,19 @@ back to back at a load of 7 to 11:
     events waiting to be executed.
   - **The frames were not waiting in TCP.** In the run that closed 174 (`_unread`), the fullest client socket
     had 328 bytes unread in the kernel (FIONREAD, every 50 ms) out of a 343,919-byte receive buffer. In the run
-    that closed 200 (`_tcp`, `netstat` sampled every 0.1 s from outside), no server socket had more than 574
+    that closed 200 (`_tcp`, `netstat` from outside about every 0.4 s: a 0.1 s pause plus the netstat run, not
+    an atomic snapshot), no server socket had more than 574
     bytes in its send buffer and no client socket more than 1,066 in its receive buffer: some 7 to 13 frames,
     against the 256 in each send queue. And a socket receives only about 82 KB in the whole burst (1 000
-    frames), a quarter of its receive buffer, so a client that read nothing could not have stalled the
+    frames), less than its receive buffer, so a client that read nothing could not have stalled the
     server's writes in it. The 256 frames were waiting in the server process, between the send queue and the
     socket.
   - **The client was not what fell behind.** The 2-process runs that closed had clients at 0.25 to 0.30 of a
-    core that stalled at most 3 ms; the 1-process run with the longest stall (162 ms) closed no one.
-  - **The server was as busy whether it closed or not** (about 1.3 cores in the runs that closed and in those
-    that did not; 0.4 to 1.4 overall with the load, from `ps`, Granian's threads included), so its CPU share
-    does not say why one run closes and another does not.
+    core that stalled at most 3 ms; the 1-process runs with the longest stalls (193 and 186 ms) closed no one.
+  - **The server was as busy whether it closed or not** (1.2 to 1.4 cores in every run that closed, and in the
+    runs at 4 and 8 processes at the same load that did not; 0.4 to 1.4 overall, low only when the load starved
+    it; from `ps`, Granian's threads included), so its CPU share does not say why one run closes and another
+    does not.
 
   Closes were likelier with 1 or 2 client processes (9 of 22 runs) than with 4 or 8 (0 of 10), and likelier
   at the lower loads, though they came at a load of 22 as well; why fewer client processes make them likelier,
@@ -390,7 +392,8 @@ back to back at a load of 7 to 11:
   clients were idle). A likely reading, not measured: creates are answered before they are delivered, so a
   burst leaves the server 1 to 2 s behind (the closing runs' p99), some 170 to 330 frames a socket at about
   166 creates a second, and the 256-frame send queue turns that backlog into a 1013 for nearly every subscriber
-  at once. With `REALTIME_SEND_QUEUE=4096` no socket closed in 4 runs
+  at once. That is not the whole story: in the slow, load-starved runs the backlog was longer still (p99 12 s)
+  and no socket closed, so there it waited before the send queues. With `REALTIME_SEND_QUEUE=4096` no socket closed in 4 runs
   (`..._client_processes_1_send_queue_4096`), which fits it. Filed with these numbers as Bug 17tnw2bt9pq: where
   the frames wait (the connection's writer, Granian's send) needs the server measured from inside. The bench
   keeps one client process by default: more hide the closes without explaining them.

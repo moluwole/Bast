@@ -756,3 +756,44 @@ async def test_a_subscribe_that_cannot_be_sent_leaves_no_socket(
     failed = opened[2]
     assert failed.aborted and not failed.sent
     assert run["crash"] is None
+
+
+# --- round 3 ------------------------------------------------------------------------------------------------------
+
+def test_without_the_server_cpu_a_latency_failure_is_never_excused() -> None:
+    run = _clean_run()
+    _latency_failure(run)
+    _rising_load(run)
+    for sample in run["samples"]:
+        sample["cpu_s"] = None
+    verdict = soak_monitor.verdict(run)
+    assert verdict["load_rose"] is False and verdict["outcome"] == "fail"
+
+
+@pytest.mark.parametrize(("more", "outcome"), [(0.15, "inconclusive"), (0.25, "fail")])
+def test_the_server_cpu_may_rise_by_a_fifth(more: float, outcome: str) -> None:
+    run = _clean_run()
+    _latency_failure(run)
+    _rising_load(run)
+    for sample in run["samples"]:
+        sample["cpu_s"] = sample["t"] * 0.4 + max(0.0, sample["t"] - 3300) * 0.4 * more
+    assert soak_monitor.verdict(run)["outcome"] == outcome
+
+
+@pytest.mark.parametrize(("flag", "named"), [(["--measured-at", "abc1234"], "abc1234"), ([], "def5678")])
+def test_render_names_the_measurement_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flag: list[str], named: str,
+) -> None:
+    import json
+    import sys
+
+    run = _clean_run()
+    run["meta"] = {"date": "2026-12-13T00:00:00+00:00", "commit": "def5678", "machine": "test",
+                   "server": "local Granian", "args": {"callers": 10}}
+    (tmp_path / "results.json").write_text(json.dumps(run))
+    monkeypatch.setattr(sys, "argv", ["soak_monitor", "--render", str(tmp_path), *flag])
+    soak_monitor.main()
+    page = (tmp_path / "report.html").read_text()
+    assert f"<code>{named}</code>" in page
+    assert soak_monitor._commit()  # pyright: ignore[reportPrivateUsage]
+    assert (tmp_path / "summary.md").exists() and len(list((tmp_path / "charts").glob("*.svg"))) == 7

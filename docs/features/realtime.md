@@ -429,6 +429,7 @@ to finish.
 | Limit | Setting (default) | What happens past it |
 |---|---|---|
 | Message size | `REALTIME_MAX_MESSAGE_BYTES` (65536) | closed `1009` |
+| JSON nesting (arrays and objects from the message's root) | `REQUEST_MAX_JSON_DEPTH` (64) | answered `error`, `bad_request`, as a message that is not JSON (before `auth`, closed `4400`) |
 | Connections per caller | `REALTIME_MAX_CONNECTIONS_PER_USER` (10) | the new connection is closed `4429` |
 | Subscriptions per connection | `REALTIME_MAX_SUBSCRIPTIONS` (100) | the `subscribe` is answered `bad_request` |
 | Silence | `REALTIME_IDLE_TIMEOUT` (60 s) | closed `4408`. Any message counts, a `ping` included |

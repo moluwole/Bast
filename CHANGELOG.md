@@ -14,6 +14,13 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Security
 
+- JSON nested past `REQUEST_MAX_JSON_DEPTH` (64 levels of arrays and objects; a new setting, 1 to 200) is
+  refused as malformed input before it is decoded, on every door: REST JSON bodies and multipart fields
+  (`422 validation_error`), GraphQL over HTTP (`400 bad_request`), `/realtime` and `/graphql` WebSocket
+  messages, and `/mcp` (`-32700`). A GraphQL body or `variables` nested about 100,000 levels deep, inside
+  `REQUEST_MAX_BYTES`, was a `500 internal_error` with a traceback (Python's `json` raised `RecursionError`),
+  and anyone could send it; a REST input nested 255 to 1024 levels deep was decoded, then failed as a `500`.
+
 - A GraphQL document's shape is bounded before it is validated, on `POST /graphql` and on a WebSocket
   `subscribe`: at most `GRAPHQL_MAX_TOKENS` tokens (1000; parsing stops at the first one over), at most
   `GRAPHQL_MAX_SELECTIONS` selections once its fragments are expanded (600), and at most `GRAPHQL_MAX_OVERLAPS`

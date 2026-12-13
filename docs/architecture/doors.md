@@ -149,6 +149,7 @@ a request, each taking one of the request's `GRAPHQL_MAX_CONNECTIONS` turns (see
 |---|---|---|---|
 | Selection depth | `GRAPHQL_MAX_DEPTH` | 10 | Refused before anything runs, `bad_request` |
 | Root fields (aliases and root fragments included) | `GRAPHQL_MAX_ROOT_FIELDS` | 20 | Refused before anything runs, `bad_request` |
+| JSON nesting of an HTTP body or a WebSocket message (arrays and objects from its root; `variables` included) | `REQUEST_MAX_JSON_DEPTH` | 64 | Refused before the JSON is decoded: `400 bad_request` over HTTP, closed `4400` on the WebSocket |
 | Document size of an HTTP request (the `query` string, UTF-8 bytes; variables not counted) | `GRAPHQL_MAX_DOCUMENT_BYTES` | 65536 | Refused before parsing, `bad_request` |
 | Tokens in a document (names, punctuation, values and comments; a string or a comment is one token, commas and whitespace are none) | `GRAPHQL_MAX_TOKENS` | 1000 | Parsing stops at the first token over: refused before validation, `bad_request` |
 | Selections once fragments are expanded (fields, fragment spreads, inline fragments) | `GRAPHQL_MAX_SELECTIONS` | 600 | Refused before validation, `bad_request` |

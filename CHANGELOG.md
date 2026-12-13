@@ -26,6 +26,11 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   crafted document of a few kilobytes (263 fragments spread into one selection) held it for a large part of a
   second. A real document past the defaults needs the setting raised.
 
+- A GraphQL document with a syntax error is parsed once, not twice, on `POST /graphql` and on a WebSocket
+  `subscribe`: Strawberry answered the error by parsing the document again and scanning it from its start to
+  place the error, so a 64 KiB document with its error at the end held the event loop about twice as long. The
+  error is unchanged: same message, same locations.
+
 - The GraphiQL page (`GRAPHQL_IDE`) no longer keeps its headers editor, where the bearer token or API key
   goes, in the browser's `localStorage`: header persistence is off, and the headers GraphiQL saves with each
   query in its history, favourites and tabs are dropped. The headers 2.0.0a1 saved are removed the next time

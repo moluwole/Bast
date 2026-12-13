@@ -83,7 +83,8 @@ def test_the_late_errors_are_at_the_caps() -> None:
         with pytest.raises(GraphQLSyntaxError) as raised:
             parse(query, max_tokens=MAX_TOKENS)
         assert "tokens" not in raised.value.message, name  # the error is the document's, not the token cap's
-        (position,) = raised.value.positions or ()
+        assert raised.value.positions is not None
+        (position,) = raised.value.positions
         assert position >= CAP - 2, (name, position)  # at the end
 
 
@@ -119,3 +120,24 @@ ERRORS: Final = [
 @pytest.mark.parametrize("query", ERRORS, ids=range(len(ERRORS)))
 async def test_a_syntax_error_is_answered_as_graphql_core_gives_it(http: httpx.AsyncClient, query: str) -> None:
     assert await error_of(http, query) == graphql_cores_error(query)
+
+
+def test_strawberry_parses_with_bast_s_parse_even_after_a_reimport() -> None:
+    """Strawberry's `_parse_operation_document` calls the `parse` of its module: Bast's `_parse`, which keeps
+    graphql-core's own (also when `bast._graphql_shape` is imported again) and gives it every other parse."""
+    import importlib
+    import inspect
+
+    import graphql.language.parser
+    import strawberry.schema.schema as strawberry_schema
+
+    import bast._graphql_shape as shape
+
+    assert "parse(" in inspect.getsource(strawberry_schema._parse_operation_document)  # pyright: ignore[reportPrivateUsage]
+    reloaded = importlib.reload(shape)
+    assert strawberry_schema.parse is reloaded._parse  # pyright: ignore[reportPrivateImportUsage, reportPrivateUsage]
+    assert reloaded._graphql_parse is graphql.language.parser.parse  # pyright: ignore[reportPrivateUsage]
+    document = strawberry_schema.parse("{ a }", max_tokens=MAX_TOKENS)  # pyright: ignore[reportPrivateImportUsage]
+    assert document == parse("{ a }")  # graphql-core's nodes compare by their fields
+    with pytest.raises(GraphQLSyntaxError, match="Syntax Error: Expected Name, found <EOF>."):
+        strawberry_schema.parse("{", max_tokens=MAX_TOKENS)  # pyright: ignore[reportPrivateImportUsage]

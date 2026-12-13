@@ -369,7 +369,9 @@ def test_benign_log_lines_are_not_problems() -> None:
 
 # --- the server's stats, in process -----------------------------------------------------------------------------
 
-async def test_soak_stats_answer_the_broker_and_the_queues(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_soak_stats_answer_the_broker_and_the_queues(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fresh_process: None
+) -> None:
     from bast.testing import TestClient
     from bast.testing.database import create_tables
     from bench.ladder import soak_app

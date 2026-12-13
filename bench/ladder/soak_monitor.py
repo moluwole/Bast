@@ -996,7 +996,10 @@ def write_outputs(run: dict[str, Any], directory: Path) -> None:
     (directory / "charts").mkdir(exist_ok=True)
     for chart in CHARTS:
         (directory / "charts" / f"{chart.id}.svg").write_text(chart_svg(run, chart, standalone=True) + "\n")
-    (directory / "summary.md").write_text(summary_markdown(run) + "\n")
+    summary = summary_markdown(run)
+    if (directory / "analysis.md").exists():  # a reading of the run written by hand, beside the generated summary
+        summary = summary.replace("\n\n", "\n\nRead with [the analysis of this run](analysis.md).\n\n", 1)
+    (directory / "summary.md").write_text(summary + "\n")
     (directory / "report.html").write_text(render_html(run))
 
 

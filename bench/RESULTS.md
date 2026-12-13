@@ -397,6 +397,21 @@ on, +1.69 MiB a minute, standard error 0.44; the run before this one, at commit 
 minute, -1.46). What the run shows is memory after it no higher than before it, and every count flat; ten
 minutes do not settle a slow growth either way.
 
+**Soak, one hour** (`bench/ladder/soak_monitor.py`, ticket 17tnw2bt8fk; the same load as the 600 s soak, for 65 minutes
+with 5 of them warm-up; every 10 s it also samples the delivery queues, broker subscriptions and the p50 and p99 of every
+delivery; results, summary, charts and analysis in `bench/ladder/soak-1h/`, measured at commit `8d198bc3`, load average
+8 to 42 on 10 CPUs with other agent sessions running): **fail** on the criteria fixed before the results were read, from
+starvation, not a leak. Every exact count stayed flat after warm-up: connections, subscriptions and Hub entries 95 to
+101 with the churn, 1 Hub key, asyncio tasks 864 to 923, file descriptors 121 to 132, every subscription's and
+connection's queue 0 or 1, and nothing held after the last close beyond the slack. Resident memory fell over the hour
+(10-minute means 120 to 131, then 110 to 113 MiB; the smallest rise the last 30 minutes could show is 6.6 MiB). No
+error, unexpected close, failed or 503 publish or server-decided close, 99.6% of the expected deliveries, none later
+than 120 s. What failed is delivery latency and queue depth: in 15 episodes (about 21 of the 65 minutes) the server's
+delivery inbox backed up, to 806 publications and 62 s of latency at worst, and drained again, to a calm p50 of 14 ms
+and p99 of 63 ms. The episodes follow the machine's load (24.5 on average in them against 14.4 outside; 6 of the 178
+samples under 15 stalled), and while the inbox grew the server got 0.33 cores against 0.43 steady: starved of CPU with
+work waiting. The latency criteria need a run on a quiet machine.
+
 **Commit publishes with a subscriber** (`bench/ladder/commit_publishes.py`, in process, memory broker, 5
 repeats, `results-commit-publishes.json` keys `paths/memory` and `paths-subscriber/memory`, run back to back
 at load 7 to 8, commit `7ed27b26`). The subscriber shares the process and its loop with the writer:

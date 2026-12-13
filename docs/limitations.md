@@ -24,7 +24,7 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
 - **A document is parsed and validated on the event loop.** Its size and shape are bounded first, on both doors
   (`GRAPHQL_MAX_DOCUMENT_BYTES`, 64 KiB on HTTP; `GRAPHQL_MAX_SUBSCRIPTION_DOCUMENT_BYTES`, 8 KiB, on the
   WebSocket; then `GRAPHQL_MAX_TOKENS`, `GRAPHQL_MAX_SELECTIONS`, `GRAPHQL_MAX_OVERLAPS`), so the slowest
-  document let through at the defaults takes tens of milliseconds, not seconds. Raising them raises that.
+  document let through at the defaults takes a few milliseconds of loop time, not seconds. Raising them raises that.
   Variables are not covered by these bounds: they are checked as the operation runs, within `REQUEST_MAX_BYTES`.
 - A GraphQL request holds at most `GRAPHQL_MAX_CONNECTIONS` (1) database connections at once: root fields
   and relation loads wait their turn, so a wide query cannot take the pool (while the setting stays below

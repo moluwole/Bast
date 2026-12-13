@@ -22,10 +22,10 @@ the newest pre-release, uv refuses it unless you pass `--prerelease=allow`).
 **Likelihood of impact: low.**
 
 A GraphQL document is now refused with `bad_request`, before it is validated, when it has more than
-`GRAPHQL_MAX_TOKENS` tokens (3000), more than `GRAPHQL_MAX_SELECTIONS` selections once its fragments are
-expanded (1000; each fragment counts where it is defined and again wherever it is spread, and each operation
+`GRAPHQL_MAX_TOKENS` tokens (1000), more than `GRAPHQL_MAX_SELECTIONS` selections once its fragments are
+expanded (600; each fragment counts where it is defined and again wherever it is spread, and each operation
 and fragment definition counts four more), or more than
-`GRAPHQL_MAX_OVERLAPS` pairs of overlapping selections (2000: fields with one response name, fragment spreads,
+`GRAPHQL_MAX_OVERLAPS` pairs of overlapping selections (1000: fields with one response name, fragment spreads,
 or a field and a spread, at one place). An HTTP request's document larger than `GRAPHQL_MAX_DOCUMENT_BYTES`
 (64 KiB, the `query` string; variables are not counted) is refused the same way before it is parsed.
 GraphiQL's introspection query and ordinary queries are far below them. **If a client of yours sends very large

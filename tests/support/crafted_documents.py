@@ -1,7 +1,7 @@
 """GraphQL documents crafted to make validation (graphql-core's OverlappingFieldsCanBeMerged above all) or parsing
 cost far more than their size suggests: the 263-fragment case of 17tnw2bt6k1 and its variants. Each is over one of
-the default bounds (`GRAPHQL_MAX_TOKENS`, `GRAPHQL_MAX_SELECTIONS`, `GRAPHQL_MAX_OVERLAPS`), and the token flood
-is the only one over the token cap. Written tight, as an attacker would, so that on the WebSocket all but `LARGE` fit in the 8 KiB a subscription document may carry."""
+the default bounds (`GRAPHQL_MAX_TOKENS`, `GRAPHQL_MAX_SELECTIONS`, `GRAPHQL_MAX_OVERLAPS`). Most are over the token
+cap as well; the token flood is over that cap alone. Written tight, as an attacker would, so that on the WebSocket all but `LARGE` fit in the 8 KiB a subscription document may carry."""
 
 from string import ascii_letters
 from typing import Final

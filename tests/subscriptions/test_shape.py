@@ -21,26 +21,40 @@ def validations(monkeypatch: pytest.MonkeyPatch) -> Validations:
 
 
 def test_the_crafted_documents_fit_the_size_cap() -> None:
-    """The size cap alone does not stop them: each is refused by its shape."""
+    """The size cap alone does not stop them: each is refused by its tokens or its shape."""
     assert {name for name, query in DOCUMENTS.items() if len(query.encode()) > CAP} == LARGE
 
 
-@pytest.mark.parametrize("name", sorted(DOCUMENTS))
+TOKENS_RAISED: Final = 100_000
+"""`GRAPHQL_MAX_TOKENS` raised past every crafted document, to show the walk refuses those the parser now does."""
+
+
+@pytest.mark.parametrize(
+    ("name", "tokens"),
+    [(name, None) for name in sorted(DOCUMENTS)]
+    + [(name, TOKENS_RAISED) for name in sorted(DOCUMENTS) if name != "token flood"],
+)
 async def test_a_crafted_document_is_refused_unvalidated(
-    served: AppFactory, validations: Validations, name: str
+    served: AppFactory, validations: Validations, name: str, tokens: int | None
 ) -> None:
+    """At the defaults most crafted documents are over the token cap; with it raised, the walk refuses them."""
     query = DOCUMENTS[name]
     cap = max(CAP, len(query.encode()))  # past the size cap: the shape is what refuses it
-    async with served(graphql_max_subscription_document_bytes=cap) as client, acked(client) as ws:
+    settings: dict[str, int] = {} if tokens is None else {"graphql_max_tokens": tokens}
+    async with served(graphql_max_subscription_document_bytes=cap, **settings) as client, acked(client) as ws:
         await subscribe(ws, "a", query)
         answer: dict[str, Any] = await ws.receive_json()
         assert answer["type"] == "error" and answer["id"] == "a", answer
         (error,) = answer["payload"]
         assert error["extensions"] == {"code": "bad_request"}
         if name == "token flood":
-            assert "Document contains more than 3000 tokens" in error["message"]
+            assert "Document contains more than 1000 tokens" in error["message"]
+        elif tokens is None:
+            assert error["message"].startswith("This document has more than") or (
+                "more than 1000 tokens" in error["message"]
+            ), error
         else:
-            assert error["message"].startswith("This document has more than")
+            assert error["message"].startswith("This document has more than"), error
         await pong(ws)
         assert validations.seconds == []  # never validated
         assert not hub_holders("gql/model/notes/created")
@@ -50,8 +64,8 @@ async def test_a_crafted_document_is_refused_unvalidated(
 
 
 async def test_documents_at_the_bounds_are_validated_quickly(served: AppFactory, validations: Validations) -> None:
-    wide = "subscription { noteCreated { " + " ".join(f"x{i}: id" for i in range(993)) + " } }"  # 4 + 994 selections
-    repeated = "subscription { noteCreated { " + " ".join("x: id" for _ in range(63)) + " } }"  # 1953 pairs
+    wide = "subscription { noteCreated { " + " ".join(f"x{i}: id" for i in range(330)) + " } }"  # 995 tokens
+    repeated = "subscription { noteCreated { " + " ".join("x: id" for _ in range(45)) + " } }"  # 990 pairs
     async with served(graphql_max_subscription_document_bytes=len(wide.encode())) as client, acked(client) as ws:
         for query in (wide, repeated):
             validations.seconds.clear()

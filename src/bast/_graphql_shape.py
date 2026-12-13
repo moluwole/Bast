@@ -36,7 +36,8 @@ The walk stops at the first bound it passes, so it costs at most `GRAPHQL_MAX_SE
 """
 
 import re
-from bisect import bisect_left
+from bisect import bisect_right
+from itertools import accumulate
 from collections.abc import Iterator, Sequence
 from typing import Final
 
@@ -61,7 +62,8 @@ from strawberry.extensions import SchemaExtension
 from strawberry.schema.validation_rules.maybe_null import MaybeNullValidationRule
 from strawberry.schema.validation_rules.one_of import OneOfInputValidationRule
 
-_NEWLINE: Final = re.compile(r"\r\n|[\n\r]")  # graphql-core's line break (`graphql.language.location`)
+_OTHER_BREAKS: Final = re.compile("[\x0b\x0c\x1c-\x1e\x85\u2028\u2029]")
+"""What `str.splitlines` takes for a line break and graphql-core does not: its own are `\\r\\n`, `\\n` and `\\r`."""
 
 _Unit = tuple[SelectionSetNode, frozenset[str]]
 """A selection set merged at a place, with the fragments expanded on the way to it."""
@@ -152,25 +154,26 @@ def validate_document(
 
 
 class IndexedSource(Source):
-    """A `Source` that finds an error's line by bisecting a table of line breaks, built on its second error.
+    """A `Source` that finds an error's line by bisecting a table of where each line ends, built on its first error.
 
-    graphql-core's `Source.get_location` scans the body from its start for every error it locates, and validation
-    reports up to 100 errors: a document of a few thousand tokens padded with newlines (which are not tokens) took
-    most of a second to validate. One error (a syntax error, say) is located as graphql-core locates it, a scan no
-    dearer than the table. Lines and columns are graphql-core's own."""
+    graphql-core's `Source.get_location` scans the body from its start, a regular expression match at a time, for
+    every error it locates, and validation reports up to 100 errors: a document of a few thousand tokens padded with
+    newlines (which are not tokens) took most of a second to validate. The table is built by `str.splitlines`, in C,
+    with every other character it takes for a line break first replaced by a space. Lines and columns are
+    graphql-core's own."""
 
-    _located = False
-    _breaks: tuple[list[int], list[int]] | None = None
+    _ends: list[int] | None = None
 
     def get_location(self, position: int) -> SourceLocation:
-        if not self._located:
-            self._located = True
-            return super().get_location(position)
-        if self._breaks is None:
-            matches = list(_NEWLINE.finditer(self.body))
-            self._breaks = ([match.start() for match in matches], [match.end() for match in matches])
-        starts, ends = self._breaks
-        before = bisect_left(starts, position)  # the line breaks that start before `position`
+        if self._ends is None:
+            lines = _OTHER_BREAKS.sub(" ", self.body).splitlines(keepends=True)
+            self._ends = list(accumulate(map(len, lines)))
+            if lines and not lines[-1].endswith(("\n", "\r")):
+                self._ends.pop()  # the last line, which no break ends
+        ends, body = self._ends, self.body
+        before = bisect_right(ends, position)  # the line breaks that end at or before `position`
+        if body[position : position + 1] == "\n" and body[position - 1 : position] == "\r":
+            return SourceLocation(before + 2, 0)  # inside a `\r\n`, which graphql-core counts as begun
         return SourceLocation(before + 1, position + 1 - (ends[before - 1] if before else 0))
 
 

@@ -193,9 +193,9 @@ logger = logging.getLogger("bast.graphql")
 PATH: Final = "/graphql"
 DEFAULT_MAX_DEPTH: Final = 10
 DEFAULT_MAX_ROOT_FIELDS: Final = 20
-DEFAULT_MAX_TOKENS: Final = 3000
-DEFAULT_MAX_SELECTIONS: Final = 1000
-DEFAULT_MAX_OVERLAPS: Final = 2000
+DEFAULT_MAX_TOKENS: Final = 1000
+DEFAULT_MAX_SELECTIONS: Final = 600
+DEFAULT_MAX_OVERLAPS: Final = 1000
 INPUT_KEY: Final = "bast.input_key"
 """The `metadata` key of each field of a generated input type holding the key REST accepts for it
 (what the resolver passes on): read by clients that build variables from REST-shaped values."""

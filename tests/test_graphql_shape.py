@@ -191,9 +191,9 @@ def test_messages_name_the_bound() -> None:
 def test_the_default_bounds() -> None:
     fields = Settings.model_fields
     assert fields["graphql_max_document_bytes"].default == 65536
-    assert fields["graphql_max_tokens"].default == 3000
-    assert fields["graphql_max_selections"].default == 1000
-    assert fields["graphql_max_overlaps"].default == 2000
+    assert fields["graphql_max_tokens"].default == 1000
+    assert fields["graphql_max_selections"].default == 600
+    assert fields["graphql_max_overlaps"].default == 1000
 
 
 # --- the HTTP door --------------------------------------------------------------------------------
@@ -231,16 +231,29 @@ def refused(body: dict[str, Any]) -> str:
     return message
 
 
-@pytest.mark.parametrize("name", sorted(HTTP_DOCUMENTS))
+TOKENS_RAISED: Final = 100_000
+"""`GRAPHQL_MAX_TOKENS` raised past every crafted document, to show the walk refuses those the parser now does."""
+
+CRAFTED_CASES: Final = [(name, None) for name in sorted(HTTP_DOCUMENTS)] + [
+    (name, TOKENS_RAISED) for name in sorted(HTTP_DOCUMENTS) if name != "token flood"
+]
+
+
+@pytest.mark.parametrize(("name", "tokens"), CRAFTED_CASES)
 async def test_a_crafted_document_is_refused_over_http_unvalidated(
-    http: httpx.AsyncClient, validations: Validations, name: str
+    fresh_process: None, validations: Validations, name: str, tokens: int | None
 ) -> None:
-    message = refused(await post(http, HTTP_DOCUMENTS[name]))
+    """At the defaults most crafted documents are over the token cap; with it raised, the walk refuses them."""
+    app = bare() if tokens is None else bare(graphql_max_tokens=tokens)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as http:
+        message = refused(await post(http, HTTP_DOCUMENTS[name]))
     assert validations.seconds == []  # refused before graphql-core validated it
     if name == "token flood":
-        assert "Document contains more than 3000 tokens" in message
+        assert "Document contains more than 1000 tokens" in message
+    elif tokens is None:
+        assert message.startswith("This document has more than") or "more than 1000 tokens" in message, message
     else:
-        assert message.startswith("This document has more than")
+        assert message.startswith("This document has more than"), message
 
 
 @pytest.fixture
@@ -300,20 +313,37 @@ async def test_a_query_over_get_is_not_served(http: httpx.AsyncClient) -> None:
     assert response.status_code == 405
 
 
+def type_chain(levels: int) -> str:
+    """`__type` and `levels` of `ofType` below it, five scalars at each: six selections for eight tokens a level,
+    the most selections a document's tokens buy (distinct names need no alias, and no pair overlaps)."""
+    inner = ""
+    for _ in range(levels):
+        inner = f"ofType {{ name kind description specifiedByURL isOneOf {inner} }}"
+    return f'__type(name: "Query") {{ name kind description specifiedByURL isOneOf {inner} }}'
+
+
+def quantities(count: int) -> str:
+    """A list literal of `count` tokens (commas are none) that validation reads value by value."""
+    return 'quote(symbol: "TEA", quantity: [' + ",".join("1" for _ in range(count)) + "])"
+
+
 async def test_documents_at_the_bounds_are_validated_quickly(http: httpx.AsyncClient, validations: Validations) -> None:
-    wide = "{ " + " ".join(f"x{i}: __typename" for i in range(995)) + " }"  # 4 + 995 selections, 2987 tokens
-    repeated = "{ " + " ".join("x: __typename" for _ in range(63)) + " }"  # 1953 pairs
-    merged = "{ " + " ".join("x: __schema { t: types { n: name } }" for _ in range(37)) + " }"  # 3 x 666 pairs
-    literals = '{ quote(symbol: "TEA", quantity: [' + ",".join("1" for _ in range(1490)) + "]) }"  # 2995 tokens
+    """Each document is within the default bounds and close to one of them; the first is the slowest found (about
+    7 ms on an Apple M-series laptop)."""
+    chained = "{ " + type_chain(98) + " " + quantities(186) + " }"  # 599 selections, 995 tokens
+    wide = "{ " + " ".join(f"x{i}: __typename" for i in range(331)) + " }"  # 4 + 331 selections, 995 tokens
+    repeated = "{ " + " ".join("x: __typename" for _ in range(45)) + " }"  # 990 pairs
+    merged = "{ " + " ".join("x: __schema { t: types { n: name } }" for _ in range(26)) + " }"  # 3 x 325 pairs
+    literals = "{ " + quantities(985) + " }"  # 997 tokens
     # Up to 100 errors, each located in the document: newlines are not tokens, and unused fragments are cheap ones.
     padded = "{ " + "\n" * 60000 + " ".join(f"n{i}" for i in range(110)) + " }"
-    unused = " ".join(f"fragment F{i} on Query {{ a }}" for i in range(195)) + " { __typename }"  # 196 x 5
-    # errors at two nodes each (a name defined twice), located by graphql-core's `get_locations`
-    operations = "\n" * 50000 + " ".join("query Q { __typename }" for _ in range(190))
-    directives = "{ __typename" + "\n" * 60000 + " @skip(if: false)" * 240 + " }"
+    unused = "\n" * 50000 + " ".join(f"fragment F{i} on Query {{ a }}" for i in range(118)) + " { __typename }"
+    # errors at two nodes each (a name defined twice), located by `get_locations`
+    operations = "\n" * 50000 + " ".join("query Q { __typename }" for _ in range(119))  # 595 selections
+    directives = "{ __typename" + "\n" * 60000 + " @skip(if: false)" * 140 + " }"  # 983 tokens
     expected = ("root fields", "Int cannot", "Cannot query field", "error limit reached", "only one", "can only be used")
-    for query in (wide, repeated, merged, literals, padded, unused, operations, directives):
-        assert shape_error(parse(query, max_tokens=3000), max_selections=1000, max_overlaps=2000) is None
+    for query in (chained, wide, repeated, merged, literals, padded, unused, operations, directives):
+        assert shape_error(parse(query, max_tokens=1000), max_selections=600, max_overlaps=1000) is None
         validations.seconds.clear()
         for _ in range(3):  # the best of three: a busy machine slows one run, not the cost
             body = await post(http, query)

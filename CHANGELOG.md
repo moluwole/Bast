@@ -15,9 +15,9 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 ### Security
 
 - A GraphQL document's shape is bounded before it is validated, on `POST /graphql` and on a WebSocket
-  `subscribe`: at most `GRAPHQL_MAX_TOKENS` tokens (3000; parsing stops at the first one over), at most
-  `GRAPHQL_MAX_SELECTIONS` selections once its fragments are expanded (1000), and at most `GRAPHQL_MAX_OVERLAPS`
-  pairs of overlapping selections (2000: fields with one response name, fragment spreads, or a field and a
+  `subscribe`: at most `GRAPHQL_MAX_TOKENS` tokens (1000; parsing stops at the first one over), at most
+  `GRAPHQL_MAX_SELECTIONS` selections once its fragments are expanded (600), and at most `GRAPHQL_MAX_OVERLAPS`
+  pairs of overlapping selections (1000: fields with one response name, fragment spreads, or a field and a
   spread, at one place). Over any of them the document is answered `bad_request` and not validated. An HTTP
   document is also capped before it is parsed, at `GRAPHQL_MAX_DOCUMENT_BYTES` (64 KiB), and a subscription
   sent over HTTP is refused after one parse instead of three. Validation errors are located in the document by

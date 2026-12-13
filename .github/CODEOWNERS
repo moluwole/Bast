@@ -5,4 +5,5 @@
 # What could switch the rules off: CI, the pytest configuration, and this file.
 /.github/ @moluwole
 /pyproject.toml @moluwole
+/uv.lock @moluwole
 /tests/conftest.py @moluwole

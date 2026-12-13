@@ -8,12 +8,10 @@ same data-layer rule covers it. See `tests/architecture/__init__.py`: do not edi
 change pass.
 """
 
-import ast
-from pathlib import Path
-
 import pytest
 
 from tests.architecture._bast import bast_imports, bast_modules, describe, is_under
+from tests.architecture._imports import dynamic_imports
 from tests.architecture._rules import SRC
 
 # Each door module, with the `via` it serves actions as.
@@ -71,15 +69,19 @@ DATABASE_IMPORTERS = (
 )
 PERSISTENCE_IMPORTERS = ("bast.models", "bast.graphql")  # bast.graphql: load_related only (EXCEPTIONS)
 
-DYNAMIC_IMPORTS = ("import_module", "__import__")
-
-# (file, the start of the name it imports by name): each allowed, and why.
+# Files that import a module whose name is computed at runtime, how many such calls each makes, and why.
+# A computed name hides its import from every rule here, so each one is reviewed: a new one fails, in a
+# new file or as an extra call in a listed one. A literal name outside Bast (an optional extra's
+# package) is fine anywhere; a literal Bast name never is (import it normally).
 DYNAMIC_EXCEPTIONS = {
-    ("bast/modules/__init__.py", "bast.modules."): (
-        "the feature registry loads a feature's module definition (bast.modules.<feature>) by its name"
-    ),
+    "bast/__init__.py": (1, "the lazy public names: each loads the module _EXPORTS names for it"),
+    "bast/app.py": (2, "the app's own packages (Bast(modules=...)), imported with every module in them"),
+    "bast/cli.py": (1, "the app named on the command line (module:attr)"),
+    "bast/config.py": (7, "the app's config package (its app, schedule, mail, storage, limits, cache)"),
+    "bast/modules/__init__.py": (3, "a feature's module definition and the Bast packages it declares"),
+    "bast/storage/s3.py": (1, "the HTTP library's error type, for whichever of aiohttp or httpx is installed"),
+    "bast/testing/pytest.py": (1, "the app factory named in the pytest options (module:function)"),
 }
-
 
 def test_every_door_exists() -> None:
     assert sorted((DOORS | PUSH_SIDE) - bast_modules()) == []
@@ -115,14 +117,16 @@ def test_every_exception_is_still_needed() -> None:
     assert stale == [], f"the code no longer needs these exceptions: remove them from EXCEPTIONS: {stale}"
 
 
-def test_no_door_calls_the_pipeline_around_its_middleware() -> None:
-    # run_action is what run_served calls inside the installed action middleware (rate limits among it).
-    calling = [
+def test_no_door_reaches_the_pipeline_around_its_middleware() -> None:
+    # run_served runs run_action inside the installed action middleware (rate limits among it); a door
+    # that imported bast.pipeline in any form could call run_action without it.
+    reaching = [
         describe(e)
         for e in bast_imports()
-        if e.source in DOORS | PUSH_SIDE and e.target == "bast.pipeline" and "run_action" in e.names
+        if e.source in DOORS | PUSH_SIDE
+        and (is_under(e.target, "bast.pipeline") or (e.target == "bast" and "pipeline" in e.names))
     ]
-    assert calling == []
+    assert reaching == []
 
 
 @pytest.mark.parametrize(
@@ -136,27 +140,18 @@ def test_only_the_named_modules_import_the_data_layer(layer: str, allowed: tuple
     assert stale == [], f"these no longer import {layer}: remove them from its list: {stale}"
 
 
-def _dynamic_bast_imports(path: Path) -> list[str]:
-    found: list[str] = []
-    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-        if not (isinstance(node, ast.Call) and node.args):
-            continue
-        func = node.func
-        name = func.attr if isinstance(func, ast.Attribute) else func.id if isinstance(func, ast.Name) else ""
-        first = node.args[0]
-        if isinstance(first, ast.JoinedStr) and first.values:
-            first = first.values[0]
-        literal = first.value if isinstance(first, ast.Constant) else None
-        if name in DYNAMIC_IMPORTS and isinstance(literal, str) and literal.split(".")[0] == "bast":
-            found.append(f"{path.relative_to(SRC).as_posix()}|{literal}|{node.lineno}")
-    return found
-
-
-def test_no_bast_module_is_imported_by_name_at_runtime() -> None:
-    # importlib.import_module("bast.database.session") would hide an import from every rule here.
+def test_no_bast_module_is_imported_by_a_computed_or_literal_name() -> None:
     files = sorted((SRC / "bast").rglob("*.py"))
     assert len(files) > 100
-    hits = [hit.split("|") for path in files for hit in _dynamic_bast_imports(path)]
-    assert [h for h in hits if (h[0], h[1]) not in DYNAMIC_EXCEPTIONS] == []
-    stale = sorted(set(DYNAMIC_EXCEPTIONS) - {(h[0], h[1]) for h in hits})
-    assert stale == [], f"the code no longer needs these exceptions: remove them from DYNAMIC_EXCEPTIONS: {stale}"
+    computed: dict[str, int] = {}
+    named: list[str] = []
+    for path in files:
+        where = path.relative_to(SRC).as_posix()
+        for call in dynamic_imports(path.read_text(encoding="utf-8")):
+            if call.literal is None:
+                computed[where] = computed.get(where, 0) + 1
+            elif call.literal.split(".")[0] == "bast":
+                named.append(f"{where}:{call.line} imports {call.literal!r} by name")
+    assert named == []
+    expected = {where: count for where, (count, _) in DYNAMIC_EXCEPTIONS.items()}
+    assert computed == expected, "a computed import was added or removed: review it, then update the list"

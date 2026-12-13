@@ -176,3 +176,48 @@ def cycles(edges: Iterable[ImportEdge], depth: int) -> list[list[str]]:
                 if len(component) > 1:
                     found.append(sorted(component))
     return sorted(found)
+
+
+@dataclass(frozen=True)
+class DynamicImport:
+    line: int
+    literal: str | None  # the module name when it is a plain string literal; None when computed
+
+
+_LOADERS = frozenset({"import_module", "__import__"})
+
+
+def dynamic_imports(source: str) -> list[DynamicImport]:
+    """Every call that imports a module by name (`importlib.import_module`, `__import__`), through any
+    alias the file binds (`import importlib as il`, `from importlib import import_module as im`). Reached
+    another way (`getattr(importlib, ...)`) it is not seen."""
+    tree = ast.parse(source)
+    modules = {"importlib", "builtins"}  # names bound to a module that has a loader
+    loaders = {"__import__"}  # names bound to a loader itself
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name in ("importlib", "builtins"):
+                    modules.add(alias.asname or alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.module in ("importlib", "builtins"):
+            for alias in node.names:
+                if alias.name in _LOADERS:
+                    loaders.add(alias.asname or alias.name)
+    found: list[DynamicImport] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        is_loader = (isinstance(func, ast.Name) and func.id in loaders) or (
+            isinstance(func, ast.Attribute)
+            and func.attr in _LOADERS
+            and isinstance(func.value, ast.Name)
+            and func.value.id in modules
+        )
+        if not is_loader:
+            continue
+        name = node.args[0] if node.args else next((k.value for k in node.keywords if k.arg == "name"), None)
+        relative = len(node.args) > 1 or any(k.arg == "package" for k in node.keywords)
+        literal = name.value if isinstance(name, ast.Constant) and isinstance(name.value, str) else None
+        found.append(DynamicImport(node.lineno, None if relative else literal))
+    return found

@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.architecture._imports import ImportEdge, cycles, scan
+from tests.architecture._imports import ImportEdge, cycles, dynamic_imports, scan
 from tests.architecture._rules import engine_imports_outside, files_outside
 
 SAMPLE_DIR = Path(__file__).resolve().parent / "fixtures" / "sample"
@@ -87,3 +87,26 @@ def test_engine_rule_refuses_a_package_with_no_files(tmp_path: Path) -> None:
     (tmp_path / "empty").mkdir()
     with pytest.raises(ValueError, match="would check nothing"):
         engine_imports_outside("sqlalchemy", allowed=(), root=tmp_path, package="empty")
+
+
+@pytest.mark.parametrize(
+    ("source", "literal"),
+    [
+        ('import importlib\nimportlib.import_module("bast.database")', "bast.database"),
+        ('import importlib as il\nil.import_module("bast.database")', "bast.database"),
+        ('from importlib import import_module as im\nim("bast.database")', "bast.database"),
+        ('import importlib\nimportlib.import_module(name="bast.database")', "bast.database"),
+        ('__import__("bast.database")', "bast.database"),
+        ('import builtins\nbuiltins.__import__("bast.database")', "bast.database"),
+        ('import importlib\nn = "bast.database"\nimportlib.import_module(n)', None),
+        ('import importlib\nimportlib.import_module("bast." + "database")', None),
+        ('import importlib\nimportlib.import_module(f"{p}.session")', None),
+        ('import importlib\nimportlib.import_module(".database", "bast")', None),  # relative: computed
+    ],
+)
+def test_dynamic_imports_finds_every_form(source: str, literal: str | None) -> None:
+    assert [call.literal for call in dynamic_imports(source)] == [literal]
+
+
+def test_dynamic_imports_ignores_other_calls() -> None:
+    assert dynamic_imports('import json\njson.loads("{}")\nimport_module = print\n') == []

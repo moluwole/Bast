@@ -13,6 +13,8 @@ The verdict is `fail`, not `inconclusive`. A queue-depth rise is not a latency f
 
 **This is not a leak.** It is a delivery backlog that builds and drains again. The backlog is consistent with contention on a shared machine: for CPU certainly, and possibly for memory or disk, which this run did not record and so cannot separate. The server's own CPU was low while work waited.
 
+**The latency verdict could not be judged.** The machine's load was too high for the frozen latency criteria to say anything about Bast. This run is merged as it stands; the re-run on a quiet machine is ClickUp ticket 17tnw2bt9rg.
+
 ## The evidence
 
 **Every exact count stays flat.** Over the samples after warm-up:
@@ -79,7 +81,7 @@ The verdict is `fail`, not `inconclusive`. A queue-depth rise is not a latency f
   - The bound is a count, not an age: at 20 ticks a second, 10,000 publications is up to about 500 s of stale delivery before anything is shed. Subscribers here saw up to 62 s.
   - It is documented behaviour, not a bug. The headroom matters, though: about 2.5× on this machine for this workload, and less with a network database, where each re-read costs more. A follow-up (not a bug) is to expose the inbox's depth and age as a metric with an alert.
 
-## To settle the ticket
+## The re-run (17tnw2bt9rg)
 
 Before the re-run, freeze two changes in the design note:
 - count `queue_depth` and the inbox with the latency series for the inconclusive rule, since the backlog is the same symptom as the latency rise (this run stays `fail` under the rule it was judged by);

@@ -4,7 +4,7 @@ long an event takes to reach the last of them; and the paths around it: refused 
 
     python -m bench.ladder.subscriptions --subscribers 200 --publishes 100 --runs 3
         [--event created|updated|deleted|json] [--selection flat|relation] [--callers N] [--refused-groups N]
-        [--open-loop [--max-in-flight 64]] [--no-realtime]
+        [--open-loop [--max-in-flight 64]] [--burst 16] [--client-processes N] [--no-realtime]
         [--url ws://host:port/graphql] [--out bench/ladder/results-subscriptions.json --label NAME]
     python -m bench.ladder.subscriptions --busy 3 --subscribers 50 [--callers N]
     python -m bench.ladder.subscriptions --slow-consumers 10 --subscribers 100 [--slow-publishes 20000]
@@ -13,8 +13,9 @@ long an event takes to reach the last of them; and the paths around it: refused 
 
 Without `--url` it starts the rung's app (`bench.ladder.subscriptions_app`, SQLite) under Granian with one
 worker on a free local port, as the realtime rung does, and stops it after. Needs `pip install -e ".[dev]"`
-(Granian, the `websockets` and `httpx` clients). The load client runs in this process, so on one machine it
-competes with the server for CPU: the numbers depend on the machine and on what else runs on it, are comparable
+(Granian, the `websockets` and `httpx` clients). The load client runs in this process (its fan-out
+subscribers, with `--client-processes N`, in N processes of their own), so on one machine it competes with the
+server for CPU: the numbers depend on the machine and on what else runs on it, are comparable
 only from run to run on the same quiet machine, and are not a gate. With `--url` the server must be this app (a
 `Tick` model with a `board`, `bump` and `bench_stats` actions, realtime door), and `--callers` must be 1, with
 no `--refused-groups`.
@@ -33,6 +34,21 @@ after it, and the median of each measure. With `--out` and `--label` the report 
   which the server closes subscribers (`closed_subscribers` on that step, `stopped_by_closes`; the steps past it
   would run on fewer). The best rate of a step that closed no one is the ceiling, reported with the in-flight
   count and latency it was reached at.
+- **Burst** (`--burst IN_FLIGHT`, not with `deleted`). After the closed loop (and the open loop, if asked for),
+  one round of `--publishes` at IN_FLIGHT in flight: the subscribers the server closed in it
+  (`closed_subscribers`) and its close decisions by code, and what the round cost each side: the CPU seconds of
+  the server's processes, of each client process holding subscribers (`client_cpu_s`) and of this one
+  (`publisher_cpu_s`; with one process the same), each also as a share of the round's wall time (1.0 is one
+  core busy all the round; the server's can pass 1.0, as Granian writes from threads of its own), and each
+  client process's longest event-loop stall (`client_loop_lag_max_ms`: how late a 10 ms sleep woke at worst;
+  a process stalled that long read none of its sockets). A client process near 1.0, or stalled for about as
+  long as the server's send queue lasts (256 frames at the round's per-socket rate), explains closes from the
+  client's side.
+- **Client processes** (`--client-processes N`, the fan-out only, not with `deleted`). The fan-out's sockets are
+  dealt round-robin to N processes (`python -c`, commands and answers as JSON lines on their stdin and
+  stdout; socket i signs in as it would in one process); this process publishes, keeps the refused sockets
+  and the realtime phase, and merges what each received and when. Latency stays on one clock:
+  `time.perf_counter` is machine-wide, which each process's is checked to be at its start.
 - **The event** (`--event`). `created`: `POST /api/ticks`, subscribed with `tickCreated`. `updated`:
   `PATCH /api/ticks/<id>` over a pool of `UPDATE_POOL` ticks in turn, subscribed with `tickUpdated` (every
   record; the pool keeps two updates of one record from waiting together, which the server folds into one).
@@ -661,6 +677,38 @@ def clock_agrees(before: float, theirs: float, after: float) -> bool:
     return before <= theirs <= after
 
 
+LAG_TICK: Final = 0.01
+"""Seconds `LoopLag` sleeps between its reads of the clock."""
+
+
+class LoopLag:
+    """The longest this process's event loop was late to wake a `LAG_TICK` sleep, between `start` and `stop`:
+    a client stalled that long (busy, paused by the OS) read none of its sockets meanwhile, and a server that
+    kept sending filled their queues."""
+
+    def __init__(self) -> None:
+        self.worst = 0.0
+        self.task: asyncio.Task[None] | None = None
+
+    def start(self) -> None:
+        self.worst = 0.0
+
+        async def tick() -> None:
+            while True:
+                before = time.perf_counter()
+                await asyncio.sleep(LAG_TICK)
+                self.worst = max(self.worst, time.perf_counter() - before - LAG_TICK)
+
+        self.task = asyncio.create_task(tick())
+
+    def stop(self) -> float:
+        """The longest lag in milliseconds."""
+        if self.task is not None:
+            self.task.cancel()
+            self.task = None
+        return round(self.worst * 1000, 1)
+
+
 WORKER_REPLY_LIMIT: Final = 64 * 1024 * 1024
 """Bytes a line between the parent and a client process may take (a round's last arrivals, one per event)."""
 WORKER_TIMEOUT: Final = ROUND_TIMEOUT + 60.0
@@ -758,6 +806,8 @@ class _ProcessFanout(_GraphQLFanout):
         self.cpu: list[tuple[float, float]] = [(0.0, 0.0)] * len(workers)
         """Each process's CPU seconds (`time.process_time`) when the last round was armed and when it was
         collected."""
+        self.lag: list[float] = [0.0] * len(workers)
+        """Each process's longest event-loop stall in the last round, in milliseconds (`LoopLag`)."""
 
     async def _all(self, command: str, **fields: Any) -> list[dict[str, Any]]:
         return list(await asyncio.gather(*(worker.ask(command, **fields) for worker in self.workers)))
@@ -790,6 +840,7 @@ class _ProcessFanout(_GraphQLFanout):
             for n, at in reply["last"].items():
                 self.last[int(n)] = max(self.last.get(int(n), 0.0), at)
         self.cpu = [(start, reply["cpu"]) for (start, _), reply in zip(self.cpu, replies, strict=True)]
+        self.lag = [reply["lag_ms"] for reply in replies]
         failures = [reply["failure"] for reply in replies if reply.get("failure")]
         if failures and self.failure is None:
             self.failure = RuntimeError(failures[0])
@@ -810,6 +861,7 @@ async def _serve_worker() -> None:
     reader = asyncio.StreamReader(limit=WORKER_REPLY_LIMIT)
     await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), sys.stdin)
     fanout: _GraphQLFanout | None = None
+    lag = LoopLag()
 
     async def handle(command: dict[str, Any]) -> dict[str, Any]:
         nonlocal fanout
@@ -838,13 +890,14 @@ async def _serve_worker() -> None:
             return {"warm": all(warm.is_set() for warm in fanout.warm)}
         if kind == "round":
             await fanout.arm(command["numbers"])
+            lag.start()
             return {"cpu": time.process_time()}
         if kind == "collect":
             fanout._check()  # pyright: ignore[reportPrivateUsage]  # a process whose sockets all closed is done
             complete = await fanout.collect(sorted(fanout.round))
             reply = {"complete": complete, "received": fanout.received, "alive": fanout.alive,
                      "last": {str(n): fanout.last[n] for n in fanout.round if n in fanout.last},
-                     "cpu": time.process_time(),
+                     "cpu": time.process_time(), "lag_ms": lag.stop(),
                      "failure": None if fanout.failure is None else f"a subscriber failed: {fanout.failure}"}
             fanout.round = set()
             return reply
@@ -1035,16 +1088,21 @@ async def _burst(fanout: _GraphQLFanout, publishes: int, in_flight: int, pid: in
     decided_before: dict[str, int] = dict((await stats(fanout.http))["closes"])
     server_before = _usage(pid) if pid is not None else None
     parent_before = time.process_time()
+    lag = LoopLag()
+    lag.start()
     started = time.perf_counter()
     step = await fanout.run_round(publishes, in_flight)
     wall = max(time.perf_counter() - started, 1e-9)
+    parent_lag = lag.stop()
     parent_cpu = time.process_time() - parent_before
     server_after = _usage(pid) if pid is not None else None
     decided_after: dict[str, int] = dict((await stats(fanout.http))["closes"])
     if isinstance(fanout, _ProcessFanout):
         clients = [end - start for start, end in fanout.cpu]
+        lags = fanout.lag
     else:  # one process: the receivers and the publisher share it
         clients = [parent_cpu]
+        lags = [parent_lag]
     server_cpu = server_after[1] - server_before[1] if server_before is not None and server_after is not None else None
     return {
         **step,
@@ -1056,7 +1114,9 @@ async def _burst(fanout: _GraphQLFanout, publishes: int, in_flight: int, pid: in
         "server_cpu_share": None if server_cpu is None else round(server_cpu / wall, 2),
         "client_cpu_s": [round(cpu, 2) for cpu in clients],
         "client_cpu_share": [round(cpu / wall, 2) for cpu in clients],
+        "client_loop_lag_max_ms": lags,
         "publisher_cpu_s": round(parent_cpu, 2),
+        "publisher_loop_lag_max_ms": parent_lag,
     }
 
 
@@ -1687,6 +1747,7 @@ def burst_summary(bursts: list[dict[str, Any]]) -> dict[str, Any]:
         **{key: med(burst[key] for burst in bursts) for key in HEADLINE},
         "server_cpu_share": med(burst["server_cpu_share"] for burst in bursts),
         "busiest_client_cpu_share": med(max(burst["client_cpu_share"]) for burst in bursts),
+        "client_loop_lag_max_ms_all": [max(burst["client_loop_lag_max_ms"]) for burst in bursts],
     }
 
 
@@ -1930,7 +1991,8 @@ def _summary_line(args: argparse.Namespace, mode: str, summary: dict[str, Any]) 
         burst = summary["burst"]
         line += (f"; burst at {burst['in_flight']} in flight: closed {burst['closed_subscribers_all']} "
                  f"(server: {burst['server_close_decisions_total']}), e2e p50 {burst['e2e_p50_ms']} ms, CPU share "
-                 f"server {burst['server_cpu_share']}, busiest client process {burst['busiest_client_cpu_share']}")
+                 f"server {burst['server_cpu_share']}, busiest client process {burst['busiest_client_cpu_share']}, "
+                 f"longest client stall {burst['client_loop_lag_max_ms_all']} ms")
     if "realtime" in summary:
         line += (f"; realtime (not like-for-like): {summary['realtime']['delivered_per_s']} msg/s "
                  f"(e2e p50 {summary['realtime']['e2e_p50_ms']} ms, p99 {summary['realtime']['e2e_p99_ms']} ms)")

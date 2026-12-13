@@ -7,6 +7,7 @@ import os
 import socket
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -49,6 +50,7 @@ async def test_the_fan_out_over_client_processes_reaches_every_subscriber() -> N
     assert burst["closed_subscribers"] == 0 and "incomplete" not in burst
     assert len(burst["client_cpu_s"]) == 3 and len(burst["client_cpu_share"]) == 3
     assert all(cpu >= 0 for cpu in burst["client_cpu_s"])
+    assert len(burst["client_loop_lag_max_ms"]) == 3 and all(lag >= 0 for lag in burst["client_loop_lag_max_ms"])
     assert burst["server_cpu_s"] is not None and burst["server_cpu_s"] >= 0
 
 
@@ -72,6 +74,7 @@ async def test_a_burst_in_one_process_reports_its_cpu() -> None:
     assert burst["in_flight"] == 2 and burst["delivered"] == 12 and burst["closed_subscribers"] == 0
     assert burst["server_close_decisions"] == {}
     assert len(burst["client_cpu_s"]) == 1 and burst["client_cpu_share"][0] >= 0
+    assert len(burst["client_loop_lag_max_ms"]) == 1 and burst["client_loop_lag_max_ms"][0] >= 0
     assert burst["server_cpu_share"] is not None
 
 
@@ -82,6 +85,19 @@ async def test_a_client_process_that_cannot_connect_fails_the_run() -> None:
     with pytest.raises(RuntimeError, match="client process"):
         await asyncio.wait_for(subscriptions.measure(f"ws://127.0.0.1:{port}/graphql", 2, 1, 2, realtime=False,
                                                      client_processes=2), 60)
+
+
+async def test_the_loop_lag_is_the_longest_stall_of_this_process() -> None:
+    lag = subscriptions.LoopLag()
+    lag.start()
+    await asyncio.sleep(0.05)
+    time.sleep(0.3)  # the loop stalled 300 ms
+    await asyncio.sleep(0.05)
+    stalled = lag.stop()
+    assert 250 <= stalled <= 2000
+    lag.start()
+    await asyncio.sleep(0.1)
+    assert lag.stop() < 250
 
 
 def test_split_deals_the_sockets_round_robin() -> None:

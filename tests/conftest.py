@@ -75,7 +75,7 @@ suite proves that with it off nothing changes."""
 
 
 def pytest_configure(config: pytest.Config) -> None:
-    """Under `pytest -n` (pytest-xdist), give each worker its own Postgres database and Redis db.
+    """Under `pytest -n` (pytest-xdist), give each worker its own database (Postgres, MySQL, MariaDB) and Redis db.
 
     The suite shares one `TEST_DATABASE_URL` database (fixtures create and drop every table in it) and
     one `TEST_REDIS_URL` keyspace (flushed around each Redis test), so parallel workers would wipe each

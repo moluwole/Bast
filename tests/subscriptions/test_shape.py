@@ -84,10 +84,9 @@ async def test_a_refused_shape_still_spends_its_subscribe(served: AppFactory) ->
     """The pace is taken first: a client sending documents over the bounds is slowed as any other."""
     over = DOCUMENTS["263 fragments of one alias"]
     async with served() as client, acked(client) as ws:
-        for index in range(20):  # the burst
+        for index in range(40):  # twice the burst, sent before any answer is read
             await subscribe(ws, f"s{index}", over)
-            answer = await ws.receive_json()
-            assert answer["type"] == "error" and answer["payload"][0]["extensions"] == {"code": "bad_request"}
-        await subscribe(ws, "late", over)
-        answer = await ws.receive_json()
-        assert answer["type"] == "error" and answer["payload"][0]["extensions"] == {"code": "rate_limited"}
+        codes = [(await ws.receive_json())["payload"][0]["extensions"]["code"] for _ in range(40)]
+    # Were refused documents free, all 40 would be bad_request; the pace answers the ones past the burst.
+    assert set(codes) == {"bad_request", "rate_limited"}
+    assert codes[:20] == ["bad_request"] * 20

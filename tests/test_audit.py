@@ -194,3 +194,20 @@ async def test_audit_entry_records_the_credential(database: Database) -> None:
     async with context(actor=SYSTEM, org=None):
         found = {entry.action: entry.credential for entry in await AuditEntry.where(action__in=["a.named", "a.plain", "a.long"]).get()}
     assert found == {"a.named": "Ada's Claude", "a.plain": None, "a.long": long_name}
+
+
+async def test_audit_entry_records_the_chunk_count(database: Database) -> None:
+    sink = DatabaseAuditSink()
+    values: dict[str, Any] = {
+        "actor": AGENT,
+        "organization_id": None,
+        "via": "job",
+        "record_id": None,
+        "inputs": {},
+        "outcome": "succeeded",
+    }
+    await sink.record(AuditRecord(**values, action="a.chunked", chunks=3))
+    await sink.record(AuditRecord(**values, action="a.plain"))
+    async with context(actor=SYSTEM, org=None):
+        found = {entry.action: entry.chunks for entry in await AuditEntry.where(action__in=["a.chunked", "a.plain"]).get()}
+    assert found == {"a.chunked": 3, "a.plain": None}

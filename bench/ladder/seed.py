@@ -6,7 +6,10 @@ Rung 1 has no database. From rung 2 the shop has customers and orders: pending o
 1..LIST_ORDERS (and one order too large for a clerk) in the first organization, and
 APPROVE_ORDERS pending orders from APPROVE_FIRST_ID in the second (rung 2 and 3 have no
 organizations: the same rows, in one table). From rung 3 there are three users (owner, manager,
-clerk) and the roles they hold: app-wide at rung 3, as memberships from rung 4.
+clerk) and the roles they hold: app-wide at rung 3, as memberships from rung 4. At rung 7 the manager
+and the clerk each have a signed-in browser session in the first organization, under the fixed ids
+of `common.MANAGER_SESSION` and `common.CLERK_SESSION` (the table holds their sha256), last seen now
+and expiring `common.SESSION_DAYS` from now.
 
 Prints one line of JSON: the tokens of the owner, manager and clerk (from rung 3, signed with
 APP_KEY) and the organization ids (from rung 4). Seeding again starts from empty tables, so every
@@ -18,6 +21,7 @@ import asyncio
 import json
 import os
 import time
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import jwt
@@ -127,11 +131,44 @@ async def _fill(conn: AsyncConnection, rung: int, postgres: bool, list_orders: i
     if approve_orders > 0:
         first = common.APPROVE_FIRST_ID
         await orders(first, first + approve_orders - 1, org_two, 2, "(g % 900) + 10.50")
+    if rung >= 7:
+        await _sessions(conn, postgres)
     if postgres:
         for table in common.tables_of(rung):
             if table not in ("memberships", "user_roles"):
                 await run(f"SELECT setval(pg_get_serial_sequence('{table}', 'id'), (SELECT max(id) FROM {table}))")
         await run("ANALYZE")
+
+
+async def _sessions(conn: AsyncConnection, postgres: bool) -> None:
+    """The manager's and the clerk's browser sessions (rung 7), timed from now: Bast checks them against the clock."""
+    now = datetime.now(UTC)
+    expires = now + timedelta(days=common.SESSION_DAYS)
+
+    def stamp(value: datetime) -> datetime | str:
+        return value if postgres else value.strftime("%Y-%m-%d %H:%M:%S.%f")
+
+    cast = "CAST({} AS timestamptz)" if postgres else "{}"
+    now_sql, expires_sql = cast.format(":now"), cast.format(":expires")
+    for number, (user_id, session_id) in enumerate(
+        ((common.MANAGER_ID, common.MANAGER_SESSION), (common.CLERK_ID, common.CLERK_SESSION)), start=1
+    ):
+        await conn.execute(
+            text(
+                "INSERT INTO browser_sessions (id, user_id, token_hash, generation, selected_organization_id, "
+                "csrf_secret, last_seen_at, expires_at, created_at, updated_at) VALUES "
+                f"(:id, :user_id, :token_hash, 0, :org, :csrf, {now_sql}, {expires_sql}, {now_sql}, {now_sql})"
+            ),
+            {
+                "id": number,
+                "user_id": user_id,
+                "token_hash": common.session_hash(session_id),
+                "org": common.LIST_ORG,
+                "csrf": common.SESSION_CSRF_SECRET,
+                "now": stamp(now),
+                "expires": stamp(expires),
+            },
+        )
 
 
 def main() -> None:

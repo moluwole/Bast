@@ -21,12 +21,13 @@ import orjson
 from bast._action_chain import ActionCall, ActionMiddleware, CallNext
 from bast._client import address_bucket, client_address
 from bast._context import Actor
+from bast._redaction import audit_inputs
 from bast.actions import ActionSpec
 from bast.errors import RateLimited, RateLimitUnavailable
 from bast.hooks import AuditRecord, get_hooks
 from bast.rate_limits.limits import RateLimit
 from bast.rate_limits.store import MICROS, Hit, StoreUnavailable
-from bast.rate_limits.table import LimiterConfig
+from bast.rate_limits.table import SHARED_COUNTERS, LimiterConfig
 
 logger = logging.getLogger("bast.rate_limits")
 
@@ -180,7 +181,7 @@ class Limiter:
             digest = hashlib.blake2b(
                 orjson.dumps(identity), key=self._config.digest_key or b"", digest_size=16
             ).hexdigest()
-            key = f"{call.action}:{digest}"
+            key = f"{SHARED_COUNTERS.get(call.action, call.action)}:{digest}"
             # Two limits that count the same thing at the same rate (`ip` and `credential` for an anonymous
             # caller) are one counter: charge it once, or it would allow half its count.
             if key in seen:
@@ -236,7 +237,7 @@ class Limiter:
                 action=call.action,
                 via=call.via,
                 record_id=None,
-                inputs={},
+                inputs=audit_inputs({}),
                 outcome="denied",
                 error="RateLimited",
             )

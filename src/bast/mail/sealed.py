@@ -68,10 +68,13 @@ def unseal(text: str, *, keys: Sequence[bytes] | None = None) -> dict[str, Any]:
     candidates = candidate_keys(KEY_LABEL) if keys is None else tuple(keys)
     if not candidates:
         raise ConfigurationError("Queued mail is encrypted with a key from APP_KEY: set APP_KEY (panther generate:key)")
+    raw: bytes | None = None
     try:
         raw = base64.b64decode(text, validate=True)
     except (binascii.Error, ValueError):
-        raise ValueError("The queued message is not valid base64") from None
+        pass
+    if raw is None:  # raised outside the `except`, so the exception has no __context__ (the sealed text)
+        raise ValueError("The queued message is not valid base64")
     if len(raw) < _NONCE_BYTES + _TAG_BYTES:
         raise ValueError("The queued message is too short to be a sealed message")
     plaintext: bytes | None = None

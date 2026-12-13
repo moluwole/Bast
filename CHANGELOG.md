@@ -1,0 +1,84 @@
+# Changelog
+
+All notable changes to Bast are recorded here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and Bast follows
+[semantic versioning](https://semver.org/spec/v2.0.0.html) from 2.0.0. Versions are written as Python
+packaging writes them ([PEP 440](https://peps.python.org/pep-0440/)): `2.0.0a1` is the first alpha of
+2.0.0.
+
+What you must change in your application for a release is in the
+[upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md). What each pre-release promises
+is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/stability/).
+
+## [Unreleased]
+
+## [2.0.0a1] - 2026-12-13
+
+The first pre-release of Bast 2 on PyPI. Bast 2 is a rewrite: it shares the name, the `panther` command
+and the Laravel inspiration with 1.x, and nothing else. An alpha may still change its public API; see
+the [stability policy](https://bast.readthedocs.io/en/latest/project/stability/).
+
+Install it pinned, `pip install "Bast[sqlite,auth]==2.0.0a1"`. A plain `pip install Bast` still installs
+1.0.1 until 2.0.0 is released.
+
+### Added
+
+- **Define once, serve everywhere.** Models, actions and policies are declared once and served through
+  one pipeline over REST, GraphQL (queries, mutations and subscriptions over WebSocket), a WebSocket
+  door, and an MCP tool door for AI clients. Every door runs the same validation, authorization,
+  tenancy, audit and events.
+- **A small kernel with opt-in features:** `database`, `auth`, `organizations`, `audit`, `jobs`, `mail`,
+  `storage`, `notifications`, `mcp`, `realtime`, `views`, `rate_limits`, `cache`, `reports` and
+  `observability`, each listed in `config/app.py` and each with its own extra (`Bast[auth]`, ...).
+- **Database:** async SQLAlchemy models, queries and Alembic migrations with a transaction per action,
+  tested on PostgreSQL 16, MySQL 8.4, MariaDB 11.4, SQL Server 2022 and SQLite (oldest supported
+  versions tested weekly); read-only actions refuse writes (and run in READ ONLY transactions on
+  PostgreSQL).
+- **Accounts and access:** users, sign-in with rotating refresh tokens, API keys (list, revoke, rotate),
+  email verification, password reset, roles, invitations, organizations as tenants, personal MCP
+  tokens, and `APP_KEY` rotation without signing everyone out.
+- **Work outside the request:** background jobs on Redis with retries, sealed secret inputs and chunked
+  commits; recurring jobs; mail through named mailers (SMTP, Mailgun, Resend, SES, failover);
+  notifications by mail and in-app; file storage on local or S3-compatible disks with signed links.
+- **Safety by default:** CORS closed by default, cross-site request checks, a request body cap, rate
+  limits on every door, GraphQL depth, root-field, relation-load and connection limits, audit redaction
+  of hidden fields, and secrets kept out of exception chains.
+- **Pages:** server-rendered views with templates, static files and a cookie sign-in.
+- **Operations:** JSON logs, OpenTelemetry traces and metrics, `GET /health` and `GET /ready`,
+  `panther docker` (a Dockerfile and a Compose stack), and a cache with tenant- and policy-safe keys.
+- **Testing:** `bast.testing`, a client that calls an action through every door, fakes for the queue,
+  mail and disks, factories, and a pytest plugin.
+- **The `panther` command:** new projects, generators, migrations, keys, roles, the server, the worker
+  and the scheduler. `bast` is a deprecated alias.
+- **Documentation** at [bast.readthedocs.io](https://bast.readthedocs.io/): a quickstart, a tutorial,
+  feature guides, how-tos, the API reference and the known limitations.
+
+### Changed
+
+- Everything, compared with 1.x. Bast 1.x (Tornado and Orator) is not supported and has no upgrade
+  path other than a rewrite of the application; see
+  [Upgrading to 2.0 from 1.x](https://github.com/moluwole/Bast/blob/main/UPGRADE.md#upgrading-to-20-from-1x).
+  The last 1.x source is at the [`v1-final`](https://github.com/moluwole/Bast/tree/v1-final) tag.
+- Python 3.12 or newer is required.
+
+### Security
+
+- A GraphQL document's shape is bounded before it is validated, on `POST /graphql` and on a WebSocket
+  `subscribe`: at most `GRAPHQL_MAX_TOKENS` tokens (1000; parsing stops at the first one over), at most
+  `GRAPHQL_MAX_SELECTIONS` selections once its fragments are expanded (600), and at most `GRAPHQL_MAX_OVERLAPS`
+  pairs of overlapping selections (1000: fields with one response name, fragment spreads, or a field and a
+  spread, at one place). Over any of them the document is answered `bad_request` and not validated. An HTTP
+  document is also capped before it is parsed, at `GRAPHQL_MAX_DOCUMENT_BYTES` (64 KiB), and a subscription
+  sent over HTTP is refused after one parse instead of three. Validation errors are located in the document by
+  bisection, not by a scan from its start per error, and GraphQL's "Did you mean" suggestions are only given with
+  `DEBUG` on: each compared an unknown name with every name of its type, and they named the schema's fields.
+  Validation runs on the event loop, and a crafted document of a few kilobytes (263 fragments spread into one
+  selection) held it for a large part of a second. A real document past the defaults needs the setting raised.
+- The GraphiQL page (`GRAPHQL_IDE`) does not keep its headers editor, where the bearer token or API key
+  goes, in the browser's `localStorage`: header persistence is off, and the headers GraphiQL saves with each
+  query in its history, favourites and tabs are dropped. Headers saved there by a development snapshot of
+  `main` are removed the next time the page loads on that origin. A Strawberry release whose GraphiQL page
+  Bast cannot change this way is refused when the app is built with `GRAPHQL_IDE` on (`ConfigurationError`).
+
+[Unreleased]: https://github.com/moluwole/Bast/compare/v2.0.0a1...HEAD
+[2.0.0a1]: https://github.com/moluwole/Bast/releases/tag/v2.0.0a1

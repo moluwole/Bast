@@ -7,8 +7,8 @@ way it does, read the [feature pages](../features/index.md) and the
 [architecture](../architecture/index.md) instead. Testing has its own section:
 [Testing a Bast app](../testing/index.md).
 
-Bast is a pre-release (2.0.0.dev0) and is not on PyPI, so every `pip install` here is from a git
-checkout or URL, as in [Installation](../get-started/installation.md).
+Bast 2 is a pre-release (2.0.0a1), so every `pip install` from PyPI here names the version, as in
+[Installation](../get-started/installation.md). In a checkout of Bast, use `pip install -e ".[EXTRAS]"`.
 
 ## Databases
 
@@ -46,7 +46,7 @@ See [the database feature](../features/database.md).
 ## Operations
 
 - [Write scripts and seeds](scripts-and-seeds.md): use your models outside a request, safely.
-- [Deploy with Docker](docker.md): a Dockerfile and a Compose file for the app, a worker, the scheduler, PostgreSQL and Redis.
+- [Deploy with Docker](docker.md): `panther docker` writes a hardened Dockerfile and a development Compose stack for the features you use, and the page covers building and running the image.
 
 ## Not here yet
 

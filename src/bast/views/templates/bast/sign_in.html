@@ -1,0 +1,13 @@
+{% extends "bast/base.html" %}
+{% block title %}Sign in{% endblock %}
+{% block content %}
+<h1>Sign in</h1>
+{% if error %}<p role="alert">{{ error }}</p>{% endif %}
+<form method="post" action="">
+  {{ csrf_field() }}
+  <input type="hidden" name="next" value="{{ next }}">
+  <p><label>Email <input type="email" name="email" value="{{ email }}" autocomplete="username" required></label></p>
+  <p><label>Password <input type="password" name="password" autocomplete="current-password" required></label></p>
+  <p><button type="submit">Sign in</button></p>
+</form>
+{% endblock %}

@@ -20,7 +20,7 @@ from bast import _request_id
 from bast._context import open_context
 from bast.actors import ActorRef
 from bast.jobs.drivers.memory import MemoryDriver
-from bast.jobs.envelope import Envelope
+from bast.jobs.envelope import Envelope, JobStatus
 from bast.jobs.runtime import running_job
 from bast.logging import ContextFilter, JsonFormatter
 from tests.observability.conftest import Telemetry, otel  # noqa: F401  # otel: the fixture, shared from its directory
@@ -129,7 +129,7 @@ async def test_job_fields(capture: Capture) -> None:
         timeout=60, enqueued_at=1.0, not_before=1.0, attempt=2,
     )  # fmt: skip
     driver = MemoryDriver(status_retention=3600, visibility_margin=30)
-    with running_job(driver, job):
+    with running_job(driver, job, JobStatus.queued(job)):
         capture.logger.info("running")
     record = capture.last()
     assert record["job"] == "record_run"

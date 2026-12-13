@@ -41,10 +41,11 @@ class QueueUnavailable(RuntimeError):
     message from the failure: it can hold the Redis URL."""
 
 
-def clean(text: str) -> str:
+def clean(text: str, *, whole: bool = False) -> str:
     """`text` fit for one output line: whitespace and control characters (an envelope's name and id
-    are not checked before a worker prints them) become "?", and it is cut short."""
-    return _UNSAFE.sub("?", text)[:_MAX_FIELD]
+    are not checked before a worker prints them) become "?", and it is cut short (unless `whole`)."""
+    cleaned = _UNSAFE.sub("?", text)
+    return cleaned if whole else cleaned[:_MAX_FIELD]
 
 
 def error_delay(failures: int) -> float:
@@ -79,16 +80,23 @@ def finished_line(envelope: Envelope, state: str, attempts: int) -> str:
     return f"{clean(envelope.name)} {clean(envelope.job_id)} {state} attempts={attempts}"
 
 
+async def _outcome(jobs: JobsRuntime, envelope: Envelope) -> tuple[str, int]:
+    """Run `envelope` to its end: `(state, attempts)` as it was settled. A success is the status the
+    job was acknowledged with (not read back); anything else is read (`finished_status`)."""
+    settled = await run_one(jobs.driver, envelope, clock=jobs.clock)
+    if settled is not None:
+        return settled.state, settled.attempts
+    return await finished_status(jobs.driver, envelope)
+
+
 async def _settle(jobs: JobsRuntime, envelope: Envelope) -> str:
     """Run `envelope` to its end and return its `finished_line`; with the `observability` feature, inside the job's
-    span, whose state is the one `finished_status` read (no second read)."""
+    span, whose state is the line's."""
     instruments = current_instruments()
     if instruments is None:
-        await run_one(jobs.driver, envelope, clock=jobs.clock)
-        return finished_line(envelope, *await finished_status(jobs.driver, envelope))
+        return finished_line(envelope, *await _outcome(jobs, envelope))
     async with instruments.run(envelope) as job:
-        await run_one(jobs.driver, envelope, clock=jobs.clock)
-        state, attempts = await finished_status(jobs.driver, envelope)
+        state, attempts = await _outcome(jobs, envelope)
         job.state = state
     return finished_line(envelope, state, attempts)
 

@@ -17,6 +17,7 @@ from uuid import UUID
 
 from bast.errors import AUDITED_NAME_LENGTH
 from bast._context import Actor, current_context
+from bast._redaction import SENSITIVE_NAME
 from bast.database.session import write_session
 from bast.hooks import AuditRecord
 from bast.models.base import Model
@@ -27,10 +28,6 @@ if TYPE_CHECKING:
     from bast.organizations.models import Organization  # only with the `organizations` feature
 
 REDACTED: Final = "[redacted]"
-_SENSITIVE: Final = re.compile(
-    r"password|passwd|secret|token|authorization|api[_-]?key|credential|cookie|private[_-]?key|session",
-    re.IGNORECASE,
-)
 _ERROR_CLASS: Final = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$")
 _OUTCOMES: Final = ("succeeded", "denied", "failed")
 ERROR_LENGTH: Final = 200
@@ -58,6 +55,8 @@ class AuditEntry(Model):
     error: str | None = field(max_length=ERROR_LENGTH)
     credential: str | None = field(max_length=CREDENTIAL_LENGTH)
     """The credential a call came through when it is not the actor itself: a personal MCP token's name."""
+    chunks: int | None
+    """The chunks a job's `ctx.chunks` loop committed in the attempt; null for anything else."""
 
     class Meta:
         table = "bast_audit_entries"
@@ -73,8 +72,8 @@ class AuditEntry(Model):
         return cls.query().where(organization_id=org)
 
 
-def _clean(value: Any, seen: frozenset[int] = frozenset()) -> Any:
-    """`value` as plain JSON: sensitive keys redacted, everything else stringified or reduced to ids."""
+def _clean(value: Any, seen: frozenset[int] = frozenset(), *, names: bool = True) -> Any:
+    """`value` as plain JSON: sensitive keys redacted when `names`, everything else stringified or reduced to ids."""
     if value is None or isinstance(value, bool | int | float | str):
         return value
     if isinstance(value, Model):
@@ -90,16 +89,52 @@ def _clean(value: Any, seen: frozenset[int] = frozenset()) -> Any:
         out: dict[str, Any] = {}
         for key, item in value.items():  # pyright: ignore[reportUnknownVariableType]
             name = str(key)  # pyright: ignore[reportUnknownArgumentType]
-            out[name] = REDACTED if _SENSITIVE.search(name) else _clean(item, seen)
+            out[name] = REDACTED if names and SENSITIVE_NAME.search(name) else _clean(item, seen, names=names)
         return out
     if isinstance(value, list | tuple | set | frozenset):
-        return [_clean(item, seen) for item in value]  # pyright: ignore[reportUnknownVariableType]
+        return [_clean(item, seen, names=names) for item in value]  # pyright: ignore[reportUnknownVariableType]
     return str(value)
 
 
 def redact(inputs: Mapping[str, Any]) -> dict[str, Any]:
     """A JSON-safe copy of an action's inputs with sensitive values replaced by `"[redacted]"`."""
     return _clean(inputs)
+
+
+async def _write(
+    *,
+    ctx_actor: Actor,
+    organization_id: int | None,
+    action: str,
+    via: str,
+    record_id: int | None,
+    inputs: dict[str, Any],
+    outcome: str,
+    error: str | None,
+    credential: str | None,
+    chunks: int | None = None,
+) -> None:
+    """Validate and write one entry; `inputs` is already JSON-clean and redacted."""
+    if error is not None and not _ERROR_CLASS.fullmatch(error):
+        raise ValueError("Audit error must be an exception class name, not exception text")
+    if outcome not in _OUTCOMES:
+        raise ValueError(f"Audit outcome must be one of {', '.join(_OUTCOMES)}; got {outcome!r}")
+    entry = AuditEntry(
+        organization_id=organization_id,
+        actor_type=ctx_actor.type,
+        actor_id=ctx_actor.id,
+        action=action,
+        via=via,
+        record_id=record_id,
+        inputs=inputs,
+        outcome=outcome,
+        error=error if error is None else error[:ERROR_LENGTH],
+        credential=credential if credential is None else credential[:CREDENTIAL_LENGTH],
+        chunks=chunks,
+    )
+    async with write_session() as session:
+        session.add(entry)
+        await session.commit()
 
 
 async def record(
@@ -113,6 +148,7 @@ async def record(
     outcome: str,
     error: str | None = None,
     credential: str | None = None,
+    chunks: int | None = None,
 ) -> None:
     """Write one audit entry in its own transaction and commit it immediately.
 
@@ -120,41 +156,39 @@ async def record(
     can carry secrets, so anything else raises ValueError. Redaction of `inputs` is key-based;
     secrets inside free-text values are not redacted. `credential` is the name of the credential the
     call came through (never the credential itself); it is a column of its own, so key-based
-    redaction does not touch it.
+    redaction does not touch it. `chunks` is the number of chunks a job's `ctx.chunks` loop committed in
+    the attempt, None for anything else.
     """
-    if error is not None and not _ERROR_CLASS.fullmatch(error):
-        raise ValueError("Audit error must be an exception class name, not exception text")
-    if outcome not in _OUTCOMES:
-        raise ValueError(f"Audit outcome must be one of {', '.join(_OUTCOMES)}; got {outcome!r}")
-    entry = AuditEntry(
+    await _write(
+        ctx_actor=ctx_actor,
         organization_id=organization_id,
-        actor_type=ctx_actor.type,
-        actor_id=ctx_actor.id,
         action=action,
         via=via,
         record_id=record_id,
         inputs=redact(inputs),
         outcome=outcome,
-        error=error if error is None else error[:ERROR_LENGTH],
-        credential=credential if credential is None else credential[:CREDENTIAL_LENGTH],
+        error=error,
+        credential=credential,
+        chunks=chunks,
     )
-    async with write_session() as session:
-        session.add(entry)
-        await session.commit()
 
 
 class DatabaseAuditSink:
-    """The audit hook (`bast.hooks.AuditSink`) of the `audit` feature: entries in `bast_audit_entries`."""
+    """The audit hook (`bast.hooks.AuditSink`) of the `audit` feature: entries in `bast_audit_entries`.
+
+    Every `AuditRecord` arrives already redacted (`audit_inputs`), so the sink only cleans to JSON.
+    """
 
     async def record(self, entry: AuditRecord) -> None:
-        await record(
+        await _write(
             ctx_actor=entry.actor,
             organization_id=entry.organization_id,
             action=entry.action,
             via=entry.via,
             record_id=entry.record_id,
-            inputs=entry.inputs,
+            inputs=_clean(entry.inputs, names=False),
             outcome=entry.outcome,
             error=entry.error,
             credential=entry.credential,
+            chunks=entry.chunks,
         )

@@ -78,3 +78,12 @@ class SealLocker(Job):
 
     async def handle(self, ctx: Context, pin_code: str, replacement: LockerInput) -> None:
         return None
+
+
+class RotateKey(Job):
+    """Rotate a credential: the argument is named like a secret, the note is not."""
+
+    policy = "lockers.seal"
+
+    async def handle(self, ctx: Context, api_token: str, note: str) -> None:
+        return None

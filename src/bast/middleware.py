@@ -14,7 +14,7 @@ listed is the outermost. Feature modules add theirs to `Hooks.middleware`; those
 app, outside its server-error handling (so they see its JSON 500s), and outside the app's own,
 which sit inside it, outside routing.
 
-`doors=` limits a middleware to HTTP requests for those doors' paths (`DOORS`); every other scope,
+`doors=` limits a middleware to HTTP and WebSocket requests for those doors' paths (`DOORS`); every other scope,
 the lifespan included, bypasses it. Without it a middleware sees every scope, as ASGI middleware does.
 
 Action-layer middleware: async functions run around each action a door runs (each REST request, each
@@ -56,6 +56,7 @@ from bast._action_chain import ActionCall, ActionMiddleware, CallNext, action_mi
 from bast.errors import ConfigurationError
 from bast.graphql import PATH as GRAPHQL_PATH
 from bast.mcp import PATH as MCP_PATH
+from bast.realtime import PATH as REALTIME_PATH
 
 __all__ = [
     "DOORS",
@@ -69,7 +70,7 @@ __all__ = [
     "wrap",
 ]
 
-DOORS: Final = ("rest", "graphql", "mcp", "storage", "health")
+DOORS: Final = ("rest", "graphql", "mcp", "storage", "health", "realtime")
 """The door names `Middleware(doors=...)` accepts."""
 
 # Each door's paths: (exact paths, path prefixes).
@@ -79,6 +80,7 @@ _DOOR_PATHS: Final[Mapping[str, tuple[frozenset[str], tuple[str, ...]]]] = {
     "mcp": (frozenset({MCP_PATH}), ()),
     "storage": (frozenset(), ("/storage/",)),
     "health": (frozenset({"/health"}), ()),
+    "realtime": (frozenset({REALTIME_PATH}), ()),
 }
 
 

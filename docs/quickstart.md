@@ -7,9 +7,9 @@ output checked. You need Python 3.12+ and `curl`; `jq` is used to pick values ou
 The app is the reference shop in [`examples/shop`](https://github.com/moluwole/Bast/tree/main/examples/shop): customers, orders, an
 approval step and a checkout. Its README explains the model, roles and policies in full.
 
-Bast 2 is `2.0.0.dev0` and not on PyPI yet, so install it from a checkout of the repository's
-default branch. (Until 2.0 is released, its code lives on the integration branch: if the default
-branch does not have it yet, check that branch out after cloning.)
+The shop lives in the repository, so this quickstart installs Bast from a checkout. For your own app,
+install Bast 2 from PyPI instead, by version (`pip install "Bast[sqlite,auth]==2.0.0a1"`): see
+[Installation](get-started/installation.md).
 
 ## 1. Install
 
@@ -83,7 +83,7 @@ Every module is off until it is listed in `features`. The shop carries its own l
 `shop/config/app.py` (a project of your own puts it in its `config/app.py`):
 
 ```python
-features = ["database", "auth", "organizations", "audit", "jobs", "mail", "storage", "mcp"]
+features = ["database", "auth", "organizations", "audit", "jobs", "mail", "storage", "mcp", "realtime"]
 ```
 
 The `database` feature needs `DATABASE_URL`. A SQLite file keeps the quickstart free of setup; use
@@ -113,6 +113,7 @@ override it.
 ```sh
 echo 'DATABASE_URL=sqlite+aiosqlite:///shop.db' >> .env
 echo 'QUEUE_DRIVER=memory' >> .env
+echo 'REALTIME_BROKER=memory' >> .env
 ```
 
 The shop also lists `jobs`, which queues its customer import. `QUEUE_DRIVER=memory` keeps the queue
@@ -120,6 +121,9 @@ in the server process, so the quickstart needs no Redis. Nothing runs memory-que
 call `/api/customers/import` here: its job would stay `queued` for ever. To see the import
 complete, follow [the shop README](https://github.com/moluwole/Bast/blob/main/examples/shop/README.md#background-jobs) (Redis and
 `panther worker`).
+
+It lists `realtime` too, the WebSocket door at `/realtime` ([Realtime](features/realtime.md)).
+`REALTIME_BROKER=memory` keeps its pushes in the one server process, so it needs no Redis either.
 
 If a feature is missing something, Bast stops at start-up and says what to add: for example
 `'auth' needs 'database': add it to features in config/app.py`, or `APP_KEY must be at least 32

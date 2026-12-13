@@ -10,6 +10,7 @@ import os
 
 os.environ["DATABASE_URL"] = "sqlite+aiosqlite:///:memory:"
 os.environ["APP_KEY"] = "test-key-for-the-memos-tests-at-least-32-bytes"
+os.environ["REALTIME_BROKER"] = "memory"
 os.environ["QUEUE_DRIVER"] = "memory"
 os.environ["MAIL_MAILER"] = "memory"
 

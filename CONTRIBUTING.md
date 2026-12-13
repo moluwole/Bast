@@ -40,7 +40,7 @@ pip install -e ".[dev,postgres]"
 
 ## Running the checks
 
-CI runs these and every one must pass before a pull request can merge: the tests on Python 3.12 and 3.13 (with `-n auto` on SQLite and Postgres, serially on MySQL, MariaDB and SQL Server), pyright on 3.12 (its configured `pythonVersion`).
+CI runs these and every one must pass before a pull request can merge: the tests on Python 3.12 and 3.13 (with `-n auto` on SQLite, Postgres, MySQL and MariaDB, serially on SQL Server), pyright on 3.12 (its configured `pythonVersion`).
 
 ```sh
 uv run pytest -q        # the test suite, on a throwaway SQLite database
@@ -78,15 +78,15 @@ scripts/test-db stop mssql
 
 The script and CI create the SQL Server test database with `READ_COMMITTED_SNAPSHOT ON` (read committed snapshot isolation), which Bast requires on SQL Server: without it a read waits on another transaction's uncommitted write. On SQL Server the test suite also sets `LOCK_TIMEOUT` to 10 seconds on every connection (SQL Server waits forever by default), so a test that blocks on a lock fails with error 1222 instead of hanging. The benchmark ladder tests run only on Postgres and SQLite and are skipped on the others: the benchmark is Postgres-only by design.
 
-The jobs tests run on the in-process queue always, and on Redis too when `TEST_REDIS_URL` is set (without it the Redis ones are skipped). CI sets `TEST_REDIS_URL=redis://localhost:6379/0` against a `redis:7` service. To do the same locally:
+The jobs tests run on the in-process queue always, and on Redis too when `TEST_REDIS_URL` is set (without it the Redis ones are skipped). CI sets `TEST_REDIS_URL=redis://127.0.0.1:6379/0` (an address, so connecting needs no name lookup) against a `redis:7` service. To do the same locally:
 
 ```sh
 docker run -d --rm --name bast-test-redis -p 6379:6379 redis:7
-TEST_REDIS_URL=redis://localhost:6379/0 pytest -q
+TEST_REDIS_URL=redis://127.0.0.1:6379/0 pytest -q
 docker stop bast-test-redis
 ```
 
-The tests use their own `bast:test:` key prefix and delete every key under it before and after each test. Even so, point `TEST_REDIS_URL` at a throwaway Redis rather than one that holds data you care about. Under `pytest -n`, worker *N* uses Redis db *N + 1* and the Postgres database `<name>_gwN` instead of the ones named in the URLs. Only Postgres gets a database per worker: on MySQL, MariaDB and SQL Server the workers would share one database, so run those serially. The worker databases are created on first use and kept, and with `TEST_REDIS_URL` set you can run at most 15 workers (`-n 15`), because Redis has 16 dbs. CI also turns off Postgres's disk syncs (`fsync`, `synchronous_commit`, `full_page_writes`) for speed. That is safe only for a throwaway database. The `dev` extra already includes the `redis` package. It combines with `TEST_DATABASE_URL`.
+The tests use their own `bast:test:` key prefix and delete every key under it before and after each test. Even so, point `TEST_REDIS_URL` at a throwaway Redis rather than one that holds data you care about. Under `pytest -n`, worker *N* uses Redis db *N + 1* and the database `<name>_gwN` (on Postgres, MySQL and MariaDB) instead of the ones named in the URLs. SQL Server has no database per worker yet: run its tests serially. The worker databases are created on first use and kept, and with `TEST_REDIS_URL` set you can run at most 15 workers (`-n 15`), because Redis has 16 dbs. CI also turns off Postgres's disk syncs (`fsync`, `synchronous_commit`, `full_page_writes`) for speed. That is safe only for a throwaway database. The `dev` extra already includes the `redis` package. It combines with `TEST_DATABASE_URL`.
 
 The S3 storage tests (`tests/storage/test_s3_server.py`, marked `s3`) are skipped unless `TEST_S3_URL` is set. `scripts/test-s3` starts a throwaway SeaweedFS server in Docker and prints the line that sets it:
 
@@ -120,10 +120,11 @@ uv run zensical serve      # http://localhost:8000, rebuilt as you save
 
 **A change to public behaviour needs a change to the docs, in the same pull request.** That means a new or changed feature, setting, command, error message, default or limit, and a deprecation or a breaking change (which also goes in `UPGRADE.md`). The pull request template has a checkbox for it.
 
-[Writing the docs](https://bast.readthedocs.io/en/latest/project/writing-docs/) is the guide to how the site is organised, how to add a page, how to include code from `examples/`, how to update the API reference and what each docs check does. The docs checks to run before you push:
+[Writing the docs](https://bast.readthedocs.io/en/latest/project/writing-docs/) is the guide to how the site is organised, how to add a page, how to include code from `examples/`, how to update the API reference and what each docs check does. The docs checks to run before you push, which need `uv sync --extra dev` (the examples import every feature):
 
 ```sh
 uv run pytest tests/docs tests/test_docs_database.py -q   # links, docstrings, CLI docs, examples
+uv run pytest docs -n auto -rs                            # runs the pages' complete Python examples
 uv run zensical build --strict                            # fails on any warning
 ```
 

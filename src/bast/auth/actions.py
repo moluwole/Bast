@@ -42,6 +42,7 @@ from bast._naming import slugify
 from bast._address import check_address
 from bast.hooks import get_hooks
 from bast.errors import InvalidInput, NotFound, PolicyDenied, Unauthenticated
+from bast.events import CREDENTIALS_CHANGED
 from bast.models.base import Model
 from bast.models.query import BIGINT_MAX
 from bast.settings import get_settings
@@ -248,6 +249,8 @@ async def _sign_out_everywhere(
     user = await locked_user(ctx, user_id)
     if user is None:
         return False
+    # Open realtime connections of this user are re-checked (and closed) once this commits.
+    ctx.emit(CREDENTIALS_CHANGED, {"actor_type": "user", "actor_id": str(user_id)})
     if expected_generation is not None:
         table = User.__table__
         current = table.c.session_generation
@@ -380,23 +383,33 @@ class Login(Action):
     async def handle(
         self, ctx: Context, email: Annotated[str, Field(max_length=320)], password: Password
     ) -> dict[str, Any]:
-        # Any string: an account saved before the mailability rule (`Email`) must still sign in, and an
-        # unknown or odd-shaped address gets the answer a wrong password does.
-        user = await User.where(email=email.strip().lower()).first()
-        # Verify even for an unknown email, so the response time does not tell whether it exists.
-        verified_hash = user.password_hash if user is not None else _dummy_hash()
-        verified = await _verify(password, verified_hash)
-        if user is None or not verified or not user.is_active:
-            raise Unauthenticated(_BAD_CREDENTIALS)
-        # Issue under the user lock, and only if the row still has the hash just verified: a password reset
-        # that committed during the (slow) verification means this password is no longer the account's.
-        locked = await locked_user(ctx, user.id)
-        if locked is None or locked.password_hash != verified_hash or not locked.is_active:
-            raise Unauthenticated(_BAD_CREDENTIALS)
-        # Only after the password verified, so a wrong password never learns the account is unverified.
-        if get_settings().email_verification == "required" and not email_verified(locked):
-            raise PolicyDenied("Email address not verified")
-        return await _issue_tokens(locked)
+        return await _issue_tokens(await signed_in_user(ctx, email, password))
+
+
+async def signed_in_user(ctx: Context, email: str, password: str) -> User:
+    """The account `email` and `password` sign in to, locked (`locked_user`) for the rest of the action: what
+    `Login` and the cookie sign-in (`bast.views`) both check, with the same answers.
+
+    `Unauthenticated` ("Invalid email or password") for an unknown email, a wrong password and an inactive
+    account alike, after a password verification in every case (equal timing); `PolicyDenied` ("Email address not
+    verified") under `EMAIL_VERIFICATION=required`, only once the password verified."""
+    # Any string: an account saved before the mailability rule (`Email`) must still sign in, and an
+    # unknown or odd-shaped address gets the answer a wrong password does.
+    user = await User.where(email=email.strip().lower()).first()
+    # Verify even for an unknown email, so the response time does not tell whether it exists.
+    verified_hash = user.password_hash if user is not None else _dummy_hash()
+    verified = await _verify(password, verified_hash)
+    if user is None or not verified or not user.is_active:
+        raise Unauthenticated(_BAD_CREDENTIALS)
+    # Issue under the user lock, and only if the row still has the hash just verified: a password reset
+    # that committed during the (slow) verification means this password is no longer the account's.
+    locked = await locked_user(ctx, user.id)
+    if locked is None or locked.password_hash != verified_hash or not locked.is_active:
+        raise Unauthenticated(_BAD_CREDENTIALS)
+    # Only after the password verified, so a wrong password never learns the account is unverified.
+    if get_settings().email_verification == "required" and not email_verified(locked):
+        raise PolicyDenied("Email address not verified")
+    return locked
 
 
 async def _is_reuse(ctx: Context, token: RefreshToken) -> bool:
@@ -572,6 +585,65 @@ class ResetPassword(Action):
         return {"ok": True}
 
 
+WRONG_PASSWORD: Final = "The current password is wrong"
+
+
+def _signed_in_user_id(ctx: Context) -> int:
+    """The calling user's id; `PolicyDenied` for any other caller (an API key has no password or sessions)."""
+    user_id = user_id_of(ctx.actor)
+    if user_id is None:
+        raise PolicyDenied("Only a signed-in user can do this")
+    return user_id
+
+
+class ChangePassword(Action):
+    """Change your own password, giving the current one; signs the account out of every session.
+
+    Every refresh token, access token and browser session of the account ends, this caller's included: an API
+    client signs in again with the new password (the cookie sign-in starts a new session for the browser that made
+    the change). A wrong current password is refused as invalid input, not as a failed sign-in."""
+
+    policy = "authenticated"
+    requires = ("auth",)
+    path = "/auth/change-password"
+
+    async def handle(self, ctx: Context, current_password: Password, new_password: NewPassword) -> dict[str, Any]:
+        user_id = _signed_in_user_id(ctx)
+        user = await User.find(user_id)
+        if user is None or not user.is_active:
+            raise Unauthenticated("Invalid or expired access token")
+        verified_hash = user.password_hash
+        if not await _verify(current_password, verified_hash):
+            raise InvalidInput(WRONG_PASSWORD, details={"current_password": "Wrong password"})
+        password_hash = await hash_new_password(new_password)
+        await _revoke_refresh_tokens(ctx, user_id)
+        # The new password and the session marker in one UPDATE under the user lock, and only if the row still has
+        # the hash just verified: a reset or another change that committed meanwhile wins.
+        locked = await locked_user(ctx, user_id)
+        if locked is None or locked.password_hash != verified_hash or not locked.is_active:
+            raise InvalidInput(WRONG_PASSWORD, details={"current_password": "Wrong password"})
+        locked.password_hash = password_hash
+        locked.session_generation = generation_of(locked) + 1
+        await locked.save()
+        # Open realtime connections of this user are re-checked (and closed) once this commits.
+        ctx.emit(CREDENTIALS_CHANGED, {"actor_type": "user", "actor_id": str(user_id)})
+        return {"ok": True}
+
+
+class SignOutEverywhere(Action):
+    """Sign your account out of every session: every refresh token, access token and browser session ends, this
+    caller's included."""
+
+    policy = "authenticated"
+    requires = ("auth",)
+    path = "/auth/sign-out-everywhere"
+
+    async def handle(self, ctx: Context) -> dict[str, Any]:
+        if not await _sign_out_everywhere(ctx, _signed_in_user_id(ctx)):
+            raise Unauthenticated("Invalid or expired access token")
+        return {"ok": True}
+
+
 # --- API keys ------------------------------------------------------------------------------------
 
 
@@ -678,6 +750,8 @@ async def _delete_api_key(ctx: Context, key: ApiKey) -> None:
     )
     if cast(CursorResult[Any], result).rowcount != 1:
         raise NotFound("API key not found")
+    # Open realtime connections with this key are re-checked (and closed) once this commits.
+    ctx.emit(CREDENTIALS_CHANGED, {"actor_type": "api_key", "actor_id": str(key.id)})
 
 
 def _check_owner_key(ctx: Context, key: ApiKey, verb: str) -> None:

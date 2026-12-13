@@ -154,7 +154,10 @@ echo what the client sent:
 - A body that is not parsable JSON (including JSON nested deeper than 1024 levels) gets `400` with
   `{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}`.
 
-A body over 4 MiB gets `413`.
+A body over `REQUEST_MAX_BYTES` (1 MiB by default) gets `413`, refused on its `Content-Length` before a
+byte is read or the moment it passes the cap, with
+`{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Request body too large","data":{"code":"too_large","max_bytes":1048576}}}`.
+It is not audited: no caller is known yet.
 
 ## Audit
 
@@ -221,6 +224,6 @@ The path is fixed at `/mcp`. The door also reads `APP_URL` (for the `Origin` che
 - Reference: [MCP](../reference/mcp.md), [the kernel](../reference/bast.md) (`Action.tool`,
   `Action.tool_description`).
 - Concepts: [AI safety](../ai-safety.md), [the action pipeline](../architecture/action-pipeline.md),
-  [REST and GraphQL doors](../architecture/doors.md), [actions](../actions.md), [models](../models.md).
+  [REST, GraphQL, MCP and WebSocket doors](../architecture/doors.md), [actions](../actions.md), [models](../models.md).
 - Features: [personal MCP tokens](mcp-tokens.md), [auth](auth.md), [organizations](organizations.md),
   [audit](audit.md).

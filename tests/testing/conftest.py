@@ -38,7 +38,7 @@ async def built_app(module: str, features: Sequence[str], tmp_path: Path, settin
 
 @pytest.fixture
 async def app(tmp_path: Path, settings: Settings, fresh_process: None) -> AsyncIterator[Bast]:
-    async with built_app(APP_MODULE, ("database", "mcp"), tmp_path, settings) as built:
+    async with built_app(APP_MODULE, ("database", "mcp", "realtime"), tmp_path, settings) as built:
         yield built
 
 
@@ -50,13 +50,21 @@ async def client(app: Bast) -> AsyncIterator[TestClient]:
 
 @pytest.fixture
 async def auth_client(tmp_path: Path, settings: Settings, fresh_process: None) -> AsyncIterator[TestClient]:
-    features = ("database", "auth", "organizations", "mcp")
+    features = ("database", "auth", "organizations", "mcp", "realtime")
     async with built_app(AUTH_APP_MODULE, features, tmp_path, settings) as built, TestClient(built) as c:
         yield c
 
 
 @pytest.fixture
 async def plain_auth_client(tmp_path: Path, settings: Settings, fresh_process: None) -> AsyncIterator[TestClient]:
-    async with built_app(AUTH_APP_MODULE, ("database", "auth", "mcp"), tmp_path, settings) as built, TestClient(built) as c:
+    async with built_app(AUTH_APP_MODULE, ("database", "auth", "mcp", "realtime"), tmp_path, settings) as built, TestClient(built) as c:
         yield c
 
+
+@pytest.fixture
+async def subscribing(tmp_path: Path, settings: Settings, fresh_process: None) -> AsyncIterator[TestClient]:
+    """The subscription shop (tests/apps/subscriptionshop.py) with real users: something to subscribe to."""
+    features = ("database", "auth", "organizations", "audit", "realtime")
+    configured = settings.model_copy(update={"realtime_broker": "memory", "rate_limit_store": "memory"})
+    async with built_app("tests.apps.subscriptionshop", features, tmp_path, configured) as built, TestClient(built) as c:
+        yield c

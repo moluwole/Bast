@@ -10,15 +10,16 @@ hide:
 </h1>
 
 Bast is an async Python framework for building APIs. You write your **models**, **actions** and
-**policies** once. Bast serves them as a REST API, a GraphQL API and AI tools (MCP) through **one pipeline**: the
+**policies** once. Bast serves them as a REST API, a GraphQL API, AI tools (MCP) and a WebSocket with live pushes through **one pipeline**: the
 same validation, authorization, organization scoping, transaction, audit and events, whichever
 door a request comes through.
 
-!!! info "Status: `2.0.0.dev0`, in development"
-    Bast 2 is a rewrite and is not on PyPI yet; you install it from a git checkout. Anything may
-    change before 2.0.0. The `Bast` package on PyPI is the old 1.x series, a different framework
-    (see [Upgrading from 1.x](project/upgrading.md)). Bast 2 needs **Python 3.12 or newer**; CI
-    tests 3.12 and 3.13.
+!!! info "Status: `2.0.0a1`, an alpha"
+    Bast 2 is a rewrite, on PyPI as a pre-release: install it by version,
+    `pip install "Bast[sqlite,auth]==2.0.0a1"` ([Installation](get-started/installation.md)). Its API may
+    change before 2.0.0 ([API stability](project/stability.md)). A plain `pip install Bast` still gets
+    the old 1.x series, a different framework (see [Upgrading from 1.x](project/upgrading.md)). Bast 2
+    needs **Python 3.12 or newer**; CI tests 3.12 and 3.13.
 
 ## A first look
 
@@ -90,8 +91,8 @@ database, accounts and organizations.
 
 | | |
 |---|---|
-| **One definition, two APIs** | Every action and exposed model is served over REST (`/api`) and GraphQL (`/graphql`) with the same rules. See [REST and GraphQL doors](architecture/doors.md). With `mcp` on, the actions you mark are also served to AI agents as tools: see [MCP](features/mcp.md) and [AI safety](ai-safety.md). |
-| **Opt-in features** | `database`, `auth`, `organizations`, `audit`, `jobs`, `mail`, `storage`, `mcp` and `rate_limits` are off until you list them. A feature that is off adds no code, routes or tables. See [Features](features/index.md). |
+| **One definition, two APIs** | Every action and exposed model is served over REST (`/api`) and GraphQL (`/graphql`) with the same rules. See [REST and GraphQL doors](architecture/doors.md). With `mcp` on, the actions you mark are also served to AI agents as tools: see [MCP](features/mcp.md) and [AI safety](ai-safety.md). With `realtime` on, a WebSocket door at `/realtime` runs the same pipeline and pushes live updates to the people allowed to see them: see [Realtime](features/realtime.md). |
+| **Opt-in features** | `database`, `auth`, `organizations`, `audit`, `jobs`, `mail`, `storage`, `notifications`, `mcp`, `oauth`, `realtime`, `views`, `rate_limits`, `cache` and `reports` are off until you list them. A feature that is off adds no code, routes or tables. See [Features](features/index.md). |
 | **Authorization by default** | Every action names a policy, and records are checked before your code runs. See [Policies](policies.md). |
 | **Multi-tenancy built in** | With `organizations` on, every record, role, file and job belongs to an organization, and queries are scoped for you. See [Tenant isolation](architecture/tenant-isolation.md). |
 | **Fails at start-up, not in production** | Misspelled features, missing settings and missing packages stop the app when it is built, with a message naming the fix. |
@@ -102,8 +103,9 @@ database, accounts and organizations.
 Bast fits an **API-first, multi-tenant business application**: a backend for a web or mobile
 front end, where most of the work is "who may do what to which records".
 
-Bast is probably not the right choice today if you need server-rendered HTML pages, WebSockets or
-GraphQL subscriptions, or a stable release with
+Bast also serves [server-rendered pages](features/views.md) with a [cookie sign-in](features/sign-in.md),
+for an admin area or a simple site next to the API. It is probably not the right choice today if you need
+GraphQL subscriptions, replay of missed pushes, a frontend build pipeline, or a stable release with
 a long support history. [Not in Bast yet](project/not-yet.md) and
 [Known limitations](limitations.md) list the details.
 

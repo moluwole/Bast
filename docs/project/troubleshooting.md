@@ -20,7 +20,7 @@ it is the exception itself.
 | `APP_KEY must be at least 32 bytes long` | Run `panther generate:key`, or set a longer `APP_KEY`. A shorter key is not accepted. |
 | `'jobs' needs REDIS_URL (or QUEUE_DRIVER=memory): set it in the environment or .env` | Set `REDIS_URL`, or use `QUEUE_DRIVER=memory` for tests and scripts. |
 | `invalid settings for database_lock_timeout (values withheld)` | A setting has an invalid value. The message names the setting and never the value. |
-| `Unknown feature 'databse': the features are observability, database, auth, organizations, audit, jobs, mail, storage, mcp` | A misspelled feature name. (From the source; not run.) |
+| `Unknown feature 'databse': the features are observability, database, auth, organizations, audit, jobs, mail, storage, notifications, mcp, oauth, realtime, views, rate_limits, cache, reports` | A misspelled feature name. (From the source; not run.) |
 | `'auth' needs: pip install 'Bast[auth]'` | The feature's packages are not installed. Install the extra it names. (From the source; not run.) |
 
 Things to check when none of those match:
@@ -68,7 +68,7 @@ Every REST error has this shape:
 | 404 | `not_found` | No such route, or no such record (or, with organizations, none the caller can see). |
 | 422 | `validation_error` | The input is invalid; `details` lists the fields. |
 | 429 | `rate_limited` | The caller is over a [rate limit](../features/rate-limiting.md); `Retry-After` says how many seconds to wait. |
-| 503 | `busy` | A lock wait timed out, or the rate-limit store is unreachable and a limit fails closed; the response has a `Retry-After` header. |
+| 503 | `busy` | A lock wait or a database statement timed out, or the rate-limit store is unreachable and a limit fails closed; the response has a `Retry-After` header. |
 | 500 | `internal_error` | A server error; the message is always `Internal server error`. The cause is in the log. |
 
 ### I sent no token and got 403, not 401
@@ -136,7 +136,8 @@ over a normal HTTP 200:
 {"data":null,"errors":[{"message":"Cannot query field 'due_date' on type 'Note'. Did you mean 'dueDate'?","locations":[{"line":1,"column":22}],"extensions":{"code":"bad_request"}}]}
 ```
 
-Write `dueDate`. The same goes for input fields in a mutation. REST keeps the Python names
+The "Did you mean" part is there with `DEBUG` on; with it off the message stops after the type. Write `dueDate`.
+The same goes for input fields in a mutation. REST keeps the Python names
 (`due_date`). `bad_request` is also what you get for a query past the limits: depth 10, 20 root
 fields (fixed) and 2000 relation fields resolved (`GRAPHQL_MAX_RELATION_LOADS`).
 

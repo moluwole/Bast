@@ -57,8 +57,13 @@ For `POST` and `PATCH`, the door reads the whole request body before it opens th
 body slowly then holds no database connection while it does. The body is parsed later, after the
 caller is resolved, so a refused caller is refused before its input is looked at.
 
-The cost is that an unauthenticated request's body is read before it is refused. Bast sets no limit
-on the body size: put one in front (see [limitations](../limitations.md#operations)).
+The cost is that an unauthenticated request's body is read before it is refused. So every body is
+capped first, below every door and every middleware
+([`bast.body_limit`](https://github.com/moluwole/Bast/blob/main/src/bast/body_limit.py)): at
+`REQUEST_MAX_BYTES` (1 MiB), or `REQUEST_UPLOAD_MAX_BYTES` for a multipart body to a route whose action takes an `Upload`.
+A `Content-Length` over the cap is refused before a byte is read, and a streamed body the moment it
+passes it, with `413 too_large`. An oversized body is not audited: it is refused before the caller is
+known (see [limitations](../limitations.md#operations)).
 
 ## 3. The request session
 
@@ -118,6 +123,13 @@ reads the organization header:
 - **An API key:** the header must name the key's own organization, else `403`.
 - **No credentials:** `401`, because you cannot act in an organization anonymously.
 - A header that is not an integer, or sent twice, is `422`.
+
+**A deferred check is never lost.** The fold remembers every user a step left unchecked, with the
+token's session generation, and once every step has run it checks the account of any whose check it
+did not see pass. A caller step installed between `auth` and `organizations` (or among the steps another
+step runs itself, as the MCP door's personal-token step does) that rebuilds the caller and drops the
+pending user therefore cannot let a deactivated or signed-out user through: the request is still
+`401`. With the built-in steps the organization step's check is seen, so this costs no query.
 
 **Which error wins.** The order is fixed, and a test pins it: a bad or expired token, or a user who
 is gone or inactive, is `401` before the organization header is even looked at. Then a malformed

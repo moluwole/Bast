@@ -12,10 +12,13 @@ from sqlalchemy import event
 from sqlalchemy.pool import Pool
 
 from bast import settings as bast_settings
-from bast import actions, events, hooks, policies
+from bast import actions, events, hooks, policies, subscriptions
+from bast.realtime import channels
 from bast import audit as _audit  # noqa: F401  # registers the built-in models and actions before any snapshot
 from bast import auth as _auth  # noqa: F401
+from bast import notifications as _notifications  # noqa: F401
 from bast import organizations as _organizations  # noqa: F401
+from bast.views import signin as _signin  # noqa: F401  # the cookie sign-in's internal actions and session model
 from bast.app import Bast
 from bast.database import engine as bast_db
 from bast.models import registry
@@ -72,7 +75,7 @@ suite proves that with it off nothing changes."""
 
 
 def pytest_configure(config: pytest.Config) -> None:
-    """Under `pytest -n` (pytest-xdist), give each worker its own Postgres database and Redis db.
+    """Under `pytest -n` (pytest-xdist), give each worker its own database (Postgres, MySQL, MariaDB) and Redis db.
 
     The suite shares one `TEST_DATABASE_URL` database (fixtures create and drop every table in it) and
     one `TEST_REDIS_URL` keyspace (flushed around each Redis test), so parallel workers would wipe each
@@ -141,6 +144,7 @@ def settings(monkeypatch: pytest.MonkeyPatch) -> bast_settings.Settings:
         database_url="sqlite+aiosqlite://",
         app_key=SecretStr("test-secret-key-at-least-32-bytes-long"),
         mail_mailer="memory",  # mail the app sends is kept in the memory transport, never delivered
+        realtime_broker="memory",  # the WebSocket door's pushes stay in the process: no Redis needed
     )
     monkeypatch.setattr(bast_settings, "_settings", test_settings)
     return test_settings
@@ -252,11 +256,16 @@ def fresh_process() -> Iterator[None]:
 
 @pytest.fixture(autouse=True)
 def policy_registry() -> Iterator[None]:
-    """Policy, event-handler and action registrations made by a test never leak into the next one (built-ins survive)."""
+    """Policy, event-handler, action and page registrations made by a test never leak into the next one (built-ins survive)."""
+    from bast.views import pages
+
     with (
+        pages._registry_snapshot(),  # pyright: ignore[reportPrivateUsage]
         policies._registry_snapshot(),  # pyright: ignore[reportPrivateUsage]
         events._registry_snapshot(),  # pyright: ignore[reportPrivateUsage]
         actions._registry_snapshot(),  # pyright: ignore[reportPrivateUsage]
+        channels._registry_snapshot(),  # pyright: ignore[reportPrivateUsage]
+        subscriptions._registry_snapshot(),  # pyright: ignore[reportPrivateUsage]
     ):
         yield
 

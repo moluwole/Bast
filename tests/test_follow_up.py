@@ -533,16 +533,15 @@ async def test_follow_ups_survive_a_time_limit_that_ends_during_the_rollback(
     """The action refuses just inside its limit, the rollback is slow, and the limit turns the refusal
     into a TimeoutError: the refusal's follow-ups still run (under the floor). They were recorded as the
     refusal left the action's context, before the rollback."""
-    from sqlalchemy.ext.asyncio.session import AsyncSessionTransaction
+    from sqlalchemy.ext.asyncio import AsyncSession
 
-    real = AsyncSessionTransaction.__aexit__
+    real = AsyncSession.rollback
 
-    async def slow_exit(self: AsyncSessionTransaction, *exc: Any) -> None:
-        if exc[0] is not None:  # rolling back
-            await asyncio.sleep(0.5)
-        await real(self, *exc)
+    async def slow_rollback(self: AsyncSession) -> None:
+        await asyncio.sleep(0.5)
+        await real(self)
 
-    monkeypatch.setattr(AsyncSessionTransaction, "__aexit__", slow_exit)
+    monkeypatch.setattr(AsyncSession, "rollback", slow_rollback)
     with pytest.raises(TimeoutError):
         await run_action(actions["late_refusal"], {"spend": 0.1}, actor=SYSTEM, organization_id=None, via="job", timeout=0.3)
     audit = await _audit()

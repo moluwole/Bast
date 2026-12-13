@@ -8,14 +8,44 @@ can add a transport with no change to Bast.
 """
 
 import importlib.metadata
-from collections.abc import Callable, Mapping
+import re
+from collections.abc import Callable, Generator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Any, Final, Protocol
 
 from bast.errors import ConfigurationError, NotRetryable
 from bast.mail.message import Message
 
 ENTRY_POINT_GROUP = "bast.mail.transports"
+
+_IDEMPOTENCY_KEY: Final = re.compile(r"[!-~]{1,256}")
+"""Printable ASCII, no space, 1 to 256 characters: what Resend accepts, and safe in any header."""
+_idempotency_key: ContextVar[str | None] = ContextVar("bast_mail_idempotency_key", default=None)
+
+
+def idempotency_key() -> str | None:
+    """The key that names this delivery, for a transport whose provider deduplicates on one (Resend's
+    `Idempotency-Key` header), else None.
+
+    A queued mail (`SendMail`) sets it to one value per job, the same on every retry: a retry after a
+    timeout the provider had in fact accepted is not delivered twice. A message sent directly (no `jobs`
+    feature) has none: Bast never retries it."""
+    return _idempotency_key.get()
+
+
+@contextmanager
+def using_idempotency_key(key: str) -> Generator[None]:
+    """Inside, `idempotency_key()` is `key`. ValueError (never quoting it) unless it is 1 to 256 printable
+    ASCII characters without a space."""
+    if not _IDEMPOTENCY_KEY.fullmatch(key):
+        raise ValueError("An idempotency key must be 1 to 256 printable ASCII characters without a space")
+    token = _idempotency_key.set(key)
+    try:
+        yield
+    finally:
+        _idempotency_key.reset(token)
 
 
 @dataclass(frozen=True)
@@ -35,6 +65,10 @@ class RetryableMailError(MailError):
 
 class PermanentMailError(MailError, NotRetryable):
     """Delivery failed and trying again cannot help: a refused recipient or sender, other HTTP 4xx."""
+
+
+class MailExpired(PermanentMailError):
+    """A queued mail older than `MAIL_JOB_MAX_AGE` when a worker took it: parked, never sent."""
 
 
 class Transport(Protocol):

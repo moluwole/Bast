@@ -210,10 +210,11 @@ async def _read_page(entry: Schedule, after: int, run: _Pass) -> list[int]:
     if read in done:
         return read.result()
     read.cancel()
+    # Held before the grace, not after it: a pass cancelled during the grace (shutdown) must not drop
+    # the only strong reference to a read that is still cleaning up. `_forget` lets go once it ends.
+    _abandoned.add(read)
+    read.add_done_callback(_forget)
     await asyncio.wait({read}, timeout=READ_CLEANUP_GRACE)
-    if not read.done():
-        _abandoned.add(read)
-        read.add_done_callback(_forget)
     raise TimeoutError
 
 

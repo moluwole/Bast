@@ -1,0 +1,14 @@
+  db:
+    image: postgres:17@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9
+    environment:
+      POSTGRES_DB: bast
+      POSTGRES_USER: bast
+      POSTGRES_PASSWORD: "${DB_PASSWORD:-change-me}"
+    volumes:
+      - db:/var/lib/postgresql/data
+    healthcheck:
+      # Over TCP: during its first start Postgres listens on the socket only, then restarts.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "bast", "-d", "bast"]
+      interval: 5s
+      timeout: 5s
+      retries: 20

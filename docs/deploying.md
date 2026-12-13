@@ -48,7 +48,7 @@ Where each part is covered:
 | TLS, rate limits | [Reverse proxy and HTTPS](deployment/reverse-proxy.md) |
 | Logs, `/health`, what to monitor | [Observability](deployment/observability.md) |
 | Everything, as a list | [Production checklist](deployment/checklist.md) |
-| A container image | [Deploy with Docker](how-to/docker.md) |
+| A container image, and a local stack | [Deploy with Docker](how-to/docker.md): `panther docker` writes the Dockerfile and a development Compose file. There is no official image yet ([why](how-to/docker.md#official-image-not-yet)) |
 
 ## Settings
 
@@ -155,10 +155,12 @@ Worker serving default, mail (concurrency 4)
 - Delivery is at least once: a job whose worker dies is run again. Write jobs that can safely run
   twice.
 - The queue needs one Redis or Valkey 7+ server, not a cluster. Keep it private and give it a
-  password: jobs are signed with `APP_KEY` but not encrypted (queued mail excepted), so their
+  password: jobs are signed with `APP_KEY` but not encrypted (queued mail and [secret inputs](features/jobs.md#secret-inputs) excepted), so their
   inputs sit in it as plain JSON. Without an `APP_KEY` nothing is signed, and anyone who can write
   to Redis can run any job as a system actor with every role. The clocks of worker hosts must
   agree to well within `JOB_VISIBILITY_MARGIN` (30 seconds by default).
+- In a container, give the worker `--heartbeat PATH` and a health check that runs
+  `python -m bast.health --heartbeat PATH` (the light form of `panther health --heartbeat PATH`): see [Deploy with Docker](how-to/docker.md#health-checks-for-workers-and-schedulers).
 
 `panther jobs:failed` lists jobs that failed for good, and `panther jobs:retry JOB_ID` queues one
 again; check it regularly, as nothing alerts you to a parked job (see
@@ -180,7 +182,7 @@ Scheduler serving 1 entry
 
 It prints each entry with its next run. You may run more than one scheduler for availability: each
 run is still queued at most once. Their hosts' clocks must agree within two hours. It stops on
-SIGTERM. More in [Recurring jobs](features/scheduling.md#recurring-jobs).
+SIGTERM. It takes `--heartbeat PATH` too, for a container health check. More in [Recurring jobs](features/scheduling.md#recurring-jobs).
 
 ## Before you go live
 

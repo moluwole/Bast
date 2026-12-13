@@ -7,6 +7,7 @@ migrations. This page lists what it does, in order, and why Bast prefers to fail
 The code is [`app.py`](https://github.com/moluwole/Bast/blob/main/src/bast/app.py). Its module
 docstring is the short version of this page.
 
+<!-- skip: next "needs a project's models, actions and policies packages" -->
 ```python
 # app.py
 from bast import Bast

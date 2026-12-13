@@ -6,6 +6,8 @@ Import these from `bast.jobs` (the `jobs` feature). `Job`, `Schedule` and the sc
 
 ::: bast.jobs.worker.QueueUnavailable
 
+::: bast.jobs.chunks.DeliveryLost
+
 ::: bast.jobs.schedule.Schedule
 
 ::: bast.jobs.cron.daily

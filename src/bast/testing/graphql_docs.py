@@ -172,6 +172,33 @@ def document_for(
     return f"{operation} {{ {call} }}", variables
 
 
+def subscription_document(
+    schema: strawberry.Schema, field: str, *, select: str | None = None, arguments: Mapping[str, Any] | None = None
+) -> tuple[str, dict[str, Any]]:
+    """The document subscribing to the `Subscription` field `field` (`orderCreated`, `orderUpdated`, a declared
+    event's field) and its variables. `arguments` are the field's arguments by GraphQL name (`{"id": 3}` for
+    `orderUpdated`), declared as variables typed as the schema types them; `ValueError` for one the field does
+    not have, `LookupError` for no such field. `select` replaces the default selection (as `document_for`: every
+    scalar, enum and JSON field of the event's type; a scalar event has none)."""
+    root = _view(schema).core.subscription_type
+    if root is None or field not in root.fields:
+        raise LookupError(f"The GraphQL schema has no Subscription field {field!r}")
+    gql_field = root.fields[field]
+    given = dict(arguments or {})
+    unknown = [name for name in given if name not in gql_field.args]
+    if unknown:
+        raise ValueError(f"Subscription.{field} has no argument(s) {', '.join(map(repr, unknown))}")
+    view = _view(schema)
+    declarations = [f"${name}: {_type(gql_field.args[name])}" for name in given]
+    variables = {name: _variable(view, _type(gql_field.args[name]), jsonable_input(value)) for name, value in given.items()}
+    selection = select if select is not None else _default_selection(_type(gql_field))
+    call = f"{field}({', '.join(f'{name}: ${name}' for name in given)})" if given else field
+    if selection:
+        call = f"{call} {{ {selection} }}"
+    operation = f"subscription({', '.join(declarations)})" if declarations else "subscription"
+    return f"{operation} {{ {call} }}", variables
+
+
 def _variable(view: _View, tp: Any, value: Any) -> Any:
     """A JSON input value with each object's REST keys renamed to its input type's field names
     (keys the type does not have are sent as given: GraphQL answers for them)."""

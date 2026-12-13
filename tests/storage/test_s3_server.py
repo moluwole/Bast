@@ -351,3 +351,19 @@ async def test_a_view_post_link_cannot_reach_another_key_under_its_prefix(bucket
         assert not await driver.exists("org-2/secret.txt")
     finally:
         await driver.close()
+
+
+async def test_a_link_signed_for_the_public_endpoint_downloads(bucket: str) -> None:
+    """The disk talks to the server as 127.0.0.1; its links name `localhost`, as a browser on the host would."""
+    settings = _settings()
+    port = urlsplit(settings["endpoint"]).port
+    disk = S3Disk("s3", bucket=bucket, **{**settings, "endpoint": f"http://127.0.0.1:{port}"}, public_endpoint=f"http://localhost:{port}")
+    try:
+        await disk.put("hello.txt", b"hello", content_type="text/plain")
+        link = await disk.download_link("hello.txt")
+        assert link.startswith(f"http://localhost:{port}/{bucket}/hello.txt?")
+        async with httpx.AsyncClient() as http:
+            got = await http.get(link)
+        assert got.status_code == 200 and got.content == b"hello"
+    finally:
+        await disk.close()

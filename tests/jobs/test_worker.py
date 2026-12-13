@@ -159,3 +159,31 @@ async def test_a_failed_run_is_reported_as_retrying_then_failed(build: Build) ->
 async def test_a_line_never_carries_control_characters_from_an_envelope() -> None:
     assert worker.clean("a\nb\x1b[31m c") == "a?b??31m?c"
     assert len(worker.clean("x" * 1000)) <= 200
+
+
+async def test_a_success_is_reported_without_reading_the_status_back(build: Build) -> None:
+    await build()
+    job_id = await dispatch("x")
+    jobs = runtime()
+    reads: list[str] = []
+    inner = jobs.driver
+
+    class Counting:
+        async def get_status(self, job_id: str) -> object:
+            reads.append(job_id)
+            return await inner.get_status(job_id)
+
+        def __getattr__(self, name: str) -> object:
+            return getattr(inner, name)
+
+    jobs.driver = Counting()  # type: ignore[assignment]
+    stop = asyncio.Event()
+    lines: list[str] = []
+
+    def report(line: str) -> None:
+        lines.append(line)
+        stop.set()
+
+    await asyncio.wait_for(worker.work(jobs, ("default",), concurrency=1, stop=stop, report=report, wait=0.01), 10)
+    assert lines == [f"record_run {job_id} succeeded attempts=1"]
+    assert reads == [job_id]  # only the read before the run

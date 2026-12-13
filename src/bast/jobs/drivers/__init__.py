@@ -69,7 +69,10 @@ class QueueDriver(Protocol):
 
     async def set_status(self, status: JobStatus) -> None:
         """Store `status`, unfenced; a finished one expires after `job_status_retention` seconds.
-        An unfinished status never replaces a finished one (nor takes its expiry away)."""
+        An unfinished status never replaces a finished one (nor takes its expiry away).
+
+        Never for a job in flight: its worker settles from the status it last wrote (fenced, with
+        `update_status`), so an unfenced write in between would be overwritten by the ack."""
         ...
 
     async def update_status(self, envelope: Envelope, status: JobStatus) -> bool:

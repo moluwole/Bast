@@ -14,7 +14,7 @@ from email import message_from_bytes, policy
 from email.message import EmailMessage
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Literal
+from typing import Any, Literal
 
 import httpx
 import pytest
@@ -679,3 +679,34 @@ def test_ses_profile_with_static_keys_is_refused() -> None:
         SesTransport(KEY, SECRET, "eu-west-1", profile="mailer")
     with pytest.raises(ConfigurationError, match=r"profile.*key"):
         transport_factory("ses")({"key": KEY, "secret": SECRET, "region": "eu-west-1", "profile": "mailer"})
+
+
+async def test_ses_attachment_keeps_its_content_type_parameters() -> None:
+    backend = Backend(OK)
+    transport = build(backend.client())
+    message = Message(
+        to=("a@example.com",), subject="Hi", text="x",
+        attachments=(Attachment("notes.txt", b"hi", "text/plain;\tcharset=iso-8859-1;"),),
+    )
+    await transport.send(message, sender="shop@example.com")
+    await transport.close()
+    raw = base64.b64decode(json.loads(backend.requests[0].content)["Content"]["Raw"]["Data"], validate=True)
+    parsed = message_from_bytes(raw, policy=policy.default)
+    assert isinstance(parsed, EmailMessage)
+    [attachment] = list(parsed.iter_attachments())
+    assert (attachment.get_content_type(), attachment.get_param("charset")) == ("text/plain", "iso-8859-1")
+
+
+def test_serialize_turns_a_header_the_email_package_refuses_into_a_permanent_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    from email.errors import MessageError  # HeaderWriteError (3.12.5+) is one; 3.12.3 has no such class
+    from email.message import EmailMessage as Mime
+
+    from bast.mail.mime import serialize
+
+    def refuse(*args: Any, **kwargs: Any) -> bytes:
+        raise MessageError("folded header contains newline")
+
+    monkeypatch.setattr(Mime, "as_bytes", refuse)
+    with pytest.raises(PermanentMailError, match="refuses") as info:
+        serialize(Mime())
+    assert info.value.__context__ is None and info.value.__cause__ is None

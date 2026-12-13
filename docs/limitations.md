@@ -1,12 +1,11 @@
 # Known limitations
 
 Bast 2 is a first release. Know these before you depend on it. The list is grouped by where you will meet
-each limit. What Bast does not have at all (sessions, federated login, WebSockets and the
+each limit. What Bast does not have at all (federated login, live queries and the
 rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that exist but have an edge.
 
-- Eleven features exist (`observability`, `database`, `auth`, `organizations`, `audit`, `jobs`, `mail`, `storage`,
-  `mcp`, `oauth`, `rate_limits`).
-  Notifications and reports are planned, not built.
+- Sixteen features exist (`observability`, `database`, `auth`, `organizations`, `audit`, `jobs`, `mail`, `storage`,
+  `notifications`, `mcp`, `oauth`, `realtime`, `views`, `rate_limits`, `cache`, `reports`). Reports have no file exports or schedules yet.
 - The `mcp` tool door has no approval step (a mutating tool runs straight away), serves tools only (no resources
   or prompts): see [MCP](features/mcp.md#not-built-yet) and [AI safety](ai-safety.md). The `oauth` feature
   has no rate limiting on `/oauth/authorize`, `/oauth/token` or its metadata documents (plain routes,
@@ -22,13 +21,21 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
 - GraphQL requests are bounded by depth (10, `GRAPHQL_MAX_DEPTH`), by root fields per operation (20,
   aliases and root fragments included; `GRAPHQL_MAX_ROOT_FIELDS`), by relation loads per request (2000,
   past which relation fields fail with `bad_request`; `GRAPHQL_MAX_RELATION_LOADS`) and by the has-many
-  cap (100 records per parent). Relation fields are loaded in batches (one query per relation per
-  level within a root field), but the relation-load limit still counts relation fields, not queries.
-  There is no finer cost analysis, and a query's root fields still run concurrently, so a wide query
-  can use many connections at once.
+  cap (100 records per parent). Relation fields are loaded in batches (one query per relation per level
+  within a root field), but the relation-load limit still counts relation fields, not queries. There is
+  no finer cost analysis.
+- **A document is parsed and validated on the event loop.** Its size and shape are bounded first, on both doors
+  (`GRAPHQL_MAX_DOCUMENT_BYTES`, 64 KiB on HTTP; `GRAPHQL_MAX_SUBSCRIPTION_DOCUMENT_BYTES`, 8 KiB, on the
+  WebSocket; then `GRAPHQL_MAX_TOKENS`, `GRAPHQL_MAX_SELECTIONS`, `GRAPHQL_MAX_OVERLAPS`), so the slowest
+  document let through at the defaults takes a few milliseconds of loop time, not seconds. Raising them raises that.
+  Variables are not covered by these bounds: they are checked as the operation runs, within `REQUEST_MAX_BYTES`.
+- A GraphQL request holds at most `GRAPHQL_MAX_CONNECTIONS` (1) database connections at once: root fields
+  and relation loads wait their turn, so a wide query cannot take the pool (while the setting stays below
+  the pool size). At the default, its root fields read one after another rather than in parallel.
 - The GraphQL door takes `POST` with a JSON body only, and also multipart (the GraphQL multipart
   request spec) when the `storage` feature is on and an action takes an `Upload`: no `GET` queries, no
-  batching, and no subscriptions or WebSockets. Introspection is always on and cannot be turned off from
+  batching. Subscriptions are served over a WebSocket at `/graphql` only, with the [`realtime`](features/realtime.md)
+  feature ([below](#graphql-subscriptions)). Introspection is always on and cannot be turned off from
   settings. GraphiQL is served at `GET /graphql` only when `GRAPHQL_IDE` is on, which by default means
   when `DEBUG` is on.
 - GraphQL answers `200` even when a field fails. The errors are in the response body
@@ -54,6 +61,98 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
 - The relation-load limit counts relation fields resolved, not queries, and there is no finer cost
   analysis.
 
+## Realtime
+
+- **`REALTIME_BROKER=memory` reaches one process only.** A push made in one process is never seen by the
+  connections of another. With several workers or servers, use Redis (`REALTIME_BROKER=redis`).
+- **Pushes have no replay and no delivery guarantee.** The broker is Redis pub/sub (or memory): a client that
+  is disconnected, or too slow (closed `1013`), misses what was published meanwhile, and Bast keeps no
+  history. Read the current state on connect, then subscribe.
+- **Connection limits are counted per process.** `REALTIME_MAX_CONNECTIONS_PER_USER` applies in each
+  process, so a caller can hold that many in each of N processes. Anonymous connections are counted per
+  client address, which is the proxy's own unless it is in `TRUSTED_PROXIES`.
+- **A record push re-reads the record once per (actor, roles) group per process.** A publish costs one read
+  for every distinct group of subscribers in each process, not one per publish. Many subscribers with
+  different actors mean many reads. Pushes are delivered one at a time per process, so a burst waits its
+  turn, and a delivery that falls too far behind drops publications (logged).
+- **A revocation Bast is not told about** (an account your own code deactivates, a membership row deleted by
+  hand) closes the connection at the next periodic re-check, up to `REALTIME_RECHECK_INTERVAL` (30 seconds)
+  later. Known revocations and token expiry are immediate. Calls re-check the caller every time.
+- **A server restart looks like `1006`, not `1001`.** Under Granian (`panther run`), stopping the server drops
+  open WebSocket connections without a close frame, before the app's lifespan can close them with `1001`.
+  Clients should treat `1001` and `1006` alike and reconnect with backoff.
+- **No uploads over a WebSocket**, no presence, and no automatic push to a `/realtime` record channel when a
+  record is saved: call `realtime.publish_record`. See [Realtime](features/realtime.md). (GraphQL
+  subscriptions are published by `save()` and `delete()`: below.)
+
+## GraphQL subscriptions
+
+[GraphQL subscriptions](features/graphql-subscriptions.md) run on the realtime door, so every limit of the
+[Realtime](#realtime) section above applies to them too: the memory broker reaches one process, there is no
+replay, connection limits are per process, and revocations Bast is not told about wait for the periodic
+re-check. Beyond those:
+
+- **Only `save()` and `delete()` publish model changes.** Raw SQL, statements built on the session, changes
+  the session flushes without a `save()`, and rows a database cascade deletes publish nothing. Every `save()`
+  of a saved record publishes `updated`, even when nothing changed; repeated saves of one record in one action
+  are one event. A new record added to the session and autoflushed before its `save()` publishes `updated`,
+  not `created`.
+- **One commit publishes at most 1,000 changes.** A commit's changes and declared events travel as one broker
+  message (split per 1,000 entries). Past the first 1,000 distinct changes of subscribed models in one commit,
+  `save()` and `delete()` publish nothing, and a warning with the count is logged after the commit: commit
+  bulk writes in chunks (`ctx.chunks`, 500 a chunk by default), or raise a declared event for the batch. Not a
+  setting. Each published change is read again per receiver group.
+- **At most once.** Events can be dropped under load with no word to the client: a process with 10,000
+  publications waiting (each change of a commit's message counted) drops the next message whole (logged with its
+  count), a broker that cannot be reached loses that commit's message, a receiver group whose re-read fails or
+  takes over 5 seconds misses that event, and a subscription whose queue of `REALTIME_SEND_QUEUE` events is full
+  closes its connection `1013`. Waiting `updated` events of one record are coalesced into the latest; `created`,
+  `deleted` and declared events are not.
+- **An event shows the record as it is at delivery,** read again then, not as it was at the change: two quick
+  updates may arrive showing the same, later state.
+- **One read per receiver group per event.** Each event costs a re-read, and one load of each selected
+  relation, for every distinct (caller, organization) among its subscribers in each process. Distinct callers
+  multiply the cost: a busy model with many different subscribers means many reads, about eight in flight per
+  process, and publications past what that sustains wait (up to 10,000, then are dropped). Within a group,
+  subscriptions with the same document, variables and operation name run their selection once per event and
+  share the result; a group is never merged with another caller's, even one whose policies would answer the
+  same, because a policy or scope may read the actor's id, not only its roles.
+- **Subscription work shares the database pool and the event loop with requests.** Per process, re-reads,
+  relation loads, subscribe checks (both doors) and subscription re-checks can each hold up to eight
+  connections at once, and credential re-checks up to four: 36 in a burst, against a default pool of 15. Size
+  `DATABASE_POOL_SIZE` and `DATABASE_MAX_OVERFLOW` for it. Peak server memory per benchmark configuration is
+  in [What it costs](features/graphql-subscriptions.md#what-it-costs).
+- **Subscribe checks and re-checks wait their turn, within 5 seconds.** Beside each connection's pace (20,
+  then 5 a second) and `GRAPHQL_MAX_SUBSCRIPTIONS`, at most eight subscribe checks run at once across the
+  process; the others wait. A check that has not had its turn and finished within 5 seconds, waiting included,
+  is answered `busy` (subscribe again, after a backoff). A process therefore admits about eight subscribes
+  per check's latency (some 160 a second at 50 ms per check), shared by every caller and organization: one
+  slow kind of check lowers it for everyone, and a mass reconnect is spread over that rate. Credential
+  re-checks (expiry, revocation, removal) have turns of their own, so subscription re-checks stalled on the
+  database never delay noticing a revoked credential. None of these bounds is a setting.
+- **One event may run for 5 seconds per subscription**, not a setting; past it that subscription ends with
+  `busy`.
+- **`<model>Deleted` needs `id`** and sends only the id, then completes. It is checked when it subscribes (and
+  again when the caller's roles change), and ends with `not_found` once an update of the record shows the
+  subscriber can no longer see it. The deletion itself is not checked: a subscriber who lost sight of the
+  record with no update since (a policy over other state changed, with no role change) still receives the id.
+  The deletion also completes that record's `<model>Updated(id)` subscriptions.
+- **A JSON event's policy is checked at delivery, not its data.** The declared `policy=` runs once per
+  receiver group per event (one read-only context each); every group it allows receives the same data.
+  Declare the event with `model=` for per-subscriber reads.
+- **A declared event with `model=` and `policy=` is checked against its declared policy only when subscribed
+  to and at a re-check**; each of its events is read again through the model's `get` policy, not the declared
+  one.
+- **A re-check that cannot run ends the subscription** (`busy` past 5 seconds, waiting for a turn included, or
+  `internal_error`). The `/realtime` door drops a channel whose re-check cannot run the same way.
+- **One root field per subscription**, as GraphQL requires, and no filter arguments beyond `id`.
+- **WebSocket and `graphql-transport-ws` only.** No server-sent events, no `subscriptions-transport-ws`. A
+  browser offering only `graphql-ws` (the older protocol's name) fails at the handshake with `1006`, not
+  `4406`.
+- **GraphiQL's subscriptions pass the origin check only at `APP_URL`'s origin** (or one in
+  `CORS_ALLOWED_ORIGINS`). With the default `APP_URL=http://127.0.0.1:8000`, a page opened at
+  `http://localhost:8000` is refused.
+
 ## Data and databases
 
 - Four databases are tested on every change: PostgreSQL, MySQL/MariaDB, SQL Server and SQLite. Oracle,
@@ -68,6 +167,19 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
 - Organization isolation holds for what goes through Bast's model API in a context. Raw SQL and
   statements you build yourself on the session are not filtered or checked
   ([tenant isolation](architecture/tenant-isolation.md#what-you-can-still-get-wrong)).
+- A read-only action (`mutates = False`) cannot write through its session, the session's connection
+  included ([writes are noticed](architecture/transactions-and-events.md#writes-are-noticed-not-declared)).
+  On MySQL, MariaDB, SQLite and SQL Server that rests on reading the SQL, so a function that writes
+  (called from a `SELECT`) is not caught there; on PostgreSQL the database refuses it. A connection you
+  open yourself from the engine, and the driver's own connection (`get_raw_connection()`), are outside
+  any context and not checked. Some reads are refused because they look like writes: a row lock,
+  transaction control other than a savepoint, and a column or function named like a write word that
+  the database lets go unquoted (`merge` on MySQL). PostgreSQL with `standard_conforming_strings = off`
+  (not the default since 9.1) is not supported: its SQL is read as if the setting were on. A function
+  of your own (or a built-in that runs SQL from a string that Bast does not know) that changes the session (calls `set_config(..., false)` or takes a session advisory
+  lock) runs in a read-only action on PostgreSQL: `READ ONLY` allows it, and the state stays on the
+  pooled connection for its next user. `set_config(..., true)` (transaction-local) is refused like
+  `set_config(..., false)`, and so is `pg_notify`: set the session up, or notify, in a mutating action.
 - Bast sets no transaction isolation level and has no optimistic locking: two actions that read then write
   the same row race, and the last one wins. SQL Server must have `READ_COMMITTED_SNAPSHOT` on.
 - Without `DATABASE_LOCK_TIMEOUT`, lock waits are not limited on PostgreSQL and SQL Server (SQL Server
@@ -120,7 +232,7 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
   the commit; if Redis is down at that moment the job is lost and the failure is logged. A read-only
   action (`mutates = False`) cannot queue a job that writes (`ConfigurationError`, audited like a
   refused write); it may queue a job that is itself `mutates = False`. Jobs are
-  signed, not encrypted (mail jobs excepted): their inputs sit in Redis as plain JSON, and the status records are not
+  signed, not encrypted (mail jobs and secret inputs excepted, see [secret inputs](features/jobs.md#secret-inputs)): their inputs sit in Redis as plain JSON, and the status records are not
   signed (only the jobs themselves are). Without `APP_KEY` nothing is signed: anyone who can write to Redis can run any job as a system actor with every role, so keep Redis private. A job queued from an event handler runs as the system actor `dispatch` (every role, no organization), not as the user whose action raised the event. `QUEUE_DRIVER=memory` keeps jobs in the process that queued
   them and runs nothing by itself: only `run_pending()` (tests and scripts) runs them. It is not for production, and `panther worker` refuses it. The Redis
   queue needs one Redis or Valkey 7+ server, not a cluster, and the clocks of worker hosts must
@@ -128,6 +240,10 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
   Recurring jobs are queued at most once per fire (see
   [Scheduling](features/scheduling.md#recurring-jobs)); the hosts running `panther scheduler` must
   keep their clocks within two hours of each other.
+- A job's [chunked commits](features/jobs.md#chunked-commits) (`ctx.chunks`) are at least once, not
+  exactly once: the checkpoint is written to Redis after the chunk commits, so a worker that dies in
+  between does that chunk again on the retry. One chunked loop per attempt; the rows must be the same,
+  in the same order, on every attempt; and the time limit still covers the whole attempt.
 - A timeout cancels a job at an `await`. Synchronous work that blocks the event loop is not interrupted
   by it.
 - A crash between the commit and the queue write loses the job, and Bast has no outbox. See
@@ -144,8 +260,8 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
     - An upload reference can be used again until it expires (`UPLOAD_REFERENCE_LIFETIME`, 24 hours by
       default). There is no record of spent references.
     - Files uploaded by link and never used are not cleaned up: leave them to a bucket lifecycle rule.
-    - `REQUEST_UPLOAD_MAX_BYTES` caps bodies only on REST routes whose action takes an `Upload`, and
-      multipart GraphQL requests. Other JSON bodies have no cap of Bast's own.
+    - `REQUEST_UPLOAD_MAX_BYTES` caps multipart bodies on REST routes whose action takes an `Upload`,
+      and multipart GraphQL requests. Every other body is capped at `REQUEST_MAX_BYTES` (1 MiB).
 - Disks come from `config/storage.py` with two drivers, `local` and `s3`. There is no way to register a
   disk of your own ([extension points](architecture/extension-points.md#custom-disks)).
 - A disk you create yourself does not get the per-organization `org-<id>/` prefix. `disk(unscoped=True)`
@@ -163,12 +279,22 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
 - With no peer address (a server on a unix socket behind a proxy), every client counts as one address and a
   per-address limit applies site-wide. Connect the proxy over TCP.
 - The Redis key prefix of the rate limiter is fixed (`bast:rl:`): give each app its own Redis database.
+- The cache ([Cache](features/cache.md)) is opt-in. The memory store is one process: entries and invalidations are
+  not shared between workers, so use Redis in production. Automatic invalidation sees ORM writes, not raw SQL. A
+  store that cannot be reached is a miss, and an invalidation it did not take leaves entries until their TTL.
+  Only reads can be cached, and GraphQL runs an action whose result holds records uncached. It has not been
+  tested on Redis Cluster.
 - CORS is built in and closed by default ([how](how-to/cors.md)). The cross-site guard is built in and on
   by default ([how](how-to/csrf.md)). Action middleware cannot use the
   database, does not run for jobs, and cannot change an action's input or result.
-- Bast sets no limit on the size of a request body, and none on how long a request action may run. The
-  body of a `POST` or `PATCH` is read in full before the caller is resolved, so an unauthenticated
-  request's body is read before it is refused. Set both limits in the proxy in front.
+- Every request body is capped: at `REQUEST_MAX_BYTES` (1 MiB) on every door, at
+  `REQUEST_UPLOAD_MAX_BYTES` (10 MB) for multipart bodies on upload routes and GraphQL, and at the link's own
+  `max_bytes` on a signed upload link. One cap covers the whole body: there is no per-action or
+  per-field limit. An oversized body is refused (`413 too_large`) before the caller is resolved and is
+  **not audited**: no caller is known yet, and auditing it would let anyone without credentials fill
+  the audit log. It shows only as a `413` in the access log and the request metrics.
+- Bast sets no limit on how long a request or action may run, or on how slowly a body may arrive: set
+  them in the proxy in front.
 - `GET /health` answers `{"status": "ok"}` and checks nothing: not the database, not the queue. It tells
   you the process is up and nothing more. With the `observability` feature on, `GET /ready` checks the
   database and Redis (when `jobs` uses Redis) and nothing else: not workers, the scheduler, mail or storage.

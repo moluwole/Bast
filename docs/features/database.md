@@ -17,11 +17,11 @@ features = ["database"]
 ```
 
 ```sh
-pip install -e ".[sqlite]"      # from a git checkout; use [postgres], [mysql], [mssql] or [oracle] for those
+pip install "Bast[sqlite]==2.0.0a1"   # or [postgres], [mysql], [mssql] or [oracle]
 export DATABASE_URL=sqlite+aiosqlite:///app.db
 ```
 
-Bast is not on PyPI yet, so install from a git checkout (see [installation](../get-started/installation.md)).
+See [Installation](../get-started/installation.md) for the other ways to install, a checkout included.
 Without `DATABASE_URL`, the app refuses to start with `DATABASE_URL is not set: the 'database' feature
 needs it (set it in the environment or .env)`. The full list of settings is [at the end of this page](#settings).
 
@@ -227,6 +227,7 @@ other text matches the variants above too; make the field unique or indexed if i
 SQLite's `lower()` folds only ASCII letters (`A` to `Z`): `contains="é"` does not find `É` there. The
 other databases fold Unicode.
 
+<!-- skip: next "needs a built app and a database, as in seed.py above" -->
 ```python
 await Customer.where(name__contains="ada").get()   # finds "Ada", "ADA" and "Granada"
 ```
@@ -259,6 +260,10 @@ It is checked even while `organizations` is off, so turning it on later never br
 SQL Server have no `NULLS LAST`, so Bast sorts on a `CASE WHEN col IS NULL ...` key first: an index on
 the column cannot serve that sort. On a large table, sort by a column that is not null, or accept
 the scan.
+
+`Query.aggregate()` (grouped counts, sums and day, month and year buckets, used by
+[reports](reports.md)) groups in a subquery and orders its result, nulls last in the same way. That keeps
+MySQL's `only_full_group_by` mode satisfied on every database.
 
 ## Database notes
 
@@ -293,7 +298,7 @@ the scan.
   cannot, it prints a warning naming the table, and `UPGRADE.md` shows how to rebuild that table. A SQLite
   table made by an older release keeps reusing ids until you rebuild it, and restoring an older backup
   rewinds the counters on any database: see
-  [`UPGRADE.md`](https://github.com/moluwole/Bast/blob/main/UPGRADE.md#unreleased).
+  [`UPGRADE.md`](https://github.com/moluwole/Bast/blob/main/UPGRADE.md#sqlite-no-longer-hands-out-a-deleted-rows-id-again).
 - **CockroachDB (best-effort)** can end a transaction with a serialization error (SQLSTATE `40001`)
   that the client is expected to retry. Bast does not retry it for you: the request fails, so retry it
   from the client. Jobs go through the usual job retries.
@@ -425,7 +430,7 @@ for it:
 | `this needs the 'database' feature` | `ctx.session` read in an app without `database` | turn the feature on |
 | `SQL Server database <name> has READ_COMMITTED_SNAPSHOT off; Bast requires it on ...` | SQL Server without RCSI | run the `ALTER DATABASE` statement it prints, when the database is quiet |
 | `SQL Server's TLS certificate could not be verified ...` | ODBC Driver 18 does not trust the server's certificate | give the server a trusted certificate; for a local container only, `TrustServerCertificate=yes` |
-| REST 503 `busy`, GraphQL code `busy`: "The database is busy; try again in a moment" | a lock wait timed out | retry; find the transaction that holds the lock |
+| REST 503 `busy`, GraphQL code `busy`: "The database is busy; try again in a moment" | a lock wait timed out, or the database stopped a statement at its time limit (its own `statement_timeout`, or the bound GraphQL subscription delivery sets) | retry; find the transaction that holds the lock, or the slow query |
 | `InvalidInput`: "This Customer conflicts with existing data or is missing a required value" | a unique, foreign-key or not-null constraint failed on save | send a value that satisfies the constraint |
 
 ## Settings

@@ -6,7 +6,7 @@ belongs-to). The schema itself is Bast's (`panther migration:*` at the rung), so
 only describe it (nothing here creates tables), and a column Bast adds only with a feature exists
 only on the class of the rung that has it: `TenantOrder` is `Order` with the `organization_id` Bast
 adds to every tenant model once `organizations` is on (rung 4 and up), and `TenantCustomer` the
-same for customers.
+same for customers. `BrowserSession` is the table of the `views` feature's signed-in browsers (rung 7).
 """
 
 from datetime import UTC, datetime
@@ -16,7 +16,7 @@ from typing import Any
 from sqlalchemy import JSON, BigInteger, Boolean, DateTime, ForeignKey, Integer, Numeric, String
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.engine import Dialect
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+from sqlalchemy.orm import DeclarativeBase, Mapped, deferred, mapped_column, relationship
 from sqlalchemy.types import TypeDecorator
 
 
@@ -106,6 +106,9 @@ class User(Timestamps, Base):
     password_hash: Mapped[str] = mapped_column(String)
     name: Mapped[str] = mapped_column(String)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    session_generation: Mapped[int | None] = deferred(mapped_column(Integer, default=0))
+    """Bumped by a sign-out everywhere; only rung 7's session lookup reads it (deferred, so rungs 3-6
+    load users exactly as before)."""
 
 
 class UserRole(Timestamps, Base):
@@ -144,3 +147,19 @@ class AuditEntry(Timestamps, Base):
     inputs: Mapped[dict[str, Any]] = mapped_column(JSON().with_variant(JSONB(), "postgresql"))
     outcome: Mapped[str] = mapped_column(String)
     error: Mapped[str | None] = mapped_column(String, default=None)
+
+
+class BrowserSession(Timestamps, Base):
+    """A signed-in browser (rung 7): the sha256 of its cookie's id, the user's session generation at sign-in,
+    the organization its pages act in, and when it was last used and expires."""
+
+    __tablename__ = "browser_sessions"
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True)
+    user_id: Mapped[int] = mapped_column(ID, ForeignKey("users.id"))
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    generation: Mapped[int] = mapped_column(Integer, default=0)
+    selected_organization_id: Mapped[int | None] = mapped_column(ID, default=None)
+    csrf_secret: Mapped[str] = mapped_column(String(64))
+    last_seen_at: Mapped[datetime] = mapped_column(UTCDateTime())
+    expires_at: Mapped[datetime] = mapped_column(UTCDateTime())

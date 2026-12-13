@@ -40,6 +40,8 @@ environment variable or pass `--app`. See [The Panther CLI](../cli/index.md#how-
 | `DATABASE_LOCK_TIMEOUT` | Set it on PostgreSQL and SQL Server, for example `5`: a statement that waits longer for a lock fails and the request gets a 503, instead of hanging. |
 | `QUEUE_DRIVER`, `REDIS_URL` | With `jobs`: `redis`, with a password in the URL. `memory` is for tests and scripts. |
 | `RATE_LIMIT_STORE`, `RATE_LIMIT_FAIL`, `TRUSTED_PROXIES` | With `rate_limits`: `redis` (the default; `memory` counts per process, so each worker has its own allowance), the same `REDIS_URL` as `jobs` (a single Redis or Valkey server, not Cluster, when rate limiting uses it; a Redis database of its own per app, since the limiter's key prefix is fixed), and the proxy addresses in `TRUSTED_PROXIES` so limits count clients, not the proxy. See [Rate limiting](../features/rate-limiting.md). |
+| `CACHE_STORE`, `CACHE_PREFIX`, `CACHE_MAX_VALUE_BYTES`, `CACHE_TIMEOUT`, `CACHE_LOCK_TIMEOUT`, `CACHE_MEMORY_MAX_ENTRIES` | With `cache`: `redis` (the default; `memory` is one process, so each worker has its own entries and invalidations), and the same `REDIS_URL`. [Cache](../features/cache.md) |
+| `STORAGE_ALLOW_HTTP_ENDPOINT` | Leave it unset. It allows a plain-http S3 endpoint to any host, for a development Compose stack, and the app refuses to start with it unless `DEBUG=true`. Production endpoints are `https`. See [Storage](../features/storage.md#a-server-in-a-compose-network). |
 | `APP_URL` | With the `storage` feature on a local disk: the public address, such as `https://api.example.com`. Bast warns at start-up while it is still the default. |
 | `CORS_ALLOWED_ORIGINS` | If a browser app on another origin calls the API: its exact origins. Empty means closed. Avoid `*` unless the API is public: `*` makes it public over the internet even when only a private network can reach it. See [Call Bast from a browser](../how-to/cors.md). |
 | `CSRF_PROTECTION`, `CSRF_TRUSTED_ORIGINS` | Leave `CSRF_PROTECTION` on (the default). If a page on another origin (a sibling subdomain included) calls public actions without credentials, list its origin in `CSRF_TRUSTED_ORIGINS`. Set `APP_URL` to the address the app is served at: its origin is trusted. See [Refuse cross-site requests (CSRF)](../how-to/csrf.md). |
@@ -198,8 +200,9 @@ If the key leaked, anyone holding it can forge access tokens and jobs. So the ol
 accepted for anything. Whoever saw `APP_KEY` most likely saw the keys beside it in `APP_KEY_PREVIOUS`
 too, so `key:rotate --leaked` drops those as well. It does it all in one step:
 
-1. **Save the old key if mail is queued.** Queued mail is encrypted with the leaked key, and
-   resealing it later (step 5) needs that key once more. If any `mail.send` job is waiting, copy the
+1. **Save the old key if mail or secret inputs are queued.** Queued mail, and the secret inputs of
+   queued jobs, are encrypted with the leaked key, and resealing them later (step 5) needs that key
+   once more. If any `mail.send` job or job with secret inputs is waiting, copy the
    current `APP_KEY` from `.env` somewhere safe first. The command says so and asks before it
    changes anything.
 2. **Replace the key.** This writes a new `APP_KEY` to `.env`, does not keep the old one, removes
@@ -211,7 +214,7 @@ too, so `key:rotate --leaked` drops those as well. It does it all in one step:
     ```
 
     ```text
-    Queued mail was sealed with the current APP_KEY: resealing it later (`panther jobs:reseal`) needs that old key, and this replaces it. If mail is queued, copy the current APP_KEY from .env somewhere safe first.
+    Queued mail and the secret inputs of queued jobs were sealed with the current APP_KEY: resealing them later (`panther jobs:reseal`) needs that old key, and this replaces it. If mail or jobs with secret inputs are queued, copy the current APP_KEY from .env somewhere safe first.
     Replace APP_KEY now? [y/N]: y
     APP_KEY replaced in .env; the old key was not kept.
     Removed 1 previous key from APP_KEY_PREVIOUS.
@@ -242,12 +245,13 @@ too, so `key:rotate --leaked` drops those as well. It does it all in one step:
    and asks you to confirm. Anyone who held the leaked key could have written a job, so Bast does not
    re-sign them in bulk, and [`jobs:retry`](../cli/commands.md#jobsretry) refuses them. Do not script
    `jobs:reseal --yes` over every row of `jobs:failed`: that re-signs, unseen, whatever a forger
-   wrote, the bulk re-sign this flow exists to avoid. A queued mail job also needs the old key you
-   saved in step 1: the command asks for it, hidden, to read the recipients and subject and seal the
-   message again, and never stores it. See [`jobs:reseal`](../cli/commands.md#jobsreseal).
-6. **Delete the parked mail you will not reseal.** A parked `mail.send` job still holds its message,
-   encrypted with the leaked key, so anyone with that key and access to Redis can read it. No command
-   deletes a parked job yet. With the default key prefix, remove it from Redis by hand:
+   wrote, the bulk re-sign this flow exists to avoid. A queued mail job, or a job with secret inputs, also needs the old key you
+   saved in step 1: the command asks for it, hidden, to read a mail job's recipients and subject and seal the
+   message or inputs again, and never stores it. See [`jobs:reseal`](../cli/commands.md#jobsreseal).
+6. **Delete the parked mail or jobs with secret inputs you will not reseal.** A parked `mail.send`
+   job still holds its message, and a parked job with secret inputs still holds them, encrypted with
+   the leaked key, so anyone with that key and access to Redis can read them. No command deletes a
+   parked job yet. With the default key prefix, remove each one from Redis by hand:
 
     ```sh
     redis-cli ZREM bast:jobs:parked JOB_ID

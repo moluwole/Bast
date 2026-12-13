@@ -40,6 +40,10 @@ a feature apply only when that feature is on in `config/app.py`.
       Redis or Valkey server, and `TRUSTED_PROXIES` set to your proxy, so limits count clients, not the proxy.
       The proxy reaches the app over TCP, not a unix socket. Each app has its own Redis database: the
       limiter's key prefix (`bast:rl:`) is the same in every app. [Rate limiting](../features/rate-limiting.md)
+- [ ] With `cache` on: `CACHE_STORE=redis` (the memory store is one process, so entries and invalidations are
+      not shared between workers) and `APP_KEY` set. Redis trouble is a logged miss, not an error: alert on
+      the `bast.cache` logger's error-level line, which means an invalidation was skipped and entries are served
+      until their TTL. [Cache](../features/cache.md#when-a-store-is-in-trouble)
 - [ ] A limit at the proxy as well, especially on login, registration and password reset: Bast does not
       count failed credentials or floods. [Reverse proxy](reverse-proxy.md#what-bast-does-not-do)
 - [ ] If a browser app on another origin calls the API, `CORS_ALLOWED_ORIGINS` names its exact origins
@@ -56,7 +60,7 @@ a feature apply only when that feature is on in `config/app.py`.
 - [ ] `QUEUE_DRIVER=redis` and `REDIS_URL` has a password. `memory` is for tests: `panther worker`
       refuses it. [Settings](../deploying.md#settings)
 - [ ] Redis is private (not reachable from the internet) and is one Redis or Valkey 7+ server, not a
-      cluster. Jobs are signed, not encrypted: their inputs sit there as plain JSON.
+      cluster. Jobs are signed, not encrypted (queued mail and [secret inputs](../features/jobs.md#secret-inputs) excepted): their inputs sit there as plain JSON.
       [Workers](../deploying.md#workers)
 - [ ] At least one `panther worker` is running, with the same settings as the app. Queued jobs, and
       queued mail, run only while one is. [Workers](../deploying.md#workers)
@@ -86,6 +90,8 @@ a feature apply only when that feature is on in `config/app.py`.
 - [ ] `APP_URL` is the public address. [Settings](../deploying.md#settings)
 - [ ] If more than one host runs the app, the disk is S3-compatible: a local disk is a directory on one
       host. [The app](../deploying.md#the-app)
+- [ ] `STORAGE_ALLOW_HTTP_ENDPOINT` is unset, and every S3 endpoint is `https`. The setting is for a
+      development Compose stack and needs `DEBUG=true`. [Storage](../features/storage.md#a-server-in-a-compose-network)
 - [ ] You treat storage links as secrets until they expire, keep personal data out of file paths, and
       keep a bucket private. [Storage](../features/storage.md)
 

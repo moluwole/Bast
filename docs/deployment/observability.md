@@ -74,7 +74,7 @@ configures them all, and you can set one subtree (`bast.jobs`) on its own.
 | Logger | What it records |
 |---|---|
 | `bast` | Start-up warnings: no `config/app.py` found (so every feature is off), or `DATABASE_URL` set with the `database` feature off. Also a shutdown callback that failed. |
-| `bast.rest` | A server error (5xx) from a REST request, with its traceback, and a request answered 503 because the database was busy (a lock wait timed out). |
+| `bast.rest` | A server error (5xx) from a REST request, with its traceback, and a request answered 503 because the database was busy (a lock wait or a statement timed out). |
 | `bast.graphql` | An unhandled error in a GraphQL operation or field, with its traceback. |
 | `bast.pipeline` | An audit entry that could not be written, and a follow-up of a failed action that failed. |
 | `bast.events` | An event handler that raised. |
@@ -96,6 +96,60 @@ The clients never see these details. A server error is answered with the fixed m
     log service. Keep application logs somewhere only your team can read, and send them to a third
     party only after you have thought about what is in them.
 
+### Error reporters and frame locals
+
+When Bast answers a client error in place of a database or mail error, it raises that error with
+no `__cause__` and no `__context__`. A database refusal (a unique or foreign-key violation, a value
+the database rejects, a lock wait that timed out) becomes `InvalidInput` or `Busy`. A failed SMTP send
+becomes a `MailError`. The original is not kept because it holds values: SQLAlchemy's error holds every
+bound value of the statement in `.params`, such as a user's email and password hash. smtplib's errors
+hold the recipients' addresses and the server's reply. What an operator needs is on the error instead.
+A database refusal's `database` names its class, the driver's code and the constraint
+(see [Errors](../reference/errors.md#a-database-refusal)). A mail error's message names smtplib's
+class and the SMTP reply code.
+
+An error reporter can still find those values in another place: the local variables of each frame of
+a traceback. While the error was handled, the row, the statement's parameters and the recipient list
+were local variables. A reporter that captures frame locals sends them with the report.
+Sentry captures them by default. Turn that off, together with the request bodies, the SQL parameters
+on database spans, GraphQL variables and personal data. The option names changed in Sentry's SDK 3.0,
+and an option an SDK does not know stops `sentry_sdk.init` with a `TypeError`, so use the block for
+your version:
+
+=== "sentry-sdk 3.x"
+
+    ```python title="app.py"
+    import sentry_sdk
+
+    sentry_sdk.init(
+        dsn="...",
+        max_request_body_size="never",  # request bodies: passwords, tokens, form values
+        data_collection={
+            "stack_frame_variables": False,  # frame locals: the rows, inputs and addresses being handled
+            "database_query_data": False,  # the SQL parameters on database spans: the row's values
+            "http_bodies": [],  # request and response bodies
+            "graphql": {"variables": False},  # GraphQL variables: a mutation's inputs, passwords included
+            "user_info": False,  # the user's IP address and identity
+        },
+    )
+    ```
+
+=== "sentry-sdk 2.x"
+
+    ```python title="app.py"
+    import sentry_sdk
+
+    sentry_sdk.init(
+        dsn="...",
+        include_local_variables=False,  # frame locals: the rows, inputs and addresses being handled
+        max_request_body_size="never",  # request bodies: passwords, tokens, form values
+        send_default_pii=False,  # the 2.x default: no cookies, user IPs or SQL parameters on spans
+    )
+    ```
+
+Other reporters have the same switch under another name. Look for "local variables", "frame locals"
+or "capture locals" in their settings, and turn it off.
+
 ## Configure logging
 
 Bast installs no handler. With no logging configuration, Python prints records at `WARNING` and
@@ -105,6 +159,7 @@ but with no timestamp and no level filtering.
 Configure logging in `app.py`, before the `Bast(...)` object is built, so that it applies to every
 process that imports the app: the server, the workers and the scheduler.
 
+<!-- skip: next "needs a project's models, policies and actions packages" -->
 ```python
 # app.py
 import logging.config
@@ -152,6 +207,7 @@ collected for you. For one JSON object per line, use Bast's own formatter, below
 `bast.logging.ContextFilter` adds what Bast knows about where the line was logged from. Use them
 together in the same `dictConfig`, in `app.py` before `Bast(...)`:
 
+<!-- skip: next "needs DATABASE_URL (the database feature is on)" -->
 ```python
 # app.py
 import logging.config
@@ -276,6 +332,7 @@ and the scheduler alike.
 This sets up the SDK to send traces and metrics over OTLP/HTTP. It needs two more packages,
 `opentelemetry-sdk` and `opentelemetry-exporter-otlp-proto-http`:
 
+<!-- skip: next "needs the OTLP exporter package (opentelemetry-exporter-otlp-proto-http)" -->
 ```python
 # app.py
 from opentelemetry import metrics, trace
@@ -513,6 +570,36 @@ location = /ready {
 }
 ```
 
+## Health checks for workers and schedulers
+
+A worker and a scheduler serve no port, so `/health` cannot tell you they are alive. Give each a
+heartbeat file instead:
+
+```sh
+panther worker --heartbeat /tmp/worker.heartbeat
+panther scheduler --heartbeat /tmp/scheduler.heartbeat
+```
+
+Each touches the file when it starts and every 10 seconds from a task on its event loop. The path can
+also come from `BAST_HEARTBEAT_FILE`. The directory must exist and be writable, or the process
+refuses to start. Without the option nothing is written.
+
+A container or platform health check then runs `python -m bast.health` (the same check as
+`panther health`, without loading the CLI, so it starts fast):
+
+```sh
+python -m bast.health --heartbeat /tmp/worker.heartbeat --max-age 60
+```
+
+It exits 0 when the file was touched in the last `--max-age` seconds (60 by default) and 1 when it is
+missing or stale, with a line on standard error saying which. A stale file means the process stopped,
+or its event loop was blocked for longer than `--max-age`. It does **not** mean Redis is reachable or
+that jobs are succeeding: use [what to monitor](#what-to-monitor) for those. An unhealthy container
+is only marked so: Docker and Compose do not restart it for that. The web app has no heartbeat: the
+check with no options asks its own `/health`. See
+[`health`](../cli/commands.md#health) and
+[Deploy with Docker](../how-to/docker.md#health-checks-for-workers-and-schedulers).
+
 ## What to monitor
 
 | Watch | How | Why |
@@ -523,8 +610,8 @@ location = /ready {
 | Slow requests and actions | The `http.server.request.duration` and `bast.action.duration` histograms (with `observability` and an SDK), by route and by action | A slow route or action. Open a slow request's trace to see which action it ran. |
 | One failing request | Its `X-Request-ID` response header, searched in your logs (the `request_id` field), or its `trace_id` | Finding the log lines and the trace of the request a user reports. |
 | 503 responses | The proxy's 503 count; `bast.rest` warnings about a busy database; `bast.rate_limits` warnings that the rate-limit store is unavailable | The database is holding locks longer than `DATABASE_LOCK_TIMEOUT`, or the [rate-limit store](../features/rate-limiting.md) is unreachable and a limit fails closed (the built-in sign-in limits do). Both carry a `Retry-After` header. The store outage is logged at most once a minute, not per request. |
-| The worker is running | Your process manager's state for `panther worker`, and the console lines it prints for finished jobs | Queued jobs and mail run only while a worker is. A stopped worker is silent. |
-| The scheduler is running | Your process manager's state for `panther scheduler` | Recurring jobs are only queued while it runs. |
+| The worker is running | Your process manager's state for `panther worker`, a [heartbeat check](#health-checks-for-workers-and-schedulers), and the console lines it prints for finished jobs | Queued jobs and mail run only while a worker is. A stopped worker is silent. |
+| The scheduler is running | Your process manager's state for `panther scheduler`, or a [heartbeat check](#health-checks-for-workers-and-schedulers) | Recurring jobs are only queued while it runs. |
 | Failed jobs | `panther jobs:failed`, run on a schedule | A job that failed for good is parked and waits for a person. |
 | Redis | Redis's own monitoring: memory, connections, whether it answers | The queue lives there. If it is down when an action queues a job after the commit, the job is lost and the failure is logged (`bast.jobs`). |
 | Disk space for local storage | Your host's monitoring | A local disk is a directory on one host. |

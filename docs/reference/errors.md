@@ -15,10 +15,10 @@ is a `500` with a generic message.
 | `PolicyDenied` | 403 | `forbidden` | A policy said no, or a user named an organization they are not in. Also the flush checks of [tenant isolation](../architecture/tenant-isolation.md) | No: parked as `denied` |
 | `NotFound` | 404 | `not_found` | The record does not exist, or the caller cannot see it. Also a URL id that is malformed | No: parked as `failed` |
 | `InvalidInput` | 422 | `validation_error` | Input refused: validation, a body that is not a JSON object, an organization header on an app without `organizations`, a database constraint or a bad value | No: parked as `failed` |
-| `TooLarge` | 413 | `too_large` | Bast raises it only in the doors: a request body over `REQUEST_UPLOAD_MAX_BYTES` (a REST route whose action takes an `Upload`, or a multipart GraphQL request). Nothing ran | Yes, if raised by `handle` |
+| `TooLarge` | 413 | `too_large` | Bast raises it only in and below the doors: a request body over `REQUEST_MAX_BYTES`, or a multipart body over `REQUEST_UPLOAD_MAX_BYTES` (a REST route whose action takes an `Upload`, or GraphQL). Nothing ran, and it is not audited | Yes, if raised by `handle` |
 | `UnsupportedMediaType` | 415 | `unsupported_media_type` | Bast raises it only in the REST door: a body of a content type the action does not take (see [uploads](../features/storage.md#sending-a-file-over-rest)). Nothing ran | Yes, if raised by `handle` |
 | `RateLimited` | 429 | `rate_limited` | The caller is over a [rate limit](../features/rate-limiting.md). Nothing ran | Yes. Jobs are never rate limited, so a job meets it only when its own code raises it |
-| `Busy` | 503 | `busy` | A database lock wait timed out | Yes |
+| `Busy` | 503 | `busy` | A database lock wait or statement timed out | Yes |
 | `RateLimitUnavailable` | 503 | `busy` | The rate-limit store could not be reached and a limit on the action fails closed. A `Busy`, answered the same way | Yes |
 | `MissingContextError` | 500 | `internal_error` | Database code ran outside a Bast context | Yes |
 | `ConfigurationError` | 500 | `internal_error` | The app is set up wrongly: a feature is off, a setting is missing, a read-only action wrote | No: parked as `failed` |
@@ -122,6 +122,28 @@ until the call can succeed.
 An empty request body for `POST` or `PATCH` is `{}`. A body that is not valid JSON, or is JSON but not an
 object, is a `422`.
 
+## A database refusal
+
+A unique, foreign-key, not-null or check violation, or a value the database rejects, is `InvalidInput`.
+`save()`, `delete()`, a query and an action all answer it this way. A lock wait that timed out is
+`Busy`. The message never quotes the database: it says only that the record conflicts with existing
+data or that the value was invalid. The database's error is not chained either, because SQLAlchemy's
+error holds every bound value of the statement. Both `__cause__` and `__context__` are `None`.
+
+What an operator needs is on the error as `database`, a `DatabaseRefusal` that names no values:
+
+| Field | What it holds |
+|---|---|
+| `error` | SQLAlchemy's class: `IntegrityError`, `DataError`, `OperationalError` or `StatementError` |
+| `code` | The driver's code: the SQLSTATE on PostgreSQL (such as `23505`) and SQL Server (such as `23000`), the result code's name on SQLite (such as `SQLITE_CONSTRAINT_UNIQUE`), or the error number on MySQL (such as `1062`) |
+| `constraint` | The constraint's name (PostgreSQL), or the `table.column` list (SQLite). `None` on MySQL and SQL Server, whose messages quote the row's values beside the name |
+
+`database` is `None` on any error that did not come from the database.
+
+A refusal rolls back the context's transaction. If your code catches the `InvalidInput` from `save()`,
+do not go on using the context's session: SQLAlchemy refuses it with a `PendingRollbackError`, whose
+message repeats the database's error text. Let the error leave the context, or start a new one.
+
 ## The GraphQL error shape
 
 GraphQL answers `200` for a request it could run, even when a field failed. Errors are in the `errors`
@@ -193,6 +215,8 @@ A batched request (a JSON array) is answered `400` with the REST error body and 
 ::: bast.errors.NotFound
 
 ::: bast.errors.InvalidInput
+
+::: bast.errors.DatabaseRefusal
 
 ::: bast.errors.RateLimited
 

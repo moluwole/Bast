@@ -21,7 +21,7 @@ STORE_OPTIONAL = "mutation($file: Upload) { storeOptional(file: $file) }"
 
 @pytest.fixture
 async def client(tmp_path: Path, fresh_process: None) -> AsyncIterator[httpx.AsyncClient]:
-    settings = Settings(storage_root=str(tmp_path / "store"), app_key=SecretStr(APP_KEY), request_upload_max_bytes=64 * 1024)
+    settings = Settings(storage_root=str(tmp_path / "store"), app_key=SecretStr(APP_KEY), request_upload_max_bytes=64 * 1024, request_max_bytes=64 * 1024)
     app = Bast(modules=[APP], features=["storage"], settings=settings)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as c:
         yield c

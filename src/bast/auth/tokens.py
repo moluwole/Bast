@@ -71,6 +71,19 @@ def decode_access_token(token: str) -> int:
     return decode_access_claims(token)[0]
 
 
+def access_token_expiry(token: str) -> int | None:
+    """When the access token `token` expires (its `exp`, Unix seconds), read without checking it: only for a
+    token a caller step has already accepted. None when it has no readable `exp`."""
+    try:
+        claims = jwt.decode(  # pyright: ignore[reportUnknownMemberType]
+            token, options={"verify_signature": False, "verify_exp": False}
+        )
+    except jwt.PyJWTError:
+        return None
+    exp = claims.get("exp")
+    return exp if isinstance(exp, int) and not isinstance(exp, bool) else None
+
+
 def decode_access_claims(token: str) -> tuple[int, int]:
     """(user id, session generation) of a valid access token; `Unauthenticated` for anything else (a token
     without a generation included: it was issued before generations, and is refused). Like
@@ -92,7 +105,7 @@ def decode_access_claims(token: str) -> tuple[int, int]:
         except jwt.InvalidSignatureError:
             continue  # signed by another key: try the next; any other failure is final
         except jwt.PyJWTError:
-            raise Unauthenticated("Invalid or expired access token") from None
+            break  # refused below, outside the `except`: no __context__ (the error may quote the token's parts)
     if claims is None:
         raise Unauthenticated("Invalid or expired access token")
     sub = claims.get("sub")

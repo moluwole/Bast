@@ -161,7 +161,7 @@ That answer is after creating keys 1 and 2 and revoking 2: the new key gets id 3
 A deleted key's id is not given to a later key, on any supported database (MySQL 8.0 and later, MariaDB
 10.2.4 and later). A SQLite database made by an earlier Bast release is the exception: it keeps reusing
 ids until you rebuild its tables, as
-[`UPGRADE.md`](https://github.com/moluwole/Bast/blob/main/UPGRADE.md#unreleased) shows.
+[`UPGRADE.md`](https://github.com/moluwole/Bast/blob/main/UPGRADE.md#sqlite-no-longer-hands-out-a-deleted-rows-id-again) shows.
 
 - Both need the `api_keys.manage` policy: owner or admin. That includes an API key with the `admin`
   role, which can list, revoke and rotate the organization's keys other than owner keys: keep such keys
@@ -212,6 +212,10 @@ prefix its owner still has. With `audit` on, the context that deleted the row is
 Logging a user out, or a password reset, ends their sessions but **not their API keys**, which are not
 tied to sessions. Queued jobs also keep running as the user who queued them while the account exists and
 is active. To stop a user's jobs, deactivate the account or remove the membership.
+
+Removing a member ([Members](../features/organizations.md#members)) ends their access to that organization,
+including their personal MCP tokens there. It leaves the organization's API keys alone: revoke or rotate
+any the person knew.
 
 ## Verify
 

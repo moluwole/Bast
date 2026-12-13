@@ -1,0 +1,34 @@
+"""The $class_name notification: what a user is told, by mail and in the app.
+
+Send it with `await notify(user_or_users, $class_name(...))` from an action (or anywhere else: outside an
+action `notify` opens and commits a context of its own). The mail goes through the `mail` feature, so it
+needs "mail" in config/app.py; drop "mail" from `channels` and delete `to_mail` for an in-app-only notification.
+Each channel listed in `channels` must have its `to_*` method. Both may be `async`.
+
+`kind` ("$snake_name") names it for clients; it is not inherited, so a subclass gets its own. Set `kind` in
+the class body to choose another.
+"""
+
+from typing import TYPE_CHECKING
+
+from bast.notifications import InAppContent, MailContent, Notification
+
+if TYPE_CHECKING:
+    from bast.auth.models import User
+
+
+class $class_name(Notification):
+    """Describe when $class_name is sent and what it tells the user."""
+
+    channels = ("mail", "in_app")
+
+    def __init__(self, detail: str = "") -> None:
+        # Take what the message needs here (a record, an id, text); it is not stored.
+        self.detail = detail
+
+    def to_mail(self, user: "User") -> MailContent:
+        return MailContent(subject="$class_name", text=f"Hello {user.email}. {self.detail}".strip())
+
+    def to_in_app(self, user: "User") -> InAppContent:
+        # `data` is a JSON object (at most 16 KiB) the client can use, for example an id to link to.
+        return InAppContent(title="$class_name", body=self.detail or None, data={})

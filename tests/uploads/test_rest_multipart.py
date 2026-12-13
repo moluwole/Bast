@@ -18,6 +18,7 @@ from bast import Bast, Settings
 from bast.errors import ConfigurationError
 from bast.hooks import get_hooks
 from bast.storage.disks import Disks
+from tests.support.body import drive
 from tests.uploads.support import APP_KEY, reference
 
 APP = "tests.apps.uploaddoor"
@@ -36,7 +37,8 @@ UNSUPPORTED = error("unsupported_media_type", "This action does not accept a bod
 @pytest.fixture
 def app(tmp_path: Path, fresh_process: None) -> Bast:
     settings = Settings(
-        storage_root=str(tmp_path / "store"), app_key=SecretStr(APP_KEY), request_upload_max_bytes=CAP
+        storage_root=str(tmp_path / "store"), app_key=SecretStr(APP_KEY), request_upload_max_bytes=CAP,
+        request_max_bytes=CAP // 4,
     )
     return Bast(modules=[APP], features=["storage"], settings=settings)
 
@@ -249,6 +251,24 @@ async def test_other_content_type_on_upload_route_415(client: httpx.AsyncClient)
     assert response.json() == UNSUPPORTED
 
 
+async def test_other_content_type_on_upload_route_refused_unread(app: Bast) -> None:
+    sent = await drive(app, "/api/store-file", [b"file=", b"x" * 100], headers={"content-type": "text/csv"})
+    assert (sent.status, sent.json(), sent.taken) == (415, UNSUPPORTED, 0)
+
+
+async def test_absurd_content_length_on_upload_route_413_unread(app: Bast) -> None:
+    headers = {"content-type": "multipart/form-data; boundary=x", "content-length": "9" * 5000}
+    sent = await drive(app, "/api/store-file", [b"--x\r\n"], headers=headers)
+    assert (sent.status, sent.json(), sent.taken) == (413, TOO_LARGE, 0)
+
+
+async def test_upload_route_takes_more_than_request_max_bytes(client: httpx.AsyncClient) -> None:
+    # REQUEST_MAX_BYTES is CAP // 4 here: the upload route allows up to CAP.
+    response = await client.post("/api/store-file", files={"file": ("a.txt", b"a" * (CAP // 2), "text/plain")})
+    assert response.status_code == 200, response.text
+    assert response.json()["size"] == CAP // 2
+
+
 async def test_unknown_file_field_invalid(client: httpx.AsyncClient, spools: list[SpooledTemporaryFile[bytes]]) -> None:
     response = await client.post(
         "/api/store-file", files={"file": ("a.txt", b"a", "text/plain"), "note": ("n.txt", b"n", "text/plain")}
@@ -268,9 +288,11 @@ async def test_json_body_with_reference_still_works(client: httpx.AsyncClient, t
 
 
 async def test_json_body_over_cap_on_upload_route_413(client: httpx.AsyncClient) -> None:
-    response = await client.post("/api/store-file", json={"file": "x", "note": "n" * CAP})
+    # JSON names files by reference only: it keeps REQUEST_MAX_BYTES (CAP // 4 here), even on an
+    # upload route; only a multipart body may be as large as REQUEST_UPLOAD_MAX_BYTES.
+    response = await client.post("/api/store-file", json={"file": "x", "note": "n" * (CAP // 4)})
     assert response.status_code == 413
-    assert response.json() == TOO_LARGE
+    assert response.json() == error("too_large", f"The request body is larger than allowed ({CAP // 4} bytes)")
 
     async def body() -> AsyncIterator[bytes]:  # chunked: the count stops it
         yield b'{"note": "'
@@ -280,9 +302,9 @@ async def test_json_body_over_cap_on_upload_route_413(client: httpx.AsyncClient)
 
     chunked = await client.post("/api/store-file", content=body(), headers={"Content-Type": "application/json"})
     assert chunked.status_code == 413
-    # A route without an upload is not capped by this setting.
-    echo = await client.post("/api/echo", json={"text": "n" * CAP})
-    assert echo.status_code == 200, echo.text
+    # A route without an upload is capped by REQUEST_MAX_BYTES instead, a quarter of it here.
+    echo = await client.post("/api/echo", json={"text": "n" * (CAP // 4)})
+    assert (echo.status_code, echo.json()["error"]["message"]) == (413, f"The request body is larger than allowed ({CAP // 4} bytes)")
 
 
 async def test_denied_caller_stores_nothing(client: httpx.AsyncClient, tmp_path: Path) -> None:

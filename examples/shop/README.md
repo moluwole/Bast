@@ -10,7 +10,7 @@ examples/shop/
   policies.py  who may do what, and what a clerk can see
   actions.py   ApproveOrder, Checkout, OrderInvoiceLink, QueueCustomerImport and the ImportCustomers and CountPendingOrders jobs
   app.py       app = create_app()  (and the create_app factory)
-  config/app.py   features = ["database", "auth", "organizations", "audit", "jobs", "mail", "storage", "mcp"]
+  config/app.py   features = ["database", "auth", "organizations", "audit", "jobs", "mail", "storage", "mcp", "realtime"]
   config/schedule.py   one recurring job: CountPendingOrders, hourly in each organization
   .env.example    the settings it reads
 ```
@@ -26,6 +26,7 @@ pip install -e ".[sqlite,auth,jobs,mcp]"     # from the repository root
 export DATABASE_URL=sqlite+aiosqlite:///shop.db
 export APP_KEY=change-me-to-at-least-32-random-bytes
 export QUEUE_DRIVER=memory                # or redis with REDIS_URL: see Background jobs below
+export REALTIME_BROKER=memory             # the WebSocket door, one process; redis with REDIS_URL for more
 export APP_MODULE=examples.shop.app:app
 panther migration:create -m initial
 panther migration:run

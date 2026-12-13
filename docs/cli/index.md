@@ -14,9 +14,9 @@ starts Granian with the right options, so a project has no `alembic.ini` and no 
 
 ## Install it
 
-Panther comes with Bast: installing Bast puts the `panther` command on your path. Bast 2 is not on
-PyPI yet, so install it from a git checkout, as the [installation page](../get-started/installation.md)
-shows:
+Panther comes with Bast: installing Bast puts the `panther` command on your path. Bast 2 is a
+pre-release on PyPI, so name the version, as the [installation page](../get-started/installation.md)
+shows (or install from a checkout, `pip install -e ".[sqlite,auth]"`):
 
 ```sh
 pip install -e ".[sqlite,auth]"

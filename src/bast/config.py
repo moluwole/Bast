@@ -180,3 +180,22 @@ def load_rate_limits_config(
             raise ConfigurationError(f"{where}: limits must be keyed by action name (at {name!r})")
         limits[name] = limits_of(value, f"limits[{name!r}]")
     return default, limits
+
+
+def load_cache_config(config_package: str = "config") -> dict[str, dict[str, Any]] | None:
+    """The `stores` of `<config_package>.cache` (`config/cache.py`), found like `config/app.py`; `None` when
+    there is no such file. Each store is a dict of options with a `driver` name (checked, with the store names,
+    when the stores are built: `bast.cache.stores.build_stores`)."""
+    importlib.invalidate_caches()
+    with _working_directory_importable():
+        if not _exists(config_package) or not _exists(f"{config_package}.cache"):
+            return None
+        cache_config = importlib.import_module(f"{config_package}.cache")
+    where = f"{config_package.replace('.', '/')}/cache.py"
+    stores: object = getattr(cache_config, "stores", None)
+    if not isinstance(stores, dict):
+        raise ConfigurationError(f"{where}: define stores, a dict of store name to its options")
+    for name, options in cast("dict[object, object]", stores).items():
+        if not isinstance(name, str) or not isinstance(options, dict):
+            raise ConfigurationError(f"{where}: stores must map each store name to a dict of options (at {name!r})")
+    return cast("dict[str, dict[str, Any]]", stores)

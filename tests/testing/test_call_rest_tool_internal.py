@@ -216,9 +216,9 @@ async def test_select_is_for_the_graphql_door_only(client: TestClient) -> None:
 
 
 def test_doors_for_lists_only_serving_doors(app: Bast) -> None:
-    assert doors_for(app, "get_gizmo") == ("rest", "graphql", "tool", "internal")
-    assert doors_for(app, "create_gizmo") == ("rest", "graphql", "internal")
-    assert doors_for(app, "shout") == ("rest", "graphql", "internal")
+    assert doors_for(app, "get_gizmo") == ("rest", "graphql", "tool", "websocket", "internal")
+    assert doors_for(app, "create_gizmo") == ("rest", "graphql", "websocket", "internal")
+    assert doors_for(app, "shout") == ("rest", "graphql", "websocket", "internal")
     assert doors_for(app, "count_gizmos") == ("internal",)
     with pytest.raises(LookupError, match=r"^No action named 'make_tea' in this app$"):
         doors_for(app, "make_tea")

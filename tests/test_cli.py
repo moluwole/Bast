@@ -285,6 +285,23 @@ def test_run_defaults_and_factory(project: Path, monkeypatch: pytest.MonkeyPatch
     assert call["reload"] is False
 
 
+def test_run_takes_its_port_from_the_environment(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A platform's PORT is where `panther run` listens, as `panther health` probes it; --port still wins."""
+    calls: list[dict[str, Any]] = []
+
+    class FakeGranian:
+        def __init__(self, target: str, **kwargs: Any) -> None:
+            calls.append(kwargs)
+
+        def serve(self) -> None:
+            pass
+
+    monkeypatch.setattr(cli, "Granian", FakeGranian)
+    monkeypatch.setenv("PORT", "9123")
+    assert invoke("--app", "shopapp:app", "run").exit_code == 0
+    assert invoke("--app", "shopapp:app", "run", "--port", "9001").exit_code == 0
+    assert [call["port"] for call in calls] == [9123, 9001]
+
 MIDDLEWARE_APP_SOURCE = """
 from bast import Bast, Middleware
 

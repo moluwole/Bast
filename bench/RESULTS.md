@@ -3,7 +3,7 @@
 **The ladder is Postgres-only.** Every number below was measured on PostgreSQL 16 with asyncpg. The ladder's tests run on Postgres and SQLite only (they are skipped on MySQL, MariaDB and SQL Server). Bast supports those databases too, but nothing here says how fast it is on them.
 
 The owner's bar for Bast 2 is to be faster than a typical-team FastAPI app doing the same work **at every
-feature level**. The ladder measures that: six rungs of one shop API, each turning on one more Bast feature, and
+feature level**. The ladder measures that: seven rungs of one shop, each turning on one more Bast feature, and
 at each rung a parity FastAPI app written the way a typical team writes it (Pydantic models, an async SQLAlchemy ORM
 session per request, `Depends` for auth, its own tenancy filters and audit insert). A test
 (`tests/bench/test_ladder_parity.py`) checks that both apps answer the same requests with the same status and body and
@@ -17,6 +17,7 @@ leave the same rows behind.
 | 4 | + organizations | the same, `X-Organization`, membership roles, clerk scope |
 | 5 | + audit | the same, an audit row and the `order.approved` event |
 | 6 | + jobs | the same, and `POST /api/orders/{id}/approve` also queues `notify_customer` |
+| 7 | rung 5's + views | `GET /orders`: a signed-in HTML page (session cookie) of the first 25 orders; not yet measured |
 
 ## Results
 
@@ -71,11 +72,11 @@ queues it with Celery on Redis, because the owner's team uses Celery today. This
 made on 2026-12-06; rungs 1 to 5 were not re-run, and their numbers and findings above are unchanged.
 
 **Bast is level on the approve request's requests/s, ahead on its p99 and on four jobs at once, and behind on one job
-at a time.** The approve request, queueing included: 1.09 of FastAPI's requests/s (level, within noise) and a p99 ratio
-of 0.77 (ahead). Job throughput, one
-job at a time: 0.78 of Celery's jobs/s (behind). Four at once in one process: 1.12 (ahead). Bast's worker spends more
-CPU per job than Celery's at one at a time (1.88 against 1.29 ms) and less at four at once (1.58 against 2.19 ms); that
-per-job CPU cost is the lead for the job-engine follow-up. All of it is one run on a shared laptop VM: indicative
+at a time.** The approve request, queueing included: 1.06 of FastAPI's requests/s (level, within noise) and a p99 ratio
+of 0.82 (ahead). Job throughput, one job at a time: 0.80 of Celery's jobs/s (behind). Four at once in one process: 1.11
+(ahead). Bast's worker spends more CPU per job than Celery's at one at a time (1.52 against 1.07 ms) and less at four
+at once (1.37 against 1.86 ms). "Where Bast's worker CPU goes" below profiles the one-at-a-time cost and the two changes
+that cut it (about 9% to 17% less busy CPU per job, measured back to back; the ladder's ratios did not move). All of it is one run on a shared laptop VM: indicative
 only.
 
 Two things are measured:
@@ -89,11 +90,11 @@ Two things are measured:
    `--pool threads --concurrency 4`). The exact commands are in the block.
 
 <!-- rung6:start -->
-Run on 2026-12-06 at commit `a4e5053` with `python -m bench.ladder.run --runs 5 --duration 15 --connections 64 --rungs 6 --jobs 10000`: the median of 5 measured runs of 15 s per endpoint and app (after a 5 s warm-up), each app under Granian with 1 worker. Ratios are Bast divided by FastAPI: above 1 is better for req/s, below 1 for p99.
+Run on 2026-12-06 at commit `13074ab` with `python -m bench.ladder.run --runs 5 --duration 15 --connections 64 --rungs 6 --jobs 10000`: the median of 5 measured runs of 15 s per endpoint and app (after a 5 s warm-up), each app under Granian with 1 worker. Ratios are Bast divided by FastAPI: above 1 is better for req/s, below 1 for p99.
 
 | rung | endpoint | Bast req/s | FastAPI req/s | req/s ratio | Bast p99 (ms) | FastAPI p99 (ms) | p99 ratio | Bast ahead (req/s) | Bast ahead (p99) |
 |---|---|---:|---:|---:|---:|---:|---:|:---:|:---:|
-| 6 (database+auth+organizations+audit+jobs) | POST /api/orders/{id}/approve | 517 | 475 | 1.09 | 323.4 | 422.1 | 0.77 | yes | yes |
+| 6 (database+auth+organizations+audit+jobs) | POST /api/orders/{id}/approve | 633 | 599 | 1.06 | 303.6 | 370.1 | 0.82 | yes | yes |
 
 Bast is ahead on both req/s and p99 in 1 of 1 rows.
 
@@ -101,8 +102,8 @@ Rung 6: jobs/s is the median of the runs; ratios are Bast divided by Celery.
 
 | workers | Bast jobs/s | FastAPI + Celery jobs/s | ratio | Bast ahead | Bast CPU ms/job | Celery CPU ms/job |
 |---:|---:|---:|---:|:---:|---:|---:|
-| 1 | 401 | 514 | 0.78 | no | 1.88 | 1.29 |
-| 4 | 653 | 583 | 1.12 | yes | 1.58 | 2.19 |
+| 1 | 499 | 625 | 0.80 | no | 1.52 | 1.07 |
+| 4 | 768 | 689 | 1.11 | yes | 1.37 | 1.86 |
 
 Workers, one process each:
 - 1: Bast `APP_MODULE=bench.ladder.bast_app:from_env panther worker --concurrency 1`; Celery `celery -A bench.ladder.celery_app:celery worker --without-heartbeat --without-gossip --without-mingle --pool solo`
@@ -116,41 +117,95 @@ Approve pool: 1 600 000 pending orders, reset between runs.
 
 What it says, plainly (medians of 5 runs; raw runs in `bench/ladder/results-rung6.json`):
 
-- **The approve request: requests/s is level, p99 is ahead.** 517 requests/s against FastAPI's 475 (1.09): a gap of
-  10% or less is not evidence on this setup, so read it as level. p99 is 323 ms against 422 ms (0.77), a lead of 23%.
-  The five runs overlap (Bast 420 to 647 requests/s, FastAPI 442 to 646; p99 226 to 441 ms and 295 to 491 ms), so
-  even the p99 lead is modest against the spread.
+- **The approve request: level on requests/s, ahead on p99.** 633 requests/s against FastAPI's 599 (1.06): a gap of
+  10% or less is not evidence on this setup, so read it as level. p99 is 304 ms against 370 ms (0.82). The five runs
+  overlap (Bast 546 to 680 requests/s, FastAPI 393 to 625; p99 232 to 360 ms and 299 to 581 ms), so the p99 lead is
+  modest against the spread.
 - **The approve numbers are far from rung 5's recorded run.** Rung 5's approve row above was 589 (Bast) and 922
-  (FastAPI) requests/s, in a different run on a different day with different load on the machine; do not read the
-  difference as the cost of queueing. A same-session `--rungs 5-6` run would isolate that cost; it has not been made.
-- **One job at a time: Bast is behind, 0.78.** 401 jobs/s against Celery's 514. All five runs are reported and none
-  is excluded: Bast made 322, 277, 401, 453 and 476; Celery 611, 469, 514, 514 and 677. Bast was below Celery in the
-  same run each time (by 12% to 47%).
-- **Four at once: Bast is ahead, 1.12.** 653 jobs/s against Celery's 583. Bast: 653, 555, 507, 711, 728. Celery: 679,
-  445, 518, 583, 707. Bast's rate rises 1.63 times from one to four at once (401 to 653); Celery's rises 1.13 times
-  (514 to 583). The runs overlap, so the 1.12 is a small lead, not a firm one.
-- **Worker CPU per job.** The worker's CPU time (user plus system, from `/proc`) divided by the jobs it ran. Medians:
-  one at a time Bast 1.88 ms, Celery 1.29 ms (1.45 times); four at once Bast 1.58 ms, Celery 2.19 ms (0.72 times).
-  Bast's per-job CPU cost is the lead for the job-engine follow-up (profile the per-job path under a filled queue).
-  Read it with two caveats: it includes the worker's start-up (its imports and boot), spread over about 10,000
-  jobs and not measured separately; and it rises when the machine is contended (Bast one at a time 2.45 and 2.66 ms
-  in the slow runs 1 and 2, 1.60 to 1.88 in the rest). The measurement does not say why Bast's cost is higher at one
-  at a time than at four at once, and nothing here investigates it.
-- **How the measurement guards against noise.** Five runs, not three. The app order rotates per run (as before) and so
-  does the order of the two worker rows: run 1 measures one at a time first, run 2 four at once first, and so on. An
-  earlier recording of this rung ran one at a time first in every run, and a slow spell then hit one row of one app
-  and decided a median; that recording was replaced by this one. Run 2 was still slow for both apps (Celery four at
-  once 445 jobs/s, Bast one at a time 277); with the rotation it lands on different rows and no longer decides a
-  median.
-- **Indicative only.** One laptop Docker VM, shared with other sessions on the machine while it ran (its load average
-  was about 9 at the start); p99 and jobs/s moved by tens of percent between runs of the same app. Differences of
-  10% or less between the apps are not evidence either way.
-- **Each fill queued 9,955 to 9,976 jobs, not 10,000.** The approve endpoint picks random ids from a pool of 1.6
-  million pending orders, and about 0.3% of the picks in a fill (24 to 45 of the 10,000) hit an order already approved
-  earlier in the same fill. That approve is refused with 403 and queues nothing (the same rule as in "How it is run").
-  Both apps meet it alike. The expected job count is taken from the 2xx responses, not from the 10,000, and each run's
-  measured count is in the JSON. In the 15 s request runs the refusals were 10 to 28 per run for Bast and 13 to 27 for
-  FastAPI, out of about 6,200 to 9,700 requests.
+  (FastAPI) requests/s. That was a different run on a different day, with different load on the machine, so don't
+  read the difference as the cost of queueing. A `--rungs 5-6` run in the same session would isolate that cost; none
+  has been made.
+- **One job at a time: Bast is behind, 0.80.** 499 jobs/s against Celery's 625. All five runs are reported and none is
+  excluded: Bast made 518, 499, 491, 445 and 505; Celery 625, 652, 403, 495 and 650. Bast was below Celery in the
+  same run four times out of five (by 10% to 23%). In run 3 Bast was 22% ahead, because Celery hit a slow spell
+  (403 jobs/s).
+- **Four at once: Bast is ahead, 1.11.** 768 jobs/s against Celery's 689. Bast: 773, 768, 711, 704, 768. Celery: 689,
+  725, 480, 588, 716. Bast's rate rises 1.54 times from one to four at once (499 to 768); Celery's rises 1.10 times
+  (625 to 689). The runs overlap, so 1.11 is a small lead, not a firm one.
+- **Worker CPU per job.** This is the worker's CPU time (user plus system, from `/proc`) divided by the jobs it ran.
+  Medians: one at a time, Bast 1.52 ms and Celery 1.07 ms (1.42 times); four at once, Bast 1.37 ms and Celery 1.86 ms
+  (0.74 times). Two caveats. It includes the worker's start-up (imports and boot), spread over about 10,000 jobs and
+  not measured on its own. And it rises when the machine is contended: Celery one at a time was 1.69 ms in its slow
+  run 3, and 1.05 to 1.33 ms in the rest.
+- **Against the previous recording.** That recording was made at commit `a4e5053`, before the changes in "Where Bast's
+  worker CPU goes" below. Bast one at a time was 401 jobs/s at 1.88 ms; it is now 499 at 1.52. But Celery moved just as
+  much (514 at 1.29 ms, now 625 at 1.07): the machine was quieter this time. The ratios barely moved (0.78 to 0.80;
+  CPU 1.45 to 1.42 times), so this recording does not show the change on its own. The evidence for the change is the
+  measurement below, which does not depend on machine load.
+- **How the measurement guards against noise.** Five runs, not three. The app order rotates per run, and so does the
+  order of the two worker rows: run 1 measures one at a time first, run 2 four at once first, and so on. A slow spell
+  then lands on different rows in different runs. Run 3's slow spell hit Celery, both rows, and decided no median.
+- **Indicative only.** One laptop Docker VM, shared with other sessions on the machine while it ran. The host's load
+  average was about 5 to 7 when the run started, against 6 to 11 during the profiling earlier that afternoon; it was not
+  recorded during the run. p99 and jobs/s moved by tens of percent between runs of the same app. Differences of 10% or
+  less between the apps are not evidence either way.
+- **Each fill queued 9,957 to 9,977 jobs, not 10,000.** The approve endpoint picks random ids from a pool of 1.6
+  million pending orders. About 0.3% of the picks in a fill hit an order already approved earlier in the same fill;
+  that approve is refused with 403 and queues nothing (the same rule as in "How it is run"). It hits both apps alike.
+  The expected job count is taken from the 2xx responses, not from the 10,000, and each run's measured count is in the
+  JSON. In the 15 s request runs the refusals were 21 to 36 per run for Bast and 11 to 34 for FastAPI, out of about
+  5,800 to 10,100 requests.
+
+### Where Bast's worker CPU goes (one job at a time)
+
+Profiled with `py-spy record --pid` (250 samples a second, 20 to 30 s) on `panther worker --concurrency 1` while it
+drained a filled rung 6 queue, in the same containers as the ladder. The shares below are of the samples where the
+worker was busy, with idle waits left out. A thread that host contention delays still counts as busy, so the shares
+locate costs but the ms per job rises on a loaded host. Redis round trips were counted with `MONITOR`: client commands
+only, not the ones run inside Lua. Only use `MONITOR` on a throwaway Redis like the bench's: it prints every command's
+arguments, job inputs and signatures included. The raw profiles were not committed. To reproduce: fill the queue
+through the approve endpoint with no worker running (as `Bench.fill` does), start the worker, wait 3 s, then
+`py-spy record -r 250 -d 20 -f raw --pid <worker pid>`.
+
+Before the changes (`a4e5053`):
+
+| where | share of busy CPU |
+|---|---:|
+| database work, the same as the Celery twin does: the actor looked up again (~9%), the audit row (~7.6%), the record load (~5.8%), plus SQLAlchemy and asyncpg frames py-spy cannot place (~27%) | ~50% |
+| Redis: 6 round trips per job (take; read the status, write "running"; read the status, ack; read the status for the log line) | ~20% |
+| the database pool's pre-ping: one round trip for each of the 3 connection checkouts per job (actor lookup, job, audit) | ~8.7% |
+| event loop and socket reads not placed above | ~15% |
+| the envelope's HMAC check (two HMACs per job) | 0.5% |
+| polling for jobs | none while the queue is full |
+
+Two changes, neither of which gives up a guarantee of the job pipeline:
+
+- **A success is settled from the status the worker wrote, not a re-read.** A running job's status is written only by
+  the worker that holds its delivery, and every such write is fenced, so the status that worker last stored is the stored
+  one. The ack now builds the "succeeded" status from it, progress updates keep it current, and the worker's log line
+  uses it. Retries, parks and stale deliveries still read the status, as before. **Redis round trips per job: 6 to 4**
+  (`MONITOR`: before, 3 EVALSHA and 3 HMGET per job; after, 3 EVALSHA and 1 HMGET).
+- **One HMAC per envelope signed with APP_KEY.** The worker used to verify against every configured key and then check
+  the current key again. `check_signature` does both at once, so an envelope APP_KEY signed costs one HMAC. Staged and
+  previous keys are still accepted, and still re-signed when the job is written again.
+
+Measured back to back on the same filled queue, alternating base and new, two rounds each (n = 2 per arm): busy CPU per
+job (py-spy) went from 1.62 and 1.61 ms to 1.34 and 1.34 ms, and the jobs drained in 20 s from 8,049 and 8,366 to 9,307
+and 10,000. **The direction is firm; the size is approximate: about 9% to 17% less busy CPU per job.**
+
+- **About 9% is what the change removed directly.** Of the 0.28 ms drop, about 0.15 ms is in the frames the change took out:
+  the two status reads and the second HMAC.
+- **The other half is spread across categories.** The ack's frames fell and the take's rose, with no code change in
+  either. Part of it may be fewer event-loop wake-ups per job; part is noise between categories.
+- **The absolute ms per job reads a little low.** The job count includes the 3 s before py-spy attached, so it divides
+  by more jobs than were sampled. The bias is the same in both arms, so the comparison holds. Do not compare these
+  figures with the ladder's `/proc` CPU per job, which also counts start-up.
+
+What is left of the one-at-a-time gap is likely mostly the database path: about half of the profile is database work,
+though it was not profiled side by side with the Celery twin. The Celery twin runs sync SQLAlchemy on psycopg2;
+Bast runs async SQLAlchemy on asyncpg, through greenlets and the event loop. Beyond that, two Bast-only costs remain:
+the pool's pre-ping (below), and the one status read before the "running" write. That read could be folded into the take
+script, at the price of a change to the queue-driver protocol.
 
 ### What the Celery twin does per job
 
@@ -167,10 +222,16 @@ It is configured as Bast's queue behaves: `acks_late` (at least once), a result 
 status, results kept 7 days, and Bast's retry policy (3 retries, 5 s backoff doubling, at most an hour, no jitter). The
 task is a sync function on sync SQLAlchemy over psycopg2, as Celery tasks typically are.
 
-**What the twin does not mirror.** These five are Bast's own cost per job. They were left out of Celery, not added to
-it, so they may account for part of what Bast pays; this run does not measure how much:
+**What the twin does not mirror.** These six are Bast's own cost per job. They were left out of Celery, not added to
+it, so they may account for part of what Bast pays. "Where Bast's worker CPU goes" above measures two of them; this run
+does not measure the rest:
 
-- the HMAC signature on the job's envelope, checked before it runs;
+- the HMAC signature on the job's envelope, checked before it runs (one HMAC since `13074ab`; 0.5% of the worker's busy
+  CPU before that);
+- the database pool's pre-ping (`DATABASE_POOL_PRE_PING`, on by default): each of the job's 3 connection checkouts
+  (actor lookup, job, audit) first checks the connection is alive. That is about 9% of the worker's busy CPU one at a
+  time. The FastAPI and Celery twins create their engines without it. It is kept: it turns a connection the database
+  dropped into a quiet reconnect instead of a failed request or job;
 - the fenced settle of a delivery (the stale-delivery checks on the status, retry, park and ack);
 - the cap on redeliveries (`AttemptsExhausted`; Celery's `max_retries` counts failures only);
 - the per-run time limit (`Job.timeout`, 300 s; Celery's solo and threads pools cannot enforce one);
@@ -184,6 +245,343 @@ Celery's default for a team that wants job status, kept on purpose rather than h
 **Prefetch.** Celery's worker keeps its default prefetch (`worker_prefetch_multiplier` 4), as a typical team does. It
 lets the worker take several messages ahead and slightly favours Celery's throughput; Bast's worker has no such
 setting.
+
+## The realtime rung: WebSocket connections and messages
+
+The `realtime` feature's WebSocket door, measured on its own (`bench/ladder/realtime.py`, app
+`bench/ladder/realtime_app.py`): the door with no database and the memory broker, under Granian with 1 worker,
+driven by a `websockets` client in another process on the same machine. There is no FastAPI twin: the rung measures
+the door's own cost, not a comparison. On the same connections, in order:
+
+- **connect**: open 1000 sockets (200 handshakes in flight) and authenticate each: connections per second, and the
+  p50/p99 of handshake plus `auth`.
+- **calls**: each connection calls `echo` with one call in flight, for 15 s: calls per second (a message in and one
+  out each), and the round trip.
+- **fan-out**: every connection subscribes to one topic, and another connection publishes 50 ticks: messages
+  delivered per second (50 x 1000 / elapsed), and the delay from publish to receipt.
+
+<!-- realtime:start -->
+Run on 2026-12-06 at commit `1cbe2d0` with `python -m bench.ladder.realtime --connections 1000 --duration 15
+--publishes 50 --runs 3`, on the macOS development machine (10 CPUs), **not in Docker and not on an idle machine: the
+load average was 60 to 65 throughout**, from other work running at the same time. These numbers are a floor, not a
+baseline. Each value is the median of 3 runs, each on a fresh server; every run is in
+`bench/ladder/results-realtime.json`.
+
+| phase | measure | median of 3 | p99 (ms) | the 3 runs |
+|---|---|---|---|---|
+| connect | 1000 connections opened and authenticated | 270.0 /s | 931 | 173.3, 270.0, 356.2 /s |
+| calls | `echo` round trips, 1000 connections, one in flight each | 1300.2 /s | 1311 | 1299.3, 1300.2, 3135.6 /s |
+| fan-out | 50 publishes x 1000 subscribers | 7974.2 msg/s | 590 | 6495.6, 7974.2, 13873.9 msg/s |
+
+Server (Granian's processes together): peak resident memory 247.5 MiB with 1000 connections (median; 233 to 262),
+4.3 CPU seconds per run (median). Unexpected closes: 0 in all three runs.
+<!-- realtime:end -->
+
+What it says, plainly:
+
+- **One process held 1000 connections** in every run and kept answering on all of them; none was closed by the
+  server (no `1013`), and every one of the 50,000 pushes per run arrived.
+- **Fan-out is cheaper than calls** per message: a publication is one pipeline run and one encoded frame queued
+  to every subscriber, where every call is a pipeline run of its own.
+- **The spread between runs is the machine's.** With the load average above 60 on 10 CPUs, the client, the
+  server and unrelated work queued for CPU (one run answered 2.4 times the calls of the others). Re-run it on an
+  idle machine, or in the ladder's Docker VM, before reading anything into the numbers; that run will replace
+  this block.
+- **How to read it.** The loop is closed: each connection has one call in flight, and the publisher waits for each
+  `tick` to be answered, so the rates are what the server answered at that concurrency, not an offered load it
+  kept up with. `echo` and `tick` touch no database, so this is the door's cheapest path. The server ran the
+  memory broker, one worker, `REALTIME_SEND_QUEUE=4096` (not the default 256, so a burst of ticks never closes a
+  slow reader) and the per-caller and waiting-for-`auth` limits lifted (every socket is one anonymous client on
+  127.0.0.1). Fan-out latency is the receiver's clock minus the sender's, both this machine's. Opening many
+  sockets needs file descriptors: the runner stops with the `ulimit -n` to set if it runs out.
+- Not measured: the Redis broker (every process sees every publication), record pushes (a database re-read per
+  receiver group) and many processes. A rung with Redis and several Granian workers is a follow-up.
+
+## The subscriptions rung: the paths beside `created`
+
+`bench/ladder/subscriptions.py` (app `bench/ladder/subscriptions_app.py`) measured only `tickCreated` at
+`REALTIME_SEND_QUEUE=4096`. It now also covers the other events, receiver groups that cannot see the record,
+the 5 s bound on one event, slow consumers, and a soak. Every mode runs at the default send queue (256 frames
+a connection); the module docstring says what each mode does and how to read it. Run on 2026-12-11 and 12 on
+the macOS development machine (10 CPUs), one Granian worker, SQLite, memory broker, the load client on the same
+machine. **The machine was shared**: the load average before and after every run is stored with it in
+`bench/ladder/results-subscriptions.json` (keys `paths_*`, each with the commit it ran at). Medians of 3 runs,
+with the range over the runs; three runs are few, so read a difference smaller than the ranges as none.
+
+**Fan-out**, 200 subscribers, closed loop (one publish in flight, so the rate is what the server delivered at
+that pace, not a ceiling), 100 publishes a run (p99 of 100 is close to the largest), commit `7ed27b26`, run
+back to back at a load of 7 to 11:
+
+| Line | Events/s (range) | p50 to the last | p95 | p99 |
+|---|---|---|---|---|
+| `created` (`POST /api/ticks`) | 24,172 (23,766–26,040) | 13.2 ms | 18.7 ms | 106 ms |
+| `updated` (`PATCH`, every record) | 15,714 (15,116–20,480) | 18.8 ms | 25.4 ms | 130 ms |
+| `json` (a declared JSON event, `ping` action) | 27,864 (26,610–31,821) | 10.8 ms | 15.4 ms | 111 ms |
+| `deleted` (`tickDeleted(id)`, 3 batches of 20 records) | 12,000 (10,714–13,544) | 24.8 ms | 38.6 ms | 137 ms |
+| `created` + 10 refused groups | 8,868 (8,056–9,423) | 33.9 ms | 128 ms | 161 ms |
+| `created`, 210 sockets over 11 signed-in callers (control) | 8,537 (8,035–9,624) | 38.3 ms | 132 ms | 158 ms |
+| `updated` + 10 refused groups | 9,129 (7,457–9,471) | 31.2 ms | 131 ms | 231 ms |
+| `created` + 100 refused groups | 2,932 (2,871–2,956) | 2,809 ms | 4,882 ms | 5,159 ms |
+| `created`, 300 sockets over 101 callers (control) | 3,674 (3,615–3,798) | 3,516 ms | 6,255 ms | 6,588 ms |
+
+- **A refused group costs about what a delivering group does.** A socket whose caller `ticks.get` refuses
+  still makes its group re-read every event, and receives nothing (0 in every run). Compared per publish (the
+  rows deliver to different socket counts): 200 anonymous sockets plus 10 refused callers made 44 publishes a
+  second, 210 sockets over 11 delivering callers 41; with 100 refused, 15, against 12 for 101 delivering
+  callers over 300 sockets. The cost is the groups, delivered to or not: many signed-in subscribers who cannot
+  see most records of a busy model pay the per-group re-read for nothing, and at a hundred groups events queue
+  for seconds.
+- **The events differ in what the publish does, so this is not a ranking of events.** `created` and
+  `updated` ranges do not overlap (a `PATCH` loads its record before the save; the pool keeps two updates
+  of a record apart). `json` publishes from an action without an INSERT and with no re-read (one policy check
+  per group): it was higher than `created` in every run (by 15% at the median), but its publish does less, so
+  that is the path, not the event. `deleted` is not like-for-like: each record is its own
+  subscription per socket, subscribed before its delete (200 subscribe checks a record, the cost of this row;
+  the server CPU of the run is 29 s against 1.2 s for `created`), and the event carries only the id. No
+  subscription was refused `busy` in these runs (`subscribe_retries` 0); the rung subscribes again after the
+  `retryAfter` if one is.
+- **Burst at the default send queue** (`created`, open loop, 1 000 publishes a step, 1, 2, 4, ... in flight,
+  stopping at the first step in which the server closes a subscriber; commit `fbd0e3e6`, load 5 to 6): two
+  runs stopped at 4 in flight by the saturation rule (two steps under 5% above the best; 26,317 events/s at 4,
+  p50 49 ms, is the median of the runs' best intact steps), which on this machine's noise stops early, so it
+  understates the ceiling. The third went on, rose to 28,562 events/s at 8 in flight (p50 231 ms),
+  and at 16 in flight the server closed all 200 subscribers 1013 (counted by the server per connection). The
+  run before this one (at commit `27d74626`, stored in `22d0b311`; its sweep did not stop at a closing step) went to 16 in all three
+  runs and lost 193, 200 and 200 there. So at the default send queue a burst of 16 publishes in flight to 200
+  subscribers ends their subscriptions.
+- **Why the burst closes subscribers: the server, not the client** (17tnw2bt8fm; `--burst 16`,
+  200 subscribers, 1 000 creates, default send queue of 256; commits `b92cf415` to `4b8e2213`). The machine
+  was busy throughout (load 7 to 28: three stray test processes at a core each, the 1 h soak, other sessions'
+  tests), so the evidence is the counts and the queue depths, not the rates. Every burst run stored under
+  `paths_created_200_subscribers_burst_16_client_processes_*` at the default send queue:
+
+  | Client processes | Runs that closed | Closed 1013, per run | Server CPU share (closing runs) | Busiest client share | Longest client stall |
+  |---|---|---|---|---|---|
+  | 1 | 6 of 13 | 0, 126, 200, 193, 153; 0, 0, 174, 0; 0, 0, 0, 200 | 1.18 to 1.34 | 0.19 to 0.57 | 92 to 193 ms |
+  | 2 | 3 of 9 | 0, 0, 111, 163, 194; 0, 0, 0, 0 | 1.32 to 1.40 | 0.17 to 0.33 | 1.5 to 14 ms |
+  | 4 | 0 of 5 | none | (1.08 to 1.38) | 0.14 to 0.25 | 1.2 to 21 ms |
+  | 8 | 0 of 5 | none | (1.08 to 1.29) | 0.09 to 0.15 | 2.2 to 41 ms |
+
+  The first five runs of each row are one series taken in turn (1, 2, 4, 8 in every round, always in that
+  order); the others are diagnostic runs (`_unread`, `_tcp`). With one process the publisher shares the
+  readers' process; with more it has its own. Rates and latency are left out: a closing run's round ends early
+  over fewer sockets, and the load moved them more than N did. What the numbers show:
+  - **The queue that fills is the connection's send queue.** With the `bast` logger on (`GRANIAN_LOG_CONFIG`),
+    every close was `A realtime client read too slowly: closed (256 messages waiting)`, frames waiting to be
+    written (the 1,514 closes of the runs above, as the server counted them); never a subscription's queue of
+    events waiting to be executed.
+  - **The frames were not waiting in TCP.** In the run that closed 174 (`_unread`), the fullest client socket
+    had 328 bytes unread in the kernel (FIONREAD, every 50 ms) out of a 343,919-byte receive buffer. In the run
+    that closed 200 (`_tcp`, `netstat` from outside about every 0.4 s: a 0.1 s pause plus the netstat run, not
+    an atomic snapshot), no server socket had more than 574
+    bytes in its send buffer and no client socket more than 1,066 in its receive buffer: some 7 to 13 frames,
+    against the 256 in each send queue. And a socket receives only about 82 KB in the whole burst (1 000
+    frames), less than its receive buffer, so a client that read nothing could not have stalled the
+    server's writes in it. The 256 frames were waiting in the server process, between the send queue and the
+    socket.
+  - **The client was not what fell behind.** The 2-process runs that closed had clients at 0.25 to 0.30 of a
+    core that stalled at most 3 ms; the 1-process runs with the longest stalls (193 and 186 ms) closed no one.
+  - **The server was as busy whether it closed or not** (1.2 to 1.4 cores in every run that closed, and in the
+    runs at 4 and 8 processes at the same load that did not; 0.4 to 1.4 overall, low only when the load starved
+    it; from `ps`, Granian's threads included), so its CPU share does not say why one run closes and another
+    does not.
+
+  Closes were likelier with 1 or 2 client processes (9 of 22 runs) than with 4 or 8 (0 of 10), and likelier
+  at the lower loads, though they came at a load of 22 as well; why fewer client processes make them likelier,
+  when the client's buffers stay empty either way, is open (not a client that cannot keep up: the 2-process
+  clients were idle). A likely reading, not measured: creates are answered before they are delivered, so a
+  burst leaves the server 1 to 2 s behind (the closing runs' p99), some 170 to 330 frames a socket at about
+  166 creates a second, and the 256-frame send queue turns that backlog into a 1013 for nearly every subscriber
+  at once. That is not the whole story: in the slow, load-starved runs the backlog was longer still (p99 12 s)
+  and no socket closed, so there it waited before the send queues. With `REALTIME_SEND_QUEUE=4096` no socket closed in 4 runs
+  (`..._client_processes_1_send_queue_4096`), which fits it. Filed with these numbers as Bug 17tnw2bt9pq: where
+  the frames wait (the connection's writer, Granian's send) needs the server measured from inside. The bench
+  keeps one client process by default: more hide the closes without explaining them.
+
+
+**The busy bound** (100 sockets over 10 callers, 2 cycles x 3 runs, commit `fbd0e3e6`, load 4 to 6): all 600
+subscriptions whose event ran past 5 s (a relation whose `get` policy takes 6 s) ended `error`, code `busy`,
+at 5.01 s (p50; the slowest 5.02 s), and no socket closed. During each stall 10 healthy sockets subscribed to
+the ordinary board received a tick in 9 to 10 ms, and a REST request answered in 3 to 7 ms. After the run the
+server held nothing over its start (one task, 5 descriptors); that took 6.5 s, because the 6 s policy checks
+of the last stall run to their end after the subscriptions they served have been refused. Limits: the stall is
+an `asyncio.sleep` in a policy, which holds neither a database connection nor the CPU; a stall that does (a
+slow query) is not measured here.
+
+**Slow consumers** (10 sockets with a 4 KiB receive buffer that never read, beside 100 that do; 20,000
+creates at 8 in flight per arm; each run pairs a control arm without the slow sockets on a server of its own,
+in alternating order; commit `fbd0e3e6`, load 4 to 7): the server decided to close all 30 slow sockets with
+1013 (counted per connection, by code; none for idling, the idle timeout being raised for every mode) by
+6,100 creates in every run (read once per 100 creates, so exact to 100). The slow clients, reading at last,
+found no close frame: the server gave up writing it to a client that does not read. The 100 healthy
+subscribers lost nothing (no close, no incomplete round). Over the 6,100 creates the slow sockets were open
+for, compared with the same creates of the control arm, run by run:
+
+| Run (order) | Healthy events/s, slow / control | Median of the p50s, slow / control | Server CPU per event, slow / control |
+|---|---|---|---|
+| 1 (slow first) | 19,798 / 21,975 | 94.8 / 76.9 ms | 65.2 / 62.3 µs |
+| 2 (control first) | 19,476 / 19,825 | 99.4 / 76.1 ms | 66.1 / 62.7 µs |
+| 3 (slow first) | 19,888 / 20,137 | 112.7 / 79.4 ms | 65.9 / 63.2 µs |
+
+While they were open (the slow arm serving 110 sockets to the control's 100, so this is the cost of having
+them, of which serving 10 more sockets is a part) the slow sockets made the healthy subscribers' p50 23 to 42%
+higher, with about 5% more
+server CPU per event and a rate 1 to 10% lower; over all 20,000 creates, 70% of them after the slow sockets
+were gone, the differences shrink (p50 79 to 89 against 72 to 80 ms, 63.9 against 62.7 µs).
+
+**Soak, 600 s** (100 sockets over 10 callers; each second 5 replaced, every other one by dropping the TCP
+connection without a close frame, 5 resubscribed on their socket, and one client that sends a subscribe and
+drops at once; 20 creates a second; commit `fbd0e3e6`, load 4 to 6): 3,100 sockets opened and closed (1,800
+aborted), 3,000 resubscribes, 600 clients dropped as they subscribed (attempts: the frame may not reach the
+server), 12,000 creates and 1.2 million events delivered, with no error and no unexpected close. At most 100
+subscriptions and 1 Hub key held at once; asyncio tasks 892 to 914 and file descriptors 121 to 127 over the
+samples, with no drift. After the last socket closed the server held no connection, subscription or Hub key,
+1 task and 6 descriptors over its counts before the first socket. Resident memory: 149.8 MiB before the first
+socket, 173.5 at the first sample, between 123 and 150 for the rest of the run (mostly 143 to 148), 147.4 at
+the last, 147.9 after the last close. The means of each 100 s of the run are 149.4 (146.7 without the first sample), 144.5, 142.2, 140.3, 142.6 and 146.3 MiB: a
+trough and back, not a line. A straight line fitted to it says little (stored as `rss_trend`: from 5 minutes
+on, +1.69 MiB a minute, standard error 0.44; the run before this one, at commit `7ed27b26` and fitted from 1
+minute, -1.46). What the run shows is memory after it no higher than before it, and every count flat; ten
+minutes do not settle a slow growth either way.
+
+**Soak, one hour** (`bench/ladder/soak_monitor.py`, ticket 17tnw2bt8fk; the same load as the 600 s soak, for 65 minutes
+with 5 of them warm-up; every 10 s it also samples the delivery queues, broker subscriptions and the p50 and p99 of every
+delivery; results, summary, charts and analysis in `bench/ladder/soak-1h/`, measured at commit `8d198bc3`, load average
+8 to 42 on 10 CPUs, inferred to be other agent sessions): **fail** on the criteria fixed before the results were read,
+and not a leak. Every exact count stayed flat after warm-up: connections, subscriptions and Hub entries 95 to
+101 with the churn, 1 Hub key, asyncio tasks 864 to 923, file descriptors 121 to 132, every subscription's and
+connection's queue 0 or 1, and nothing held after the last close beyond the slack. Resident memory fell over the hour
+(10-minute means 120 to 131, then 110 to 113 MiB; the smallest rise the last 30 minutes could show is 6.6 MiB). No
+error, unexpected close, failed or 503 publish or server-decided close, 99.6% of the expected deliveries, none later
+than 120 s. What failed is delivery latency and queue depth: in 15 episodes (18.5 of the 65 minutes with a p50 over 200 ms) the server's
+delivery inbox backed up, to 806 publications and 62 s of latency at worst, and drained again, to a calm p50 of 14 ms
+and p99 of 58 ms. The episodes follow the machine's load (24.3 on average in them against 14.9 outside; 6 of the 148
+samples under 15 stalled), and while the inbox grew the server got 0.33 cores against 0.43 steady: the server's own CPU was low while work waited. That is consistent
+with machine contention (CPU, and possibly memory or disk, which the run did not separate). Calm intervals show no
+creep (post hoc), but the frozen latency criteria need a run on a quiet machine.
+
+**Commit publishes with a subscriber** (`bench/ladder/commit_publishes.py`, in process, memory broker, 5
+repeats, `results-commit-publishes.json` keys `paths/memory` and `paths-subscriber/memory`, run back to back
+at load 7 to 8, commit `7ed27b26`). The subscriber shares the process and its loop with the writer:
+
+| Rows in one commit | Commit, no subscriber | Commit, with one | All delivered (range) | CPU to delivery |
+|---|---|---|---|---|
+| 1 | 0.95 ms | 0.89 ms | 1.9 ms (1.9–2.0) | 1.4 ms |
+| 100 | 26.3 ms | 27.2 ms | 86.9 ms (85.0–97.3) | 68 ms |
+| 1,000 | 259 ms | 270 ms | 883 ms (843–903) | 699 ms |
+| 5,000 (past the 1,000-row cap) | 1,317 ms | 1,327 ms | 1,968 ms (1,878–2,010) | 1,563 ms |
+
+Each commit is one broker message. Past the cap the subscriber received its 1,000 events and no more. The
+commit itself barely changes with a subscriber present; delivering to it costs about 0.5 ms of CPU an event
+in this one process (the re-read as its receiver group, the query, the frame), which doubled the CPU of a
+one-save commit taken with its delivery (604 to 1,182 µs). Peak resident memory of the process was 99.3 MiB without
+and 110.2 MiB with, one process each; with one process per variant and peaks that vary by several MiB from run to run,
+that is not shown to be the subscriber's cost.
+
+## Rung 7: a signed-in page
+
+**Not yet measured.** No run of rung 7 has been made; there are no numbers for it here or in
+`bench/ladder/baseline.json`.
+
+Rung 7 is rung 5's features (database, auth, organizations, audit; no jobs) plus `views`. It measures one
+endpoint, `GET /orders`: a server-rendered HTML page of the first 25 orders of the manager's organization, signed in
+by the session cookie the seed stores for the manager (`Cookie: __Host-bast_session=<id>`, a plain header over http
+inside the Docker network). Per request both apps:
+
+1. read the session cookie, take its sha256 and load the session joined to its user and the user's membership in the
+   session's organization (one query), and check the absolute expiry, the idle timeout (30 minutes), `is_active` and
+   the session generation;
+2. write the session's last-seen time when it is more than a minute old (the reset before each measurement sets it to
+   now, so a 15 s or 30 s measurement does not write it: the rung measures the read path, and the once-a-minute write,
+   guarded so only one of a burst of requests makes it, is left out of the numbers);
+3. list the orders through the same rules as rung 5's list (the organization, the staff policy, the clerk scope, a
+   keyset page of 25 with a next-page cursor);
+4. render `bench/ladder/templates/orders.html` (extending `layout.html`; Jinja2, autoescaped) and send it with
+   `Content-Security-Policy`, `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy` and
+   `Cache-Control: no-store`.
+
+Bast does it with a `@page("/orders")` handler that runs the `list_orders` action through the pipeline
+(`page.run`, `via="page"`) and `page.render`. The FastAPI twin does it the typical-team way: a `Depends(current_viewer)`
+that runs the session query with the async SQLAlchemy ORM session, the same query and scope as rung 5's list, and
+`Jinja2Templates.TemplateResponse`. Both render the same template files, each compiled once (the twin's environment
+has `auto_reload` off, as Bast's has outside `DEBUG`). The parity test compares the two pages
+whole (but for Bast's kept trailing newline), the redirect to `/sign-in?next=...` without a cookie, the cleared cookie
+for an unknown or ended session, the last-seen write and the 403 of a user no longer in the organization.
+
+The CI gate runs every rung, rung 7 included, and its `bench-results` artifact has rung 7's numbers. Until a run
+with rung 7 is committed as `bench/ladder/baseline.json`, `report check` prints `NOTE rung 7: new since the
+baseline, so not gated`: a rung listed in `UNBASELINED` (in `bench/ladder/report.py`; empty it in the re-baseline
+commit) is reported, not ratio-gated, though more than 1% non-2xx responses from either app still fails the run. Any
+other rung missing from the baseline (one a re-baseline left out, the top one included), or an endpoint missing from
+a rung the baseline has, fails the run.
+
+## The cache rung: cached against uncached (Bast against Bast)
+
+This is not a rung of the ladder, has no FastAPI twin and is not part of the CI gate (`report check` refuses its
+JSON). It answers one question about the `cache` feature: what does `Meta.cached` buy on a REST `get` and `list`?
+
+What is compared: the same Bast app three ways, built from `bench/ladder/cache_app.py`. All three are rung 4's shop
+(database, auth, organizations) with the `cache` feature on, the same `Order` model, policies, rows and routes. The
+only difference is the model module: `orders_uncached.py` has no `Meta.cached`, `orders_cached.py` has
+`Meta.cached = Cached(ttl=300)`.
+
+| app | `Meta.cached` | store |
+|---|---|---|
+| `off` | no | memory (configured, unused) |
+| `on-memory` | yes | memory |
+| `on-redis` | yes | Redis 7 in the benchmark's Docker network |
+
+Requests, as rung 4's manager in organization 1 (a bearer token and `X-Organization`; the policy runs on every call,
+cached or not):
+
+- `GET /api/orders?first=25`: the same list as rung 4's, one cache entry.
+- `GET /api/orders/{id}`: one of orders 1 to 99 at random (`--rand-regex-url`), a hot set of 99 entries, so after
+  the 5 s warm-up nearly every request is a hit. A hit rate of about 100% is the best case, not a typical one.
+
+Every 200 also carries an `ETag`. The conditional request (`If-None-Match`, answered 304) is not measured here: it is
+covered by `tests/bench/test_ladder_cache.py`, not timed.
+
+Both numbers are warm (the cache is full when the measured run starts; the Redis store is flushed before each app's
+turn and filled by the warm-up). A cold, all-miss run is not measured. The cache is never invalidated during a run (the
+rung writes nothing), so there are no invalidation costs in these numbers either.
+
+Run: `python -m bench.ladder.run --cache --runs N --duration S --connections C [--out bench/ladder/results-cache.json]`,
+then `python -m bench.ladder.report write bench/ladder/results-cache.json` (it writes the `cache` block below). The
+tests are `tests/bench/test_ladder_cache.py` (the apps build, list and get answer 200, a cached app serves hits: an
+order changed straight in the database still reads the old way, the uncached app reads it fresh).
+
+**These numbers are indicative only.** They are one run of 8 s per endpoint and app (not three runs of 15 s), made
+while the machine was running at a load average of about 80 to 90 from other sessions, so every app's absolute
+numbers are a fraction of the ladder's above, and the three apps took their turns at different moments of that load.
+With one run there is no median to speak of. **Do not read a ratio from this block; rerun on a quiet machine
+(`--runs 3 --duration 15`, as the ladder) before drawing a conclusion.** In particular the cached `get` below came out
+slower than the uncached one. That is the noise: a cached `get` cannot be meaningfully faster or slower. The pipeline
+loads the record and runs the policy before the cache is asked (the policy needs the record), and a generated `get`
+only returns the record it was given, so a hit skips no database read: it saves rendering one record (about 30 to
+40 µs) and costs about as much (the digests and the store read; one more round trip on Redis). Profiled in process
+(memory store, 2000 requests each, CPU per request), the cached `get` was 11% cheaper and the cached `list` (25
+rows, whose query a hit does skip) 21% cheaper; on Redis under load, `get` +8% and `list` -25%. Expect about 1.0
+for `get` and a clear gain for `list`, larger on Postgres than on SQLite.
+
+The run is also a best case for hit rate in a second way: one caller over a hot set of 99 ids. Action results are
+cached per caller, so a real app's key space is callers times ids, and its hit rate (and the memory store's 10,000
+entry cap) will look different. A multi-caller or cold-miss run would be the honest next data point.
+
+<!-- cache:start -->
+Run on 2026-12-06 on aarch64 (10 CPUs) at commit `34c9103 (dirty)` with `python -m bench.ladder.run --cache --runs 1 --duration 8 --connections 32`: the median of 1 measured runs of 8 s per endpoint and app (after a 5 s warm-up), each app under Granian with 1 worker. Ratios are the cached app divided by the uncached one (`off`): above 1 is better for req/s, below 1 for p99.
+
+| endpoint | app | req/s | p99 (ms) | req/s ratio | p99 ratio | non-2xx |
+|---|---|---:|---:|---:|---:|---:|
+| GET /api/orders?first=25 | off | 194 | 460.4 | 1.00 | 1.00 | 0.0% |
+| GET /api/orders?first=25 | on-memory | 301 | 542.1 | 1.55 | 1.18 | 0.0% |
+| GET /api/orders?first=25 | on-redis | 242 | 1038.0 | 1.25 | 2.25 | 0.0% |
+| GET /api/orders/{id} | off | 338 | 281.9 | 1.00 | 1.00 | 0.0% |
+| GET /api/orders/{id} | on-memory | 171 | 1515.1 | (noise) | (noise) | 0.0% |
+| GET /api/orders/{id} | on-redis | 185 | 540.6 | (noise) | (noise) | 0.0% |
+
+- Machine: aarch64, 10 CPUs and 10.7 GiB in the Docker VM (Docker Desktop, kernel 7.0.12-linuxkit); host Darwin arm64
+- Versions: Python 3.12.16; Bast 2.0.0.dev0; fastapi 0.165.2; starlette 1.10.0; granian 2.8.10; sqlalchemy 2.1.10; asyncpg 0.32.0; pyjwt 2.15.1; orjson 3.13.0; celery 5.7.0; psycopg2-binary 2.9.13; redis-py 8.2.0; Postgres 16.16 (Debian 16.16-1.pgdg13+1); Redis 7.4.12; oha 1.17.0; Docker 29.8.0
+<!-- cache:end -->
 
 ## How it is run
 
@@ -220,35 +618,122 @@ runner printed `--rungs`, `--jobs` and `--stretch`; regenerating it from a JSON 
   here (`approve_pool` in the JSON). A random pick that lands on an order already approved in the same run is refused
   (403 from rung 3 up, a `denied` audit row at rung 5): under 1% of requests, the same for both apps, and visible in the
   per-run status codes in `results.json`. Rungs 1 and 2 have no such check.
+- **Sessions (rung 7).** The seed stores a browser session for the manager and one for the clerk (fixed ids in
+  `bench/ladder/common.py`, only their sha256 in `browser_sessions`), expiring ten years after the seed. The load sends
+  the manager's. Between measurements their last-seen time is set to now.
 - **Raw numbers.** `bench/ladder/results.json` is every run's requests/s, p50, p99 and status codes; the table's
   medians are recomputed from them.
 
 ## The CI gate
 
-`.github/workflows/bench.yml` runs `--runs 3 --duration 15` (all six rungs, with the Redis container and the job phase) on pull requests that touch `src/bast/**` or `bench/**` and
-fails when, at any rung and endpoint, Bast's median requests/s is more than 10% below `bench/ladder/baseline.json` or its
-median p99 more than 15% above. At rung 6 it also fails when a job throughput (jobs/s) is more than 10% below the baseline. It never fails on Bast against FastAPI (that is the release gate, read from the table
-above). **`baseline.json` was produced on the laptop VM above** (for rungs 1 to 5, identical to the `results.json` of that run), not on a
-GitHub runner. **Its rung 6 entries (the approve row and the jobs/s) come from the separate rung 6 run above**
-(`bench/ladder/results-rung6.json`, 2026-12-06, 5 runs), merged in; the note is in `meta.rung6`. Rungs 1 to 5 are from the earlier run. Absolute numbers differ between the laptop VM and a runner, so it is marked **provisional** (`"provisional": true` in
-its `meta`): `report check` prints each slower number as a `WARNING` line and exits 0, while a broken run (a rung and
-endpoint missing from either side, nothing compared, a rising share of non-2xx responses) still fails. To arm the gate,
-replace `baseline.json` with the `bench-results` artifact of the first workflow run on the integration branch (see the
-comment in the workflow); that file has no `provisional` flag.
+`.github/workflows/bench.yml` runs `--runs 3 --duration 15` (every rung, with the Redis container and the job phase)
+on pull requests that touch `src/bast/**` or `bench/**`, as five shards on separate runners at the same time (see
+"Shards" below). **It gates on Bast relative to FastAPI in the same run, not on
+absolute numbers**: it fails when, at any rung and endpoint, Bast's median requests/s divided by FastAPI's is more than
+**12%** below the same ratio in `bench/ladder/baseline.json`, or when, at rung 6 and either worker concurrency, Bast's
+median jobs/s divided by Celery's is more than 12% below the baseline's. A rise of the p99 ratio of more than 15% is
+printed as a `NOTE` and does not fail. A broken run (a rung and endpoint missing from either side, nothing compared,
+either app's share of non-2xx responses up by more than a point) fails as before. The report's "Run on" line names the
+runner's CPU model, so absolute numbers can be compared like with like by hand.
 
-Two things to settle before the gate is armed at rung 6:
+**The baseline** is the `bench-results` artifact of bench.yml run
+[47636681660](https://github.com/moluwole/Bast/actions/runs/47636681660) (2026-12-06, commit `253c64c`, all six
+rungs, `--jobs 10000`, an AMD EPYC 7763 runner with 4 CPUs), committed as is: it has no `provisional` flag, so slower
+ratios fail the build. That job took **47 minutes** of its 90 (rungs 1 to 5 alone take 21 to 23), so `--jobs 10000`
+stays. Its requests/s ratios are within 4% of the median of the seven CI runs below at every row.
 
-- **The jobs/s tolerance.** The 10% tolerance was chosen for requests/s. Job throughput moved by far more than 10%
-  between runs of the same app on the laptop VM (for example Bast one at a time, 277 to 476 jobs/s in five runs), so
-  at 10% the gate would fail at random. Set the tolerance for jobs/s from the CI runner's own run-to-run spread first.
-  The baseline stays provisional until then.
-- **The run's cost on a runner.** The extra time the Redis container and the job phase add to the workflow (the comment
-  in the workflow estimates 25 to 30 minutes, inside the 90-minute limit) has not been checked on a GitHub runner.
+**Why a ratio and not absolute numbers.** Seven bench.yml runs on 2026-12-06 (runs 47628259521, 47629248492,
+47630703962, 47632090645, 47633248200, 47636681660, 47638035812) landed on three CPU models, and the CPU alone moves
+both apps' absolute numbers far past any useful tolerance. Bast's median requests/s:
+
+| rung, endpoint | Intel Xeon 6975P (1 run) | AMD EPYC 9V74 (3 runs) | AMD EPYC 7763 (3 runs) |
+|---|---:|---:|---:|
+| 1, quote | 9,424 | 6,047 to 6,324 | 3,997 to 4,186 |
+| 2, list | 856 | 720 to 781 | 572 to 588 |
+| 3, approve | 528 | 375 to 462 | 350 to 371 |
+| 5, approve | 368 | 285 to 338 | 258 to 266 |
+
+Up to 2.3x between CPU models (rung 1), so a baseline from one runner would fail every run that lands on a slower
+one. FastAPI moves with it, and the Bast/FastAPI ratio holds: no run falls more than 4.1% below a row's median except one
+(rung 3 approve, 9.8% below on an EPYC 9V74, where that run's own three Bast runs spread from 339 to 421).
+
+**Why 12%.** Against the committed baseline, the seven runs' requests/s ratios fall by at most 7.4% at every row but
+one, and by 11.5% at rung 3 approve (the EPYC 9V74 run above). 12% passes all seven runs, on all three CPU models, and
+still fails a change that costs Bast more than 12% of its speed against FastAPI. A tighter limit would need a quieter
+runner (a fixed self-hosted machine), not a different number. The jobs/s ratio gets the same 12%: there is one CI run
+of rung 6 so far, and inside it Bast's jobs/s fall run by run (154, 145, 139 at concurrency 1; 192, 184, 178 at 4)
+while Celery's barely move, so the ratio of single runs spans 0.62 to 0.67 and 0.72 to 0.75, an 8% and 5% spread.
+Revisit it once a few more runs exist.
+
+**Why p99 does not gate.** Against the same baseline, the p99 ratio of the seven runs rose by up to 62% (rung 3 approve)
+and by more than 15% at 16 of 54 row-runs. A p99 limit loose enough to pass that would catch nothing, so a rise beyond
+15% is printed for a reader and the requests/s ratio carries the gate.
+
+**What it cannot see.** A regression that slows Bast and FastAPI alike (the shared harness, Postgres, the Redis
+container, a dependency both apps use such as SQLAlchemy or Granian) leaves the ratio unchanged and does not trip the
+gate. Choosing the ratio over per-CPU absolute baselines was a judgement call, made because the bar the ladder is
+read against is itself relative (Bast ahead of the typical-team FastAPI app at every rung); it can be overruled.
+
+**Shards.** As one job the ladder took 44 to 47 minutes (rung 6 alone 23: six app turns of about 4 minutes, each a
+45-second request measurement then a 10,000-job fill and drain at each worker concurrency), and every merge waited on
+it. It now runs as five shards, each a `bench.ladder.run` of its own on its own runner:
+
+| shard | flags | measures |
+|---|---|---|
+| rungs 1-3 | `--rungs 1-3` | rungs 1, 2 and 3 |
+| rungs 4-5 | `--rungs 4-5` | rungs 4 and 5 |
+| rung 6, requests and jobs at concurrency 4 | `--rungs 6 --job-concurrency 4` | rung 6's approve requests, jobs/s at 4 |
+| rung 6, jobs at concurrency 1 | `--rungs 6 --job-concurrency 1 --jobs-only` | jobs/s at 1 |
+| rung 7 | `--rungs 7` | rung 7's signed-in page (added with rung 7, after the timings below) |
+
+The `ladder` job joins them with `python -m bench.ladder.report merge` (it refuses two shards measuring the same
+rung, endpoint or job concurrency, and shards from different commits or settings), uploads the joined
+`bench-results.json` and runs `check` once. **Every ratio is still Bast against its rival in one shard, on one
+runner**, measured with the same procedure (each job measurement starts from its own reset); a shard only leaves
+out the measurements of an app's turn that another shard takes. A shard that fails leaves a partial file, which
+makes the joined run partial (`merge` fails and the joined file goes to `bench-results.partial.json`); a shard that
+leaves nothing makes its rungs missing, which `check` fails on; either way the `ladder` job also fails when any
+shard did not succeed. The report's "Run on" line names each runner's CPU model when the shards landed on
+different ones. In the first three sharded runs of the branch (bench.yml runs 47712446315,
+47713947408 and 47713957616, all workflow_dispatch) each shard ran for **10 to 15 minutes**, against 36 to 47 minutes
+for the fifteen single-job runs before them (46 for run 47704903306, the last). With runners free the whole check
+took **13.6 minutes** (the first run). The other two, dispatched together while other pull requests' CI held the
+account's runners, waited for runners: their shards started up to 20 minutes late, and they took 22.5 and 45
+minutes. Four runners per check instead of one makes that wait likelier when many pull requests run at once. Two
+later runs (47719324654 and 47719343400, dispatched together at 23:58 UTC with other CI queued) again ran 10 to
+14 minutes a shard but waited 7 to 30 minutes for runners, 36 and 47 minutes end to end: when the account's
+runners are busy, the queue, not the ladder, sets the wall clock.
+
+**It still catches a slowdown.** A throwaway commit (80d8d69, reverted by ec532f3) put a blocking 0.1 ms sleep in
+Bast's rung 1 quote. Its run 47719343400 failed the gate on that row alone, with steady runs, so as a REGRESSION
+and without a retry: `rung 1 POST /api/quote: Bast/FastAPI requests/s ratio 0.501 against a baseline of 1.178
+(-57.5%)`. The clean run of the same code without it, 47719324654, passed every row on four CPU models (EPYC 9V74,
+EPYC 7763, EPYC 9V45, Xeon Platinum 8370C) with no shard retried.
+
+**Same ratios as one job.** On the same CPU model, a shard gives the ratios the single job gave: on an EPYC 7763,
+rung 6 approve 0.99 (0.99 in run 47704903306), jobs/s at concurrency 1 0.66 (0.66) and at 4 0.73 (0.74). The baseline
+was not re-taken for the split.
+
+**Noisy runners.** Each run now lands on four runners, so it meets a noisy one more often. In the first three
+sharded runs every shard on an AMD EPYC 9V74 was noisy, and two of them failed the gate on one row each (rung 5
+approve -24%, rung 6 approve -27%) while the other shards, on EPYC 7763, EPYC 9V45 and Intel runners, gave tight
+runs. The failing rows' runs spread by 37% to 56% (max minus min over the median, Bast 150, 166, 220 requests/s
+and 153, 179, 252), every healthy row by 19% at most. So `check` calls a too-slow row whose runs spread by more
+than **30%** for either app `NOISY` (it still fails, and the line names the spreads), prints the runners' CPU
+models first, and exits 3 when every failure is a noisy row. Each shard checks its own rows (`check --shard`)
+and on exit 3 measures once more on the same runner, keeping the first attempt as `noisy-attempt.json` in its
+artifact; a regression on steady runs is not retried. A clean run costs nothing more; a retried shard about
+doubles its time (about 30 minutes for the longest). The cost: on a noisy runner a real regression gets a second
+draw, and only the second counts; but a 12% drop on a runner whose runs move by 37-56% was never resolvable there.
+
+To re-baseline: run bench.yml on the integration branch (`workflow_dispatch`), download the `bench-results` artifact
+of that run (never of a pull request's run, whose numbers come from the pull request's code) and commit its
+`bench-results.json` as `bench/ladder/baseline.json`.
 
 A failed run is not lost: the results gathered so far are written next to `--out` as `<name>.partial.json` (for
 example `bench/ladder/results.partial.json`), marked `"partial": true` with the error in `meta`, and `--out` is left
-unchanged. A finished run deletes a stale partial file. CI uploads it as `bench-results.partial.json` in the same
-`bench-results` artifact. `report check` treats a partial run (or a partial baseline) as broken and compares nothing.
+unchanged. A finished run deletes a stale partial file. CI uploads each shard's files as the `bench-results-<shard>`
+artifact; a joined run with a partial shard is `bench-results.partial.json` in the `bench-results` artifact. `report check` treats a partial run (or a partial baseline) as broken and compares nothing.
 
 ## Profile next
 
@@ -283,8 +768,8 @@ Step 1 of the request-session work (commit `2527944`): the user, the membership 
 resolved in one lookup session with one query, instead of two serial ORM queries. The ladder was re-run at rungs 2 to 5 the way Phase 1
 ran it (same Docker Desktop VM and laptop, `python -m bench.ladder.run --runs 3 --duration 15 --connections 64
 --rungs 2-5`, 3 runs of 15 s per endpoint and app, medians). Raw numbers: `bench/ladder/results-caller-step1.json`;
-the Phase 1 numbers (the table above) stay in `bench/ladder/baseline.json`, which this run does not replace (it
-covers rungs 2 to 5 only). Rung 1 was not re-run: step 1 does not touch it.
+the Phase 1 numbers (the table above) stayed in `bench/ladder/baseline.json`, which this run did not replace (it
+covers rungs 2 to 5 only; the baseline is now a CI-runner run, see "The CI gate"). Rung 1 was not re-run: step 1 does not touch it.
 
 Ratios are Bast divided by FastAPI (above 1 is better for req/s, below 1 for p99). "Phase 1" is the ratio of the
 table above, "change" is this run's ratio minus Phase 1's.

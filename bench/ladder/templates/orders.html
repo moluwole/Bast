@@ -1,0 +1,14 @@
+{% extends "layout.html" %}
+{% block title %}Orders{% endblock %}
+{% block content %}
+<h1>Orders</h1>
+<table>
+<thead><tr><th>Order</th><th>Customer</th><th>Total</th><th>Status</th></tr></thead>
+<tbody>
+{% for order in orders %}
+<tr><td>{{ order.id }}</td><td>{{ order.customer_id }}</td><td>{{ order.total }}</td><td>{{ order.status }}</td></tr>
+{% endfor %}
+</tbody>
+</table>
+{% if next_cursor %}<p><a rel="next" href="/orders?after={{ next_cursor|urlencode }}">Next</a></p>{% endif %}
+{% endblock %}

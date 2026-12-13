@@ -10,19 +10,25 @@ from bast.testing.result import ALL_DOORS, Result, Via, status_for
 
 if TYPE_CHECKING:
     from bast.testing.acting import TestApiKey
+    from bast.testing.browser import Browser, PageResult, check_templates
     from bast.testing.asserts import CapturedEvents, assert_audited, assert_not_audited, captured_events
     from bast.testing.client import TestClient
     from bast.testing.doors import doors_for
     from bast.testing.factories import Factory, Sequence, SubFactory, reset_all_sequences
     from bast.testing.fakes import JobsFake, MailFake, StorageFake, test_storage_config
     from bast.testing.uploads import TestFile, upload_reference
+    from bast.testing.websocket import GraphQLSocket, GraphQLSubscription
 
 __all__ = [
     "ALL_DOORS",
+    "Browser",
     "CapturedEvents",
     "Factory",
+    "GraphQLSocket",
+    "GraphQLSubscription",
     "JobsFake",
     "MailFake",
+    "PageResult",
     "Result",
     "Sequence",
     "StorageFake",
@@ -34,6 +40,7 @@ __all__ = [
     "assert_audited",
     "assert_not_audited",
     "captured_events",
+    "check_templates",
     "doors_for",
     "reset_all_sequences",
     "status_for",
@@ -60,6 +67,14 @@ def __getattr__(name: str) -> Any:
         from bast.testing.doors import doors_for
 
         return doors_for
+    if name in ("Browser", "PageResult", "check_templates"):
+        from bast.testing import browser
+
+        return getattr(browser, name)
+    if name in ("GraphQLSocket", "GraphQLSubscription"):
+        from bast.testing import websocket
+
+        return getattr(websocket, name)
     if name in _FACTORY_NAMES:
         from bast.testing import factories
 

@@ -8,8 +8,12 @@ Import these from `bast.organizations` (the `organizations` feature).
 
 ::: bast.organizations.actions.InviteMember
 
+::: bast.organizations.actions.ListMembers
+
 ::: bast.organizations.models.Membership
 
 ::: bast.organizations.models.Organization
+
+::: bast.organizations.actions.RemoveMember
 
 ::: bast.organizations.request.OrganizationStep

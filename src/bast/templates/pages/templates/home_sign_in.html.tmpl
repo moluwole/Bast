@@ -1,0 +1,14 @@
+{% extends "base.html" %}
+{% block title %}Home{% endblock %}
+{% block content %}
+<h1>It works</h1>
+{% if current_user %}
+<p>Signed in as {{ current_user.email }}.</p>
+<form method="post" action="/sign-out">
+  {{ csrf_field() }}
+  <button type="submit">Sign out</button>
+</form>
+{% else %}
+<p><a href="/sign-in">Sign in</a></p>
+{% endif %}
+{% endblock %}

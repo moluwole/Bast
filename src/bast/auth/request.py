@@ -16,7 +16,7 @@ from bast.auth.models import ApiKey, User, UserRole
 from bast.auth.tokens import decode_access_claims, hash_token, parse_api_key
 from bast.doors import API_KEY_HEADER, organizations_disabled, user_check_deferred
 from bast.errors import ConfigurationError, InvalidInput, Unauthenticated
-from bast.hooks import Caller, CallerDenied, get_hooks
+from bast.hooks import Caller, CallerDenied, get_hooks, user_confirmed
 from bast.models.query import _execute  # pyright: ignore[reportPrivateUsage]  # the query API's error translation
 from bast.settings import Settings
 
@@ -189,6 +189,7 @@ async def confirm_user(caller: Caller) -> Caller:
         return caller
     async with lookup("auth.resolve"):
         await _check_account(user_id, caller.pending_generation)
+    user_confirmed(user_id, caller.pending_generation)
     return Caller(caller.actor, caller.organization_id)
 
 

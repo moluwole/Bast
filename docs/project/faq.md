@@ -14,9 +14,9 @@ request comes in. See [Concepts](../concepts.md).
 
 ### Can I install it with `pip install Bast`?
 
-Not Bast 2. It is not on PyPI yet, and the `Bast` package there is the old 1.x series, a different
-framework. Install Bast 2 from a git checkout, as the [installation page](../get-started/installation.md)
-shows. When 2.0.0 is published this page will say so.
+Not yet. That installs the old 1.x series, a different framework, which shares the `Bast` name on
+PyPI. Bast 2 is a pre-release until 2.0.0, so name its version: `pip install "Bast[sqlite,auth]==2.0.0a1"`
+(see [Installation](../get-started/installation.md)). From 2.0.0, `pip install Bast` installs Bast 2.
 
 ### Which Python versions does it need?
 
@@ -35,8 +35,8 @@ async databases are best-effort: nothing tests them. See [Database](../features/
 
 ### What are the features?
 
-Ten, each off until you list it in `config/app.py`: `observability`, `database`, `auth`, `organizations`, `audit`,
-`jobs`, `mail`, `storage`, `mcp` and `rate_limits`. Events are part of the kernel. See [Features](../features/index.md).
+Sixteen, each off until you list it in `config/app.py`: `observability`, `database`, `auth`, `organizations`, `audit`,
+`jobs`, `mail`, `storage`, `notifications`, `mcp`, `oauth`, `realtime`, `views`, `rate_limits`, `cache` and `reports`. Events are part of the kernel. See [Features](../features/index.md).
 
 ### Where do I start?
 
@@ -65,8 +65,8 @@ See [Deploying](../deploying.md) and the [production checklist](../deployment/ch
 
 ### Is it ready for production?
 
-Bast 2 is `2.0.0.dev0`. Until 2.0.0 is released, any change can happen between versions. From 2.0.0
-it follows semantic versioning (see [Releases](releases.md)). Read
+Bast 2 is `2.0.0a1`, an alpha. Until 2.0.0 is released, the public API may change between versions.
+From 2.0.0 it follows semantic versioning (see [API stability and versioning](stability.md)). Read
 [Known limitations](../limitations.md) and [Not in Bast yet](not-yet.md) before you decide.
 
 ### What does Bast do that I would otherwise wire myself?
@@ -78,10 +78,37 @@ links. All of it goes through the one pipeline. See [Architecture](../architectu
 
 ### What does it not do?
 
-Bast has no sessions or cookies, no federated login (Google, GitHub,
-SAML), no WebSockets or GraphQL subscriptions, no templating, no caching, no
-translation (i18n) support. Planned but unbuilt: notifications, reports, and an
+Bast's API takes no cookies (the [cookie sign-in](../features/sign-in.md) is for its pages only), and
+Bast has no federated login (Google, GitHub, SAML), no GraphQL live queries or subscriptions over HTTP, no frontend
+build pipeline, no translation (i18n) support. Planned but unbuilt: report exports and schedules, and an
 approval step for the AI tool door. Each has a line in [Not in Bast yet](not-yet.md), with what to use instead.
+
+### Can it push live updates to a browser?
+
+Yes, with the `realtime` feature: a WebSocket door at `/realtime`. A client signs in with its first message,
+calls actions through the same pipeline as REST (policy, organization, audit, rate limits), and subscribes
+to a record such as `orders.42`, or to a topic you declare. Your code publishes after its transaction
+commits, and each receiver gets only what they could read themselves. Fan-out across servers uses Redis;
+`REALTIME_BROKER=memory` reaches one process only. Pushes are not stored and cannot be replayed, so a client
+reads the current state when it connects. See [Realtime (WebSockets)](../features/realtime.md).
+
+### Does the GraphQL API have subscriptions?
+
+Yes, with the `realtime` feature. Set `Meta.subscriptions` on a model (or declare an event with
+`graphql.subscription(...)`) and the schema gets `orderCreated`, `orderUpdated(id)` and `orderDeleted(id)`,
+served over a WebSocket at `/graphql` with the `graphql-transport-ws` protocol that Apollo Client, urql and
+GraphiQL speak. `save()` and `delete()` publish the changes after the transaction commits, and every event is
+read again as the subscriber, with their organization, scopes and `get` policy, so a subscription never shows
+more than a query would. Like pushes, events are not stored or replayed. See [GraphQL
+subscriptions](../features/graphql-subscriptions.md).
+
+### Does Bast cache?
+
+Yes, with the opt-in `cache` feature. You get a cache whose keys are scoped to the organization by default,
+`remember` with protection against a stampede, tags that are dropped when a model is written, read actions
+cached behind their policy, and an `ETag` and `304` on REST `get` and `list`. Redis holds the entries (or
+memory, for one process). It caches reads only, does not see raw SQL writes, and a store that is down is a
+miss, not an error. See [Cache](../features/cache.md).
 
 ### Can I add a middleware, or my own route?
 
@@ -94,7 +121,8 @@ HTTPS](../deployment/reverse-proxy.md).
 
 ### Does it have an admin interface or a frontend?
 
-No. Bast serves APIs. GraphiQL, a query editor for the GraphQL door, is served at `GET /graphql` only
+No admin interface. With the [`views` feature](../features/views.md) you can write server-rendered pages
+(Jinja2 templates, static files, a cookie sign-in) that run your actions, so building one is yours to do. GraphiQL, a query editor for the GraphQL door, is served at `GET /graphql` only
 when `DEBUG` is on (`panther new` sets it in your local `.env`) or you set `GRAPHQL_IDE=true`.
 
 ### Can a browser app on another domain call it?
@@ -104,7 +132,9 @@ preflight and adds the headers. See [Call Bast from a browser](../how-to/cors.md
 
 ### Does Bast protect against CSRF?
 
-Bast sets no cookies, so on its own it gives a forged cross-site request nothing to spend. An app can add
+Bast's API reads no cookies, so on its own it gives a forged cross-site request nothing to spend. Pages (the
+`views` feature) do use a session cookie, and every page form is CSRF-checked, with a token and the
+cross-site rules, before it runs ([Pages](../features/views.md#csrf-on-forms)). An app can add
 that trust (a cookie read by its own code, an auth proxy, an intranet), so a guard refuses state-changing
 requests a browser marks as sent from another origin, a sibling subdomain included. It is on by default. See
 [Refuse cross-site requests (CSRF)](../how-to/csrf.md).

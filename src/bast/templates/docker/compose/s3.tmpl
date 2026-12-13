@@ -1,0 +1,37 @@
+  # SeaweedFS, an S3-compatible server (the image Bast's own S3 tests run). Its S3 API is published on
+  # localhost so that the links the app signs open in this machine's browser.
+  s3:
+    image: chrislusf/seaweedfs:4.56@sha256:01e431db4f26c46be5c9a038e52931e7a067066b4d1fa3cbf08f720481f8466d
+    # A missing bucket is an error, as on AWS; s3-bucket creates the app's.
+    command: ["server", "-s3", "-s3.autoCreateBucket=false", "-dir=/data"]
+    environment:
+      AWS_ACCESS_KEY_ID: bastadmin
+      AWS_SECRET_ACCESS_KEY: "${S3_SECRET:-change-me}"
+    ports:
+      - "127.0.0.1:8333:8333"
+    volumes:
+      - s3:/data
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8333/healthz"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+  # Creates the bucket (or finds it there), then exits.
+  s3-bucket:
+    image: chrislusf/seaweedfs:4.56@sha256:01e431db4f26c46be5c9a038e52931e7a067066b4d1fa3cbf08f720481f8466d
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        for attempt in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+          out=$$(echo "s3.bucket.create -name bast-dev" | weed shell -master=s3:9333 2>&1)
+          case "$$out" in
+            *"created bucket"* | *"already exists"*) echo "bucket bast-dev is ready"; exit 0 ;;
+          esac
+          sleep 2
+        done
+        echo "$$out"
+        exit 1
+    restart: "no"
+    depends_on:
+      s3:
+        condition: service_healthy

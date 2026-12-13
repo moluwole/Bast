@@ -15,8 +15,35 @@ described, with examples, in [Testing a Bast app](../testing/index.md). The pyte
 
 ::: bast.testing.doors.doors_for
 
-`Via` is `Literal["rest", "graphql", "tool", "internal"]`, and `ALL_DOORS` is the tuple of all four, in
-that order.
+`Via` is `Literal["rest", "graphql", "tool", "websocket", "internal"]`, and `ALL_DOORS` is the tuple of all five,
+in that order.
+
+## The WebSocket door
+
+`TestClient.websocket()` (above) yields a `RealtimeSocket`. See
+[Realtime](../features/realtime.md#testing) for how they are used.
+
+::: bast.testing.websocket.RealtimeSocket
+
+## GraphQL subscriptions
+
+`TestClient.subscribe(document, variables=None, *, operation_name=None)` starts a subscription on a socket of
+its own, waits until the server has checked it, and ends it on leaving the block; it yields a
+`GraphQLSubscription`. `TestClient.graphql_socket()` opens a `graphql-transport-ws` connection to `/graphql`
+for several subscriptions, or (with `authenticate=False`) for a test that sends its own `connection_init` with
+`socket.init(payload)`. Both raise `LookupError` when the app has no `realtime` feature or nothing to subscribe
+to. See [GraphQL subscriptions](../features/graphql-subscriptions.md#testing) for how they are used.
+
+```python
+async with client.as_user(user).subscribe("subscription { orderCreated { id } }") as orders:
+    await place_order()
+    assert (await orders.next())["data"]["orderCreated"]["id"]
+    await orders.no_event()
+```
+
+::: bast.testing.websocket.GraphQLSocket
+
+::: bast.testing.websocket.GraphQLSubscription
 
 ## Acting as someone
 
@@ -99,6 +126,7 @@ The ini option is `bast_app_factory` (default `app:create_app`): where the app i
 | `bast_app` | The app, on clean tables. |
 | `client` | A running `TestClient`. |
 | `mail`, `jobs`, `storage` | A `MailFake`, a `JobsFake`, a `StorageFake`. |
+| `bast_cache` | The app's cache runtime (`bast_cache.stores`), all memory stores, empty at the start of each test. |
 | `events` | A `CapturedEvents`. |
 | `bast_app_factory` | The factory path, a string. |
 
@@ -115,6 +143,8 @@ The test client finds an action in the GraphQL schema with these.
 ::: bast.graphql.root_field
 
 ::: bast.graphql.RootField
+
+::: bast.testing.graphql_docs.subscription_document
 
 `bast.graphql.INPUT_KEY` is the field metadata key under which an action's input model records the key
 REST accepts for a field, so a field REST takes under an alias is found by that alias in GraphQL too.

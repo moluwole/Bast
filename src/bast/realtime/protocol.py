@@ -1,0 +1,179 @@
+"""The realtime door's messages: JSON text frames, each an object with a `type`.
+
+Client to server:
+
+    {"type": "auth", "token": "<access token>", "organization": 12}   (or "api_key"; neither: anonymous)
+    {"type": "call", "id": "c1", "action": "create_order", "input": {...}}
+    {"type": "subscribe", "id": "s1", "channel": "orders.42"}
+    {"type": "unsubscribe", "id": "s2", "channel": "orders.42"}
+    {"type": "ping", "id": "p1"}                                       ("id" optional)
+
+Server to client: `ready`, `result`, `error` (REST's error body under "error"), `subscribed`, `unsubscribed`,
+`message` (a publication) and `pong`. An `id` is a client string of at most `MAX_ID_LENGTH` characters, echoed
+back on the answer to it. `parse` refuses anything else with a `ProtocolError` naming the problem, never
+echoing a value back.
+"""
+
+from dataclasses import dataclass, field
+from typing import Any, Final, cast
+
+import orjson
+
+MAX_ID_LENGTH: Final = 64
+"""The longest message id a client may send."""
+
+MAX_CHANNEL_LENGTH: Final = 200
+"""The longest channel name a client may send."""
+
+MAX_ACTION_LENGTH: Final = 200
+"""The longest action name a client may send."""
+
+
+class ProtocolError(Exception):
+    """A client message the door cannot read: answered `bad_request`, with `id` when it could be read."""
+
+    def __init__(self, message: str, id: str | None = None) -> None:
+        super().__init__(message)
+        self.message = message
+        self.id = id
+
+
+@dataclass(frozen=True)
+class Auth:
+    token: str | None
+    api_key: str | None
+    organization: int | None
+
+
+@dataclass(frozen=True)
+class Call:
+    id: str
+    action: str
+    input: dict[str, Any] = field(default_factory=lambda: {})
+
+
+@dataclass(frozen=True)
+class Subscribe:
+    id: str
+    channel: str
+
+
+@dataclass(frozen=True)
+class Unsubscribe:
+    id: str
+    channel: str
+
+
+@dataclass(frozen=True)
+class Ping:
+    id: str | None
+
+
+type ClientMessage = Auth | Call | Subscribe | Unsubscribe | Ping
+
+_ORDER: Final[dict[str, tuple[str, ...]]] = {
+    "auth": ("type", "token", "api_key", "organization"),
+    "call": ("type", "id", "action", "input"),
+    "subscribe": ("type", "id", "channel"),
+    "unsubscribe": ("type", "id", "channel"),
+    "ping": ("type", "id"),
+}
+_FIELDS: Final[dict[str, frozenset[str]]] = {kind: frozenset(names) for kind, names in _ORDER.items()}
+
+
+def parse(text: str | bytes) -> ClientMessage:
+    """The message `text` holds; `ProtocolError` for anything that is not one well-formed client message."""
+    try:
+        decoded: object = orjson.loads(text)
+    except orjson.JSONDecodeError:
+        raise ProtocolError("The message is not valid JSON") from None
+    if not isinstance(decoded, dict):
+        raise ProtocolError("A message must be a JSON object")
+    data = cast(dict[str, object], decoded)
+    kind = data.get("type")
+    if not isinstance(kind, str) or kind not in _FIELDS:
+        raise ProtocolError("Unknown message type: send auth, call, subscribe, unsubscribe or ping")
+    if set(data) - _FIELDS[kind]:
+        allowed = ", ".join(name for name in _ORDER[kind] if name != "type")
+        raise ProtocolError(f"Unknown field in a {kind} message; allowed: {allowed}", _readable_id(data))
+    if kind == "auth":
+        return _auth(data)
+    if kind == "ping":
+        return Ping(id=_id(data, required=False))
+    message_id = _required_id(data)
+    if kind == "call":
+        action = data.get("action")
+        if not isinstance(action, str) or not action or len(action) > MAX_ACTION_LENGTH:
+            raise ProtocolError(f"A call needs an action name of at most {MAX_ACTION_LENGTH} characters", message_id)
+        raw = data.get("input", {})
+        if not isinstance(raw, dict):
+            raise ProtocolError("A call's input must be a JSON object", message_id)
+        return Call(id=message_id, action=action, input=cast(dict[str, Any], raw))
+    channel = data.get("channel")
+    if not isinstance(channel, str) or not channel or len(channel) > MAX_CHANNEL_LENGTH:
+        raise ProtocolError(
+            f"A {kind} message needs a channel name of at most {MAX_CHANNEL_LENGTH} characters", message_id
+        )
+    if kind == "subscribe":
+        return Subscribe(id=message_id, channel=channel)
+    return Unsubscribe(id=message_id, channel=channel)
+
+
+def _readable_id(data: dict[str, object]) -> str | None:
+    """The message's id when it is a valid one, for an error answering it; else None."""
+    value = data.get("id")
+    return value if isinstance(value, str) and 0 < len(value) <= MAX_ID_LENGTH else None
+
+
+def _id(data: dict[str, object], *, required: bool) -> str | None:
+    value = data.get("id")
+    if value is None and not required:
+        return None
+    if not isinstance(value, str) or not value or len(value) > MAX_ID_LENGTH:
+        raise ProtocolError(f"A message id must be a string of 1 to {MAX_ID_LENGTH} characters")
+    return value
+
+
+def _required_id(data: dict[str, object]) -> str:
+    value = data.get("id")
+    if not isinstance(value, str) or not value or len(value) > MAX_ID_LENGTH:
+        raise ProtocolError(f"A message id must be a string of 1 to {MAX_ID_LENGTH} characters")
+    return value
+
+
+def _auth(data: dict[str, object]) -> Auth:
+    token, api_key, organization = data.get("token"), data.get("api_key"), data.get("organization")
+    for name, value in (("token", token), ("api_key", api_key)):
+        if value is not None and (not isinstance(value, str) or not value):
+            raise ProtocolError(f"auth: {name} must be a non-empty string")
+    if token is not None and api_key is not None:
+        raise ProtocolError("auth: send either a token or an api_key, not both")
+    if organization is not None and (isinstance(organization, bool) or not isinstance(organization, int) or organization < 1):
+        raise ProtocolError("auth: organization must be an organization id (a positive integer)")
+    return Auth(
+        token=cast(str | None, token), api_key=cast(str | None, api_key), organization=organization
+    )
+
+
+def message(kind: str, **fields: Any) -> bytes:
+    """A server message of `kind` with `fields` (plain JSON values)."""
+    return orjson.dumps({"type": kind, **fields})
+
+
+def result(id: str, data: bytes | None) -> bytes:
+    """The answer to call `id`: `data` is the action's result already rendered as JSON (REST's body), None
+    for an action that answers nothing."""
+    return b'{"type":"result","id":' + orjson.dumps(id) + b',"data":' + (b"null" if data is None else data) + b"}"
+
+
+def error(id: str | None, code: str, text: str, details: Any) -> bytes:
+    """The error answering message `id` (None: one whose id could not be read), in REST's error body."""
+    return orjson.dumps({"type": "error", "id": id, "error": {"code": code, "message": text, "details": details}})
+
+
+def push(channel: str, event: str, data: bytes) -> bytes:
+    """A publication on `channel`: `data` is already JSON."""
+    return (
+        b'{"type":"message","channel":' + orjson.dumps(channel) + b',"event":' + orjson.dumps(event)
+        + b',"data":' + data + b"}"
+    )

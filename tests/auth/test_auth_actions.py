@@ -426,8 +426,12 @@ def test_auth_actions_are_registered_with_paths() -> None:
         "invite_member": "/auth/invitations",
         "accept_invitation": "/auth/invitations/accept",
         "create_api_key": "/auth/api-keys",
+        "list_members": "/auth/members/list",
+        "remove_member": "/auth/members/remove",
     }
     assert {name: registry[name].path for name in expected} == expected
+    assert registry["list_members"].policy == "members.manage"
+    assert registry["remove_member"].policy == "members.manage"
     assert registry["invite_member"].policy == "members.invite"
     assert registry["create_api_key"].policy == "api_keys.create"
 
@@ -603,6 +607,34 @@ async def test_password_reset_answers_the_same_for_known_unknown_and_odd_address
     ]
     assert answers == [{"ok": True}] * 5
     assert [m.to for m in outbox()] == [("owner@example.com",)]  # only the known account is mailed
+
+
+async def test_password_reset_for_a_known_address_never_waits_on_the_mail_provider(database: Database) -> None:
+    """Without `jobs`, the mail goes out after the answer: a slow provider cannot tell a known address."""
+    import asyncio
+
+    from bast.mail import flush
+    from bast.mail.transport import Sent
+
+    await register()
+    gate = asyncio.Event()
+    delivered: list[Message] = []
+
+    class SlowProvider:
+        async def send(self, message: Message, *, sender: str) -> Sent:
+            await gate.wait()
+            delivered.append(message)
+            return Sent(None)
+
+        async def close(self) -> None:
+            pass
+
+    get_hooks().mail = Mailers({"slow": Mailer("slow", SlowProvider(), "noreply@example.com")}, default="slow")
+    answer = await asyncio.wait_for(run(RequestPasswordReset, {"email": "owner@example.com"}), timeout=10)
+    assert answer == {"ok": True} and delivered == []
+    gate.set()
+    await flush()
+    assert [m.to for m in delivered] == [("owner@example.com",)]
 
 
 async def test_password_reset_answers_ok_whatever_happens_with_the_mail(

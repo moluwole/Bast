@@ -121,6 +121,23 @@ def test_bad_override_stops_startup(fresh_process: None, tmp_path: Path, monkeyp
         Bast(features=["rate_limits"], settings=Settings(rate_limit_store="memory"), config_package="rlcfg_bad")
 
 
+def test_limits_that_leave_out_the_websocket_door_are_warned_about_with_realtime(
+    settings: Settings, fresh_process: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    package = tmp_path / "rlcfg_ws"
+    package.mkdir()
+    (package / "__init__.py").write_text("")
+    (package / "rate_limits.py").write_text(
+        "from bast import RateLimit\nlimits = {'login': (RateLimit('5/minute', by='ip', doors=('rest',)),)}\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    chosen = settings.model_copy(update={"rate_limit_store": "memory", "realtime_broker": "memory"})
+    with caplog.at_level(logging.WARNING, logger="bast.rate_limits"):
+        Bast(features=["database", "auth", "realtime", "rate_limits"], settings=chosen, config_package="rlcfg_ws")
+    [warning] = [r.getMessage() for r in caplog.records if "\"websocket\"" in r.getMessage()]
+    assert "login" in warning
+
+
 def test_unknown_feature_list_mentions_rate_limits() -> None:
     with pytest.raises(ConfigurationError, match="rate_limits"):
         resolve(["nope"], Settings())

@@ -14,6 +14,7 @@ import pytest
 from botocore.exceptions import ClientError, ConnectTimeoutError, EndpointConnectionError, NoCredentialsError
 
 from bast.errors import ConfigurationError
+from bast.settings import Settings
 from bast.storage import s3 as s3_module
 from bast.storage.s3 import S3Disk
 
@@ -847,3 +848,57 @@ async def test_every_post_policy_names_the_exact_key(path: str, acl: str | None)
     assert not [c for c in conditions if isinstance(c, list) and c[0] == "starts-with"]
     assert link.fields["key"] == path
     await disk.close()
+
+
+async def test_download_link_uses_the_public_endpoint(monkeypatch: pytest.MonkeyPatch, settings: Settings) -> None:
+    settings.debug = True  # allow_http is honoured only in debug
+    disk = S3Disk(
+        "dev", bucket="assets", region="nyc3", endpoint="http://s3:8333", public_endpoint="http://localhost:8333",
+        key="k", secret="s", path_style=True, allow_http=True,
+    )
+
+    async def head(key: str) -> dict[str, Any]:
+        return {}
+
+    monkeypatch.setattr(disk, "_head", head)  # the server is not there: the link is signed locally
+    assert (await disk.download_link("a.txt")).startswith("http://localhost:8333/assets/a.txt?")
+    put = S3Disk(
+        "dev", bucket="assets", region="nyc3", endpoint="http://s3:8333", public_endpoint="http://localhost:8333",
+        key="k", secret="s", path_style=True, allow_http=True, presigned_post=False,
+    )
+    link = await put.upload_link("a.txt", content_type="text/plain", max_bytes=5, size=5)
+    assert link.method == "PUT" and link.url.startswith("http://localhost:8333/assets/a.txt?")
+    post = await disk.upload_link("a.txt", content_type="text/plain", max_bytes=5)
+    assert post.method == "POST" and post.url == "http://localhost:8333/assets"
+    await disk.close()
+    await put.close()
+
+
+async def test_without_a_public_endpoint_links_use_the_endpoint() -> None:
+    disk = S3Disk("dev", bucket="assets", endpoint="http://localhost:8333", key="k", secret="s", path_style=True)
+    post = await disk.upload_link("a.txt", content_type="text/plain", max_bytes=5)
+    assert post.url == "http://localhost:8333/assets"
+    await disk.close()
+
+
+async def test_http_endpoints_to_another_host_need_allow_http() -> None:
+    with pytest.raises(ConfigurationError, match="endpoint"):
+        S3Disk("dev", bucket="b", endpoint="http://s3:8333")
+    with pytest.raises(ConfigurationError, match="public_endpoint"):
+        S3Disk("dev", bucket="b", endpoint="https://s3.example", public_endpoint="http://cdn.example")
+
+
+@pytest.mark.parametrize("url", ["http://", "http:///x", "http://[bad", "ftp://s3:8333", "s3:8333"])
+async def test_allow_http_still_needs_a_parseable_http_url_with_a_host(url: str) -> None:
+    with pytest.raises(ConfigurationError, match="https URL"):
+        S3Disk("dev", bucket="b", endpoint=url, allow_http=True)
+    with pytest.raises(ConfigurationError, match="public_endpoint"):
+        S3Disk("dev", bucket="b", endpoint="https://s3.example", public_endpoint=url, allow_http=True)
+
+
+async def test_allow_http_is_ignored_without_debug() -> None:
+    # The process settings (the `settings` fixture) have DEBUG off: a disk built directly cannot opt in.
+    with pytest.raises(ConfigurationError, match="endpoint"):
+        S3Disk("dev", bucket="b", endpoint="http://s3:8333", allow_http=True)
+    with pytest.raises(ConfigurationError, match="public_endpoint"):
+        S3Disk("dev", bucket="b", endpoint="https://s3.example", public_endpoint="http://cdn.example", allow_http=True)

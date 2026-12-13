@@ -87,7 +87,8 @@ async def check(name: str, actor: Actor, record: Any | None = None) -> None:
     if fn is None:
         raise ConfigurationError(f"Unknown policy {name!r}")
     result = fn(actor, record)
-    allowed = await result if inspect.isawaitable(result) else result
+    # A bool is the answer as it is (no awaitable check on every request); anything else as before.
+    allowed = result if result is True or result is False else await result if inspect.isawaitable(result) else result
     if not isinstance(allowed, bool):  # pyright: ignore[reportUnnecessaryIsInstance]
         raise ConfigurationError(f"Policy {name!r} must return a bool, got {type(allowed).__name__}")
     if not allowed:

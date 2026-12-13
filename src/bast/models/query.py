@@ -38,11 +38,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from bast._context import Context, current_context
 from bast.database.dialect import _LIKE_ESCAPE, _ContainsPattern, dialect_name, nulls_last  # pyright: ignore[reportPrivateUsage]
+from bast.database.refusal import refused_input, refusal_of
 from bast.errors import ConfigurationError, InvalidInput, NotFound
 from bast.models.fields import is_json_dict, literal_values
 from bast.settings import get_settings
 
 if TYPE_CHECKING:
+    from bast.models.aggregate import Aggregate, Bucket, Measure
     from bast.models.base import Model
 
 LOOKUPS: Final[frozenset[str]] = frozenset({"gt", "gte", "lt", "lte", "in", "contains", "isnull"})
@@ -116,6 +118,18 @@ class Query[M: "Model"]:
         if isinstance(n, bool) or not isinstance(n, int) or n < 0:  # pyright: ignore[reportUnnecessaryIsInstance]
             raise InvalidInput("limit must be a non-negative integer", details={"limit": n})
         return Query(self._model, self._conditions, self._ordering, n)
+
+    def aggregate(self, **outputs: "str | Measure | Bucket") -> "Aggregate[M]":
+        """Group and summarise instead of loading records: `aggregate(status="status", n=Count())`.
+
+        Each keyword names one output column: a field name or a bucket (`Day`, `Month`, `Year`) is a
+        group key, a measure (`Count`, `Sum`, `Avg`, `Min`, `Max`) summarises each group, and at least
+        one measure is needed. The query's filters and scopes apply as for `get()`; its own `order_by`
+        and `limit` are refused, since they are said on the aggregate. See `bast.models.aggregate`.
+        """
+        from bast.models.aggregate import build_aggregate
+
+        return build_aggregate(self, outputs)
 
     # --- running --------------------------------------------------------------------------------
 
@@ -400,11 +414,13 @@ async def _execute(session: AsyncSession, statement: Executable) -> Result[Any]:
     try:
         return await session.execute(statement)
     except DataError as exc:
-        raise InvalidInput("Invalid query value") from exc
+        refused = refusal_of(exc)
     except DBAPIError:
         raise
     except StatementError as exc:  # a value could not be bound
-        raise InvalidInput("Invalid query value") from exc
+        refused = refusal_of(exc)
+    # Raised outside the `except`: no __cause__ or __context__ (the error holds the values the query compared).
+    raise refused_input("Invalid query value", refused)
 
 
 class _InvalidFilter:

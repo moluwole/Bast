@@ -107,6 +107,40 @@ async def test_stored(bast_app, storage, tmp_path):
     pytester.runpytest_subprocess("-p", "no:cacheprovider").assert_outcomes(passed=1)
 
 
+CACHE_CONFIG = '''
+stores = {"main": {"driver": "redis", "url": "redis://127.0.0.1:1/0"}}
+'''
+
+
+def test_plugin_gives_each_test_a_clean_cache_in_memory(pytester: pytest.Pytester) -> None:
+    app = APP.replace(
+        'return Bast(modules=["app"], features=("database", "mcp"), settings=settings)',
+        'return Bast(modules=["app"], features=("database", "mcp", "cache"), settings=settings, config_package="config")',
+    )
+    tests = '''
+import pytest
+from bast import context, system
+from bast.cache import cache
+from bast.cache.store import MemoryStore
+
+
+@pytest.mark.parametrize("n", [1, 2])
+async def test_starts_empty(bast_app, bast_cache, n):
+    assert bast_app.settings.cache_store == "memory"
+    assert all(isinstance(store, MemoryStore) for store in bast_cache.stores.values())
+    assert set(bast_cache.stores) == {"main", "memory"}  # config/cache.py's stores, none on Redis
+    async with context(actor=system("test"), org=None):
+        for name in ("main", "memory"):
+            assert await cache.store(name).get("seen") is None
+            assert await cache.store(name).set("seen", n, ttl=60)
+'''
+    project(pytester, tests=tests)
+    pytester.makepyfile(app=app)
+    pytester.mkpydir("config")
+    pytester.makepyfile(**{"config/cache": CACHE_CONFIG})
+    pytester.runpytest_subprocess("-p", "no:cacheprovider").assert_outcomes(passed=2)
+
+
 def test_plugin_reads_bast_app_factory_ini(pytester: pytest.Pytester) -> None:
     pytester.makepyfile(**{"shop_main": APP.replace("def create_app", "def build").replace('modules=["app"]', 'modules=["shop_main"]')})
     pytester.makepyfile(app="raise RuntimeError('the default factory must not be imported')")

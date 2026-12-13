@@ -1,7 +1,8 @@
 """`TestClient`: an app with its lifespan running, its actions called through any door, and raw HTTP onto it."""
 
-from collections.abc import Mapping
-from contextlib import AsyncExitStack
+import asyncio
+from collections.abc import AsyncGenerator, Mapping
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from itertools import count
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, Self
@@ -39,6 +40,7 @@ from bast.testing.doors import (
 )
 from bast.testing.lifespan import running
 from bast.testing.result import ALL_DOORS, Result, Via
+from bast.testing.websocket import WebSocketClosed
 
 if TYPE_CHECKING:
     import httpx
@@ -47,6 +49,19 @@ if TYPE_CHECKING:
     from bast.auth.models import User
     from bast.organizations.models import Organization
     from bast.rest import RestRoute
+    from bast.testing.browser import Browser
+    from bast.testing.websocket import GraphQLSocket, GraphQLSubscription, RealtimeSocket
+
+
+def websocket_result(answer: Mapping[str, Any]) -> Result:
+    """A realtime door's answer to a `call` as a `Result` (status 200: the door carries errors in the body)."""
+    if answer.get("type") == "result":
+        return Result(via="websocket", data=answer.get("data"))
+    failure: Mapping[str, Any] = answer["error"]
+    code = str(failure.get("code"))
+    return Result(
+        via="websocket", error=code, message=failure.get("message"), details=failure.get("details"), status=200
+    )
 
 
 class _ViewHttp:
@@ -83,6 +98,11 @@ class TestClient:
         self._rest: httpx.AsyncClient | None = None
         self._routes: dict[str, RestRoute] | None = None
         self._rpc_ids = count(1)
+        self._websocket_auth = asyncio.Semaphore(
+            max(1, min(app.settings.realtime_max_pending_per_address, app.settings.realtime_max_pending))
+        )
+        """Held from a one-call connection's handshake to its `ready`: the door caps connections waiting for
+        `auth` per address (`REALTIME_MAX_PENDING_PER_ADDRESS`), and every test connection is one address."""
 
     # --- views: acting as someone ------------------------------------------------------------------
 
@@ -188,6 +208,9 @@ class TestClient:
         tool, not served): a mistake in the test, not an outcome. `select` is the GraphQL selection, for
         `via="graphql"` only: it replaces the default (the return type's scalar and enum fields, through
         a page's `items`, no relation fields, so `data` matches REST's).
+        `via="websocket"` opens a connection of its own for each call (and closes it), so it counts against
+        `REALTIME_MAX_CONNECTIONS_PER_USER` only while the call runs; hold one with `websocket()` to make
+        many calls on one connection.
         """
         if via not in ALL_DOORS:
             raise ValueError(f"via must be one of {', '.join(ALL_DOORS)}; got {via!r}")
@@ -207,6 +230,14 @@ class TestClient:
             return await call_graphql(self.rest, self.app, spec, values, select)
         if via == "tool":
             return await call_tool(self.rest, spec.name, values, self._rpc_id)
+        if via == "websocket":
+            async with AsyncExitStack() as stack:
+                async with self._root._websocket_auth:  # within the door's waiting-for-`auth` cap; the calls overlap
+                    socket = await stack.enter_async_context(self.websocket(authenticate=False))
+                    answer = await socket.auth(**await self._credential())
+                if answer["type"] != "ready":  # refused at `auth`: the error REST would answer the call with
+                    return websocket_result(answer)
+                return websocket_result(await socket.call(spec.name, values))
         self._root._require_running()
         if self._acting.kind in ("client", "system"):
             return await call_internal(spec, values, actor=self._actor(), organization_id=self._org_id())
@@ -261,6 +292,130 @@ class TestClient:
         is left as given, so a test can send a deliberately bad credential."""
         for name, value in (await self._headers()).items():
             request.headers.setdefault(name, value)
+
+    @asynccontextmanager
+    async def websocket(
+        self,
+        *,
+        authenticate: bool = True,
+        headers: Mapping[str, str] | None = None,
+        client_address: tuple[str, int] = ("127.0.0.1", 50000),
+    ) -> AsyncGenerator["RealtimeSocket"]:
+        """A connection to the realtime door (the `realtime` feature) as this view's caller, through the whole
+        app (its middleware included). With `authenticate` the view's credential and organization are sent in
+        the `auth` message and the `ready` answer is waited for (AssertionError if it is refused); without, the
+        test sends `auth` itself. `headers` are the handshake's (an `Origin`, say): a credential there is
+        ignored by the door, as from any client."""
+        self._refuse_system()
+        self._root._require_running()
+        if "realtime" not in self.app.features:
+            raise LookupError("The websocket door is not served: this app does not have the 'realtime' feature")
+        from bast.realtime import PATH
+        from bast.testing.websocket import connect_realtime
+
+        async with connect_realtime(self.app, PATH, headers=headers, client=client_address) as socket:
+            if authenticate:
+                credential = await self._credential()
+                answer = await socket.auth(**credential)
+                if answer["type"] != "ready":
+                    raise AssertionError(f"The realtime door refused the connection: {answer!r}")
+            yield socket
+
+    def _require_subscriptions(self) -> None:
+        self._refuse_system()
+        self._root._require_running()
+        schema = getattr(self.app, "graphql_schema", None)
+        if "realtime" not in self.app.features or schema is None or schema.get_type_by_name("Subscription") is None:
+            raise LookupError(
+                "GraphQL subscriptions are not served: this app needs the 'realtime' feature and something to subscribe to"
+            )
+
+    @asynccontextmanager
+    async def graphql_socket(
+        self,
+        *,
+        authenticate: bool = True,
+        headers: Mapping[str, str] | None = None,
+        client_address: tuple[str, int] = ("127.0.0.1", 50000),
+    ) -> AsyncGenerator["GraphQLSocket"]:
+        """A `graphql-transport-ws` connection to /graphql as this view's caller, through the whole app. With
+        `authenticate` the view's credential and organization are sent as `connection_init` and the ack is
+        waited for (AssertionError if the server refuses); without, the test sends its own with
+        `socket.init(payload)`, which answers the ack or, if the server closed, its close code.
+        `LookupError` when the app has no `realtime` feature or no Subscription type."""
+        self._require_subscriptions()
+        from bast.graphql import PATH
+        from bast.testing.websocket import connect_graphql
+
+        runtime = self.app._hooks.realtime  # pyright: ignore[reportPrivateUsage]
+        assert runtime is not None
+        async with connect_graphql(self.app, PATH, headers=headers, client=client_address) as socket:
+            socket.server_connections = lambda: tuple(runtime.live)
+            if authenticate:
+                answer = await socket.init(await self._credential())
+                if not isinstance(answer, dict):
+                    raise AssertionError(f"The GraphQL door closed the connection: {answer!r}")
+            yield socket
+
+    @asynccontextmanager
+    async def subscribe(
+        self, document: str, variables: Mapping[str, Any] | None = None, *, operation_name: str | None = None
+    ) -> AsyncGenerator["GraphQLSubscription"]:
+        """Start the subscription `document` on a socket of its own, as this view's caller, and end it on leaving:
+
+            async with client.as_user(user).subscribe("subscription { orderCreated { id } }") as orders:
+                await place_order()
+                assert (await orders.next())["data"]["orderCreated"]["id"]
+
+        For several subscriptions on one connection use `graphql_socket()`."""
+        async with self.graphql_socket() as socket:
+            subscription = await socket.subscribe(document, variables, operation_name=operation_name)
+            yield subscription
+            with suppress(WebSocketClosed):
+                await subscription.complete()
+
+    async def websocket_token(self) -> str:
+        """The access token this (`as_user`) view sends: what a realtime `auth` message carries."""
+        authorization = (await self._headers()).get("Authorization", "")
+        if not authorization.startswith("Bearer "):
+            raise ValueError("Only an as_user view has an access token")
+        return authorization.removeprefix("Bearer ")
+
+    async def _credential(self) -> dict[str, Any]:
+        """The `auth` message's fields for this view: its token or API key, and its organization."""
+        headers = {name.lower(): value for name, value in (await self._headers()).items()}
+        credential: dict[str, Any] = {}
+        authorization = headers.get("authorization", "")
+        if authorization.startswith("Bearer "):
+            credential["token"] = authorization.removeprefix("Bearer ")
+        if "x-api-key" in headers:
+            credential["api_key"] = headers["x-api-key"]
+        organization = headers.get(self.app.settings.organization_header.lower())
+        if organization is not None and organization.isdigit():
+            credential["organization"] = int(organization)
+        return credential
+
+    def browser(self) -> "Browser":
+        """A new browser onto the running app's pages (the `views` feature): its own cookies, signed out.
+
+        It uses `https` (so the `__Host-` session cookie is kept), or plain http in `DEBUG` on a localhost
+        `APP_URL` (the development cookies). See `bast.testing.browser`."""
+        root = self._root
+        if root._transport is None:
+            raise RuntimeError("TestClient is not running: use `async with TestClient(app) as client`")
+        if "views" not in self.app.features:
+            raise ConfigurationError("client.browser() needs the 'views' feature: add it to features in config/app.py")
+        import httpx
+
+        from bast.testing.browser import Browser
+        from bast.views.cookies import cookie_names
+
+        names = cookie_names(self.app.settings)
+        netloc = urlsplit(self.base_url).netloc
+        base_url = f"{'https' if names.secure else 'http'}://{netloc}"
+        # Never entered: the transport is the root's, which the root closes.
+        client = httpx.AsyncClient(transport=root._transport, base_url=base_url)
+        return Browser(client, sign_in_path=self.app.settings.sign_in_path, session_cookie=names.session)
 
     @property
     def rest(self) -> "httpx.AsyncClient":

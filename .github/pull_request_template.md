@@ -9,6 +9,7 @@
 ## Checklist
 
 - [ ] Public behaviour changed? Docs updated in `docs/` and the docs build passes (`uv run zensical build --strict`, `uv run pytest tests/docs -q`). See [Writing the docs](https://bast.readthedocs.io/en/latest/project/writing-docs/).
+- [ ] A change users would notice? A line under `Unreleased` in `CHANGELOG.md`.
 - [ ] `uv run pytest -q` and `uv run pyright` pass.
 - [ ] One change in this pull request, and the branch is up to date with `main`.
 

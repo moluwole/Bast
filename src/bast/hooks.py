@@ -16,6 +16,8 @@ hook here:
 - `mail`: the named mailers (`mail`);
 - `storage`: the named disks (`storage`);
 - `rate_limiter`: checks each action call against its limits (`rate_limits`);
+- `views`: the templates, static files and cookie sign-in sessions (`views`);
+- `cache`: the named cache stores, the action-result cache and tag invalidation (`cache`);
 - `routes`: extra routes the app serves outside the action pipeline (no caller steps, no session):
   `storage` mounts its signed-link routes here;
 - `lifespans`: async context managers the app's lifespan enters on startup, in order, and exits on
@@ -31,12 +33,14 @@ A hook left `None` (or no caller steps) means the feature is off: contexts have 
 take no record parameters, every request is anonymous in no organization, nothing is audited.
 
 The installed hooks are process-wide, like the settings: `install(hooks)` replaces them,
-`get_hooks()` reads them (an empty `Hooks()` until something is installed).
+`get_hooks()` reads them (an empty `Hooks()` until something is installed). The one request-scoped
+state here is the doors' fold's record of pending users (`track_user_checks`, `user_confirmed`).
 """
 
-from collections.abc import Awaitable, Callable, Mapping
-from contextlib import AbstractAsyncContextManager
-from dataclasses import dataclass
+from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Generator, Iterable, Mapping
+from contextlib import AbstractAsyncContextManager, contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from bast._context import ANONYMOUS, Actor, RequestJoin
@@ -49,10 +53,13 @@ if TYPE_CHECKING:
     from bast._context import Context
     from bast.actions import ActionSpec
     from bast.actors import ActorRef
+    from bast.cache.runtime import CacheRuntime
     from bast.mail.mailers import Mailers
     from bast.middleware import ActionMiddleware, Middleware
     from bast.rate_limits.limiter import Limiter
+    from bast.realtime.runtime import Realtime
     from bast.storage.disks import Disks
+    from bast.views.runtime import ViewsRuntime
 
 
 @dataclass(frozen=True)
@@ -65,7 +72,9 @@ class Caller:
     such a caller, leaving the check to a later step so it is done in the same query as that
     step's own lookup (the `auth` step leaves it for the `organizations` step). The fold refuses a
     caller still pending once every step has run (ConfigurationError); everywhere else a step
-    returns a checked caller (`pending_user_id` None).
+    returns a checked caller (`pending_user_id` None). The fold also checks, at its end, the account of
+    every pending caller built while it ran and not confirmed (`track_user_checks`), so build one only
+    for the user the request is from: one built for anyone else is checked too, and can refuse the request.
     """
 
     actor: Actor = ANONYMOUS
@@ -81,10 +90,51 @@ class Caller:
     token's name (`bast.mcp.tokens.PersonalTokenStep`). None for every other caller."""
 
     def __post_init__(self) -> None:
-        if self.pending_user_id is not None and self.pending_generation is None:
-            raise ConfigurationError(
-                "A Caller with pending_user_id needs pending_generation: the access token's session generation"
-            )
+        if self.pending_user_id is not None:
+            if self.pending_generation is None:
+                raise ConfigurationError(
+                    "A Caller with pending_user_id needs pending_generation: the access token's session generation"
+                )
+            checks = _user_checks.get()
+            if checks is not None:  # the doors' fold: it checks this user at its end unless confirmed
+                checks.pending.add((self.pending_user_id, self.pending_generation))
+
+
+@dataclass
+class UserChecks:
+    """The doors' fold's record of pending users (`track_user_checks`): each `(user id, token generation)` a
+    `Caller` was built pending for while it ran, and each one an account check passed for (`user_confirmed`)."""
+
+    pending: set[tuple[int, int]] = field(default_factory=set[tuple[int, int]])
+    confirmed: set[tuple[int, int]] = field(default_factory=set[tuple[int, int]])
+
+
+_user_checks: ContextVar[UserChecks | None] = ContextVar("bast_user_checks", default=None)
+
+
+@contextmanager
+def track_user_checks() -> Generator[UserChecks]:
+    """Record, while open, every pending user built (`Caller.pending_user_id`, wherever it is built: in a caller
+    step or in steps a step runs itself) and every confirmation (`user_confirmed`); the doors' fold
+    (`bast.doors.run_caller_steps`) checks at its end each one not confirmed. A nested use keeps its own
+    record and restores the outer one on exit."""
+    checks = UserChecks()
+    token = _user_checks.set(checks)
+    try:
+        yield checks
+    finally:
+        _user_checks.reset(token)
+
+
+def user_confirmed(user_id: int, generation: int | None) -> None:
+    """Record, during the doors' fold (`bast.doors.run_caller_steps`), that the account of `user_id` was checked
+    and may act with an access token of session `generation`. Call it only after a real check of the account
+    against that generation (`bast.auth.request.account_usable`): the built-in checks call it once they
+    pass. Outside a fold it does nothing; a pending user the fold did not see confirmed is checked again
+    once every step has run."""
+    checks = _user_checks.get()
+    if checks is not None and generation is not None:
+        checks.confirmed.add((user_id, generation))
 
 
 class CallerDenied(PolicyDenied):
@@ -120,7 +170,11 @@ class CallerStep(Protocol):
         caller only while `bast.doors.user_check_deferred()` is true, and otherwise a checked one. A
         pending caller carries the access token's session generation (`pending_generation`; a Caller
         refuses `pending_user_id` without it), and the step that checks the account refuses the token unless
-        it is the user's current generation (`bast.auth.request.account_usable`).
+        it is the user's current generation (`bast.auth.request.account_usable`). The doors' fold
+        remembers every pending caller built while it runs (`track_user_checks`) and, once every step has
+        run, checks the account of any it did not see confirmed (`bast.hooks.user_confirmed`), so a step that drops
+        `pending_user_id` cannot skip the check; a step that checks the account itself without calling
+        `user_confirmed` costs that one extra account query, and is never skipped.
         """
         ...
 
@@ -143,10 +197,11 @@ class SessionProvider(Protocol):
         one. Otherwise, as without it."""
         ...
 
-    def request(self) -> AbstractAsyncContextManager[None]:
+    def request(self, *, read_only: bool = False) -> AbstractAsyncContextManager[None]:
         """One session for a REST request: the contexts that join it (`scope`'s `join_request`)
         and the audit entries written after them share its one connection. Closed, its
-        connection returned, on exit."""
+        connection returned, on exit. `read_only`: the request's action does not mutate, so the
+        transaction the caller lookup begins for it may be read-only from its start."""
         ...
 
     async def release_request(self) -> None:
@@ -157,10 +212,18 @@ class SessionProvider(Protocol):
         shields it). A failure to close is logged, not raised."""
         ...
 
+    async def commit(self, ctx: "Context") -> None:
+        """Commit `ctx`'s transaction now (on its own session or the joined request session alike);
+        its next statement begins the next transaction, which the context's exit commits or rolls
+        back as before. What this committed stays committed if the context later fails. A job's
+        chunked loop commits each chunk with it."""
+        ...
+
     def translate_error(self, exc: BaseException) -> BastError | None:
         """The client error `exc` (escaping an action's context) stands for, if it is a database
         error the caller caused (a constraint violation, a rejected value); else None. The
-        pipeline raises the result from `exc`."""
+        pipeline raises the result outside its `except` block, chained to nothing: `exc` can hold
+        the statement's bound values. Put what operators need on the result instead (`database`)."""
         ...
 
 
@@ -185,6 +248,8 @@ class AuditRecord:
     error: str | None = None
     credential: str | None = None
     """The credential the call came through when it is not the actor itself: a personal MCP token's name."""
+    chunks: int | None = None
+    """The chunks a job's `ctx.chunks` loop committed in this attempt; None if it never started one."""
 
 
 class AuditSink(Protocol):
@@ -194,10 +259,16 @@ class AuditSink(Protocol):
 
 
 class JobRuntime(Protocol):
-    """What a running job's context reaches (`Context.progress`); the `jobs` feature provides it."""
+    """What a running job's context reaches (`Context.progress`, `Context.chunks`); the `jobs`
+    feature provides it."""
 
     async def progress(self, done: int, total: int | None, note: str | None) -> None:
         """Record how far the running job has got."""
+        ...
+
+    def chunks[T](self, ctx: "Context", rows: Iterable[T] | AsyncIterable[T], size: int) -> AsyncIterator[list[T]]:
+        """`ctx`'s chunked loop over `rows`, `size` rows a batch, each batch committed when the next is
+        asked for (see `bast.jobs.chunks`). ConfigurationError outside the running job's own context."""
         ...
 
 
@@ -225,6 +296,9 @@ class Hooks:
     mail: "Mailers | None" = None
     storage: "Disks | None" = None
     rate_limiter: "Limiter | None" = None
+    realtime: "Realtime | None" = None
+    views: "ViewsRuntime | None" = None
+    cache: "CacheRuntime | None" = None
     routes: tuple["BaseRoute", ...] = ()
     lifespans: tuple[Callable[[], AbstractAsyncContextManager[None]], ...] = ()
     shutdown: tuple[Callable[[], Awaitable[None]], ...] = ()

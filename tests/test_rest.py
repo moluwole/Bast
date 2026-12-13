@@ -101,6 +101,14 @@ async def test_health(client: httpx.AsyncClient) -> None:
     assert response.headers["content-type"] == "application/json"
 
 
+async def test_without_the_cache_feature_reads_carry_no_cache_headers(client: httpx.AsyncClient) -> None:
+    _, auth = await make_member("owner@shop.io")
+    response = await client.get("/api/customers", headers=auth)
+    assert response.status_code == 200
+    assert "etag" not in response.headers
+    assert "cache-control" not in response.headers
+
+
 async def test_crud_routes(client: httpx.AsyncClient) -> None:
     org, auth = await make_member("owner@shop.io")
 

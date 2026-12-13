@@ -15,7 +15,7 @@ features = ["database", "auth"]
 ```
 
 ```sh
-pip install -e ".[sqlite,auth]"         # from a git checkout; `auth` brings PyJWT and argon2
+pip install "Bast[sqlite,auth]==2.0.0a1" # `auth` brings PyJWT and argon2
 panther generate:key                    # writes APP_KEY into .env
 panther migration:create -m "auth" && panther migration:run
 ```
@@ -175,6 +175,10 @@ running, and for a login with the old password that raced it: tokens are issued 
 user row, and login first checks that the row still has the password it verified. No clock decides, so
 app hosts whose clocks disagree change nothing. Every live refresh token is also revoked, as cleanup.
 
+With the [`realtime` feature](realtime.md), signing out everywhere, changing the password and revoking or
+rotating an API key also close that caller's open WebSocket connections at once, in every process, with close
+code `4441`.
+
 **Upgrading an older project.** A project made before these columns existed gets them from `panther migration:create`: three nullable
 columns, `users.session_generation`, `refresh_tokens.generation` and `refresh_tokens.revoked_reason`. Run
 the migration before deploying the new code: without the columns, Refresh and Logout fail. Existing rows
@@ -196,9 +200,12 @@ What a sign-out does **not** end:
 
 With `mail` on, `POST /api/auth/password-reset/request` mails a one-hour reset token and
 always answers `{"ok": true}`, known account or not: the answer's body is identical either way, but
-its timing is not. For a known address the request writes the token and hands the mail over before
-it answers; with `jobs` off it waits on the provider too, so a slow response can tell a known address
-from an unknown one. With `jobs` on, handing over is one Redis write. An account saved with an address the mail module
+its timing differs a little. For a known address the request writes the token and hands the mail over
+before it answers, but it does not wait on the provider: with `jobs` on, handing over is one Redis write,
+and with `jobs` off the mail is delivered in a background task after the answer. Two exceptions: the
+memory and console mailers deliver before the answer (they wait on nothing), and once 256 deliveries are
+already running in one process (a slow or hung provider, a flood of requests) a delivery waits inside its
+request again, and its timing shows. Turn on `rate_limits` to make that flood costly. An account saved with an address the mail module
 cannot send to (one it would now refuse at registration) still signs in but cannot reset its password
 by mail; an admin can change the address.
 
@@ -272,8 +279,8 @@ the password. See [Security considerations](#security-considerations).
 already verified one, a malformed address, or a mail that could not be sent. A longer value, or one that
 is not a string, is a `422 validation_error`, the same whatever the address. Only an active, unverified account is mailed, at its stored
 address, and its earlier links stop working. With `EMAIL_VERIFICATION=off` it sends nothing. As with
-[password reset](#password-reset), the body is the same either way but the timing is not: a mailed
-answer takes longer.
+[password reset](#password-reset), the body is the same either way and the answer does not wait on
+the mail provider (with the same two exceptions); a mailed answer still writes a row first.
 
 **Signing in under `required`.** Login refuses an unverified user with `403 forbidden`, "Email address
 not verified", and only after the password was correct, so a wrong password never reveals that the
@@ -385,8 +392,9 @@ in front of the app ([reverse proxy](../deployment/reverse-proxy.md)).
   API keys and personal MCP tokens are not: one an unverified user created under `optional` keeps working.
 - **A stolen session can ask to change the address, but not quietly.** The request needs the password,
   the current address is told at once, and a password reset cancels the pending change.
-- **Sessions are tokens, not cookies.** There is no session cookie, so Bast itself gives a cross-site
-  request (CSRF) nothing to spend; the client holds the tokens. An app can add that trust, with a cookie
+- **The API's sessions are tokens, not cookies.** The API reads no cookie, so it gives a cross-site
+  request (CSRF) nothing to spend; the client holds the tokens. Pages have their own
+  [cookie sign-in](sign-in.md), which the API never accepts, with a CSRF token on every form. An app can add that trust, with a cookie
   of its own, an auth proxy or a private network, so a cross-site guard refuses state-changing requests
   a browser marks as sent from another origin. It is on by default. See
   [Refuse cross-site requests (CSRF)](../how-to/csrf.md). Bast does not sign people in through

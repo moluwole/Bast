@@ -14,7 +14,7 @@ class MailModule(Module):
     @override
     def install(self, app: "Bast", hooks: Hooks) -> None:
         from bast.config import load_mail_config
-        from bast.mail.sending import register_handler
+        from bast.mail.sending import flush_on_shutdown, register_handler
         from bast.mail.mailers import build_mailers
 
         # As the schedule does: read `config/mail.py` from the app's config package; features given in
@@ -29,7 +29,8 @@ class MailModule(Module):
         config = load_mail_config(package) if package is not None else None
         mailers = build_mailers(app.settings, config)  # a bad mailer stops startup here
         hooks.mail = mailers
-        hooks.shutdown = (*hooks.shutdown, mailers.close)
+        # Shutdown callbacks run last registered first: mail still being delivered is waited for, then closed.
+        hooks.shutdown = (*hooks.shutdown, mailers.close, flush_on_shutdown)
         register_handler()
 
 

@@ -105,7 +105,7 @@ yourself.
 |---|---|
 | To change an action's input or result from outside it | Not from [action middleware](../features/middleware.md#action-middleware): its `call_next()` value is opaque. Do it in the action |
 | Middleware that uses the database | Not supported: action middleware runs while the request holds its connection |
-| Your own door (WebSocket, gRPC, subscriptions) | Bast serves HTTP only. Other ASGI scopes are ignored |
+| Your own door (gRPC, GraphQL subscriptions, your own WebSocket routes) | Bast serves HTTP, and the `realtime` feature's WebSocket at `/realtime`. Other ASGI scopes are ignored |
 | Your own caller step (cookie sessions, OAuth) | It exists internally (`CallerStep`) but is not supported |
 | Your own queue driver | Drivers are `redis` and `memory` only |
 | Your own storage driver | Drivers are `local` and `s3` only |
@@ -140,7 +140,9 @@ stability promise, and a minor release may change or remove them.
 - **`bast.hooks`** (`Hooks`, `SessionProvider`, `RecordLoader`, `CallerStep`, `AuditSink`, the actor
   resolver, `install`, `get_hooks`). This is how each feature attaches to the kernel (see the
   [architecture overview](index.md#the-shape-of-bast)), its own middleware included (`Hooks.middleware`
-  and `Hooks.action_middleware`). The hooks are process-wide.
+  and `Hooks.action_middleware`). The hooks are process-wide. A session provider of your own must
+  implement every method of `SessionProvider`, including `commit(ctx)`, which commits a context's
+  transaction mid-way (a job's [chunked commits](../features/jobs.md#chunked-commits) call it).
 - **`CallerStep`.** The protocol of a caller step, such as the `auth` and `organizations` ones. Writing
   your own would give you a custom credential scheme, but you would have to install it into the hooks
   yourself, after the features, and match the order and error rules the doors assume. The

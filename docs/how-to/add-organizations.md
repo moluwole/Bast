@@ -73,6 +73,13 @@ page runs it from start to finish.
       `panther users:grant EMAIL ROLE --organization SLUG`. `POST /api/auth/roles` is gone in this mode.
     - Policies need no change: another organization's rows are `404` before any policy runs.
 
+## Manage members afterwards
+
+Owners and admins list the members of an organization with `POST /api/auth/members/list` and remove one with
+`POST /api/auth/members/remove` and `{"user_id": 2}`. Removal ends that person's access to the organization on
+their next request, without signing them out. See [Members](../features/organizations.md#members) for who can
+remove whom.
+
 ## Verify
 
 ```sh

@@ -5,14 +5,14 @@ from decimal import Decimal
 from typing import Any
 
 import pytest
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import OperationalError
 
 from bast import Action, Bast, Context, Settings, run_action
 from bast.actions import spec_for
 from bast.audit import AuditEntry
 from bast._context import Actor, context, system
 from bast.database import Database
-from bast.errors import ConfigurationError, InvalidInput, NotFound, PolicyDenied, Unauthenticated
+from bast.errors import Busy, ConfigurationError, InvalidInput, NotFound, PolicyDenied, Unauthenticated
 from bast.pipeline import _sole_refusal  # pyright: ignore[reportPrivateUsage]
 from bast.policies import policy
 from bast.organizations import Organization
@@ -219,10 +219,32 @@ async def test_database_errors_become_invalid_input(database: Database) -> None:
     with pytest.raises(InvalidInput) as info:
         await run_action(spec_for(DuplicateSlug), {"slug": "taken"}, actor=SYSTEM, organization_id=None,
                          via="internal")
-    assert isinstance(info.value.__cause__, IntegrityError)  # kept for logs, never in the message
+    # Neither chained (the IntegrityError holds the row's values) nor in the message; the summary names the code.
+    assert [info.value.__cause__, info.value.__context__] == [None, None]
+    assert info.value.database is not None and info.value.database.error == "IntegrityError"
     assert "UNIQUE" not in info.value.message and "slug" not in info.value.message.lower()
     [entry] = await audit_entries()
     assert (entry.outcome, entry.error) == ("failed", "InvalidInput")
+
+
+async def test_a_lock_timeout_becomes_busy_chained_to_nothing(database: Database) -> None:
+    class Locked(Action):
+        """Fail as a lock wait that timed out, holding a bound value."""
+
+        policy = "public"
+
+        async def handle(self, ctx: Context) -> None:
+            raise OperationalError("UPDATE users SET email = ?", ("secret-person@example.com",), _Locked("database is locked"))
+
+    with pytest.raises(Busy) as info:
+        await run_action(spec_for(Locked), {}, actor=SYSTEM, organization_id=None, via="internal")
+    assert [info.value.__cause__, info.value.__context__] == [None, None]
+    assert info.value.database is not None and info.value.database.error == "OperationalError"
+    assert "secret-person" not in f"{info.value} {info.value.database!r}"
+
+
+class _Locked(Exception):
+    """A driver error saying the database is locked (SQLite's busy timeout)."""
 
 
 async def test_optional_record_param_none_skips_load(database: Database) -> None:
@@ -492,3 +514,36 @@ def test_the_sole_refusal_of_a_group_is_its_only_leaf_when_that_is_a_bast_error(
     assert _sole_refusal(ExceptionGroup("plain", [RuntimeError("boom")])) is None
     assert _sole_refusal(BaseExceptionGroup("cancelled", [asyncio.CancelledError()])) is None
     assert _sole_refusal(gone) is None
+
+
+@pytest.mark.parametrize("ending", ["succeeded", "denied", "failed"])
+async def test_the_contexts_chunk_count_goes_into_the_entry(database: Database, ending: str) -> None:
+    """The committed-chunk count of the action's context (a job's `ctx.chunks` loop) is audited, whatever the outcome."""
+
+    class Chunked(Action):
+        """Commit two chunks, then end as asked."""
+
+        policy = "public"
+
+        async def handle(self, ctx: Context, ending: str) -> None:
+            ctx.chunks_committed = 2
+            if ending == "denied":
+                raise PolicyDenied()
+            if ending == "failed":
+                raise RuntimeError("boom")
+
+    if ending == "succeeded":
+        await run_action(spec_for(Chunked), {"ending": ending}, actor=MANAGER, organization_id=None, via="internal")
+    else:
+        with pytest.raises(PolicyDenied if ending == "denied" else RuntimeError):
+            await run_action(spec_for(Chunked), {"ending": ending}, actor=MANAGER, organization_id=None, via="internal")
+    [entry] = await audit_entries()
+    assert (entry.outcome, entry.chunks) == (ending, 2)
+
+
+async def test_an_entry_without_chunks_has_no_count(database: Database) -> None:
+    org = await make_org("acme")
+    order_id = await make_order(org)
+    await run_action(spec_for(ApproveOrder), {"order_id": order_id}, actor=MANAGER, organization_id=org, via="internal")
+    [entry] = await audit_entries()
+    assert entry.chunks is None

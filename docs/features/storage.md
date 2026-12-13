@@ -129,6 +129,8 @@ from bast.storage import disk
 
 
 class ReportText(Action):
+    """The text of a stored report."""
+
     policy = "reports.read"
     mutates = False
 
@@ -146,6 +148,8 @@ class Unreadable(Exception, NotRetryable):
 
 
 class ImportReport(Job):
+    """Import a CSV report from the imports folder."""
+
     policy = "reports.import"
 
     async def handle(self, ctx: Context, name: str) -> None:
@@ -195,7 +199,8 @@ starts.
 | `local` | `url` | where its links point (`APP_URL` by default) |
 | `s3` | `bucket` | required |
 | `s3` | `region` | for example `nyc3`, or `us-east-1` |
-| `s3` | `endpoint` | for a service that is not AWS. It must be `https` (plain `http` only to `localhost`, `127.0.0.1` or `::1`), so credentials never travel in the clear |
+| `s3` | `endpoint` | for a service that is not AWS. It must be `https` (plain `http` only to `localhost`, `127.0.0.1` or `::1`, or to any host with [`STORAGE_ALLOW_HTTP_ENDPOINT`](#a-server-in-a-compose-network) in development), so credentials never travel in the clear |
+| `s3` | `public_endpoint` | the address links are signed for, when whoever follows them reaches the server differently from the app: `http://localhost:8333` for a browser, while the app uses `http://s3:8333`. Used for links only; every other request goes to `endpoint`. Unset, links use `endpoint`. It follows the same https rule |
 | `s3` | `key`, `secret`, `token` | credentials. Give `key` and `secret` together, or neither to use AWS's standard chain (environment, `~/.aws`, instance and container roles, IRSA, SSO). A `SecretStr` works too |
 | `s3` | `profile` | an `~/.aws` profile for the chain |
 | `s3` | `path_style` | `True` puts the bucket in the URL path (MinIO, SeaweedFS). Otherwise a custom `endpoint` gets the bucket as a host name prefix, as Spaces and R2 document |
@@ -347,6 +352,7 @@ A link is a URL that works without signing in, until it expires.
 (S3's own limit): anything else is `ValueError` (`a link can last at most 7 days`). Make them as short as
 the job allows: five minutes for a button the user is about to click, an hour for a large upload.
 
+<!-- skip: next "the body of an action's handle: needs a built app" -->
 ```python
 from datetime import timedelta
 
@@ -461,6 +467,7 @@ An upload link is for one path, one content type and one size limit.
   size is refused by the provider. Other disks check `size` when you give it and otherwise go by
   `max_bytes`.
 
+<!-- skip: next "needs a built app with an r2 disk in config/storage.py" -->
 ```python
 link = await disk("r2").upload_link("avatars/ada.png", content_type="image/png", max_bytes=2_000_000, size=48_213)
 ```
@@ -665,8 +672,8 @@ curl -s -X POST localhost:8000/api/import-rows -H "Authorization: Bearer $TOKEN"
 That ran against an action with `files: Annotated[list[Upload], Accept("text/csv")], sheet: str,
 skip: int = 0, notes: Upload | None = None`, returning the filenames and the other inputs.
 
-On these routes **every body is capped** at `REQUEST_UPLOAD_MAX_BYTES`, JSON or multipart. A body over
-the cap is refused on its `Content-Length` before a byte is read, or while it arrives (a chunked body
+On these routes **a multipart body is capped** at `REQUEST_UPLOAD_MAX_BYTES`; a JSON body (which names
+its files by reference) keeps `REQUEST_MAX_BYTES` (1 MiB), as on any other route. A body over the cap is refused on its `Content-Length` before a byte is read, or while it arrives (a chunked body
 has none), with `413 too_large`: `The request body is larger than allowed (10485760 bytes)`. A file
 part is held in a temporary file, in memory up to 1 MB and on disk after, and closed when the request
 ends, whatever the outcome.
@@ -713,7 +720,7 @@ curl -s localhost:8000/graphql -H "Authorization: Bearer $TOKEN" -H "X-Organizat
   and nothing runs. A file mapped to any other argument is refused: `bad_request` for a typed
   argument such as `String!` (its scalar refuses the file), `validation_error` for a `JSON` one.
 - **Multipart requests are capped** at `REQUEST_UPLOAD_MAX_BYTES`, before the body is parsed: `413
-  too_large`, as over REST. JSON requests to `/graphql` are not capped by it.
+  too_large`, as over REST. JSON requests to `/graphql` are capped at `REQUEST_MAX_BYTES` (1 MiB) instead.
 - Content types, filenames and empty file inputs are handled as over REST: a `[Upload!]!` whose
   every file input was empty is `[]`. A `map` naming a part that is not a file (one named only by
   `filename*`, say) is `400 bad_request`.
@@ -758,9 +765,9 @@ the copy. On a local disk, clean the folder up yourself.
 
 ### Cross-site requests
 
-A multipart `POST` is a request a plain HTML form on another site can send. Bast's authentication is
-bearer tokens and API keys only, in headers, with no cookies, so such a form post carries no
-credentials. The cross-site guard, which is on by default, also refuses it with a `403` before the body
+A multipart `POST` is a request a plain HTML form on another site can send. Bast's API
+authentication is bearer tokens and API keys only, in headers (the pages' session cookie is never read
+here), so such a form post carries no credentials. The cross-site guard, which is on by default, also refuses it with a `403` before the body
 is read, as it does any other state-changing request from another site without credentials (see
 [Refuse cross-site requests (CSRF)](../how-to/csrf.md)). No preflight header (such as
 `Apollo-Require-Preflight`) is required.
@@ -793,7 +800,7 @@ raises `PolicyDenied` (a `403` in an action) instead of handing out the whole di
 
 - with no context at all: an event handler (handlers run after the commit, with no context) or a
   bare script;
-- in a context that came through a door (REST, GraphQL) without an organization, such as a
+- in a context that came through a door (REST, GraphQL, WebSocket) without an organization, such as a
   public action or a request with no organization header;
 - in any context acting as the anonymous actor without an organization: `bast.context(actor=ANONYMOUS)`,
   or a job queued anonymously (from a public action, say) with no organization.
@@ -929,12 +936,37 @@ uv run --extra dev pytest -q -m s3
 scripts/test-s3 stop
 ```
 
+## A server in a Compose network
+
+An app in Docker Compose reaches an S3 server as `http://s3:8333`, a host on the Compose network, not
+`localhost`. Bast refuses plain `http` to such a host, because credentials and signed links would cross
+a network unencrypted. In development you can allow it:
+
+```sh
+DEBUG=true
+STORAGE_ALLOW_HTTP_ENDPOINT=true
+```
+
+`STORAGE_ALLOW_HTTP_ENDPOINT` applies to every `s3` disk and to the `spaces` disk. It is honoured only
+with `DEBUG=true`: set without it, the app refuses to start (`invalid settings for
+storage_allow_http_endpoint (values withheld)`), so it cannot be left on in production by accident. A
+production endpoint keeps the `https` rule. An `S3Disk` you build in code is held to the same rule: its
+`allow_http` is ignored while `DEBUG` is off.
+
+A browser on your machine cannot resolve `s3`. Give the disk a `public_endpoint` (the settings-only
+`spaces` disk takes `SPACES_PUBLIC_ENDPOINT`) for the address the browser uses, such as
+`http://localhost:8333`. The app signs links for it, and talks to the server at `endpoint`.
+
+`panther docker` sets all of this up. See [Deploy with Docker](../how-to/docker.md#s3-in-the-stack).
+
 ## Security considerations
 
 - **Links are secrets.** A link works for anyone who holds it until it expires, and it sits in access
   logs. Keep lifetimes short and never log or paste one.
 - **Stored files cannot run script on your site.** Downloads are served as attachments unless the
   type is on a short inline allowlist, with `nosniff` and, for local files, a sandboxing CSP.
+- **Plain-http endpoints are for development.** `STORAGE_ALLOW_HTTP_ENDPOINT` needs `DEBUG=true`, and
+  startup refuses it otherwise. Never set it for a server you reach over a real network.
 - **Keep buckets private** ([above](#keeping-a-bucket-private)) and give the disk's credentials only
   the IAM permissions listed.
 - **`APP_KEY` signs local links.** Keep it secret. A planned rotation keeps outstanding links valid; replacing a leaked key does not
@@ -998,7 +1030,7 @@ scripts/test-s3 stop
 | `422`: "The upload has not arrived" | an action taking an `Upload` | nothing at the reference's path yet: upload first, then call |
 | `422`: "The upload changed after it was checked" | `Upload.read()`, `stream()` | the file was overwritten with a larger one after the check |
 | `422`: "The upload is too large", "The upload's content type is not accepted" | an action taking an `Upload` | the file fails the parameter's `Accept` |
-| `413`: "The request body is larger than allowed (N bytes)" | REST upload routes, multipart GraphQL | over `REQUEST_UPLOAD_MAX_BYTES`; send the file by link instead |
+| `413`: "The request body is larger than allowed (N bytes)" | any route | over `REQUEST_UPLOAD_MAX_BYTES` on REST upload routes and multipart GraphQL (send the file by link instead), over `REQUEST_MAX_BYTES` anywhere else |
 | `415 unsupported_media_type` | REST | multipart to a route whose action takes no `Upload` (or `storage` off), or neither JSON nor multipart to one that does |
 | `ConfigurationError` naming `Bast[storage]` | start-up | an action takes an `Upload` and `python-multipart` is missing: `pip install "Bast[storage]"` |
 | `ConfigurationError`: "save the upload before queueing a job with it" | `Job.dispatch` | call `await file.save(path)` first |
@@ -1014,8 +1046,10 @@ scripts/test-s3 stop
 | `SPACES_KEY`, `SPACES_SECRET`, `SPACES_REGION`, `SPACES_BUCKET` | none | the `spaces` disk (`STORAGE_DISK=spaces`, no `config/storage.py`). All four are required |
 | `SPACES_ENDPOINT` | `https://<region>.digitaloceanspaces.com` | the Spaces endpoint, if it is not the usual one |
 | `SPACES_PATH_STYLE` | `false` | put the bucket in the URL path instead of the host name (for MinIO standing in for Spaces, see [Testing against SeaweedFS](#testing-against-seaweedfs)) |
+| `SPACES_PUBLIC_ENDPOINT` | none | the `public_endpoint` of the `spaces` disk: the address its links are signed for. Unset or empty, links use `SPACES_ENDPOINT` |
+| `STORAGE_ALLOW_HTTP_ENDPOINT` | `false` | development only: allow plain-`http` endpoints (`SPACES_ENDPOINT`, `SPACES_PUBLIC_ENDPOINT`, and `endpoint` and `public_endpoint` of every `s3` disk) to hosts other than this machine, such as `http://s3:8333` in a Compose network. Honoured only with `DEBUG=true`: with `DEBUG` off, startup refuses it. Startup logs a warning while a plain-http endpoint is in use |
 | `UPLOAD_MAX_BYTES` | `10485760` | the ceiling of every upload link, on every disk: `upload_link(max_bytes=...)` above it is `ValueError`. Must be above zero (checked at startup) |
-| `REQUEST_UPLOAD_MAX_BYTES` | `10485760` | the largest request body on a REST route whose action takes an `Upload` (JSON or multipart), and the largest multipart GraphQL request (10 MB). Must be above zero (checked at startup) |
+| `REQUEST_UPLOAD_MAX_BYTES` | `10485760` | the largest multipart request body on a REST route whose action takes an `Upload`, and the largest multipart GraphQL request (10 MB); a JSON body keeps `REQUEST_MAX_BYTES`. Must be above zero and at least `REQUEST_MAX_BYTES` (checked at startup) |
 | `UPLOAD_REFERENCE_LIFETIME` | `86400` | seconds an upload reference stays valid (24 hours), from `60` to `604800` (7 days); never shorter than its link's own lifetime (checked at startup) |
 
 ## Related

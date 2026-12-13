@@ -86,7 +86,7 @@ styles, and Bast serves both from the same code:
 
 You write a model or an action once, and Bast gives you both
 ([One action, REST and GraphQL](../how-to/rest-and-graphql.md), [the two doors](../architecture/doors.md)).
-Bast does not do subscriptions or WebSockets.
+Bast has no GraphQL subscriptions. For live updates it has a separate WebSocket door ([Realtime](../features/realtime.md)).
 
 ## Databases and migrations
 

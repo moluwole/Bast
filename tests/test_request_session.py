@@ -21,7 +21,7 @@ from typing import Any
 import httpx
 import pytest
 from pydantic import SecretStr
-from sqlalchemy import inspect
+from sqlalchemy import event, inspect, text
 
 from bast import Action, Bast, Context, Settings
 from bast._context import context, current_context, system
@@ -33,6 +33,7 @@ from bast.database import engine as bast_db
 from bast.database.engine import get_database
 from bast.database import session as session_module
 from bast.database.session import _RequestSession  # pyright: ignore[reportPrivateUsage]
+from bast.errors import ConfigurationError
 from bast.events import on
 from bast.hooks import Caller, get_hooks
 from bast.models import registry
@@ -202,7 +203,25 @@ def _define_shop_actions(probe: Probe) -> None:
             probe.sessions["action_key"] = await ApiKey.find_or_fail(int(ctx.actor.id))
 
     del WriteThenFail, WriteThenUnrenderable, RenameWithoutSave, AddWithoutSave, InnerContext, Stall, Collide, EmitCustomer, rename, EmitPoolProbe, pool_probe, slow_handler
-    del ReloadMyKey
+    class ReadOnlyProbe(Action):
+        """Say whether the transaction is read-only (PostgreSQL), then write if asked: refused."""
+
+        policy = "authenticated"
+        mutates = False
+        path = "/test/read-only-probe"
+
+        async def handle(self, ctx: Context, write: str = "", catch: bool = False) -> dict[str, str | None]:
+            postgres = ctx.session.get_bind().dialect.name == "postgresql"
+            state = (await ctx.session.execute(text("SHOW transaction_read_only"))).scalar_one() if postgres else None
+            if write:
+                try:
+                    await ctx.session.execute(text(write))
+                except ConfigurationError:
+                    if not catch:
+                        raise
+            return {"read_only": state}
+
+    del ReloadMyKey, ReadOnlyProbe
 
 
 def _define_role_actions() -> None:
@@ -860,3 +879,58 @@ async def test_graphql_and_bast_context_unchanged(app_all: Bast, world: World) -
         async with context(actor=SYSTEM, org=world.org):
             await Customer.query().count()
     assert (counts.checkouts, counts.transactions) == (1, 1)
+
+
+# --- a read-only action's transaction (17tnw2bpq0n) ----------------------------------------------
+
+POSTGRES = os.environ.get("TEST_DATABASE_URL", "").startswith("postgresql")
+
+
+async def test_a_read_only_rest_action_runs_read_only_with_no_extra_statement(app_all: Bast, world: World) -> None:
+    """The caller lookup's transaction begins read-only already: no `SET TRANSACTION` is sent."""
+    sent: list[str] = []
+
+    def record(conn: Any, cursor: Any, statement: str, *_: Any) -> None:
+        sent.append(statement)
+
+    engine = app_all.database.engine.sync_engine
+    event.listen(engine, "before_cursor_execute", record)
+    try:
+        async with _client(app_all) as client:
+            response = await client.post("/api/test/read-only-probe", json={}, headers=member_headers(world))
+    finally:
+        event.remove(engine, "before_cursor_execute", record)
+    assert response.status_code == 200, response.text
+    assert response.json() == {"read_only": "on" if POSTGRES else None}
+    assert not [statement for statement in sent if "SET TRANSACTION" in statement.upper()]
+
+
+@pytest.mark.parametrize(
+    "write",
+    [
+        "WITH x AS (SELECT 1) INSERT INTO organizations (name, slug) SELECT 'X', 'x' FROM x",
+        *(["SELECT nextval(pg_get_serial_sequence('organizations', 'id'))"] if POSTGRES else []),
+    ],
+)
+async def test_a_read_only_rest_action_that_writes_is_refused_and_audited(app_all: Bast, world: World, write: str) -> None:
+    """Refused by Bast or by the database alike; the audit entry after it is written on the same
+    (pinned) connection, which is read-write again."""
+    async with _client(app_all) as client:
+        response = await client.post("/api/test/read-only-probe", json={"write": write}, headers=member_headers(world))
+        assert response.status_code == 500, response.text
+        after = await client.post("/api/customers", json={"name": "Ada", "email": "ada@x.io"}, headers=member_headers(world))
+    assert after.status_code == 201, after.text
+    [entry] = await audit_entries("read_only_probe")
+    assert (entry.outcome, entry.error) == ("failed", "ConfigurationError")
+
+
+async def test_a_read_only_action_that_catches_its_refused_write_is_still_audited(app_all: Bast, world: World) -> None:
+    """The attempt is recorded even when the action swallows the refusal and answers normally."""
+    write = "WITH x AS (SELECT 1) INSERT INTO organizations (name, slug) SELECT 'X', 'x' FROM x"
+    async with _client(app_all) as client:
+        response = await client.post(
+            "/api/test/read-only-probe", json={"write": write, "catch": True}, headers=member_headers(world)
+        )
+    assert response.status_code == 200, response.text
+    [entry] = await audit_entries("read_only_probe")
+    assert (entry.outcome, entry.error) == ("failed", "ConfigurationError")

@@ -9,6 +9,12 @@ def snake_case(name: str) -> str:
     return re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", name).lower()
 
 
+def camel(name: str) -> str:
+    """`customer_id` -> `customerId`."""
+    head, *rest = name.split("_")
+    return head + "".join(part[:1].upper() + part[1:] for part in rest)
+
+
 def pluralize(word: str) -> str:
     """`order` -> `orders`, `box` -> `boxes`, `category` -> `categories`: a model's default `Meta.plural`."""
     if re.search(r"[^aeiou]y$", word):

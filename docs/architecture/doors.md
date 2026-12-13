@@ -1,12 +1,20 @@
-# REST and GraphQL doors
+# REST, GraphQL, MCP and WebSocket doors
 
 Bast serves every action through two doors, REST and GraphQL. Neither is hand-written per action.
 Both are generated from the same list of `ActionSpec`s when the app is built, and both call
 `run_action` ([the pipeline](action-pipeline.md)). This page says how the generation works, what the
 two doors have in common and where they differ.
 
-With the [`mcp` feature](../features/mcp.md) on, a third door serves the actions marked as tools at
-`/mcp`. It resolves the caller the same way and calls the same `run_action`, with `via = "tool"`.
+Two more doors exist behind features:
+
+- With the [`mcp` feature](../features/mcp.md) on, a third door serves the actions marked as tools at
+  `/mcp`. It resolves the caller the same way and calls the same `run_action`, with `via = "tool"`.
+- With the [`realtime` feature](../features/realtime.md) on, a fourth door, a WebSocket at `/realtime`,
+  serves any served action as a `call` message, and pushes records and topics to subscribers. It
+  resolves the caller from the first message (`auth`) and again on every call, and runs the same
+  pipeline with `via = "websocket"`. It is the only door that is not a request and a response: see
+  [the WebSocket door](#the-websocket-door). The same feature serves GraphQL subscriptions over a WebSocket at
+  `/graphql`: see [Subscriptions](#subscriptions).
 
 Source: [`doors.py`](https://github.com/moluwole/Bast/blob/main/src/bast/doors.py),
 [`rest.py`](https://github.com/moluwole/Bast/blob/main/src/bast/rest.py),
@@ -88,6 +96,8 @@ Field and argument names are camelCase (`customer_id` becomes `customerId`).
 | Generated get | `Query` | `<singular>(id)`, returning `<Type>!` |
 | Any other action that does not mutate | `Query` | `<camelName>(<inputs>)` |
 | Every mutating action, generated create, update and delete included | `Mutation` | `<camelName>(<inputs>)` |
+| A model change a model opted into (`Meta.subscriptions`), with `realtime` | `Subscription` | `<singular>Created`, `<singular>Updated(id)`, `<singular>Deleted(id)` (`id` optional on updated, required on deleted) |
+| An event declared with `graphql.subscription(...)`, with `realtime` | `Subscription` | its `field=`, or the event name in camelCase |
 
 So the `Query` and `Mutation` split follows `mutates`, not the HTTP method. `<Type>Page` has `items`
 and `nextCursor`. For the generated get, update and delete, `id` fills the first record parameter.
@@ -130,8 +140,8 @@ as before. When a policy refuses one related record, that record is `null` with 
 siblings are unaffected.
 
 Each root field has its own loaders, and they keep nothing after the field is done. A later root field
-in the same mutation reads what the earlier ones wrote. Relation loads still run one at a time within
-a request, using one extra connection.
+in the same mutation reads what the earlier ones wrote. Relation loads run one batch at a time within
+a request, each taking one of the request's `GRAPHQL_MAX_CONNECTIONS` turns (see the limits below).
 
 ### Limits
 
@@ -139,22 +149,89 @@ a request, using one extra connection.
 |---|---|---|---|
 | Selection depth | `GRAPHQL_MAX_DEPTH` | 10 | Refused before anything runs, `bad_request` |
 | Root fields (aliases and root fragments included) | `GRAPHQL_MAX_ROOT_FIELDS` | 20 | Refused before anything runs, `bad_request` |
+| Document size of an HTTP request (the `query` string, UTF-8 bytes; variables not counted) | `GRAPHQL_MAX_DOCUMENT_BYTES` | 65536 | Refused before parsing, `bad_request` |
+| Tokens in a document (names, punctuation, values and comments; a string or a comment is one token, commas and whitespace are none) | `GRAPHQL_MAX_TOKENS` | 1000 | Parsing stops at the first token over: refused before validation, `bad_request` |
+| Selections once fragments are expanded (fields, fragment spreads, inline fragments) | `GRAPHQL_MAX_SELECTIONS` | 600 | Refused before validation, `bad_request` |
+| Overlapping pairs: two fields with one response name, two fragment spreads, or a field and a fragment spread, at one place | `GRAPHQL_MAX_OVERLAPS` | 1000 | Refused before validation, `bad_request` |
 | Relation loads per request | `GRAPHQL_MAX_RELATION_LOADS` | 2000 | Further relation fields resolve to `null`, with a `bad_request` error |
+| Database connections held at once | `GRAPHQL_MAX_CONNECTIONS` | 1 | Nothing is refused: root fields and relation loads wait their turn inside the request |
+| Subscriptions per WebSocket connection | `GRAPHQL_MAX_SUBSCRIPTIONS` | 20 | The `subscribe` is answered `error`, `bad_request` |
+| Document size of a WebSocket `subscribe` (UTF-8 bytes) | `GRAPHQL_MAX_SUBSCRIPTION_DOCUMENT_BYTES` | 8192 | The `subscribe` is answered `error`, `bad_request`, before parsing or validation |
+
+The tokens, selections and overlaps limits bound the work of reading a document, on HTTP and on the WebSocket
+alike (one schema, one check).
+graphql-core parses and validates a document on the event loop, and validation compares every pair of fields that
+share a response name at one place in the response, every pair of fragment spreads there, and every field against
+every fragment spread there, fragments expanded.
+That grows with the square of the pairs, not with the document's size: 263 fragments of `x: id`, spread into one
+selection, fit in 8 KiB and took a large part of a second. So Bast counts before it validates. A selection is a
+field, a fragment spread or an inline fragment, counted in every operation and every fragment definition, and a
+fragment counts again wherever it is spread; each operation and fragment definition counts four more, about what
+validation spends on one, so a document holds at most 120 definitions of one selection each. A place is one point of the response, where the fields of one
+response name merge: `{ a { x } a { x } }` has two places with one pair each. At the defaults, the slowest document
+let through validates in about 7 ms of the loop thread's CPU time (Apple M-series; a shared CI runner running the
+test suite in parallel takes about four times as long), and counting a refused one takes under a millisecond. One
+selection may hold 25 spreads of one-field fragments before its pairs pass the default.
+GraphiQL's introspection query uses about 500 of the 600 selections and under 200 of the 1000 tokens. Parsing is still linear in the document's
+size, and one comment or string is one token however long, so `GRAPHQL_MAX_DOCUMENT_BYTES` bounds what is parsed:
+64 KiB of comment, string or whitespace parses in under 5 ms. A subscription sent over HTTP is refused after one
+parse, before validation. Validation reports at most 100 errors, and each is located in the document by bisecting
+a table of its line breaks rather than by scanning it from the start (for an error at several nodes, such as a
+name defined twice, Bast replaces graphql-core's `get_locations` to do the same), so a document padded with newlines (which
+are not tokens) costs no more than one without them. Its "Did you mean" suggestions, which compare an unknown name
+with every name of its type, are only computed with `DEBUG` on. A fragment name defined twice is an error, but
+validation reads both definitions, so both are counted.
 
 The limits bound the shape of a query. They are not a cost model: a query within them can still ask
 for 2000 relation loads. `GRAPHQL_MAX_RELATION_LOADS` counts relation fields resolved, not queries run,
 so batching does not change what it counts. Pagination caps (`MAX_PAGE_SIZE`) apply per list.
+Query root fields run concurrently, but each root field's database work (its caller lookup and its
+action) and each relation batch takes one of the request's `GRAPHQL_MAX_CONNECTIONS` turns, so however
+many root fields a query has, one request never holds more connections than that. The setting is refused above the pool size;
+keep it below, since a value equal to the pool lets one request hold every connection.
 
 ### What the GraphQL door does not do
 
 - **No batching.** One operation per request.
 - **No `GET` queries.** The door is `POST` with a JSON body only.
 - **No multipart uploads.** Files go through [storage](../limitations.md#storage) links.
-- **No subscriptions, and no WebSockets.** Only HTTP requests are served. Other ASGI scopes are
-  ignored.
+- **Subscriptions only over a WebSocket, and only with `realtime`.** No server-sent events, no live
+  queries, no `@defer` or `@stream`. See [Subscriptions](#subscriptions).
 - **Introspection is always on.** It cannot be turned off from settings. GraphiQL (the browser IDE) is
   served at `GET /graphql` only when `GRAPHQL_IDE` is on; unset, that follows `DEBUG`, so it is off by
   default and on in a project made by `panther new`.
+
+### Subscriptions
+
+With the [`realtime` feature](../features/realtime.md) on, the schema has a `Subscription` root type when
+something can be subscribed to: the changes a model opts into with `Meta.subscriptions`, and the domain
+events declared with `graphql.subscription(...)`. They are served over a WebSocket at `/graphql`, with the
+`graphql-transport-ws` protocol; `POST /graphql` is unchanged. The full guide is [GraphQL
+subscriptions](../features/graphql-subscriptions.md).
+
+A subscription is a long-lived query, and it keeps a query's guarantees for its whole life:
+
+- **Subscribing is checked like a query.** Without `id`, with the model's `list` policy and no record; with
+  `id`, the record must be visible to the caller and pass the `get` policy, as `<singular>(id:)` would.
+  A refusal is answered with the body a refused query gets (`data: null`, the same `extensions.code`).
+- **Every event is read again as the subscriber.** A change travels through the broker as the model and id
+  only. Each process re-reads the record once per receiver group (caller and organization) through the
+  caller's organization and list scopes, checks the `get` policy, and runs the subscription's own selection
+  over it with the generated object types, so relation fields load in batches and run their policies, as in
+  a query. A record the subscriber cannot read is not sent. A deleted record cannot be re-read, so
+  `<singular>Deleted` needs `id`, is checked when it subscribes, and ends with `not_found` when an update
+  shows the subscriber has lost sight of the record. A JSON event's declared policy is checked again per
+  receiver group at delivery.
+- **No event crosses organizations.** Delivery goes only to connections authenticated in the event's
+  organization.
+- **The credential is held.** The connection is the WebSocket door's: expiry, revocation, member removal and
+  role changes end it, or the subscriptions the caller may no longer hold.
+
+Changes are captured in `Model.save()` and `Model.delete()` of the models that opted in, and published after
+the transaction commits, so every write path through the model API feeds them; raw SQL does not. Why
+subscriptions are on the WebSocket door rather than Strawberry's own handler: the door already holds the
+caller, counts connections, re-checks them, bounds what it sends and fans out through the broker, and a
+second handler would have to do all of that again.
 
 ### Status codes and errors
 
@@ -169,6 +246,29 @@ GraphQL answers `200` even when a field fails. The errors are in the body:
 
 See the [errors reference](../reference/errors.md) for the full shape.
 
+## The WebSocket door
+
+The [`realtime` feature](../features/realtime.md) adds one route, a WebSocket at `/realtime`, through the
+same list of specs (and a second, at `/graphql`, for [GraphQL subscriptions](#subscriptions)). It differs from
+the other doors in what it holds, not in the rules it applies.
+
+| | REST, GraphQL, MCP | WebSocket |
+|---|---|---|
+| Unit | one request, one answer | a connection with many messages |
+| Credential | a header on every request | the first message (`auth`), never the URL |
+| Caller resolved | on every request | at `auth`, and again on every `call` |
+| `via` | `rest`, `graphql`, `tool` | `websocket` |
+| Errors | an HTTP status, or a GraphQL error | an `error` message with REST's error body |
+| Server to client | only the answer | the answer, and **pushes** the app publishes |
+| Uploads | multipart (REST, GraphQL) | refused: `unsupported_media_type` |
+
+Every `call` goes through `run_served`, the function REST uses, so the caller steps, organization,
+action middleware (and with it rate limits), policy, transaction, audit and events are the ones REST runs.
+A connection also ends when its credential stops working: see [Ending
+connections](../features/realtime.md#ending-connections). Pushes are the part with no REST counterpart: a
+record push re-reads the record as each receiver and applies their list scopes and `get` policy, so a push
+shows no one more than `get` would.
+
 ## Why one pipeline
 
 Bast could have given each door its own handler and tested them to agree. It did not, for three
@@ -182,7 +282,8 @@ reasons:
    is checked whichever door ran it.
 
 The cost: the doors are as capable as the pipeline and no more. Anything REST or GraphQL could do on
-its own (per-route behaviour, a streaming response, a WebSocket) is something Bast does not offer.
+its own (per-route behaviour, a streaming response) is something Bast does not offer. The WebSocket door
+is a door in this sense: it has no rules of its own.
 [Middleware](../features/middleware.md) runs around the doors, the same for each, not inside one.
 The [design decisions](design-decisions.md) page covers this trade.
 
@@ -190,5 +291,7 @@ The [design decisions](design-decisions.md) page covers this trade.
 
 - [The action pipeline](action-pipeline.md): what both doors call.
 - [Request lifecycle](request-lifecycle.md): REST step by step.
+- [Realtime (WebSockets)](../features/realtime.md): the WebSocket door.
+- [GraphQL subscriptions](../features/graphql-subscriptions.md): `Subscription` over the WebSocket door.
 - [Errors reference](../reference/errors.md): the error body and the GraphQL error shape.
 - [Settings reference](../reference/settings.md): the limit settings.

@@ -283,12 +283,16 @@ async def _confirm_change(ctx: Context, row: EmailVerification, now: datetime) -
     user.email_verified = True
     # Only `email` and `email_verified` are unsaved here (the generation was saved by the sign-out), and
     # `email_verified` has no constraint: an IntegrityError from this save can only be the unique `users.email`.
+    taken = False
     try:
         await user.save()
     except InvalidInput as error:
-        if isinstance(error.__cause__, IntegrityError):  # `save` turns a unique violation into a generic answer
-            raise _taken() from error.__cause__
-        raise
+        # `save` turns a unique violation into a generic answer, naming the refusal in `database`.
+        if error.database is None or error.database.error != IntegrityError.__name__:
+            raise
+        taken = True
+    if taken:  # raised outside the `except`: Register's answer, chained to nothing
+        raise _taken()
     await _spend_unused(ctx, user.id, now)
     from bast.mail import send  # only apps with the `mail` feature serve this action
 

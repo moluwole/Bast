@@ -12,11 +12,13 @@ on; 12 is the oldest Bast supports.
 
 ## Steps
 
-1. **Install the driver.** From a Bast checkout (Bast is not on PyPI yet):
+1. **Install the driver** with the Bast version you use:
 
     ```sh
-    pip install -e ".[postgres]"
+    pip install "Bast[postgres]==2.0.0a1"
     ```
+
+    In a checkout of Bast: `pip install -e ".[postgres]"`.
 
     Add `auth`, `jobs` and any other extras your app uses, for example `".[postgres,auth,jobs]"`. The
     `postgres` extra installs `asyncpg`.

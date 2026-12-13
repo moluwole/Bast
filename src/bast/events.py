@@ -25,6 +25,8 @@ Handler = Callable[[Any], Awaitable[None]]
 
 _handlers: dict[str, list[Handler]] = {}
 _builtin_handlers: dict[str, list[Handler]] = {}
+_first_handlers: dict[str, list[Handler]] = {}
+"""Built-in handlers that run before every other handler of a dispatch (`register_builtin(..., first=True)`)."""
 _observers: list[Callable[[str, Any], None]] = []
 
 
@@ -50,6 +52,11 @@ def queued_handlers(name: str) -> list[QueuedHandler]:
     """The queued handlers of the event `name`, in registration order."""
     return list(_queued.get(name, []))
 
+
+CREDENTIALS_CHANGED: Final = "bast.auth.credentials_changed"
+"""Emitted (by `bast.auth`) when an actor's credential stops working: an API key revoked or rotated, a user
+signed out everywhere. Payload: `{"actor_type": ..., "actor_id": ...}`. The realtime door re-checks their
+open connections on it. Defined here, once, so the emitter and the listener cannot drift apart."""
 
 QUEUED_EVENT: Final = "bast.events.queued"
 """The internal event `Context.emit` raises, once per queued handler, to carry a `Delivery`."""
@@ -177,13 +184,35 @@ def deliveries(
 ) -> Sequence[tuple[str, Delivery]]:
     """The internal events to raise for `name`: one per queued handler, sharing one encoding of `payload`.
 
-    Empty (one shared empty tuple, and nothing encoded) when the event has no queued handler.
+    Empty (one shared empty tuple, and nothing encoded) when the event has no queued handler. With the
+    `jobs` feature, a ConfigurationError when the handler job's inputs (the encoded payload) are larger
+    than `JOB_PAYLOAD_MAX_BYTES`: the queue and every attempt's audit entry would store them whole, and
+    the job is only queued after the commit, where a refusal could only be logged. So it is refused here,
+    and the emitting action rolls back. The message gives the sizes, never the payload.
     """
     handlers = _queued.get(name)
     if not handlers:
         return _NO_DELIVERIES
     encoded = encode_payload(payload, name)
+    _check_payload_size(name, encoded)
     return [(QUEUED_EVENT, Delivery(handler, actor, organization_id, encoded)) for handler in handlers]
+
+
+def _check_payload_size(name: str, encoded: dict[str, Any]) -> None:
+    """ConfigurationError if, with `jobs` on, a queued handler's job inputs would exceed `JOB_PAYLOAD_MAX_BYTES`,
+    measured as `bast.jobs.job._prepare` measures them (compact UTF-8 JSON). Without `jobs` nothing is stored."""
+    from bast.hooks import get_hooks
+    from bast.settings import get_settings
+
+    if get_hooks().jobs is None:
+        return
+    size = len(json.dumps({"payload": encoded}, separators=(",", ":"), ensure_ascii=False).encode())
+    limit = get_settings().job_payload_max_bytes
+    if size > limit:
+        raise ConfigurationError(
+            f"the payload of event {name!r} cannot be queued: it is {size} bytes as JSON, over "
+            f"JOB_PAYLOAD_MAX_BYTES ({limit}). Emit a saved model or a smaller value"
+        )
 
 
 async def _deliver(delivery: Delivery) -> None:
@@ -252,10 +281,21 @@ def _registry_snapshot() -> Generator[None]:
                     registered.insert(0, fn)
 
 
-def register_builtin(name: str, handler: Handler) -> None:
-    """Framework-internal: register a built-in handler (e.g. auth mail); it survives test snapshots."""
+def register_builtin(name: str, handler: Handler, *, first: bool = False) -> None:
+    """Framework-internal: register a built-in handler (e.g. auth mail); it survives test snapshots.
+
+    `first`: it runs for each `name` event of a dispatch before any other handler of that dispatch runs (in
+    event order among themselves), and not again with the rest. The realtime re-checks use it, so the broker
+    gets a commit's re-checks before its data, whatever order the commit emitted them in. The order holds within
+    one `dispatch` (one commit's events, or one chunk's in a job's `chunks` loop); separate dispatches run one
+    after another anyway."""
     if not inspect.iscoroutinefunction(handler):
         raise ConfigurationError(f"Event handler for {name!r} must be an async function")
+    if first:
+        early = _first_handlers.setdefault(name, [])
+        if handler not in early:
+            early.append(handler)
+        return
     builtins = _builtin_handlers.setdefault(name, [])
     if handler in builtins:
         return
@@ -418,7 +458,12 @@ def observe(callback: Callable[[str, Any], None]) -> Callable[[], None]:
 
 
 async def dispatch(events: list[tuple[str, Any]]) -> None:
-    """Run the handlers for each event in order; log and swallow handler exceptions."""
+    """Run the handlers for each event in order; log and swallow handler exceptions. Built-in handlers
+    registered `first` run before all of them, for every event they handle (`register_builtin`)."""
+    if _first_handlers:
+        for name, payload in events:
+            for handler in _first_handlers.get(name, ()):
+                await _run(handler, name, payload)
     for name, payload in events:
         for observer in list(_observers):
             try:
@@ -427,12 +472,16 @@ async def dispatch(events: list[tuple[str, Any]]) -> None:
                 label = getattr(observer, "__qualname__", None) or repr(observer)
                 logger.exception("Event observer %s failed for %r", label, name)
         for handler in list(_handlers.get(name, [])):
-            try:
-                await handler(payload)
-            except Exception:
-                # A functools.partial or callable object has no __qualname__.
-                label = getattr(handler, "__qualname__", None) or repr(handler)
-                logger.exception("Event handler %s failed for %r", label, name)
+            await _run(handler, name, payload)
+
+
+async def _run(handler: Handler, name: str, payload: Any) -> None:
+    try:
+        await handler(payload)
+    except Exception:
+        # A functools.partial or callable object has no __qualname__.
+        label = getattr(handler, "__qualname__", None) or repr(handler)
+        logger.exception("Event handler %s failed for %r", label, name)
 
 
 register_builtin(QUEUED_EVENT, _deliver)

@@ -21,6 +21,7 @@ from bast.config import load_mail_config
 from bast.errors import ConfigurationError
 from bast.mail.mailers import Mailer, Mailers, build_mailers
 from bast.mail.message import Message
+from bast.mail.sending import flush_on_shutdown
 from bast.mail.transport import PermanentMailError, RetryableMailError, Transport
 from bast.mail.transports.console import ConsoleTransport
 from bast.mail.transports.failover import FailoverTransport
@@ -388,7 +389,10 @@ def test_bast_installs_mailers_and_closes_them_on_shutdown(settings: Settings, f
     app = Bast(features=["mail"], settings=settings.model_copy(update={"mail_mailer": "memory"}))
     mailers = hooks.get_hooks().mail
     assert mailers is not None and mailers.get().name == "memory"
-    assert mailers.close in hooks.get_hooks().shutdown
+    shutdown = hooks.get_hooks().shutdown
+    assert mailers.close in shutdown
+    # Callbacks run last registered first: mail still being delivered is waited for before the transports close.
+    assert shutdown.index(flush_on_shutdown) > shutdown.index(mailers.close)
     assert app.features == {"mail"}
 
 

@@ -70,7 +70,8 @@ These behaviours are built in. They are facts about this version, not settings.
   is validated on the event loop, its size and shape are bounded on both doors: bytes (`GRAPHQL_MAX_DOCUMENT_BYTES`, 64 KiB on HTTP;
   `GRAPHQL_MAX_SUBSCRIPTION_DOCUMENT_BYTES`, 8 KiB, on the WebSocket), tokens (`GRAPHQL_MAX_TOKENS`, 3000),
   selections once fragments are expanded (`GRAPHQL_MAX_SELECTIONS`, 1000) and overlapping pairs validation would
-  compare (`GRAPHQL_MAX_OVERLAPS`, 2000), so a small crafted document cannot hold the loop. One request
+  compare (`GRAPHQL_MAX_OVERLAPS`, 2000), so a small crafted document cannot hold the loop. With `DEBUG` off,
+  validation gives no "Did you mean" suggestions, which would name the schema's fields. One request
   holds at most `GRAPHQL_MAX_CONNECTIONS` (1) database connections at once, so a query with many root
   fields cannot take the connection pool from other requests (keep `GRAPHQL_MAX_CONNECTIONS` below the
   pool size). The GraphiQL page is on when `DEBUG` is on, unless `GRAPHQL_IDE=false`, or when

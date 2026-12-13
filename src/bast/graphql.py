@@ -79,9 +79,10 @@ files are closed when the request ends, whatever the outcome. A JSON body is cap
 (413 `too_large`, the same way; `bast.body_limit`). GraphiQL at
 GET only when `Settings.graphql_ide_enabled` (`GRAPHQL_IDE`, or `DEBUG` when that is unset), told not to
 keep its headers editor (the credential) in the browser's `localStorage`;
-introspection is on; queries nested deeper than `Settings.graphql_max_depth`, or selecting more than `Settings.graphql_max_root_fields` root fields
-(aliases and root fragments included), are refused before anything runs (`bad_request`); a document over
-`Settings.graphql_max_document_bytes` is refused before it is parsed, and, before validation, one over `Settings.graphql_max_tokens`, `graphql_max_selections` or `graphql_max_overlaps`
+introspection is on; queries nested deeper than `Settings.graphql_max_depth`, or selecting more than
+`Settings.graphql_max_root_fields` root fields (aliases and root fragments included), are refused before anything
+runs (`bad_request`); a document over `Settings.graphql_max_document_bytes` is refused before it is parsed, and,
+before validation, one over `Settings.graphql_max_tokens`, `graphql_max_selections` or `graphql_max_overlaps`
 (`bast._graphql_shape`, which the WebSocket's subscriptions share: one schema); past
 `Settings.graphql_max_relation_loads` relation fields in one request, further relation fields
 resolve to null with a `bad_request` error. GraphQL answers 200 even when a field
@@ -1017,10 +1018,10 @@ class GraphQLApp(GraphQL[_RequestContext, None]):
         (`_over_http`). The document is parsed once, by Strawberry, with the token cap (`bast._graphql_shape`)."""
         query = request_data.query
         cap = self._settings.graphql_max_document_bytes
-        if isinstance(query, str) and len(query.encode()) > cap:  # pyright: ignore[reportUnnecessaryIsInstance]
+        if isinstance(query, str) and len(query.encode(errors="surrogatepass")) > cap:  # pyright: ignore[reportUnnecessaryIsInstance]
             return _too_large(cap)
         allowed = OperationType.from_http(request_adapter.method) - {OperationType.SUBSCRIPTION}
-        if request_adapter.method == "GET":  # queries are never served over GET (`allow_queries_via_get=False`)
+        if not self.allow_queries_via_get and request_adapter.method == "GET":
             allowed -= {OperationType.QUERY}
         try:
             return await self.schema.execute(
@@ -1717,6 +1718,7 @@ def build_schema(
     max_tokens: int = DEFAULT_MAX_TOKENS,
     max_selections: int = DEFAULT_MAX_SELECTIONS,
     max_overlaps: int = DEFAULT_MAX_OVERLAPS,
+    suggestions: bool = False,
     subscriptions: bool = False,
 ) -> strawberry.Schema:
     """The GraphQL schema serving `specs` (internal actions excluded); see the module docstring.
@@ -1764,7 +1766,10 @@ def build_schema(
         config=StrawberryConfig(scalar_map=_SCALARS, default_resolver=_read_field),
         extensions=[  # a fresh one per request
             # First: a document over the shape bounds is refused before any validation runs (bast._graphql_shape).
-            lambda: ShapeLimiter(max_tokens=max_tokens, max_selections=max_selections, max_overlaps=max_overlaps),
+            lambda: ShapeLimiter(
+                max_tokens=max_tokens, max_selections=max_selections, max_overlaps=max_overlaps,
+                suggestions=suggestions,
+            ),
             lambda: QueryDepthLimiter(max_depth=max_depth),
             lambda: AddValidationRules([root_limit]),
         ],
@@ -1784,6 +1789,7 @@ def build_app(specs: Iterable[ActionSpec], settings: Settings, features: Iterabl
         max_tokens=settings.graphql_max_tokens,
         max_selections=settings.graphql_max_selections,
         max_overlaps=settings.graphql_max_overlaps,
+        suggestions=settings.debug,
         subscriptions="realtime" in features,
     )
     return GraphQLApp(schema, settings, uploads=uploads_served(specs, features))

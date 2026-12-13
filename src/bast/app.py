@@ -199,6 +199,7 @@ class Bast:
             max_tokens=self.settings.graphql_max_tokens,
             max_selections=self.settings.graphql_max_selections,
             max_overlaps=self.settings.graphql_max_overlaps,
+            suggestions=self.settings.debug,
             subscriptions="realtime" in self.features,
         )
         routes = self._routes()

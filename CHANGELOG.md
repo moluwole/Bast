@@ -20,7 +20,9 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   pairs of overlapping selections (2000: fields with one response name, fragment spreads, or a field and a
   spread, at one place). Over any of them the document is answered `bad_request` and not validated. An HTTP
   document is also capped before it is parsed, at `GRAPHQL_MAX_DOCUMENT_BYTES` (64 KiB), and a subscription
-  sent over HTTP is refused after one parse instead of three. Validation runs on the event loop, and a
+  sent over HTTP is refused after one parse instead of three. Validation errors are located in the document by
+  bisection, not by a scan from its start per error, and GraphQL's "Did you mean" suggestions are only given with
+  `DEBUG` on: each compared an unknown name with every name of its type, and they named the schema's fields. Validation runs on the event loop, and a
   crafted document of a few kilobytes (263 fragments spread into one selection) held it for a large part of a
   second. A real document past the defaults needs the setting raised.
 

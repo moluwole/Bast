@@ -20,9 +20,10 @@ same send queue, limits, authentication, actor count, expiry and re-checks as /r
    a document the schema refuses (syntax, its shape, validation, depth, not a subscription) is answered `error`
    with its errors, the shape (`GRAPHQL_MAX_TOKENS`, `GRAPHQL_MAX_SELECTIONS`, `GRAPHQL_MAX_OVERLAPS`) checked
    before validation as on HTTP (`bast._graphql_shape`, a schema extension); a subscribe check that refuses
-   comes back as one result, answered `next` (data null and the error) then `complete`; otherwise every result is a `next`. Once its
-   subscribe check passed the subscription holds its `gql/...` keys in the Hub (in the step that sets
-   `stream.ready`), until it ends; `Realtime.deliver` hands it events through `GraphQLConnection.deliver`.
+   comes back as one result, answered `next` (data null and the error) then `complete`; otherwise every result
+   is a `next`. Once its subscribe check passed the subscription holds its `gql/...` keys in the Hub (in the
+   step that sets `stream.ready`), until it ends; `Realtime.deliver` hands it events through
+   `GraphQLConnection.deliver`.
    When it ends on its own the server sends `complete` and the id may be used again (`<model>Deleted(id)` does
    once it has delivered the id, `<model>Updated(id)` once its record is deleted; an id-scoped subscription whose record its caller can no longer see is answered
    `error`, code `not_found`, instead); a client's `complete` ends it with nothing sent back, and a `complete`

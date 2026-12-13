@@ -3,8 +3,8 @@ serves (HTTP `/graphql` and the WebSocket's `subscribe`: one schema, one check).
 
 Validation runs on the event loop and some of it costs more than the document's size: OverlappingFieldsCanBeMerged
 compares every pair of fields sharing a response name at one place in the response, every pair of fragment spreads
-there, and the fields there with each spread, with fragments expanded. 263 fragments of `x: id`, spread into one selection, fit in 8 KiB and hold
-the loop for a large part of a second. So, before validation:
+there, and the fields there with each spread, with fragments expanded. 263 fragments of `x: id`, spread into one
+selection, fit in 8 KiB and hold the loop for a large part of a second. So, before validation:
 
 - the parser stops at `GRAPHQL_MAX_TOKENS` tokens (`parse(max_tokens=)`): a syntax error, `bad_request`;
 - `shape_error` walks the parsed document once and refuses, `bad_request`, one with more than
@@ -12,8 +12,8 @@ the loop for a large part of a second. So, before validation:
   of overlapping selections to compare, or an empty selection set (which Strawberry's depth limiter cannot
   measure). A refused document is not validated.
 
-(HTTP also caps the document's size, `GRAPHQL_MAX_DOCUMENT_BYTES`, before it is parsed: comments, whitespace and
-the text of strings are not tokens. The WebSocket has its own, `GRAPHQL_MAX_SUBSCRIPTION_DOCUMENT_BYTES`.)
+(HTTP also caps the document's size, `GRAPHQL_MAX_DOCUMENT_BYTES`, before it is parsed: a comment or a string is
+one token however long, and whitespace is none. The WebSocket has its own, `GRAPHQL_MAX_SUBSCRIPTION_DOCUMENT_BYTES`.)
 
 Counting follows what validation reads. Selections are fields, fragment spreads and inline fragments, in every
 operation and every fragment definition, with each fragment counted again wherever it is spread (so a fragment
@@ -22,17 +22,24 @@ A place is one point of the response: the selections merged there are those of i
 fragments and fragments they spread, and, one level down, the sub-selections of the fields that share a response
 name. At each place, n fields with one response name are n(n-1)/2 pairs, n fragment spreads are n(n-1)/2 pairs,
 and each field there is a pair with each spread there (validation compares a selection's fields with every fragment
-it spreads). A fragment
-spread inside its own expansion, or one the document does not define, is not expanded: validation reports both.
+it spreads). A fragment spread inside its own expansion, or one the document does not define, is not expanded:
+validation reports both.
+
+The document is parsed into an `IndexedSource`, so each of validation's errors (up to 100) finds its line by
+bisection rather than by a scan of the document from its start.
 
 The walk stops at the first bound it passes, so it costs at most `GRAPHQL_MAX_SELECTIONS` steps.
 """
 
+import re
+from bisect import bisect_left
 from collections.abc import Iterator
 from typing import Final
 
 from graphql import (
+    ASTValidationRule,
     DocumentNode,
+    GraphQLSchema,
     FieldNode,
     FragmentDefinitionNode,
     FragmentSpreadNode,
@@ -40,8 +47,16 @@ from graphql import (
     InlineFragmentNode,
     OperationDefinitionNode,
     SelectionSetNode,
+    Source,
+    SourceLocation,
+    parse,
+    validate,
 )
 from strawberry.extensions import SchemaExtension
+from strawberry.schema.validation_rules.maybe_null import MaybeNullValidationRule
+from strawberry.schema.validation_rules.one_of import OneOfInputValidationRule
+
+_NEWLINE: Final = re.compile(r"\r\n|[\n\r]")  # graphql-core's line break (`graphql.language.location`)
 
 _Unit = tuple[SelectionSetNode, frozenset[str]]
 """A selection set merged at a place, with the fragments expanded on the way to it."""
@@ -66,7 +81,11 @@ def shape_error(document: DocumentNode, *, max_selections: int, max_overlaps: in
         for definition in document.definitions
         if isinstance(definition, OperationDefinitionNode)
     ]
-    places += [[(definition.selection_set, frozenset((name,)))] for name, definition in fragments.items()]
+    places += [  # every definition, a name defined twice included: validation reads them all
+        [(definition.selection_set, frozenset((definition.name.value,)))]
+        for definition in document.definitions
+        if isinstance(definition, FragmentDefinitionNode)
+    ]
     selections = overlaps = 0
     while places:
         named: dict[str, int] = {}  # response name -> fields with it at this place
@@ -104,19 +123,68 @@ def shape_error(document: DocumentNode, *, max_selections: int, max_overlaps: in
     return None
 
 
-class ShapeLimiter(SchemaExtension):
-    """Caps the parser at `max_tokens` and refuses, before validation, a document over `shape_error`'s bounds:
-    `pre_execution_errors` set before Strawberry validates means it does not (`strawberry.schema.schema.
-    _run_validation`), and the error is answered as any refused document, with code `bad_request`."""
+def validate_document(
+    schema: GraphQLSchema,
+    document: DocumentNode,
+    rules: tuple[type[ASTValidationRule], ...],
+    *,
+    hide_suggestions: bool,
+) -> list[GraphQLError]:
+    """Strawberry's `validate_document` (its rules added to `rules`), with graphql-core's `hide_suggestions`: a
+    "Did you mean" compares each unknown name with every name of its type, up to 100 times a document."""
+    return validate(
+        schema,
+        document,
+        (*rules, MaybeNullValidationRule, OneOfInputValidationRule),
+        hide_suggestions=hide_suggestions,
+    )
 
-    def __init__(self, *, max_tokens: int, max_selections: int, max_overlaps: int) -> None:
+
+class IndexedSource(Source):
+    """A `Source` that finds an error's line by bisecting a table of line breaks, built once on first use.
+
+    graphql-core's `Source.get_location` scans the body from its start for every error it locates, and validation
+    reports up to 100 errors: a document of a few thousand tokens padded with newlines (which are not tokens) took
+    most of a second to validate. Lines and columns are graphql-core's own."""
+
+    _breaks: tuple[list[int], list[int]] | None = None
+
+    def get_location(self, position: int) -> SourceLocation:
+        if self._breaks is None:
+            matches = list(_NEWLINE.finditer(self.body))
+            self._breaks = ([match.start() for match in matches], [match.end() for match in matches])
+        starts, ends = self._breaks
+        before = bisect_left(starts, position)  # the line breaks that start before `position`
+        return SourceLocation(before + 1, position + 1 - (ends[before - 1] if before else 0))
+
+
+class ShapeLimiter(SchemaExtension):
+    """Caps the parser at `max_tokens`, refuses before validation a document over `shape_error`'s bounds, and
+    validates one within them itself (`validate_document`, suggestions hidden unless `suggestions`):
+    `pre_execution_errors` set before Strawberry validates means it does not (`strawberry.schema.schema.
+    _run_validation`). A refused document is answered as any other, with code `bad_request`."""
+
+    def __init__(self, *, max_tokens: int, max_selections: int, max_overlaps: int, suggestions: bool) -> None:
         super().__init__()
         self.max_tokens = max_tokens
         self.max_selections = max_selections
         self.max_overlaps = max_overlaps
+        self.suggestions = suggestions
 
     def on_operation(self) -> Iterator[None]:
         self.execution_context.parse_options["max_tokens"] = self.max_tokens
+        yield
+
+    def on_parse(self) -> Iterator[None]:
+        """Parse into an `IndexedSource`, which Strawberry then uses (it parses only a document not yet parsed).
+        A document that does not parse is left to Strawberry, which parses it again to answer its syntax error:
+        a second pass that the token and size caps bound, and that stops where the first did."""
+        context = self.execution_context
+        if context.graphql_document is None and context.query:
+            try:
+                context.graphql_document = parse(IndexedSource(context.query), **context.parse_options)
+            except GraphQLError:
+                pass
         yield
 
     def on_validate(self) -> Iterator[None]:
@@ -126,6 +194,13 @@ class ShapeLimiter(SchemaExtension):
             error = shape_error(document, max_selections=self.max_selections, max_overlaps=self.max_overlaps)
             if error is not None:
                 context.pre_execution_errors = [GraphQLError(error, extensions={"code": "bad_request"})]
+            elif context.validation_rules:  # every extension's rules are in: they are added in `on_operation`
+                context.pre_execution_errors = validate_document(
+                    context.schema._schema,  # pyright: ignore[reportPrivateUsage]  # as Strawberry passes it
+                    document,
+                    context.validation_rules,
+                    hide_suggestions=not self.suggestions,
+                )
         yield
 
 

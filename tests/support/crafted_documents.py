@@ -1,7 +1,7 @@
 """GraphQL documents crafted to make validation (graphql-core's OverlappingFieldsCanBeMerged above all) or parsing
 cost far more than their size suggests: the 263-fragment case of 17tnw2bt6k1 and its variants. Each is over one of
-the default bounds (`GRAPHQL_MAX_TOKENS`, `GRAPHQL_MAX_SELECTIONS`, `GRAPHQL_MAX_OVERLAPS`), and the token flood is the only one over the token cap. Written tight, as an
-attacker would, so that on the WebSocket all but `LARGE` fit in the 8 KiB a subscription document may carry."""
+the default bounds (`GRAPHQL_MAX_TOKENS`, `GRAPHQL_MAX_SELECTIONS`, `GRAPHQL_MAX_OVERLAPS`), and the token flood
+is the only one over the token cap. Written tight, as an attacker would, so that on the WebSocket all but `LARGE` fit in the 8 KiB a subscription document may carry."""
 
 from string import ascii_letters
 from typing import Final
@@ -45,6 +45,10 @@ def crafted(wrap: str, on: str, leaf: str) -> dict[str, str]:
         "fields against fragments": wrap % (" ".join(_name(i) for i in range(600)) + " "
                                             + "".join(f"...{_name(1000 + j)}" for j in range(40)))
         + "".join(f"fragment {_name(1000 + j)} on {on}{{{_name(2000 + j)}}}" for j in range(40)),
+        # a name defined twice: validation reads the first definition too, though a spread finds the last
+        "a fragment defined twice": wrap % "...F" + f"fragment F on {on}{{"
+        + "".join(f"...{_name(i)}" for i in range(250)) + f"}}fragment F on {on}{{{leaf}}}"
+        + "".join(f"fragment {_name(i)} on {on}{{{leaf}}}" for i in range(250)),
         # few selections, many tokens: refused by the parser's token cap, not the walk
         "token flood": (wrap.replace("{", f"query({variables}){{", 1) if wrap.startswith("{")
                         else wrap.replace("subscription", f"subscription({variables})", 1)) % leaf,

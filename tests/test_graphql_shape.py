@@ -7,12 +7,12 @@ from typing import Any, Final
 
 import httpx
 import pytest
-from graphql import get_introspection_query, parse
+from graphql import Source, build_schema, get_introspection_query, parse, specified_rules
 from graphql.language.parser import Parser
 from pydantic import ValidationError
 
 from bast import Bast, Settings
-from bast._graphql_shape import shape_error
+from bast._graphql_shape import IndexedSource, shape_error, validate_document
 from tests.support.crafted_documents import crafted
 from tests.support.validations import Validations
 
@@ -271,19 +271,79 @@ async def test_a_subscription_over_http_is_parsed_once(http: httpx.AsyncClient, 
     assert parses == [len("subscription { x }"), len(query)]
 
 
+@pytest.mark.parametrize(
+    ("body", "message"),
+    [
+        ({}, "No GraphQL query found in the request"),
+        ({"query": "{ __typename }", "operationName": "Nope"}, 'Unknown operation named "Nope".'),
+        ({"query": 5}, "The GraphQL operation's `query` must be a string or null, if provided."),
+    ],
+)
+async def test_a_request_without_a_document_to_run_is_answered_400(
+    http: httpx.AsyncClient, body: dict[str, Any], message: str
+) -> None:
+    """As Strawberry answers them: `execute_single` keeps its error mapping."""
+    response = await http.post("/graphql", json=body)
+    assert response.status_code == 400
+    assert response.json()["error"] == {"code": "bad_request", "message": message, "details": None}
+
+
+async def test_a_query_over_get_is_not_served(http: httpx.AsyncClient) -> None:
+    response = await http.get("/graphql", params={"query": "{ __typename }"})
+    assert response.status_code == 405
+
+
 async def test_documents_at_the_bounds_are_validated_quickly(http: httpx.AsyncClient, validations: Validations) -> None:
     wide = "{ " + " ".join(f"x{i}: __typename" for i in range(999)) + " }"  # 999 selections, 2999 tokens
     repeated = "{ " + " ".join("x: __typename" for _ in range(63)) + " }"  # 1953 pairs
     merged = "{ " + " ".join("x: __schema { t: types { n: name } }" for _ in range(37)) + " }"  # 3 x 666 pairs
     literals = '{ quote(symbol: "TEA", quantity: [' + ",".join("1" for _ in range(1490)) + "]) }"  # 2995 tokens
-    for query in (wide, repeated, merged, literals):
+    # Up to 100 errors, each located in the document: newlines are not tokens, and unused fragments are cheap ones.
+    padded = "{ " + "\n" * 60000 + " ".join(f"n{i}" for i in range(110)) + " }"
+    unused = " ".join(f"fragment F{i} on Query {{ a }}" for i in range(330)) + " { __typename }"
+    expected = ("root fields", "Int cannot", "Cannot query field", "error limit reached")
+    for query in (wide, repeated, merged, literals, padded, unused):
         assert shape_error(parse(query, max_tokens=3000), max_selections=1000, max_overlaps=2000) is None
         validations.seconds.clear()
         for _ in range(3):  # the best of three: a busy machine slows one run, not the cost
             body = await post(http, query)
-            assert all("root fields" in e["message"] or "Int cannot" in e["message"] for e in body.get("errors", []))
+            assert all(any(text in e["message"] for text in expected) for e in body.get("errors", []))
         assert len(validations.seconds) == 3
         assert min(validations.seconds) < 0.05, validations.seconds
+
+
+async def test_an_error_is_located_as_graphql_core_locates_it(http: httpx.AsyncClient) -> None:
+    body = "{ a }\r\n\r{\n b \r\n}\n\n  c #\r"
+    indexed, plain = IndexedSource(body), Source(body)
+    assert [indexed.get_location(at) for at in range(len(body) + 1)] == [
+        plain.get_location(at) for at in range(len(body) + 1)
+    ]
+    answer = await post(http, "{\n\r\n  __typename\r  nope }")
+    assert answer["errors"][0]["locations"] == [{"line": 4, "column": 3}]
+
+
+@pytest.mark.parametrize("debug", [False, True])
+async def test_suggestions_are_given_only_with_debug_on(fresh_process: None, debug: bool) -> None:
+    """A "Did you mean" compares the unknown name with every name of its type, up to 100 times a document."""
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=bare(debug=debug)), base_url="http://t") as http:
+        (error,) = (await post(http, "{ quot }"))["errors"]
+    assert error["message"].startswith("Cannot query field 'quot' on type 'Query'.")
+    assert ("Did you mean 'quote'?" in error["message"]) is debug
+
+
+def test_many_near_misses_on_a_wide_type_are_validated_quickly() -> None:
+    schema = build_schema("type Query { " + " ".join(f"field_number_{i}: Int" for i in range(100)) + " }")
+    document = parse("{ " + " ".join(f"fieldnumbe{i}" for i in range(999)) + " }")  # near every field
+    seconds = cpu_seconds(lambda: validate_document(schema, document, tuple(specified_rules), hide_suggestions=True))
+    assert seconds < 0.05, seconds
+
+
+async def test_a_lone_surrogate_is_a_syntax_error(http: httpx.AsyncClient) -> None:
+    response = await http.post(
+        "/graphql", content=b'{"query": "{ __typename } \\ud800"}', headers={"content-type": "application/json"}
+    )
+    assert response.status_code == 200, response.text
+    assert refused(response.json()).startswith("Syntax Error")
 
 
 async def test_ordinary_documents_are_served(http: httpx.AsyncClient, validations: Validations) -> None:

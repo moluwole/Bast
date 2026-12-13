@@ -26,9 +26,13 @@ A GraphQL document is now refused with `bad_request`, before it is validated, wh
 expanded (1000; each fragment counts where it is defined and again wherever it is spread), or more than
 `GRAPHQL_MAX_OVERLAPS` pairs of overlapping selections (2000: fields with one response name, fragment spreads,
 or a field and a spread, at one place). An HTTP request's document larger than `GRAPHQL_MAX_DOCUMENT_BYTES`
-(64 KiB, the `query` string; variables are not counted) is refused the same way before it is parsed. GraphiQL's introspection query and ordinary queries are far below them. **If a client of yours
-sends very large generated documents** (one document batching hundreds of aliased fields, say), raise the setting
-its error describes. Each limit is explained with the [GraphQL door's limits](docs/architecture/doors.md#limits).
+(64 KiB, the `query` string; variables are not counted) is refused the same way before it is parsed.
+GraphiQL's introspection query and ordinary queries are far below them. **If a client of yours sends very large
+generated documents** (one document batching hundreds of aliased fields, say), raise the setting its error
+describes. Each limit is explained with the [GraphQL door's limits](docs/architecture/doors.md#limits).
+
+**With `DEBUG` off, a GraphQL error for an unknown name no longer ends in "Did you mean ...?".** A test that
+matches the whole message needs the suggestion dropped, or `DEBUG` on.
 
 ### Database and SMTP errors are no longer chained to the error raised in their place
 

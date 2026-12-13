@@ -174,7 +174,11 @@ fragment spreads of one field each before its pairs pass the default.
 GraphiQL's introspection query uses under 600 of the 1000 selections. Parsing is still linear in the document's
 size, and one comment or string is one token however long, so `GRAPHQL_MAX_DOCUMENT_BYTES` bounds what is parsed:
 64 KiB of comment, string or whitespace parses in under 5 ms. A subscription sent over HTTP is refused after one
-parse, before validation.
+parse, before validation. Validation reports at most 100 errors, and each is located in the document by bisecting
+a table of its line breaks rather than by scanning it from the start, so a document padded with newlines (which
+are not tokens) costs no more than one without them. Its "Did you mean" suggestions, which compare an unknown name
+with every name of its type, are only computed with `DEBUG` on. A fragment name defined twice is an error, but
+validation reads both definitions, so both are counted.
 
 The limits bound the shape of a query. They are not a cost model: a query within them can still ask
 for 2000 relation loads. `GRAPHQL_MAX_RELATION_LOADS` counts relation fields resolved, not queries run,

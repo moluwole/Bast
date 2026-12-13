@@ -136,7 +136,8 @@ over a normal HTTP 200:
 {"data":null,"errors":[{"message":"Cannot query field 'due_date' on type 'Note'. Did you mean 'dueDate'?","locations":[{"line":1,"column":22}],"extensions":{"code":"bad_request"}}]}
 ```
 
-Write `dueDate`. The same goes for input fields in a mutation. REST keeps the Python names
+The "Did you mean" part is there with `DEBUG` on; with it off the message stops after the type. Write `dueDate`.
+The same goes for input fields in a mutation. REST keeps the Python names
 (`due_date`). `bad_request` is also what you get for a query past the limits: depth 10, 20 root
 fields (fixed) and 2000 relation fields resolved (`GRAPHQL_MAX_RELATION_LOADS`).
 

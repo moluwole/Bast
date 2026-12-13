@@ -148,7 +148,7 @@ and `SPACES_PATH_STYLE` are not in it). The tables below explain them all.
 |---|---|---|
 | `APP_NAME` | `Bast` | The app's name. Bast itself does not use it yet; your code can read it |
 | `APP_KEY` | none | Signs access tokens, signed links and job envelopes. At least 32 bytes. See [`APP_KEY`](#app_key) |
-| `DEBUG` | `false` | Local development: turns on the GraphiQL playground (see `GRAPHQL_IDE`). `panther new` sets it to `true` in the project's `.env`, not in `.env.example`; keep it off in production. Error details are never sent to clients either way |
+| `DEBUG` | `false` | Local development: turns on the GraphiQL playground (see `GRAPHQL_IDE`) and GraphQL's "Did you mean" suggestions for unknown names. `panther new` sets it to `true` in the project's `.env`, not in `.env.example`; keep it off in production. Error details are never sent to clients either way |
 
 ### Database
 

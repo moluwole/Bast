@@ -66,6 +66,19 @@ async def test_documents_at_the_bounds_are_validated_quickly(served: AppFactory,
             await pong(ws)
 
 
+async def test_a_document_of_many_errors_is_validated_quickly(served: AppFactory, validations: Validations) -> None:
+    """Up to 100 errors, each located in the document: newlines are not tokens, so an 8 KiB document has 6500 lines."""
+    padded = "subscription { noteCreated { " + "\n" * 6500 + " ".join(f"n{i}" for i in range(110)) + " } }"
+    async with served() as client, acked(client) as ws:
+        for id in ("a", "b", "c"):  # the best of three
+            await subscribe(ws, id, padded)
+            answer = await ws.receive_json()
+            assert answer["type"] == "error" and "Cannot query field" in answer["payload"][0]["message"]
+            assert answer["payload"][0]["locations"][0]["line"] == 6501
+    assert len(validations.seconds) == 3
+    assert min(validations.seconds) < 0.05, validations.seconds
+
+
 @pytest.mark.parametrize("over", [True, False])
 @pytest.mark.parametrize(("setting", "count"), [("graphql_max_tokens", 15), ("graphql_max_selections", 4),
                                                 ("graphql_max_overlaps", 3)])
@@ -87,6 +100,7 @@ async def test_a_refused_shape_still_spends_its_subscribe(served: AppFactory) ->
         for index in range(40):  # twice the burst, sent before any answer is read
             await subscribe(ws, f"s{index}", over)
         codes = [(await ws.receive_json())["payload"][0]["extensions"]["code"] for _ in range(40)]
-    # Were refused documents free, all 40 would be bad_request; the pace answers the ones past the burst.
+    # Were refused documents free, all 40 would be bad_request; the pace answers the ones past the burst. (Not in
+    # order: the pace answers at once, a shape refusal from the subscription's own task.)
     assert set(codes) == {"bad_request", "rate_limited"}
-    assert codes[:20] == ["bad_request"] * 20
+    assert codes.count("bad_request") >= 20

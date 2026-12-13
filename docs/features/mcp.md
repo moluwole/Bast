@@ -125,8 +125,8 @@ How the door answers:
 Some clients cannot be given a header to send; they sign a person in with OAuth. Turn on the `oauth` feature
 (`features = [..., "mcp", "oauth"]`, `pip install "Bast[oauth]"`, and the settings `APP_URL`, the public https
 URL of the app, and `OAUTH_CONSENT_URL`, the page of your own front end where a person approves a client) and
-the app becomes its own authorization server for `/mcp`. Bast serves no HTML and sets no cookie: your front
-end renders the consent page, which shows the client's name, the host it redirects to and the organization
+the app becomes its own authorization server for `/mcp`. The feature serves no page and sets no cookie: your
+front end renders the consent page, which shows the client's name, the host it redirects to and the organization
 (with a warning for `localhost`), and calls Bast's consent actions to approve or deny. The client then acts as
 the person who approved it, with their rights, until they disconnect it. A person should approve only a
 sign-in they started themselves.

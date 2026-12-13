@@ -10,10 +10,10 @@ front end's, in whatever stack you use. Bast gives that front end ordinary actio
 request, approve, deny, list, disconnect) and redirects the browser to it. This page says what the page must
 do and shows a minimal one in plain HTML and `fetch`.
 
-A consent page built with the [`views`](views.md) feature is not supported yet: the consent actions need
-the person's Bast access token, which a page's cookie sign-in does not give, and a page cannot redirect to
-the client's `redirect_to`, which is on another site. Serve the consent page from a front end that signs in
-with Bast's access token.
+A consent page built with the [`views`](views.md) feature is not supported yet: a page cannot redirect the
+browser to the client's `redirect_to`, which is on another site, and pages send `Referrer-Policy: same-origin`
+where the consent page needs `no-referrer`. Serve the consent page from a front end that signs in with Bast's
+access token.
 
 A connection has the person's full rights, with no read-only mode and no per-tool permissions, exactly like a
 [personal MCP token](mcp-tokens.md). [AI safety](../ai-safety.md) applies to it as it does to any credential.

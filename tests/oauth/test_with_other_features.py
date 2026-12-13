@@ -155,7 +155,10 @@ async def test_the_cross_site_guard_on_the_consent_actions(app: Bast) -> None:
 async def test_an_oauth_token_is_refused_at_realtime(app: Bast) -> None:
     world = await make_world()
     async with running(app), httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url=APP_URL) as client:
-        tokens, _ = await _connect(client, world)
+        tokens, ada = await _connect(client, world)
+        async with connect_realtime(app, REALTIME, headers={"Origin": APP_URL}) as socket:  # the door itself works
+            jwt = ada["Authorization"].removeprefix("Bearer ")
+            assert (await socket.auth(token=jwt, organization=world.org_a))["type"] == "ready"
         for token in (tokens["access_token"], tokens["refresh_token"]):
             async with connect_realtime(app, REALTIME, headers={"Origin": APP_URL}) as socket:
                 answer = await socket.auth(token=token)

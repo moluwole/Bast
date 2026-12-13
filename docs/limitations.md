@@ -205,7 +205,7 @@ re-check. Beyond those:
   availability, override `login` with `by=("input:email", "ip")` and keep `fail="closed"` (see
   [the built-in auth limits](features/rate-limiting.md#the-built-in-auth-limits)). Counting only failed
   attempts is planned.
-- No cookies or sessions, no federated login (Google, GitHub, SAML), no multi-factor
+- No cookies or sessions on the API (the [cookie sign-in](features/sign-in.md) is for pages only), no federated login (Google, GitHub, SAML), no multi-factor
   authentication. See [Not in Bast yet](project/not-yet.md). A cross-site guard, on by default, refuses
   state-changing requests a browser marks as sent from another origin, a sibling subdomain included
   ([CSRF](how-to/csrf.md)). It covers `/api`, every path under `/api/` (a feature module's route there

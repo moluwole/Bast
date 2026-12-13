@@ -403,6 +403,38 @@ async def test_soak_stats_answer_the_broker_and_the_queues(
 
 # --- the real soak, briefly -------------------------------------------------------------------------------------
 
+def _starved(kind: str) -> bool:
+    """A client error a starved machine causes: a step's timeout, or the server's `connection_init` timeout."""
+    return kind.endswith(": TimeoutError") or " received 4408 " in kind
+
+
+def test_the_summary_names_each_client_error_kind() -> None:
+    run = _clean_run()
+    run.update(client_errors=2, client_error_kinds={"add: TimeoutError": 2})
+    run["verdict"] = soak_monitor.verdict(run)
+    run["meta"] = {"date": "2026-12-13T00:00:00+00:00", "commit": "abc", "machine": "test",
+                   "server": "local Granian", "args": {"callers": 10}}
+    assert "2, add: TimeoutError ×2; no" in soak_monitor.summary_markdown(run)
+
+
+def test_only_timeouts_count_as_starvation() -> None:
+    assert _starved("add: TimeoutError")
+    assert _starved("add: ConnectionClosedError received 4408 sent 4408")
+    assert not _starved("add: RuntimeError")
+    assert not _starved("resubscribe: ConnectionClosedError received 1011 sent none")
+    assert not _starved("add: OSError")
+
+
+def test_a_client_error_is_named_by_its_class_and_close_codes() -> None:
+    from websockets.exceptions import ConnectionClosedError
+    from websockets.frames import Close
+
+    assert soak_monitor._client_error_kind(TimeoutError()) == "TimeoutError"  # pyright: ignore[reportPrivateUsage]
+    assert soak_monitor._client_error_kind(OSError("reset")) == "OSError"  # pyright: ignore[reportPrivateUsage]
+    closed = ConnectionClosedError(Close(1011, "boom"), None)
+    assert soak_monitor._client_error_kind(closed) == "ConnectionClosedError received 1011 sent none"  # pyright: ignore[reportPrivateUsage]
+
+
 async def test_a_short_soak_samples_every_metric_and_passes_its_checks() -> None:
     async with asyncio.timeout(120):
         async with soak_monitor.server(callers=2) as server:
@@ -420,8 +452,14 @@ async def test_a_short_soak_samples_every_metric_and_passes_its_checks() -> None
     assert run["p99_last_ms"] is not None and run["p99_last_ms"] > 0
     assert run["opened"] > 6 and run["resubscribed"] > 0 and run["aborted"] > 0
     assert run["errors"] == 0 and run["unexpected_closes"] == 0 and run["publish_errors"] == 0
-    assert run["client_errors"] == 0 and run["crash"] is None
-    assert run["server_closes"] == {}
+    assert run["crash"] is None
+    # A starved runner (CI at twice its usual time) can time a socket out: the client's own timeout, or the
+    # server's 5 s `connection_init` timeout (4408). Those are the load, not a bug, and two at most are allowed;
+    # any other kind of client error fails, and is named.
+    kinds = run["client_error_kinds"]
+    assert sum(kinds.values()) == run["client_errors"]
+    assert run["client_errors"] <= 2 and all(_starved(kind) for kind in kinds), kinds
+    assert set(run["server_closes"]) <= {"4408"} and sum(run["server_closes"].values()) <= run["client_errors"]
     assert run["log_problems"] == []
     assert {key: run["after"][key] for key in ("connections", "streams", "hub_keys")} == {
         "connections": 0, "streams": 0, "hub_keys": 0

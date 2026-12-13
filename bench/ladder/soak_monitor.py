@@ -387,6 +387,18 @@ def _closes(now: dict[str, int], before: dict[str, int]) -> dict[str, int]:
     return {code: count - before.get(code, 0) for code, count in now.items() if count - before.get(code, 0)}
 
 
+def _client_error_kind(exc: BaseException) -> str:
+    """A client error's kind: its class, and for a closed socket the close code each side sent (`none` for a
+    connection that dropped without a close frame)."""
+    from websockets.exceptions import ConnectionClosed
+
+    if isinstance(exc, ConnectionClosed):
+        received = exc.rcvd.code if exc.rcvd is not None else "none"
+        sent = exc.sent.code if exc.sent is not None else "none"
+        return f"{type(exc).__name__} received {received} sent {sent}"
+    return type(exc).__name__
+
+
 async def soak(
     target: SoakServer, *, seconds: float, warmup: float = 300.0, span: float = 600.0, base: int = 100,
     churn: int = 5, rate: float = 20.0, sample_every: float = 10.0, progress: TextIO | None = None,
@@ -405,6 +417,7 @@ async def soak(
     url, tokens = target.url, target.tokens
     document = query("created")
     counts = Counter[str]()
+    error_kinds = Counter[str]()  # client errors by step and kind
     live: dict[int, tuple[Any, asyncio.Task[None]]] = {}
     serial = itertools.count()
     ticks = itertools.count()
@@ -504,12 +517,14 @@ async def soak(
                 at += 1 / rate
                 await asyncio.sleep(max(at - time.monotonic(), 0))
 
-        async def attempt(step: Any) -> None:
-            """One step of the churn; a socket that cannot be opened or written is counted, and the soak goes on."""
+        async def attempt(name: str, step: Any) -> None:
+            """One step of the churn; a socket that cannot be opened or written is counted, by step and kind (see
+            `_client_error_kind`), and the soak goes on."""
             try:
                 await step
-            except client_failures:
+            except client_failures as exc:
                 counts["client_errors"] += 1
+                error_kinds[f"{name}: {_client_error_kind(exc)}"] += 1
 
         async def churner() -> None:
             at = time.monotonic()
@@ -518,13 +533,13 @@ async def soak(
                 await asyncio.sleep(max(at - time.monotonic(), 0))
                 chosen = chooser.sample(sorted(live), min(2 * churn, len(live)))
                 for turn, index in enumerate(chosen[:churn]):
-                    await attempt(remove(index, abrupt=turn % 2 == 0))
+                    await attempt("remove", remove(index, abrupt=turn % 2 == 0))
                 for _ in range(churn):
-                    await attempt(add())
-                await attempt(die_subscribing())
+                    await attempt("add", add())
+                await attempt("die_subscribing", die_subscribing())
                 for index in chosen[churn:]:
                     if index in live:
-                        await attempt(resubscribe(index))
+                        await attempt("resubscribe", resubscribe(index))
 
         async def sample() -> None:
             usage = _usage(target.pid)
@@ -605,7 +620,7 @@ async def soak(
                      "replaced_per_s": round(churned / elapsed, 2),
                      "resubscribed_per_s": round(counts["resubscribed"] / elapsed, 2)},
         "opened": counts["opened"], "closed": churned, "aborted": counts["aborted"],
-        "client_errors": counts["client_errors"], "crash": crash,
+        "client_errors": counts["client_errors"], "client_error_kinds": dict(error_kinds), "crash": crash,
         "resubscribed": counts["resubscribed"], "died_subscribing": counts["died_subscribing"],
         "published": counts["published"], "busy_503": counts["busy_503"], "publish_errors": counts["publish_errors"],
         "received": counts["received"], "latency_count": counts["timed"], "stale": counts["stale"],
@@ -778,7 +793,10 @@ def report_tables(run: dict[str, Any]) -> list[tuple[str, str, list[str], list[l
          f"{p99['last_ms']} ms against {p99['first_ms']} ms (ratio {p99['ratio']})"],
         ["Errors, unexpected closes, failed publishes",
          f"{run['errors']}, {run['unexpected_closes']}, {run['publish_errors']}"],
-        ["Client errors; the soak ended early", f"{run.get('client_errors', 0)}; {run.get('crash') or 'no'}"],
+        ["Client errors (by step and kind); the soak ended early",
+         f"{run.get('client_errors', 0)}"
+         + "".join(f", {kind} ×{n}" for kind, n in sorted(run.get("client_error_kinds", {}).items()))
+         + f"; {run.get('crash') or 'no'}"],
         [f"Publishes answered 503, not sent again (at most {BUSY_SHARE:.1%})",
          f"{run.get('busy_503', 0)} of {attempts}"],
         [f"Publishes achieved (at least {RATE_SHARE:.0%} of {run.get('publish_rate')}/s)",

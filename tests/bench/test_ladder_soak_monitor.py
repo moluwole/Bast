@@ -242,6 +242,17 @@ def test_a_latency_failure_under_a_rising_load_is_inconclusive() -> None:
     assert verdict["outcome"] == "inconclusive" and verdict["passed"] is False
 
 
+def test_a_load_the_server_itself_raised_excuses_nothing() -> None:
+    run = _clean_run()
+    _latency_failure(run)
+    for sample in run["samples"]:
+        sample["load_1m"] = 2.0 + max(0.0, sample["t"] - 2100) / 1800 * 4
+        late = max(0.0, sample["t"] - 3300)  # the server burns twice the CPU in the last window
+        sample["cpu_s"] = sample["t"] * 0.4 + late * 0.4
+    verdict = soak_monitor.verdict(run)
+    assert verdict["load_rose"] is False and verdict["outcome"] == "fail"
+
+
 def test_a_latency_failure_under_a_steady_load_fails() -> None:
     run = _clean_run()
     _latency_failure(run)

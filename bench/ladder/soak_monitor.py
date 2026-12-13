@@ -46,8 +46,9 @@ The verdict (`verdict`), the ticket's pass criteria:
   between its unsubscribe and subscribe misses a tick, so it is a little under 1).
 
 `outcome` is `pass` with no failure; `inconclusive` when every failure is a latency one (a latency series, or
-the p99 criterion) and the machine's load average rose over the same window (more than `P99_GROWTH`): the client
-and the server share the machine, so a latency rise then says nothing of the server; `fail` otherwise. The
+the p99 criterion) and the machine's load average rose over the same window (more than `P99_GROWTH`) while the
+server's own CPU did not (`server_cores`, last p99 window against the first, within `P99_GROWTH`): the client and
+the server share the machine, so a latency rise then says nothing of the server; `fail` otherwise. The
 thresholds were fixed before the one-hour run's results were read.
 
 The summary (`DIR/summary.md`, with one SVG chart a metric beside it) and a page with the same charts
@@ -290,6 +291,10 @@ def verdict(run: dict[str, Any]) -> dict[str, Any]:
     load_rose = rising(load, floor=0.5, share=P99_GROWTH - 1) is not None
     first_load, last_load = extra["first"]["load_1m_mean"], extra["last"]["load_1m_mean"]
     load_rose = load_rose or (first_load is not None and last_load is not None and last_load > first_load * P99_GROWTH)
+    # the load average counts the server too: a rise the server's own CPU accounts for excuses nothing
+    first_cores, last_cores = extra["first"]["server_cores"], extra["last"]["server_cores"]
+    server_rose = first_cores is None or last_cores is None or last_cores > first_cores * P99_GROWTH
+    load_rose = load_rose and not server_rose
     outcome = ("pass" if not failures
                else "inconclusive" if latency_failures == len(failures) and load_rose else "fail")
     return {"passed": outcome == "pass", "outcome": outcome, "failures": failures, "series": series,

@@ -273,6 +273,21 @@ async def test_unread_counts_the_bytes_waiting_in_the_kernel_for_a_socket() -> N
         right.close()
 
 
+async def test_the_unread_sampler_outlives_its_sockets_closing() -> None:
+    left, right = socket.socketpair()
+    connection = type("Connection", (), {"transport": type("Transport", (), {
+        "get_extra_info": staticmethod(lambda name: left)})()})()
+    sampler = subscriptions.UnreadSampler([connection])
+    sampler.start()
+    right.sendall(b"x" * 500)
+    await asyncio.sleep(0.2)
+    left.close()  # as the server closing it would leave it
+    right.close()
+    await asyncio.sleep(0.1)
+    assert sampler.stop() == 500
+    assert sampler.buffer() > 0  # read when sampling started
+
+
 def test_split_deals_the_sockets_round_robin() -> None:
     assert subscriptions.split(7, 3) == [[0, 3, 6], [1, 4], [2, 5]]
     assert subscriptions.split(2, 2) == [[0], [1]]

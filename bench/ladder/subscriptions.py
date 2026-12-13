@@ -752,18 +752,23 @@ class UnreadSampler:
     def __init__(self, sockets: list[Any]) -> None:
         self.sockets = [ws.transport.get_extra_info("socket") for ws in sockets]
         self.worst = 0
+        self.receive_buffer = 0
+        """The first open socket's SO_RCVBUF when sampling started (0 with none)."""
         self.task: asyncio.Task[None] | None = None
 
     def buffer(self) -> int:
-        """The first socket's SO_RCVBUF (0 with none)."""
-        for sock in self.sockets:
-            if sock is not None:
-                return int(sock.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF))
-        return 0
+        """`receive_buffer`, read when sampling started: by `stop` the server may have closed the sockets."""
+        return self.receive_buffer
 
     def start(self) -> None:
         self.stop()
         self.worst = 0
+        self.receive_buffer = 0
+        for sock in self.sockets:
+            if sock is not None:
+                with contextlib.suppress(OSError):
+                    self.receive_buffer = int(sock.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF))
+                    break
 
         async def sample() -> None:
             while True:

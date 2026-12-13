@@ -638,13 +638,15 @@ CHARTS: Final = (
     Chart("queues", "Delivery-queue depth", "messages", ("queue_depth", "pending_max")),
     Chart("latency", "Delivery latency", "ms", ("latency_p50_ms", "latency_p99_ms")),
     Chart("tasks", "Server tasks and file descriptors", "count", ("tasks", "fds")),
+    Chart("load", "Machine load average", "1-minute load, 10 CPUs", ("load_1m",)),
+    Chart("cpu", "Server CPU", "cores busy", ("server_cores",)),
 )
 """One chart a metric; at most two series a chart (each with its own colour, in a fixed order)."""
 LABELS: Final = {
     "rss_mib": "RSS", "connections": "connections", "streams": "subscriptions", "ready": "past their check",
     "hub_members": "connection-key entries", "hub_keys": "channels", "queue_depth": "all queues (sum)",
     "pending_max": "fullest subscription", "latency_p50_ms": "p50", "latency_p99_ms": "p99", "tasks": "tasks",
-    "fds": "file descriptors",
+    "fds": "file descriptors", "load_1m": "load", "server_cores": "server",
 }
 _W, _H, _L, _R, _T, _B = 720, 230, 56, 132, 16, 34
 
@@ -975,8 +977,19 @@ Hover over a chart to see each sample's values.</p>
 """
 
 
+def with_cores(samples: list[dict[str, Any]]) -> None:
+    """Set each sample's `server_cores`: the server's CPU seconds since the sample before, a second (None for the
+    first, or without `cpu_s`)."""
+    if samples:
+        samples[0]["server_cores"] = None
+    for before, now in itertools.pairwise(samples):
+        ok = before.get("cpu_s") is not None and now.get("cpu_s") is not None and now["t"] > before["t"]
+        now["server_cores"] = round((now["cpu_s"] - before["cpu_s"]) / (now["t"] - before["t"]), 3) if ok else None
+
+
 def write_outputs(run: dict[str, Any], directory: Path) -> None:
     """`results.json`, `summary.md`, `charts/*.svg` and `report.html` of `run` in `directory`."""
+    with_cores(run["samples"])
     run["verdict"] = verdict(run)
     directory.mkdir(parents=True, exist_ok=True)
     (directory / "results.json").write_text(json.dumps(run, indent=1) + "\n")

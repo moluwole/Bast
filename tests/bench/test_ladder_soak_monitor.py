@@ -796,4 +796,11 @@ def test_render_names_the_measurement_commit(
     page = (tmp_path / "report.html").read_text()
     assert f"<code>{named}</code>" in page
     assert soak_monitor._commit()  # pyright: ignore[reportPrivateUsage]
-    assert (tmp_path / "summary.md").exists() and len(list((tmp_path / "charts").glob("*.svg"))) == 7
+    assert (tmp_path / "summary.md").exists() and len(list((tmp_path / "charts").glob("*.svg"))) == len(soak_monitor.CHARTS)
+
+
+def test_server_cores_are_the_cpu_a_second_between_samples() -> None:
+    samples: list[dict[str, Any]] = [{"t": 0.0, "cpu_s": 1.0}, {"t": 10.0, "cpu_s": 5.0}, {"t": 20.0, "cpu_s": None},
+                                     {"t": 30.0, "cpu_s": 9.0}]
+    soak_monitor.with_cores(samples)
+    assert [s["server_cores"] for s in samples] == [None, 0.4, None, None]

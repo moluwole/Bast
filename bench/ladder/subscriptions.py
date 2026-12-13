@@ -671,6 +671,22 @@ def split(count: int, parts: int) -> list[list[int]]:
     return [list(range(part, count, parts)) for part in range(parts)]
 
 
+BURST_CLIENT_PROCESSES: Final = 4
+"""Client processes a burst or an open loop reads with unless `--client-processes` says: at 200 subscribers and 16
+in flight one process (and often two) fell behind the server and was closed 1013, four never were
+(17tnw2bt8fm, `bench/RESULTS.md`)."""
+
+
+def client_processes_for(asked: int | None, *, open_loop: bool, burst: int | None, subscribers: int) -> int:
+    """The fan-out's client processes: `asked`, or `BURST_CLIENT_PROCESSES` (at most one a subscriber) for a
+    burst or an open loop, whose rate one process cannot read, else 1."""
+    if asked is not None:
+        return asked
+    if open_loop or burst is not None:
+        return max(1, min(BURST_CLIENT_PROCESSES, subscribers))
+    return 1
+
+
 def clock_agrees(before: float, theirs: float, after: float) -> bool:
     """Whether a client process's `time.perf_counter`, read while the parent waited between `before` and
     `after`, is the parent's clock: latency across processes is measured on it."""
@@ -691,6 +707,7 @@ class LoopLag:
         self.task: asyncio.Task[None] | None = None
 
     def start(self) -> None:
+        self.stop()
         self.worst = 0.0
 
         async def tick() -> None:
@@ -722,15 +739,20 @@ class _Worker:
         self.index = index
         self.process = process
         self.count = count
-        self.closed = 0
-        """Sockets of this process the server closed, as its last answer to `stop` said."""
+        self.closed: int | None = 0
+        """Sockets of this process the server closed, as its answer to `stop` said; None when it could not say
+        (it failed, exited or stopped answering)."""
+        self.broken = False
+        """A question went unanswered (failed, cancelled, timed out): its answer may still come, so the process is
+        asked nothing more, only ended."""
 
     @classmethod
     async def spawn(cls, index: int, count: int) -> "_Worker":
         process = await asyncio.create_subprocess_exec(
             sys.executable, "-c", "from bench.ladder.subscriptions import client_worker; client_worker()",
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, cwd=ROOT,
-            env={**os.environ, "PYTHONPATH": str(ROOT)}, limit=WORKER_REPLY_LIMIT,
+            env={**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, (str(ROOT), os.environ.get("PYTHONPATH"))))},
+            limit=WORKER_REPLY_LIMIT,
         )
         return cls(index, process, count)
 
@@ -738,13 +760,21 @@ class _Worker:
         """Send `command` and answer the process's reply; RuntimeError when it failed, exited or timed out."""
         stdin, stdout = self.process.stdin, self.process.stdout
         assert stdin is not None and stdout is not None
+        if self.broken:
+            raise RuntimeError(f"client process {self.index} left an earlier question unanswered")
+        self.broken = True  # until its answer is read
         try:
             stdin.write((json.dumps({"cmd": command, **fields}) + "\n").encode())
             await stdin.drain()
             line = await asyncio.wait_for(stdout.readline(), timeout)
         except (OSError, TimeoutError) as exc:
-            raise RuntimeError(f"client process {self.index} did not answer {command!r}: {exc!r}") from exc
-        if not line:
+            if self.process.returncode is not None:  # its stdin closed under the write
+                line = b""
+            else:
+                raise RuntimeError(f"client process {self.index} did not answer {command!r}: {exc!r}") from exc
+        if line:
+            self.broken = False
+        else:
             await self.process.wait()
             raise RuntimeError(f"client process {self.index} exited ({self.process.returncode}) on {command!r}; "
                                "its output is above")
@@ -753,18 +783,34 @@ class _Worker:
             raise RuntimeError(f"client process {self.index} failed on {command!r}: {reply['error']}")
         return reply
 
-    async def end(self) -> None:
-        """Stop the process: its sockets closed (`stop`), or killed when it does not answer."""
-        if self.process.returncode is None:
+    async def end(self, *, stop_timeout: float = 60.0, exit_timeout: float = 10.0) -> None:
+        """Stop the process: its sockets closed and their closes counted (`stop`), then its exit awaited; killed
+        when it does not answer or exit in time. `closed` is None when it could not say."""
+        self.closed = None
+        if self.process.returncode is None and not self.broken:
             with contextlib.suppress(RuntimeError):
-                self.closed = int((await self.ask("stop", timeout=30))["closed"])
+                self.closed = int((await self.ask("stop", timeout=stop_timeout))["closed"])
+        if self.process.returncode is None:
             if self.process.stdin is not None:
                 self.process.stdin.close()
             try:
-                await asyncio.wait_for(self.process.wait(), 10)
+                await asyncio.wait_for(self.process.wait(), exit_timeout)
             except TimeoutError:
                 self.process.kill()
                 await self.process.wait()
+
+
+async def _ask_all(asks: list[Any]) -> list[dict[str, Any]]:
+    """Await every client process's answer (`asks`: `_Worker.ask` coroutines); on the first failure the others
+    are cancelled (their processes are then only ended) before it is raised."""
+    tasks = [asyncio.ensure_future(ask) for ask in asks]
+    try:
+        return list(await asyncio.gather(*tasks))
+    except BaseException:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
 
 
 async def _open_workers(
@@ -773,8 +819,10 @@ async def _open_workers(
     """`processes` client processes holding `subscribers` sockets between them (socket i signs in as it would in
     one process: `tokens[i % len(tokens)]`), each past its clock check, and the seconds the sockets took to open."""
     shares = split(subscribers, processes)
-    workers = [await _Worker.spawn(index, len(share)) for index, share in enumerate(shares)]
+    workers: list[_Worker] = []
     try:
+        for index, share in enumerate(shares):
+            workers.append(await _Worker.spawn(index, len(share)))
         for worker in workers:
             before = time.perf_counter()
             theirs = (await worker.ask("clock"))["clock"]
@@ -783,11 +831,12 @@ async def _open_workers(
                 raise RuntimeError(f"client process {worker.index}'s perf_counter ({theirs}) is not this process's "
                                    f"({before} .. {after}): latency across processes cannot be measured here")
         started = time.perf_counter()
-        await asyncio.gather(*(
+        await _ask_all([
             worker.ask("open", url=url, count=len(share), concurrency=max(1, -(-concurrency // processes)), event=event,
-                       selection=selection, tokens=[tokens[i % len(tokens)] for i in share] if tokens else [])
+                       selection=selection, tokens=[tokens[i % len(tokens)] for i in share] if tokens else [],
+                       timeout=WORKER_TIMEOUT + len(share) / 10)  # a large share takes a while to open
             for worker, share in zip(workers, shares, strict=True)
-        ))
+        ])
         return workers, time.perf_counter() - started
     except BaseException:
         await asyncio.gather(*(worker.end() for worker in workers), return_exceptions=True)
@@ -806,11 +855,13 @@ class _ProcessFanout(_GraphQLFanout):
         self.cpu: list[tuple[float, float]] = [(0.0, 0.0)] * len(workers)
         """Each process's CPU seconds (`time.process_time`) when the last round was armed and when it was
         collected."""
+        self.lost: list[int] = []
+        """Processes that could not say how many of their sockets the server closed (`stop`): the run fails."""
         self.lag: list[float] = [0.0] * len(workers)
         """Each process's longest event-loop stall in the last round, in milliseconds (`LoopLag`)."""
 
     async def _all(self, command: str, **fields: Any) -> list[dict[str, Any]]:
-        return list(await asyncio.gather(*(worker.ask(command, **fields) for worker in self.workers)))
+        return await _ask_all([worker.ask(command, **fields) for worker in self.workers])
 
     def listen(self) -> None:
         """The processes listen from the moment they open their sockets."""
@@ -848,7 +899,8 @@ class _ProcessFanout(_GraphQLFanout):
 
     async def stop(self) -> None:
         await asyncio.gather(*(worker.end() for worker in self.workers), return_exceptions=True)
-        _closed[0] += sum(worker.closed for worker in self.workers)
+        self.lost = [worker.index for worker in self.workers if worker.closed is None]
+        _closed[0] += sum(worker.closed or 0 for worker in self.workers)
 
 
 def client_worker() -> None:
@@ -898,7 +950,7 @@ async def _serve_worker() -> None:
             reply = {"complete": complete, "received": fanout.received, "alive": fanout.alive,
                      "last": {str(n): fanout.last[n] for n in fanout.round if n in fanout.last},
                      "cpu": time.process_time(), "lag_ms": lag.stop(),
-                     "failure": None if fanout.failure is None else f"a subscriber failed: {fanout.failure}"}
+                     "failure": None if fanout.failure is None else str(fanout.failure)}
             fanout.round = set()
             return reply
         raise RuntimeError(f"unknown command {kind!r}")
@@ -1073,6 +1125,9 @@ async def _graphql_phase(
         await fanout.close()
         await refused.stop()
         await asyncio.gather(*(ws.close() for ws in sockets), return_exceptions=True)
+    if isinstance(fanout, _ProcessFanout) and fanout.lost:
+        raise RuntimeError(f"client processes {fanout.lost} could not say how many of their sockets the server "
+                           "closed: the run's counts are incomplete")
     refusal = None
     if refused_tokens:
         refusal = {"groups": len(set(refused_tokens)), "sockets": len(refused_sockets), "received": refused.received}
@@ -1091,9 +1146,11 @@ async def _burst(fanout: _GraphQLFanout, publishes: int, in_flight: int, pid: in
     lag = LoopLag()
     lag.start()
     started = time.perf_counter()
-    step = await fanout.run_round(publishes, in_flight)
+    try:
+        step = await fanout.run_round(publishes, in_flight)
+    finally:
+        parent_lag = lag.stop()
     wall = max(time.perf_counter() - started, 1e-9)
-    parent_lag = lag.stop()
     parent_cpu = time.process_time() - parent_before
     server_after = _usage(pid) if pid is not None else None
     decided_after: dict[str, int] = dict((await stats(fanout.http))["closes"])
@@ -1913,6 +1970,11 @@ async def _run_once(args: argparse.Namespace, mode: str, server: Server) -> dict
 
 async def _main(args: argparse.Namespace) -> dict[str, Any]:
     mode = _mode(args)
+    if mode == "fanout":
+        args.client_processes = client_processes_for(args.client_processes, open_loop=args.open_loop,
+                                                     burst=args.burst, subscribers=args.subscribers)
+    elif args.client_processes is None:
+        args.client_processes = 1
     check_options(event=args.event, refused_groups=args.refused_groups, url=args.url, callers=args.callers,
                   open_loop=args.open_loop, slow=args.slow_consumers, client_processes=args.client_processes,
                   burst=args.burst, subscribers=args.subscribers, mode=mode)
@@ -2028,8 +2090,9 @@ def main() -> None:
     parser.add_argument("--max-in-flight", type=int, default=64)
     parser.add_argument("--burst", type=int, default=None, metavar="IN_FLIGHT",
                         help="after the closed loop, one round of --publishes at IN_FLIGHT in flight, with each side's CPU")
-    parser.add_argument("--client-processes", type=int, default=1, metavar="N",
-                        help="spread the fan-out's subscribers over N client processes (this one publishes)")
+    parser.add_argument("--client-processes", type=int, default=None, metavar="N",
+                        help="spread the fan-out's subscribers over N client processes (this one publishes); "
+                             f"default {BURST_CLIENT_PROCESSES} with --burst or --open-loop, else 1")
     parser.add_argument("--no-realtime", action="store_true", help="skip the realtime door's phase")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--busy", type=int, default=0, metavar="CYCLES", help="the per-event busy bound, CYCLES times")

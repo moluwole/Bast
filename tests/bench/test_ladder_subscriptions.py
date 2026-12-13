@@ -9,7 +9,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -78,13 +78,160 @@ async def test_a_burst_in_one_process_reports_its_cpu() -> None:
     assert burst["server_cpu_share"] is not None
 
 
-async def test_a_client_process_that_cannot_connect_fails_the_run() -> None:
+async def test_a_client_process_that_cannot_connect_fails_the_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    spawned: list[Any] = []
+    spawn = subscriptions._Worker.spawn  # pyright: ignore[reportPrivateUsage]
+
+    async def recording(index: int, count: int) -> Any:
+        worker = await spawn(index, count)
+        spawned.append(worker)
+        return worker
+
+    monkeypatch.setattr(subscriptions._Worker, "spawn", recording)  # pyright: ignore[reportPrivateUsage]
     with socket.socket() as probe:  # a port nothing listens on
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
     with pytest.raises(RuntimeError, match="client process"):
         await asyncio.wait_for(subscriptions.measure(f"ws://127.0.0.1:{port}/graphql", 2, 1, 2, realtime=False,
                                                      client_processes=2), 60)
+    assert len(spawned) == 2
+    assert all(worker.process.returncode is not None for worker in spawned)  # none left running
+
+
+class _FakeWorker:
+    """A client process's answers, canned: `replies[command]`; `closed` is what its `stop` reports."""
+
+    def __init__(self, count: int, replies: dict[str, Any], closed: int | None = 0) -> None:
+        self.index = 0
+        self.count = count
+        self.replies = replies
+        self.asked: list[tuple[str, dict[str, Any]]] = []
+        self.closed: int | None = 0
+        self._stop_closed = closed
+        self.ended = False
+
+    async def ask(self, command: str, timeout: float = 0, **fields: Any) -> dict[str, Any]:
+        self.asked.append((command, fields))
+        reply = self.replies[command]
+        return reply() if callable(reply) else reply
+
+    async def end(self, **timeouts: float) -> None:
+        self.ended = True
+        self.closed = self._stop_closed
+
+
+async def test_the_parent_merges_what_each_client_process_received() -> None:
+    first = _FakeWorker(3, {"round": {"cpu": 1.0}, "collect": {
+        "complete": True, "received": 6, "alive": 3, "last": {"0": 5.0, "1": 7.0}, "cpu": 1.5, "lag_ms": 2.0,
+        "failure": None}}, closed=0)
+    second = _FakeWorker(2, {"round": {"cpu": 4.0}, "collect": {
+        "complete": False, "received": 1, "alive": 1, "last": {"0": 6.0}, "cpu": 4.25, "lag_ms": 900.0,
+        "failure": "event failed: boom"}}, closed=1)
+    fanout = subscriptions._ProcessFanout(cast("Any", [first, second]), "http://127.0.0.1:1")  # pyright: ignore[reportPrivateUsage]
+    try:
+        assert fanout.alive == 5
+        await fanout.arm([0, 1])
+        assert first.asked[-1] == ("round", {"numbers": [0, 1]})
+        complete = await fanout.collect([0, 1])
+        assert complete is False  # one process's round was incomplete
+        assert fanout.received == 7 and fanout.alive == 4  # summed: a socket of the second one closed
+        assert fanout.last == {0: 6.0, 1: 7.0}  # the last arrival of each event, over every process
+        assert fanout.cpu == [(1.0, 1.5), (4.0, 4.25)] and fanout.lag == [2.0, 900.0]
+        with pytest.raises(RuntimeError, match="a subscriber failed: event failed: boom"):
+            fanout.raise_failure()
+        subscriptions._closed[0] = 0  # pyright: ignore[reportPrivateUsage]
+        await fanout.stop()
+        assert first.ended and second.ended
+        assert subscriptions._closed[0] == 1  # pyright: ignore[reportPrivateUsage]  # the processes' closes
+        assert fanout.lost == []
+    finally:
+        await fanout.close()
+
+
+async def test_a_client_process_that_cannot_say_its_closes_is_lost() -> None:
+    worker = _FakeWorker(2, {}, closed=None)
+    fanout = subscriptions._ProcessFanout(cast("Any", [worker]), "http://127.0.0.1:1")  # pyright: ignore[reportPrivateUsage]
+    try:
+        await fanout.stop()
+        assert fanout.lost == [0]
+    finally:
+        await fanout.close()
+
+
+async def test_each_client_process_gets_its_share_and_the_tokens_it_would_have(monkeypatch: pytest.MonkeyPatch) -> None:
+    made: list[_FakeWorker] = []
+
+    async def spawn(index: int, count: int) -> Any:
+        worker = _FakeWorker(count, {"clock": lambda: {"clock": time.perf_counter()}, "open": {"opened": count}})
+        made.append(worker)
+        return worker
+
+    monkeypatch.setattr(subscriptions._Worker, "spawn", spawn)  # pyright: ignore[reportPrivateUsage]
+    workers, _ = await subscriptions._open_workers("ws://h:1/graphql", 7, 3, 7, ["a", "b"], "created", "flat")  # pyright: ignore[reportPrivateUsage]
+    assert [worker.count for worker in workers] == [3, 2, 2]
+    opened = [dict(worker.asked)["open"] for worker in made]
+    assert [fields["tokens"] for fields in opened] == [["a", "b", "a"], ["b", "a"], ["a", "b"]]  # socket i: i % 2
+    assert [fields["count"] for fields in opened] == [3, 2, 2]
+    assert all(fields["concurrency"] == 3 for fields in opened)  # 7 handshakes in flight over 3 processes
+
+
+async def test_a_client_process_on_another_clock_fails_and_is_ended(monkeypatch: pytest.MonkeyPatch) -> None:
+    made: list[_FakeWorker] = []
+
+    async def spawn(index: int, count: int) -> Any:
+        worker = _FakeWorker(count, {"clock": {"clock": 0.0}})
+        made.append(worker)
+        return worker
+
+    monkeypatch.setattr(subscriptions._Worker, "spawn", spawn)  # pyright: ignore[reportPrivateUsage]
+    with pytest.raises(RuntimeError, match="perf_counter"):
+        await subscriptions._open_workers("ws://h:1/graphql", 4, 2, 4, [], "created", "flat")  # pyright: ignore[reportPrivateUsage]
+    assert len(made) == 2 and all(worker.ended for worker in made)
+
+
+async def test_a_client_process_that_dies_fails_the_next_question() -> None:
+    worker = await subscriptions._Worker.spawn(0, 1)  # pyright: ignore[reportPrivateUsage]
+    try:
+        assert "clock" in await worker.ask("clock")
+        worker.process.kill()
+        await worker.process.wait()
+        with pytest.raises(RuntimeError, match="exited"):
+            await worker.ask("round", numbers=[1])
+    finally:
+        await worker.end(stop_timeout=1, exit_timeout=1)
+    assert worker.closed is None  # it could not say how many of its sockets the server closed
+
+
+async def test_a_client_process_that_does_not_answer_times_out_and_is_killed() -> None:
+    process = await asyncio.create_subprocess_exec(
+        sys.executable, "-c", "import time; time.sleep(120)", stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE)
+    worker = subscriptions._Worker(0, process, 1)  # pyright: ignore[reportPrivateUsage]
+    with pytest.raises(RuntimeError, match="did not answer"):
+        await worker.ask("clock", timeout=0.2)
+    await worker.end(stop_timeout=0.2, exit_timeout=0.5)
+    assert process.returncode is not None
+
+
+def test_the_bursts_of_the_runs_sum_their_closes_and_take_the_medians() -> None:
+    def burst(closed: int, decided: dict[str, int], p50: float, server: float | None, clients: list[float],
+              lags: list[float]) -> dict[str, Any]:
+        return {"in_flight": 16, "closed_subscribers": closed, "server_close_decisions": decided, "delivered": 10,
+                "delivered_per_s": 100.0, "e2e_p50_ms": p50, "e2e_p95_ms": p50, "e2e_p99_ms": p50,
+                "server_cpu_share": server, "client_cpu_share": clients, "client_loop_lag_max_ms": lags}
+
+    summary = subscriptions.burst_summary([
+        burst(0, {}, 10.0, 1.0, [0.5], [3.0]),
+        burst(160, {"1013": 160}, 30.0, None, [0.1, 0.4], [2500.0, 4.0]),
+        burst(2, {"1013": 1, "4408": 1}, 20.0, 1.2, [0.2, 0.3], [1.0, 2.0]),
+    ])
+    assert summary["in_flight"] == 16
+    assert summary["closed_subscribers_all"] == [0, 160, 2]
+    assert summary["server_close_decisions_total"] == {"1013": 161, "4408": 1}
+    assert summary["e2e_p50_ms"] == 20.0
+    assert summary["server_cpu_share"] == 1.1  # the runs that measured it
+    assert summary["busiest_client_cpu_share"] == 0.4  # the busiest process of each run: 0.5, 0.4, 0.3
+    assert summary["client_loop_lag_max_ms_all"] == [3.0, 2500.0, 2.0]
 
 
 async def test_the_loop_lag_is_the_longest_stall_of_this_process() -> None:
@@ -97,7 +244,16 @@ async def test_the_loop_lag_is_the_longest_stall_of_this_process() -> None:
     assert 250 <= stalled <= 2000
     lag.start()
     await asyncio.sleep(0.1)
-    assert lag.stop() < 250
+    assert lag.stop() < stalled  # `start` begins again from nothing
+
+
+def test_a_burst_or_an_open_loop_reads_with_several_client_processes_by_default() -> None:
+    # One process cannot read 200 sockets at the server's burst rate (17tnw2bt8fm): the burst would measure it.
+    assert subscriptions.client_processes_for(None, open_loop=False, burst=None, subscribers=200) == 1
+    assert subscriptions.client_processes_for(None, open_loop=True, burst=None, subscribers=200) == 4
+    assert subscriptions.client_processes_for(None, open_loop=False, burst=16, subscribers=200) == 4
+    assert subscriptions.client_processes_for(None, open_loop=False, burst=16, subscribers=3) == 3
+    assert subscriptions.client_processes_for(1, open_loop=True, burst=16, subscribers=200) == 1  # asked for
 
 
 def test_split_deals_the_sockets_round_robin() -> None:

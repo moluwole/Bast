@@ -14,7 +14,10 @@ with `board`, the relation load.
   the GraphQL subscriptions of those connections (and how many have passed their subscribe check), its asyncio
   tasks and open file descriptors, the connections it decided to close by close code (1013: too slow; 4408: idle), and its send queue
   and idle timeout. The close count wraps `BaseConnection.close_soon` (bench only): a connection decides once,
-  so it is counted once (server shutdown's 1001s included; the rung compares counts before and after). The rung waits on it where it cannot tell from events (a refused socket receives
+  so it is counted once (server shutdown's 1001s included; the rung compares counts before and after). It also
+  answers the receiver-group pushes the server reported missed (`missed_pushes`): a group whose re-read of a
+  published record failed or outlasted its bound misses that push, by design, and the server logs it; a filter
+  on the `bast.realtime` logger (bench only) counts the groups each such warning names as missed. The rung waits on it where it cannot tell from events (a refused socket receives
   nothing) and samples it in the soak. It is a bench app: anyone may call it.
 
 With `auth`, subscribers can be signed-in users: the setup step creates `--callers` users, then `--refused` more,
@@ -30,9 +33,10 @@ groups).
 import argparse
 import asyncio
 import json
+import logging
 import os
 from collections import Counter
-from typing import Any, Final
+from typing import Any, Final, cast
 
 from bast import Action, Bast, Context, Model, field, policy, realtime
 from bast._context import Actor
@@ -141,6 +145,35 @@ def _count_closes() -> None:
     BaseConnection.close_soon = close_soon  # type: ignore[method-assign]
 
 
+_missed: list[int] = [0]
+"""Receiver-group pushes this process reported missed (`_per_group`'s warning: `total - delivered` of them)."""
+
+MISSED_PUSH_MESSAGE: Final = "Realtime push on %s delivered to %d of %d receiver groups: the rest timed out or failed"
+"""The warning `bast.realtime.runtime._per_group` logs when a publication missed some of its receiver groups."""
+
+
+class _MissedPushes(logging.Filter):
+    """Counts, from `_per_group`'s warning, the receiver groups each publication missed, and lets every record
+    through. A filter rather than a handler: a handler on the logger would stop the warning reaching stderr
+    (logging's last resort) when nothing else is configured, as in the bench server."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.msg == MISSED_PUSH_MESSAGE and isinstance(record.args, tuple) and len(record.args) == 3:
+            _, delivered, total = record.args
+            _missed[0] += int(cast("int", total)) - int(cast("int", delivered))
+        return True
+
+
+def _count_missed_pushes() -> None:
+    """Add (once) the filter counting missed pushes to the `bast.realtime` logger, and let it see warnings."""
+    realtime = logging.getLogger("bast.realtime")
+    if any(isinstance(each, _MissedPushes) for each in realtime.filters):
+        return
+    realtime.addFilter(_MissedPushes())
+    if not realtime.isEnabledFor(logging.WARNING):
+        realtime.setLevel(logging.WARNING)
+
+
 class BenchStats(Action):
     """What this process holds: realtime connections, Hub keys, GraphQL subscriptions of those connections
     (ready: past their subscribe check), its open file descriptors, the asyncio tasks of the process (a leak of a subscription's task
@@ -165,6 +198,7 @@ class BenchStats(Action):
             "tasks": len(asyncio.all_tasks()),
             "fds": len(os.listdir("/dev/fd")),  # the process's open file descriptors (sockets included)
             "closes": dict(_closes),
+            "missed_pushes": _missed[0],
             "send_queue": runtime.settings.realtime_send_queue,
             "idle_timeout": runtime.settings.realtime_idle_timeout,
         }
@@ -175,6 +209,7 @@ FEATURES = ("database", "auth", "realtime")
 
 def create_app() -> Bast:
     _count_closes()
+    _count_missed_pushes()
     return Bast(modules=[__name__], features=FEATURES)
 
 

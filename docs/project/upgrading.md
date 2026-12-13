@@ -27,7 +27,10 @@ for where the notes are.
     version, `Bast==2.0.0a1` (with your extras: `Bast[sqlite,auth]==2.0.0a1`), and move to the next one
     deliberately.
 
-## Unreleased
+## 2.0.0a1
+
+These changes are between the development snapshots of `main` and 2.0.0a1. A project started on 2.0.0a1
+has nothing to do here; a project built on an earlier snapshot of `main` works through them.
 
 ### Chunked commits in jobs add an audit column and a session provider method
 

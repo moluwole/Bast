@@ -22,7 +22,7 @@ Internal: `_ddl_warning` (before a migration on a database whose DDL cannot be r
 runs on), `_require_server_settings` (SQL Server without read committed snapshot isolation is refused,
 once, when the engine first connects), `_lock_timeout_statements` (`DATABASE_LOCK_TIMEOUT`), and the bound on
 each statement of a context that asks for one (`open_context(statement_timeout=...)`): `_statement_timeout_sql`
-and `_STATEMENT_TIMEOUT_PREFIX` (PostgreSQL), `_bounded_statement` (MySQL, MariaDB) and `_odbc_timeout` (SQL
+and `_STATEMENT_TIMEOUT_SQL` (PostgreSQL), `_bounded_statement` (MySQL, MariaDB) and `_odbc_timeout` (SQL
 Server).
 """
 
@@ -182,8 +182,9 @@ def _statement_timeout_sql(dialect_name: str, seconds: float) -> str | None:  # 
     return None
 
 
-_STATEMENT_TIMEOUT_PREFIX: Final = "SET LOCAL statement_timeout = "
-"""How `_statement_timeout_sql`'s statement starts: Bast's own, never counted as a write."""
+_STATEMENT_TIMEOUT_SQL: Final = re.compile(r"SET LOCAL statement_timeout = [0-9]+")
+"""Exactly `_statement_timeout_sql`'s statement (`fullmatch`): Bast's own, never counted as a write. Anything else
+that starts the same way (another value's text, a second statement after it) is checked like any statement."""
 
 _SELECT: Final = re.compile(r"\s*SELECT\b", re.IGNORECASE)
 _READ: Final = re.compile(r"\s*(SELECT\b|WITH\b|\()", re.IGNORECASE)

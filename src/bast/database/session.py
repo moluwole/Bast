@@ -68,7 +68,7 @@ from bast._dialects import MYSQL_FAMILY
 from bast._redaction import audit_inputs
 from bast.database._writes import is_write_sql
 from bast.database.dialect import (
-    _STATEMENT_TIMEOUT_PREFIX,  # pyright: ignore[reportPrivateUsage]
+    _STATEMENT_TIMEOUT_SQL,  # pyright: ignore[reportPrivateUsage]
     _bounded_statement,  # pyright: ignore[reportPrivateUsage]
     _odbc_timeout,  # pyright: ignore[reportPrivateUsage]
     _statement_timeout_sql,  # pyright: ignore[reportPrivateUsage]
@@ -93,6 +93,10 @@ _FLAGGED_READ_ONLY: Final = "bast_asyncpg_read_only"
 """Pool record `info` key: Bast set asyncpg's read-only flag on this connection (to be reset)."""
 
 _SET_READ_ONLY: Final = "SET TRANSACTION READ ONLY"
+
+_SENDING_BOUND: Final = "bast_sending_statement_timeout"
+"""Connection `info` key, set only while `_bound_statements` sends its own `SET LOCAL statement_timeout`: the one
+statement of that text the write check lets by (the same text from anyone else is refused in a read-only context)."""
 
 _ODBC_TIMEOUT: Final = "bast_odbc_timeout"
 """Pool record `info` key: the driver's query timeout before Bast bounded this connection's statements (SQL
@@ -453,7 +457,11 @@ def _bound_statements(connection: Connection, seconds: float) -> None:
     name = connection.dialect.name
     sql = _statement_timeout_sql(name, seconds)
     if sql is not None:
-        connection.exec_driver_sql(sql)
+        connection.info[_SENDING_BOUND] = True
+        try:
+            connection.exec_driver_sql(sql)
+        finally:
+            connection.info.pop(_SENDING_BOUND, None)
         return
     if name == "mssql":
         driver = _odbc_connection(connection.connection.dbapi_connection)
@@ -586,7 +594,9 @@ def _before_cursor_execute(
     the session's connection): a write is refused in a read-only context, else noted (`ctx.wrote`). On MySQL
     and MariaDB a SELECT of a context that bounds its statements is sent bounded (`_bounded_statement`)."""
     ctx = _connection_context(conn)
-    if ctx is None or statement == _SET_READ_ONLY or statement.startswith(_STATEMENT_TIMEOUT_PREFIX):
+    if ctx is None or statement == _SET_READ_ONLY or (
+        conn.info.get(_SENDING_BOUND) and _STATEMENT_TIMEOUT_SQL.fullmatch(statement) is not None
+    ):
         return statement, parameters  # Bast's own: they only make the transaction safer
     if _statement_writes(statement, context, conn.dialect.name):
         if ctx.read_only:

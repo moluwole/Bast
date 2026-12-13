@@ -163,3 +163,33 @@ def test_a_statement_timeout_is_told_apart(args: tuple[object, ...], pgcode: str
     error = Exception(*args)
     error.pgcode = pgcode  # pyright: ignore[reportAttributeAccessIssue]
     assert is_statement_timeout(error) is expected
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SET LOCAL statement_timeout = 0; SELECT 1",  # a second statement after Bast's own text
+        "SET LOCAL statement_timeout = 0 -- x",
+        "SET LOCAL statement_timeout = '0'",
+        "SET LOCAL statement_timeout = 0",  # Bast's own form, but sent by the app: lifts the bound
+    ],
+)
+async def test_only_bast_s_own_bound_statement_skips_the_write_check(database: Database, sql: str) -> None:
+    """In a read-only context every SET is refused as a write, but the one Bast sends itself when the context's
+    transaction begins: an app statement that merely starts like it is refused too."""
+    from bast.errors import ConfigurationError
+
+    with pytest.raises(ConfigurationError, match="read-only"):
+        async with open_context(
+            actor=system("t"), org=None, via="websocket", label="t", defer_events=True, read_only=True,
+            audit_writes=False,
+        ):
+            await _run(sql)
+
+
+def test_the_exemption_matches_exactly_what_postgres_is_sent() -> None:
+    from bast.database.dialect import _STATEMENT_TIMEOUT_SQL  # pyright: ignore[reportPrivateUsage]
+
+    sent = _statement_timeout_sql("postgresql", 5.5)
+    assert sent is not None and _STATEMENT_TIMEOUT_SQL.fullmatch(sent)
+    assert not _STATEMENT_TIMEOUT_SQL.fullmatch(sent + "; SELECT 1")

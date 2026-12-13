@@ -18,7 +18,7 @@ from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from bast._context import Context, current_context
-from bast.database.dialect import _STATEMENT_TIMEOUT_PREFIX  # pyright: ignore[reportPrivateUsage]
+from bast.database.dialect import _STATEMENT_TIMEOUT_SQL  # pyright: ignore[reportPrivateUsage]
 from bast.errors import MissingContextError
 
 CALLER_LABELS: Final = frozenset({"caller.resolve", "auth.resolve", "organizations.resolve", "mcp.resolve", "jobs.resolve_actor"})
@@ -110,7 +110,7 @@ def count_request_queries(engine: AsyncEngine) -> Generator[RequestCounts]:
         counts.transactions += 1
 
     def on_statement(_conn: Any, _cursor: Any, statement: str, *_: Any) -> None:
-        if statement.startswith(_STATEMENT_TIMEOUT_PREFIX):
+        if _STATEMENT_TIMEOUT_SQL.fullmatch(statement):
             return  # Bast's own bound on a subscription context's statements (PostgreSQL), not a query of it
         counts.statements += 1
         try:

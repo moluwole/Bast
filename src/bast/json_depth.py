@@ -17,7 +17,9 @@ cannot nest past it. Only one with more is measured, in time linear in its lengt
 no string can hold an escaped quote; else by a regular expression that cannot fail once a string starts,
 and so never retries), the brackets left are kept, and their running depth is followed until it first
 passes the cap. A text whose last string is unterminated is not JSON, and the door's decode refuses it
-whatever is counted after that quote.
+whatever is counted after that quote. Cutting the strings out holds the pieces for a moment: a body of
+short strings briefly takes some 20 to 50 times its size (tens of MiB at the 1 MiB `REQUEST_MAX_BYTES`, about
+what decoding it costs), freed before the next request on the loop; raising `REQUEST_MAX_BYTES` raises it.
 
 Bytes are measured as UTF-8, the only encoding these doors decode (RFC 8259): a door whose decoder would
 take another (the standard library's `json` detects UTF-16 and UTF-32 in bytes) decodes the bytes as

@@ -15527,6 +15527,3643 @@
           }
         }
       ]
+    },
+    "paths_created_200_subscribers_burst_16_client_processes_1": {
+      "meta": {
+        "date": "2026-12-13T01:03:06+00:00",
+        "commit": "b92cf415",
+        "machine": "Darwin arm64, 10 CPUs",
+        "load_average_before": [
+          13.87,
+          16.57,
+          15.23
+        ],
+        "load_average_after": [
+          7.65,
+          12.85,
+          14.44
+        ],
+        "server": "local Granian, 1 worker, memory broker, SQLite",
+        "args": {
+          "mode": "fanout",
+          "subscribers": 200,
+          "runs": 5,
+          "callers": 1,
+          "open_concurrency": 200,
+          "event": "created",
+          "publishes": 1000,
+          "selection": "flat",
+          "refused_groups": 0,
+          "open_loop": false,
+          "max_in_flight": null,
+          "burst": 16,
+          "client_processes": 1,
+          "realtime": false
+        },
+        "send_queue": 256,
+        "idle_timeout": 3600,
+        "commits": [
+          "b92cf415"
+        ],
+        "interleaved": "each run is its own invocation (--runs 1); round r ran N = 1, 2, 4, 8 in turn, so a change in the machine's load over the series falls on every N alike"
+      },
+      "median": {
+        "graphql": {
+          "delivered_per_s": 26036.6,
+          "e2e_p50_ms": 11.6,
+          "e2e_p95_ms": 18.1,
+          "e2e_p99_ms": 89.5,
+          "range": {
+            "delivered_per_s": [
+              15299.8,
+              26969.9
+            ],
+            "e2e_p50_ms": [
+              11.47,
+              19.14
+            ],
+            "e2e_p95_ms": [
+              15.71,
+              34.04
+            ],
+            "e2e_p99_ms": [
+              88.87,
+              121.0
+            ]
+          }
+        },
+        "burst": {
+          "in_flight": 16,
+          "closed_subscribers_all": [
+            0,
+            126,
+            200,
+            193,
+            153
+          ],
+          "server_close_decisions_total": {
+            "1013": 672
+          },
+          "delivered_all": [
+            200000,
+            112783,
+            56984,
+            69531,
+            87702
+          ],
+          "delivered_per_s": 18968.5,
+          "e2e_p50_ms": 454.9,
+          "e2e_p95_ms": 1518.14,
+          "e2e_p99_ms": 1705.84,
+          "server_cpu_share": 1.3,
+          "busiest_client_cpu_share": 0.53,
+          "client_loop_lag_max_ms_all": [
+            161.7,
+            99.6,
+            114.1,
+            101.1,
+            91.8
+          ]
+        },
+        "unexpected_closes": {
+          "graphql": 672,
+          "realtime": 0
+        },
+        "incomplete_rounds": 0,
+        "server": {
+          "peak_rss_mib": 363.9,
+          "cpu_seconds": 14.6
+        }
+      },
+      "runs": [
+        {
+          "event": "created",
+          "graphql": {
+            "open_seconds": 0.226,
+            "client_processes": 1,
+            "in_flight": 1,
+            "publishes": 1000,
+            "subscribers": 200,
+            "delivered": 200000,
+            "seconds": 13.072,
+            "delivered_per_s": 15299.8,
+            "e2e_p50_ms": 19.14,
+            "e2e_p95_ms": 34.04,
+            "e2e_p99_ms": 121.0,
+            "busy_retries": 0,
+            "server_close_decisions": {}
+          },
+          "open_loop": null,
+          "burst": {
+            "in_flight": 16,
+            "publishes": 1000,
+            "subscribers": 200,
+            "delivered": 200000,
+            "seconds": 17.304,
+            "delivered_per_s": 11558.0,
+            "e2e_p50_ms": 1158.08,
+            "e2e_p95_ms": 5835.35,
+            "e2e_p99_ms": 6869.72,
+            "closed_subscribers": 0,
+            "server_close_decisions": {},
+            "wall_s": 17.305,
+            "server_cpu_s": 11.3,
+            "server_cpu_share": 0.65,
+            "client_cpu_s": [
+              4.72
+            ],
+            "client_cpu_share": [
+              0.27
+            ],
+            "client_loop_lag_max_ms": [
+              161.7
+            ],
+            "publisher_cpu_s": 4.72,
+            "publisher_loop_lag_max_ms": 161.7
+          },
+          "realtime": null,
+          "refused": null,
+          "unexpected_closes": {
+            "graphql": 0,
+            "realtime": null
+          },
+          "server": {
+            "peak_rss_mib": 191.4,
+            "cpu_seconds": 22.63
+          },
+          "load_average": {
+            "before": [
+              13.87,
+              16.57,
+              15.23
+            ],
+            "after": [
+              18.16,
+              17.15,
+              15.49
+            ]
+          }
+        },
+        {
+          "event": "created",
+          "graphql": {
+            "open_seconds": 0.145,
+            "client_processes": 1,
+            "in_flight": 1,
+            "publishes": 1000,
+            "subscribers": 200,
+            "delivered": 200000,
+            "seconds": 8.812,
+            "delivered_per_s": 22696.8,
+            "e2e_p50_ms": 12.89,
+            "e2e_p95_ms": 21.54,
+            "e2e_p99_ms": 100.36,
+            "busy_retries": 0,
+            "server_close_decisions": {
+              "1013": 126
+            }
+          },
+          "open_loop": null,
+          "burst": {
+            "in_flight": 16,
+            "publishes": 1000,
+            "subscribers": 74,
+            "delivered": 112783,
+            "seconds": 5.283,
+            "delivered_per_s": 21346.5,
+            "e2e_p50_ms": 426.81,
+            "e2e_p95_ms": 1555.47,
+            "e2e_p99_ms": 1705.84,
+            "closed_subscribers": 126,
+            "server_close_decisions": {
+              "1013": 126
+            },
+            "wall_s": 5.285,
+            "server_cpu_s": 6.87,
+            "server_cpu_share": 1.3,
+            "client_cpu_s": [
+              3.0
+            ],
+            "client_cpu_share": [
+              0.57
+            ],
+            "client_loop_lag_max_ms": [
+              99.6
+            ],
+            "publisher_cpu_s": 3.0,
+            "publisher_loop_lag_max_ms": 99.6
+          },
+          "realtime": null,
+          "refused": null,
+          "unexpected_closes": {
+            "graphql": 126,
+            "realtime": null
+          },
+          "server": {
+            "peak_rss_mib": 348.2,
+            "cpu_seconds": 16.19
+          },
+          "load_average": {
+            "before": [
+              19.99,
+              19.54,
+              16.75
+            ],
+            "after": [
+              16.34,
+              18.73,
+              16.52
+            ]
+          }
+        },
+        {
+          "event": "created",
+          "graphql": {
+            "open_seconds": 0.146,
+            "client_processes": 1,
+            "in_flight": 1,
+            "publishes": 1000,
+            "subscribers": 200,
+            "delivered": 200000,
+            "seconds": 7.502,
+            "delivered_per_s": 26658.8,
+            "e2e_p50_ms": 11.47,
+            "e2e_p95_ms": 17.55,
+            "e2e_p99_ms": 89.47,
+            "busy_retries": 0,
+            "server_close_decisions": {
+              "1013": 200
+            }
+          },
+          "open_loop": null,
+          "burst": {
+            "in_flight": 16,
+            "publishes": 1000,
+            "subscribers": 0,
+            "delivered": 56984,
+            "seconds": 3.004,
+            "delivered_per_s": 18968.5,
+            "e2e_p50_ms": 768.26,
+            "e2e_p95_ms": 1518.14,
+            "e2e_p99_ms": 1774.09,
+            "closed_subscribers": 200,
+            "server_close_decisions": {
+              "1013": 200
+            },
+            "wall_s": 4.03,
+            "server_cpu_s": 4.74,
+            "server_cpu_share": 1.18,
+            "client_cpu_s": [
+              2.12
+            ],
+            "client_cpu_share": [
+              0.53
+            ],
+            "client_loop_lag_max_ms": [
+              114.1
+            ],
+            "publisher_cpu_s": 2.12,
+            "publisher_loop_lag_max_ms": 114.1
+          },
+          "realtime": null,
+          "refused": null,
+          "unexpected_closes": {
+            "graphql": 200,
+            "realtime": null
+          },
+          "server": {
+            "peak_rss_mib": 423.1,
+            "cpu_seconds": 13.35
+          },
+          "load_average": {
+            "before": [
+              11.23,
+              16.74,
+              15.92
+            ],
+            "after": [
+              10.15,
+              16.23,
+              15.75
+            ]
+          }
+        },
+        {
+          "event": "created",
+          "graphql": {
+            "open_seconds": 0.138,
+            "client_processes": 1,
+            "in_flight": 1,
+            "publishes": 1000,
+            "subscribers": 200,
+            "delivered": 200000,
+            "seconds": 7.681,
+            "delivered_per_s": 26036.6,
+            "e2e_p50_ms": 11.59,
+            "e2e_p95_ms": 18.1,
+            "e2e_p99_ms": 88.87,
+            "busy_retries": 0,
+            "server_close_decisions": {
+              "1013": 193
+            }
+          },
+          "open_loop": null,
+          "burst": {
+            "in_flight": 16,
+            "publishes": 1000,
+            "subscribers": 7,
+            "delivered": 69531,
+            "seconds": 4.101,
+            "delivered_per_s": 16956.5,
+            "e2e_p50_ms": 326.71,
+            "e2e_p95_ms": 1458.27,
+            "e2e_p99_ms": 1560.59,
+            "closed_subscribers": 193,
+            "server_close_decisions": {
+              "1013": 193
+            },
+            "wall_s": 4.159,
+            "server_cpu_s": 5.49,
+            "server_cpu_share": 1.32,
+            "client_cpu_s": [
+              2.11
+            ],
+            "client_cpu_share": [
+              0.51
+            ],
+            "client_loop_lag_max_ms": [
+              101.1
+            ],
+            "publisher_cpu_s": 2.11,
+            "publisher_loop_lag_max_ms": 101.1
+          },
+          "realtime": null,
+          "refused": null,
+          "unexpected_closes": {
+            "graphql": 193,
+            "realtime": null
+          },
+          "server": {
+            "peak_rss_mib": 363.9,
+            "cpu_seconds": 14.12
+          },
+          "load_average": {
+            "before": [
+              7.9,
+              14.57,
+              15.16
+            ],
+            "after": [
+              8.41,
+              14.35,
+              15.07
+            ]
+          }
+        },
+        {
+          "event": "created",
+          "graphql": {
+            "open_seconds": 0.149,
+            "client_processes": 1,
+            "in_flight": 1,
+            "publishes": 1000,
+            "subscribers": 200,
+            "delivered": 200000,
+            "seconds": 7.416,
+            "delivered_per_s": 26969.9,
+            "e2e_p50_ms": 11.51,
+            "e2e_p95_ms": 15.71,
+            "e2e_p99_ms": 88.98,
+            "busy_retries": 0,
+            "server_close_decisions": {
+              "1013": 153
+            }
+          },
+          "open_loop": null,
+          "burst": {
+            "in_flight": 16,
+            "publishes": 1000,
+            "subscribers": 47,
+            "delivered": 87702,
+            "seconds": 4.531,
+            "delivered_per_s": 19353.9,
+            "e2e_p50_ms": 454.9,
+            "e2e_p95_ms": 1483.94,
+            "e2e_p99_ms": 1557.87,
+            "closed_subscribers": 153,
+            "server_close_decisions": {
+              "1013": 153
+            },
+            "wall_s": 4.536,
+            "server_cpu_s": 6.01,
+            "server_cpu_share": 1.33,
+            "client_cpu_s": [
+              2.55
+            ],
+            "client_cpu_share": [
+              0.56
+            ],
+            "client_loop_lag_max_ms": [
+              91.8
+            ],
+            "publisher_cpu_s": 2.55,
+            "publisher_loop_lag_max_ms": 91.8
+          },
+          "realtime": null,
+          "refused": null,
+          "unexpected_closes": {
+            "graphql": 153,
+            "realtime": null
+          },
+          "server": {
+            "peak_rss_mib": 422.5,
+            "cpu_seconds": 14.55
+          },
+          "load_average": {
+            "before": [
+              7.69,
+              13.13,
+              14.57
+            ],
+            "after": [
+              7.65,
+              12.85,
+              14.44
+            ]
+          }
+        }
+      ]
+    },
+    "paths_created_200_subscribers_burst_16_client_processes_2": {
+      "meta": {
+        "date": "2026-12-13T01:04:02+00:00",
+        "commit": "b92cf415",
+        "machine": "Darwin arm64, 10 CPUs",
+        "load_average_before": [
+          19.75,
+          17.5,
+          15.62
+        ],
+        "load_average_after": [
+          7.78,
+          12.55,
+          14.3
+        ],
+        "server": "local Granian, 1 worker, memory broker, SQLite",
+        "args": {
+          "mode": "fanout",
+          "subscribers": 200,
+          "runs": 5,
+          "callers": 1,
+          "open_concurrency": 200,
+          "event": "created",
+          "publishes": 1000,
+          "selection": "flat",
+          "refused_groups": 0,
+          "open_loop": false,
+          "max_in_flight": null,
+          "burst": 16,
+          "client_processes": 2,
+          "realtime": false
+        },
+        "send_queue": 256,
+        "idle_timeout": 3600,
+        "commits": [
+          "b92cf415"
+        ],
+        "interleaved": "each run is its own invocation (--runs 1); round r ran N = 1, 2, 4, 8 in turn, so a change in the machine's load over the series falls on every N alike"
+      },
+      "median": {
+        "graphql": {
+          "delivered_per_s": 27192.6,
+          "e2e_p50_ms": 11.0,
+          "e2e_p95_ms": 15.5,
+          "e2e_p99_ms": 19.3,
+          "range": {
+            "delivered_per_s": [
+              6075.9,
+              27839.0
+            ],
+            "e2e_p50_ms": [
+              10.99,
+              32.5
+            ],
+            "e2e_p95_ms": [
+              14.27,
+              87.43
+            ],
+            "e2e_p99_ms": [
+              18.02,
+              146.69
+            ]
+          }
+        },
+        "burst": {
+          "in_flight": 16,
+          "closed_subscribers_all": [
+            0,
+            0,
+            111,
+            163,
+            194
+          ],
+          "server_close_decisions_total": {
+            "1013": 468
+          },
+          "delivered_all": [
+            200000,
+            200000,
+            122725,
+            102529,
+            83885
+          ],
+          "delivered_per_s": 21723.9,
+          "e2e_p50_ms": 895.47,
+          "e2e_p95_ms": 1823.16,
+          "e2e_p99_ms": 1938.12,
+          "server_cpu_share": 1.33,
+          "busiest_client_cpu_share": 0.28,
+          "client_loop_lag_max_ms_all": [
+            14.2,
+            6.7,
+            2.8,
+            2.0,
+            1.5
+          ]
+        },
+        "unexpected_closes": {
+          "graphql": 468,
+          "realtime": 0
+        },
+        "incomplete_rounds": 0,
+        "server": {
+          "peak_rss_mib": 364.7,
+          "cpu_seconds": 16.1
+        }
+      },
+      "runs": [
+        {
+          "event": "created",
+          "graphql": {
+            "open_seconds": 0.555,
+            "client_processes": 2,
+            "in_flight": 1,
+            "publishes": 1000,
+            "subscribers": 200,
+            "delivered": 200000,
+            "seconds": 32.917,
+            "delivered_per_s": 6075.9,
+            "e2e_p50_ms": 32.5,
+            "e2e_p95_ms": 87.43,
+            "e2e_p99_ms": 146.69,
+            "busy_retries": 0,
+            "server_close_decisions": {}
+          },
+          "open_loop": null,
+          "burst": {
+            "in_flight": 16,
+            "publishes": 1000,
+            "subscribers": 200,
+            "delivered": 200000,
+            "seconds": 12.932,
+            "delivered_per_s": 15465.0,
+            "e2e_p50_ms": 1963.49,
+            "e2e_p95_ms": 2850.1,
+            "e2e_p99_ms": 3678.75,
+            "closed_subscribers": 0,
+            "server_close_decisions": {},
+            "wall_s": 12.935,
+            "server_cpu_s": 11.18,
+            "server_cpu_share": 0.86,
+            "client_cpu_s": [
+              2.17,
+              2.19
+            ],
+            "client_cpu_share": [
+              0.17,
+              0.17
+            ],
+            "client_loop_lag_max_ms": [
+              7.5,
+              14.2
+            ],
+            "publisher_cpu_s": 1.51,
+            "publisher_loop_lag_max_ms": 148.7
+          },
+          "realtime": null,
+          "refused": null,
+          "unexpected_closes": {
+            "graphql": 0,
+            "realtime": null
+          },
+          "server": {
+            "peak_rss_mib": 168.9,
+            "cpu_seconds": 23.44
+          },
+          "load_average": {
+            "before": [
+              19.75,
+              17.5,
+              15.62
+            ],
+            "after": [
+              27.66,
+              20.58,
+              16.91
+            ]
+          }
+        },
+        {
+          "event": "created",
+          "graphql": {
+            "open_seconds": 0.202,
+            "client_processes": 2,
+            "in_flight": 1,
+            "publishes": 1000,
+            "subscribers": 200,
+            "delivered": 200000,
+            "seconds": 7.485,
+            "delivered_per_s": 26719.4,
+            "e2e_p50_ms": 11.28,
+            "e2e_p95_ms": 16.54,
+            "e2e_p99_ms": 19.29,
+            "busy_retries": 0,
+            "server_close_decisions": {}
+          },
+          "open_loop": null,
+          "burst": {
+            "in_flight": 16,
+            "publishes": 1000,
+            "subscribers": 200,
+            "delivered": 200000,
+            "seconds": 6.794,
+            "delivered_per_s": 29438.2,
+            "e2e_p50_ms": 1132.99,
+            "e2e_p95_ms": 1690.28,
+            "e2e_p99_ms": 1898.57,
+            "closed_subscribers": 0,
+            "server_close_decisions": {},
+            "wall_s": 6.797,
+            "server_cpu_s": 9.05,
+            "server_cpu_share": 1.33,
+            "client_cpu_s": [
+              2.24,
+              2.25
+            ],
+            "client_cpu_share": [
+              0.33,
+              0.33
+            ],
+            "client_loop_lag_max_ms": [
+              6.7,
+              4.5
+            ],
+            "publisher_cpu_s": 1.29,
+            "publisher_loop_lag_max_ms": 100.0
+          },
+          "realtime": null,
+          "refused": null,
+          "unexpected_closes": {
+            "graphql": 0,
+            "realtime": null
+          },
+          "server": {
+            "peak_rss_mib": 252.9,
+            "cpu_seconds": 17.69
+          },
+          "load_average": {
+            "before": [
+              16.34,
+              18.73,
+              16.52
+            ],
+            "after": [
+              13.81,
+              17.98,
+              16.3
+            ]
+          }
+        },
+        {
+          "event": "created",
+          "graphql": {
+            "open_seconds": 0.196,
+            "client_processes": 2,
+            "in_flight": 1,
+            "publishes": 1000,
+            "subscribers": 200,
+            "delivered": 200000,
+            "seconds": 7.184,
+            "delivered_per_s": 27839.0,
+            "e2e_p50_ms": 11.01,
+            "e2e_p95_ms": 14.27,
+            "e2e_p99_ms": 18.02,
+            "busy_retries": 0,
+            "server_close_decisions": {
+              "1013": 111
+            }
+          },
+          "open_loop": null,
+          "burst": {
+            "in_flight": 16,
+            "publishes": 1000,
+            "subscribers": 89,
+            "delivered": 122725,
+            "seconds": 5.211,
+            "delivered_per_s": 23553.0,
+            "e2e_p50_ms": 895.47,
+            "e2e_p95_ms": 1878.07,
+            "e2e_p99_ms": 2047.74,
+            "closed_subscribers": 111,
+            "server_close_decisions": {
+              "1013": 111
+            },
+            "wall_s": 5.214,
+            "server_cpu_s": 7.32,
+            "server_cpu_share": 1.4,
+            "client_cpu_s": [
+              1.58,
+              1.57
+            ],
+            "client_cpu_share": [
+              0.3,
+              0.3
+            ],
+            "client_loop_lag_max_ms": [
+              1.4,
+              2.8
+            ],
+            "publisher_cpu_s": 1.19,
+            "publisher_loop_lag_max_ms": 120.5
+          },
+          "realtime": null,
+          "refused": null,
+          "unexpected_closes": {
+            "graphql": 111,
+            "realtime": null
+          },
+          "server": {
+            "peak_rss_mib": 364.7,
+            "cpu_seconds": 16.05
+          },
+          "load_average": {
+            "before": [
+              10.15,
+              16.23,
+              15.75
+            ],
+            "after": [
+              9.15,
+              15.71,
+              15.57
+            ]
+          }
+        },
+        {
+          "event": "created",
+          "graphql": {
+            "open_seconds": 0.205,
+            "client_processes": 2,
+            "in_flight": 1,
+            "publishes": 1000,
+            "subscribers": 200,
+            "delivered": 200000,
+            "seconds": 7.212,
+            "delivered_per_s": 27729.8,
+            "e2e_p50_ms": 10.99,
+            "e2e_p95_ms": 14.55,
+            "e2e_p99_ms": 18.15,
+            "busy_retries": 0,
+            "server_close_decisions": {
+              "1013": 163
+            }
+          },
+          "open_loop": null,
+          "burst": {
+            "in_flight": 16,
+            "publishes": 1000,
+            "subscribers": 37,
+            "delivered": 102529,
+            "seconds": 4.72,
+            "delivered_per_s": 21723.9,
+            "e2e_p50_ms": 878.57,
+            "e2e_p95_ms": 1823.16,
+            "e2e_p99_ms": 1938.12,
+            "closed_subscribers": 163,
+            "server_close_decisions": {
+              "1013": 163
+            },
+            "wall_s": 4.722,
+            "server_cpu_s": 6.55,
+            "server_cpu_share": 1.39,
+            "client_cpu_s": [
+              1.33,
+              1.31
+            ],
+            "client_cpu_share": [
+              0.28,
+              0.28
+            ],
+            "client_loop_lag_max_ms": [
+              1.4,
+              2.0
+            ],
+            "publisher_cpu_s": 1.19,
+            "publisher_loop_lag_max_ms": 92.4
+          },
+          "realtime": null,
+          "refused": null,
+          "unexpected_closes": {
+            "graphql": 163,
+            "realtime": null
+          },
+          "server": {
+            "peak_rss_mib": 368.9,
+            "cpu_seconds": 14.99
+          },
+          "load_average": {
+            "before": [
+              8.41,
+              14.35,
+              15.07
+            ],
+            "after": [
+              8.33,
+              14.04,
+              14.95
+            ]
+          }
+        },
+        {
+          "event": "created",
+          "graphql": {
+            "open_seconds": 0.209,
+            "client_processes": 2,
+            "in_flight": 1,
+            "publishes": 1000,
+            "subscribers": 200,
+            "delivered": 200000,
+            "seconds": 7.355,
+            "delivered_per_s": 27192.6,
+            "e2e_p50_ms": 10.99,
+            "e2e_p95_ms": 15.53,
+            "e2e_p99_ms": 19.5,
+            "busy_retries": 0,
+            "server_close_decisions": {
+              "1013": 194
+            }
+          },
+          "open_loop": null,
+          "burst": {
+            "in_flight": 16,
+            "publishes": 1000,
+            "subscribers": 6,
+            "delivered": 83885,
+            "seconds": 4.574,
+            "delivered_per_s": 18338.1,
+            "e2e_p50_ms": 840.19,
+            "e2e_p95_ms": 1729.43,
+            "e2e_p99_ms": 1869.18,
+            "closed_subscribers": 194,
+            "server_close_decisions": {
+              "1013": 194
+            },
+            "wall_s": 4.577,
+            "server_cpu_s": 6.06,
+            "server_cpu_share": 1.32,
+            "client_cpu_s": [
+              1.15,
+              1.14
+            ],
+            "client_cpu_share": [
+              0.25,
+              0.25
+            ],
+            "client_loop_lag_max_ms": [
+              1.3,
+              1.5
+            ],
+            "publisher_cpu_s": 1.34,
+            "publisher_loop_lag_max_ms": 91.4
+          },
+          "realtime": null,
+          "refused": null,
+          "unexpected_closes": {
+            "graphql": 194,
+            "realtime": null
+          },
+          "server": {
+            "peak_rss_mib": 373.6,
+            "cpu_seconds": 14.42
+          },
+          "load_average": {
+            "before": [
+              7.65,
+              12.85,
+              14.44
+            ],
+            "after": [
+              7.78,
+              12.55,
+              14.3
+            ]
+          }
+        }
+      ]
+    },
+    "paths_created_200_subscribers_burst_16_client_processes_4": {
+      "meta": {
+        "date": "2026-12-13T01:04:31+00:00",
+        "commit": "b92cf415",
+        "machine": "Darwin arm64, 10 CPUs",
+        "load_average_before": [
+          27.66,
+          20.58,
+          16.91
+        ],
+        "load_average_after": [
+          7.39,
+          12.23,
+          14.15
+        ],
+        "server": "local Granian, 1 worker, memory broker, SQLite",
+        "args": {
+          "mode": "fanout",
+          "subscribers": 200,
+          "runs": 5,
+          "callers": 1,
+          "open_concurrency": 200,
+          "event": "created",
+          "publishes": 1000,
+          "selection": "flat",
+          "refused_groups": 0,
+          "open_loop": false,
+          "max_in_flight": null,
+          "burst": 16,
+          "client_processes": 4,
+          "realtime": false
+        },
+        "send_queue": 256,
+        "idle_timeout": 3600,
+        "commits": [
+          "b92cf415"
+        ],
+        "interleaved": "each run is its own invocation (--runs 1); round r ran N = 1, 2, 4, 8 in turn, so a change in the machine's load over the series falls on every N alike"
+      },
+      "median": {
+        "graphql": {
+          "delivered_per_s": 28391.8,
+          "e2e_p50_ms": 10.1,
+          "e2e_p95_ms": 14.2,
+          "e2e_p99_ms": 18.2,
+          "range": {
+            "delivered_per_s": [
+              15245.1,
+              28580.6
+            ],
+            "e2e_p50_ms": [
+              9.96,
+              18.19
+            ],
+            "e2e_p95_ms": [
+              13.46,
+              26.73
+            ],
+            "e2e_p99_ms": [
+              16.75,
+              40.01
+            ]
+          }
+        },
+        "burst": {
+          "in_flight": 16,
+          "closed_subscribers_all": [
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "server_close_decisions_total": {},
+          "delivered_all": [
+            200000,
+            200000,
+            200000,
+            200000,
+            200000
+          ],
+          "delivered_per_s": 32013.0,
+          "e2e_p50_ms": 973.3,
+          "e2e_p95_ms": 1327.41,
+          "e2e_p99_ms": 1677.82,
+          "server_cpu_share": 1.34,
+          "busiest_client_cpu_share": 0.24,
+          "client_loop_lag_max_ms_all": [
+            21.4,
+            5.0,
+            1.7,
+            1.2,
+            11.4
+          ]
+        },
+        "unexpected_closes": {
+          "graphql": 0,
+          "realtime": 0
+        },
+        "incomplete_rounds": 0,
+        "server": {
+          "peak_rss_mib": 231.5,
+          "cpu_seconds": 16.1
+        }
+      },
+      "runs": [
+        {
+          "event": "created",
+          "graphql": {
+            "open_seconds": 0.244,
+            "client_processes": 4,
+            "in_flight": 1,
+            "publishes": 1000,
+            "subscribers": 200,
+            "delivered": 200000,
+            "seconds": 13.119,
+            "delivered_per_s": 15245.1,
+            "e2e_p50_ms": 18.19,
+            "e2e_p95_ms": 26.73,
+            "e2e_p99_ms": 40.01,
+            "busy_retries": 0,
+            "server_close_decisions": {}
+          },
+          "open_loop": null,
+          "burst": {
+            "in_flight": 16,
+            "publishes": 1000,
+            "subscribers": 200,
+            "delivered": 200000,
+            "seconds": 10.343,
+            "delivered_per_s": 19336.7,
+            "e2e_p50_ms": 1405.45,
+            "e2e_p95_ms": 2232.91,
+            "e2e_p99_ms": 3019.37,
+            "closed_subscribers": 0,
+            "server_close_decisions": {},
+            "wall_s": 10.347,
+            "server_cpu_s": 11.17,
+            "server_cpu_share": 1.08,
+            "client_cpu_s": [
+              1.39,
+              1.44,
+              1.41,
+              1.4
+            ],
+            "client_cpu_share": [
+              0.13,
+              0.14,
+              0.14,
+              0.13
+            ],
+            "client_loop_lag_max_ms": [
+              13.2,
+              21.3,
+              21.2,
+              21.4
+            ],
+            "publisher_cpu_s": 1.59,
+            "publisher_loop_lag_max_ms": 144.7
+          },
+          "realtime": null,
+          "refused": null,
+          "unexpected_closes": {
+            "graphql": 0,
+            "realtime": null
+          },
+          "server": {
+            "peak_rss_mib": 208.7,
+            "cpu_seconds": 22.32
+          },
+          "load_average": {
+            "before": [
+              27.66,
+              20.58,
+              16.91
+            ],
+            "after": [
+              21.47,
+              19.76,
+              16.74
+            ]
+          }
+        },
+        {
+          "event": "created",
+          "graphql": {
+            "open_seconds": 0.211,
+            "client_processes": 4,
+            "in_flight": 1,
+            "publishes": 1000,
+            "subscribers": 200,
+            "delivered": 200000,
+            "seconds": 8.455,
+            "delivered_per_s": 23653.8,
+            "e2e_p50_ms": 11.38,
+            "e2e_p95_ms": 18.24,
+            "e2e_p99_ms": 36.33,
+            "busy_retries": 0,
+            "server_close_decisions": {}
+          },
+          "open_loop": null,
+          "burst": {
+            "in_flight": 16,
+            "publishes": 1000,
+            "subscribers": 200,
+            "delivered": 200000,
+            "seconds": 6.564,
+            "delivered_per_s": 30470.1,
+            "e2e_p50_ms": 886.0,
+            "e2e_p95_ms": 1281.55,
+            "e2e_p99_ms": 1656.32,
+            "closed_subscribers": 0,
+            "server_close_decisions": {},
+            "wall_s": 6.567,
+            "server_cpu_s": 8.63,
+            "server_cpu_share": 1.31,
+            "client_cpu_s": [
+              1.46,
+              1.44,
+              1.45,
+              1.45
+            ],
+            "client_cpu_share": [
+              0.22,
+              0.22,
+              0.22,
+              0.22
+            ],
+            "client_loop_lag_max_ms": [
+              5.0,
+              1.4,
+              2.6,
+              2.5
+            ],
+            "publisher_cpu_s": 1.28,
+            "publisher_loop_lag_max_ms": 88.0
+          },
+          "realtime": null,
+          "refused": null,
+          "unexpected_closes": {
+            "graphql": 0,
+            "realtime": null
+          },
+          "server": {
+            "peak_rss_mib": 223.2,
+            "cpu_seconds": 16.97
+          },
+          "load_average": {
+            "before": [
+              13.81,
+              17.98,
+              16.3
+            ],
+            "after": [
+              11.55,
+              17.19,
+              16.06
+            ]
+          }
+        },
+        {
+          "event": "created",
+          "graphql": {
+            "open_seconds": 0.208,
+            "client_processes": 4,
+            "in_flight": 1,
+            "publishes": 1000,
+            "subscribers": 200,
+            "delivered": 200000,
+            "seconds": 6.998,
+            "delivered_per_s": 28580.6,
+            "e2e_p50_ms": 10.01,
+            "e2e_p95_ms": 13.46,
+            "e2e_p99_ms": 16.75,
+            "busy_retries": 0,
+            "server_close_decisions": {}
+          },
+          "open_loop": null,
+          "burst": {
+            "in_flight": 16,
+            "publishes": 1000,
+            "subscribers": 200,
+            "delivered": 200000,
+            "seconds": 6.145,
+            "delivered_per_s": 32544.2,
+            "e2e_p50_ms": 1145.75,
+            "e2e_p95_ms": 1602.1,
+            "e2e_p99_ms": 1922.89,
+            "closed_subscribers": 0,
+            "server_close_decisions": {},
+            "wall_s": 6.149,
+            "server_cpu_s": 8.48,
+            "server_cpu_share": 1.38,
+            "client_cpu_s": [
+              1.5,
+              1.5,
+              1.49,
+              1.47
+            ],
+            "client_cpu_share": [
+              0.24,
+              0.24,
+              0.24,
+              0.24
+            ],
+            "client_loop_lag_max_ms": [
+              1.0,
+              1.2,
+              1.7,
+              1.1
+            ],
+            "publisher_cpu_s": 1.23,
+            "publisher_loop_lag_max_ms": 87.4
+          },
+          "realtime": null,
+          "refused": null,
+          "unexpected_closes": {
+            "graphql": 0,
+            "realtime": null
+          },
+          "server": {
+            "peak_rss_mib": 268.2,
+            "cpu_seconds": 16.05
+          },
+          "load_average": {
+            "before": [
+              9.15,
+              15.71,
+              15.57
+            ],
+            "after": [
+              8.53,
+              15.15,
+              15.37
+            ]
+          }
+        },
+        {
+          "event": "created",
+          "graphql": {
+            "open_seconds": 0.214,
+            "client_processes": 4,
+            "in_flight": 1,
+            "publishes": 1000,
+            "subscribers": 200,
+            "delivered": 200000,
+            "seconds": 7.014,
+            "delivered_per_s": 28515.8,
+            "e2e_p50_ms": 9.96,
+            "e2e_p95_ms": 14.15,
+            "e2e_p99_ms": 18.16,
+            "busy_retries": 0,
+            "server_close_decisions": {}
+          },
+          "open_loop": null,
+          "burst": {
+            "in_flight": 16,
+            "publishes": 1000,
+            "subscribers": 200,
+            "delivered": 200000,
+            "seconds": 6.026,
+            "delivered_per_s": 33190.0,
+            "e2e_p50_ms": 973.3,
+            "e2e_p95_ms": 1315.37,
+            "e2e_p99_ms": 1677.82,
+            "closed_subscribers": 0,
+            "server_close_decisions": {},
+            "wall_s": 6.106,
+            "server_cpu_s": 8.38,
+            "server_cpu_share": 1.37,
+            "client_cpu_s": [
+              1.49,
+              1.52,
+              1.5,
+              1.52
+            ],
+            "client_cpu_share": [
+              0.24,
+              0.25,
+              0.25,
+              0.25
+            ],
+            "client_loop_lag_max_ms": [
+              1.2,
+              1.1,
+              1.1,
+              1.1
+            ],
+            "publisher_cpu_s": 1.22,
+            "publisher_loop_lag_max_ms": 86.6
+          },
+          "realtime": null,
+          "refused": null,
+          "unexpected_closes": {
+            "graphql": 0,
+            "realtime": null
+          },
+          "server": {
+            "peak_rss_mib": 231.5,
+            "cpu_seconds": 15.94
+          },
+          "load_average": {
+            "before": [
+              8.33,
+              14.04,
+              14.95
+            ],
+            "after": [
+              7.59,
+              13.5,
+              14.73
+            ]
+          }
+        },
+        {
+          "event": "created",
+          "graphql": {
+            "open_seconds": 0.205,
+            "client_processes": 4,
+            "in_flight": 1,
+            "publishes": 1000,
+            "subscribers": 200,
+            "delivered": 200000,
+            "seconds": 7.044,
+            "delivered_per_s": 28391.8,
+            "e2e_p50_ms": 10.07,
+            "e2e_p95_ms": 13.49,
+            "e2e_p99_ms": 17.23,
+            "busy_retries": 0,
+            "server_close_decisions": {}
+          },
+          "open_loop": null,
+          "burst": {
+            "in_flight": 16,
+            "publishes": 1000,
+            "subscribers": 200,
+            "delivered": 200000,
+            "seconds": 6.247,
+            "delivered_per_s": 32013.0,
+            "e2e_p50_ms": 908.63,
+            "e2e_p95_ms": 1327.41,
+            "e2e_p99_ms": 1642.08,
+            "closed_subscribers": 0,
+            "server_close_decisions": {},
+            "wall_s": 6.328,
+            "server_cpu_s": 8.51,
+            "server_cpu_share": 1.34,
+            "client_cpu_s": [
+              1.53,
+              1.53,
+              1.52,
+              1.52
+            ],
+            "client_cpu_share": [
+              0.24,
+              0.24,
+              0.24,
+              0.24
+            ],
+            "client_loop_lag_max_ms": [
+              10.2,
+              5.8,
+              11.4,
+              10.3
+            ],
+            "publisher_cpu_s": 1.25,
+            "publisher_loop_lag_max_ms": 103.2
+          },
+          "realtime": null,
+          "refused": null,
+          "unexpected_closes": {
+            "graphql": 0,
+            "realtime": null
+          },
+          "server": {
+            "peak_rss_mib": 277.0,
+            "cpu_seconds": 16.05
+          },
+          "load_average": {
+            "before": [
+              7.78,
+              12.55,
+              14.3
+            ],
+            "after": [
+              7.39,
+              12.23,
+              14.15
+            ]
+          }
+        }
+      ]
+    },
+    "paths_created_200_subscribers_burst_16_client_processes_8": {
+      "meta": {
+        "date": "2026-12-13T01:05:00+00:00",
+        "commit": "b92cf415",
+        "machine": "Darwin arm64, 10 CPUs",
+        "load_average_before": [
+          21.47,
+          19.76,
+          16.74
+        ],
+        "load_average_after": [
+          7.49,
+          11.92,
+          14.0
+        ],
+        "server": "local Granian, 1 worker, memory broker, SQLite",
+        "args": {
+          "mode": "fanout",
+          "subscribers": 200,
+          "runs": 5,
+          "callers": 1,
+          "open_concurrency": 200,
+          "event": "created",
+          "publishes": 1000,
+          "selection": "flat",
+          "refused_groups": 0,
+          "open_loop": false,
+          "max_in_flight": null,
+          "burst": 16,
+          "client_processes": 8,
+          "realtime": false
+        },
+        "send_queue": 256,
+        "idle_timeout": 3600,
+        "commits": [
+          "b92cf415"
+        ],
+        "interleaved": "each run is its own invocation (--runs 1); round r ran N = 1, 2, 4, 8 in turn, so a change in the machine's load over the series falls on every N alike"
+      },
+      "median": {
+        "graphql": {
+          "delivered_per_s": 26613.7,
+          "e2e_p50_ms": 10.8,
+          "e2e_p95_ms": 14.4,
+          "e2e_p99_ms": 18.0,
+          "range": {
+            "delivered_per_s": [
+              14262.0,
+              27647.3
+            ],
+            "e2e_p50_ms": [
+              10.41,
+              19.51
+            ],
+            "e2e_p95_ms": [
+              13.62,
+              28.58
+            ],
+            "e2e_p99_ms": [
+              16.71,
+              39.87
+            ]
+          }
+        },
+        "burst": {
+          "in_flight": 16,
+          "closed_subscribers_all": [
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "server_close_decisions_total": {},
+          "delivered_all": [
+            200000,
+            200000,
+            200000,
+            200000,
+            200000
+          ],
+          "delivered_per_s": 30764.8,
+          "e2e_p50_ms": 806.36,
+          "e2e_p95_ms": 1215.66,
+          "e2e_p99_ms": 1595.08,
+          "server_cpu_share": 1.28,
+          "busiest_client_cpu_share": 0.14,
+          "client_loop_lag_max_ms_all": [
+            31.0,
+            2.2,
+            40.5,
+            2.8,
+            12.8
+          ]
+        },
+        "unexpected_closes": {
+          "graphql": 0,
+          "realtime": 0
+        },
+        "incomplete_rounds": 0,
+        "server": {
+          "peak_rss_mib": 214.9,
+          "cpu_seconds": 16.1
+        }
+      },
+      "runs": [
+        {
+          "event": "created",
+          "graphql": {
+            "open_seconds": 0.437,
+            "client_processes": 8,
+            "in_flight": 1,
+            "publishes": 1000,
+            "subscribers": 200,
+            "delivered": 200000,
+            "seconds": 14.023,
+            "delivered_per_s": 14262.0,
+            "e2e_p50_ms": 19.51,
+            "e2e_p95_ms": 28.58,
+            "e2e_p99_ms": 39.87,
+            "busy_retries": 0,
+            "server_close_decisions": {}
+          },
+          "open_loop": null,
+          "burst": {
+            "in_flight": 16,
+            "publishes": 1000,
+            "subscribers": 200,
+            "delivered": 200000,
+            "seconds": 8.968,
+            "delivered_per_s": 22302.1,
+            "e2e_p50_ms": 1460.92,
+            "e2e_p95_ms": 1872.46,
+            "e2e_p99_ms": 2290.05,
+            "closed_subscribers": 0,
+            "server_close_decisions": {},
+            "wall_s": 8.975,
+            "server_cpu_s": 9.7,
+            "server_cpu_share": 1.08,
+            "client_cpu_s": [
+              0.82,
+              0.84,
+              0.82,
+              0.83,
+              0.81,
+              0.8,
+              0.81,
+              0.83
+            ],
+            "client_cpu_share": [
+              0.09,
+              0.09,
+              0.09,
+              0.09,
+              0.09,
+              0.09,
+              0.09,
+              0.09
+            ],
+            "client_loop_lag_max_ms": [
+              19.6,
+              22.2,
+              16.7,
+              21.8,
+              17.1,
+              22.7,
+              28.0,
+              31.0
+            ],
+            "publisher_cpu_s": 1.46,
+            "publisher_loop_lag_max_ms": 246.1
+          },
+          "realtime": null,
+          "refused": null,
+          "unexpected_closes": {
+            "graphql": 0,
+            "realtime": null
+          },
+          "server": {
+            "peak_rss_mib": 200.3,
+            "cpu_seconds": 21.25
+          },
+          "load_average": {
+            "before": [
+              21.47,
+              19.76,
+              16.74
+            ],
+            "after": [
+              19.99,
+              19.54,
+              16.75
+            ]
+          }
+        },
+        {
+          "event": "created",
+          "graphql": {
+            "open_seconds": 0.256,
+            "client_processes": 8,
+            "in_flight": 1,
+            "publishes": 1000,
+            "subscribers": 200,
+            "delivered": 200000,
+            "seconds": 7.515,
+            "delivered_per_s": 26613.7,
+            "e2e_p50_ms": 10.79,
+            "e2e_p95_ms": 14.2,
+            "e2e_p99_ms": 16.71,
+            "busy_retries": 0,
+            "server_close_decisions": {}
+          },
+          "open_loop": null,
+          "burst": {
+            "in_flight": 16,
+            "publishes": 1000,
+            "subscribers": 200,
+            "delivered": 200000,
+            "seconds": 6.267,
+            "delivered_per_s": 31913.9,
+            "e2e_p50_ms": 713.83,
+            "e2e_p95_ms": 1130.3,
+            "e2e_p99_ms": 1559.69,
+            "closed_subscribers": 0,
+            "server_close_decisions": {},
+            "wall_s": 6.271,
+            "server_cpu_s": 8.11,
+            "server_cpu_share": 1.29,
+            "client_cpu_s": [
+              0.88,
+              0.89,
+              0.9,
+              0.89,
+              0.89,
+              0.88,
+              0.9,
+              0.88
+            ],
+            "client_cpu_share": [
+              0.14,
+              0.14,
+              0.14,
+              0.14,
+              0.14,
+              0.14,
+              0.14,
+              0.14
+            ],
+            "client_loop_lag_max_ms": [
+              2.2,
+              1.0,
+              1.2,
+              1.1,
+              1.1,
+              1.3,
+              1.2,
+              1.0
+            ],
+            "publisher_cpu_s": 1.24,
+            "publisher_loop_lag_max_ms": 90.0
+          },
+          "realtime": null,
+          "refused": null,
+          "unexpected_closes": {
+            "graphql": 0,
+            "realtime": null
+          },
+          "server": {
+            "peak_rss_mib": 214.9,
+            "cpu_seconds": 15.68
+          },
+          "load_average": {
+            "before": [
+              11.55,
+              17.19,
+              16.06
+            ],
+            "after": [
+              11.23,
+              16.74,
+              15.92
+            ]
+          }
+        },
+        {
+          "event": "created",
+          "graphql": {
+            "open_seconds": 0.258,
+            "client_processes": 8,
+            "in_flight": 1,
+            "publishes": 1000,
+            "subscribers": 200,
+            "delivered": 200000,
+            "seconds": 7.234,
+            "delivered_per_s": 27647.3,
+            "e2e_p50_ms": 10.41,
+            "e2e_p95_ms": 13.62,
+            "e2e_p99_ms": 16.88,
+            "busy_retries": 0,
+            "server_close_decisions": {}
+          },
+          "open_loop": null,
+          "burst": {
+            "in_flight": 16,
+            "publishes": 1000,
+            "subscribers": 200,
+            "delivered": 200000,
+            "seconds": 6.501,
+            "delivered_per_s": 30764.8,
+            "e2e_p50_ms": 867.46,
+            "e2e_p95_ms": 1215.66,
+            "e2e_p99_ms": 1595.08,
+            "closed_subscribers": 0,
+            "server_close_decisions": {},
+            "wall_s": 6.505,
+            "server_cpu_s": 8.24,
+            "server_cpu_share": 1.27,
+            "client_cpu_s": [
+              0.91,
+              0.95,
+              0.93,
+              0.9,
+              0.93,
+              0.93,
+              0.91,
+              0.93
+            ],
+            "client_cpu_share": [
+              0.14,
+              0.15,
+              0.14,
+              0.14,
+              0.14,
+              0.14,
+              0.14,
+              0.14
+            ],
+            "client_loop_lag_max_ms": [
+              38.4,
+              33.7,
+              37.8,
+              34.3,
+              37.8,
+              35.8,
+              32.7,
+              40.5
+            ],
+            "publisher_cpu_s": 1.26,
+            "publisher_loop_lag_max_ms": 110.8
+          },
+          "realtime": null,
+          "refused": null,
+          "unexpected_closes": {
+            "graphql": 0,
+            "realtime": null
+          },
+          "server": {
+            "peak_rss_mib": 194.8,
+            "cpu_seconds": 15.65
+          },
+          "load_average": {
+            "before": [
+              8.53,
+              15.15,
+              15.37
+            ],
+            "after": [
+              7.9,
+              14.57,
+              15.16
+            ]
+          }
+        },
+        {
+          "event": "created",
+          "graphql": {
+            "open_seconds": 0.267,
+            "client_processes": 8,
+            "in_flight": 1,
+            "publishes": 1000,
+            "subscribers": 200,
+            "delivered": 200000,
+            "seconds": 10.265,
+            "delivered_per_s": 19483.9,
+            "e2e_p50_ms": 15.21,
+            "e2e_p95_ms": 22.75,
+            "e2e_p99_ms": 26.77,
+            "busy_retries": 0,
+            "server_close_decisions": {}
+          },
+          "open_loop": null,
+          "burst": {
+            "in_flight": 16,
+            "publishes": 1000,
+            "subscribers": 200,
+            "delivered": 200000,
+            "seconds": 6.431,
+            "delivered_per_s": 31100.9,
+            "e2e_p50_ms": 806.36,
+            "e2e_p95_ms": 1263.43,
+            "e2e_p99_ms": 1734.03,
+            "closed_subscribers": 0,
+            "server_close_decisions": {},
+            "wall_s": 6.436,
+            "server_cpu_s": 8.22,
+            "server_cpu_share": 1.28,
+            "client_cpu_s": [
+              0.88,
+              0.89,
+              0.88,
+              0.91,
+              0.89,
+              0.89,
+              0.89,
+              0.88
+            ],
+            "client_cpu_share": [
+              0.14,
+              0.14,
+              0.14,
+              0.14,
+              0.14,
+              0.14,
+              0.14,
+              0.14
+            ],
+            "client_loop_lag_max_ms": [
+              1.4,
+              1.8,
+              2.6,
+              1.4,
+              1.6,
+              2.8,
+              2.6,
+              1.6
+            ],
+            "publisher_cpu_s": 1.26,
+            "publisher_loop_lag_max_ms": 92.8
+          },
+          "realtime": null,
+          "refused": null,
+          "unexpected_closes": {
+            "graphql": 0,
+            "realtime": null
+          },
+          "server": {
+            "peak_rss_mib": 224.3,
+            "cpu_seconds": 17.7
+          },
+          "load_average": {
+            "before": [
+              7.59,
+              13.5,
+              14.73
+            ],
+            "after": [
+              7.69,
+              13.13,
+              14.57
+            ]
+          }
+        },
+        {
+          "event": "created",
+          "graphql": {
+            "open_seconds": 0.242,
+            "client_processes": 8,
+            "in_flight": 1,
+            "publishes": 1000,
+            "subscribers": 200,
+            "delivered": 200000,
+            "seconds": 7.338,
+            "delivered_per_s": 27254.0,
+            "e2e_p50_ms": 10.46,
+            "e2e_p95_ms": 14.45,
+            "e2e_p99_ms": 17.97,
+            "busy_retries": 0,
+            "server_close_decisions": {}
+          },
+          "open_loop": null,
+          "burst": {
+            "in_flight": 16,
+            "publishes": 1000,
+            "subscribers": 200,
+            "delivered": 200000,
+            "seconds": 6.653,
+            "delivered_per_s": 30061.8,
+            "e2e_p50_ms": 758.81,
+            "e2e_p95_ms": 1099.49,
+            "e2e_p99_ms": 1593.77,
+            "closed_subscribers": 0,
+            "server_close_decisions": {},
+            "wall_s": 6.657,
+            "server_cpu_s": 8.56,
+            "server_cpu_share": 1.29,
+            "client_cpu_s": [
+              0.97,
+              0.94,
+              0.92,
+              0.95,
+              0.94,
+              0.96,
+              0.96,
+              0.97
+            ],
+            "client_cpu_share": [
+              0.15,
+              0.14,
+              0.14,
+              0.14,
+              0.14,
+              0.14,
+              0.14,
+              0.15
+            ],
+            "client_loop_lag_max_ms": [
+              12.8,
+              5.2,
+              9.7,
+              9.6,
+              4.2,
+              5.2,
+              5.3,
+              10.1
+            ],
+            "publisher_cpu_s": 1.31,
+            "publisher_loop_lag_max_ms": 95.8
+          },
+          "realtime": null,
+          "refused": null,
+          "unexpected_closes": {
+            "graphql": 0,
+            "realtime": null
+          },
+          "server": {
+            "peak_rss_mib": 223.3,
+            "cpu_seconds": 16.08
+          },
+          "load_average": {
+            "before": [
+              7.39,
+              12.23,
+              14.15
+            ],
+            "after": [
+              7.49,
+              11.92,
+              14.0
+            ]
+          }
+        }
+      ]
+    },
+    "paths_created_200_subscribers_burst_16_client_processes_1_unread": {
+      "meta": {
+        "date": "2026-12-13T01:28:33+00:00",
+        "commit": "eacb9190",
+        "machine": "Darwin arm64, 10 CPUs",
+        "load_average_before": [
+          10.36,
+          16.59,
+          16.91
+        ],
+        "load_average_after": [
+          12.93,
+          15.74,
+          16.53
+        ],
+        "server": "local Granian, 1 worker, memory broker, SQLite",
+        "args": {
+          "mode": "fanout",
+          "subscribers": 200,
+          "runs": 4,
+          "callers": 1,
+          "open_concurrency": 200,
+          "event": "created",
+          "publishes": 1000,
+          "selection": "flat",
+          "refused_groups": 0,
+          "open_loop": false,
+          "max_in_flight": null,
+          "burst": 16,
+          "client_processes": 1,
+          "realtime": false
+        },
+        "send_queue": 256,
+        "idle_timeout": 3600,
+        "note": "diagnostic re-run with client_unread_max_bytes (FIONREAD every 50 ms) and the server logging which queue closed each socket"
+      },
+      "median": {
+        "graphql": {
+          "delivered_per_s": 19585.7,
+          "e2e_p50_ms": 15.7,
+          "e2e_p95_ms": 22.1,
+          "e2e_p99_ms": 100.5,
+          "range": {
+            "delivered_per_s": [
+              9704.0,
+              22604.6
+            ],
+            "e2e_p50_ms": [
+              13.7,
+              21.79
+            ],
+            "e2e_p95_ms": [
+              20.0,
+              116.48
+            ],
+            "e2e_p99_ms": [
+              96.25,
+              195.7
+            ]
+          }
+        },
+        "burst": {
+          "in_flight": 16,
+          "closed_subscribers_all": [
+            0,
+            0,
+            174,
+            0
+          ],
+          "server_close_decisions_total": {
+            "1013": 174
+          },
+          "delivered_all": [
+            200000,
+            200000,
+            108899,
+            200000
+          ],
+          "delivered_per_s": 22225.5,
+          "e2e_p50_ms": 739.08,
+          "e2e_p95_ms": 1811.93,
+          "e2e_p99_ms": 2056.74,
+          "server_cpu_share": 1.3,
+          "busiest_client_cpu_share": 0.52,
+          "client_loop_lag_max_ms_all": [
+            114.9,
+            151.2,
+            116.9,
+            139.2
+          ],
+          "client_unread_max_bytes_all": [
+            328,
+            1640,
+            328,
+            246
+          ]
+        },
+        "unexpected_closes": {
+          "graphql": 174,
+          "realtime": 0
+        },
+        "incomplete_rounds": 0,
+        "server": {
+          "peak_rss_mib": 284.7,
+          "cpu_seconds": 20.1
+        }
+      },
+      "runs": [
+        {
+          "event": "created",
+          "graphql": {
+            "open_seconds": 0.208,
+            "client_processes": 1,
+            "in_flight": 1,
+            "publishes": 1000,
+            "subscribers": 200,
+            "delivered": 200000,
+            "seconds": 10.429,
+            "delivered_per_s": 19176.4,
+            "e2e_p50_ms": 16.12,
+            "e2e_p95_ms": 21.61,
+            "e2e_p99_ms": 99.85,
+            "busy_retries": 0,
+            "server_close_decisions": {}
+          },
+          "open_loop": null,
+          "burst": {
+            "in_flight": 16,
+            "publishes": 1000,
+            "subscribers": 200,
+            "delivered": 200000,
+            "seconds": 7.799,
+            "delivered_per_s": 25645.3,
+            "e2e_p50_ms": 649.32,
+            "e2e_p95_ms": 973.37,
+            "e2e_p99_ms": 1471.04,
+            "closed_subscribers": 0,
+            "server_close_decisions": {},
+            "wall_s": 7.799,
+            "server_cpu_s": 9.94,
+            "server_cpu_share": 1.27,
+            "client_cpu_s": [
+              4.1
+            ],
+            "client_cpu_share": [
+              0.53
+            ],
+            "client_loop_lag_max_ms": [
+              114.9
+            ],
+            "client_unread_max_bytes": [
+              328
+            ],
+            "client_receive_buffer_bytes": [
+              343919
+            ],
+            "publisher_cpu_s": 4.1,
+            "publisher_loop_lag_max_ms": 114.9
+          },
+          "realtime": null,
+          "refused": null,
+          "unexpected_closes": {
+            "graphql": 0,
+            "realtime": null
+          },
+          "server": {
+            "peak_rss_mib": 222.0,
+            "cpu_seconds": 20.67
+          },
+          "load_average": {
+            "before": [
+              10.36,
+              16.59,
+              16.91
+            ],
+            "after": [
+              10.13,
+              16.03,
+              16.7
+            ]
+          }
+        },
+        {
+          "event": "created",
+          "graphql": {
+            "open_seconds": 0.162,
+            "client_processes": 1,
+            "in_flight": 1,
+            "publishes": 1000,
+            "subscribers": 200,
+            "delivered": 200000,
+            "seconds": 10.003,
+            "delivered_per_s": 19994.9,
+            "e2e_p50_ms": 15.33,
+            "e2e_p95_ms": 22.68,
+            "e2e_p99_ms": 101.09,
+            "busy_retries": 0,
+            "server_close_decisions": {}
+          },
+          "open_loop": null,
+          "burst": {
+            "in_flight": 16,
+            "publishes": 1000,
+            "subscribers": 200,
+            "delivered": 200000,
+            "seconds": 15.057,
+            "delivered_per_s": 13283.2,
+            "e2e_p50_ms": 659.3,
+            "e2e_p95_ms": 5388.69,
+            "e2e_p99_ms": 6242.77,
+            "closed_subscribers": 0,
+            "server_close_decisions": {},
+            "wall_s": 15.058,
+            "server_cpu_s": 10.52,
+            "server_cpu_share": 0.7,
+            "client_cpu_s": [
+              4.39
+            ],
+            "client_cpu_share": [
+              0.29
+            ],
+            "client_loop_lag_max_ms": [
+              151.2
+            ],
+            "client_unread_max_bytes": [
+              1640
+            ],
+            "client_receive_buffer_bytes": [
+              343919
+            ],
+            "publisher_cpu_s": 4.39,
+            "publisher_loop_lag_max_ms": 151.2
+          },
+          "realtime": null,
+          "refused": null,
+          "unexpected_closes": {
+            "graphql": 0,
+            "realtime": null
+          },
+          "server": {
+            "peak_rss_mib": 224.5,
+            "cpu_seconds": 20.91
+          },
+          "load_average": {
+            "before": [
+              10.13,
+              16.03,
+              16.7
+            ],
+            "after": [
+              12.21,
+              15.91,
+              16.63
+            ]
+          }
+        },
+        {
+          "event": "created",
+          "graphql": {
+            "open_seconds": 0.406,
+            "client_processes": 1,
+            "in_flight": 1,
+            "publishes": 1000,
+            "subscribers": 200,
+            "delivered": 200000,
+            "seconds": 20.61,
+            "delivered_per_s": 9704.0,
+            "e2e_p50_ms": 21.79,
+            "e2e_p95_ms": 116.48,
+            "e2e_p99_ms": 195.7,
+            "busy_retries": 0,
+            "server_close_decisions": {
+              "1013": 174
+            }
+          },
+          "open_loop": null,
+          "burst": {
+            "in_flight": 16,
+            "publishes": 1000,
+            "subscribers": 26,
+            "delivered": 108899,
+            "seconds": 5.791,
+            "delivered_per_s": 18805.7,
+            "e2e_p50_ms": 818.85,
+            "e2e_p95_ms": 1845.77,
+            "e2e_p99_ms": 2006.31,
+            "closed_subscribers": 174,
+            "server_close_decisions": {
+              "1013": 174
+            },
+            "wall_s": 5.793,
+            "server_cpu_s": 7.77,
+            "server_cpu_share": 1.34,
+            "client_cpu_s": [
+              2.95
+            ],
+            "client_cpu_share": [
+              0.51
+            ],
+            "client_loop_lag_max_ms": [
+              116.9
+            ],
+            "client_unread_max_bytes": [
+              328
+            ],
+            "client_receive_buffer_bytes": [
+              343919
+            ],
+            "publisher_cpu_s": 2.95,
+            "publisher_loop_lag_max_ms": 116.9
+          },
+          "realtime": null,
+          "refused": null,
+          "unexpected_closes": {
+            "graphql": 174,
+            "realtime": null
+          },
+          "server": {
+            "peak_rss_mib": 358.6,
+            "cpu_seconds": 19.43
+          },
+          "load_average": {
+            "before": [
+              12.21,
+              15.91,
+              16.63
+            ],
+            "after": [
+              14.49,
+              16.21,
+              16.71
+            ]
+          }
+        },
+        {
+          "event": "created",
+          "graphql": {
+            "open_seconds": 0.152,
+            "client_processes": 1,
+            "in_flight": 1,
+            "publishes": 1000,
+            "subscribers": 200,
+            "delivered": 200000,
+            "seconds": 8.848,
+            "delivered_per_s": 22604.6,
+            "e2e_p50_ms": 13.7,
+            "e2e_p95_ms": 20.0,
+            "e2e_p99_ms": 96.25,
+            "busy_retries": 0,
+            "server_close_decisions": {}
+          },
+          "open_loop": null,
+          "burst": {
+            "in_flight": 16,
+            "publishes": 1000,
+            "subscribers": 200,
+            "delivered": 200000,
+            "seconds": 7.434,
+            "delivered_per_s": 26905.0,
+            "e2e_p50_ms": 1386.17,
+            "e2e_p95_ms": 1778.09,
+            "e2e_p99_ms": 2107.18,
+            "closed_subscribers": 0,
+            "server_close_decisions": {},
+            "wall_s": 7.434,
+            "server_cpu_s": 9.88,
+            "server_cpu_share": 1.33,
+            "client_cpu_s": [
+              3.93
+            ],
+            "client_cpu_share": [
+              0.53
+            ],
+            "client_loop_lag_max_ms": [
+              139.2
+            ],
+            "client_unread_max_bytes": [
+              246
+            ],
+            "client_receive_buffer_bytes": [
+              343919
+            ],
+            "publisher_cpu_s": 3.93,
+            "publisher_loop_lag_max_ms": 139.2
+          },
+          "realtime": null,
+          "refused": null,
+          "unexpected_closes": {
+            "graphql": 0,
+            "realtime": null
+          },
+          "server": {
+            "peak_rss_mib": 344.9,
+            "cpu_seconds": 19.63
+          },
+          "load_average": {
+            "before": [
+              14.49,
+              16.21,
+              16.71
+            ],
+            "after": [
+              12.93,
+              15.74,
+              16.53
+            ]
+          }
+        }
+      ]
+    },
+    "paths_created_200_subscribers_burst_16_client_processes_2_unread": {
+      "meta": {
+        "date": "2026-12-13T01:30:03+00:00",
+        "commit": "eacb9190",
+        "machine": "Darwin arm64, 10 CPUs",
+        "load_average_before": [
+          12.93,
+          15.74,
+          16.53
+        ],
+        "load_average_after": [
+          10.33,
+          14.04,
+          15.78
+        ],
+        "server": "local Granian, 1 worker, memory broker, SQLite",
+        "args": {
+          "mode": "fanout",
+          "subscribers": 200,
+          "runs": 4,
+          "callers": 1,
+          "open_concurrency": 200,
+          "event": "created",
+          "publishes": 1000,
+          "selection": "flat",
+          "refused_groups": 0,
+          "open_loop": false,
+          "max_in_flight": null,
+          "burst": 16,
+          "client_processes": 2,
+          "realtime": false
+        },
+        "send_queue": 256,
+        "idle_timeout": 3600,
+        "note": "diagnostic re-run with client_unread_max_bytes (FIONREAD every 50 ms) and the server logging which queue closed each socket"
+      },
+      "median": {
+        "graphql": {
+          "delivered_per_s": 21435.6,
+          "e2e_p50_ms": 13.6,
+          "e2e_p95_ms": 18.7,
+          "e2e_p99_ms": 23.3,
+          "range": {
+            "delivered_per_s": [
+              20969.0,
+              21989.4
+            ],
+            "e2e_p50_ms": [
+              13.57,
+              13.88
+            ],
+            "e2e_p95_ms": [
+              18.34,
+              19.26
+            ],
+            "e2e_p99_ms": [
+              21.69,
+              31.0
+            ]
+          }
+        },
+        "burst": {
+          "in_flight": 16,
+          "closed_subscribers_all": [
+            0,
+            0,
+            0,
+            0
+          ],
+          "server_close_decisions_total": {},
+          "delivered_all": [
+            200000,
+            200000,
+            200000,
+            200000
+          ],
+          "delivered_per_s": 26285.45,
+          "e2e_p50_ms": 1003.39,
+          "e2e_p95_ms": 1444.86,
+          "e2e_p99_ms": 1908.11,
+          "server_cpu_share": 1.25,
+          "busiest_client_cpu_share": 0.3,
+          "client_loop_lag_max_ms_all": [
+            3.6,
+            9.8,
+            8.4,
+            5.2
+          ],
+          "client_unread_max_bytes_all": [
+            82,
+            164,
+            82,
+            82
+          ]
+        },
+        "unexpected_closes": {
+          "graphql": 0,
+          "realtime": 0
+        },
+        "incomplete_rounds": 0,
+        "server": {
+          "peak_rss_mib": 224.6,
+          "cpu_seconds": 19.3
+        }
+      },
+      "runs": [
+        {
+          "event": "created",
+          "graphql": {
+            "open_seconds": 0.262,
+            "client_processes": 2,
+            "in_flight": 1,
+            "publishes": 1000,
+            "subscribers": 200,
+            "delivered": 200000,
+            "seconds": 9.413,
+            "delivered_per_s": 21247.9,
+            "e2e_p50_ms": 13.59,
+            "e2e_p95_ms": 18.7,
+            "e2e_p99_ms": 21.69,
+            "busy_retries": 0,
+            "server_close_decisions": {}
+          },
+          "open_loop": null,
+          "burst": {
+            "in_flight": 16,
+            "publishes": 1000,
+            "subscribers": 200,
+            "delivered": 200000,
+            "seconds": 7.915,
+            "delivered_per_s": 25267.6,
+            "e2e_p50_ms": 1112.45,
+            "e2e_p95_ms": 1511.01,
+            "e2e_p99_ms": 2039.49,
+            "closed_subscribers": 0,
+            "server_close_decisions": {},
+            "wall_s": 7.918,
+            "server_cpu_s": 9.66,
+            "server_cpu_share": 1.22,
+            "client_cpu_s": [
+              2.3,
+              2.32
+            ],
+            "client_cpu_share": [
+              0.29,
+              0.29
+            ],
+            "client_loop_lag_max_ms": [
+              3.6,
+              3.2
+            ],
+            "client_unread_max_bytes": [
+              82,
+              82
+            ],
+            "client_receive_buffer_bytes": [
+              343919,
+              343919
+            ],
+            "publisher_cpu_s": 1.37,
+            "publisher_loop_lag_max_ms": 101.5
+          },
+          "realtime": null,
+          "refused": null,
+          "unexpected_closes": {
+            "graphql": 0,
+            "realtime": null
+          },
+          "server": {
+            "peak_rss_mib": 230.3,
+            "cpu_seconds": 19.39
+          },
+          "load_average": {
+            "before": [
+              12.93,
+              15.74,
+              16.53
+            ],
+            "after": [
+              11.55,
+              15.24,
+              16.33
+            ]
+          }
+        },
+        {
+          "event": "created",
+          "graphql": {
+            "open_seconds": 0.265,
+            "client_processes": 2,
+            "in_flight": 1,
+            "publishes": 1000,
+            "subscribers": 200,
+            "delivered": 200000,
+            "seconds": 9.249,
+            "delivered_per_s": 21623.2,
+            "e2e_p50_ms": 13.57,
+            "e2e_p95_ms": 18.74,
+            "e2e_p99_ms": 22.53,
+            "busy_retries": 0,
+            "server_close_decisions": {}
+          },
+          "open_loop": null,
+          "burst": {
+            "in_flight": 16,
+            "publishes": 1000,
+            "subscribers": 200,
+            "delivered": 200000,
+            "seconds": 7.176,
+            "delivered_per_s": 27870.2,
+            "e2e_p50_ms": 847.48,
+            "e2e_p95_ms": 1378.7,
+            "e2e_p99_ms": 1776.73,
+            "closed_subscribers": 0,
+            "server_close_decisions": {},
+            "wall_s": 7.178,
+            "server_cpu_s": 9.48,
+            "server_cpu_share": 1.32,
+            "client_cpu_s": [
+              2.37,
+              2.39
+            ],
+            "client_cpu_share": [
+              0.33,
+              0.33
+            ],
+            "client_loop_lag_max_ms": [
+              5.3,
+              9.8
+            ],
+            "client_unread_max_bytes": [
+              164,
+              82
+            ],
+            "client_receive_buffer_bytes": [
+              343919,
+              343919
+            ],
+            "publisher_cpu_s": 1.38,
+            "publisher_loop_lag_max_ms": 99.2
+          },
+          "realtime": null,
+          "refused": null,
+          "unexpected_closes": {
+            "graphql": 0,
+            "realtime": null
+          },
+          "server": {
+            "peak_rss_mib": 241.5,
+            "cpu_seconds": 19.13
+          },
+          "load_average": {
+            "before": [
+              11.55,
+              15.24,
+              16.33
+            ],
+            "after": [
+              10.42,
+              14.66,
+              16.09
+            ]
+          }
+        },
+        {
+          "event": "created",
+          "graphql": {
+            "open_seconds": 0.242,
+            "client_processes": 2,
+            "in_flight": 1,
+            "publishes": 1000,
+            "subscribers": 200,
+            "delivered": 200000,
+            "seconds": 9.538,
+            "delivered_per_s": 20969.0,
+            "e2e_p50_ms": 13.88,
+            "e2e_p95_ms": 18.34,
+            "e2e_p99_ms": 31.0,
+            "busy_retries": 0,
+            "server_close_decisions": {}
+          },
+          "open_loop": null,
+          "burst": {
+            "in_flight": 16,
+            "publishes": 1000,
+            "subscribers": 200,
+            "delivered": 200000,
+            "seconds": 8.852,
+            "delivered_per_s": 22594.1,
+            "e2e_p50_ms": 1202.64,
+            "e2e_p95_ms": 1802.95,
+            "e2e_p99_ms": 2502.38,
+            "closed_subscribers": 0,
+            "server_close_decisions": {},
+            "wall_s": 8.948,
+            "server_cpu_s": 10.01,
+            "server_cpu_share": 1.12,
+            "client_cpu_s": [
+              2.17,
+              2.16
+            ],
+            "client_cpu_share": [
+              0.24,
+              0.24
+            ],
+            "client_loop_lag_max_ms": [
+              8.4,
+              8.2
+            ],
+            "client_unread_max_bytes": [
+              82,
+              82
+            ],
+            "client_receive_buffer_bytes": [
+              343919,
+              343919
+            ],
+            "publisher_cpu_s": 1.46,
+            "publisher_loop_lag_max_ms": 120.5
+          },
+          "realtime": null,
+          "refused": null,
+          "unexpected_closes": {
+            "graphql": 0,
+            "realtime": null
+          },
+          "server": {
+            "peak_rss_mib": 218.9,
+            "cpu_seconds": 19.84
+          },
+          "load_average": {
+            "before": [
+              10.42,
+              14.66,
+              16.09
+            ],
+            "after": [
+              10.23,
+              14.34,
+              15.94
+            ]
+          }
+        },
+        {
+          "event": "created",
+          "graphql": {
+            "open_seconds": 0.25,
+            "client_processes": 2,
+            "in_flight": 1,
+            "publishes": 1000,
+            "subscribers": 200,
+            "delivered": 200000,
+            "seconds": 9.095,
+            "delivered_per_s": 21989.4,
+            "e2e_p50_ms": 13.58,
+            "e2e_p95_ms": 19.26,
+            "e2e_p99_ms": 24.16,
+            "busy_retries": 0,
+            "server_close_decisions": {}
+          },
+          "open_loop": null,
+          "burst": {
+            "in_flight": 16,
+            "publishes": 1000,
+            "subscribers": 200,
+            "delivered": 200000,
+            "seconds": 7.325,
+            "delivered_per_s": 27303.3,
+            "e2e_p50_ms": 894.33,
+            "e2e_p95_ms": 1368.3,
+            "e2e_p99_ms": 1715.86,
+            "closed_subscribers": 0,
+            "server_close_decisions": {},
+            "wall_s": 7.328,
+            "server_cpu_s": 9.47,
+            "server_cpu_share": 1.29,
+            "client_cpu_s": [
+              2.27,
+              2.25
+            ],
+            "client_cpu_share": [
+              0.31,
+              0.31
+            ],
+            "client_loop_lag_max_ms": [
+              5.2,
+              2.6
+            ],
+            "client_unread_max_bytes": [
+              82,
+              82
+            ],
+            "client_receive_buffer_bytes": [
+              343919,
+              343919
+            ],
+            "publisher_cpu_s": 1.37,
+            "publisher_loop_lag_max_ms": 118.4
+          },
+          "realtime": null,
+          "refused": null,
+          "unexpected_closes": {
+            "graphql": 0,
+            "realtime": null
+          },
+          "server": {
+            "peak_rss_mib": 217.6,
+            "cpu_seconds": 19.0
+          },
+          "load_average": {
+            "before": [
+              10.23,
+              14.34,
+              15.94
+            ],
+            "after": [
+              10.33,
+              14.04,
+              15.78
+            ]
+          }
+        }
+      ]
+    },
+    "paths_created_200_subscribers_burst_16_client_processes_1_tcp": {
+      "meta": {
+        "date": "2026-12-13T01:47:13+00:00",
+        "commit": "4b8e2213",
+        "machine": "Darwin arm64, 10 CPUs",
+        "load_average_before": [
+          19.28,
+          18.35,
+          18.52
+        ],
+        "load_average_after": [
+          18.9,
+          20.17,
+          19.38
+        ],
+        "server": "local Granian, 1 worker, memory broker, SQLite",
+        "args": {
+          "mode": "fanout",
+          "subscribers": 200,
+          "runs": 4,
+          "callers": 1,
+          "open_concurrency": 200,
+          "event": "created",
+          "publishes": 1000,
+          "selection": "flat",
+          "refused_groups": 0,
+          "open_loop": false,
+          "max_in_flight": null,
+          "burst": 16,
+          "client_processes": 1,
+          "realtime": false
+        },
+        "send_queue": 256,
+        "idle_timeout": 3600,
+        "note": "diagnostic: netstat sampled every 0.1 s outside the bench during these runs (Recv-Q/Send-Q of both ends; not stored here, summarised in bench/RESULTS.md); server logging on"
+      },
+      "median": {
+        "graphql": {
+          "delivered_per_s": 6007.2,
+          "e2e_p50_ms": 35.2,
+          "e2e_p95_ms": 154.3,
+          "e2e_p99_ms": 207.0,
+          "range": {
+            "delivered_per_s": [
+              4308.4,
+              13896.3
+            ],
+            "e2e_p50_ms": [
+              19.93,
+              51.58
+            ],
+            "e2e_p95_ms": [
+              60.46,
+              187.94
+            ],
+            "e2e_p99_ms": [
+              131.22,
+              268.66
+            ]
+          }
+        },
+        "burst": {
+          "in_flight": 16,
+          "closed_subscribers_all": [
+            0,
+            0,
+            0,
+            200
+          ],
+          "server_close_decisions_total": {
+            "1013": 200
+          },
+          "delivered_all": [
+            200000,
+            200000,
+            200000,
+            99900
+          ],
+          "delivered_per_s": 12445.45,
+          "e2e_p50_ms": 4002.4,
+          "e2e_p95_ms": 6554.9,
+          "e2e_p99_ms": 7262.57,
+          "server_cpu_share": 0.81,
+          "busiest_client_cpu_share": 0.33,
+          "client_loop_lag_max_ms_all": [
+            165.6,
+            192.6,
+            185.6,
+            133.1
+          ],
+          "client_unread_max_bytes_all": [
+            246,
+            492,
+            410,
+            246
+          ]
+        },
+        "unexpected_closes": {
+          "graphql": 200,
+          "realtime": 0
+        },
+        "incomplete_rounds": 0,
+        "server": {
+          "peak_rss_mib": 185.5,
+          "cpu_seconds": 23.5
+        }
+      },
+      "runs": [
+        {
+          "event": "created",
+          "graphql": {
+            "open_seconds": 0.2,
+            "client_processes": 1,
+            "in_flight": 1,
+            "publishes": 1000,
+            "subscribers": 200,
+            "delivered": 200000,
+            "seconds": 14.392,
+            "delivered_per_s": 13896.3,
+            "e2e_p50_ms": 19.93,
+            "e2e_p95_ms": 60.46,
+            "e2e_p99_ms": 131.22,
+            "busy_retries": 0,
+            "server_close_decisions": {}
+          },
+          "open_loop": null,
+          "burst": {
+            "in_flight": 16,
+            "publishes": 1000,
+            "subscribers": 200,
+            "delivered": 200000,
+            "seconds": 9.434,
+            "delivered_per_s": 21200.7,
+            "e2e_p50_ms": 843.96,
+            "e2e_p95_ms": 1526.62,
+            "e2e_p99_ms": 1867.11,
+            "closed_subscribers": 0,
+            "server_close_decisions": {},
+            "wall_s": 9.434,
+            "server_cpu_s": 11.24,
+            "server_cpu_share": 1.19,
+            "client_cpu_s": [
+              4.64
+            ],
+            "client_cpu_share": [
+              0.49
+            ],
+            "client_loop_lag_max_ms": [
+              165.6
+            ],
+            "client_unread_max_bytes": [
+              246
+            ],
+            "client_receive_buffer_bytes": [
+              343936
+            ],
+            "publisher_cpu_s": 4.64,
+            "publisher_loop_lag_max_ms": 165.6
+          },
+          "realtime": null,
+          "refused": null,
+          "unexpected_closes": {
+            "graphql": 0,
+            "realtime": null
+          },
+          "server": {
+            "peak_rss_mib": 188.5,
+            "cpu_seconds": 22.89
+          },
+          "load_average": {
+            "before": [
+              19.28,
+              18.35,
+              18.52
+            ],
+            "after": [
+              18.72,
+              18.32,
+              18.5
+            ]
+          }
+        },
+        {
+          "event": "created",
+          "graphql": {
+            "open_seconds": 0.257,
+            "client_processes": 1,
+            "in_flight": 1,
+            "publishes": 1000,
+            "subscribers": 200,
+            "delivered": 200000,
+            "seconds": 31.0,
+            "delivered_per_s": 6451.7,
+            "e2e_p50_ms": 33.71,
+            "e2e_p95_ms": 146.8,
+            "e2e_p99_ms": 198.11,
+            "busy_retries": 1,
+            "server_close_decisions": {}
+          },
+          "open_loop": null,
+          "burst": {
+            "in_flight": 16,
+            "publishes": 1000,
+            "subscribers": 200,
+            "delivered": 200000,
+            "seconds": 26.614,
+            "delivered_per_s": 7514.8,
+            "e2e_p50_ms": 7160.84,
+            "e2e_p95_ms": 11315.43,
+            "e2e_p99_ms": 12632.12,
+            "closed_subscribers": 0,
+            "server_close_decisions": {},
+            "wall_s": 26.615,
+            "server_cpu_s": 11.82,
+            "server_cpu_share": 0.44,
+            "client_cpu_s": [
+              5.04
+            ],
+            "client_cpu_share": [
+              0.19
+            ],
+            "client_loop_lag_max_ms": [
+              192.6
+            ],
+            "client_unread_max_bytes": [
+              492
+            ],
+            "client_receive_buffer_bytes": [
+              343919
+            ],
+            "publisher_cpu_s": 5.04,
+            "publisher_loop_lag_max_ms": 192.6
+          },
+          "realtime": null,
+          "refused": null,
+          "unexpected_closes": {
+            "graphql": 0,
+            "realtime": null
+          },
+          "server": {
+            "peak_rss_mib": 182.5,
+            "cpu_seconds": 24.79
+          },
+          "load_average": {
+            "before": [
+              18.72,
+              18.32,
+              18.5
+            ],
+            "after": [
+              25.16,
+              20.36,
+              19.26
+            ]
+          }
+        },
+        {
+          "event": "created",
+          "graphql": {
+            "open_seconds": 0.304,
+            "client_processes": 1,
+            "in_flight": 1,
+            "publishes": 1000,
+            "subscribers": 200,
+            "delivered": 200000,
+            "seconds": 46.421,
+            "delivered_per_s": 4308.4,
+            "e2e_p50_ms": 51.58,
+            "e2e_p95_ms": 187.94,
+            "e2e_p99_ms": 268.66,
+            "busy_retries": 1,
+            "server_close_decisions": {}
+          },
+          "open_loop": null,
+          "burst": {
+            "in_flight": 16,
+            "publishes": 1000,
+            "subscribers": 200,
+            "delivered": 200000,
+            "seconds": 26.453,
+            "delivered_per_s": 7560.6,
+            "e2e_p50_ms": 8125.59,
+            "e2e_p95_ms": 11381.71,
+            "e2e_p99_ms": 13302.95,
+            "closed_subscribers": 0,
+            "server_close_decisions": {},
+            "wall_s": 26.453,
+            "server_cpu_s": 11.52,
+            "server_cpu_share": 0.44,
+            "client_cpu_s": [
+              4.9
+            ],
+            "client_cpu_share": [
+              0.19
+            ],
+            "client_loop_lag_max_ms": [
+              185.6
+            ],
+            "client_unread_max_bytes": [
+              410
+            ],
+            "client_receive_buffer_bytes": [
+              343983
+            ],
+            "publisher_cpu_s": 4.9,
+            "publisher_loop_lag_max_ms": 185.6
+          },
+          "realtime": null,
+          "refused": null,
+          "unexpected_closes": {
+            "graphql": 0,
+            "realtime": null
+          },
+          "server": {
+            "peak_rss_mib": 181.6,
+            "cpu_seconds": 24.06
+          },
+          "load_average": {
+            "before": [
+              25.16,
+              20.36,
+              19.26
+            ],
+            "after": [
+              21.85,
+              20.64,
+              19.48
+            ]
+          }
+        },
+        {
+          "event": "created",
+          "graphql": {
+            "open_seconds": 0.241,
+            "client_processes": 1,
+            "in_flight": 1,
+            "publishes": 1000,
+            "subscribers": 200,
+            "delivered": 200000,
+            "seconds": 35.954,
+            "delivered_per_s": 5562.7,
+            "e2e_p50_ms": 36.61,
+            "e2e_p95_ms": 161.83,
+            "e2e_p99_ms": 215.93,
+            "busy_retries": 0,
+            "server_close_decisions": {
+              "1013": 200
+            }
+          },
+          "open_loop": null,
+          "burst": {
+            "in_flight": 16,
+            "publishes": 1000,
+            "subscribers": 0,
+            "delivered": 99900,
+            "seconds": 5.764,
+            "delivered_per_s": 17330.3,
+            "e2e_p50_ms": 582.15,
+            "e2e_p95_ms": 1794.37,
+            "e2e_p99_ms": 1893.02,
+            "closed_subscribers": 200,
+            "server_close_decisions": {
+              "1013": 200
+            },
+            "wall_s": 6.233,
+            "server_cpu_s": 7.59,
+            "server_cpu_share": 1.22,
+            "client_cpu_s": [
+              2.98
+            ],
+            "client_cpu_share": [
+              0.48
+            ],
+            "client_loop_lag_max_ms": [
+              133.1
+            ],
+            "client_unread_max_bytes": [
+              246
+            ],
+            "client_receive_buffer_bytes": [
+              344000
+            ],
+            "publisher_cpu_s": 2.98,
+            "publisher_loop_lag_max_ms": 133.1
+          },
+          "realtime": null,
+          "refused": null,
+          "unexpected_closes": {
+            "graphql": 200,
+            "realtime": null
+          },
+          "server": {
+            "peak_rss_mib": 331.9,
+            "cpu_seconds": 19.75
+          },
+          "load_average": {
+            "before": [
+              21.85,
+              20.64,
+              19.48
+            ],
+            "after": [
+              18.9,
+              20.17,
+              19.38
+            ]
+          }
+        }
+      ]
+    },
+    "paths_created_200_subscribers_burst_16_client_processes_1_send_queue_4096": {
+      "meta": {
+        "date": "2026-12-13T01:49:41+00:00",
+        "commit": "4b8e2213",
+        "machine": "Darwin arm64, 10 CPUs",
+        "load_average_before": [
+          18.9,
+          20.17,
+          19.38
+        ],
+        "load_average_after": [
+          22.45,
+          20.05,
+          19.37
+        ],
+        "server": "local Granian, 1 worker, memory broker, SQLite",
+        "args": {
+          "mode": "fanout",
+          "subscribers": 200,
+          "runs": 4,
+          "callers": 1,
+          "open_concurrency": 200,
+          "event": "created",
+          "publishes": 1000,
+          "selection": "flat",
+          "refused_groups": 0,
+          "open_loop": false,
+          "max_in_flight": null,
+          "burst": 16,
+          "client_processes": 1,
+          "realtime": false
+        },
+        "send_queue": 4096,
+        "idle_timeout": 3600,
+        "note": "diagnostic: the same burst with REALTIME_SEND_QUEUE=4096"
+      },
+      "median": {
+        "graphql": {
+          "delivered_per_s": 18829.6,
+          "e2e_p50_ms": 16.5,
+          "e2e_p95_ms": 32.0,
+          "e2e_p99_ms": 127.0,
+          "range": {
+            "delivered_per_s": [
+              6477.8,
+              27454.3
+            ],
+            "e2e_p50_ms": [
+              11.59,
+              30.89
+            ],
+            "e2e_p95_ms": [
+              15.37,
+              156.94
+            ],
+            "e2e_p99_ms": [
+              89.16,
+              206.12
+            ]
+          }
+        },
+        "burst": {
+          "in_flight": 16,
+          "closed_subscribers_all": [
+            0,
+            0,
+            0,
+            0
+          ],
+          "server_close_decisions_total": {},
+          "delivered_all": [
+            200000,
+            200000,
+            200000,
+            200000
+          ],
+          "delivered_per_s": 16421.6,
+          "e2e_p50_ms": 3410.21,
+          "e2e_p95_ms": 4451.82,
+          "e2e_p99_ms": 5178.11,
+          "server_cpu_share": 0.84,
+          "busiest_client_cpu_share": 0.35,
+          "client_loop_lag_max_ms_all": [
+            140.7,
+            215.4,
+            192.1,
+            163.8
+          ],
+          "client_unread_max_bytes_all": [
+            2050,
+            5002,
+            410,
+            164
+          ]
+        },
+        "unexpected_closes": {
+          "graphql": 0,
+          "realtime": 0
+        },
+        "incomplete_rounds": 0,
+        "server": {
+          "peak_rss_mib": 386.1,
+          "cpu_seconds": 20.8
+        }
+      },
+      "runs": [
+        {
+          "event": "created",
+          "graphql": {
+            "open_seconds": 0.19,
+            "client_processes": 1,
+            "in_flight": 1,
+            "publishes": 1000,
+            "subscribers": 200,
+            "delivered": 200000,
+            "seconds": 7.474,
+            "delivered_per_s": 26760.0,
+            "e2e_p50_ms": 11.67,
+            "e2e_p95_ms": 16.51,
+            "e2e_p99_ms": 92.41,
+            "busy_retries": 0,
+            "server_close_decisions": {}
+          },
+          "open_loop": null,
+          "burst": {
+            "in_flight": 16,
+            "publishes": 1000,
+            "subscribers": 200,
+            "delivered": 200000,
+            "seconds": 6.232,
+            "delivered_per_s": 32093.2,
+            "e2e_p50_ms": 1740.78,
+            "e2e_p95_ms": 2667.98,
+            "e2e_p99_ms": 2820.51,
+            "closed_subscribers": 0,
+            "server_close_decisions": {},
+            "wall_s": 6.233,
+            "server_cpu_s": 8.81,
+            "server_cpu_share": 1.41,
+            "client_cpu_s": [
+              3.34
+            ],
+            "client_cpu_share": [
+              0.54
+            ],
+            "client_loop_lag_max_ms": [
+              140.7
+            ],
+            "client_unread_max_bytes": [
+              2050
+            ],
+            "client_receive_buffer_bytes": [
+              343919
+            ],
+            "publisher_cpu_s": 3.34,
+            "publisher_loop_lag_max_ms": 140.7
+          },
+          "realtime": null,
+          "refused": null,
+          "unexpected_closes": {
+            "graphql": 0,
+            "realtime": null
+          },
+          "server": {
+            "peak_rss_mib": 599.2,
+            "cpu_seconds": 17.48
+          },
+          "load_average": {
+            "before": [
+              18.9,
+              20.17,
+              19.38
+            ],
+            "after": [
+              15.39,
+              19.3,
+              19.09
+            ]
+          }
+        },
+        {
+          "event": "created",
+          "graphql": {
+            "open_seconds": 0.138,
+            "client_processes": 1,
+            "in_flight": 1,
+            "publishes": 1000,
+            "subscribers": 200,
+            "delivered": 200000,
+            "seconds": 7.285,
+            "delivered_per_s": 27454.3,
+            "e2e_p50_ms": 11.59,
+            "e2e_p95_ms": 15.37,
+            "e2e_p99_ms": 89.16,
+            "busy_retries": 0,
+            "server_close_decisions": {}
+          },
+          "open_loop": null,
+          "burst": {
+            "in_flight": 16,
+            "publishes": 1000,
+            "subscribers": 200,
+            "delivered": 200000,
+            "seconds": 9.004,
+            "delivered_per_s": 22213.1,
+            "e2e_p50_ms": 3127.97,
+            "e2e_p95_ms": 3819.69,
+            "e2e_p99_ms": 4001.49,
+            "closed_subscribers": 0,
+            "server_close_decisions": {},
+            "wall_s": 9.005,
+            "server_cpu_s": 9.59,
+            "server_cpu_share": 1.06,
+            "client_cpu_s": [
+              3.87
+            ],
+            "client_cpu_share": [
+              0.43
+            ],
+            "client_loop_lag_max_ms": [
+              215.4
+            ],
+            "client_unread_max_bytes": [
+              5002
+            ],
+            "client_receive_buffer_bytes": [
+              343919
+            ],
+            "publisher_cpu_s": 3.87,
+            "publisher_loop_lag_max_ms": 215.4
+          },
+          "realtime": null,
+          "refused": null,
+          "unexpected_closes": {
+            "graphql": 0,
+            "realtime": null
+          },
+          "server": {
+            "peak_rss_mib": 561.6,
+            "cpu_seconds": 18.09
+          },
+          "load_average": {
+            "before": [
+              15.39,
+              19.3,
+              19.09
+            ],
+            "after": [
+              14.81,
+              18.87,
+              18.93
+            ]
+          }
+        },
+        {
+          "event": "created",
+          "graphql": {
+            "open_seconds": 0.18,
+            "client_processes": 1,
+            "in_flight": 1,
+            "publishes": 1000,
+            "subscribers": 200,
+            "delivered": 200000,
+            "seconds": 30.875,
+            "delivered_per_s": 6477.8,
+            "e2e_p50_ms": 30.89,
+            "e2e_p95_ms": 156.94,
+            "e2e_p99_ms": 206.12,
+            "busy_retries": 4,
+            "server_close_decisions": {}
+          },
+          "open_loop": null,
+          "burst": {
+            "in_flight": 16,
+            "publishes": 1000,
+            "subscribers": 200,
+            "delivered": 200000,
+            "seconds": 21.676,
+            "delivered_per_s": 9226.8,
+            "e2e_p50_ms": 4173.42,
+            "e2e_p95_ms": 7313.35,
+            "e2e_p99_ms": 8992.81,
+            "closed_subscribers": 0,
+            "server_close_decisions": {},
+            "wall_s": 21.677,
+            "server_cpu_s": 11.91,
+            "server_cpu_share": 0.55,
+            "client_cpu_s": [
+              5.29
+            ],
+            "client_cpu_share": [
+              0.24
+            ],
+            "client_loop_lag_max_ms": [
+              192.1
+            ],
+            "client_unread_max_bytes": [
+              410
+            ],
+            "client_receive_buffer_bytes": [
+              343919
+            ],
+            "publisher_cpu_s": 5.29,
+            "publisher_loop_lag_max_ms": 192.1
+          },
+          "realtime": null,
+          "refused": null,
+          "unexpected_closes": {
+            "graphql": 0,
+            "realtime": null
+          },
+          "server": {
+            "peak_rss_mib": 190.3,
+            "cpu_seconds": 24.19
+          },
+          "load_average": {
+            "before": [
+              14.81,
+              18.87,
+              18.93
+            ],
+            "after": [
+              18.6,
+              19.31,
+              19.1
+            ]
+          }
+        },
+        {
+          "event": "created",
+          "graphql": {
+            "open_seconds": 0.485,
+            "client_processes": 1,
+            "in_flight": 1,
+            "publishes": 1000,
+            "subscribers": 200,
+            "delivered": 200000,
+            "seconds": 18.35,
+            "delivered_per_s": 10899.2,
+            "e2e_p50_ms": 21.24,
+            "e2e_p95_ms": 47.41,
+            "e2e_p99_ms": 161.56,
+            "busy_retries": 0,
+            "server_close_decisions": {}
+          },
+          "open_loop": null,
+          "burst": {
+            "in_flight": 16,
+            "publishes": 1000,
+            "subscribers": 200,
+            "delivered": 200000,
+            "seconds": 18.815,
+            "delivered_per_s": 10630.1,
+            "e2e_p50_ms": 3692.45,
+            "e2e_p95_ms": 5083.95,
+            "e2e_p99_ms": 6354.73,
+            "closed_subscribers": 0,
+            "server_close_decisions": {},
+            "wall_s": 18.815,
+            "server_cpu_s": 11.75,
+            "server_cpu_share": 0.62,
+            "client_cpu_s": [
+              5.1
+            ],
+            "client_cpu_share": [
+              0.27
+            ],
+            "client_loop_lag_max_ms": [
+              163.8
+            ],
+            "client_unread_max_bytes": [
+              164
+            ],
+            "client_receive_buffer_bytes": [
+              343936
+            ],
+            "publisher_cpu_s": 5.1,
+            "publisher_loop_lag_max_ms": 163.8
+          },
+          "realtime": null,
+          "refused": null,
+          "unexpected_closes": {
+            "graphql": 0,
+            "realtime": null
+          },
+          "server": {
+            "peak_rss_mib": 210.7,
+            "cpu_seconds": 23.59
+          },
+          "load_average": {
+            "before": [
+              18.6,
+              19.31,
+              19.1
+            ],
+            "after": [
+              22.45,
+              20.05,
+              19.37
+            ]
+          }
+        }
+      ]
     }
   }
 }

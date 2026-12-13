@@ -98,6 +98,38 @@ async def test_a_malformed_message_after_auth_is_answered_not_closed(client: Tes
         assert await ws.ping("p1") == {"type": "pong", "id": "p1"}
 
 
+TOO_DEEP = "The JSON is nested more deeply than allowed (64 levels)"
+
+
+@pytest.mark.parametrize("depth", [65, 300, 1025, 30_000])
+async def test_a_message_nested_past_the_cap_is_answered_not_closed(client: TestClient, depth: int) -> None:
+    # REQUEST_MAX_JSON_DEPTH (64): refused before it is decoded, like a message that is not JSON.
+    async with client.websocket() as ws:
+        await ws.send_text('{"type": "call", "id": "c1", "action": "place_order", "input": {"item": ' + "[" * depth + "]" * depth + "}}")
+        answer = await ws.receive_json()
+        assert answer == {"type": "error", "id": None, "error": {"code": "bad_request", "message": TOO_DEEP, "details": None}}
+        assert await ws.ping("p1") == {"type": "pong", "id": "p1"}
+
+
+async def test_a_message_at_the_cap_is_served(client: TestClient) -> None:
+    async with client.websocket() as ws:
+        answer = await ws.call("place_order", {"item": _nested(61)})
+        assert answer["error"]["code"] == "validation_error"  # parsed and run: `item` is a string
+
+
+async def test_an_auth_message_nested_past_the_cap_is_closed_4400(client: TestClient) -> None:
+    async with client.websocket(authenticate=False) as ws:
+        await ws.send_text('{"type": "auth", "token": ' + "[" * 100 + "]" * 100 + "}")
+        assert await ws.closed() == CloseCode.BAD_MESSAGE == 4400
+
+
+def _nested(depth: int) -> list[object]:
+    value: list[object] = []
+    for _ in range(depth - 1):
+        value = [value]
+    return value
+
+
 async def test_a_message_over_the_limit_is_closed_1009(shop: ShopFactory) -> None:
     async with shop(realtime_max_message_bytes=100) as client, client.websocket() as ws:
         await ws.send_json({"type": "ping", "id": "x" * 60, "pad": "y" * 60})

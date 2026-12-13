@@ -7,15 +7,20 @@ from bast.realtime.protocol import (
     MAX_ID_LENGTH,
     Auth,
     Call,
+    ClientMessage,
     Ping,
     ProtocolError,
     Subscribe,
     Unsubscribe,
     error,
     message,
-    parse,
+    parse as parse_message,
     result,
 )
+
+
+def parse(text: str | bytes) -> ClientMessage:
+    return parse_message(text, max_depth=64)
 
 
 def test_auth_with_a_token_and_an_organization() -> None:
@@ -103,3 +108,16 @@ def test_server_messages_are_json_text() -> None:
         "id": "c1",
         "error": {"code": "forbidden", "message": "No", "details": None},
     }
+
+
+@pytest.mark.parametrize("depth", [3, 1025, 100_000])
+def test_a_message_nested_past_the_cap_is_refused_before_it_is_decoded(depth: int) -> None:
+    text = '{"type": "call", "id": "c1", "action": "a", "input": {"x": ' + "[" * depth + "]" * depth + "}}"
+    with pytest.raises(ProtocolError) as caught:
+        parse_message(text, max_depth=4)
+    assert caught.value.message == "The JSON is nested more deeply than allowed (4 levels)"
+
+
+def test_a_message_at_the_cap_is_parsed() -> None:
+    text = '{"type": "call", "id": "c1", "action": "a", "input": {"x": [[]]}}'
+    assert parse_message(text, max_depth=4) == Call(id="c1", action="a", input={"x": [[]]})

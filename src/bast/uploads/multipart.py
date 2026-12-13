@@ -40,6 +40,7 @@ from starlette.requests import Request
 
 from bast.body_limit import too_large
 from bast.errors import InvalidInput, UnsupportedMediaType
+from bast.json_depth import too_deep, too_deep_message
 from bast.uploads.upload import SpooledPart
 
 if TYPE_CHECKING:
@@ -78,8 +79,11 @@ def _spool() -> SpooledTemporaryFile[bytes]:
 class _Collector:
     """The parser's callbacks: the parts as they arrive. Raises InvalidInput from inside the parser."""
 
-    def __init__(self, file_fields: frozenset[str], many: frozenset[str], text_fields: frozenset[str]) -> None:
+    def __init__(
+        self, file_fields: frozenset[str], many: frozenset[str], text_fields: frozenset[str], max_json_depth: int
+    ) -> None:
         self.file_fields = file_fields
+        self.max_json_depth = max_json_depth
         self.many = many
         self.text_fields = text_fields
         self.spools: list[SpooledPart] = []
@@ -170,7 +174,7 @@ class _Collector:
             self.files[name] = self._part
             return
         text = _text(bytes(self._data))
-        value = text if name in self.text_fields else _value(text)
+        value = text if name in self.text_fields else _value(name, text, self.max_json_depth)
         if name == BASE_FIELD:
             if self.base is not None:
                 raise _duplicate(name)
@@ -264,8 +268,11 @@ def _text(value: bytes) -> str:
     raise InvalidInput("A multipart name or field is not valid UTF-8")
 
 
-def _value(text: str) -> Any:
-    """A form field's value: its JSON when it parses, else the string itself."""
+def _value(name: str, text: str, max_depth: int) -> Any:
+    """A form field's value: its JSON when it parses, else the string itself; InvalidInput for JSON nested
+    past `max_depth` (`REQUEST_MAX_JSON_DEPTH`), before it is decoded."""
+    if too_deep(text, max_depth):
+        raise InvalidInput(too_deep_message(max_depth), details={name: "Nested too deeply"})
     try:
         return orjson.loads(text)
     except orjson.JSONDecodeError:
@@ -308,6 +315,7 @@ async def parse_multipart(
     request: Request,
     *,
     max_bytes: int,
+    max_json_depth: int,
     file_fields: frozenset[str],
     many: frozenset[str] = frozenset(),
     text_fields: frozenset[str] = frozenset(),
@@ -316,7 +324,8 @@ async def parse_multipart(
     made, which the caller closes when the request ends (see the module docstring).
 
     `file_fields`: the names a file part may have; `many`: those of them that take a list;
-    `text_fields`: the form fields kept as the string sent (a `str` parameter), never JSON-decoded.
+    `text_fields`: the form fields kept as the string sent (a `str` parameter), never JSON-decoded;
+    `max_json_depth`: how deeply another field's JSON may nest (`REQUEST_MAX_JSON_DEPTH`).
     UnsupportedMediaType for a body that is not `multipart/form-data` with a boundary; TooLarge
     over `max_bytes`; InvalidInput for a malformed body or a refused part."""
     from python_multipart.exceptions import FormParserError
@@ -326,7 +335,7 @@ async def parse_multipart(
     boundary = params.get(b"boundary")
     if media_type != b"multipart/form-data" or not boundary:
         raise UnsupportedMediaType()
-    collector = _Collector(file_fields, many, text_fields)
+    collector = _Collector(file_fields, many, text_fields, max_json_depth)
     callbacks: "MultipartCallbacks" = {
         "on_part_begin": collector.on_part_begin,
         "on_part_data": collector.on_part_data,

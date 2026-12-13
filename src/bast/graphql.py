@@ -153,6 +153,7 @@ from bast._lazy import is_model_class, page_class
 from bast._naming import camel, snake_case
 from bast.actions import ActionSpec
 from bast.body_limit import allow_body
+from bast.json_depth import too_deep, too_deep_message
 from bast.doors import (
     audit_refused_caller,
     error_details,
@@ -1034,6 +1035,16 @@ class GraphQLApp(GraphQL[_RequestContext, None]):
         if _is_subscription(request_data):
             return _over_http()
         return await super().execute_single(request, request_adapter, sub_response, context, root_value, request_data)
+
+    def decode_json(self, data: str | bytes) -> object:
+        """Strawberry's (the standard library's `json`), except that JSON nested past `REQUEST_MAX_JSON_DEPTH`
+        is refused (400 `bad_request`) before it is decoded: `json` would recurse on it, and past some thousand
+        levels raise `RecursionError` (a 500). Every JSON the HTTP door reads comes here: a JSON body, and a
+        multipart request's `operations` and `map`."""
+        max_depth = self._settings.request_max_json_depth
+        if too_deep(data, max_depth):
+            raise StrawberryHTTPException(400, too_deep_message(max_depth))
+        return super().decode_json(data)
 
     async def process_result(self, request: Request, result: ExecutionResult) -> GraphQLHTTPResponse:
         response: GraphQLHTTPResponse = {"data": result.data}

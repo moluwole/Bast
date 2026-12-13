@@ -245,7 +245,9 @@ class ShapeLimiter(SchemaExtension):
     def on_parse(self) -> Iterator[None]:
         """Parse into an `IndexedSource`, which Strawberry then uses (it parses only a document not yet parsed).
         The error of a document that does not parse is left in `parse_options` for `_parse`, which Strawberry
-        calls next: it raises it rather than parse the document again."""
+        calls next: it raises it rather than parse the document again. The key is taken out again once
+        Strawberry's parse is done. Until then, any other `on_parse` hook that parses with `parse_options`
+        would see it. Bast's schema has none: `build_schema` lists its extensions itself."""
         context = self.execution_context
         if context.graphql_document is None and context.query:
             try:
@@ -253,6 +255,7 @@ class ShapeLimiter(SchemaExtension):
             except GraphQLError as error:
                 context.parse_options[_SYNTAX_ERROR] = error  # pyright: ignore[reportGeneralTypeIssues]  # for `_parse`
         yield
+        context.parse_options.pop(_SYNTAX_ERROR, None)  # pyright: ignore[reportGeneralTypeIssues]
 
     def on_validate(self) -> Iterator[None]:
         context = self.execution_context

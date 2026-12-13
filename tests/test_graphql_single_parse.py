@@ -3,14 +3,17 @@ answers that parse's error instead of parsing the document again (`bast._graphql
 graphql-core's own parse gives: same message, same locations."""
 
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable
-from typing import Any, Final
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from typing import Any, ClassVar, Final
 
 import httpx
 import pytest
+import strawberry
 from graphql import GraphQLSyntaxError, parse
+from strawberry.extensions import SchemaExtension
 
 from bast import Bast, Settings
+from bast._graphql_shape import ShapeLimiter
 from tests.support.parse_spy import spy_on_parses
 
 BARE: Final = "tests.apps.bare"
@@ -66,15 +69,20 @@ def graphql_cores_error(query: str) -> dict[str, Any]:
     return {**raised.value.formatted, "extensions": {"code": "bad_request"}}
 
 
+def plain_parse(query: str) -> None:
+    """What Strawberry's second parse did: graphql-core's parse of the `str`, its error located from a plain
+    `Source`."""
+    try:
+        parse(query, max_tokens=MAX_TOKENS)
+    except GraphQLSyntaxError as error:
+        assert error.formatted.get("locations")
+
+
 async def loop_seconds(run: Callable[[], Awaitable[object]]) -> float:
-    """The best of three runs of `run`, in CPU time of the loop's thread (everything an in-process request does
-    runs there): a busy machine slows one run, not the cost."""
-    best = float("inf")
-    for _ in range(3):
-        started = time.thread_time()
-        await run()
-        best = min(best, time.thread_time() - started)
-    return best
+    """CPU time of the loop's thread for one run of `run` (everything an in-process request does runs there)."""
+    started = time.thread_time()
+    await run()
+    return time.thread_time() - started
 
 
 def test_the_late_errors_are_at_the_caps() -> None:
@@ -88,38 +96,92 @@ def test_the_late_errors_are_at_the_caps() -> None:
         assert position >= CAP - 2, (name, position)  # at the end
 
 
+ONE_PARSE: Final = 1.6
+"""How many plain parses of the document a request with a late syntax error may cost. Locally one parse costs
+1.0-1.4 of them and two cost 2.0-2.9: a ratio, so it holds on a runner of any speed."""
+
+
 @pytest.mark.parametrize("name", sorted(LATE_ERRORS))
-async def test_a_late_syntax_error_is_parsed_once(http: httpx.AsyncClient, parses: list[str], name: str) -> None:
+async def test_a_late_syntax_error_costs_one_parse(http: httpx.AsyncClient, name: str) -> None:
+    """The best of seven, the request and a plain parse taken in turn: a busy machine slows a run, not the cost.
+    One pass over 64 KiB is 4-9 ms locally and two were 10-17. CI's runners are about 4.4 times slower, so one
+    pass there is 20-40 ms: under 50 ms."""
     query = LATE_ERRORS[name]
-    assert await error_of(http, query) == graphql_cores_error(query)
-    parses.remove(query)  # graphql_cores_error's own parse
+    await error_of(http, query)  # warm: the first request builds what later ones reuse
+    request = baseline = float("inf")
+    for _ in range(7):
+        request = min(request, await loop_seconds(lambda: error_of(http, query)))
+        started = time.thread_time()
+        plain_parse(query)
+        baseline = min(baseline, time.thread_time() - started)
+    assert request < 0.05, request
+    assert request < ONE_PARSE * baseline, (request, baseline)
+
+
+ERRORS: Final = {
+    "unclosed": "{ quote",
+    "after CRLF and CR": "{ quote }\r\n\r\n  }",  # \r\n and \r are breaks to graphql-core
+    "after U+2028": '{\u2028 quote(text: "x) }',  # U+2028 is not, and the string never closes
+    "after U+0085": "{ quote }\x85\n  ]",
+    "number": "query { quote(text: 1.) }",
+    "escape": '{ quote(text: "\\u{110000}") }',  # an escape past Unicode
+    "blank": "   ",
+    "token cap": "{ " + "quote " * (MAX_TOKENS + 10) + "}",  # the token cap's error
+    **LATE_ERRORS,
+}
+
+
+@pytest.mark.parametrize("name", list(ERRORS))
+async def test_a_syntax_error_is_parsed_once_and_answered_as_graphql_core_gives_it(
+    http: httpx.AsyncClient, parses: list[str], name: str
+) -> None:
+    query = ERRORS[name]
+    expected = graphql_cores_error(query)
+    parses.clear()
+    assert await error_of(http, query) == expected
     assert parses == [query]
 
 
-@pytest.mark.parametrize("name", sorted(LATE_ERRORS))
-async def test_a_late_syntax_error_is_answered_quickly(http: httpx.AsyncClient, name: str) -> None:
-    """One pass over 64 KiB is about 7 ms locally (two were about 17), and CI's runners are about 4.4 times
-    slower than that: the bound leaves room for one pass there, not two."""
-    query = LATE_ERRORS[name]
-    seconds = await loop_seconds(lambda: error_of(http, query))
-    assert seconds < 0.05, seconds
+@pytest.mark.parametrize("body", [{}, {"query": None}, {"query": ""}], ids=["missing", "null", "empty"])
+async def test_a_request_without_a_document_is_answered_400_unparsed(
+    http: httpx.AsyncClient, parses: list[str], body: dict[str, Any]
+) -> None:
+    response = await http.post("/graphql", json=body)
+    assert response.status_code == 400, response.text
+    assert "No GraphQL query found in the request" in response.text
+    assert parses == []
 
 
-ERRORS: Final = [
-    "{ quote",
-    "{ quote }\r\n\r\n  }",  # \r\n and \r are breaks to graphql-core
-    '{\u2028 quote(text: "x) }',  # U+2028 is not, and the string never closes
-    "{ quote }\x85\n  ]",
-    "query { quote(text: 1.) }",
-    "{ quote(text: \"\\u{110000}\") }",  # an escape past Unicode
-    "{ " + "quote " * (MAX_TOKENS + 10) + "}",  # the token cap's error
-    *LATE_ERRORS.values(),
-]
+@strawberry.type
+class _Query:
+    a: int = 1
 
 
-@pytest.mark.parametrize("query", ERRORS, ids=range(len(ERRORS)))
-async def test_a_syntax_error_is_answered_as_graphql_core_gives_it(http: httpx.AsyncClient, query: str) -> None:
-    assert await error_of(http, query) == graphql_cores_error(query)
+class _Options(SchemaExtension):
+    """Keeps `parse_options` as they are once the operation is done."""
+
+    seen: ClassVar[list[dict[str, object]]] = []
+
+    def on_operation(self) -> Iterator[None]:
+        yield
+        _Options.seen.append(dict(self.execution_context.parse_options))
+
+
+@pytest.mark.parametrize("sync", [False, True], ids=["async", "sync"])
+async def test_strawberrys_paths_answer_the_one_parse_and_drop_its_error(parses: list[str], sync: bool) -> None:
+    """Strawberry's synchronous path parses as its asynchronous one does; Bast serves the latter only. The
+    error `on_parse` left for `_parse` is gone once the parse is done."""
+    shape = ShapeLimiter(max_tokens=MAX_TOKENS, max_selections=600, max_overlaps=1000, suggestions=False)
+    schema = strawberry.Schema(_Query, extensions=[lambda: shape, _Options])
+    _Options.seen.clear()
+    expected = graphql_cores_error("{ a")
+    parses.clear()
+    result = schema.execute_sync("{ a") if sync else await schema.execute("{ a")
+    assert result.errors is not None
+    (error,) = result.errors
+    assert {**error.formatted, "extensions": {"code": "bad_request"}} == expected
+    assert parses == ["{ a"]
+    assert _Options.seen == [{"max_tokens": MAX_TOKENS}]
 
 
 def test_strawberry_parses_with_bast_s_parse_even_after_a_reimport() -> None:

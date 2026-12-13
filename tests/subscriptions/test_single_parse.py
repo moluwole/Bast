@@ -19,13 +19,13 @@ LATE: Final = HEAD + "x" * (CAP - len(HEAD) - len('""") ')) + '""") '  # the end
 async def test_a_syntax_error_is_parsed_once(served: AppFactory, monkeypatch: pytest.MonkeyPatch, query: str) -> None:
     with pytest.raises(GraphQLSyntaxError) as raised:
         parse(query, max_tokens=1000)
-    expected = raised.value.formatted
+    expected = {**raised.value.formatted, "extensions": {"code": "bad_request"}}
     async with served() as client, acked(client) as ws:
         parses = spy_on_parses(monkeypatch)
         await subscribe(ws, "a", query)
         answer: dict[str, Any] = await ws.receive_json()
         assert answer["type"] == "error" and answer["id"] == "a", answer
         (error,) = answer["payload"]
-        assert {key: error[key] for key in ("message", "locations")} == expected
+        assert error == expected
         await pong(ws)  # the connection is kept
     assert parses == [query]

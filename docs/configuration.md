@@ -148,7 +148,7 @@ and `SPACES_PATH_STYLE` are not in it). The tables below explain them all.
 |---|---|---|
 | `APP_NAME` | `Bast` | The app's name. Bast itself does not use it yet; your code can read it |
 | `APP_KEY` | none | Signs access tokens, signed links and job envelopes. At least 32 bytes. See [`APP_KEY`](#app_key) |
-| `DEBUG` | `false` | Local development: turns on the GraphiQL playground (see `GRAPHQL_IDE`). `panther new` sets it to `true` in the project's `.env`, not in `.env.example`; keep it off in production. Error details are never sent to clients either way |
+| `DEBUG` | `false` | Local development: turns on the GraphiQL playground (see `GRAPHQL_IDE`) and GraphQL's "Did you mean" suggestions for unknown names. `panther new` sets it to `true` in the project's `.env`, not in `.env.example`; keep it off in production. Error details are never sent to clients either way |
 
 ### Database
 
@@ -228,6 +228,10 @@ On by default. See [Refuse cross-site requests (CSRF)](how-to/csrf.md).
 | `UPLOAD_REFERENCE_LIFETIME` | `86400` | Seconds an upload reference stays valid (24 hours), from `60` to `604800` (7 days); never shorter than its link's own lifetime |
 | `GRAPHQL_MAX_DEPTH` | `10` | Deepest selection nesting a GraphQL query may have |
 | `GRAPHQL_MAX_ROOT_FIELDS` | `20` | Most root fields (aliases and root fragments included) in one GraphQL operation |
+| `GRAPHQL_MAX_DOCUMENT_BYTES` | `65536` | Largest GraphQL document (UTF-8 bytes of the `query` string) one HTTP request may carry; over it is refused before parsing (`bad_request`) |
+| `GRAPHQL_MAX_TOKENS` | `1000` | Most tokens in one GraphQL document, on HTTP and the WebSocket; parsing stops at the first one over (`bad_request`) |
+| `GRAPHQL_MAX_SELECTIONS` | `600` | Most selections (fields, fragment spreads, inline fragments) in one GraphQL document once its fragments are expanded, each operation and fragment definition counting four more; over it is refused before validation (`bad_request`) |
+| `GRAPHQL_MAX_OVERLAPS` | `1000` | Most pairs of overlapping selections (two fields with one response name, two fragment spreads, or a field and a fragment spread, at one place) in one GraphQL document; over it is refused before validation (`bad_request`) |
 | `GRAPHQL_MAX_RELATION_LOADS` | `2000` | Most relation fields one GraphQL request may resolve (batching does not change the count) |
 | `GRAPHQL_MAX_CONNECTIONS` | `1` | Most database connections one GraphQL request holds at once; root fields and relation loads past it wait their turn. At most `DATABASE_POOL_SIZE` + `DATABASE_MAX_OVERFLOW`; keep it below, or one request can hold every connection |
 | `GRAPHQL_MAX_SUBSCRIPTIONS` | `20` | Most GraphQL subscriptions one WebSocket connection to `/graphql` may have running at once (with `realtime`; see [GraphQL subscriptions](features/graphql-subscriptions.md)). Past the first 20, subscribes are paced at 5 a second. Subscription delivery shares the database pool with requests: see [What it costs](features/graphql-subscriptions.md#what-it-costs) |

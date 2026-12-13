@@ -10,6 +10,8 @@ change pass.
 
 import pytest
 
+from bast import _EXPORTS  # pyright: ignore[reportPrivateUsage]  # where each public name lives
+
 from tests.architecture._bast import bast_imports, bast_modules, describe, is_under
 from tests.architecture._imports import dynamic_imports
 from tests.architecture._rules import SRC
@@ -71,7 +73,7 @@ PERSISTENCE_IMPORTERS = ("bast.models", "bast.graphql")  # bast.graphql: load_re
 
 # Files that import a module whose name is computed at runtime, how many such calls each makes, and why.
 # A computed name hides its import from every rule here, so each one is reviewed: a new one fails, in a
-# new file or as an extra call in a listed one. A literal name outside Bast (an optional extra's
+# new file or as an extra call in a listed one (a change to a listed call is left to code review). A literal name outside Bast (an optional extra's
 # package) is fine anywhere; a literal Bast name never is (import it normally).
 DYNAMIC_EXCEPTIONS = {
     "bast/__init__.py": (1, "the lazy public names: each loads the module _EXPORTS names for it"),
@@ -124,9 +126,23 @@ def test_no_door_reaches_the_pipeline_around_its_middleware() -> None:
         describe(e)
         for e in bast_imports()
         if e.source in DOORS | PUSH_SIDE
-        and (is_under(e.target, "bast.pipeline") or (e.target == "bast" and "pipeline" in e.names))
+        and (
+            is_under(e.target, "bast.pipeline")
+            or (e.target == "bast" and any(_EXPORTS.get(n) == "bast.pipeline" or n == "pipeline" for n in e.names))
+        )
     ]
     assert reaching == []
+
+
+def test_no_door_loads_modules_by_hand() -> None:
+    # importlib, builtins and sys reach modules by name (import_module through a variable, getattr,
+    # sys.modules, find_spec): a door has no reason to, so none may import them at all.
+    loading = [
+        describe(e)
+        for e in bast_imports()
+        if e.source in DOORS | PUSH_SIDE and is_under(e.target, "importlib", "builtins", "sys")
+    ]
+    assert loading == []
 
 
 @pytest.mark.parametrize(

@@ -7,3 +7,8 @@
 /pyproject.toml @moluwole
 /uv.lock @moluwole
 /tests/conftest.py @moluwole
+/conftest.py @moluwole
+/pytest.ini @moluwole
+/setup.cfg @moluwole
+/tox.ini @moluwole
+**/.archignore @moluwole

@@ -9,8 +9,11 @@ from pathlib import Path
 
 import pytest
 
+from archunitpython import extract_graph
+
 from tests.architecture._bast import bast_imports, describe, is_under
-from tests.architecture._rules import REPO, engine_imports_outside
+from tests.architecture._imports import dynamic_imports
+from tests.architecture._rules import REPO, SRC, engine_imports_outside
 
 # Module names are relative to `bast`; a package name (`database`) covers the whole package.
 SQLALCHEMY = (
@@ -154,3 +157,32 @@ def test_no_source_switches_the_engine_rules_off() -> None:
         if IGNORE_DIRECTIVE.search(line)
     ]
     assert marked == []
+
+
+def test_archunitpython_reads_every_file() -> None:
+    # It skips files a `.archignore` lists, and folders named build, dist, venv, .env, node_modules or
+    # *.egg-info: none may hide a file of Bast or of the user-style apps from the engine rules.
+    ignores = [p for root in (REPO, SRC, REPO / "tests", REPO / "examples") for p in root.glob("**/.archignore")]
+    assert [str(p.relative_to(REPO)) for p in ignores if ".venv" not in p.parts] == []
+    for root, package in [(SRC, "bast"), *USER_CODE]:
+        files = {str(p) for p in (root / package).rglob("*.py")}
+        read = {edge.source for edge in extract_graph(str(root))}
+        assert sorted(files - read) == []
+
+
+def _module(path: Path) -> str:
+    parts = path.relative_to(SRC).with_suffix("").parts
+    return ".".join(parts[:-1] if parts[-1] == "__init__" else parts)
+
+
+def test_no_engine_is_imported_by_name_outside_its_modules() -> None:
+    # importlib.import_module("sqlalchemy") through an alias is invisible to ArchUnitPython.
+    misplaced = [
+        f"{_module(path)}:{call.line} imports {call.literal!r} by name"
+        for path in sorted((SRC / "bast").rglob("*.py"))
+        for call in dynamic_imports(path.read_text(encoding="utf-8"))
+        if call.literal is not None
+        and call.literal.split(".")[0] in RULES
+        and not is_under(_module(path), *(f"bast.{m}" for m in RULES[call.literal.split(".")[0]]))
+    ]
+    assert misplaced == []

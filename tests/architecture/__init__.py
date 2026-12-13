@@ -40,7 +40,11 @@ ArchUnitPython skip an import.
 Limits: a new door must be added to `test_doors.py` by hand (its Starlette import fails
 `test_engines.py` until the module is named, which is the prompt). These rules see imports, not calls: a
 door reaching the model layer through an attribute (`models.persistence`) or an object it was handed is
-the behaviour tests' to catch. A named exception allows its name anywhere in that module.
+the behaviour tests' to catch, and so is a name re-exported to a door by a module that may import the
+data layer (`from bast.audit import write_session`). A named exception allows its name anywhere in that
+module. Dynamic imports are found through `importlib` aliases, and doors may not import `importlib`,
+`builtins` or `sys` at all; a module elsewhere reaching one through `getattr` or `sys.modules` is not
+seen. `test_engines.py` fails if a `.archignore` exists or ArchUnitPython skips a file.
 `bast.storage.routes` is not a door in this sense: it serves signed links outside the pipeline by
 design, and the link's signature is the authority (see its docstring).
 """

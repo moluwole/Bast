@@ -251,15 +251,6 @@ async def test_the_loop_lag_is_the_longest_stall_of_this_process() -> None:
     assert lag.stop() < stalled  # `start` begins again from nothing
 
 
-def test_a_burst_or_an_open_loop_reads_with_several_client_processes_by_default() -> None:
-    # One process cannot read 200 sockets at the server's burst rate (17tnw2bt8fm): the burst would measure it.
-    assert subscriptions.client_processes_for(None, open_loop=False, burst=None, subscribers=200) == 1
-    assert subscriptions.client_processes_for(None, open_loop=True, burst=None, subscribers=200) == 4
-    assert subscriptions.client_processes_for(None, open_loop=False, burst=16, subscribers=200) == 4
-    assert subscriptions.client_processes_for(None, open_loop=False, burst=16, subscribers=3) == 3
-    assert subscriptions.client_processes_for(1, open_loop=True, burst=16, subscribers=200) == 1  # asked for
-
-
 async def test_unread_counts_the_bytes_waiting_in_the_kernel_for_a_socket() -> None:
     left, right = socket.socketpair()
     try:

@@ -348,9 +348,34 @@ back to back at a load of 7 to 11:
   and at 16 in flight the server closed all 200 subscribers 1013 (counted by the server per connection). The
   run before this one (at commit `27d74626`, stored in `22d0b311`; its sweep did not stop at a closing step) went to 16 in all three
   runs and lost 193, 200 and 200 there. So at the default send queue a burst of 16 publishes in flight to 200
-  subscribers ends their subscriptions. Why is not measured: the load client is one process reading 200
-  sockets, and these numbers cannot tell a client that fell behind from a server that could not write fast
-  enough; splitting the client over processes, or the server reporting its queue depths, would.
+  subscribers ends their subscriptions.
+- **Why the burst closes subscribers: the server, not the client** (17tnw2bt8fm; `--burst 16`, 200
+  subscribers, 1 000 creates, default send queue; series at commit `b92cf415`, the unread runs at `eacb9190`; load 7 to 40 on this
+  machine, three stray test processes and other benches running, so read the counts, not the rates). Each
+  configuration `paths_created_200_subscribers_burst_16_client_processes_<N>` is five runs taken in turn with
+  1, 2, 4 and 8 client processes, so a change of load falls on every N alike:
+
+  | Client processes | Runs that closed | Closed 1013, per run | Events/s (median) | p50 (median) | Server CPU share | Busiest client share | Longest client stall |
+  |---|---|---|---|---|---|---|---|
+  | 1 | 4 of 5 | 0, 126, 200, 193, 153 | 18,969 | 455 ms | 1.30 | 0.53 | 92 to 162 ms |
+  | 2 | 3 of 5 | 0, 0, 111, 163, 194 | 21,724 | 895 ms | 1.33 | 0.28 | 1.5 to 14 ms |
+  | 4 | 0 of 5 | none | 32,013 | 973 ms | 1.34 | 0.24 | 1.2 to 21 ms |
+  | 8 | 0 of 5 | none | 30,765 | 806 ms | 1.28 | 0.14 | 2.2 to 41 ms |
+
+  (A run that closed delivered to fewer sockets, hence its lower rate.) Spreading the client removes the
+  closes, but the client was not what fell behind. With the `bast` logger on (`GRANIAN_LOG_CONFIG`), every close
+  was the connection's send queue (`A realtime client read too slowly: closed (256 messages waiting)`, 1,140
+  of 1,140), never a subscription's queue of events to execute; and in a run that closed 174 of 200
+  (`..._client_processes_1_unread`) the fullest client socket had 328 bytes unread in the kernel (read every
+  50 ms) out of a 343,919-byte receive buffer, with the client at 0.51 of a core and stalled at most 117 ms. A
+  send queue filled by a client that does not read needs that buffer full first (some 30 s of this burst's
+  frames per socket), so the 256 frames were waiting inside the server for the connection's writer. The
+  server's CPU share was 1.1 to 1.4 in every burst; the latency builds in it too (with an 8-frame send queue
+  and 50 subscribers no socket closed while the p50 was 1.4 s: the events wait before the send queues). Why
+  1 or 2 client processes make the closes likelier than 4 or 8, when their buffers stay empty either way, is
+  open; filed with these numbers as Bug 17tnw2bt9pq. The bench keeps one client process by default, since
+  more hide the closes without explaining them.
+
 
 **The busy bound** (100 sockets over 10 callers, 2 cycles x 3 runs, commit `fbd0e3e6`, load 4 to 6): all 600
 subscriptions whose event ran past 5 s (a relation whose `get` policy takes 6 s) ended `error`, code `busy`,

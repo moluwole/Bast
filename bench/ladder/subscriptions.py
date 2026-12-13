@@ -674,22 +674,6 @@ def split(count: int, parts: int) -> list[list[int]]:
     return [list(range(part, count, parts)) for part in range(parts)]
 
 
-BURST_CLIENT_PROCESSES: Final = 4
-"""Client processes a burst or an open loop reads with unless `--client-processes` says: at 200 subscribers and 16
-in flight one process (and often two) fell behind the server and was closed 1013, four never were
-(17tnw2bt8fm, `bench/RESULTS.md`)."""
-
-
-def client_processes_for(asked: int | None, *, open_loop: bool, burst: int | None, subscribers: int) -> int:
-    """The fan-out's client processes: `asked`, or `BURST_CLIENT_PROCESSES` (at most one a subscriber) for a
-    burst or an open loop, whose rate one process cannot read, else 1."""
-    if asked is not None:
-        return asked
-    if open_loop or burst is not None:
-        return max(1, min(BURST_CLIENT_PROCESSES, subscribers))
-    return 1
-
-
 def clock_agrees(before: float, theirs: float, after: float) -> bool:
     """Whether a client process's `time.perf_counter`, read while the parent waited between `before` and
     `after`, is the parent's clock: latency across processes is measured on it."""
@@ -2051,11 +2035,6 @@ async def _run_once(args: argparse.Namespace, mode: str, server: Server) -> dict
 
 async def _main(args: argparse.Namespace) -> dict[str, Any]:
     mode = _mode(args)
-    if mode == "fanout":
-        args.client_processes = client_processes_for(args.client_processes, open_loop=args.open_loop,
-                                                     burst=args.burst, subscribers=args.subscribers)
-    elif args.client_processes is None:
-        args.client_processes = 1
     check_options(event=args.event, refused_groups=args.refused_groups, url=args.url, callers=args.callers,
                   open_loop=args.open_loop, slow=args.slow_consumers, client_processes=args.client_processes,
                   burst=args.burst, subscribers=args.subscribers, mode=mode)
@@ -2171,9 +2150,8 @@ def main() -> None:
     parser.add_argument("--max-in-flight", type=int, default=64)
     parser.add_argument("--burst", type=int, default=None, metavar="IN_FLIGHT",
                         help="after the closed loop, one round of --publishes at IN_FLIGHT in flight, with each side's CPU")
-    parser.add_argument("--client-processes", type=int, default=None, metavar="N",
-                        help="spread the fan-out's subscribers over N client processes (this one publishes); "
-                             f"default {BURST_CLIENT_PROCESSES} with --burst or --open-loop, else 1")
+    parser.add_argument("--client-processes", type=int, default=1, metavar="N",
+                        help="spread the fan-out's subscribers over N client processes (this one publishes)")
     parser.add_argument("--no-realtime", action="store_true", help="skip the realtime door's phase")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--busy", type=int, default=0, metavar="CYCLES", help="the per-event busy bound, CYCLES times")

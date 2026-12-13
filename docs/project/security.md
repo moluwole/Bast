@@ -66,15 +66,18 @@ These behaviours are built in. They are facts about this version, not settings.
   the routes that serve them send `X-Content-Type-Options: nosniff` and
   `Cache-Control: private, no-store`. Bast does not write a link or a signature into a log or error.
 - **GraphQL is bounded.** Query depth (10), root fields (20) and relation fields (2000) are limited.
-  `GRAPHQL_MAX_DEPTH`, `GRAPHQL_MAX_ROOT_FIELDS` and `GRAPHQL_MAX_RELATION_LOADS` set them. One request
+  `GRAPHQL_MAX_DEPTH`, `GRAPHQL_MAX_ROOT_FIELDS` and `GRAPHQL_MAX_RELATION_LOADS` set them. Before a document
+  is validated on the event loop, its shape is bounded on both doors: tokens (`GRAPHQL_MAX_TOKENS`, 5000),
+  selections once fragments are expanded (`GRAPHQL_MAX_SELECTIONS`, 1000) and overlapping pairs validation would
+  compare (`GRAPHQL_MAX_OVERLAPS`, 2000), so a small crafted document cannot hold the loop. One request
   holds at most `GRAPHQL_MAX_CONNECTIONS` (1) database connections at once, so a query with many root
   fields cannot take the connection pool from other requests (keep `GRAPHQL_MAX_CONNECTIONS` below the
   pool size). The GraphiQL page is on when `DEBUG` is on, unless `GRAPHQL_IDE=false`, or when
   `GRAPHQL_IDE=true`; leave both off in production. By default it keeps nothing typed in its headers editor, where
   the credential goes, in the browser's storage ([GraphiQL](../features/graphql-subscriptions.md#graphiql)). [GraphQL
   subscriptions](../features/graphql-subscriptions.md) are bounded per connection (`GRAPHQL_MAX_SUBSCRIPTIONS`,
-  20), their documents by the same depth limit and by size (`GRAPHQL_MAX_SUBSCRIPTION_DOCUMENT_BYTES`, 8 KiB,
-  refused before it is parsed or validated), and each event by the relation-load limit and a 5-second run
+  20), their documents by the same depth and shape limits and by size (`GRAPHQL_MAX_SUBSCRIPTION_DOCUMENT_BYTES`,
+  8 KiB, refused before it is parsed or validated), and each event by the relation-load limit and a 5-second run
   time; every record event is read again as the subscriber and checked with their `get` policy before it is
   sent, and a JSON event's declared policy is checked again per receiver group. A re-check that cannot run
   ends the subscription (fails closed), and a subscription to one record ends with `not_found` once an update

@@ -14,6 +14,14 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Security
 
+- A GraphQL document's shape is bounded before it is validated, on `POST /graphql` and on a WebSocket
+  `subscribe`: at most `GRAPHQL_MAX_TOKENS` tokens (5000; parsing stops at the first one over), at most
+  `GRAPHQL_MAX_SELECTIONS` selections once its fragments are expanded (1000), and at most `GRAPHQL_MAX_OVERLAPS`
+  pairs of overlapping selections (2000: fields with one response name, or fragment spreads, at one place). Over
+  any of them the document is answered `bad_request` and not validated. Validation runs on the event loop, and a
+  crafted document of a few kilobytes (263 fragments spread into one selection) held it for a large part of a
+  second. A real document past the defaults needs the setting raised.
+
 - The GraphiQL page (`GRAPHQL_IDE`) no longer keeps its headers editor, where the bearer token or API key
   goes, in the browser's `localStorage`: header persistence is off, and the headers GraphiQL saves with each
   query in its history, favourites and tabs are dropped. The headers 2.0.0a1 saved are removed the next time

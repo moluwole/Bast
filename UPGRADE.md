@@ -17,6 +17,18 @@ the newest pre-release, uv refuses it unless you pass `--prerelease=allow`).
 
 ## Unreleased
 
+### GraphQL documents have a shape bound, on HTTP and the WebSocket
+
+**Likelihood of impact: low.**
+
+A GraphQL document is now refused with `bad_request`, before it is validated, when it has more than
+`GRAPHQL_MAX_TOKENS` tokens (5000), more than `GRAPHQL_MAX_SELECTIONS` selections once its fragments are
+expanded (1000; each fragment counts where it is defined and again wherever it is spread), or more than
+`GRAPHQL_MAX_OVERLAPS` pairs of overlapping selections (2000: fields with one response name, or fragment spreads,
+at one place). GraphiQL's introspection query and ordinary queries are far below them. **If a client of yours
+sends very large generated documents** (one document batching hundreds of aliased fields, say), raise the setting
+its error describes. Each limit is explained with the [GraphQL door's limits](docs/architecture/doors.md#limits).
+
 ### Database and SMTP errors are no longer chained to the error raised in their place
 
 **Likelihood of impact: low.**

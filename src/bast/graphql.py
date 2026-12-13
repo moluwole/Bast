@@ -80,7 +80,9 @@ files are closed when the request ends, whatever the outcome. A JSON body is cap
 GET only when `Settings.graphql_ide_enabled` (`GRAPHQL_IDE`, or `DEBUG` when that is unset), told not to
 keep its headers editor (the credential) in the browser's `localStorage`;
 introspection is on; queries nested deeper than `Settings.graphql_max_depth`, or selecting more than `Settings.graphql_max_root_fields` root fields
-(aliases and root fragments included), are refused before anything runs (`bad_request`); past
+(aliases and root fragments included), are refused before anything runs (`bad_request`), and so, before
+validation, is a document over `Settings.graphql_max_tokens`, `graphql_max_selections` or `graphql_max_overlaps`
+(`bast._graphql_shape`, which the WebSocket's subscriptions share: one schema); past
 `Settings.graphql_max_relation_loads` relation fields in one request, further relation fields
 resolve to null with a `bad_request` error. GraphQL answers 200 even when a field
 fails: the errors are in the body.
@@ -149,6 +151,7 @@ from strawberry.types.field import StrawberryField
 
 from bast import policies
 from bast._context import Actor, Via, open_context
+from bast._graphql_shape import ShapeLimiter
 from bast._lazy import is_model_class, page_class
 from bast._naming import camel, snake_case
 from bast.actions import ActionSpec
@@ -190,6 +193,9 @@ logger = logging.getLogger("bast.graphql")
 PATH: Final = "/graphql"
 DEFAULT_MAX_DEPTH: Final = 10
 DEFAULT_MAX_ROOT_FIELDS: Final = 20
+DEFAULT_MAX_TOKENS: Final = 5000
+DEFAULT_MAX_SELECTIONS: Final = 1000
+DEFAULT_MAX_OVERLAPS: Final = 2000
 INPUT_KEY: Final = "bast.input_key"
 """The `metadata` key of each field of a generated input type holding the key REST accepts for it
 (what the resolver passes on): read by clients that build variables from REST-shaped values."""
@@ -840,15 +846,15 @@ class _RequestContext(_LoadContext):
 _OVER_HTTP: Final = "Subscriptions are served over WebSocket at /graphql."
 
 
-def _is_subscription(request_data: GraphQLRequestData) -> bool:
+def _is_subscription(request_data: GraphQLRequestData, max_tokens: int) -> bool:
     """Whether the operation `request_data` runs is a subscription. Only a document that names the keyword is
-    parsed (a second time: Strawberry parses it again to run it); one that does not parse is left to Strawberry
-    to refuse as it does today."""
+    parsed (a second time: Strawberry parses it again to run it), stopping at `max_tokens` as Strawberry's parse
+    does (`bast._graphql_shape`); one that does not parse is left to Strawberry to refuse as it does today."""
     query = request_data.query
     if not isinstance(query, str) or "subscription" not in query:  # pyright: ignore[reportUnnecessaryIsInstance]
         return False
     try:
-        document = parse(query)
+        document = parse(query, max_tokens=max_tokens)
     except GraphQLSyntaxError:
         return False
     operation = get_operation_ast(document, request_data.operation_name)
@@ -1000,7 +1006,7 @@ class GraphQLApp(GraphQL[_RequestContext, None]):
         """Strawberry's, except that a subscription operation is answered `bad_request` (`_over_http`), whatever
         the `Accept` (Strawberry would run it over `multipart/mixed` or `text/event-stream`, or answer it as a
         query with null data): subscriptions are served over WebSocket only."""
-        if not isinstance(request_data, list) and _is_subscription(request_data):
+        if not isinstance(request_data, list) and _is_subscription(request_data, self._settings.graphql_max_tokens):
             return _over_http()
         return await super().execute_operation(
             request, request_adapter, request_data, context, root_value, sub_response
@@ -1017,7 +1023,7 @@ class GraphQLApp(GraphQL[_RequestContext, None]):
     ) -> ExecutionResult:
         """Strawberry's, except that a subscription operation is answered `bad_request` (a batch's items come
         here too)."""
-        if _is_subscription(request_data):
+        if _is_subscription(request_data, self._settings.graphql_max_tokens):
             return _over_http()
         return await super().execute_single(request, request_adapter, sub_response, context, root_value, request_data)
 
@@ -1694,6 +1700,9 @@ def build_schema(
     *,
     max_depth: int = DEFAULT_MAX_DEPTH,
     max_root_fields: int = DEFAULT_MAX_ROOT_FIELDS,
+    max_tokens: int = DEFAULT_MAX_TOKENS,
+    max_selections: int = DEFAULT_MAX_SELECTIONS,
+    max_overlaps: int = DEFAULT_MAX_OVERLAPS,
     subscriptions: bool = False,
 ) -> strawberry.Schema:
     """The GraphQL schema serving `specs` (internal actions excluded); see the module docstring.
@@ -1740,6 +1749,8 @@ def build_schema(
         subscription=subscription_root,
         config=StrawberryConfig(scalar_map=_SCALARS, default_resolver=_read_field),
         extensions=[  # a fresh one per request
+            # First: a document over the shape bounds is refused before any validation runs (bast._graphql_shape).
+            lambda: ShapeLimiter(max_tokens=max_tokens, max_selections=max_selections, max_overlaps=max_overlaps),
             lambda: QueryDepthLimiter(max_depth=max_depth),
             lambda: AddValidationRules([root_limit]),
         ],
@@ -1756,6 +1767,9 @@ def build_app(specs: Iterable[ActionSpec], settings: Settings, features: Iterabl
         specs,
         max_depth=settings.graphql_max_depth,
         max_root_fields=settings.graphql_max_root_fields,
+        max_tokens=settings.graphql_max_tokens,
+        max_selections=settings.graphql_max_selections,
+        max_overlaps=settings.graphql_max_overlaps,
         subscriptions="realtime" in features,
     )
     return GraphQLApp(schema, settings, uploads=uploads_served(specs, features))

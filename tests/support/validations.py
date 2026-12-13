@@ -1,0 +1,24 @@
+"""Every document Strawberry validates, on either GraphQL door, and how long each validation took."""
+
+import time
+from typing import Any
+
+import pytest
+import strawberry.schema.schema as strawberry_schema
+
+
+class Validations:
+    """Wraps Strawberry's `validate_document` (graphql-core's `validate` with Strawberry's rules) for one test."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.seconds: list[float] = []
+        original = strawberry_schema.validate_document
+
+        def timed(*args: Any) -> Any:
+            started = time.perf_counter()
+            try:
+                return original(*args)
+            finally:
+                self.seconds.append(time.perf_counter() - started)
+
+        monkeypatch.setattr(strawberry_schema, "validate_document", timed)

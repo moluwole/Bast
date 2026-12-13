@@ -228,6 +228,9 @@ On by default. See [Refuse cross-site requests (CSRF)](how-to/csrf.md).
 | `UPLOAD_REFERENCE_LIFETIME` | `86400` | Seconds an upload reference stays valid (24 hours), from `60` to `604800` (7 days); never shorter than its link's own lifetime |
 | `GRAPHQL_MAX_DEPTH` | `10` | Deepest selection nesting a GraphQL query may have |
 | `GRAPHQL_MAX_ROOT_FIELDS` | `20` | Most root fields (aliases and root fragments included) in one GraphQL operation |
+| `GRAPHQL_MAX_TOKENS` | `5000` | Most tokens in one GraphQL document, on HTTP and the WebSocket; parsing stops at the first one over (`bad_request`) |
+| `GRAPHQL_MAX_SELECTIONS` | `1000` | Most selections (fields, fragment spreads, inline fragments) in one GraphQL document once its fragments are expanded; over it is refused before validation (`bad_request`) |
+| `GRAPHQL_MAX_OVERLAPS` | `2000` | Most pairs of overlapping selections (two fields with one response name, or two fragment spreads, at one place) in one GraphQL document; over it is refused before validation (`bad_request`) |
 | `GRAPHQL_MAX_RELATION_LOADS` | `2000` | Most relation fields one GraphQL request may resolve (batching does not change the count) |
 | `GRAPHQL_MAX_CONNECTIONS` | `1` | Most database connections one GraphQL request holds at once; root fields and relation loads past it wait their turn. At most `DATABASE_POOL_SIZE` + `DATABASE_MAX_OVERFLOW`; keep it below, or one request can hold every connection |
 | `GRAPHQL_MAX_SUBSCRIPTIONS` | `20` | Most GraphQL subscriptions one WebSocket connection to `/graphql` may have running at once (with `realtime`; see [GraphQL subscriptions](features/graphql-subscriptions.md)). Past the first 20, subscribes are paced at 5 a second. Subscription delivery shares the database pool with requests: see [What it costs](features/graphql-subscriptions.md#what-it-costs) |

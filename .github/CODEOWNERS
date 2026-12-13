@@ -6,7 +6,9 @@
 /.github/ @moluwole
 /pyproject.toml @moluwole
 /uv.lock @moluwole
+/tests/**/conftest.py @moluwole
 /tests/conftest.py @moluwole
+/src/bast/testing/pytest.py @moluwole
 /conftest.py @moluwole
 /pytest.ini @moluwole
 /setup.cfg @moluwole

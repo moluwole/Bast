@@ -201,7 +201,9 @@ def dynamic_imports(source: str) -> list[DynamicImport]:
                     modules.add(alias.asname or alias.name)
         elif isinstance(node, ast.ImportFrom) and node.module in ("importlib", "builtins"):
             for alias in node.names:
-                if alias.name in _LOADERS:
+                if alias.name == "*":
+                    loaders |= _LOADERS  # `from importlib import *` binds import_module
+                elif alias.name in _LOADERS:
                     loaders.add(alias.asname or alias.name)
     found: list[DynamicImport] = []
     for node in ast.walk(tree):

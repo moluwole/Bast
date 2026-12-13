@@ -8,6 +8,9 @@ same data-layer rule covers it. See `tests/architecture/__init__.py`: do not edi
 change pass.
 """
 
+import ast
+from pathlib import Path
+
 import pytest
 
 from bast import _EXPORTS  # pyright: ignore[reportPrivateUsage]  # where each public name lives
@@ -73,8 +76,9 @@ PERSISTENCE_IMPORTERS = ("bast.models", "bast.graphql")  # bast.graphql: load_re
 
 # Files that import a module whose name is computed at runtime, how many such calls each makes, and why.
 # A computed name hides its import from every rule here, so each one is reviewed: a new one fails, in a
-# new file or as an extra call in a listed one (a change to a listed call is left to code review). A literal name outside Bast (an optional extra's
-# package) is fine anywhere; a literal Bast name never is (import it normally).
+# new file or as an extra call in a listed one (a change to a listed call is left to code review). A
+# literal name outside Bast (an optional extra's package) is fine where its engine rule allows it; a
+# literal Bast name never is (import it normally).
 DYNAMIC_EXCEPTIONS = {
     "bast/__init__.py": (1, "the lazy public names: each loads the module _EXPORTS names for it"),
     "bast/app.py": (2, "the app's own packages (Bast(modules=...)), imported with every module in them"),
@@ -84,6 +88,7 @@ DYNAMIC_EXCEPTIONS = {
     "bast/storage/s3.py": (1, "the HTTP library's error type, for whichever of aiohttp or httpx is installed"),
     "bast/testing/pytest.py": (1, "the app factory named in the pytest options (module:function)"),
 }
+
 
 def test_every_door_exists() -> None:
     assert sorted((DOORS | PUSH_SIDE) - bast_modules()) == []
@@ -119,6 +124,11 @@ def test_every_exception_is_still_needed() -> None:
     assert stale == [], f"the code no longer needs these exceptions: remove them from EXCEPTIONS: {stale}"
 
 
+def _takes_pipeline(name: str) -> bool:
+    """Whether `from bast import <name>` gives the pipeline: the module, a lazy export of it, or `*`."""
+    return name in ("pipeline", "*") or _EXPORTS.get(name) == "bast.pipeline"
+
+
 def test_no_door_reaches_the_pipeline_around_its_middleware() -> None:
     # run_served runs run_action inside the installed action middleware (rate limits among it); a door
     # that imported bast.pipeline in any form could call run_action without it.
@@ -128,7 +138,7 @@ def test_no_door_reaches_the_pipeline_around_its_middleware() -> None:
         if e.source in DOORS | PUSH_SIDE
         and (
             is_under(e.target, "bast.pipeline")
-            or (e.target == "bast" and any(_EXPORTS.get(n) == "bast.pipeline" or n == "pipeline" for n in e.names))
+            or (e.target == "bast" and any(_takes_pipeline(n) for n in e.names))
         )
     ]
     assert reaching == []
@@ -140,9 +150,24 @@ def test_no_door_loads_modules_by_hand() -> None:
     loading = [
         describe(e)
         for e in bast_imports()
-        if e.source in DOORS | PUSH_SIDE and is_under(e.target, "importlib", "builtins", "sys")
+        if e.source in DOORS | PUSH_SIDE and is_under(e.target, "importlib", "builtins", "sys", "os")
     ]
     assert loading == []
+
+
+RUNNERS = frozenset({"exec", "eval", "compile", "__builtins__", "__import__"})
+
+
+def test_no_door_runs_code_from_strings() -> None:
+    # exec("from bast.pipeline import run_action") or __builtins__.__import__ would import unseen.
+    found: list[str] = []
+    for module in sorted(DOORS | PUSH_SIDE):
+        path = SRC / Path(*module.split("."))
+        path = path / "__init__.py" if path.is_dir() else path.with_suffix(".py")
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Name) and node.id in RUNNERS:
+                found.append(f"{module}:{node.lineno} uses {node.id}")
+    assert found == []
 
 
 @pytest.mark.parametrize(

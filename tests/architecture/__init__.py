@@ -42,9 +42,12 @@ Limits: a new door must be added to `test_doors.py` by hand (its Starlette impor
 door reaching the model layer through an attribute (`models.persistence`) or an object it was handed is
 the behaviour tests' to catch, and so is a name re-exported to a door by a module that may import the
 data layer (`from bast.audit import write_session`). A named exception allows its name anywhere in that
-module. Dynamic imports are found through `importlib` aliases, and doors may not import `importlib`,
-`builtins` or `sys` at all; a module elsewhere reaching one through `getattr` or `sys.modules` is not
-seen. `test_engines.py` fails if a `.archignore` exists or ArchUnitPython skips a file.
+module. Dynamic imports are found through `importlib` aliases bound by an import statement (not one
+rebound by assignment, `load = import_module`), in Bast and the user-style apps. Doors and the push side
+may not import `importlib`, `builtins`, `sys` or `os`, nor name `exec`, `eval`, `compile`, `__import__`
+or `__builtins__`; a module elsewhere reaching a loader through `getattr`, an assignment or
+`sys.modules` is not seen. The CI job `architecture` runs this folder on its own, so no other conftest
+can drop it. `test_engines.py` fails if a `.archignore` exists or ArchUnitPython skips a file.
 `bast.storage.routes` is not a door in this sense: it serves signed links outside the pipeline by
 design, and the link's signature is the authority (see its docstring).
 """

@@ -102,6 +102,7 @@ def test_engine_rule_refuses_a_package_with_no_files(tmp_path: Path) -> None:
         ('import importlib\nimportlib.import_module("bast." + "database")', None),
         ('import importlib\nimportlib.import_module(f"{p}.session")', None),
         ('import importlib\nimportlib.import_module(".database", "bast")', None),  # relative: computed
+        ('from importlib import *\nimport_module("bast.database")', "bast.database"),
     ],
 )
 def test_dynamic_imports_finds_every_form(source: str, literal: str | None) -> None:

@@ -186,3 +186,15 @@ def test_no_engine_is_imported_by_name_outside_its_modules() -> None:
         and not is_under(_module(path), *(f"bast.{m}" for m in RULES[call.literal.split(".")[0]]))
     ]
     assert misplaced == []
+
+
+@pytest.mark.parametrize(("root", "package"), USER_CODE, ids=["examples", "tests.apps"])
+def test_user_code_imports_no_engine_by_name(root: Path, package: str) -> None:
+    # The aliased forms ArchUnitPython does not see (`import importlib as il; il.import_module(...)`).
+    named = [
+        f"{path.relative_to(REPO)}:{call.line} imports {call.literal!r} by name"
+        for path in sorted((root / package).rglob("*.py"))
+        for call in dynamic_imports(path.read_text(encoding="utf-8"))
+        if call.literal is not None and call.literal.split(".")[0] in RULES
+    ]
+    assert named == []

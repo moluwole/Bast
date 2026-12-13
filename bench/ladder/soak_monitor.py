@@ -556,10 +556,12 @@ def chart_svg(run: dict[str, Any], chart: Chart, *, standalone: bool = False) ->
                      f'fill="var(--axis)">{minute}</text>')
     parts.append(f'<text x="{_L + width / 2}" y="{_H - 2}" font-size="10" text-anchor="middle" '
                  'fill="var(--axis)">minutes into the soak</text>')
-    edge = x(seconds - TAIL)
-    parts.append(f'<line x1="{edge:.1f}" x2="{edge:.1f}" y1="{_T}" y2="{_T + height}" stroke="var(--axis)" '
-                 'stroke-width="1.5" stroke-dasharray="6 4"/>')
-    parts.append(f'<text x="{edge + 4:.1f}" y="{_T + 12}" font-size="10" fill="var(--axis)">last 30 min</text>')
+    if seconds > TAIL:  # a run shorter than the flat window has its whole length in it
+        edge = x(seconds - TAIL)
+        parts.append(f'<line x1="{edge:.1f}" x2="{edge:.1f}" y1="{_T}" y2="{_T + height}" stroke="var(--axis)" '
+                     'stroke-width="1.5" stroke-dasharray="6 4"/>')
+        parts.append(f'<text x="{edge + 4:.1f}" y="{_T + 12}" font-size="10" fill="var(--axis)">'
+                     f'last {TAIL / 60:g} min</text>')
     ends: list[tuple[float, str, str]] = []
     for slot, key in enumerate(chart.keys, start=1):
         points = [(s["t"], s[key]) for s in samples if s.get(key) is not None]
@@ -597,8 +599,8 @@ def summary_markdown(run: dict[str, Any]) -> str:
         f"**{'PASS' if result['passed'] else 'FAIL'}**: {meta['date']}, commit `{meta['commit']}`, {meta['machine']}, "
         f"{meta['server']}.",
         "",
-        f"{run['base']} sockets over {meta['args'].get('callers')} callers for {run['seconds'] / 60:.0f} minutes "
-        f"({run['warmup'] / 60:.0f} min warm-up). Each second, {run['churn_per_s']} sockets were replaced (every "
+        f"{run['base']} sockets over {meta['args'].get('callers')} callers for {run['seconds'] / 60:g} minutes "
+        f"({run['warmup'] / 60:g} min warm-up). Each second, {run['churn_per_s']} sockets were replaced (every "
         f"other one aborted), {run['churn_per_s']} resubscribed, and one dropped while subscribing; "
         f"{run['publish_rate']:g} ticks were created a second. Sampled every {run['sample_every']:g} s. Run with "
         "`python -m bench.ladder.soak_monitor`. The numbers depend on the machine, and the client shares its CPU with the server. "
@@ -741,8 +743,8 @@ def render_html(run: dict[str, Any]) -> str:
 <h1>One-hour soak: GraphQL subscriptions</h1>
 <p><span class="verdict {status.lower()}">{status}</span> <span class="muted">{html.escape(meta['date'])} ·
 commit <code>{html.escape(meta['commit'])}</code> · {html.escape(meta['machine'])} · ticket 17tnw2bt8fk</span></p>
-<p>{run.get('base')} sockets over {meta['args'].get('callers')} callers for {run['seconds'] / 60:.0f} min
-({run['warmup'] / 60:.0f} min warm-up). Each second, {run.get('churn_per_s')} sockets were replaced (every other one
+<p>{run.get('base')} sockets over {meta['args'].get('callers')} callers for {run['seconds'] / 60:g} min
+({run['warmup'] / 60:g} min warm-up). Each second, {run.get('churn_per_s')} sockets were replaced (every other one
 aborted), {run.get('churn_per_s')} resubscribed, and one dropped while subscribing; {run.get('publish_rate')} ticks
 were created a second. Sampled every {run.get('sample_every')} s. The server was local Granian with 1 worker, the
 memory broker and SQLite; the client ran on the same machine.</p>

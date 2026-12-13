@@ -404,8 +404,12 @@ async def test_soak_stats_answer_the_broker_and_the_queues(
 # --- the real soak, briefly -------------------------------------------------------------------------------------
 
 def _starved(kind: str) -> bool:
-    """A client error a starved machine causes: a step's timeout, or the server's `connection_init` timeout."""
-    return kind.endswith(": TimeoutError") or " received 4408 " in kind
+    """A client error a starved machine causes: a timeout opening or writing a socket, or the server's
+    `connection_init` timeout. A timeout closing one (`remove`) is not: a server that stops answering closes.
+    The client's own timeout is the 60 s `open_timeout`; it is allowed because a starved runner can stall a
+    handshake that long, though the 4408 is the likelier of the two."""
+    step = kind.split(": ", 1)[0]
+    return (step != "remove" and kind.endswith(": TimeoutError")) or " received 4408 " in kind
 
 
 def test_the_summary_names_each_client_error_kind() -> None:
@@ -423,6 +427,15 @@ def test_only_timeouts_count_as_starvation() -> None:
     assert not _starved("add: RuntimeError")
     assert not _starved("resubscribe: ConnectionClosedError received 1011 sent none")
     assert not _starved("add: OSError")
+    assert not _starved("remove: TimeoutError")
+
+
+def test_a_real_4408_close_counts_as_starvation() -> None:
+    from websockets.exceptions import ConnectionClosedError
+    from websockets.frames import Close
+
+    closed = ConnectionClosedError(Close(4408, "connection_init timeout"), Close(4408, ""), rcvd_then_sent=True)
+    assert _starved(f"add: {soak_monitor._client_error_kind(closed)}")  # pyright: ignore[reportPrivateUsage]
 
 
 def test_a_client_error_is_named_by_its_class_and_close_codes() -> None:

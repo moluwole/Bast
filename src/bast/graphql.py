@@ -891,7 +891,7 @@ _HEAD_END: Final = "</head>"
 _STORAGE_SCRIPT: Final = """    <script>
       // Bast: GraphiQL writes the headers of each query (where the credential goes) to localStorage with its
       // history, favourites and tabs, whatever shouldPersistHeaders says. This storage drops them before
-      // anything is written, and cleans what an earlier page saved (Bast 2.0.0a1 kept the headers). It is made
+      // anything is written, and cleans what an earlier page saved (snapshots before 2.0.0a1 kept them). It is made
       // once, here, before GraphiQL reads anything (a value in GraphiQL's props would be made on every render).
       function bastStorageWithoutHeaders() {
         // The keys that hold headers inside them, and what each header value becomes there.

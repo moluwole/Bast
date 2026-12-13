@@ -41,7 +41,6 @@ from collections.abc import Iterator, Sequence
 from typing import Final
 
 import graphql.language.location as graphql_location
-
 from graphql import (
     ASTValidationRule,
     DocumentNode,
@@ -175,7 +174,9 @@ class IndexedSource(Source):
         return SourceLocation(before + 1, position + 1 - (ends[before - 1] if before else 0))
 
 
-_graphql_get_locations: Final = graphql_location.get_locations
+_graphql_get_locations: Final = getattr(  # graphql-core's own, even when this module is imported again
+    graphql_location.get_locations, "graphql_get_locations", graphql_location.get_locations
+)
 
 
 def _get_locations(locations: Sequence[tuple[Source, int]]) -> list[SourceLocation]:
@@ -187,6 +188,7 @@ def _get_locations(locations: Sequence[tuple[Source, int]]) -> list[SourceLocati
     return _graphql_get_locations(locations)
 
 
+_get_locations.graphql_get_locations = _graphql_get_locations  # pyright: ignore[reportFunctionMemberAccess]
 graphql_location.get_locations = _get_locations  # `GraphQLError` imports it from there on each error
 
 

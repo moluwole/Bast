@@ -377,6 +377,7 @@ def test_errors_at_several_nodes_are_located_as_graphql_core_locates_them() -> N
     import bast._graphql_shape as shape
 
     assert get_locations is shape._get_locations  # pyright: ignore[reportPrivateUsage]
+    assert shape._graphql_get_locations.__module__ == "graphql.language.location"  # pyright: ignore[reportPrivateUsage]
     body = "{ a }\r\n\r{\n b \r\n}\n\n  c #\r"
     positions = list(range(len(body) + 1))
     indexed = [(IndexedSource(body), at) for at in reversed(positions)]

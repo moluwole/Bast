@@ -186,20 +186,31 @@ async def test_strawberrys_paths_answer_the_one_parse_and_drop_its_error(parses:
 
 def test_strawberry_parses_with_bast_s_parse_even_after_a_reimport() -> None:
     """Strawberry's `_parse_operation_document` calls the `parse` of its module: Bast's `_parse`, which keeps
-    graphql-core's own (also when `bast._graphql_shape` is imported again) and gives it every other parse."""
+    graphql-core's own (also when `bast._graphql_shape` is imported again) and gives it every other parse. The
+    module, and the two functions it replaces, are put back afterwards: later tests see the module they imported."""
     import importlib
     import inspect
 
+    import graphql.language.location as graphql_location
     import graphql.language.parser
     import strawberry.schema.schema as strawberry_schema
 
     import bast._graphql_shape as shape
 
     assert "parse(" in inspect.getsource(strawberry_schema._parse_operation_document)  # pyright: ignore[reportPrivateUsage]
-    reloaded = importlib.reload(shape)
-    assert strawberry_schema.parse is reloaded._parse  # pyright: ignore[reportPrivateImportUsage, reportPrivateUsage]
-    assert reloaded._graphql_parse is graphql.language.parser.parse  # pyright: ignore[reportPrivateUsage]
-    document = strawberry_schema.parse("{ a }", max_tokens=MAX_TOKENS)  # pyright: ignore[reportPrivateImportUsage]
-    assert document == parse("{ a }")  # graphql-core's nodes compare by their fields
-    with pytest.raises(GraphQLSyntaxError, match="Syntax Error: Expected Name, found <EOF>."):
-        strawberry_schema.parse("{", max_tokens=MAX_TOKENS)  # pyright: ignore[reportPrivateImportUsage]
+    saved = dict(shape.__dict__)
+    try:
+        reloaded = importlib.reload(shape)
+        assert strawberry_schema.parse is reloaded._parse  # pyright: ignore[reportPrivateImportUsage, reportPrivateUsage]
+        assert reloaded._graphql_parse is graphql.language.parser.parse  # pyright: ignore[reportPrivateUsage]
+        document = strawberry_schema.parse("{ a }", max_tokens=MAX_TOKENS)  # pyright: ignore[reportPrivateImportUsage]
+        assert document == parse("{ a }")  # graphql-core's nodes compare by their fields
+        with pytest.raises(GraphQLSyntaxError, match="Syntax Error: Expected Name, found <EOF>."):
+            strawberry_schema.parse("{", max_tokens=MAX_TOKENS)  # pyright: ignore[reportPrivateImportUsage]
+    finally:
+        shape.__dict__.clear()
+        shape.__dict__.update(saved)
+        strawberry_schema.parse = saved["_parse"]  # pyright: ignore[reportPrivateImportUsage]
+        graphql_location.get_locations = saved["_get_locations"]
+    assert strawberry_schema.parse is shape._parse  # pyright: ignore[reportPrivateImportUsage, reportPrivateUsage]
+    assert graphql_location.get_locations is shape._get_locations  # pyright: ignore[reportPrivateUsage]

@@ -73,3 +73,17 @@ def test_engine_rule_passes_when_the_importer_is_allowed() -> None:
 def test_engine_rule_matches_the_whole_name_only() -> None:
     # "sqlalchemy" must not match a module merely starting with it.
     assert engine_imports_outside("sqlalchem", allowed=[], root=SAMPLE_DIR.parent, package="sample") == []
+
+
+def test_scan_refuses_a_relative_import_beyond_the_top_package(tmp_path: Path) -> None:
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg" / "__init__.py").write_text("")
+    (tmp_path / "pkg" / "m.py").write_text("from ... import x\n")
+    with pytest.raises(ValueError, match="beyond the top-level package"):
+        scan(tmp_path / "pkg", "pkg")
+
+
+def test_engine_rule_refuses_a_package_with_no_files(tmp_path: Path) -> None:
+    (tmp_path / "empty").mkdir()
+    with pytest.raises(ValueError, match="would check nothing"):
+        engine_imports_outside("sqlalchemy", allowed=(), root=tmp_path, package="empty")

@@ -10,7 +10,7 @@ Imports that run count (module level and inside functions); type-only ones do no
 says module level. See `tests/architecture/__init__.py`: do not edit these rules to make a change pass.
 """
 
-from tests.architecture._bast import bast_imports, describe, is_under
+from tests.architecture._bast import bast_imports, bast_modules, describe, is_under
 from tests.architecture._imports import ImportEdge
 
 KERNEL = frozenset(
@@ -83,8 +83,7 @@ def _running() -> list[ImportEdge]:
 
 
 def test_every_kernel_module_exists() -> None:
-    modules = {e.source for e in bast_imports()}
-    assert sorted(KERNEL - modules) == []
+    assert sorted(KERNEL - bast_modules()) == []
 
 
 def test_only_the_cli_and_the_testing_helpers_import_the_app() -> None:

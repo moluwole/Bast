@@ -47,6 +47,8 @@ def engine_imports_outside(
     engine: str, allowed: Iterable[str], *, root: Path = SRC, package: str = "bast"
 ) -> list[EngineImport]:
     """Every import of `engine` (or a submodule of it) by a file of `package` not in `allowed`."""
+    if not any((root / package).rglob("*.py")):
+        raise ValueError(f"no .py file in {package} under {root}: the rule would check nothing")
     subject = files_outside(*allowed, root=root, package=package)
     rule = (
         project_files(str(root))

@@ -31,6 +31,11 @@ class ImportEdge:
     line: int
 
 
+def modules(package_dir: Path, package: str) -> set[str]:
+    """The dotted names of every module under `package_dir` (a package is its `__init__`)."""
+    return set(_module_names(package_dir, package).values())
+
+
 def _module_names(package_dir: Path, package: str) -> dict[Path, str]:
     names: dict[Path, str] = {}
     for path in sorted(package_dir.rglob("*.py")):
@@ -92,6 +97,8 @@ class _Collector(ast.NodeVisitor):
             base = self.module.split(".")
             if not self.is_package:
                 base = base[:-1]
+            if node.level - 1 >= len(base):
+                raise ValueError(f"{self.module}:{node.lineno}: relative import beyond the top-level package")
             base = base[: len(base) - (node.level - 1)]
             target = ".".join([*base, *([node.module] if node.module else [])])
         else:
@@ -118,7 +125,8 @@ def scan(package_dir: Path, package: str) -> list[ImportEdge]:
 def cycles(edges: Iterable[ImportEdge], depth: int) -> list[list[str]]:
     """The import-time cycles between groups of modules (names cut to their first `depth` parts): the
     strongly connected components, larger than one group, of the module-level import graph. Each cycle and
-    the list are sorted."""
+    the list are sorted. `import a.b.c` also runs `a` and `a.b`; that is not modelled, and needs not be at
+    depth 2, where a package and its modules are one group."""
     graph: dict[str, set[str]] = defaultdict(set)
     for edge in edges:
         if edge.kind != "module":

@@ -5,6 +5,8 @@ See `tests/architecture/__init__.py`: do not edit these rules to make a change p
 """
 
 import inspect
+from types import ModuleType
+from typing import cast
 
 import bast
 from tests.architecture._bast import ENGINES, bast_imports, describe, is_under
@@ -18,6 +20,10 @@ def test_the_package_root_imports_no_engine() -> None:
 
 def _engine_modules(value: object) -> set[str]:
     modules = {type(value).__module__}
+    if isinstance(value, ModuleType):
+        modules.add(value.__name__)
+    elif isinstance(getattr(value, "__module__", None), str):
+        modules.add(cast(str, getattr(value, "__module__")))  # a function, or an instance's class
     if isinstance(value, type):
         modules |= {klass.__module__ for klass in inspect.getmro(value)}
         modules |= {klass.__module__ for klass in inspect.getmro(type(value))}  # the metaclass

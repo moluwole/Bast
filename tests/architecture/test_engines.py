@@ -4,10 +4,12 @@ counts, inside functions and type-only ones too), and code written the way users
 See `tests/architecture/__init__.py`: do not edit these lists to make a change pass.
 """
 
+import re
 from pathlib import Path
 
 import pytest
 
+from tests.architecture._bast import bast_imports, describe, is_under
 from tests.architecture._rules import REPO, engine_imports_outside
 
 # Module names are relative to `bast`; a package name (`database`) covers the whole package.
@@ -38,16 +40,25 @@ SQLALCHEMY = (
     "views.sessions",
 )
 
-# Strawberry, the GraphQL core it is built on, and cross-web (whose HTTPException Strawberry raises).
-GRAPHQL_ENGINE = (
+STRAWBERRY = (
     "app",
     "graphql",
     "_graphql_shape",
     "_graphql_subscriptions",
-    "realtime.graphql_ws",
     "realtime.runtime",  # type hints only
     "testing.graphql_docs",
 )
+
+# graphql-core, the GraphQL implementation Strawberry is built on.
+GRAPHQL_CORE = (
+    "graphql",
+    "_graphql_shape",
+    "_graphql_subscriptions",
+    "realtime.graphql_ws",
+    "testing.graphql_docs",
+)
+
+CROSS_WEB = ("graphql",)  # Strawberry raises cross-web's HTTPException without re-exporting it
 
 STARLETTE = (
     "app",
@@ -86,15 +97,18 @@ GRANIAN = ("cli",)
 
 RULES = {
     "sqlalchemy": SQLALCHEMY,
-    "strawberry": GRAPHQL_ENGINE,
-    "graphql": GRAPHQL_ENGINE,
-    "cross_web": GRAPHQL_ENGINE,
+    "strawberry": STRAWBERRY,
+    "graphql": GRAPHQL_CORE,
+    "cross_web": CROSS_WEB,
     "starlette": STARLETTE,
     "alembic": ALEMBIC,
     "granian": GRANIAN,
 }
 
 ENGINES = sorted(RULES)
+
+# (engine, module): allowed for type hints only; a running import is a violation.
+TYPE_ONLY = {("sqlalchemy", "_context"), ("starlette", "hooks"), ("strawberry", "realtime.runtime")}
 
 # Code written the way users write Bast: the example apps and the apps the test suite serves.
 USER_CODE = [(REPO, "examples"), (REPO / "tests", "apps")]
@@ -109,3 +123,34 @@ def test_engine_is_imported_only_where_named(engine: str) -> None:
 @pytest.mark.parametrize(("root", "package"), USER_CODE, ids=["examples", "tests.apps"])
 def test_user_code_imports_no_engine(engine: str, root: Path, package: str) -> None:
     assert engine_imports_outside(engine, allowed=(), root=root, package=package) == []
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_every_allowed_module_still_imports_the_engine(engine: str) -> None:
+    importing = {e.source for e in bast_imports() if is_under(e.target, engine)}
+    stale = [m for m in RULES[engine] if not any(is_under(s, f"bast.{m}") for s in importing)]
+    assert stale == [], f"these no longer import {engine}: remove them from its list: {stale}"
+
+
+@pytest.mark.parametrize(("engine", "module"), sorted(TYPE_ONLY))
+def test_type_only_engine_imports_stay_type_only(engine: str, module: str) -> None:
+    edges = [e for e in bast_imports() if e.source == f"bast.{module}" and is_under(e.target, engine)]
+    assert edges, f"bast.{module} no longer imports {engine}: remove it from its list and TYPE_ONLY"
+    assert [describe(e) for e in edges if e.kind != "type_checking"] == []
+
+
+IGNORE_DIRECTIVE = re.compile(r"archunit[-:]\s*ignore", re.IGNORECASE)
+
+
+def test_no_source_switches_the_engine_rules_off() -> None:
+    # ArchUnitPython skips an import marked `# archunit: ignore` (or `archunit-ignore`).
+    roots = (REPO / "src" / "bast", REPO / "examples", REPO / "tests" / "apps")
+    files = [f for root in roots for f in root.rglob("*.py")]
+    assert len(files) > 100
+    marked = [
+        f"{f.relative_to(REPO)}:{n}"
+        for f in files
+        for n, line in enumerate(f.read_text(encoding="utf-8").splitlines(), 1)
+        if IGNORE_DIRECTIVE.search(line)
+    ]
+    assert marked == []

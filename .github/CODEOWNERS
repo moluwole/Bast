@@ -2,3 +2,7 @@
 # This requests the owner's review on every change to them; it blocks a merge once main's branch protection
 # turns on "Require review from Code Owners".
 /tests/architecture/ @moluwole
+# What could switch the rules off: CI, the pytest configuration, and this file.
+/.github/ @moluwole
+/pyproject.toml @moluwole
+/tests/conftest.py @moluwole

@@ -2,7 +2,7 @@
 
 from functools import cache
 
-from tests.architecture._imports import ImportEdge, scan
+from tests.architecture._imports import ImportEdge, modules, scan
 from tests.architecture._rules import SRC
 
 ENGINES = ("sqlalchemy", "strawberry", "graphql", "cross_web", "starlette", "alembic", "granian")
@@ -11,6 +11,11 @@ ENGINES = ("sqlalchemy", "strawberry", "graphql", "cross_web", "starlette", "ale
 @cache
 def bast_imports() -> tuple[ImportEdge, ...]:
     return tuple(scan(SRC / "bast", "bast"))
+
+
+@cache
+def bast_modules() -> frozenset[str]:
+    return frozenset(modules(SRC / "bast", "bast"))
 
 
 def is_under(module: str, *packages: str) -> bool:

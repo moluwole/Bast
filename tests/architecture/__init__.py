@@ -16,8 +16,10 @@ The rules:
 - `test_public_api.py`: `bast/__init__.py` imports no engine, and no name in `bast.__all__` is, or is
   built on, an engine class.
 - `test_doors.py`: every door (REST, GraphQL, MCP tools, WebSocket, pages) runs actions through
-  `bast.doors.run_served`, and none reaches SQLAlchemy, the database layer or model persistence except
-  the named, explained exceptions.
+  `bast.doors.run_served` and never calls `run_action` around it; no door, nor the subscription push
+  side, reaches SQLAlchemy, the database layer or model persistence except the named, explained
+  exceptions; only the named modules import the data layer at all (so a helper cannot carry it into a
+  door); and no Bast module is imported by a name string, which would hide it from every rule.
 - `test_layers.py`: which internal modules may import which (the kernel, the app, the database layer).
 - `test_cycles.py`: no import-time cycle between Bast's top-level modules.
 - `test_checkers.py`: the checkers find planted violations, so no rule passes vacuously.
@@ -32,9 +34,13 @@ The engine rules use ArchUnitPython, which names third-party imports exactly. Th
 `_imports.py`, because ArchUnitPython resolves `from bast import policies` to `bast/__init__.py` (not
 `bast/policies.py`) and cannot tell an import inside a function from one at module level.
 
+`test_engines.py` also fails on an `# archunit: ignore` comment anywhere in Bast's code, which would make
+ArchUnitPython skip an import.
+
 Limits: a new door must be added to `test_doors.py` by hand (its Starlette import fails
 `test_engines.py` until the module is named, which is the prompt). These rules see imports, not calls: a
-door calling into the model layer through an object it was handed is the behaviour tests' to catch.
+door reaching the model layer through an attribute (`models.persistence`) or an object it was handed is
+the behaviour tests' to catch. A named exception allows its name anywhere in that module.
 `bast.storage.routes` is not a door in this sense: it serves signed links outside the pipeline by
 design, and the link's signature is the authority (see its docstring).
 """

@@ -3,11 +3,18 @@
 A door is where a call comes in: it must run the action through `bast.doors.run_served` (authentication,
 organization scoping, the policy check and audit, the same for every door), and must not import
 SQLAlchemy, the database layer (`bast.database`) or model persistence (`bast.models.persistence`)
-itself. Every import counts. See `tests/architecture/__init__.py`: do not edit these rules to make a
+itself. Every import counts. The push side of GraphQL subscriptions opens its own contexts too, so the
+same data-layer rule covers it. See `tests/architecture/__init__.py`: do not edit these rules to make a
 change pass.
 """
 
-from tests.architecture._bast import bast_imports, describe, is_under
+import ast
+from pathlib import Path
+
+import pytest
+
+from tests.architecture._bast import bast_imports, bast_modules, describe, is_under
+from tests.architecture._rules import SRC
 
 # Each door module, with the `via` it serves actions as.
 DOORS = frozenset(
@@ -20,6 +27,10 @@ DOORS = frozenset(
     }
 )
 
+# Not doors (no action runs through them), but they open contexts of their own (via="websocket") to
+# check and push subscriptions, so they keep out of the data layer just the same.
+PUSH_SIDE = frozenset({"bast._graphql_subscriptions", "bast.realtime.runtime", "bast.realtime.graphql_ws"})
+
 DATA_LAYER = ("sqlalchemy", "bast.database", "bast.models.persistence")
 
 # (door, module, name): each the only name that door may take from that module, and why.
@@ -27,7 +38,7 @@ EXCEPTIONS = {
     ("bast.graphql", "bast.models.persistence", "load_related"): (
         "relation fields load through the model layer's batched loader, in a context for the same actor "
         "and organization as the parent field, scoped like Target.query() (organization filter, then "
-        "the actor's policy scopes)"
+        "the actor's policy scopes), and each loaded value is then checked against the get/list policy"
     ),
     ("bast.graphql", "bast.database.session", "is_statement_timeout"): (
         "tells a statement the database stopped at its bound from other errors, to answer it as one"
@@ -35,16 +46,51 @@ EXCEPTIONS = {
     ("bast.graphql", "sqlalchemy.exc", "DBAPIError"): (
         "the exception type is_statement_timeout inspects, caught around a relation load"
     ),
+    ("bast.realtime.runtime", "sqlalchemy", "select"): (
+        "the existence check behind a lost subscription: read as the system, read-only; it only tells the "
+        "record's own subscribers whether it was deleted or they lost sight of it"
+    ),
+}
+
+# The only modules that may import the database layer or model persistence at all (any import kind), so
+# a helper module cannot carry the data layer into a door. Packages cover their modules.
+DATABASE_IMPORTERS = (
+    "bast.database",
+    "bast.models",
+    "bast.app",
+    "bast.audit",
+    "bast.auth.actions",
+    "bast.cache.invalidation",
+    "bast.cli",
+    "bast.graphql",  # the named EXCEPTIONS above, and nothing else
+    "bast.modules.database",
+    "bast.notifications.sending",
+    "bast.organizations.actions",
+    "bast.testing.database",
+    "bast.testing.pytest",
+)
+PERSISTENCE_IMPORTERS = ("bast.models", "bast.graphql")  # bast.graphql: load_related only (EXCEPTIONS)
+
+DYNAMIC_IMPORTS = ("import_module", "__import__")
+
+# (file, the start of the name it imports by name): each allowed, and why.
+DYNAMIC_EXCEPTIONS = {
+    ("bast/modules/__init__.py", "bast.modules."): (
+        "the feature registry loads a feature's module definition (bast.modules.<feature>) by its name"
+    ),
 }
 
 
 def test_every_door_exists() -> None:
-    modules = {e.source for e in bast_imports()}
-    assert DOORS <= modules
+    assert sorted((DOORS | PUSH_SIDE) - bast_modules()) == []
 
 
 def test_every_door_runs_actions_through_run_served() -> None:
-    serving = {e.source for e in bast_imports() if e.target == "bast.doors" and "run_served" in e.names}
+    serving = {
+        e.source
+        for e in bast_imports()
+        if e.target == "bast.doors" and "run_served" in e.names and e.kind == "module"
+    }
     assert sorted(DOORS - serving) == []
 
 
@@ -52,16 +98,65 @@ def _allowed(source: str, target: str, names: tuple[str, ...]) -> bool:
     return bool(names) and all((source, target, name) in EXCEPTIONS for name in names)
 
 
-def test_no_door_reaches_the_data_layer() -> None:
+def test_no_door_or_push_side_module_reaches_the_data_layer() -> None:
     reaching = [
         describe(e)
         for e in bast_imports()
-        if e.source in DOORS and is_under(e.target, *DATA_LAYER) and not _allowed(e.source, e.target, e.names)
+        if e.source in DOORS | PUSH_SIDE
+        and is_under(e.target, *DATA_LAYER)
+        and not _allowed(e.source, e.target, e.names)
     ]
     assert reaching == []
 
 
 def test_every_exception_is_still_needed() -> None:
-    taken = {(e.source, e.target, name) for e in bast_imports() for name in e.names}
+    taken = {(e.source, e.target, n) for e in bast_imports() if e.kind != "type_checking" for n in e.names}
     stale = sorted(set(EXCEPTIONS) - taken)
     assert stale == [], f"the code no longer needs these exceptions: remove them from EXCEPTIONS: {stale}"
+
+
+def test_no_door_calls_the_pipeline_around_its_middleware() -> None:
+    # run_action is what run_served calls inside the installed action middleware (rate limits among it).
+    calling = [
+        describe(e)
+        for e in bast_imports()
+        if e.source in DOORS | PUSH_SIDE and e.target == "bast.pipeline" and "run_action" in e.names
+    ]
+    assert calling == []
+
+
+@pytest.mark.parametrize(
+    ("layer", "allowed"),
+    [("bast.database", DATABASE_IMPORTERS), ("bast.models.persistence", PERSISTENCE_IMPORTERS)],
+)
+def test_only_the_named_modules_import_the_data_layer(layer: str, allowed: tuple[str, ...]) -> None:
+    importers = {e.source for e in bast_imports() if is_under(e.target, layer) and not is_under(e.source, layer)}
+    assert sorted(m for m in importers if not is_under(m, *allowed)) == []
+    stale = [m for m in allowed if m != layer and not any(is_under(i, m) for i in importers)]
+    assert stale == [], f"these no longer import {layer}: remove them from its list: {stale}"
+
+
+def _dynamic_bast_imports(path: Path) -> list[str]:
+    found: list[str] = []
+    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+        if not (isinstance(node, ast.Call) and node.args):
+            continue
+        func = node.func
+        name = func.attr if isinstance(func, ast.Attribute) else func.id if isinstance(func, ast.Name) else ""
+        first = node.args[0]
+        if isinstance(first, ast.JoinedStr) and first.values:
+            first = first.values[0]
+        literal = first.value if isinstance(first, ast.Constant) else None
+        if name in DYNAMIC_IMPORTS and isinstance(literal, str) and literal.split(".")[0] == "bast":
+            found.append(f"{path.relative_to(SRC).as_posix()}|{literal}|{node.lineno}")
+    return found
+
+
+def test_no_bast_module_is_imported_by_name_at_runtime() -> None:
+    # importlib.import_module("bast.database.session") would hide an import from every rule here.
+    files = sorted((SRC / "bast").rglob("*.py"))
+    assert len(files) > 100
+    hits = [hit.split("|") for path in files for hit in _dynamic_bast_imports(path)]
+    assert [h for h in hits if (h[0], h[1]) not in DYNAMIC_EXCEPTIONS] == []
+    stale = sorted(set(DYNAMIC_EXCEPTIONS) - {(h[0], h[1]) for h in hits})
+    assert stale == [], f"the code no longer needs these exceptions: remove them from DYNAMIC_EXCEPTIONS: {stale}"

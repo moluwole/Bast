@@ -12,15 +12,7 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ## [Unreleased]
 
-### Security
-
-- The GraphiQL page (`GRAPHQL_IDE`) no longer keeps its headers editor, where the bearer token or API key
-  goes, in the browser's `localStorage`: header persistence is off, and the headers GraphiQL saves with each
-  query in its history, favourites and tabs are dropped. The headers 2.0.0a1 saved are removed the next time
-  the page loads on that origin. A Strawberry release whose GraphiQL page Bast cannot change this way is
-  refused when the app is built with `GRAPHQL_IDE` on (`ConfigurationError`).
-
-## [2.0.0a1] - 2026-12-11
+## [2.0.0a1] - 2026-12-13
 
 The first pre-release of Bast 2 on PyPI. Bast 2 is a rewrite: it shares the name, the `panther` command
 and the Laravel inspiration with 1.x, and nothing else. An alpha may still change its public API; see
@@ -68,6 +60,14 @@ Install it pinned, `pip install "Bast[sqlite,auth]==2.0.0a1"`. A plain `pip inst
   [Upgrading to 2.0 from 1.x](https://github.com/moluwole/Bast/blob/main/UPGRADE.md#upgrading-to-20-from-1x).
   The last 1.x source is at the [`v1-final`](https://github.com/moluwole/Bast/tree/v1-final) tag.
 - Python 3.12 or newer is required.
+
+### Security
+
+- The GraphiQL page (`GRAPHQL_IDE`) does not keep its headers editor, where the bearer token or API key
+  goes, in the browser's `localStorage`: header persistence is off, and the headers GraphiQL saves with each
+  query in its history, favourites and tabs are dropped. Headers saved there by a development snapshot of
+  `main` are removed the next time the page loads on that origin. A Strawberry release whose GraphiQL page
+  Bast cannot change this way is refused when the app is built with `GRAPHQL_IDE` on (`ConfigurationError`).
 
 [Unreleased]: https://github.com/moluwole/Bast/compare/v2.0.0a1...HEAD
 [2.0.0a1]: https://github.com/moluwole/Bast/releases/tag/v2.0.0a1

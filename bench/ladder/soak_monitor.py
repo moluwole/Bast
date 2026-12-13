@@ -24,18 +24,31 @@ sum); asyncio tasks and file descriptors; the p50 and p99 of the deliveries sinc
 
 The verdict (`verdict`), the ticket's pass criteria:
 
-- **Flat after warm-up.** Each series of `SERIES` is fitted (least squares) over the last `TAIL` seconds. It
-  rises only when the slope is significant (the lower end of its 95% interval above 0) and material (the rise
-  over the window above `MATERIAL` of the window's mean, and above the series' floor in `SERIES`). Samples 10 s
-  apart are correlated, so the interval alone is too narrow: the materiality bar keeps noise from failing a run.
-  A series with fewer than three samples in the window fails.
+- **Flat after warm-up.** Each series of `SERIES` is fitted (least squares) over the last `TAIL` seconds (never
+  reaching back into the warm-up). It rises only when the slope is significant (the lower end of its 95%
+  interval above 0) and material (the rise over the window above the series' share of the window's mean,
+  `MATERIAL` or, for the two latency series, the 20% the p99 criterion allows, and above the series' floor).
+  Samples 10 s apart are correlated, so the interval alone is too narrow: the materiality bar keeps noise from
+  failing a run, at the price of a minimum detectable rise (`detectable` in each series' fit). A series with
+  fewer than three samples in the window fails.
 - **p99 holds.** The p99 of every delivery in the last `--span` seconds (600) is at most `P99_GROWTH` times
   the p99 of every delivery in the first `--span` seconds after `--warmup` (pooled, not a mean of the intervals').
 - **No errors, no closes but the client's.** No `error` or `complete` frame, no socket the server closed, no
-  failed publish (a 503, SQLite's lock wait, is sent again and only counted), no close decided by the server
+  failed publish and no more than `BUSY_SHARE` of them answered 503 (SQLite's lock wait: that tick is not sent
+  again), no client-side failure (`client_errors`, a socket that could not be opened or written; `crash`, the
+  soak ended early), no delivery later than `SENT_KEPT` (`stale`), no close decided by the server
   (`server_closes`: the client's own closes and aborts are not decided by it), no problem line in the server's
-  log (`log_problems`: an `ERROR`, a traceback, a dropped publication), and, once every socket is closed,
-  nothing left behind (`subscriptions.leftovers`).
+  log (`log_problems`: a traceback, a dropped publication, an event or check that ran past its bound: Bast's
+  warnings reach the log through Python's last-resort handler, bare), and, once every socket is closed, nothing
+  left behind (`subscriptions.leftovers`).
+- **The load was the load asked for.** At least `RATE_SHARE` of `--rate` achieved, and deliveries after warm-up
+  at least `DELIVERY_SHARE` of the ticks created times the subscriptions held (`delivery_ratio`; a socket
+  between its unsubscribe and subscribe misses a tick, so it is a little under 1).
+
+`outcome` is `pass` with no failure; `inconclusive` when every failure is a latency one (a latency series, or
+the p99 criterion) and the machine's load average rose over the same window (more than `P99_GROWTH`): the client
+and the server share the machine, so a latency rise then says nothing of the server; `fail` otherwise. The
+thresholds were fixed before the one-hour run's results were read.
 
 The summary (`DIR/summary.md`, with one SVG chart a metric beside it) and a page with the same charts
 (`DIR/report.html`) are written from the results. Machine-dependent numbers, as the rung's: the client shares
@@ -88,20 +101,32 @@ MATERIAL: Final = 0.05
 P99_GROWTH: Final = 1.2
 """How much higher the last window's p99 may be than the first's."""
 SERIES: Final = {
-    "rss_mib": 5.0, "connections": 1.0, "streams": 1.0, "ready": 1.0, "hub_keys": 1.0, "hub_members": 1.0,
-    "queue_depth": 5.0, "pending_max": 5.0, "outbox_max": 5.0, "tasks": 2.0, "fds": 2.0,
-    "latency_p50_ms": 1.0, "latency_p99_ms": 2.0,
+    "rss_mib": (5.0, MATERIAL), "connections": (1.0, MATERIAL), "streams": (1.0, MATERIAL),
+    "ready": (1.0, MATERIAL), "hub_keys": (1.0, MATERIAL), "hub_members": (1.0, MATERIAL),
+    "queue_depth": (5.0, MATERIAL), "pending_max": (5.0, MATERIAL), "outbox_max": (5.0, MATERIAL),
+    "tasks": (2.0, MATERIAL), "fds": (2.0, MATERIAL),
+    "latency_p50_ms": (1.0, P99_GROWTH - 1), "latency_p99_ms": (2.0, P99_GROWTH - 1),
 }
-"""The series that must be flat, each with the floor (in its unit) a rise over `TAIL` must pass to count."""
+"""The series that must be flat, each with the floor (in its unit) and the share of its mean that a rise over
+`TAIL` must pass to count. The latency series get the tolerance the p99 criterion gives (20%), not `MATERIAL`."""
+LATENCY: Final = frozenset({"latency_p50_ms", "latency_p99_ms"})
+"""The series a busier machine moves without the server changing: their failures alone, under a rising load,
+are inconclusive."""
+BUSY_SHARE: Final = 0.001
+"""The share of publish attempts that may be answered 503."""
+RATE_SHARE: Final = 0.95
+"""The share of `--rate` the publisher must achieve."""
+DELIVERY_SHARE: Final = 0.95
+"""The share of the expected deliveries (ticks created times subscriptions held) that must arrive."""
 SENT_KEPT: Final = 120.0
 """Seconds a publish's send time is kept for its deliveries; a delivery later than that is counted `stale`."""
-PROBLEM: Final = re.compile(r"\bERROR\b|Traceback|were dropped|\bException\b")
+PROBLEM: Final = re.compile(r"\b(?:ERROR|CRITICAL)\b|Traceback|\bException\b|were dropped|ran past|was cut to")
 """A line of the server's log that fails the run."""
 
 
-def rising(points: list[tuple[float, float]], *, floor: float) -> dict[str, float] | None:
+def rising(points: list[tuple[float, float]], *, floor: float, share: float = MATERIAL) -> dict[str, float] | None:
     """The upward trend of `points` (t, value), if there is one: a slope whose 95% interval lies above 0, and a
-    rise over the points' span above `floor` and `MATERIAL` of their mean. None when flat (or falling)."""
+    rise over the points' span above `floor` and `share` of their mean. None when flat (or falling)."""
     if len(points) < 3:
         return None
     fitted, error = trend(points)
@@ -109,22 +134,65 @@ def rising(points: list[tuple[float, float]], *, floor: float) -> dict[str, floa
     span = points[-1][0] - points[0][0]
     rise = fitted * span
     mean = statistics.fmean(value for _, value in points)
-    if lower <= 0 or rise <= max(floor, MATERIAL * abs(mean)):
+    if lower <= 0 or rise <= max(floor, share * abs(mean)):
         return None
     return {"slope_per_min": round(fitted * 60, 4), "lower_95_per_min": round(lower * 60, 4),
             "rise_over_window": round(rise, 2), "mean": round(mean, 2)}
 
 
-def tail(samples: list[dict[str, Any]], key: str, *, seconds: float, window: float = TAIL) -> list[tuple[float, Any]]:
-    """The (t, value) of `key` in the samples of the last `window` seconds of a `seconds`-long run."""
-    return [(s["t"], s[key]) for s in samples if s["t"] >= seconds - window and s.get(key) is not None]
+def tail(
+    samples: list[dict[str, Any]], key: str, *, seconds: float, window: float = TAIL, warmup: float = 0.0,
+) -> list[tuple[float, Any]]:
+    """The (t, value) of `key` in the samples of the last `window` seconds of a `seconds`-long run, none of the
+    `warmup` among them."""
+    start = max(seconds - window, warmup)
+    return [(s["t"], s[key]) for s in samples if s["t"] >= start and s.get(key) is not None]
+
+
+def _between(samples: list[dict[str, Any]], key: str, start: float, end: float) -> list[float]:
+    return [s[key] for s in samples if start <= s["t"] < end and s.get(key) is not None]
+
+
+def delivery_ratio(samples: list[dict[str, Any]], *, warmup: float) -> float | None:
+    """Deliveries received after `warmup` over those expected: each interval's new ticks times the subscriptions
+    the server held at its end (None without two samples after it)."""
+    after = [s for s in samples
+             if s["t"] >= warmup and all(s.get(key) is not None for key in ("published", "received", "streams"))]
+    expected = sum((now["published"] - then["published"]) * now["streams"] for then, now in itertools.pairwise(after))
+    received = after[-1]["received"] - after[0]["received"] if len(after) >= 2 else 0
+    return round(received / expected, 4) if expected else None
+
+
+def controls(run: dict[str, Any]) -> dict[str, Any]:
+    """What reads the p99 comparison and the trends beside the verdict: p50, the spread of the intervals' p99,
+    the load average and the server's CPU (cores busy) in each p99 window, and the RSS change after warm-up."""
+    samples, warmup, span, seconds = run["samples"], run["warmup"], run["span"], run["seconds"]
+    out: dict[str, Any] = {}
+    for name, (start, end) in {"first": (warmup, warmup + span), "last": (seconds - span, seconds + 1)}.items():
+        p99s = _between(samples, "latency_p99_ms", start, end)
+        loads = _between(samples, "load_1m", start, end)
+        cpu = [(s["t"], s["cpu_s"]) for s in samples if start <= s["t"] < end and s.get("cpu_s") is not None]
+        out[name] = {
+            "p99_intervals_ms": ({"min": min(p99s), "median": statistics.median(p99s), "max": max(p99s)}
+                                 if p99s else None),
+            "load_1m_mean": round(statistics.fmean(loads), 2) if loads else None,
+            "server_cores": (round((cpu[-1][1] - cpu[0][1]) / (cpu[-1][0] - cpu[0][0]), 3)
+                             if len(cpu) >= 2 and cpu[-1][0] > cpu[0][0] else None),
+        }
+    rss = [(s["t"], s["rss_mib"]) for s in samples if s["t"] >= warmup and s.get("rss_mib") is not None]
+    out["rss_change_after_warmup_mib"] = round(rss[-1][1] - rss[0][1], 1) if len(rss) >= 2 else None
+    out["p50_first_ms"], out["p50_last_ms"] = run.get("p50_first_ms"), run.get("p50_last_ms")
+    out["delivery_ratio"] = delivery_ratio(samples, warmup=warmup)
+    return out
 
 
 def p99_held(*, first: float | None, last: float | None) -> bool:
-    """Whether the last window's p99 is within `P99_GROWTH` of the first's (lower is within); False without both."""
+    """Whether the last window's p99 is within `P99_GROWTH` of the first's (lower is within); False without both.
+    Compared in hundredths of a millisecond, as the p99s are given: exactly `P99_GROWTH` passes, whatever binary
+    floating point makes of the product."""
     if first is None or last is None:
         return False
-    return last <= first * P99_GROWTH
+    return round(last * 100) <= round(first * P99_GROWTH * 100)
 
 
 @dataclass
@@ -164,36 +232,68 @@ def log_problems(text: str) -> list[str]:
 
 
 def verdict(run: dict[str, Any]) -> dict[str, Any]:
-    """The pass criteria applied to a run: each series' fit over the last `TAIL` seconds, the p99 comparison, the
-    errors and closes; `failures` names each criterion missed, and `passed` is whether there are none."""
+    """The pass criteria applied to a run (see the module's docstring): `failures` names each criterion missed,
+    `outcome` is pass, fail or inconclusive (latency failures alone under a rising load), and `passed` is whether
+    it is pass. `controls` carries what to read the result with."""
     failures: list[str] = []
+    latency_failures = 0
     series: dict[str, Any] = {}
-    for key, floor in SERIES.items():
-        points = tail(run["samples"], key, seconds=run["seconds"])
+    seconds, warmup = run["seconds"], run.get("warmup", 0.0)
+    for key, (floor, share) in SERIES.items():
+        points = tail(run["samples"], key, seconds=seconds, warmup=warmup)
         if len(points) < 3:
             series[key] = {"points": len(points), "flat": False}
             failures.append(f"{key}: {len(points)} samples in the last {TAIL:.0f} s, too few to tell")
             continue
         fitted, _ = trend(points)
-        up = rising(points, floor=floor)
-        series[key] = {"points": len(points), "slope_per_min": round(fitted * 60, 4),
-                       "mean": round(statistics.fmean(v for _, v in points), 2), "flat": up is None}
+        mean = statistics.fmean(v for _, v in points)
+        up = rising(points, floor=floor, share=share)
+        series[key] = {"points": len(points), "slope_per_min": round(fitted * 60, 4), "mean": round(mean, 2),
+                       "detectable": round(max(floor, share * abs(mean)), 2), "flat": up is None}
         if up is not None:
             series[key] |= up
+            latency_failures += key in LATENCY
             failures.append(f"{key} rises over the last {TAIL / 60:.0f} min: {up['slope_per_min']}/min "
                             f"(+{up['rise_over_window']} on a mean of {up['mean']})")
     first, last = run["p99_first_ms"], run["p99_last_ms"]
     if not p99_held(first=first, last=last):
+        latency_failures += first is not None and last is not None
         failures.append(f"p99 delivery latency: last window {last} ms against {first} ms in the first after warm-up "
                         f"(at most {P99_GROWTH:.0%} of it)")
     if run["errors"] or run["unexpected_closes"] or run["publish_errors"]:
         failures.append(f"{run['errors']} errors, {run['unexpected_closes']} unexpected closes, "
                         f"{run['publish_errors']} publish errors")
+    if run.get("client_errors"):
+        failures.append(f"{run['client_errors']} client errors (a socket that could not be opened or written)")
+    if run.get("crash"):
+        failures.append(f"the soak ended early: {run['crash']}")
+    if run.get("stale"):
+        failures.append(f"{run['stale']} deliveries later than {SENT_KEPT:.0f} s (or of no tick sent)")
+    attempts = run.get("published", 0) + run.get("busy_503", 0)
+    if attempts and run.get("busy_503", 0) > BUSY_SHARE * attempts:
+        failures.append(f"{run['busy_503']} of {attempts} publishes answered 503 (at most {BUSY_SHARE:.1%})")
+    achieved = run.get("achieved", {}).get("publishes_per_s")
+    if achieved is not None and run.get("publish_rate") and achieved < RATE_SHARE * run["publish_rate"]:
+        failures.append(f"publishes achieved {achieved}/s of {run['publish_rate']}/s asked (at least {RATE_SHARE:.0%})")
     if run["server_closes"]:
         failures.append(f"the server decided closes: {run['server_closes']}")
     failures += [f"server log: {line}" for line in run["log_problems"]]
-    failures += leftovers(run["after"])
-    return {"passed": not failures, "failures": failures, "series": series,
+    if "unavailable" in run["after"]:
+        failures.append(f"what the server held after the soak could not be read: {run['after']['unavailable']}")
+    else:
+        failures += leftovers(run["after"])
+    extra = controls(run)
+    ratio = extra["delivery_ratio"]
+    if ratio is not None and ratio < DELIVERY_SHARE:
+        failures.append(f"deliveries after warm-up were {ratio:.1%} of those expected (at least {DELIVERY_SHARE:.0%})")
+    load = tail(run["samples"], "load_1m", seconds=seconds, warmup=warmup)
+    load_rose = rising(load, floor=0.5, share=P99_GROWTH - 1) is not None
+    first_load, last_load = extra["first"]["load_1m_mean"], extra["last"]["load_1m_mean"]
+    load_rose = load_rose or (first_load is not None and last_load is not None and last_load > first_load * P99_GROWTH)
+    outcome = ("pass" if not failures
+               else "inconclusive" if latency_failures == len(failures) and load_rose else "fail")
+    return {"passed": outcome == "pass", "outcome": outcome, "failures": failures, "series": series,
+            "load_rose": load_rose, "controls": extra,
             "p99": {"first_ms": first, "last_ms": last,
                     "ratio": round(last / first, 3) if first and last is not None else None}}
 
@@ -284,7 +384,9 @@ async def soak(
     line). Answers the run: the samples, the counts, the pooled p99 of the two windows (`Windows`), the server's
     close decisions over the run, the problem lines of its log, and what it held once every socket closed."""
     import httpx
-    from websockets.exceptions import ConnectionClosed
+    from websockets.exceptions import ConnectionClosed, InvalidHandshake
+
+    client_failures = (ConnectionClosed, InvalidHandshake, OSError, RuntimeError, TimeoutError)
 
     url, tokens = target.url, target.tokens
     document = query("created")
@@ -327,7 +429,13 @@ async def soak(
         index = next(serial)
         ws = await _open(url, tokens[index % len(tokens)] if tokens else None)
         task = asyncio.create_task(receive(ws))
-        await ws.send(json.dumps({"id": "1", "type": "subscribe", "payload": {"query": document}}))
+        try:
+            await ws.send(json.dumps({"id": "1", "type": "subscribe", "payload": {"query": document}}))
+        except BaseException:  # the socket and its receiver go with the failure
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            ws.transport.abort()
+            raise
         live[index] = (ws, task)
         counts["opened"] += 1
 
@@ -382,6 +490,13 @@ async def soak(
                 at += 1 / rate
                 await asyncio.sleep(max(at - time.monotonic(), 0))
 
+        async def attempt(step: Any) -> None:
+            """One step of the churn; a socket that cannot be opened or written is counted, and the soak goes on."""
+            try:
+                await step
+            except client_failures:
+                counts["client_errors"] += 1
+
         async def churner() -> None:
             at = time.monotonic()
             while not stop.is_set():
@@ -389,12 +504,13 @@ async def soak(
                 await asyncio.sleep(max(at - time.monotonic(), 0))
                 chosen = chooser.sample(sorted(live), min(2 * churn, len(live)))
                 for turn, index in enumerate(chosen[:churn]):
-                    await remove(index, abrupt=turn % 2 == 0)
+                    await attempt(remove(index, abrupt=turn % 2 == 0))
                 for _ in range(churn):
-                    await add()
-                await die_subscribing()
+                    await attempt(add())
+                await attempt(die_subscribing())
                 for index in chosen[churn:]:
-                    await resubscribe(index)
+                    if index in live:
+                        await attempt(resubscribe(index))
 
         async def sample() -> None:
             usage = _usage(target.pid)
@@ -427,28 +543,44 @@ async def soak(
         await wait_ready(http, base)
         clock[0] = time.perf_counter()
         workers = [asyncio.create_task(publisher()), asyncio.create_task(churner())]
-        try:
-            while time.perf_counter() - clock[0] < seconds:
-                await sample()
-                for worker in workers:
-                    if worker.done():
-                        worker.result()
-                        raise RuntimeError("a soak worker stopped early")
-                await asyncio.sleep(min(sample_every, max(seconds - (time.perf_counter() - clock[0]), 0)))
-            await sample()
+        crash: str | None = None  # why the soak ended early: the run is still reported, and fails
+
+        def stopped() -> str | None:
             for worker in workers:
                 if worker.done():
-                    worker.result()
-                    raise RuntimeError("a soak worker stopped early")
+                    error = worker.exception()
+                    return f"a soak worker stopped early: {error!r}"
+            return None
+
+        try:
+            while time.perf_counter() - clock[0] < seconds and crash is None:
+                await sample()
+                crash = stopped()
+                await asyncio.sleep(min(sample_every, max(seconds - (time.perf_counter() - clock[0]), 0)))
+            if crash is None:
+                await sample()
+                crash = stopped()
+        except Exception as exc:  # a sample that could not be taken (the server gone, say)
+            crash = f"sampling failed: {exc!r}"
         finally:
             stop.set()
             elapsed = time.perf_counter() - clock[0]
+            churned = counts["closed"]
             await asyncio.gather(*workers, return_exceptions=True)
-            # the server's close decisions before the client closes the rest (the closes of the soak itself)
+        # the server's close decisions before the client closes the rest (the closes of the soak itself)
+        closes: dict[str, int] = {}
+        after: dict[str, Any]
+        try:
             closes = _closes((await soak_stats(http))["closes"], baseline["closes"])
-            for index in list(live):
+        except Exception as exc:
+            crash = crash or f"the server's stats could not be read: {exc!r}"
+        for index in list(live):
+            with contextlib.suppress(Exception):
                 await remove(index)
-        after = await settle(http, baseline)
+        try:
+            after = await settle(http, baseline)
+        except Exception as exc:
+            after = {"unavailable": repr(exc)}
         usage = _usage(target.pid)
         rss_after = round(usage[0] / 1024, 1) if usage is not None else None
     await asyncio.sleep(0.5)  # the server's last log lines
@@ -456,9 +588,10 @@ async def soak(
         "seconds": seconds, "warmup": warmup, "span": span, "base": base, "churn_per_s": churn,
         "publish_rate": rate, "sample_every": sample_every, "elapsed_s": round(elapsed, 1),
         "achieved": {"publishes_per_s": round(counts["published"] / elapsed, 2),
-                     "replaced_per_s": round(counts["closed"] / elapsed, 2),
+                     "replaced_per_s": round(churned / elapsed, 2),
                      "resubscribed_per_s": round(counts["resubscribed"] / elapsed, 2)},
-        "opened": counts["opened"], "closed": counts["closed"], "aborted": counts["aborted"],
+        "opened": counts["opened"], "closed": churned, "aborted": counts["aborted"],
+        "client_errors": counts["client_errors"], "crash": crash,
         "resubscribed": counts["resubscribed"], "died_subscribing": counts["died_subscribing"],
         "published": counts["published"], "busy_503": counts["busy_503"], "publish_errors": counts["publish_errors"],
         "received": counts["received"], "latency_count": counts["timed"], "stale": counts["stale"],
@@ -495,7 +628,7 @@ CHARTS: Final = (
 """One chart a metric; at most two series a chart (each with its own colour, in a fixed order)."""
 LABELS: Final = {
     "rss_mib": "RSS", "connections": "connections", "streams": "subscriptions", "ready": "past their check",
-    "hub_members": "subscriptions held", "hub_keys": "channels", "queue_depth": "all queues (sum)",
+    "hub_members": "connection-key entries", "hub_keys": "channels", "queue_depth": "all queues (sum)",
     "pending_max": "fullest subscription", "latency_p50_ms": "p50", "latency_p99_ms": "p99", "tasks": "tasks",
     "fds": "file descriptors",
 }
@@ -584,76 +717,120 @@ def chart_svg(run: dict[str, Any], chart: Chart, *, standalone: bool = False) ->
     return "".join(parts)
 
 
-def _row(name: str, value: Any) -> str:
-    return f"| {name} | {value} |"
+CAVEATS: Final = (
+    "One machine, shared: the client and the server share the CPU with each other and with the other work on it "
+    "(the load average is in every sample and in the controls). The numbers compare only run to run on a quiet "
+    "machine, and they are not a gate.",
+    "Latency is end to end through the client's one event loop: from just before the request that creates a tick "
+    "until a receiver has read its frame. A stall in the client counts, and a publish slot the client started "
+    "late is not counted (the schedule itself is open loop). A p99 failure alone is not evidence against the server.",
+    "macOS resident memory moves by tens of MiB from sample to sample under memory pressure. The RSS series can "
+    "show a leak no smaller than its minimum detectable rise; tasks, file descriptors, connections and the Hub's "
+    "entries are the exact counts to lean on.",
+    "The memory broker, one Granian worker, SQLite: no Redis subscription, reconnect or cross-process fan-out was "
+    "exercised. `hub_members` (connection-key entries in the Hub) stands in for broker subscriptions, over one "
+    "channel; the queue depths are read once a sample, so a backlog shorter than the interval does not show.",
+    "Churn replaces about 5% of the sockets a second, so a socket lives about 20 s: per-connection-age growth "
+    "(state kept for as long as a connection lives) is not what this soak tests.",
+)
+"""What every summary of the soak says beside its verdict."""
+_OUTCOME: Final = {"pass": "PASS", "fail": "FAIL", "inconclusive": "INCONCLUSIVE"}
+
+
+def _yes(flag: bool) -> str:
+    return "yes" if flag else "no"
+
+
+def report_tables(run: dict[str, Any]) -> list[tuple[str, str, list[str], list[list[str]]]]:
+    """The summary's tables (title, note, header, rows), for the Markdown summary and the page alike."""
+    result = run["verdict"]
+    extra = result.get("controls") or controls(run)
+    p99 = result["p99"]
+    attempts = run.get("published", 0) + run.get("busy_503", 0)
+    criteria = [
+        ["Every series flat over the last 30 min", _yes(all(f["flat"] for f in result["series"].values()))],
+        [f"p99, last 10 min against first 10 min after warm-up (at most {P99_GROWTH:.0%})",
+         f"{p99['last_ms']} ms against {p99['first_ms']} ms (ratio {p99['ratio']})"],
+        ["Errors, unexpected closes, failed publishes",
+         f"{run['errors']}, {run['unexpected_closes']}, {run['publish_errors']}"],
+        ["Client errors; the soak ended early", f"{run.get('client_errors', 0)}; {run.get('crash') or 'no'}"],
+        [f"Publishes answered 503, not sent again (at most {BUSY_SHARE:.1%})",
+         f"{run.get('busy_503', 0)} of {attempts}"],
+        [f"Publishes achieved (at least {RATE_SHARE:.0%} of {run.get('publish_rate')}/s)",
+         f"{run.get('achieved', {}).get('publishes_per_s')}/s"],
+        [f"Deliveries after warm-up against expected (at least {DELIVERY_SHARE:.0%})",
+         f"{extra['delivery_ratio']:.2%}" if extra["delivery_ratio"] is not None else "n/a"],
+        [f"Deliveries later than {SENT_KEPT:.0f} s", str(run.get("stale", 0))],
+        ["Closes the server decided", str(run["server_closes"] or "none")],
+        ["Problem lines in the server's log", str(len(run["log_problems"]))],
+        ["Held after every socket closed", json.dumps(run["after"])],
+    ]
+    counts = [
+        ["Replaced sockets / resubscribes a second",
+         f"{run['achieved']['replaced_per_s']} / {run['achieved']['resubscribed_per_s']}"],
+        ["Sockets opened / closed by the churn (aborted)", f"{run['opened']} / {run['closed']} ({run['aborted']})"],
+        ["Dropped while subscribing", str(run["died_subscribing"])],
+        ["Ticks created", str(run["published"])],
+        ["Deliveries received (timed)", f"{run['received']} ({run['latency_count']})"],
+        ["Deliveries in the first / last p99 window",
+         f"{run.get('first_window_deliveries')} / {run.get('last_window_deliveries')}"],
+        ["Server RSS before / after", f"{run['rss_mib_before']} / {run['rss_mib_after']} MiB"],
+        ["Load average (1 min) min / median / max", _load_range(run["samples"])],
+    ]
+
+    def window(name: str) -> list[str]:
+        part = extra[name]
+        spread = part["p99_intervals_ms"]
+        return [name, str(extra[f"p50_{name}_ms"]),
+                f"{spread['min']} / {spread['median']} / {spread['max']}" if spread else "n/a",
+                str(part["load_1m_mean"]), str(part["server_cores"])]
+
+    reading = [window("first"), window("last")]
+    series = [[f"`{key}`", str(fit["points"]), str(fit.get("mean", "")), str(fit.get("slope_per_min", "")),
+               str(fit.get("detectable", "")), _yes(fit["flat"])] for key, fit in result["series"].items()]
+    return [
+        ("Pass criteria", "", ["Criterion", "Result"], criteria),
+        ("Reading the p99 comparison",
+         "For each 10-minute p99 window: the pooled p50 (if it moves with p99, suspect the machine), the spread of "
+         "the 10-second intervals' p99, the load average, and the server's CPU in cores. The load average rose over "
+         f"the last 30 minutes: {_yes(result.get('load_rose', False))}. RSS change after warm-up: "
+         f"{extra['rss_change_after_warmup_mib']} MiB.",
+         ["Window", "p50 ms", "Interval p99 min / median / max ms", "Load (1 min)", "Server cores"], reading),
+        ("Counts", "", ["Measure", "Value"], counts),
+        ("Each series over the last 30 minutes",
+         "The least-squares slope, with the samples' mean. A series rises only if its slope is significant (the "
+         "95% interval lies above 0) and material: the rise over the window is more than the minimum detectable "
+         "rise, which is the larger of the series' floor and 5% of its mean (20% for the latency series).",
+         ["Series", "Points", "Mean", "Slope a minute", "Minimum detectable rise", "Flat"], series),
+    ]
+
+
+def _lede(run: dict[str, Any]) -> str:
+    meta = run["meta"]
+    return (f"{run['base']} sockets over {meta['args'].get('callers')} callers for {run['seconds'] / 60:g} minutes "
+            f"({run['warmup'] / 60:g} min warm-up). Each second, {run['churn_per_s']} sockets were replaced (every "
+            f"other one aborted), {run['churn_per_s']} resubscribed, and one dropped while subscribing; "
+            f"{run['publish_rate']:g} ticks were created a second. Sampled every {run['sample_every']:g} s. Server: "
+            f"{meta['server']}; the client ran on the same machine. Run with `python -m bench.ladder.soak_monitor`.")
 
 
 def summary_markdown(run: dict[str, Any]) -> str:
-    """The run summary: the verdict, the configuration, the counts, each series' fit, and the charts (one SVG a
-    metric, beside the summary)."""
+    """The run summary: the outcome, the configuration, the tables of `report_tables`, the caveats, and the charts
+    (one SVG a metric, beside the summary)."""
     result = run["verdict"]
     meta = run["meta"]
-    lines = [
-        "# One-hour soak: GraphQL subscriptions",
-        "",
-        f"**{'PASS' if result['passed'] else 'FAIL'}**: {meta['date']}, commit `{meta['commit']}`, {meta['machine']}, "
-        f"{meta['server']}.",
-        "",
-        f"{run['base']} sockets over {meta['args'].get('callers')} callers for {run['seconds'] / 60:g} minutes "
-        f"({run['warmup'] / 60:g} min warm-up). Each second, {run['churn_per_s']} sockets were replaced (every "
-        f"other one aborted), {run['churn_per_s']} resubscribed, and one dropped while subscribing; "
-        f"{run['publish_rate']:g} ticks were created a second. Sampled every {run['sample_every']:g} s. Run with "
-        "`python -m bench.ladder.soak_monitor`. The numbers depend on the machine, and the client shares its CPU with the server. "
-        "They are comparable only from run to run on a quiet machine, and they are not a gate.",
-        "",
-    ]
+    outcome = _OUTCOME[result.get("outcome", "pass" if result["passed"] else "fail")]
+    lines = ["# One-hour soak: GraphQL subscriptions", "",
+             f"**{outcome}**: {meta['date']}, commit `{meta['commit']}`, {meta['machine']}. Ticket 17tnw2bt8fk.", "",
+             _lede(run), ""]
     if result["failures"]:
         lines += ["## Failures", ""] + [f"- {failure}" for failure in result["failures"]] + [""]
-    p99 = result["p99"]
-    lines += [
-        "## Pass criteria",
-        "",
-        "| Criterion | Result |",
-        "|---|---|",
-        _row("Every series flat over the last 30 min",
-             "yes" if all(s["flat"] for s in result["series"].values()) else "no"),
-        _row(f"p99, last 10 min against first 10 min after warm-up (at most {P99_GROWTH:.0%})",
-             f"{p99['last_ms']} ms against {p99['first_ms']} ms (ratio {p99['ratio']})"),
-        _row("Errors, unexpected closes, failed publishes",
-             f"{run['errors']}, {run['unexpected_closes']}, {run['publish_errors']}"),
-        _row("Closes the server decided", run["server_closes"] or "none"),
-        _row("Problem lines in the server's log", len(run["log_problems"])),
-        _row("Held after every socket closed", run["after"]),
-        "",
-        "## Counts",
-        "",
-        "| Measure | Value |",
-        "|---|---|",
-        _row("Achieved publishes / replaced sockets / resubscribes a second",
-             f"{run['achieved']['publishes_per_s']} / {run['achieved']['replaced_per_s']} / "
-             f"{run['achieved']['resubscribed_per_s']}"),
-        _row("Sockets opened / closed (aborted)", f"{run['opened']} / {run['closed']} ({run['aborted']})"),
-        _row("Dropped while subscribing", run["died_subscribing"]),
-        _row("Ticks created (503s retried)", f"{run['published']} ({run['busy_503']})"),
-        _row("Deliveries received (timed; later than 2 min)",
-             f"{run['received']} ({run['latency_count']}; {run['stale']})"),
-        _row("p50 first / last window", f"{run['p50_first_ms']} / {run['p50_last_ms']} ms"),
-        _row("Server RSS before / after", f"{run['rss_mib_before']} / {run['rss_mib_after']} MiB"),
-        _row("Load average (1 min) min / median / max", _load_range(run["samples"])),
-        "",
-        "## Each series over the last 30 minutes",
-        "",
-        "The least-squares slope, with the samples' mean. A series rises only if its slope is significant (the "
-        "95% interval lies above 0) and material (the rise over the window is more than 5% of the mean and more "
-        "than the series' floor).",
-        "",
-        "| Series | Points | Mean | Slope a minute | Flat |",
-        "|---|---|---|---|---|",
-    ]
-    for key, fit in result["series"].items():
-        lines.append(f"| `{key}` | {fit['points']} | {fit.get('mean', '')} | {fit.get('slope_per_min', '')} | "
-                     f"{'yes' if fit['flat'] else '**no**'} |")
-    lines += ["", "## Charts", "", "The warm-up is shaded, and the dashed line marks the start of the last 30 minutes.", ""]
+    for title, note, header, rows in report_tables(run):
+        lines += [f"## {title}", ""] + ([note, ""] if note else [])
+        lines += ["| " + " | ".join(header) + " |", "|" + "---|" * len(header)]
+        lines += ["| " + " | ".join(cell.replace("|", "\\|") for cell in row) + " |" for row in rows] + [""]
+    lines += ["## Caveats", ""] + [f"- {caveat}" for caveat in CAVEATS] + [""]
+    lines += ["## Charts", "", "The warm-up is shaded, and the dashed line marks the start of the last 30 minutes.", ""]
     for chart in CHARTS:
         lines += [f"### {chart.title} ({chart.unit})", "", f"![{chart.title}](charts/{chart.id}.svg)", ""]
     return "\n".join(lines)
@@ -716,20 +893,27 @@ document.querySelectorAll('figure').forEach(fig => {
 """ % (_L, _W - _L - _R, _T, _H - _T - _B, _W)
 
 
+def _cell(text: str) -> str:
+    """A table cell's text as HTML: escaped, with `code` spans."""
+    return re.sub(r"`([^`]+)`", r"<code>\1</code>", html.escape(text))
+
+
 def render_html(run: dict[str, Any]) -> str:
-    """A page with the verdict, the counts, a chart a metric (hover for each sample's values) and the samples."""
+    """A page with the outcome, the tables of `report_tables`, a chart a metric (hover for each sample's values),
+    the caveats and the samples."""
     result = run["verdict"]
     meta = run["meta"]
-    status = "PASS" if result["passed"] else "FAIL"
+    outcome = result.get("outcome", "pass" if result["passed"] else "fail")
     failures = "".join(f"<li>{html.escape(f)}</li>" for f in result["failures"])
-    series_rows = "".join(
-        f"<tr><td><code>{key}</code></td><td>{fit['points']}</td><td>{fit.get('mean', '')}</td>"
-        f"<td>{fit.get('slope_per_min', '')}</td><td>{'yes' if fit['flat'] else '<b>no</b>'}</td></tr>"
-        for key, fit in result["series"].items())
+    tables = "".join(
+        f"<h2>{html.escape(title)}</h2>" + (f'<p class="muted">{html.escape(note)}</p>' if note else "")
+        + "<table><tr>" + "".join(f"<th>{html.escape(h)}</th>" for h in header) + "</tr>"
+        + "".join("<tr>" + "".join(f"<td>{_cell(c)}</td>" for c in row) + "</tr>" for row in rows) + "</table>"
+        for title, note, header, rows in report_tables(run))
     figures = "".join(
         f'<figure><figcaption>{html.escape(c.title)} <span class="muted">({html.escape(c.unit)})</span>'
         f'</figcaption>{chart_svg(run, c)}<div class="tip"></div></figure>' for c in CHARTS)
-    p99 = result["p99"]
+    caveats = "".join(f"<li>{_cell(caveat)}</li>" for caveat in CAVEATS)
     columns = ["t", "rss_mib", "connections", "streams", "hub_members", "hub_keys", "queue_depth", "pending_max",
                "latency_p50_ms", "latency_p99_ms", "deliveries", "tasks", "fds", "load_1m"]
     table = "".join("<tr>" + "".join(f"<td>{s.get(k, '')}</td>" for k in columns) + "</tr>" for s in run["samples"])
@@ -741,30 +925,16 @@ def render_html(run: dict[str, Any]) -> str:
 <title>One-hour soak: GraphQL subscriptions</title><style>{_PAGE_STYLE}</style></head>
 <body><main class="viz-root">
 <h1>One-hour soak: GraphQL subscriptions</h1>
-<p><span class="verdict {status.lower()}">{status}</span> <span class="muted">{html.escape(meta['date'])} ·
-commit <code>{html.escape(meta['commit'])}</code> · {html.escape(meta['machine'])} · ticket 17tnw2bt8fk</span></p>
-<p>{run.get('base')} sockets over {meta['args'].get('callers')} callers for {run['seconds'] / 60:g} min
-({run['warmup'] / 60:g} min warm-up). Each second, {run.get('churn_per_s')} sockets were replaced (every other one
-aborted), {run.get('churn_per_s')} resubscribed, and one dropped while subscribing; {run.get('publish_rate')} ticks
-were created a second. Sampled every {run.get('sample_every')} s. The server was local Granian with 1 worker, the
-memory broker and SQLite; the client ran on the same machine.</p>
+<p><span class="verdict {'pass' if outcome == 'pass' else 'fail'}">{_OUTCOME[outcome]}</span>
+<span class="muted">{html.escape(meta['date'])} · commit <code>{html.escape(meta['commit'])}</code> ·
+{html.escape(meta['machine'])} · ticket 17tnw2bt8fk</span></p>
+<p>{_cell(_lede(run))}</p>
 {f'<h2>Failures</h2><ul>{failures}</ul>' if failures else ''}
-<h2>Pass criteria</h2>
-<table><tr><th>Criterion</th><th>Result</th></tr>
-<tr><td>Every series flat over the last 30 min</td><td>{'yes' if all(s['flat'] for s in result['series'].values()) else 'no'}</td></tr>
-<tr><td>p99, last 10 min against first 10 min after warm-up (at most {P99_GROWTH:.0%})</td>
-<td>{p99['last_ms']} ms against {p99['first_ms']} ms (ratio {p99['ratio']})</td></tr>
-<tr><td>Errors, unexpected closes, failed publishes</td><td>{run['errors']}, {run['unexpected_closes']}, {run['publish_errors']}</td></tr>
-<tr><td>Closes the server decided</td><td>{html.escape(str(run['server_closes'] or 'none'))}</td></tr>
-<tr><td>Problem lines in the server's log</td><td>{len(run['log_problems'])}</td></tr>
-<tr><td>Held after every socket closed</td><td><code>{html.escape(json.dumps(run['after']))}</code></td></tr></table>
+{tables}
 <h2>Charts</h2><p class="muted">The warm-up is shaded, and the dashed line marks the start of the last 30 minutes.
 Hover over a chart to see each sample's values.</p>
 <div class="grid">{figures}</div>
-<h2>Each series over the last 30 minutes</h2>
-<p class="muted">A series rises only if its least-squares slope is significant (the 95% interval lies above 0) and
-material (the rise is more than 5% of the mean and more than the series' floor).</p>
-<table><tr><th>Series</th><th>Points</th><th>Mean</th><th>Slope a minute</th><th>Flat</th></tr>{series_rows}</table>
+<h2>Caveats</h2><ul>{caveats}</ul>
 <details><summary>Every sample (table view)</summary><table><tr>{''.join(f'<th>{c}</th>' for c in columns)}</tr>
 {table}</table></details>
 </main><script type="application/json" id="soak-data">{data}</script><script>{_PAGE_SCRIPT}</script></body></html>

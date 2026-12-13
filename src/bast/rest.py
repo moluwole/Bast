@@ -407,7 +407,7 @@ def error_response(exc: BastError, *, action: str | None = None) -> Response:
     headers = {"Retry-After": str(wait)} if wait is not None else None
     if isinstance(exc, Busy):
         if not isinstance(exc, RateLimitUnavailable):  # the limiter logs a store outage itself, once a minute
-            logger.warning("Action %s: the database was busy (lock wait timed out); answered 503", action)
+            logger.warning("Action %s: the database was busy (a lock wait or a statement timed out); answered 503", action)
         return json_response(error_body(exc.code, exc.message), exc.status, headers)
     if exc.status >= 500:
         logger.error("Server error in action %s", action, exc_info=exc)

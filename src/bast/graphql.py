@@ -671,6 +671,16 @@ def _as_graphql_error(exc: Exception, where: str) -> GraphQLError:
     return _internal_error()
 
 
+def _stopped_at_bound(exc: Exception) -> bool:
+    """Whether `exc` is a statement the database stopped at its context's bound (`open_context(statement_timeout=
+    ...)`)."""
+    from sqlalchemy.exc import DBAPIError  # a relation load ran: the database feature is loaded
+
+    from bast.database.session import is_statement_timeout
+
+    return isinstance(exc, DBAPIError) and is_statement_timeout(exc.orig)
+
+
 def _copy_error(error: GraphQLError) -> GraphQLError:
     """A fresh error with `error`'s message and extensions: one per key of a batch sharing a cause."""
     return GraphQLError(error.message, extensions=dict(error.extensions or {}))
@@ -765,6 +775,10 @@ class _LoadContext:
     (whose events arrive through, and are re-read as, the WebSocket door)."""
     unit: str = "request"
     """What the relation-load limit counts per, in its refusal: "request", or "event" for a subscription."""
+    statement_timeout: float | None = None
+    """Seconds the database may take over any one statement of a relation load (`open_context(statement_timeout=
+    ...)`): None for a request, `Realtime.statement_timeout` for a subscription, whose loads are shared by its
+    receiver group and shielded, so its event bound cannot stop them."""
 
     def __init__(self, slots: asyncio.Semaphore, max_relation_loads: int) -> None:
         self.slots = slots
@@ -1508,6 +1522,7 @@ class _Builder:
                         defer_events=False,
                         read_only=True,
                         audit_writes=True,
+                        statement_timeout=request.statement_timeout,
                     ):
                         loaded = await load_related([row.record for row in rows], relation.name)
                         refusals = await authorize(caller.actor, loaded)
@@ -1524,6 +1539,12 @@ class _Builder:
                             results.append(_copy_error(converted[id(refusal)]))
                         return results
             except Exception as exc:
+                if request.statement_timeout is not None and _stopped_at_bound(exc):
+                    # The database stopped it (a subscription's shared load, past its event bound): retryable.
+                    logger.warning(
+                        "A relation load in %s was stopped after %ss by the database", where, request.statement_timeout
+                    )
+                    exc = Busy()
                 error = _as_graphql_error(exc, where)  # logged once for the whole batch
                 return [_copy_error(error) for _ in rows]
 

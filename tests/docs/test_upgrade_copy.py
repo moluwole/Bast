@@ -9,12 +9,14 @@ from __future__ import annotations
 
 import importlib.util
 import io
+import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 _spec = importlib.util.spec_from_file_location("check_upgrade_copy", ROOT / "scripts" / "check_upgrade_copy.py")
 assert _spec is not None and _spec.loader is not None
 check = importlib.util.module_from_spec(_spec)
+sys.modules["check_upgrade_copy"] = check  # dataclasses look their module up there
 _spec.loader.exec_module(check)
 
 UPGRADE = """\
@@ -153,9 +155,57 @@ def test_a_section_missing_from_the_page_is_reported() -> None:
     assert "### Another change" in problems[0]
 
 
-def test_a_shared_heading_missing_from_either_file_is_reported() -> None:
+def test_a_new_section_in_upgrade_md_must_be_copied_to_the_page() -> None:
+    upgrade = UPGRADE.replace("## 2.0.0a1", "## 2.0.0a2\n\nThe next release.\n\n## 2.0.0a1")
+    problems = _problems(upgrade, PAGE)
+    assert problems == ["'## 2.0.0a2' is in UPGRADE.md but missing from docs/project/upgrading.md"]
+
+
+def test_a_section_renamed_on_one_side_is_reported() -> None:
     problems = _problems(UPGRADE.replace("## 2.0.0a1", "## 2.0.0a2"), PAGE)
-    assert any("'## 2.0.0a1'" in problem and "UPGRADE.md" in problem for problem in problems)
+    assert any("'## 2.0.0a2'" in problem for problem in problems)
+
+
+def test_sections_in_a_different_order_are_reported() -> None:
+    tokens = "## Upgrading between 2.0 development releases: personal MCP tokens"
+    tokens_section = PAGE[PAGE.index(tokens) : PAGE.index("## Related")]
+    page = PAGE.replace(tokens_section, "").replace("## 2.0.0a1", tokens_section + "## 2.0.0a1")
+    assert any("different order" in problem for problem in _problems(UPGRADE, page))
+
+
+def test_a_nested_block_indented_2_spaces_on_the_page_is_reported() -> None:
+    page = PAGE.replace("    A later paragraph of the same item.", "  A later paragraph of the same item.")
+    problems = _problems(UPGRADE, page)
+    assert len(problems) == 1
+    assert "indented 2 spaces, but the site's Markdown needs 4" in problems[0]
+
+
+def test_a_nested_item_moved_out_of_its_list_is_reported() -> None:
+    page = PAGE.replace("    - a nested item\n      that wraps.", "- a nested item\n  that wraps.")
+    assert _problems(UPGRADE, page) != []
+
+
+def test_a_removed_paragraph_break_is_reported() -> None:
+    page = PAGE.replace("Intro to the release.\n\n### A change", "Intro to the release.\n### A change")
+    assert _problems(UPGRADE, page) == []  # a heading is its own block, blank line or not
+    page = PAGE.replace("    ```\n\n    A later paragraph", "    ```\n    A later paragraph")
+    assert _problems(UPGRADE, page) == []  # a code block ends at its fence
+    page = PAGE.replace(
+        "[stability](stability.md), or [GitHub](https://github.com/moluwole/Bast).\n\n- **A list item**",
+        "[stability](stability.md), or [GitHub](https://github.com/moluwole/Bast).\n- **A list item**",
+    )
+    assert _problems(UPGRADE, page) == []  # the blank line before a list item is not compared
+    upgrade = UPGRADE.replace("Shared text, see", "First paragraph.\n\nShared text, see")
+    page = PAGE.replace("Shared text, see", "First paragraph.\nShared text, see")
+    assert _problems(upgrade, page) != []
+
+
+def test_the_diff_names_the_line_in_both_files() -> None:
+    problems = _problems(UPGRADE, PAGE.replace("A second item,", "A 2nd item,"))
+    assert len(problems) == 1
+    upgrade_line = UPGRADE.splitlines().index("- A second item, with a nested list:") + 1
+    page_line = PAGE.splitlines().index("- A second item, with a nested list:") + 1
+    assert f"UPGRADE.md line {upgrade_line}, docs/project/upgrading.md line {page_line}" in problems[0]
 
 
 def test_indentation_inside_a_top_level_code_block_is_not_normalised() -> None:

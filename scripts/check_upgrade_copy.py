@@ -5,18 +5,22 @@ include UPGRADE.md, whose links are relative to the repository root. CI (the ``d
 
     uv run python scripts/check_upgrade_copy.py
 
-Each section in ``SHARED`` (its whole text, down to the next ``## `` heading) must be the same in both
-files once the two known differences are normalised away:
+Every ``## `` section of UPGRADE.md, apart from those in ``NOT_COPIED``, must be on the page too, in the same
+order, and its whole text (down to the next ``## `` heading) must be the same once the two known differences
+are normalised away:
 
 - **Links.** UPGRADE.md's ``](docs/project/X)`` is the page's ``](X)``, and ``](docs/X)`` is ``](../X)``.
-- **Indentation in lists.** A block nested in a list item (a later paragraph, a code block, a nested
-  list) is indented by 4 spaces on the page, as the site's Markdown needs, and often by the marker's width
-  (2 for ``- ``) in UPGRADE.md. Lines in a list item lose their leading spaces before the comparison; in a
-  code block nested in an item only the fence's own indentation goes, so the code's indentation still counts.
+- **Indentation in lists.** GitHub's Markdown nests a block in a list item (a later paragraph, a code block,
+  a nested list) at the item's text, 2 spaces in for ``- ``. The site's Markdown needs 4 spaces per level.
+  So each block is compared by how deep it is nested, not by its spaces, and on the page every block in a
+  list must sit at exactly 4 spaces per level. Inside a nested code block only the fence's own indentation
+  is taken off, so the code's indentation still counts. A wrapped line of a paragraph may be indented any way.
 
-Blank lines are ignored. Sections not in ``SHARED`` (each file's introduction, the 1.x section, the page's
-Related list) may differ. On drift it prints a unified diff per section and exits 1; otherwise it prints
-nothing and exits 0.
+A blank line between paragraphs counts (a run of them counts as one); one before a list item or a heading,
+or after a code block, does not, since it changes nothing on either site. Sections only the page has (its
+version policy, its Related list) are not checked. On drift it prints, per section, a diff of the
+normalised text, each change headed by its first line's number in both files, and exits 1; otherwise it
+prints nothing and exits 0.
 """
 
 from __future__ import annotations
@@ -24,35 +28,45 @@ from __future__ import annotations
 import difflib
 import re
 import sys
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TextIO
 
 UPGRADE = "UPGRADE.md"
 PAGE = "docs/project/upgrading.md"
 
-# The ``## `` sections the page copies from UPGRADE.md. A new release's section goes here when it is copied.
-SHARED = (
-    "## 2.0.0a1",
-    "## Upgrading between 2.0 development releases: personal MCP tokens",
-)
+# UPGRADE.md's ``## `` sections the page words its own way, so they are not compared.
+NOT_COPIED = ("## Upgrading to 2.0 from 1.x",)
 
 _FENCE = re.compile(r"^(```|~~~)")
 _LIST_ITEM = re.compile(r"^(?:[-*+]|\d+[.)]) +")
+_INDENT = "    "
 
 
-def _sections(text: str) -> dict[str, list[str]]:
-    """Each ``## `` heading to its lines, up to the next ``## `` heading (outside code blocks)."""
-    sections: dict[str, list[str]] = {}
-    current: list[str] | None = None
+@dataclass
+class _Normalised:
+    lines: list[str] = field(default_factory=list[str])
+    numbers: list[int] = field(default_factory=list[int])  # each line's number in its file
+    problems: list[str] = field(default_factory=list[str])
+
+    def add(self, line: str, number: int) -> None:
+        self.lines.append(line)
+        self.numbers.append(number)
+
+
+def _sections(text: str) -> dict[str, list[tuple[int, str]]]:
+    """Each ``## `` heading to its numbered lines, up to the next ``## `` heading (outside code blocks)."""
+    sections: dict[str, list[tuple[int, str]]] = {}
+    current: list[tuple[int, str]] | None = None
     fenced = False
-    for line in text.splitlines():
+    for number, line in enumerate(text.splitlines(), start=1):
         if _FENCE.match(line):
             fenced = not fenced
         elif not fenced and line.startswith("## "):
             current = sections.setdefault(line.rstrip(), [])
             continue
         if current is not None:
-            current.append(line)
+            current.append((number, line))
     return sections
 
 
@@ -61,59 +75,92 @@ def _upgrade_links(line: str) -> str:
     return line.replace("](docs/project/", "](").replace("](docs/", "](../")
 
 
-def _normalised(lines: list[str]) -> list[str]:
-    """The lines with list-nested indentation taken off and blank lines dropped.
-
-    In a list item, every line loses its leading spaces, except in a code block nested in the item: there
-    each line loses only the fence's own indentation, so indentation inside the code still counts. Code
-    blocks at the top level are left alone, and so is everything inside them.
-    """
-    out: list[str] = []
-    in_item = False
-    top_fence = False
-    nested_fence: int | None = None  # the fence's indentation, inside a code block nested in a list item
-    for raw in lines:
+def _normalised(lines: list[tuple[int, str]], *, page: bool) -> _Normalised:
+    """Each line re-indented by its nesting depth (4 spaces a level), as described in the module docstring."""
+    result = _Normalised()
+    content_columns: list[int] = []  # the text column of each open list item, outermost first
+    fence: int | None = None  # inside a code block: the fence's indentation
+    blank = False  # a blank line came before this one
+    after_text = False  # the line before was paragraph text, so this one may be a wrapped line of it
+    depth = 0  # the nesting depth of the current block's text
+    after_fence = False  # the last non-blank line closed a code block
+    for number, raw in lines:
         line = raw.rstrip()
-        if not line:
-            continue
         indent = len(line) - len(line.lstrip(" "))
-        if top_fence:
-            top_fence = not _FENCE.match(line)
-            out.append(line)
-        elif indent == 0:
-            in_item = bool(_LIST_ITEM.match(line))
-            top_fence = not in_item and bool(_FENCE.match(line))
-            nested_fence = None
-            out.append(line)
-        elif not in_item:
-            out.append(line)
-        elif nested_fence is not None:
-            out.append(line[min(nested_fence, indent) :])
-            if _FENCE.match(line.lstrip(" ")):
-                nested_fence = None
+        text = line.lstrip(" ")
+        if fence is not None:
+            result.add(_INDENT * depth + line[min(fence, indent) :], number)
+            if _FENCE.match(text):
+                fence = None
+                after_fence = True
+            continue
+        if not line:
+            blank = True
+            after_text = False
+            continue
+        item = _LIST_ITEM.match(text)
+        if after_text and not item and not _FENCE.match(text) and not text.startswith("#"):
+            result.add(_INDENT * depth + text, number)  # a wrapped line: its indentation does not matter
+            continue
+        if blank and not item and not text.startswith("#") and not after_fence:
+            result.add("", number - 1)
+        blank = after_fence = False
+        while content_columns and content_columns[-1] > indent:
+            content_columns.pop()
+        depth = len(content_columns)
+        if page and indent != len(_INDENT) * depth:
+            result.problems.append(
+                f"{PAGE}:{number}: indented {indent} spaces, but the site's Markdown needs {len(_INDENT) * depth}"
+                " here (4 a level), or the block leaves its list item"
+            )
+        result.add(_INDENT * depth + text, number)
+        if item:
+            content_columns.append(indent + len(item.group(0)))
+            depth += 1
+        if _FENCE.match(text):
+            fence = indent
+            after_text = False
         else:
-            if _FENCE.match(line.lstrip(" ")):
-                nested_fence = indent
-            out.append(line.lstrip(" "))
-    return out
+            after_text = True
+    return result
+
+
+def _diff(heading: str, expected: _Normalised, actual: _Normalised) -> str:
+    out = [f"{heading} differs (both sides normalised):"]
+    matcher = difflib.SequenceMatcher(a=expected.lines, b=actual.lines, autojunk=False)
+    for group in matcher.get_grouped_opcodes(1):
+        first = next(opcode for opcode in group if opcode[0] != "equal")
+        upgrade_at = expected.numbers[first[1]] if first[1] < len(expected.numbers) else "end"
+        page_at = actual.numbers[first[3]] if first[3] < len(actual.numbers) else "end"
+        out.append(f"@@ {UPGRADE} line {upgrade_at}, {PAGE} line {page_at} @@")
+        for tag, i1, i2, j1, j2 in group:
+            if tag == "equal":
+                out.extend(" " + line for line in expected.lines[i1:i2])
+                continue
+            out.extend("-" + line for line in expected.lines[i1:i2])
+            out.extend("+" + line for line in actual.lines[j1:j2])
+    return "\n".join(out)
 
 
 def compare(upgrade: str, page: str) -> list[str]:
-    """One problem per shared section that differs (a unified diff), or is missing from either file."""
+    """One problem per copied section that differs, is missing or is out of order, and per badly indented line."""
     upgrade_sections = _sections(upgrade)
     page_sections = _sections(page)
+    copied = [heading for heading in upgrade_sections if heading not in NOT_COPIED]
     problems: list[str] = []
-    for heading in SHARED:
-        files = ((UPGRADE, upgrade_sections), (PAGE, page_sections))
-        missing = [name for name, sections in files if heading not in sections]
-        if missing:
-            problems.append(f"{heading!r} is missing from {' and '.join(missing)}")
+    missing = [heading for heading in copied if heading not in page_sections]
+    problems.extend(f"{heading!r} is in {UPGRADE} but missing from {PAGE}" for heading in missing)
+    on_page = [heading for heading in page_sections if heading in copied]
+    if [heading for heading in copied if heading in page_sections] != on_page:
+        problems.append(f"{PAGE} has the sections in a different order from {UPGRADE}: {on_page}")
+    for heading in copied:
+        if heading in missing:
             continue
-        expected = _normalised([_upgrade_links(line) for line in upgrade_sections[heading]])
-        actual = _normalised(page_sections[heading])
-        if expected != actual:
-            diff = difflib.unified_diff(expected, actual, f"{UPGRADE} (normalised)", PAGE, lineterm="", n=1)
-            problems.append(f"{heading} differs:\n" + "\n".join(diff))
+        expected = _normalised([(n, _upgrade_links(line)) for n, line in upgrade_sections[heading]], page=False)
+        actual = _normalised(page_sections[heading], page=True)
+        problems.extend(actual.problems)
+        if expected.lines != actual.lines:
+            problems.append(_diff(heading, expected, actual))
     return problems
 
 
@@ -123,7 +170,12 @@ def main(root: Path, out: TextIO) -> int:
     problems = compare(upgrade, page)
     if not problems:
         return 0
-    out.write(f"{PAGE} no longer matches {UPGRADE}. Copy the change across (see scripts/check_upgrade_copy.py):\n\n")
+    out.write(
+        f"{PAGE} no longer matches {UPGRADE}. Copy the change across. The page's links are relative to"
+        " docs/project/ (docs/X.md becomes ../X.md), and in a list each nested block is indented 4 spaces a"
+        " level; the diff shows both files after those two differences are taken out. See"
+        " scripts/check_upgrade_copy.py.\n\n"
+    )
     out.write("\n\n".join(problems) + "\n")
     return 1
 

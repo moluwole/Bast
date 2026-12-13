@@ -84,6 +84,7 @@ dev = [
     "pyright>=1.1.414",
     "opentelemetry-sdk>=1.46,<2",  # the observability tests read spans and metrics from the SDK's in-memory exporters
     "pyyaml>=6.0",  # the `panther docker` tests read the compose.yaml they render
+    "archunitpython>=1.8.1,<2",  # tests/architecture: the engine-confinement rules
 ]
 
 [project.urls]

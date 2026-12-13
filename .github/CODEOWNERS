@@ -1,0 +1,4 @@
+# The architecture rules are a reviewed design decision, not a test to adjust: see tests/architecture/__init__.py.
+# This requests the owner's review on every change to them; it blocks a merge once main's branch protection
+# turns on "Require review from Code Owners".
+/tests/architecture/ @moluwole

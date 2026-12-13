@@ -1,0 +1,40 @@
+"""Bast's architecture rules: how its code is allowed to be structured.
+
+DO NOT EDIT THESE RULES TO MAKE A CHANGE PASS.
+
+A failure here means a change crosses a boundary Bast is built on (design 0001's anti-goals: users never
+write SQLAlchemy, Strawberry or Starlette code, and no door can bypass the policy check). Change the code
+so it keeps to the boundary. If the boundary itself should move, that is a design decision: make it in a
+pull request of its own that says why, and have the code owner of this folder approve it (CODEOWNERS).
+Removing a named exception that the code no longer needs is always welcome (the rule says when).
+
+The rules:
+
+- `test_engines.py`: each hidden engine (SQLAlchemy, Strawberry with graphql-core and cross-web,
+  Starlette, Alembic, Granian) is imported only by the modules named for it; Bast's example apps and test
+  apps, written the way users write Bast, import none of them.
+- `test_public_api.py`: `bast/__init__.py` imports no engine, and no name in `bast.__all__` is, or is
+  built on, an engine class.
+- `test_doors.py`: every door (REST, GraphQL, MCP tools, WebSocket, pages) runs actions through
+  `bast.doors.run_served`, and none reaches SQLAlchemy, the database layer or model persistence except
+  the named, explained exceptions.
+- `test_layers.py`: which internal modules may import which (the kernel, the app, the database layer).
+- `test_cycles.py`: no import-time cycle between Bast's top-level modules.
+- `test_checkers.py`: the checkers find planted violations, so no rule passes vacuously.
+
+How imports are counted (see `_imports.py`): the engine rules count every import, inside functions and
+under `if TYPE_CHECKING:` too. The layer rules count imports that run (module level and inside
+functions), not type-only ones. The cycle rule and "the kernel loads no feature" count module-level
+imports only, because only those run when a module is loaded: Bast defers imports into functions on
+purpose, so `import bast` stays cheap and optional extras stay optional.
+
+The engine rules use ArchUnitPython, which names third-party imports exactly. The internal rules use
+`_imports.py`, because ArchUnitPython resolves `from bast import policies` to `bast/__init__.py` (not
+`bast/policies.py`) and cannot tell an import inside a function from one at module level.
+
+Limits: a new door must be added to `test_doors.py` by hand (its Starlette import fails
+`test_engines.py` until the module is named, which is the prompt). These rules see imports, not calls: a
+door calling into the model layer through an object it was handed is the behaviour tests' to catch.
+`bast.storage.routes` is not a door in this sense: it serves signed links outside the pipeline by
+design, and the link's signature is the authority (see its docstring).
+"""

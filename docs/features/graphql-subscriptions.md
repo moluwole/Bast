@@ -474,7 +474,7 @@ parsing and before validation, as on `POST /graphql`: `GRAPHQL_MAX_TOKENS`, `GRA
 limits](../architecture/doors.md#limits). Validation's slowest rule compares every pair of fields sharing a
 response name at one place, every pair of fragment spreads there, and every field against every spread, so a
 document under 8 KiB (263 small fragments spread into one selection, say) used to hold the event loop for a large
-part of a second. Within the bounds, the slowest document validates in about 16 ms on an Apple M-series laptop; over them, counting takes under a millisecond and the
+part of a second. Within the bounds, the slowest document validates in about 7 ms on an Apple M-series laptop; over them, counting takes under a millisecond and the
 `subscribe` still spends its subscribe from the pace. Everything else is a
 `REALTIME_*` or `GRAPHQL_*` setting: see [Realtime settings](realtime.md#settings) and the [settings
 reference](../reference/settings.md). `REALTIME_MAX_SUBSCRIPTIONS` counts `/realtime` channels and does not apply

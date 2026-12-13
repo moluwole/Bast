@@ -136,15 +136,15 @@ def test_a_field_and_a_fragment_spread_at_one_place_are_a_pair() -> None:
 
 
 def test_spreads_at_one_place_cap_near_the_square_root() -> None:
-    """At the default of 2000, one place holds at most 36 spreads of one-field fragments: 36 x 35 / 2 pairs of
-    spreads, and each of the 36 fields with each of the 36 spreads."""
+    """At the default of 1000, one place holds at most 25 spreads of one-field fragments: 25 x 24 / 2 pairs of
+    spreads, and each of the 25 fields with each of the 25 spreads."""
     def spreads(count: int) -> str:
         return "{ " + "".join(f"...F{i}" for i in range(count)) + " } " + "".join(
             f"fragment F{i} on Query {{ f{i} }}" for i in range(count)
         )
 
-    assert overlaps_error(spreads(36), 2000) is None
-    assert overlaps_error(spreads(37), 2000) is not None
+    assert overlaps_error(spreads(25), 1000) is None
+    assert overlaps_error(spreads(26), 1000) is not None
 
 
 def test_sub_selections_of_overlapping_fields_merge() -> None:
@@ -353,11 +353,12 @@ async def test_documents_at_the_bounds_are_validated_quickly(http: httpx.AsyncCl
 
 
 async def test_an_error_is_located_as_graphql_core_locates_it(http: httpx.AsyncClient) -> None:
-    body = "{ a }\r\n\r{\n b \r\n}\n\n  c #\r"
-    indexed, plain = IndexedSource(body), Source(body)
-    assert [indexed.get_location(at) for at in range(len(body) + 1)] == [
-        plain.get_location(at) for at in range(len(body) + 1)
-    ]
+    # graphql-core's breaks are \r\n, \n and \r; the others `str.splitlines` takes are not breaks to it
+    for body in ("{ a }\r\n\r{\n b \r\n}\n\n  c #\r", "{ a }\n b", "\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029{ a }\n\x85b", ""):
+        indexed, plain = IndexedSource(body), Source(body)
+        assert [indexed.get_location(at) for at in range(len(body) + 1)] == [
+            plain.get_location(at) for at in range(len(body) + 1)
+        ], repr(body)
     answer = await post(http, "{\n\r\n  __typename\r  nope }")
     assert answer["errors"][0]["locations"] == [{"line": 4, "column": 3}]
 

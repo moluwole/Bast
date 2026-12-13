@@ -167,11 +167,11 @@ That grows with the square of the pairs, not with the document's size: 263 fragm
 selection, fit in 8 KiB and took a large part of a second. So Bast counts before it validates. A selection is a
 field, a fragment spread or an inline fragment, counted in every operation and every fragment definition, and a
 fragment counts again wherever it is spread; each operation and fragment definition counts four more, about what
-validation spends on one, so a document holds at most 150 definitions. A place is one point of the response, where the fields of one
+validation spends on one, so a document holds at most 120 definitions of one selection each. A place is one point of the response, where the fields of one
 response name merge: `{ a { x } a { x } }` has two places with one pair each. At the defaults, the slowest document
 let through validates in about 7 ms of the loop thread's CPU time (Apple M-series; a shared CI runner running the
 test suite in parallel takes about four times as long), and counting a refused one takes under a millisecond. One
-selection may hold 22 fragment spreads of one field each before its pairs pass the default.
+selection may hold 25 spreads of one-field fragments before its pairs pass the default.
 GraphiQL's introspection query uses about 500 of the 600 selections and under 200 of the 1000 tokens. Parsing is still linear in the document's
 size, and one comment or string is one token however long, so `GRAPHQL_MAX_DOCUMENT_BYTES` bounds what is parsed:
 64 KiB of comment, string or whitespace parses in under 5 ms. A subscription sent over HTTP is refused after one

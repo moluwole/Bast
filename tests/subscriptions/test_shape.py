@@ -64,7 +64,7 @@ async def test_a_crafted_document_is_refused_unvalidated(
 
 
 async def test_documents_at_the_bounds_are_validated_quickly(served: AppFactory, validations: Validations) -> None:
-    wide = "subscription { noteCreated { " + " ".join(f"x{i}: id" for i in range(330)) + " } }"  # 995 tokens
+    wide = "subscription { noteCreated { " + " ".join(f"x{i}: id" for i in range(330)) + " } }"  # 996 tokens
     repeated = "subscription { noteCreated { " + " ".join("x: id" for _ in range(45)) + " } }"  # 990 pairs
     async with served(graphql_max_subscription_document_bytes=len(wide.encode())) as client, acked(client) as ws:
         for query in (wide, repeated):

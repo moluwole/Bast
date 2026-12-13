@@ -25,16 +25,22 @@ and each field there is a pair with each spread there (validation compares a sel
 it spreads). A fragment spread inside its own expansion, or one the document does not define, is not expanded:
 validation reports both.
 
+Each operation and fragment definition counts as `_DEFINITION` selections besides its contents.
+
 The document is parsed into an `IndexedSource`, so each of validation's errors (up to 100) finds its line by
-bisection rather than by a scan of the document from its start.
+bisection rather than by a scan of the document from its start: `IndexedSource.get_location` for an error at one
+node, and, for one at several, graphql-core's `graphql.language.location.get_locations`, which this module replaces
+with `_get_locations` (the same answer; any other source is left to graphql-core).
 
 The walk stops at the first bound it passes, so it costs at most `GRAPHQL_MAX_SELECTIONS` steps.
 """
 
 import re
 from bisect import bisect_left
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from typing import Final
+
+import graphql.language.location as graphql_location
 
 from graphql import (
     ASTValidationRule,
@@ -67,6 +73,9 @@ _OVERLAPS: Final = (
     "fragment spreads, or a field and a fragment spread, at one place once its fragments are expanded)"
 )
 _EMPTY: Final = "A selection set must select at least one field"
+_DEFINITION: Final = 4
+"""Selections each operation and fragment definition counts as: validation's rules visit a definition at about four
+times the cost of a selection (330 unused fragments of one field each took 22 ms)."""
 
 
 def shape_error(document: DocumentNode, *, max_selections: int, max_overlaps: int) -> str | None:
@@ -86,7 +95,10 @@ def shape_error(document: DocumentNode, *, max_selections: int, max_overlaps: in
         for definition in document.definitions
         if isinstance(definition, FragmentDefinitionNode)
     ]
-    selections = overlaps = 0
+    selections = _DEFINITION * len(document.definitions)
+    if selections > max_selections:
+        return _SELECTIONS.format(max_selections)
+    overlaps = 0
     while places:
         named: dict[str, int] = {}  # response name -> fields with it at this place
         below: dict[str, list[_Unit]] = {}  # response name -> the sub-selections merged one level down
@@ -141,21 +153,41 @@ def validate_document(
 
 
 class IndexedSource(Source):
-    """A `Source` that finds an error's line by bisecting a table of line breaks, built once on first use.
+    """A `Source` that finds an error's line by bisecting a table of line breaks, built on its second error.
 
     graphql-core's `Source.get_location` scans the body from its start for every error it locates, and validation
     reports up to 100 errors: a document of a few thousand tokens padded with newlines (which are not tokens) took
-    most of a second to validate. Lines and columns are graphql-core's own."""
+    most of a second to validate. One error (a syntax error, say) is located as graphql-core locates it, a scan no
+    dearer than the table. Lines and columns are graphql-core's own."""
 
+    _located = False
     _breaks: tuple[list[int], list[int]] | None = None
 
     def get_location(self, position: int) -> SourceLocation:
+        if not self._located:
+            self._located = True
+            return super().get_location(position)
         if self._breaks is None:
             matches = list(_NEWLINE.finditer(self.body))
             self._breaks = ([match.start() for match in matches], [match.end() for match in matches])
         starts, ends = self._breaks
         before = bisect_left(starts, position)  # the line breaks that start before `position`
         return SourceLocation(before + 1, position + 1 - (ends[before - 1] if before else 0))
+
+
+_graphql_get_locations: Final = graphql_location.get_locations
+
+
+def _get_locations(locations: Sequence[tuple[Source, int]]) -> list[SourceLocation]:
+    """graphql-core's `get_locations`, which `GraphQLError` calls for an error at two or more nodes (a name defined
+    twice, say) and which scans the body itself: positions in an `IndexedSource` are bisected instead. Any other
+    source is graphql-core's to locate, as before."""
+    if locations and all(isinstance(source, IndexedSource) for source, _ in locations):
+        return [source.get_location(start) for source, start in locations]
+    return _graphql_get_locations(locations)
+
+
+graphql_location.get_locations = _get_locations  # `GraphQLError` imports it from there on each error
 
 
 class ShapeLimiter(SchemaExtension):

@@ -50,34 +50,35 @@ def at_bound(check: Callable[[str, int], str | None], query: str, count: int) ->
 
 
 def test_fields_are_selections() -> None:
-    at_bound(selections_error, "{ a b { c } }", 3)
+    at_bound(selections_error, "{ a b { c } }", 4 + 3)  # the operation counts 4
 
 
 def test_an_inline_fragment_and_its_fields_count() -> None:
-    at_bound(selections_error, "{ ... on Query { a b } }", 3)
+    at_bound(selections_error, "{ ... on Query { a b } }", 4 + 3)
 
 
 def test_a_fragment_counts_where_it_is_defined_and_again_at_every_spread() -> None:
-    # x and y (2), the spreads (2), the fragment expanded at each (2 x 2), and its own definition (2)
-    at_bound(selections_error, "{ x { ...F } y { ...F } } fragment F on T { a b }", 2 + 2 + 2 * 2 + 2)
+    # two definitions (2 x 4), x and y (2), the spreads (2), the fragment expanded at each (2 x 2), and its own
+    # definition's selections (2)
+    at_bound(selections_error, "{ x { ...F } y { ...F } } fragment F on T { a b }", 2 * 4 + 2 + 2 + 2 * 2 + 2)
 
 
 def test_an_unused_fragment_still_counts() -> None:
-    at_bound(selections_error, "{ a } fragment F on Query { b c }", 3)
+    at_bound(selections_error, "{ a } fragment F on Query { b c }", 2 * 4 + 3)
 
 
 def test_every_operation_counts() -> None:
-    at_bound(selections_error, "query A { a } query B { b c }", 3)
+    at_bound(selections_error, "query A { a } query B { b c }", 2 * 4 + 3)
 
 
 def test_a_fragment_spread_inside_itself_is_not_expanded_again() -> None:
     # Validation's NoFragmentCycles reports the cycle; the walk only has to end.
-    assert selections_error("{ ...A } fragment A on Query { a ...A }", 10) is None
-    assert selections_error("{ ...A } fragment A on Query { x { ...B } } fragment B on T { y { ...A } }", 20) is None
+    assert selections_error("{ ...A } fragment A on Query { a ...A }", 18) is None
+    assert selections_error("{ ...A } fragment A on Query { x { ...B } } fragment B on T { y { ...A } }", 32) is None
 
 
 def test_an_unknown_fragment_counts_its_spread_only() -> None:
-    at_bound(selections_error, "{ a ...Missing }", 2)
+    at_bound(selections_error, "{ a ...Missing }", 4 + 2)
 
 
 def test_exponential_fragment_expansion_is_refused_quickly() -> None:
@@ -86,6 +87,12 @@ def test_exponential_fragment_expansion_is_refused_quickly() -> None:
     query = "{ ...F0 } " + chain + " fragment F40 on T { z }"
     assert selections_error(query, 1000) is not None
     assert cpu_seconds(lambda: selections_error(query, 1000)) < 0.05
+
+
+def test_a_definition_counts_four_selections() -> None:
+    """Validation visits a definition at about four times a selection's cost: 330 unused fragments took 22 ms."""
+    unused = " ".join(f"fragment F{i} on Query {{ a }}" for i in range(330)) + " { a }"
+    at_bound(selections_error, unused, 331 * 4 + 331)
 
 
 def test_an_empty_selection_set_is_refused() -> None:
@@ -294,15 +301,18 @@ async def test_a_query_over_get_is_not_served(http: httpx.AsyncClient) -> None:
 
 
 async def test_documents_at_the_bounds_are_validated_quickly(http: httpx.AsyncClient, validations: Validations) -> None:
-    wide = "{ " + " ".join(f"x{i}: __typename" for i in range(999)) + " }"  # 999 selections, 2999 tokens
+    wide = "{ " + " ".join(f"x{i}: __typename" for i in range(995)) + " }"  # 4 + 995 selections, 2987 tokens
     repeated = "{ " + " ".join("x: __typename" for _ in range(63)) + " }"  # 1953 pairs
     merged = "{ " + " ".join("x: __schema { t: types { n: name } }" for _ in range(37)) + " }"  # 3 x 666 pairs
     literals = '{ quote(symbol: "TEA", quantity: [' + ",".join("1" for _ in range(1490)) + "]) }"  # 2995 tokens
     # Up to 100 errors, each located in the document: newlines are not tokens, and unused fragments are cheap ones.
     padded = "{ " + "\n" * 60000 + " ".join(f"n{i}" for i in range(110)) + " }"
-    unused = " ".join(f"fragment F{i} on Query {{ a }}" for i in range(330)) + " { __typename }"
-    expected = ("root fields", "Int cannot", "Cannot query field", "error limit reached")
-    for query in (wide, repeated, merged, literals, padded, unused):
+    unused = " ".join(f"fragment F{i} on Query {{ a }}" for i in range(195)) + " { __typename }"  # 196 x 5
+    # errors at two nodes each (a name defined twice), located by graphql-core's `get_locations`
+    operations = "\n" * 50000 + " ".join("query Q { __typename }" for _ in range(190))
+    directives = "{ __typename" + "\n" * 60000 + " @skip(if: false)" * 240 + " }"
+    expected = ("root fields", "Int cannot", "Cannot query field", "error limit reached", "only one", "can only be used")
+    for query in (wide, repeated, merged, literals, padded, unused, operations, directives):
         assert shape_error(parse(query, max_tokens=3000), max_selections=1000, max_overlaps=2000) is None
         validations.seconds.clear()
         for _ in range(3):  # the best of three: a busy machine slows one run, not the cost
@@ -346,6 +356,34 @@ async def test_a_lone_surrogate_is_a_syntax_error(http: httpx.AsyncClient) -> No
     assert refused(response.json()).startswith("Syntax Error")
 
 
+def test_documents_are_validated_with_strawberrys_rules(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`validate_document` is Strawberry's, with suggestions hidden: a Strawberry that adds a rule fails here."""
+    import strawberry.schema.schema as strawberry_schema
+
+    import bast._graphql_shape as shape
+
+    seen: list[tuple[Any, ...]] = []
+    monkeypatch.setattr(strawberry_schema, "validate", lambda *args, **kwargs: seen.append(args[2]) or [])
+    monkeypatch.setattr(shape, "validate", lambda *args, **kwargs: seen.append(args[2]) or [])
+    schema, document = build_schema("type Query { a: Int }"), parse("{ a }")
+    strawberry_schema.validate_document(schema, document, tuple(specified_rules))
+    shape.validate_document(schema, document, tuple(specified_rules), hide_suggestions=True)
+    assert seen[0] == seen[1] and len(seen[0]) > len(specified_rules)
+
+
+def test_errors_at_several_nodes_are_located_as_graphql_core_locates_them() -> None:
+    from graphql.language.location import get_locations
+
+    import bast._graphql_shape as shape
+
+    assert get_locations is shape._get_locations  # pyright: ignore[reportPrivateUsage]
+    body = "{ a }\r\n\r{\n b \r\n}\n\n  c #\r"
+    positions = list(range(len(body) + 1))
+    indexed = [(IndexedSource(body), at) for at in reversed(positions)]
+    plain = [(Source(body), at) for at in reversed(positions)]
+    assert get_locations(indexed) == get_locations(plain) == [Source(body).get_location(at) for at in reversed(positions)]
+
+
 async def test_ordinary_documents_are_served(http: httpx.AsyncClient, validations: Validations) -> None:
     body = await post(http, '{ quote(symbol: "TEA", quantity: 2) }')
     assert body == {"data": {"quote": {"symbol": "TEA", "total": "5.00"}}}
@@ -363,7 +401,7 @@ async def test_ordinary_documents_are_served(http: httpx.AsyncClient, validation
     [
         ("graphql_max_document_bytes", 30, "{ a: __typename b: __typename }"),  # 31 bytes
         ("graphql_max_tokens", 7, "{ a: __typename b: __typename }"),  # 8 tokens
-        ("graphql_max_selections", 2, "{ a: __typename b: __typename c: __typename }"),
+        ("graphql_max_selections", 6, "{ a: __typename b: __typename c: __typename }"),  # 4 + 3
         ("graphql_max_overlaps", 2, "{ x: __typename x: __typename x: __typename }"),  # 3 pairs
     ],
 )

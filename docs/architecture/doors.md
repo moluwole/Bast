@@ -166,7 +166,8 @@ every fragment spread there, fragments expanded.
 That grows with the square of the pairs, not with the document's size: 263 fragments of `x: id`, spread into one
 selection, fit in 8 KiB and took a large part of a second. So Bast counts before it validates. A selection is a
 field, a fragment spread or an inline fragment, counted in every operation and every fragment definition, and a
-fragment counts again wherever it is spread. A place is one point of the response, where the fields of one
+fragment counts again wherever it is spread; each operation and fragment definition counts four more, about what
+validation spends on one, so a document holds at most 250 definitions. A place is one point of the response, where the fields of one
 response name merge: `{ a { x } a { x } }` has two places with one pair each. At the defaults, the slowest document
 let through validates in about 16 ms and is answered in about 21 ms (Apple M-series; a shared CI runner takes two
 to three times as long), and counting a refused one takes under a millisecond. One selection may hold about 36
@@ -175,7 +176,8 @@ GraphiQL's introspection query uses under 600 of the 1000 selections. Parsing is
 size, and one comment or string is one token however long, so `GRAPHQL_MAX_DOCUMENT_BYTES` bounds what is parsed:
 64 KiB of comment, string or whitespace parses in under 5 ms. A subscription sent over HTTP is refused after one
 parse, before validation. Validation reports at most 100 errors, and each is located in the document by bisecting
-a table of its line breaks rather than by scanning it from the start, so a document padded with newlines (which
+a table of its line breaks rather than by scanning it from the start (for an error at several nodes, such as a
+name defined twice, Bast replaces graphql-core's `get_locations` to do the same), so a document padded with newlines (which
 are not tokens) costs no more than one without them. Its "Did you mean" suggestions, which compare an unknown name
 with every name of its type, are only computed with `DEBUG` on. A fragment name defined twice is an error, but
 validation reads both definitions, so both are counted.

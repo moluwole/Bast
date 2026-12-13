@@ -50,7 +50,7 @@ async def test_a_crafted_document_is_refused_unvalidated(
 
 
 async def test_documents_at_the_bounds_are_validated_quickly(served: AppFactory, validations: Validations) -> None:
-    wide = "subscription { noteCreated { " + " ".join(f"x{i}: id" for i in range(997)) + " } }"  # 998, 2997 tokens
+    wide = "subscription { noteCreated { " + " ".join(f"x{i}: id" for i in range(993)) + " } }"  # 4 + 994 selections
     repeated = "subscription { noteCreated { " + " ".join("x: id" for _ in range(63)) + " } }"  # 1953 pairs
     async with served(graphql_max_subscription_document_bytes=len(wide.encode())) as client, acked(client) as ws:
         for query in (wide, repeated):
@@ -79,11 +79,26 @@ async def test_a_document_of_many_errors_is_validated_quickly(served: AppFactory
     assert min(validations.seconds) < 0.05, validations.seconds
 
 
+async def test_a_document_of_errors_at_two_nodes_is_validated_quickly(
+    served: AppFactory, validations: Validations
+) -> None:
+    """A name defined twice is an error at both definitions: graphql-core's `get_locations` places it."""
+    padded = "\n" * 6000 + " ".join("subscription Q { noteCreated { id } }" for _ in range(50))
+    async with served() as client, acked(client) as ws:
+        for id in ("a", "b", "c"):  # the best of three
+            await subscribe(ws, id, padded)
+            answer = await ws.receive_json()
+            assert answer["type"] == "error" and "only one operation named 'Q'" in answer["payload"][0]["message"]
+            assert answer["payload"][0]["locations"][0]["line"] == 6001
+    assert len(validations.seconds) == 3
+    assert min(validations.seconds) < 0.05, validations.seconds
+
+
 @pytest.mark.parametrize("over", [True, False])
-@pytest.mark.parametrize(("setting", "count"), [("graphql_max_tokens", 15), ("graphql_max_selections", 4),
+@pytest.mark.parametrize(("setting", "count"), [("graphql_max_tokens", 15), ("graphql_max_selections", 8),
                                                 ("graphql_max_overlaps", 3)])
 async def test_each_bound_follows_its_setting(served: AppFactory, setting: str, count: int, over: bool) -> None:
-    query = "subscription { noteCreated { x: id x: id x: id } }"  # 15 tokens, 4 selections, 3 pairs
+    query = "subscription { noteCreated { x: id x: id x: id } }"  # 15 tokens, 4 + 4 selections (the operation counts 4), 3 pairs
     async with served(**{setting: count - 1 if over else count}) as client, acked(client) as ws:
         await subscribe(ws, "a", query)
         if over:

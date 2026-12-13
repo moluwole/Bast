@@ -172,7 +172,7 @@ class Settings(BaseSettings):
     graphql_max_selections: int = Field(default=1000, ge=1)
     """Most selections (fields, fragment spreads, inline fragments) in one GraphQL document once its fragments are
     expanded (`GRAPHQL_MAX_SELECTIONS`): every operation and fragment definition, a fragment counted again wherever
-    it is spread. Over it, the document is answered `bad_request` before it is validated (`bast._graphql_shape`)."""
+    it is spread, and each definition counting four more. Over it, the document is answered `bad_request` before it is validated (`bast._graphql_shape`)."""
     graphql_max_overlaps: int = Field(default=2000, ge=0)
     """Most pairs of overlapping selections in one GraphQL document (`GRAPHQL_MAX_OVERLAPS`): two fields with one
     response name, two fragment spreads, or a field and a fragment spread, at one place in the response once

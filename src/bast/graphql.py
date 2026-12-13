@@ -1018,8 +1018,9 @@ class GraphQLApp(GraphQL[_RequestContext, None]):
         (`_over_http`). The document is parsed once, by Strawberry, with the token cap (`bast._graphql_shape`)."""
         query = request_data.query
         cap = self._settings.graphql_max_document_bytes
-        if isinstance(query, str) and len(query.encode(errors="surrogatepass")) > cap:  # pyright: ignore[reportUnnecessaryIsInstance]
-            return _too_large(cap)
+        if isinstance(query, str):  # pyright: ignore[reportUnnecessaryIsInstance]  # Strawberry refuses other types
+            if len(query.encode(errors="surrogatepass")) > cap:  # a lone surrogate is the parser's to refuse
+                return _too_large(cap)
         allowed = OperationType.from_http(request_adapter.method) - {OperationType.SUBSCRIPTION}
         if not self.allow_queries_via_get and request_adapter.method == "GET":
             allowed -= {OperationType.QUERY}

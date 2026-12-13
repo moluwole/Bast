@@ -1,12 +1,12 @@
 """GraphQL documents crafted to make validation (graphql-core's OverlappingFieldsCanBeMerged above all) or parsing
 cost far more than their size suggests: the 263-fragment case of 17tnw2bt6k1 and its variants. Each is over one of
-the default bounds (`GRAPHQL_MAX_TOKENS`, `GRAPHQL_MAX_SELECTIONS`, `GRAPHQL_MAX_OVERLAPS`). Written tight, as an
+the default bounds (`GRAPHQL_MAX_TOKENS`, `GRAPHQL_MAX_SELECTIONS`, `GRAPHQL_MAX_OVERLAPS`), and the token flood is the only one over the token cap. Written tight, as an
 attacker would, so that on the WebSocket all but `LARGE` fit in the 8 KiB a subscription document may carry."""
 
 from string import ascii_letters
 from typing import Final
 
-LARGE: Final = frozenset({"token flood", "wide selection"})
+LARGE: Final = frozenset({"token flood"})
 """The documents larger than 8 KiB on the WebSocket (HTTP takes up to `REQUEST_MAX_BYTES`)."""
 
 
@@ -36,11 +36,15 @@ def crafted(wrap: str, on: str, leaf: str) -> dict[str, str]:
         # the ticket's case: 263 fragments, each `x:<leaf>`, spread into one selection
         "263 fragments of one alias": spread([f"x:{leaf}"] * 263),
         "263 fragments of distinct aliases": spread([f"{_name(i)}:{leaf}" for i in range(263)]),
-        "one alias repeated": wrap % " ".join(f"x:{leaf}" for _ in range(1100)),
+        "one alias repeated": wrap % " ".join(f"x:{leaf}" for _ in range(900)),
         "one deep chain repeated": wrap % " ".join(f"x:f{{{chain}}}" for _ in range(40)),
         "a fragment tree": wrap % " ".join(f"...{_name(i)}" for i in range(15)) + " " + twigs + " " + leaves,
         "fragments doubling": wrap % f"...{_name(0)}" + " " + doubling + f" fragment {_name(30)} on {on}{{{leaf}}}",
-        "wide selection": wrap % " ".join(f"x{i}:{leaf}" for i in range(1100)),
+        "wide selection": wrap % " ".join(_name(i) for i in range(1100)),  # one token each
+        # a place's fields are compared with every fragment spread there: 600 fields x 40 spreads
+        "fields against fragments": wrap % (" ".join(_name(i) for i in range(600)) + " "
+                                            + "".join(f"...{_name(1000 + j)}" for j in range(40)))
+        + "".join(f"fragment {_name(1000 + j)} on {on}{{{_name(2000 + j)}}}" for j in range(40)),
         # few selections, many tokens: refused by the parser's token cap, not the walk
         "token flood": (wrap.replace("{", f"query({variables}){{", 1) if wrap.startswith("{")
                         else wrap.replace("subscription", f"subscription({variables})", 1)) % leaf,

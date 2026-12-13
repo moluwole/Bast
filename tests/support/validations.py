@@ -1,4 +1,5 @@
-"""Every document Strawberry validates, on either GraphQL door, and how long each validation took."""
+"""Every document Strawberry validates, on either GraphQL door, and the loop time each validation took: CPU time
+of the thread running it (`time.thread_time`), so other processes on a busy machine do not count."""
 
 import time
 from typing import Any
@@ -15,10 +16,10 @@ class Validations:
         original = strawberry_schema.validate_document
 
         def timed(*args: Any) -> Any:
-            started = time.perf_counter()
+            started = time.thread_time()
             try:
                 return original(*args)
             finally:
-                self.seconds.append(time.perf_counter() - started)
+                self.seconds.append(time.thread_time() - started)
 
         monkeypatch.setattr(strawberry_schema, "validate_document", timed)

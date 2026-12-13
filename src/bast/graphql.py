@@ -80,8 +80,8 @@ files are closed when the request ends, whatever the outcome. A JSON body is cap
 GET only when `Settings.graphql_ide_enabled` (`GRAPHQL_IDE`, or `DEBUG` when that is unset), told not to
 keep its headers editor (the credential) in the browser's `localStorage`;
 introspection is on; queries nested deeper than `Settings.graphql_max_depth`, or selecting more than `Settings.graphql_max_root_fields` root fields
-(aliases and root fragments included), are refused before anything runs (`bad_request`), and so, before
-validation, is a document over `Settings.graphql_max_tokens`, `graphql_max_selections` or `graphql_max_overlaps`
+(aliases and root fragments included), are refused before anything runs (`bad_request`); a document over
+`Settings.graphql_max_document_bytes` is refused before it is parsed, and, before validation, one over `Settings.graphql_max_tokens`, `graphql_max_selections` or `graphql_max_overlaps`
 (`bast._graphql_shape`, which the WebSocket's subscriptions share: one schema); past
 `Settings.graphql_max_relation_loads` relation fields in one request, further relation fields
 resolve to null with a `bad_request` error. GraphQL answers 200 even when a field
@@ -124,14 +124,10 @@ from graphql import (
     FieldNode,
     FragmentSpreadNode,
     GraphQLError,
-    GraphQLSyntaxError,
     InlineFragmentNode,
     OperationDefinitionNode,
-    OperationType,
     SelectionSetNode,
     ValidationRule,
-    get_operation_ast,
-    parse,
 )
 from cross_web import AsyncHTTPRequestAdapter
 from starlette.datastructures import UploadFile
@@ -141,13 +137,16 @@ from starlette.responses import Response
 from starlette.types import Receive, Scope, Send
 from strawberry.asgi import GraphQL
 from strawberry.dataloader import DataLoader
+from strawberry.exceptions import MissingQueryError
 from strawberry.extensions import AddValidationRules, QueryDepthLimiter
 from strawberry.http import GraphQLHTTPResponse, GraphQLRequestData
 from strawberry.scalars import JSON
 from strawberry.schema.config import StrawberryConfig
+from strawberry.schema.exceptions import CannotGetOperationTypeError, InvalidOperationTypeError
 from strawberry.types.scalar import ScalarDefinition
 from strawberry.types import ExecutionContext, ExecutionResult
 from strawberry.types.field import StrawberryField
+from strawberry.types.graphql import OperationType
 
 from bast import policies
 from bast._context import Actor, Via, open_context
@@ -193,7 +192,7 @@ logger = logging.getLogger("bast.graphql")
 PATH: Final = "/graphql"
 DEFAULT_MAX_DEPTH: Final = 10
 DEFAULT_MAX_ROOT_FIELDS: Final = 20
-DEFAULT_MAX_TOKENS: Final = 5000
+DEFAULT_MAX_TOKENS: Final = 3000
 DEFAULT_MAX_SELECTIONS: Final = 1000
 DEFAULT_MAX_OVERLAPS: Final = 2000
 INPUT_KEY: Final = "bast.input_key"
@@ -846,24 +845,15 @@ class _RequestContext(_LoadContext):
 _OVER_HTTP: Final = "Subscriptions are served over WebSocket at /graphql."
 
 
-def _is_subscription(request_data: GraphQLRequestData, max_tokens: int) -> bool:
-    """Whether the operation `request_data` runs is a subscription. Only a document that names the keyword is
-    parsed (a second time: Strawberry parses it again to run it), stopping at `max_tokens` as Strawberry's parse
-    does (`bast._graphql_shape`); one that does not parse is left to Strawberry to refuse as it does today."""
-    query = request_data.query
-    if not isinstance(query, str) or "subscription" not in query:  # pyright: ignore[reportUnnecessaryIsInstance]
-        return False
-    try:
-        document = parse(query, max_tokens=max_tokens)
-    except GraphQLSyntaxError:
-        return False
-    operation = get_operation_ast(document, request_data.operation_name)
-    return operation is not None and operation.operation == OperationType.SUBSCRIPTION
-
-
 def _over_http() -> ExecutionResult:
     """The answer to a subscription sent over HTTP: the error shape of any other bad request."""
     return ExecutionResult(data=None, errors=[GraphQLError(_OVER_HTTP, extensions={"code": "bad_request"})])
+
+
+def _too_large(cap: int) -> ExecutionResult:
+    """The answer to a document over `GRAPHQL_MAX_DOCUMENT_BYTES`, refused before it is parsed."""
+    message = f"A GraphQL document may be at most {cap} bytes"
+    return ExecutionResult(data=None, errors=[GraphQLError(message, extensions={"code": "bad_request"})])
 
 
 _BAD_MAP: Final = "The multipart request's map must give each file at most one path, under `variables.`"
@@ -1003,14 +993,14 @@ class GraphQLApp(GraphQL[_RequestContext, None]):
         root_value: None,
         sub_response: Any,
     ) -> Any:
-        """Strawberry's, except that a subscription operation is answered `bad_request` (`_over_http`), whatever
-        the `Accept` (Strawberry would run it over `multipart/mixed` or `text/event-stream`, or answer it as a
-        query with null data): subscriptions are served over WebSocket only."""
-        if not isinstance(request_data, list) and _is_subscription(request_data, self._settings.graphql_max_tokens):
-            return _over_http()
-        return await super().execute_operation(
-            request, request_adapter, request_data, context, root_value, sub_response
-        )
+        """Strawberry's, except that one operation always runs as `execute_single`, whatever the `Accept`:
+        Strawberry would stream a subscription over `multipart/mixed` or `text/event-stream`, and subscriptions
+        are served over WebSocket only. (A batch, which Bast does not turn on, is Strawberry's.)"""
+        if isinstance(request_data, list):
+            return await super().execute_operation(
+                request, request_adapter, request_data, context, root_value, sub_response
+            )
+        return await self.execute_single(request, request_adapter, sub_response, context, root_value, request_data)
 
     async def execute_single(  # noqa: PLR0917
         self,
@@ -1021,11 +1011,35 @@ class GraphQLApp(GraphQL[_RequestContext, None]):
         root_value: None,
         request_data: GraphQLRequestData,
     ) -> ExecutionResult:
-        """Strawberry's, except that a subscription operation is answered `bad_request` (a batch's items come
-        here too)."""
-        if _is_subscription(request_data, self._settings.graphql_max_tokens):
-            return _over_http()
-        return await super().execute_single(request, request_adapter, sub_response, context, root_value, request_data)
+        """Strawberry's, except that a document over `GRAPHQL_MAX_DOCUMENT_BYTES` is answered `bad_request`
+        before it is parsed (`_too_large`), and that a subscription is not an allowed operation: Strawberry finds
+        the operation's type from its one parse, before validation, and it is answered `bad_request`
+        (`_over_http`). The document is parsed once, by Strawberry, with the token cap (`bast._graphql_shape`)."""
+        query = request_data.query
+        cap = self._settings.graphql_max_document_bytes
+        if isinstance(query, str) and len(query.encode()) > cap:  # pyright: ignore[reportUnnecessaryIsInstance]
+            return _too_large(cap)
+        allowed = OperationType.from_http(request_adapter.method) - {OperationType.SUBSCRIPTION}
+        if request_adapter.method == "GET":  # queries are never served over GET (`allow_queries_via_get=False`)
+            allowed -= {OperationType.QUERY}
+        try:
+            return await self.schema.execute(
+                query,
+                root_value=root_value,
+                variable_values=request_data.variables,
+                context_value=context,
+                operation_name=request_data.operation_name,
+                allowed_operation_types=allowed,
+                operation_extensions=request_data.extensions,
+            )
+        except CannotGetOperationTypeError as exc:
+            raise StrawberryHTTPException(400, exc.as_http_error_reason()) from exc
+        except InvalidOperationTypeError as exc:
+            if exc.operation_type == OperationType.SUBSCRIPTION:
+                return _over_http()
+            raise StrawberryHTTPException(400, exc.as_http_error_reason(request_adapter.method)) from exc
+        except MissingQueryError as exc:
+            raise StrawberryHTTPException(400, "No GraphQL query found in the request") from exc
 
     async def process_result(self, request: Request, result: ExecutionResult) -> GraphQLHTTPResponse:
         response: GraphQLHTTPResponse = {"data": result.data}

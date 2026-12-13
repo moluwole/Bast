@@ -447,9 +447,9 @@ and TLS: see [Security](../project/security.md#what-bast-leaves-to-you).
 |---|---|---|
 | Subscriptions per connection | `GRAPHQL_MAX_SUBSCRIPTIONS` (20) | the `subscribe` is answered `error`, `bad_request` |
 | Size of a subscription's document (the `query` string, in UTF-8 bytes) | `GRAPHQL_MAX_SUBSCRIPTION_DOCUMENT_BYTES` (8192) | the `subscribe` is answered `error`, `bad_request`, before the document is parsed or validated |
-| Tokens in a subscription's document | `GRAPHQL_MAX_TOKENS` (5000) | the `subscribe` is answered `error`, `bad_request`, when parsing reaches the first token over |
+| Tokens in a subscription's document | `GRAPHQL_MAX_TOKENS` (3000) | the `subscribe` is answered `error`, `bad_request`, when parsing reaches the first token over |
 | Selections once fragments are expanded | `GRAPHQL_MAX_SELECTIONS` (1000) | the `subscribe` is answered `error`, `bad_request`, before the document is validated |
-| Overlapping pairs (two fields with one response name, or two fragment spreads, at one place) | `GRAPHQL_MAX_OVERLAPS` (2000) | the `subscribe` is answered `error`, `bad_request`, before the document is validated |
+| Overlapping pairs (two fields with one response name, two fragment spreads, or a field and a fragment spread, at one place) | `GRAPHQL_MAX_OVERLAPS` (2000) | the `subscribe` is answered `error`, `bad_request`, before the document is validated |
 | Selection depth of a subscription | `GRAPHQL_MAX_DEPTH` (10) | the `subscribe` is answered `error`, `bad_request` |
 | Root fields | one per subscription (GraphQL's rule; `GRAPHQL_MAX_ROOT_FIELDS` cannot raise it) | the `subscribe` is answered `error`, `bad_request` |
 | Relation loads | `GRAPHQL_MAX_RELATION_LOADS` (2000), **per event** | further relation fields in that event are `null` with a `bad_request` error |
@@ -472,9 +472,9 @@ The size cap bounds how much there is to parse. What bounds validation is the do
 parsing and before validation, as on `POST /graphql`: `GRAPHQL_MAX_TOKENS`, `GRAPHQL_MAX_SELECTIONS` and
 `GRAPHQL_MAX_OVERLAPS`, kernel settings shared by both doors and explained with the [GraphQL door's
 limits](../architecture/doors.md#limits). Validation's slowest rule compares every pair of fields sharing a
-response name at one place, and every pair of fragment spreads there, so a document under 8 KiB (263 small
-fragments spread into one selection, say) used to hold the event loop for a large part of a second. Within the
-bounds, the slowest document validates in about 20 ms; over them, counting takes under a millisecond and the
+response name at one place, every pair of fragment spreads there, and every field against every spread, so a
+document under 8 KiB (263 small fragments spread into one selection, say) used to hold the event loop for a large
+part of a second. Within the bounds, the slowest document validates in about 16 ms on an Apple M-series laptop; over them, counting takes under a millisecond and the
 `subscribe` still spends its subscribe from the pace. Everything else is a
 `REALTIME_*` or `GRAPHQL_*` setting: see [Realtime settings](realtime.md#settings) and the [settings
 reference](../reference/settings.md). `REALTIME_MAX_SUBSCRIPTIONS` counts `/realtime` channels and does not apply

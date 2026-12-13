@@ -15,13 +15,12 @@ from types import ModuleType
 from typing import Any
 
 import pytest
-
-from graphql import parse
+from graphql import build_schema, parse, validate
 
 from bast import AuditEntry, Bast, on, run_action
-from bast._graphql_shape import shape_error
 from bast import doors as bast_doors
 from bast._context import context, system
+from bast._graphql_shape import shape_error
 from bast.jobs import run_pending
 from bast.testing import ALL_DOORS, JobsFake, MailFake, TestClient, Via
 from bast.testing import doors as testing_doors
@@ -227,9 +226,12 @@ async def test_the_shops_graphql_documents_are_well_within_the_shape_bounds(clie
     app = client.app
     schema = app.graphql_schema
     documents = [document_for(schema, spec, {}, select=None)[0] for spec in app.specs]
-    documents.append("{ orders { items { id total status customer { id name } } } }")
+    # The deepest relation read the shop exposes: an order's customer (its lines' model is not exposed).
+    reads = ["{ orders { items { id total status customer { id name email } } } }"]
+    for read in reads:
+        assert validate(build_schema(str(schema)), parse(read)) == [], read
     assert len(documents) > 10
-    for document in documents:
+    for document in [*documents, *reads]:
         assert shape_error(parse(document), max_selections=100, max_overlaps=0) is None, document
 
 

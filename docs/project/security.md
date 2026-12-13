@@ -67,7 +67,8 @@ These behaviours are built in. They are facts about this version, not settings.
   `Cache-Control: private, no-store`. Bast does not write a link or a signature into a log or error.
 - **GraphQL is bounded.** Query depth (10), root fields (20) and relation fields (2000) are limited.
   `GRAPHQL_MAX_DEPTH`, `GRAPHQL_MAX_ROOT_FIELDS` and `GRAPHQL_MAX_RELATION_LOADS` set them. Before a document
-  is validated on the event loop, its shape is bounded on both doors: tokens (`GRAPHQL_MAX_TOKENS`, 5000),
+  is validated on the event loop, its size and shape are bounded on both doors: bytes (`GRAPHQL_MAX_DOCUMENT_BYTES`, 64 KiB on HTTP;
+  `GRAPHQL_MAX_SUBSCRIPTION_DOCUMENT_BYTES`, 8 KiB, on the WebSocket), tokens (`GRAPHQL_MAX_TOKENS`, 3000),
   selections once fragments are expanded (`GRAPHQL_MAX_SELECTIONS`, 1000) and overlapping pairs validation would
   compare (`GRAPHQL_MAX_OVERLAPS`, 2000), so a small crafted document cannot hold the loop. One request
   holds at most `GRAPHQL_MAX_CONNECTIONS` (1) database connections at once, so a query with many root
@@ -82,9 +83,6 @@ These behaviours are built in. They are facts about this version, not settings.
   sent, and a JSON event's declared policy is checked again per receiver group. A re-check that cannot run
   ends the subscription (fails closed), and a subscription to one record ends with `not_found` once an update
   shows the subscriber can no longer see it. A subscription sent over HTTP is refused (`bad_request`).
-  These limits bound a document's size, depth and root fields, not the time it takes to validate: a crafted
-  document of a few kilobytes can still hold the event loop for seconds, on `POST /graphql` and on a
-  subscribe alike ([Known limitations](../limitations.md#graphql)). Rate-limit `/graphql` at your proxy.
 
 ## What Bast leaves to you
 

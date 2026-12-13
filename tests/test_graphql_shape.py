@@ -8,9 +8,10 @@ from typing import Any, Final
 import httpx
 import pytest
 from graphql import get_introspection_query, parse
+from graphql.language.parser import Parser
+from pydantic import ValidationError
 
 from bast import Bast, Settings
-from bast import graphql as graphql_door
 from bast._graphql_shape import shape_error
 from tests.support.crafted_documents import crafted
 from tests.support.validations import Validations
@@ -27,6 +28,16 @@ def selections_error(query: str, limit: int) -> str | None:
 
 def overlaps_error(query: str, limit: int) -> str | None:
     return shape_error(parse(query), max_selections=WIDE, max_overlaps=limit)
+
+
+def cpu_seconds(run: Callable[[], object]) -> float:
+    """The best of three runs of `run`, in CPU time of this thread: a busy machine slows one run, not the cost."""
+    best = float("inf")
+    for _ in range(3):
+        started = time.thread_time()
+        run()
+        best = min(best, time.thread_time() - started)
+    return best
 
 
 def at_bound(check: Callable[[str, int], str | None], query: str, count: int) -> None:
@@ -73,9 +84,14 @@ def test_exponential_fragment_expansion_is_refused_quickly() -> None:
     # each fragment spreads the next under two fields: 2^40 selections once expanded
     chain = " ".join(f"fragment F{i} on T {{ a {{ ...F{i + 1} }} b {{ ...F{i + 1} }} }}" for i in range(40))
     query = "{ ...F0 } " + chain + " fragment F40 on T { z }"
-    started = time.perf_counter()
     assert selections_error(query, 1000) is not None
-    assert time.perf_counter() - started < 0.05
+    assert cpu_seconds(lambda: selections_error(query, 1000)) < 0.05
+
+
+def test_an_empty_selection_set_is_refused() -> None:
+    # Strawberry's depth limiter fails on one (`max()` of nothing), and GraphQL does not allow it
+    assert selections_error("{ a { } }", WIDE) == "A selection set must select at least one field"
+    assert selections_error("{ a } fragment F on Query { }", WIDE) is not None
 
 
 # --- overlaps -------------------------------------------------------------------------------------
@@ -91,16 +107,37 @@ def test_an_alias_and_a_field_name_share_a_response_name() -> None:
 
 
 def test_fields_from_fragments_overlap_at_the_place_they_are_spread() -> None:
-    # at the root: x three times (3 pairs) and three spreads (3 pairs); each definition alone holds one x
-    at_bound(overlaps_error, "{ ...A ...B ... on Query { ...C } } fragment A on Query { x } "
-             "fragment B on Query { x } fragment C on Query { x }", 6)
+    # at the root: x three times (3 pairs), three spreads (3 pairs), and each x with each spread (9 pairs);
+    # each definition alone holds one x
+    query = (
+        "{ ...A ...B ... on Query { ...C } } fragment A on Query { x } fragment B on Query { x } "
+        "fragment C on Query { x }"
+    )
+    at_bound(overlaps_error, query, 3 + 3 + 9)
 
 
 def test_fragment_spreads_at_one_place_are_pairs() -> None:
     query = "{ " + " ".join(f"...F{i}" for i in range(5)) + " } " + " ".join(
         f"fragment F{i} on Query {{ f{i} }}" for i in range(5)
     )
-    at_bound(overlaps_error, query, 10)
+    at_bound(overlaps_error, query, 10 + 5 * 5)  # 10 pairs of spreads, and the 5 fields with each of the 5
+
+
+def test_a_field_and_a_fragment_spread_at_one_place_are_a_pair() -> None:
+    # validation compares a selection's fields with each fragment it spreads: a and b, each with ...F
+    at_bound(overlaps_error, "{ a ...F } fragment F on Query { b }", 2)
+
+
+def test_spreads_at_one_place_cap_near_the_square_root() -> None:
+    """At the default of 2000, one place holds at most 36 spreads of one-field fragments: 36 x 35 / 2 pairs of
+    spreads, and each of the 36 fields with each of the 36 spreads."""
+    def spreads(count: int) -> str:
+        return "{ " + "".join(f"...F{i}" for i in range(count)) + " } " + "".join(
+            f"fragment F{i} on Query {{ f{i} }}" for i in range(count)
+        )
+
+    assert overlaps_error(spreads(36), 2000) is None
+    assert overlaps_error(spreads(37), 2000) is not None
 
 
 def test_sub_selections_of_overlapping_fields_merge() -> None:
@@ -128,27 +165,26 @@ def test_every_crafted_document_is_over_a_default_bound(name: str) -> None:
     query = HTTP_DOCUMENTS[name]
     defaults = Settings.model_fields
     document = parse(query)
-    started = time.perf_counter()
-    error = shape_error(
-        document,
-        max_selections=defaults["graphql_max_selections"].default,
-        max_overlaps=defaults["graphql_max_overlaps"].default,
-    )
-    assert error is not None or name == "token flood"
-    assert time.perf_counter() - started < 0.01  # the walk stops at the first bound it passes
+    bounds = {
+        "max_selections": defaults["graphql_max_selections"].default,
+        "max_overlaps": defaults["graphql_max_overlaps"].default,
+    }
+    assert (shape_error(document, **bounds) is None) == (name == "token flood")
+    assert cpu_seconds(lambda: shape_error(document, **bounds)) < 0.01  # it stops at the first bound it passes
 
 
 def test_messages_name_the_bound() -> None:
     assert selections_error("{ a b c }", 2) == "This document has more than 2 selections once its fragments are expanded"
     assert overlaps_error("{ x: a x: b }", 0) == (
         "This document has more than 0 pairs of overlapping selections to compare (fields with one response name, "
-        "or fragment spreads, at one place once its fragments are expanded)"
+        "fragment spreads, or a field and a fragment spread, at one place once its fragments are expanded)"
     )
 
 
 def test_the_default_bounds() -> None:
     fields = Settings.model_fields
-    assert fields["graphql_max_tokens"].default == 5000
+    assert fields["graphql_max_document_bytes"].default == 65536
+    assert fields["graphql_max_tokens"].default == 3000
     assert fields["graphql_max_selections"].default == 1000
     assert fields["graphql_max_overlaps"].default == 2000
 
@@ -195,38 +231,57 @@ async def test_a_crafted_document_is_refused_over_http_unvalidated(
     message = refused(await post(http, HTTP_DOCUMENTS[name]))
     assert validations.seconds == []  # refused before graphql-core validated it
     if name == "token flood":
-        assert "Document contains more than 5000 tokens" in message
+        assert "Document contains more than 3000 tokens" in message
     else:
         assert message.startswith("This document has more than")
 
 
-async def test_the_token_cap_also_bounds_the_subscription_check(
-    http: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # A document naming `subscription` is parsed once more to tell a subscription (`_is_subscription`).
-    caps: list[object] = []
-    original = graphql_door.parse
+@pytest.fixture
+def parses(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """The length of every document graphql-core parses from now on."""
+    seen: list[int] = []
+    original = Parser.parse_document
 
-    def spy(source: str, **options: Any) -> Any:
-        caps.append(options.get("max_tokens"))
-        return original(source, **options)
+    def spy(self: Parser) -> Any:
+        seen.append(len(self._lexer.source.body))  # pyright: ignore[reportPrivateUsage]
+        return original(self)
 
-    monkeypatch.setattr(graphql_door, "parse", spy)
-    flood = "subscription S { " + " ".join(f"x{i}: __typename" for i in range(2600)) + " }"
-    assert "Document contains more than 5000 tokens" in refused(await post(http, flood))
-    assert caps and set(caps) == {5000}  # each pre-parse (Strawberry's view calls it twice) stops there too
+    monkeypatch.setattr(Parser, "parse_document", spy)
+    return seen
+
+
+async def test_a_document_over_the_size_cap_is_refused_unparsed(http: httpx.AsyncClient, parses: list[int]) -> None:
+    for text in ("#" + "x" * (1 << 19), '"' + "x" * (1 << 19) + '"'):  # 512 KiB in one comment, in one string
+        assert refused(await post(http, "{ __typename } " + text)) == "A GraphQL document may be at most 65536 bytes"
+    assert parses == []
+
+
+async def test_a_document_at_the_size_cap_is_served(http: httpx.AsyncClient) -> None:
+    query = "{ __typename }"
+    body = await post(http, query + " " * (65536 - len(query)))
+    assert body == {"data": {"__typename": "Query"}}
+
+
+async def test_a_subscription_over_http_is_parsed_once(http: httpx.AsyncClient, parses: list[int]) -> None:
+    """Strawberry finds the operation type from its own parse: no parse before it to tell a subscription."""
+    assert refused(await post(http, "subscription { x }")) == "Subscriptions are served over WebSocket at /graphql."
+    text = "#" + "subscription " * 4000  # the word, many times, in one comment (one token)
+    query = "{ __typename } " + text
+    assert await post(http, query) == {"data": {"__typename": "Query"}}
+    assert parses == [len("subscription { x }"), len(query)]
 
 
 async def test_documents_at_the_bounds_are_validated_quickly(http: httpx.AsyncClient, validations: Validations) -> None:
-    wide = "{ " + " ".join(f"x{i}: __typename" for i in range(1000)) + " }"  # 1000 selections
+    wide = "{ " + " ".join(f"x{i}: __typename" for i in range(999)) + " }"  # 999 selections, 2999 tokens
     repeated = "{ " + " ".join("x: __typename" for _ in range(63)) + " }"  # 1953 pairs
     merged = "{ " + " ".join("x: __schema { t: types { n: name } }" for _ in range(37)) + " }"  # 3 x 666 pairs
-    for query in (wide, repeated, merged):
-        assert shape_error(parse(query), max_selections=1000, max_overlaps=2000) is None
+    literals = '{ quote(symbol: "TEA", quantity: [' + ",".join("1" for _ in range(1490)) + "]) }"  # 2995 tokens
+    for query in (wide, repeated, merged, literals):
+        assert shape_error(parse(query, max_tokens=3000), max_selections=1000, max_overlaps=2000) is None
         validations.seconds.clear()
         for _ in range(3):  # the best of three: a busy machine slows one run, not the cost
             body = await post(http, query)
-            assert "errors" not in body or all("root fields" in error["message"] for error in body["errors"])
+            assert all("root fields" in e["message"] or "Int cannot" in e["message"] for e in body.get("errors", []))
         assert len(validations.seconds) == 3
         assert min(validations.seconds) < 0.05, validations.seconds
 
@@ -246,6 +301,7 @@ async def test_ordinary_documents_are_served(http: httpx.AsyncClient, validation
 @pytest.mark.parametrize(
     ("setting", "value", "query"),
     [
+        ("graphql_max_document_bytes", 30, "{ a: __typename b: __typename }"),  # 31 bytes
         ("graphql_max_tokens", 7, "{ a: __typename b: __typename }"),  # 8 tokens
         ("graphql_max_selections", 2, "{ a: __typename b: __typename c: __typename }"),
         ("graphql_max_overlaps", 2, "{ x: __typename x: __typename x: __typename }"),  # 3 pairs
@@ -270,3 +326,14 @@ async def test_raised_bounds_let_the_crafted_case_through_to_validation(
         body = await post(client, HTTP_DOCUMENTS["263 fragments of one alias"])
     assert body == {"data": {"x": "Query"}}
     assert len(validations.seconds) == 1
+
+
+@pytest.mark.parametrize(
+    ("setting", "lowest"),
+    [("graphql_max_document_bytes", 1), ("graphql_max_tokens", 1), ("graphql_max_selections", 1),
+     ("graphql_max_overlaps", 0)],
+)
+def test_each_bound_has_a_floor(setting: str, lowest: int) -> None:
+    assert getattr(Settings(**{setting: lowest}), setting) == lowest
+    with pytest.raises(ValidationError):
+        Settings(**{setting: lowest - 1})

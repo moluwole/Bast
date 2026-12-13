@@ -38,7 +38,7 @@ async def test_a_crafted_document_is_refused_unvalidated(
         (error,) = answer["payload"]
         assert error["extensions"] == {"code": "bad_request"}
         if name == "token flood":
-            assert "Document contains more than 5000 tokens" in error["message"]
+            assert "Document contains more than 3000 tokens" in error["message"]
         else:
             assert error["message"].startswith("This document has more than")
         await pong(ws)
@@ -50,7 +50,7 @@ async def test_a_crafted_document_is_refused_unvalidated(
 
 
 async def test_documents_at_the_bounds_are_validated_quickly(served: AppFactory, validations: Validations) -> None:
-    wide = "subscription { noteCreated { " + " ".join(f"x{i}: id" for i in range(999)) + " } }"  # 1000 selections
+    wide = "subscription { noteCreated { " + " ".join(f"x{i}: id" for i in range(997)) + " } }"  # 998, 2997 tokens
     repeated = "subscription { noteCreated { " + " ".join("x: id" for _ in range(63)) + " } }"  # 1953 pairs
     async with served(graphql_max_subscription_document_bytes=len(wide.encode())) as client, acked(client) as ws:
         for query in (wide, repeated):
@@ -78,3 +78,16 @@ async def test_each_bound_follows_its_setting(served: AppFactory, setting: str, 
             assert answer["type"] == "error" and answer["payload"][0]["extensions"] == {"code": "bad_request"}
         else:
             await until(lambda: bool(hub_holders("gql/model/notes/created")))
+
+
+async def test_a_refused_shape_still_spends_its_subscribe(served: AppFactory) -> None:
+    """The pace is taken first: a client sending documents over the bounds is slowed as any other."""
+    over = DOCUMENTS["263 fragments of one alias"]
+    async with served() as client, acked(client) as ws:
+        for index in range(20):  # the burst
+            await subscribe(ws, f"s{index}", over)
+            answer = await ws.receive_json()
+            assert answer["type"] == "error" and answer["payload"][0]["extensions"] == {"code": "bad_request"}
+        await subscribe(ws, "late", over)
+        answer = await ws.receive_json()
+        assert answer["type"] == "error" and answer["payload"][0]["extensions"] == {"code": "rate_limited"}

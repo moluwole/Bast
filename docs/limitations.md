@@ -21,12 +21,11 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
   cap (100 records per parent). Relation fields are loaded in batches (one query per relation per level
   within a root field), but the relation-load limit still counts relation fields, not queries. There is
   no finer cost analysis.
-- **A large document still takes time to parse.** A document's shape is bounded before it is validated
-  (`GRAPHQL_MAX_TOKENS`, `GRAPHQL_MAX_SELECTIONS`, `GRAPHQL_MAX_OVERLAPS`, on both doors), but parsing runs on
-  the event loop first and is linear in the document's size. Comments, whitespace and long strings are not
-  tokens, so an HTTP `POST /graphql` of 1 MiB (`REQUEST_MAX_BYTES`) made of them takes up to about 0.1 s to read.
-  A subscribe's document is capped at 8 KiB (`GRAPHQL_MAX_SUBSCRIPTION_DOCUMENT_BYTES`). Large variables are not
-  covered by these bounds: they are checked as the operation runs.
+- **A document is parsed and validated on the event loop.** Its size and shape are bounded first, on both doors
+  (`GRAPHQL_MAX_DOCUMENT_BYTES`, 64 KiB on HTTP; `GRAPHQL_MAX_SUBSCRIPTION_DOCUMENT_BYTES`, 8 KiB, on the
+  WebSocket; then `GRAPHQL_MAX_TOKENS`, `GRAPHQL_MAX_SELECTIONS`, `GRAPHQL_MAX_OVERLAPS`), so the slowest
+  document let through at the defaults takes tens of milliseconds, not seconds. Raising them raises that.
+  Variables are not covered by these bounds: they are checked as the operation runs, within `REQUEST_MAX_BYTES`.
 - A GraphQL request holds at most `GRAPHQL_MAX_CONNECTIONS` (1) database connections at once: root fields
   and relation loads wait their turn, so a wide query cannot take the pool (while the setting stays below
   the pool size). At the default, its root fields read one after another rather than in parallel.

@@ -2,21 +2,27 @@
 serves (HTTP `/graphql` and the WebSocket's `subscribe`: one schema, one check).
 
 Validation runs on the event loop and some of it costs more than the document's size: OverlappingFieldsCanBeMerged
-compares every pair of fields sharing a response name at one place in the response, and every pair of fragment
-spreads there, with fragments expanded. 263 fragments of `x: id`, spread into one selection, fit in 8 KiB and hold
+compares every pair of fields sharing a response name at one place in the response, every pair of fragment spreads
+there, and the fields there with each spread, with fragments expanded. 263 fragments of `x: id`, spread into one selection, fit in 8 KiB and hold
 the loop for a large part of a second. So, before validation:
 
 - the parser stops at `GRAPHQL_MAX_TOKENS` tokens (`parse(max_tokens=)`): a syntax error, `bad_request`;
 - `shape_error` walks the parsed document once and refuses, `bad_request`, one with more than
-  `GRAPHQL_MAX_SELECTIONS` selections once its fragments are expanded, or more than `GRAPHQL_MAX_OVERLAPS` pairs
-  of overlapping selections to compare. A refused document is not validated.
+  `GRAPHQL_MAX_SELECTIONS` selections once its fragments are expanded, more than `GRAPHQL_MAX_OVERLAPS` pairs
+  of overlapping selections to compare, or an empty selection set (which Strawberry's depth limiter cannot
+  measure). A refused document is not validated.
+
+(HTTP also caps the document's size, `GRAPHQL_MAX_DOCUMENT_BYTES`, before it is parsed: comments, whitespace and
+the text of strings are not tokens. The WebSocket has its own, `GRAPHQL_MAX_SUBSCRIPTION_DOCUMENT_BYTES`.)
 
 Counting follows what validation reads. Selections are fields, fragment spreads and inline fragments, in every
 operation and every fragment definition, with each fragment counted again wherever it is spread (so a fragment
 spread under two fields counts twice, and a chain of fragments that doubles is refused long before it is expanded).
 A place is one point of the response: the selections merged there are those of its selection sets, of the inline
 fragments and fragments they spread, and, one level down, the sub-selections of the fields that share a response
-name. At each place, n fields with one response name are n(n-1)/2 pairs, and so are n fragment spreads. A fragment
+name. At each place, n fields with one response name are n(n-1)/2 pairs, n fragment spreads are n(n-1)/2 pairs,
+and each field there is a pair with each spread there (validation compares a selection's fields with every fragment
+it spreads). A fragment
 spread inside its own expansion, or one the document does not define, is not expanded: validation reports both.
 
 The walk stops at the first bound it passes, so it costs at most `GRAPHQL_MAX_SELECTIONS` steps.
@@ -43,8 +49,9 @@ _Unit = tuple[SelectionSetNode, frozenset[str]]
 _SELECTIONS: Final = "This document has more than {} selections once its fragments are expanded"
 _OVERLAPS: Final = (
     "This document has more than {} pairs of overlapping selections to compare (fields with one response name, "
-    "or fragment spreads, at one place once its fragments are expanded)"
+    "fragment spreads, or a field and a fragment spread, at one place once its fragments are expanded)"
 )
+_EMPTY: Final = "A selection set must select at least one field"
 
 
 def shape_error(document: DocumentNode, *, max_selections: int, max_overlaps: int) -> str | None:
@@ -64,10 +71,12 @@ def shape_error(document: DocumentNode, *, max_selections: int, max_overlaps: in
     while places:
         named: dict[str, int] = {}  # response name -> fields with it at this place
         below: dict[str, list[_Unit]] = {}  # response name -> the sub-selections merged one level down
-        spreads = 0
+        fields = spreads = 0
         pending = places.pop()
         while pending:
             selection_set, expanded = pending.pop()
+            if not selection_set.selections:
+                return _EMPTY
             for selection in selection_set.selections:
                 selections += 1
                 if selections > max_selections:
@@ -75,14 +84,15 @@ def shape_error(document: DocumentNode, *, max_selections: int, max_overlaps: in
                 if isinstance(selection, FieldNode):
                     key = (selection.alias or selection.name).value
                     seen = named.get(key, 0)
-                    overlaps += seen
+                    overlaps += seen + spreads  # the fields of its name before it, and the spreads so far
                     named[key] = seen + 1
+                    fields += 1
                     if selection.selection_set is not None:
                         below.setdefault(key, []).append((selection.selection_set, expanded))
                 elif isinstance(selection, InlineFragmentNode):
                     pending.append((selection.selection_set, expanded))
                 elif isinstance(selection, FragmentSpreadNode):  # pragma: no branch (the three kinds there are)
-                    overlaps += spreads
+                    overlaps += spreads + fields  # the spreads before it, and the fields so far
                     spreads += 1
                     name = selection.name.value
                     fragment = fragments.get(name)

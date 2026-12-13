@@ -149,27 +149,32 @@ a request, each taking one of the request's `GRAPHQL_MAX_CONNECTIONS` turns (see
 |---|---|---|---|
 | Selection depth | `GRAPHQL_MAX_DEPTH` | 10 | Refused before anything runs, `bad_request` |
 | Root fields (aliases and root fragments included) | `GRAPHQL_MAX_ROOT_FIELDS` | 20 | Refused before anything runs, `bad_request` |
-| Tokens in a document (names, punctuation and values; not comments, commas or whitespace) | `GRAPHQL_MAX_TOKENS` | 5000 | Parsing stops at the first token over: refused before validation, `bad_request` |
+| Document size of an HTTP request (the `query` string, UTF-8 bytes; variables not counted) | `GRAPHQL_MAX_DOCUMENT_BYTES` | 65536 | Refused before parsing, `bad_request` |
+| Tokens in a document (names, punctuation, values and comments; a string or a comment is one token, commas and whitespace are none) | `GRAPHQL_MAX_TOKENS` | 3000 | Parsing stops at the first token over: refused before validation, `bad_request` |
 | Selections once fragments are expanded (fields, fragment spreads, inline fragments) | `GRAPHQL_MAX_SELECTIONS` | 1000 | Refused before validation, `bad_request` |
-| Overlapping pairs: two fields with one response name, or two fragment spreads, at one place | `GRAPHQL_MAX_OVERLAPS` | 2000 | Refused before validation, `bad_request` |
+| Overlapping pairs: two fields with one response name, two fragment spreads, or a field and a fragment spread, at one place | `GRAPHQL_MAX_OVERLAPS` | 2000 | Refused before validation, `bad_request` |
 | Relation loads per request | `GRAPHQL_MAX_RELATION_LOADS` | 2000 | Further relation fields resolve to `null`, with a `bad_request` error |
 | Database connections held at once | `GRAPHQL_MAX_CONNECTIONS` | 1 | Nothing is refused: root fields and relation loads wait their turn inside the request |
 | Subscriptions per WebSocket connection | `GRAPHQL_MAX_SUBSCRIPTIONS` | 20 | The `subscribe` is answered `error`, `bad_request` |
 | Document size of a WebSocket `subscribe` (UTF-8 bytes) | `GRAPHQL_MAX_SUBSCRIPTION_DOCUMENT_BYTES` | 8192 | The `subscribe` is answered `error`, `bad_request`, before parsing or validation |
 
-The last three bound the work of reading a document, on HTTP and on the WebSocket alike (one schema, one check).
+The tokens, selections and overlaps limits bound the work of reading a document, on HTTP and on the WebSocket
+alike (one schema, one check).
 graphql-core parses and validates a document on the event loop, and validation compares every pair of fields that
-share a response name at one place in the response, and every pair of fragment spreads there, fragments expanded.
+share a response name at one place in the response, every pair of fragment spreads there, and every field against
+every fragment spread there, fragments expanded.
 That grows with the square of the pairs, not with the document's size: 263 fragments of `x: id`, spread into one
 selection, fit in 8 KiB and took a large part of a second. So Bast counts before it validates. A selection is a
 field, a fragment spread or an inline fragment, counted in every operation and every fragment definition, and a
 fragment counts again wherever it is spread. A place is one point of the response, where the fields of one
 response name merge: `{ a { x } a { x } }` has two places with one pair each. At the defaults, the slowest document
-let through validates in about 20 ms and is answered in about 30 ms (Apple M-series; slower hardware takes longer),
-and counting a refused one takes under a millisecond.
+let through validates in about 16 ms and is answered in about 21 ms (Apple M-series; a shared CI runner takes two
+to three times as long), and counting a refused one takes under a millisecond. One selection may hold about 36
+fragment spreads of one field each before its pairs pass the default.
 GraphiQL's introspection query uses under 600 of the 1000 selections. Parsing is still linear in the document's
-size, and comments and long strings are not tokens: 1 MiB of them (`REQUEST_MAX_BYTES`) takes up to about 0.1 s
-to read.
+size, and one comment or string is one token however long, so `GRAPHQL_MAX_DOCUMENT_BYTES` bounds what is parsed:
+64 KiB of comment, string or whitespace parses in under 5 ms. A subscription sent over HTTP is refused after one
+parse, before validation.
 
 The limits bound the shape of a query. They are not a cost model: a query within them can still ask
 for 2000 relation loads. `GRAPHQL_MAX_RELATION_LOADS` counts relation fields resolved, not queries run,

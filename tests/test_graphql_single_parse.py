@@ -104,8 +104,9 @@ ONE_PARSE: Final = 1.6
 @pytest.mark.parametrize("name", sorted(LATE_ERRORS))
 async def test_a_late_syntax_error_costs_one_parse(http: httpx.AsyncClient, name: str) -> None:
     """The best of seven, the request and a plain parse taken in turn: a busy machine slows a run, not the cost.
-    One pass over 64 KiB is 4-9 ms locally and two were 10-17. CI's runners are about 4.4 times slower, so one
-    pass there is 20-40 ms: under 50 ms."""
+    One pass over 64 KiB is 4-11 ms locally and two were 10-17. CI's runners are about 4.4 times slower, so one
+    pass there is 20-47 ms: under 50 ms, the escaped string closest. The ratio is what tells one pass from two
+    on any runner."""
     query = LATE_ERRORS[name]
     await error_of(http, query)  # warm: the first request builds what later ones reuse
     request = baseline = float("inf")

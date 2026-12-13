@@ -160,6 +160,25 @@ class Settings(BaseSettings):
     """Deepest GraphQL selection nesting accepted; deeper queries are refused before execution."""
     graphql_max_root_fields: int = 20
     """Most root fields (aliases and fragments included) in one GraphQL operation; refused before execution."""
+    graphql_max_document_bytes: int = Field(default=65536, ge=1)
+    """The largest GraphQL document (the `query` string, in UTF-8 bytes) one HTTP request may carry
+    (`GRAPHQL_MAX_DOCUMENT_BYTES`, 64 KiB): a larger one is answered `bad_request` before it is parsed, which runs
+    on the event loop and reads comments and strings, not just tokens. WebSocket subscribes have their own cap,
+    `graphql_max_subscription_document_bytes`. Variables travel beside the document and are not counted."""
+    graphql_max_tokens: int = Field(default=1000, ge=1)
+    """Most tokens (names, punctuation, values, comments) in one GraphQL document (`GRAPHQL_MAX_TOKENS`): the
+    parser stops at the first one over and the request is answered `bad_request`. A string or a comment is one
+    token however long; commas and whitespace are none."""
+    graphql_max_selections: int = Field(default=600, ge=1)
+    """Most selections (fields, fragment spreads, inline fragments) in one GraphQL document once its fragments are
+    expanded (`GRAPHQL_MAX_SELECTIONS`): every operation and fragment definition, a fragment counted again wherever
+    it is spread, and each definition counting four more. Over it, the document is answered `bad_request` before
+    it is validated (`bast._graphql_shape`)."""
+    graphql_max_overlaps: int = Field(default=1000, ge=0)
+    """Most pairs of overlapping selections in one GraphQL document (`GRAPHQL_MAX_OVERLAPS`): two fields with one
+    response name, two fragment spreads, or a field and a fragment spread, at one place in the response once
+    fragments are expanded, which validation compares pair by pair. Over it, the document is answered `bad_request`
+    before it is validated."""
     graphql_max_relation_loads: int = 2000
     """Most relation fields one GraphQL request may load; further ones fail with `bad_request`."""
     graphql_max_connections: int = Field(default=1, ge=1)
@@ -173,8 +192,8 @@ class Settings(BaseSettings):
     graphql_max_subscription_document_bytes: int = Field(default=8192, ge=1)
     """The largest GraphQL document (the `query` string, in UTF-8 bytes) a WebSocket `subscribe` may carry
     (`GRAPHQL_MAX_SUBSCRIPTION_DOCUMENT_BYTES`, 8 KiB): a larger one is answered `error` with `bad_request` before it is
-    parsed or validated, both of which run on the event loop. It bounds size, not validation time: a crafted document
-    under it can still take seconds to validate (docs/limitations.md)."""
+    parsed or validated, both of which run on the event loop. The shape bounds (`graphql_max_tokens`,
+    `graphql_max_selections`, `graphql_max_overlaps`) apply within it, as on HTTP."""
     graphql_ide: Annotated[bool | None, BeforeValidator(_empty_is_unset)] = None
     """Serve GraphiQL at GET /graphql; unset (or empty), it follows `debug`. Read `graphql_ide_enabled`, the
     effective value, rather than this field. Introspection is always on."""

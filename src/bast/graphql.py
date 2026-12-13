@@ -83,7 +83,9 @@ introspection is on; queries nested deeper than `Settings.graphql_max_depth`, or
 `Settings.graphql_max_root_fields` root fields (aliases and root fragments included), are refused before anything
 runs (`bad_request`); a document over `Settings.graphql_max_document_bytes` is refused before it is parsed, and,
 before validation, one over `Settings.graphql_max_tokens`, `graphql_max_selections` or `graphql_max_overlaps`
-(`bast._graphql_shape`, which the WebSocket's subscriptions share: one schema); past
+(`bast._graphql_shape`, which the WebSocket's subscriptions share: one schema); a document of more than one
+operation without `operationName` is refused (400 `bad_request`; `error` on the WebSocket) before an operation
+is picked, as GraphQL over HTTP asks (`_OneOperation`); past
 `Settings.graphql_max_relation_loads` relation fields in one request, further relation fields
 resolve to null with a `bad_request` error. GraphQL answers 200 even when a field
 fails: the errors are in the body.
@@ -139,7 +141,7 @@ from starlette.types import Receive, Scope, Send
 from strawberry.asgi import GraphQL
 from strawberry.dataloader import DataLoader
 from strawberry.exceptions import MissingQueryError
-from strawberry.extensions import AddValidationRules, QueryDepthLimiter
+from strawberry.extensions import AddValidationRules, QueryDepthLimiter, SchemaExtension
 from strawberry.http import GraphQLHTTPResponse, GraphQLRequestData
 from strawberry.scalars import JSON
 from strawberry.schema.config import StrawberryConfig
@@ -713,6 +715,39 @@ class _RequestTooLarge(BastError):
     code = "bad_request"
     status = 400
     default_message = "This request loads too many relations"
+
+
+_OPERATION_NAME_REQUIRED: Final = "This document has more than one operation: `operationName` must name the one to run"
+
+
+class _OperationNameRequired(CannotGetOperationTypeError):
+    """A document of more than one operation sent without `operationName`. Raised as Strawberry's own "which
+    operation?" error, which both doors already answer `bad_request` before anything runs: 400 on HTTP
+    (`GraphQLApp.execute_single`), `error` on the WebSocket (Strawberry's stream, `bast.realtime.graphql_ws`)."""
+
+    def __init__(self) -> None:
+        super().__init__(None)
+
+    def as_http_error_reason(self) -> str:
+        return _OPERATION_NAME_REQUIRED
+
+
+class _OneOperation(SchemaExtension):
+    """Refuses a document of more than one operation sent without `operationName` (`_OperationNameRequired`),
+    from the document the request's one parse made and before Strawberry picks the operation: it would run the
+    first (`ExecutionContext.operation_name`), where GraphQL over HTTP asks for a request error. So nothing is
+    validated, no policy is checked and no action runs. A document of one operation needs no name."""
+
+    def on_parse(self) -> Iterator[None]:
+        yield
+        context = self.execution_context
+        document = context.graphql_document
+        # The name the client gave: `operation_name` itself falls back to the first operation's.
+        if document is None or context._provided_operation_name is not None:  # pyright: ignore[reportPrivateUsage]
+            return
+        operations = (node for node in document.definitions if isinstance(node, OperationDefinitionNode))
+        if next(operations, None) is not None and next(operations, None) is not None:
+            raise _OperationNameRequired
 
 
 def _root_field_limit(max_root_fields: int) -> type[ValidationRule]:
@@ -1792,6 +1827,7 @@ def build_schema(
                 max_tokens=max_tokens, max_selections=max_selections, max_overlaps=max_overlaps,
                 suggestions=suggestions,
             ),
+            lambda: _OneOperation(),  # before the operation is picked: a document of several must name one
             lambda: QueryDepthLimiter(max_depth=max_depth),
             lambda: AddValidationRules([root_limit]),
         ],

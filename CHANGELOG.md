@@ -32,6 +32,14 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   the page loads on that origin. A Strawberry release whose GraphiQL page Bast cannot change this way is
   refused when the app is built with `GRAPHQL_IDE` on (`ConfigurationError`).
 
+### Fixed
+
+- A GraphQL document of more than one operation sent without `operationName` is refused, as GraphQL over HTTP
+  asks: `POST /graphql` answers 400 `bad_request` ("`operationName` must name the one to run"), and a WebSocket
+  `subscribe` is answered `error` (`bad_request`), before an operation is picked, so nothing is validated, no
+  policy is checked and no action runs. It ran the first operation of the document instead. A document of one
+  operation still needs no `operationName`.
+
 ## [2.0.0a1] - 2026-12-11
 
 The first pre-release of Bast 2 on PyPI. Bast 2 is a rewrite: it shares the name, the `panther` command

@@ -12,6 +12,7 @@ import pytest
 from graphql.language.parser import Parser
 
 from bast import Bast, Settings, policies
+from tests.support.validations import Validations
 
 BARE: Final = "tests.apps.bare"
 A: Final = 'query A { quote(symbol: "a", quantity: 1) }'
@@ -25,6 +26,11 @@ async def http(fresh_process: None) -> AsyncIterator[httpx.AsyncClient]:
     app = Bast(modules=[BARE], features=[], settings=Settings())
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
         yield client
+
+
+@pytest.fixture
+def validations(monkeypatch: pytest.MonkeyPatch) -> Validations:
+    return Validations(monkeypatch)
 
 
 @pytest.fixture
@@ -75,11 +81,17 @@ def parses(monkeypatch: pytest.MonkeyPatch) -> list[int]:
 )
 @pytest.mark.parametrize("body", [{}, {"operationName": None}], ids=["absent", "null"])
 async def test_more_than_one_operation_without_operation_name_is_refused_and_nothing_runs(
-    http: httpx.AsyncClient, ran: list[str], parses: list[int], document: str, body: dict[str, Any]
+    http: httpx.AsyncClient,
+    ran: list[str],
+    parses: list[int],
+    validations: Validations,
+    document: str,
+    body: dict[str, Any],
 ) -> None:
     response = await http.post("/graphql", json={"query": document, **body})
     assert (response.status_code, response.json()) == (400, REFUSED), response.text
     assert ran == []
+    assert validations.seconds == []
     assert parses == [1]  # the one parse: refused from the document Strawberry already has
 
 

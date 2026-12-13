@@ -11,6 +11,7 @@ import pytest
 from bast import policies
 from bast.testing.websocket import TestWebSocket
 from tests.subscriptions.conftest import AppFactory
+from tests.support.validations import Validations
 from tests.subscriptions.test_protocol import acked, hub_holders, pong, until
 
 MESSAGE: Final = "This document has more than one operation: `operationName` must name the one to run"
@@ -21,6 +22,11 @@ HELD: Final = ("gql/model/notes/created", "gql/event/alert.raised")
 
 async def subscribe(ws: TestWebSocket, id: str, query: str, **payload: Any) -> None:
     await ws.send_json({"id": id, "type": "subscribe", "payload": {"query": query, **payload}})
+
+
+@pytest.fixture
+def validations(monkeypatch: pytest.MonkeyPatch) -> Validations:
+    return Validations(monkeypatch)
 
 
 @pytest.fixture
@@ -49,7 +55,7 @@ def checks(monkeypatch: pytest.MonkeyPatch) -> list[str]:
 )
 @pytest.mark.parametrize("payload", [{}, {"operationName": None}], ids=["absent", "null"])
 async def test_more_than_one_operation_without_operation_name_is_refused_and_nothing_runs(
-    served: AppFactory, checks: list[str], document: str, payload: dict[str, Any]
+    served: AppFactory, checks: list[str], validations: Validations, document: str, payload: dict[str, Any]
 ) -> None:
     async with served() as client, acked(client) as ws:
         checks.clear()
@@ -62,6 +68,7 @@ async def test_more_than_one_operation_without_operation_name_is_refused_and_not
         }, answer
         await pong(ws)
         assert checks == []
+        assert validations.seconds == []
         assert not any(hub_holders(key) for key in HELD)
         await subscribe(ws, "a", NOTES)  # the connection and the id are kept
         await until(lambda: bool(hub_holders("gql/model/notes/created")))

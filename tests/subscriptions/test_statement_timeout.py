@@ -9,7 +9,7 @@ The stalled statements run on whatever `TEST_DATABASE_URL` names; SQLite has non
 
 import asyncio
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
 from typing import Any
 
 import pytest
@@ -115,8 +115,12 @@ async def test_a_stalled_group_re_read_is_stopped_near_the_bound(
         await asyncio.wait_for(runtime()._read_record(_orders_get(), reader, org, order), 20)  # pyright: ignore[reportPrivateUsage]
     except TimeoutError:
         pytest.fail("the stalled statement was not stopped")
-    except Exception:
-        pass  # the database's own refusal of the statement
+    except Exception as stopped:  # the database's own refusal of the statement, and nothing else
+        from sqlalchemy.exc import DBAPIError
+
+        from bast.database.session import is_statement_timeout
+
+        assert isinstance(stopped, DBAPIError) and is_statement_timeout(stopped.orig), stopped
     assert time.monotonic() - started < runtime().statement_timeout + SLACK
 
 
@@ -134,7 +138,7 @@ async def test_every_delivery_context_asks_for_the_bound(
     original = runtime_module.open_context
 
     @asynccontextmanager
-    async def spy(**kwargs: Any) -> AsyncIterator[Any]:
+    async def spy(**kwargs: Any) -> AsyncGenerator[Any]:
         asked.append(kwargs.get("statement_timeout"))
         async with original(**kwargs) as ctx:
             yield ctx

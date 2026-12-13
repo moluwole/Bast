@@ -502,7 +502,7 @@ event, in each process that has subscribers for it:
   for a subscriber that lost sight of its record, JSON policy checks, and relation loads) asks the database to
   stop any one of its statements after 5.5 seconds (the event bound plus half a second). The statement fails
   (a subscriber still waiting on it gets `busy`), and its relation-load slot and pool connection are free again
-  at most 5.5 seconds after it started (about half a second after the event bound, for a statement that started
+  at most 5.5 seconds (6 on SQL Server) after it started (about half a second after the event bound, for a statement that started
   with its event), however long the stalled query would have taken. The bound is per statement, not per event:
   a load made of several statements can hold its slot for 5.5 seconds from the start of the last one. How each
   database stops a statement:

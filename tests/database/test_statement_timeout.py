@@ -8,6 +8,7 @@ The live tests run on whatever `TEST_DATABASE_URL` names (SQLite by default)."""
 
 import asyncio
 import time
+from typing import Any, cast
 
 import pytest
 from sqlalchemy import text
@@ -38,7 +39,8 @@ def timed(seconds: float | None = TIMEOUT) -> object:
 
 async def _run(sql: str) -> object:
     result = await current_context().session.execute(text(sql))
-    return result.scalar() if result.returns_rows else None  # SQL Server's WAITFOR returns none
+    returns_rows: bool = getattr(result, "returns_rows")  # untyped on Result
+    return result.scalar() if returns_rows else None  # SQL Server's WAITFOR returns none
 
 
 async def test_a_stalled_statement_is_stopped_near_the_bound(database: Database) -> None:
@@ -73,7 +75,8 @@ async def test_the_bound_does_not_outlive_its_context(database: Database) -> Non
             pass
         async with timed(None):  # pyright: ignore[reportGeneralTypeIssues]
             await _run(long)  # past the earlier bound: answers
-    assert database.engine.sync_engine.pool.checkedout() == 0
+    pool: Any = database.engine.sync_engine.pool
+    assert pool.checkedout() == 0
 
 
 async def test_a_quick_statement_in_a_timed_context_answers(database: Database) -> None:
@@ -193,3 +196,17 @@ def test_the_exemption_matches_exactly_what_postgres_is_sent() -> None:
     sent = _statement_timeout_sql("postgresql", 5.5)
     assert sent is not None and _STATEMENT_TIMEOUT_SQL.fullmatch(sent)
     assert not _STATEMENT_TIMEOUT_SQL.fullmatch(sent + "; SELECT 1")
+
+
+def test_translate_error_answers_a_stopped_statement_busy() -> None:
+    """In every context (a request's action too): a statement the database stopped at a time limit is retryable."""
+    from sqlalchemy.exc import OperationalError
+
+    from bast.database.session import DatabaseSessions
+    from bast.errors import Busy
+
+    stopped = Exception(3024, "Query execution was interrupted, maximum statement execution time exceeded")
+    translated = DatabaseSessions.translate_error(cast(Any, None), OperationalError("SELECT 1", {}, stopped))
+    assert isinstance(translated, Busy)
+    other = Exception(1146, "Table doesn't exist")
+    assert DatabaseSessions.translate_error(cast(Any, None), OperationalError("SELECT 1", {}, other)) is None

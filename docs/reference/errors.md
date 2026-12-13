@@ -18,7 +18,7 @@ is a `500` with a generic message.
 | `TooLarge` | 413 | `too_large` | Bast raises it only in and below the doors: a request body over `REQUEST_MAX_BYTES`, or a multipart body over `REQUEST_UPLOAD_MAX_BYTES` (a REST route whose action takes an `Upload`, or GraphQL). Nothing ran, and it is not audited | Yes, if raised by `handle` |
 | `UnsupportedMediaType` | 415 | `unsupported_media_type` | Bast raises it only in the REST door: a body of a content type the action does not take (see [uploads](../features/storage.md#sending-a-file-over-rest)). Nothing ran | Yes, if raised by `handle` |
 | `RateLimited` | 429 | `rate_limited` | The caller is over a [rate limit](../features/rate-limiting.md). Nothing ran | Yes. Jobs are never rate limited, so a job meets it only when its own code raises it |
-| `Busy` | 503 | `busy` | A database lock wait timed out | Yes |
+| `Busy` | 503 | `busy` | A database lock wait or statement timed out | Yes |
 | `RateLimitUnavailable` | 503 | `busy` | The rate-limit store could not be reached and a limit on the action fails closed. A `Busy`, answered the same way | Yes |
 | `MissingContextError` | 500 | `internal_error` | Database code ran outside a Bast context | Yes |
 | `ConfigurationError` | 500 | `internal_error` | The app is set up wrongly: a feature is off, a setting is missing, a read-only action wrote | No: parked as `failed` |

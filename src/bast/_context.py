@@ -98,6 +98,9 @@ class Context:
     """The tags the running action declares in `invalidates`, as `invalidates`: invalidated at every commit of
     the context (a job's `chunks` loop commits more than once), never cleared."""
     _session: "AsyncSession | None" = field(default=None, repr=False)
+    statement_timeout: float | None = field(default=None, repr=False)
+    """Seconds the database may take over any one statement of the context, where the dialect can stop one
+    (`open_context(statement_timeout=...)`); None: no bound."""
     # Framework-internal state, set by the jobs runtime's chunked loop (see `bast.jobs.chunks`).
     chunks_committed: int | None = field(default=None, repr=False)
     """Committed chunks of the running job's `chunks` loop; None if it never started one."""
@@ -255,6 +258,7 @@ async def open_context(
     read_only: bool,
     audit_writes: bool,
     join_request: RequestJoin | None = None,
+    statement_timeout: float | None = None,
 ) -> AsyncGenerator[Context]:
     """Framework-internal: `context()` with the switches the pipeline needs.
 
@@ -269,16 +273,27 @@ async def open_context(
     `join_request` is passed only by the pipeline (the action, "finish"; a failed action's follow-ups,
     "follow_up") and the shared caller lookup ("continue"): inside a REST request they run on the
     request's one session (see `bast.hooks.SessionProvider`). Every other context opens a session of its own.
+
+    `statement_timeout` (seconds) asks the database to stop any one statement of the context that runs longer,
+    on the dialects that can (`bast.database.dialect`: PostgreSQL, MySQL, MariaDB, SQL Server; SQLite cannot):
+    the statement fails with the database's own error. GraphQL subscription delivery passes it, so a statement
+    an event's bound gave up on does not keep its connection. Applied when the context's own transaction begins:
+    a context that joins a request's transaction (`join_request`) cannot have one (ConfigurationError).
     """
     from bast.hooks import get_hooks  # bast.hooks imports this module
 
     hooks = get_hooks()
+    if statement_timeout is not None and join_request is not None:
+        raise ConfigurationError("a context that joins the request's transaction cannot bound its statements")
     if org is not None and "organizations" not in hooks.features:
         raise ConfigurationError(
             f"organizations are not enabled in this app: a context cannot act in organization {org} "
             "(add 'organizations' to features in config/app.py, or pass org=None)"
         )
-    ctx = Context(actor=actor, organization_id=org, via=via, label=label, features=hooks.features, read_only=read_only)
+    ctx = Context(
+        actor=actor, organization_id=org, via=via, label=label, features=hooks.features, read_only=read_only,
+        statement_timeout=statement_timeout,
+    )
     token = _current.set(ctx)
     try:
         if hooks.session is None:

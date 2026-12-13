@@ -43,7 +43,10 @@ after it, and the median of each measure. With `--out` and `--label` the report 
   client process's longest event-loop stall (`client_loop_lag_max_ms`: how late a 10 ms sleep woke at worst;
   a process stalled that long read none of its sockets). A client process near 1.0, or stalled for about as
   long as the server's send queue lasts (256 frames at the round's per-socket rate), explains closes from the
-  client's side.
+  client's side. And the most bytes one socket of each client process had waiting unread in the kernel
+  (`client_unread_max_bytes`, read every 50 ms with FIONREAD, beside `client_receive_buffer_bytes`): the
+  server's writes stall, and its send queue fills to a 1013, only once a socket's receive buffer is full, so a
+  socket near its buffer was not read fast enough, and closes while every socket stays near 0 are the server's.
 - **Client processes** (`--client-processes N`, the fan-out only, not with `deleted`). The fan-out's sockets are
   dealt round-robin to N processes (`python -c`, commands and answers as JSON lines on their stdin and
   stdout; socket i signs in as it would in one process); this process publishes, keeps the refused sockets
@@ -726,6 +729,60 @@ class LoopLag:
         return round(self.worst * 1000, 1)
 
 
+UNREAD_EVERY: Final = 0.05
+"""Seconds between `UnreadSampler`'s reads of each socket's unread bytes."""
+
+
+def unread(sock: Any) -> int:
+    """The bytes waiting in the kernel for `sock` (a socket, or anything with `fileno()`) to read: FIONREAD."""
+    import fcntl
+    import struct
+    import termios
+
+    return int(struct.unpack("i", fcntl.ioctl(sock.fileno(), termios.FIONREAD, b"\0\0\0\0"))[0])
+
+
+class UnreadSampler:
+    """The most bytes any one of `sockets` (websockets connections) had waiting in the kernel, unread, between
+    `start` and `stop`, read every `UNREAD_EVERY` s, beside the receive buffer they wait in (SO_RCVBUF). The
+    server's writes to a socket stall, and its send queue fills to a 1013, only once those bytes fill the receive
+    buffer (and the server's send buffer behind it): a socket near its buffer was not read fast enough, a socket
+    that stays near 0 was read as fast as the server wrote."""
+
+    def __init__(self, sockets: list[Any]) -> None:
+        self.sockets = [ws.transport.get_extra_info("socket") for ws in sockets]
+        self.worst = 0
+        self.task: asyncio.Task[None] | None = None
+
+    def buffer(self) -> int:
+        """The first socket's SO_RCVBUF (0 with none)."""
+        for sock in self.sockets:
+            if sock is not None:
+                return int(sock.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF))
+        return 0
+
+    def start(self) -> None:
+        self.stop()
+        self.worst = 0
+
+        async def sample() -> None:
+            while True:
+                for sock in self.sockets:
+                    if sock is not None:
+                        with contextlib.suppress(OSError, ValueError):  # a socket the server closed
+                            self.worst = max(self.worst, unread(sock))
+                await asyncio.sleep(UNREAD_EVERY)
+
+        self.task = asyncio.create_task(sample())
+
+    def stop(self) -> int:
+        """The most unread bytes seen on one socket."""
+        if self.task is not None:
+            self.task.cancel()
+            self.task = None
+        return self.worst
+
+
 WORKER_REPLY_LIMIT: Final = 64 * 1024 * 1024
 """Bytes a line between the parent and a client process may take (a round's last arrivals, one per event)."""
 WORKER_TIMEOUT: Final = ROUND_TIMEOUT + 60.0
@@ -855,6 +912,9 @@ class _ProcessFanout(_GraphQLFanout):
         self.cpu: list[tuple[float, float]] = [(0.0, 0.0)] * len(workers)
         """Each process's CPU seconds (`time.process_time`) when the last round was armed and when it was
         collected."""
+        self.unread: list[int] = [0] * len(workers)
+        """Each process's most unread bytes on one socket in the last round (`UnreadSampler`)."""
+        self.receive_buffer: list[int] = [0] * len(workers)
         self.lost: list[int] = []
         """Processes that could not say how many of their sockets the server closed (`stop`): the run fails."""
         self.lag: list[float] = [0.0] * len(workers)
@@ -892,6 +952,8 @@ class _ProcessFanout(_GraphQLFanout):
                 self.last[int(n)] = max(self.last.get(int(n), 0.0), at)
         self.cpu = [(start, reply["cpu"]) for (start, _), reply in zip(self.cpu, replies, strict=True)]
         self.lag = [reply["lag_ms"] for reply in replies]
+        self.unread = [reply["unread_bytes"] for reply in replies]
+        self.receive_buffer = [reply["receive_buffer"] for reply in replies]
         failures = [reply["failure"] for reply in replies if reply.get("failure")]
         if failures and self.failure is None:
             self.failure = RuntimeError(failures[0])
@@ -914,9 +976,10 @@ async def _serve_worker() -> None:
     await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), sys.stdin)
     fanout: _GraphQLFanout | None = None
     lag = LoopLag()
+    waiting: UnreadSampler | None = None
 
     async def handle(command: dict[str, Any]) -> dict[str, Any]:
-        nonlocal fanout
+        nonlocal fanout, waiting
         kind = command["cmd"]
         if kind == "clock":
             return {"clock": time.perf_counter()}
@@ -925,6 +988,7 @@ async def _serve_worker() -> None:
                                          command["tokens"])
             fanout = _GraphQLFanout(sockets, _base(command["url"]), command["event"], command["selection"])
             fanout.listen()
+            waiting = UnreadSampler(sockets)
             return {"opened": len(sockets)}
         if kind == "stop":
             if fanout is not None:
@@ -943,6 +1007,8 @@ async def _serve_worker() -> None:
         if kind == "round":
             await fanout.arm(command["numbers"])
             lag.start()
+            assert waiting is not None
+            waiting.start()
             return {"cpu": time.process_time()}
         if kind == "collect":
             fanout._check()  # pyright: ignore[reportPrivateUsage]  # a process whose sockets all closed is done
@@ -950,6 +1016,8 @@ async def _serve_worker() -> None:
             reply = {"complete": complete, "received": fanout.received, "alive": fanout.alive,
                      "last": {str(n): fanout.last[n] for n in fanout.round if n in fanout.last},
                      "cpu": time.process_time(), "lag_ms": lag.stop(),
+                     "unread_bytes": waiting.stop() if waiting is not None else 0,
+                     "receive_buffer": waiting.buffer() if waiting is not None else 0,
                      "failure": None if fanout.failure is None else str(fanout.failure)}
             fanout.round = set()
             return reply
@@ -1145,11 +1213,14 @@ async def _burst(fanout: _GraphQLFanout, publishes: int, in_flight: int, pid: in
     parent_before = time.process_time()
     lag = LoopLag()
     lag.start()
+    waiting = UnreadSampler(fanout.sockets)  # none with client processes: they sample their own
+    waiting.start()
     started = time.perf_counter()
     try:
         step = await fanout.run_round(publishes, in_flight)
     finally:
         parent_lag = lag.stop()
+        parent_unread = waiting.stop()
     wall = max(time.perf_counter() - started, 1e-9)
     parent_cpu = time.process_time() - parent_before
     server_after = _usage(pid) if pid is not None else None
@@ -1157,9 +1228,11 @@ async def _burst(fanout: _GraphQLFanout, publishes: int, in_flight: int, pid: in
     if isinstance(fanout, _ProcessFanout):
         clients = [end - start for start, end in fanout.cpu]
         lags = fanout.lag
+        unread_bytes, buffers = fanout.unread, fanout.receive_buffer
     else:  # one process: the receivers and the publisher share it
         clients = [parent_cpu]
         lags = [parent_lag]
+        unread_bytes, buffers = [parent_unread], [waiting.buffer()]
     server_cpu = server_after[1] - server_before[1] if server_before is not None and server_after is not None else None
     return {
         **step,
@@ -1172,6 +1245,8 @@ async def _burst(fanout: _GraphQLFanout, publishes: int, in_flight: int, pid: in
         "client_cpu_s": [round(cpu, 2) for cpu in clients],
         "client_cpu_share": [round(cpu / wall, 2) for cpu in clients],
         "client_loop_lag_max_ms": lags,
+        "client_unread_max_bytes": unread_bytes,
+        "client_receive_buffer_bytes": buffers,
         "publisher_cpu_s": round(parent_cpu, 2),
         "publisher_loop_lag_max_ms": parent_lag,
     }
@@ -1805,6 +1880,7 @@ def burst_summary(bursts: list[dict[str, Any]]) -> dict[str, Any]:
         "server_cpu_share": med(burst["server_cpu_share"] for burst in bursts),
         "busiest_client_cpu_share": med(max(burst["client_cpu_share"]) for burst in bursts),
         "client_loop_lag_max_ms_all": [max(burst["client_loop_lag_max_ms"]) for burst in bursts],
+        "client_unread_max_bytes_all": [max(burst.get("client_unread_max_bytes") or [0]) for burst in bursts],
     }
 
 

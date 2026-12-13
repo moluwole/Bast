@@ -51,6 +51,8 @@ async def test_the_fan_out_over_client_processes_reaches_every_subscriber() -> N
     assert len(burst["client_cpu_s"]) == 3 and len(burst["client_cpu_share"]) == 3
     assert all(cpu >= 0 for cpu in burst["client_cpu_s"])
     assert len(burst["client_loop_lag_max_ms"]) == 3 and all(lag >= 0 for lag in burst["client_loop_lag_max_ms"])
+    assert len(burst["client_unread_max_bytes"]) == 3 and all(n >= 0 for n in burst["client_unread_max_bytes"])
+    assert all(n > 0 for n in burst["client_receive_buffer_bytes"])
     assert burst["server_cpu_s"] is not None and burst["server_cpu_s"] >= 0
 
 
@@ -75,6 +77,7 @@ async def test_a_burst_in_one_process_reports_its_cpu() -> None:
     assert burst["server_close_decisions"] == {}
     assert len(burst["client_cpu_s"]) == 1 and burst["client_cpu_share"][0] >= 0
     assert len(burst["client_loop_lag_max_ms"]) == 1 and burst["client_loop_lag_max_ms"][0] >= 0
+    assert len(burst["client_unread_max_bytes"]) == 1 and burst["client_unread_max_bytes"][0] >= 0
     assert burst["server_cpu_share"] is not None
 
 
@@ -123,10 +126,10 @@ class _FakeWorker:
 async def test_the_parent_merges_what_each_client_process_received() -> None:
     first = _FakeWorker(3, {"round": {"cpu": 1.0}, "collect": {
         "complete": True, "received": 6, "alive": 3, "last": {"0": 5.0, "1": 7.0}, "cpu": 1.5, "lag_ms": 2.0,
-        "failure": None}}, closed=0)
+        "unread_bytes": 120, "receive_buffer": 400_000, "failure": None}}, closed=0)
     second = _FakeWorker(2, {"round": {"cpu": 4.0}, "collect": {
         "complete": False, "received": 1, "alive": 1, "last": {"0": 6.0}, "cpu": 4.25, "lag_ms": 900.0,
-        "failure": "event failed: boom"}}, closed=1)
+        "unread_bytes": 390_000, "receive_buffer": 400_000, "failure": "event failed: boom"}}, closed=1)
     fanout = subscriptions._ProcessFanout(cast("Any", [first, second]), "http://127.0.0.1:1")  # pyright: ignore[reportPrivateUsage]
     try:
         assert fanout.alive == 5
@@ -137,6 +140,7 @@ async def test_the_parent_merges_what_each_client_process_received() -> None:
         assert fanout.received == 7 and fanout.alive == 4  # summed: a socket of the second one closed
         assert fanout.last == {0: 6.0, 1: 7.0}  # the last arrival of each event, over every process
         assert fanout.cpu == [(1.0, 1.5), (4.0, 4.25)] and fanout.lag == [2.0, 900.0]
+        assert fanout.unread == [120, 390_000] and fanout.receive_buffer == [400_000, 400_000]
         with pytest.raises(RuntimeError, match="a subscriber failed: event failed: boom"):
             fanout.raise_failure()
         subscriptions._closed[0] = 0  # pyright: ignore[reportPrivateUsage]
@@ -254,6 +258,19 @@ def test_a_burst_or_an_open_loop_reads_with_several_client_processes_by_default(
     assert subscriptions.client_processes_for(None, open_loop=False, burst=16, subscribers=200) == 4
     assert subscriptions.client_processes_for(None, open_loop=False, burst=16, subscribers=3) == 3
     assert subscriptions.client_processes_for(1, open_loop=True, burst=16, subscribers=200) == 1  # asked for
+
+
+async def test_unread_counts_the_bytes_waiting_in_the_kernel_for_a_socket() -> None:
+    left, right = socket.socketpair()
+    try:
+        right.sendall(b"x" * 1000)
+        await asyncio.sleep(0.05)
+        assert subscriptions.unread(left) == 1000
+        left.recv(400)
+        assert subscriptions.unread(left) == 600
+    finally:
+        left.close()
+        right.close()
 
 
 def test_split_deals_the_sockets_round_robin() -> None:

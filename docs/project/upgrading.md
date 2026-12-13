@@ -30,7 +30,7 @@ for where the notes are.
 ## 2.0.0a1
 
 These changes are between the development snapshots of `main` and 2.0.0a1. A project started on 2.0.0a1
-has nothing to do here; one built on an earlier snapshot of `main` works through them.
+has nothing to do here; a project built on an earlier snapshot of `main` works through them.
 
 ### Chunked commits in jobs add an audit column and a session provider method
 

@@ -18,7 +18,7 @@ the newest pre-release, uv refuses it unless you pass `--prerelease=allow`).
 ## 2.0.0a1
 
 These changes are between the development snapshots of `main` and 2.0.0a1. A project started on 2.0.0a1
-has nothing to do here; one built on an earlier snapshot of `main` works through them.
+has nothing to do here; a project built on an earlier snapshot of `main` works through them.
 
 ### Database and SMTP errors are no longer chained to the error raised in their place
 

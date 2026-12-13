@@ -245,12 +245,12 @@ GraphQL answers `200` even when a field fails. The errors are in the body:
   `extensions.details` for `validation_error`).
 - A problem with the request itself (syntax, an unknown field, bad variables, a value the schema
   refuses) is code `bad_request`.
-
-Before that, a request with no operation to run is answered `400` with the REST error body
-(`{"error": {"code": "bad_request", ...}}`): no `query`, an `operationName` the document does not define, or
-a document of several operations without `operationName`.
 - Anything else is logged on the `bast.graphql` logger and shown as `Internal server error` with code
   `internal_error`.
+
+A request with no operation to run is answered `400` with the REST error body
+(`{"error": {"code": "bad_request", ...}}`): no `query`, an `operationName` the document does not define, or
+a document of several operations without `operationName`.
 
 See the [errors reference](../reference/errors.md) for the full shape.
 

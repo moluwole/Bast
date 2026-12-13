@@ -126,3 +126,24 @@ async def test_one_operation_runs_without_operation_name(
     assert response.status_code == 200, response.text
     assert response.json() == {"data": {"quote": {"symbol": "a", "total": "2.50"}}}
     assert "quote a" in ran
+
+
+def test_strawberry_keeps_the_operation_name_the_client_gave() -> None:
+    """`_OneOperation` reads `ExecutionContext._provided_operation_name`: `operation_name` itself falls back to the
+    first operation's. A Strawberry that drops the attribute fails here, not on every request."""
+    from graphql import parse
+    from strawberry.types import ExecutionContext
+
+    def context(name: str | None) -> ExecutionContext:
+        made = ExecutionContext(
+            query="query A { x } query B { x }",
+            schema=None,  # pyright: ignore[reportArgumentType]
+            allowed_operations=(),
+            provided_operation_name=name,
+        )
+        made.graphql_document = parse(made.query or "")
+        return made
+
+    assert context(None)._provided_operation_name is None  # pyright: ignore[reportPrivateUsage]
+    assert context(None).operation_name == "A"  # the fallback that ran the first operation
+    assert context("B")._provided_operation_name == "B"  # pyright: ignore[reportPrivateUsage]

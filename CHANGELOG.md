@@ -35,7 +35,8 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 ### Fixed
 
 - A GraphQL document of more than one operation sent without `operationName` is refused, as GraphQL over HTTP
-  asks: `POST /graphql` answers 400 `bad_request` ("`operationName` must name the one to run"), and a WebSocket
+  asks: `POST /graphql` answers 400 `bad_request` ("This document has more than one operation: `operationName` must
+  name the one to run"), and a WebSocket
   `subscribe` is answered `error` (`bad_request`), before an operation is picked, so nothing is validated, no
   policy is checked and no action runs. It ran the first operation of the document instead. A document of one
   operation still needs no `operationName`.

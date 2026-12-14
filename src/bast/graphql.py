@@ -685,8 +685,11 @@ def _database_busy(exc: Exception) -> Busy | None:
     provider = get_hooks().session
     try:
         translated = None if provider is None else provider.translate_error(exc)
-    except Exception:
-        logger.exception("The session provider could not translate an error in a relation load")
+    except Exception as failure:
+        # No traceback: it would chain `exc`, whose text holds the statement's bound values.
+        logger.error(
+            "The session provider could not translate an error in a relation load (%s)", type(failure).__name__
+        )
         return None
     return translated if isinstance(translated, Busy) else None
 

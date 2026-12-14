@@ -572,7 +572,36 @@ async def test_a_relation_load_the_database_refused_as_busy_is_busy_per_row(
     [record] = caplog.records
     assert record.levelno == logging.WARNING and "relation customer" in record.getMessage()
     assert "OperationalError" in record.getMessage()
-    assert "secret-person" not in f"{body} {record.getMessage()}"
+    assert record.exc_info is None
+    assert "secret-person" not in f"{body} {caplog.text}"
+
+
+async def test_a_session_provider_that_fails_to_translate_logs_no_bound_value(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A provider whose `translate_error` raises leaves the load `internal_error`, and its failure is logged without
+    a traceback, which would chain the database error and its bound values."""
+    org, auth = await make_member("owner@shop.io")
+    await make_order(org, name="Ada")
+    from sqlalchemy.exc import OperationalError
+
+    from bast.hooks import get_hooks
+    from bast.models import persistence
+
+    async def fails(records: Any, name: str) -> Any:
+        raise OperationalError("SELECT 1", ("secret-person@example.com",), Exception("connection lost"))
+
+    def broken(exc: BaseException) -> None:
+        raise RuntimeError("provider fell over")
+
+    monkeypatch.setattr(persistence, "load_related", fails)
+    monkeypatch.setattr(get_hooks().session, "translate_error", broken)
+    with caplog.at_level(logging.ERROR, logger="bast.graphql"):
+        body = await gql(client, "{ orders { items { customer { name } } } }", auth)
+    assert codes(body) == ["internal_error"]
+    assert "The session provider could not translate an error in a relation load (RuntimeError)" in caplog.text
+    translating = [r for r in caplog.records if "could not translate" in r.getMessage()]
+    assert [r.exc_info for r in translating] == [None]
 
 
 async def test_a_relation_load_error_translated_as_anything_but_busy_stays_internal(

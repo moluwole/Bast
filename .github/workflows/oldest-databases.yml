@@ -114,7 +114,9 @@ jobs:
 
   test-mysql-oldest:
     runs-on: ubuntu-latest
-    timeout-minutes: 30  # a hang fails the job, not six hours later
+    # 45, not 30: the serial suite reached 30 minutes here (20 on main before search; tests/search runs here in full).
+    # A hang still fails the job.
+    timeout-minutes: 45
     services:
       mysql:
         # 8.0.24, not the 8.0.13 the version table once named: 8.0.13 to 8.0.23 reject CREATE INDEX on a table with an
@@ -158,7 +160,9 @@ jobs:
 
   test-mariadb-oldest:
     runs-on: ubuntu-latest
-    timeout-minutes: 30  # a hang fails the job, not six hours later
+    # 45, not 30: the serial suite reached 30 minutes here (20 on main before search; tests/search runs here in full).
+    # A hang still fails the job.
+    timeout-minutes: 45
     services:
       mariadb:
         image: mariadb@sha256:75079c0fb96894284d00d035bc4bef94234814f6f6c28b79877bc69d3285d760  # mariadb:10.6 (10.6.28)

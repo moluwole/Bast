@@ -20,6 +20,23 @@ the newest pre-release, uv refuses it unless you pass `--prerelease=allow`).
 These changes are between the development snapshots of `main` and 2.0.0a1. A project started on 2.0.0a1
 has nothing to do here; a project built on an earlier snapshot of `main` works through them.
 
+### JSON nested more than 64 levels deep is refused on every door (`REQUEST_MAX_JSON_DEPTH`)
+
+**Likelihood of impact: low.**
+
+JSON nested more than `REQUEST_MAX_JSON_DEPTH` arrays and objects deep (64, counted from the body's or
+message's root) is now refused before it is decoded: a REST JSON body or multipart field is `422
+validation_error`, a GraphQL HTTP body `400 bad_request`, a `/realtime` message is answered `error`
+`bad_request` (closed `4400` before `auth`), a `/graphql` WebSocket message closes `4400`, and an `/mcp` body
+gets JSON-RPC `-32700`. The message is "The JSON is nested more deeply than allowed (64 levels)". Before, a
+GraphQL body nested some thousand levels deep was a `500`, and a REST input nested past 254 levels failed
+later, also as a `500`. **If a client of yours sends deeper JSON** (a tree stored in a JSON field, say), raise
+the setting, up to 200. A GraphQL variable's value sits two levels below the body's root, so it has 62 of the
+64; a `/graphql` WebSocket variable sits three levels down.
+
+**A JSON body to `POST /graphql` must be UTF-8**, without a byte order mark: a body in UTF-16 or UTF-32, or
+starting with a UTF-8 BOM, is now `400` "Unable to parse request body as JSON", as it already was over REST.
+
 ### GraphQL documents have a shape bound, on HTTP and the WebSocket
 
 **Likelihood of impact: low.**

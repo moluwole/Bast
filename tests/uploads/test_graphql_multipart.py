@@ -507,3 +507,21 @@ async def test_graphql_one_file_read_by_concurrent_fields_gives_each_the_right_b
             )
             assert response.status_code == 200, response.text
             assert response.json() == {"data": {"a": expected, "b": expected, "c": expected}}
+
+
+@pytest.mark.parametrize("field", ["operations", "map"])
+async def test_operations_or_map_nested_past_the_json_depth_cap_is_400(
+    client: httpx.AsyncClient, field: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """`REQUEST_MAX_JSON_DEPTH` (64): the form's JSON is measured before it is decoded, as a JSON body is."""
+    fields = form(STORE_FILE, {"file": None}, {"0": ["variables.file"]})
+    deep = "[" * 1000 + "]" * 1000
+    fields[field] = fields[field][:-1] + ', "deep": ' + deep + "}"
+    with caplog.at_level(logging.ERROR):
+        response = await client.post("/graphql", data=fields, files={"0": ("people.csv", CSV, "text/csv")})
+    assert response.status_code == 400, response.text
+    if field == "operations":
+        assert response.json() == {
+            "error": {"code": "bad_request", "message": "The JSON is nested more deeply than allowed (64 levels)", "details": None}
+        }
+    assert not [record for record in caplog.records if record.levelno >= logging.ERROR]

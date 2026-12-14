@@ -442,31 +442,11 @@ def test_variables_too_deep_to_key_never_share() -> None:
     from bast._graphql_subscriptions import document_key
 
     deep: Any = 1
-    for _ in range(300):  # parsed from JSON, but deeper than orjson will write
+    for _ in range(300):  # deeper than orjson will write
         deep = [deep]
+    # Defence in depth: the door refuses a message nested past REQUEST_MAX_JSON_DEPTH (at most 200) before it
+    # is decoded (closed 4400, tests/subscriptions/test_protocol.py), so variables this deep never get here.
     assert document_key("subscription { orderCreated { id } }", {"x": deep}, None) is None
-
-
-async def test_a_subscribe_with_variables_too_deep_to_key_is_answered_not_closed(
-    client: TestClient, caplog: pytest.LogCaptureFixture
-) -> None:
-    import logging
-
-    owner, buyer, _ = await team(client)
-    deep: Any = 1
-    for _ in range(300):
-        deep = [deep]
-    async with graphql(client, buyer) as socket:
-        with caplog.at_level(logging.ERROR, logger="bast"):
-            message = {"id": "deep", "type": "subscribe", "payload": {"query": ORDER, "variables": {"x": deep}}}
-            await socket.ws.send_text(json.dumps(message))  # the stdlib writes what orjson will not
-            id = await socket.subscribed(ORDER)  # the connection goes on
-        assert not [record for record in caplog.records if record.levelno >= logging.ERROR]
-        order = await place(client, buyer, "tea", customer="Bo")
-        frames = {frame["id"]: frame for frame in [await socket.frame(), await socket.frame()]}
-    expected = {"orderCreated": {"id": order, "item": "tea", "customer": {"name": "Bo"}}}
-    assert frames[id]["payload"] == {"data": expected}
-    assert frames["deep"]["payload"] == {"data": expected}  # unused variables are allowed; it just never shares
 
 
 # --- QA round 1: exploratory additions ---------------------------------------------------------------

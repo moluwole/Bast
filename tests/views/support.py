@@ -160,6 +160,11 @@ def csrf_from(html: str) -> str:
     return match.group(1)
 
 
+def listed_customers(html: str) -> list[str]:
+    """The names `customers/list.html` lists. Assert on these, not the page: its random CSRF token can spell a name."""
+    return re.findall(r"<li>([^<]*)</li>", html)
+
+
 def browser(app: Bast) -> httpx.AsyncClient:
     """A client that keeps cookies like a browser, on https (so `__Host-` cookies are kept and sent)."""
     return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=BASE_URL)

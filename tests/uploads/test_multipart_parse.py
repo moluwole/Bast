@@ -7,6 +7,7 @@ import os
 from collections.abc import Awaitable, Callable, Iterator
 from typing import Any
 
+import orjson
 import pytest
 from starlette.requests import Request
 from starlette.types import Message
@@ -52,7 +53,7 @@ def hops(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[str]]:
 async def test_file_on_disk_written_in_batches(hops: list[str]) -> None:
     content = os.urandom(4 * 1024 * 1024)
     body = _body((b'name="file"; filename="a.bin"', content), (b'name="note"', b"after"))
-    raw, spools = await parse_multipart(_request(body, 16 * 1024), max_bytes=len(body), file_fields=frozenset({"file"}))
+    raw, spools = await parse_multipart(_request(body, 16 * 1024), max_bytes=len(body), max_json_depth=64, file_fields=frozenset({"file"}))
     try:
         part = raw["file"]
         assert isinstance(part, SpooledPart) and part.size == len(content)
@@ -68,7 +69,7 @@ async def test_file_on_disk_written_in_batches(hops: list[str]) -> None:
 async def test_file_in_memory_written_without_a_hop(hops: list[str]) -> None:
     content = os.urandom(SPOOL_MEMORY_BYTES // 2)
     body = _body((b'name="file"; filename="a.bin"', content))
-    raw, spools = await parse_multipart(_request(body, 16 * 1024), max_bytes=len(body), file_fields=frozenset({"file"}))
+    raw, spools = await parse_multipart(_request(body, 16 * 1024), max_bytes=len(body), max_json_depth=64, file_fields=frozenset({"file"}))
     try:
         assert hops == []
         raw["file"].file.seek(0)
@@ -81,7 +82,7 @@ async def test_two_files_each_get_their_own_bytes(hops: list[str]) -> None:
     first, second = os.urandom(1_500_000), os.urandom(700_000)
     body = _body((b'name="files"; filename="a"', first), (b'name="files"; filename="b"', second))
     raw, spools = await parse_multipart(
-        _request(body, 16 * 1024), max_bytes=len(body), file_fields=frozenset({"files"}), many=frozenset({"files"})
+        _request(body, 16 * 1024), max_bytes=len(body), max_json_depth=64, file_fields=frozenset({"files"}), many=frozenset({"files"})
     )
     try:
         got = []
@@ -96,10 +97,10 @@ async def test_two_files_each_get_their_own_bytes(hops: list[str]) -> None:
 async def test_form_field_over_the_field_cap_refused() -> None:
     body = _body((b'name="note"', b"x" * (MAX_FIELD_BYTES + 1)))
     with pytest.raises(InvalidInput) as caught:
-        await parse_multipart(_request(body, 64 * 1024), max_bytes=len(body) + 1, file_fields=frozenset({"file"}))
+        await parse_multipart(_request(body, 64 * 1024), max_bytes=len(body) + 1, max_json_depth=64, file_fields=frozenset({"file"}))
     assert caught.value.details == {"note": "Too large"}
     body = _body((b'name="note"', b"x" * MAX_FIELD_BYTES))
-    raw, _ = await parse_multipart(_request(body, 64 * 1024), max_bytes=len(body) + 1, file_fields=frozenset({"file"}))
+    raw, _ = await parse_multipart(_request(body, 64 * 1024), max_bytes=len(body) + 1, max_json_depth=64, file_fields=frozenset({"file"}))
     assert raw["note"] == "x" * MAX_FIELD_BYTES
 
 
@@ -120,3 +121,25 @@ async def test_spool_in_memory_read_without_a_hop(hops: list[str]) -> None:
     finally:
         small.close()
         big.close()
+
+
+async def test_a_form_field_nested_past_the_json_depth_cap_is_refused_before_it_is_decoded() -> None:
+    body = _body((b'name="note"', b"[" * 5000 + b"]" * 5000))
+    with pytest.raises(InvalidInput) as caught:
+        await parse_multipart(_request(body, 64 * 1024), max_bytes=len(body), max_json_depth=64, file_fields=frozenset({"file"}))
+    assert (str(caught.value), caught.value.details) == (
+        "The JSON is nested more deeply than allowed (64 levels)",
+        {"note": "Nested too deeply"},
+    )
+    body = _body((b'name="note"', b"[" * 64 + b"]" * 64))
+    raw, _ = await parse_multipart(_request(body, 64 * 1024), max_bytes=len(body), max_json_depth=64, file_fields=frozenset({"file"}))
+    assert raw["note"] == orjson.loads(b"[" * 64 + b"]" * 64)
+
+
+async def test_a_text_field_is_never_measured() -> None:
+    """A `str` parameter keeps the string sent, nothing decoded: its brackets are only text."""
+    body = _body((b'name="note"', b"[" * 5000))
+    raw, _ = await parse_multipart(
+        _request(body, 64 * 1024), max_bytes=len(body), max_json_depth=64, file_fields=frozenset({"file"}), text_fields=frozenset({"note"})
+    )
+    assert raw["note"] == "[" * 5000

@@ -52,6 +52,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final, cast
 import orjson
 from starlette.websockets import WebSocket
 
+from bast.json_depth import too_deep, too_deep_message
 from bast.realtime import CloseCode
 from bast.realtime.connection import BaseConnection, TurnTimedOut, turn
 from bast.realtime.protocol import MAX_ID_LENGTH, Auth, ProtocolError
@@ -103,9 +104,12 @@ class _Complete:
 type _Message = _Init | _Ping | _Pong | _Subscribe | _Complete
 
 
-def parse_message(text: str) -> _Message:
-    """The client message `text` holds; `ProtocolError` for anything that is not one (the connection then
-    closes 4400). Fields a message does not use are ignored."""
+def parse_message(text: str, *, max_depth: int) -> _Message:
+    """The client message `text` holds; `ProtocolError` for anything that is not one, or for one nested more
+    than `max_depth` deep (`REQUEST_MAX_JSON_DEPTH`): the connection then closes 4400. Fields a message does
+    not use are ignored."""
+    if too_deep(text, max_depth):
+        raise ProtocolError(too_deep_message(max_depth))
     try:
         decoded: object = orjson.loads(text)
     except orjson.JSONDecodeError:
@@ -262,7 +266,7 @@ class GraphQLConnection(BaseConnection):
 
     def _parse(self, text: str) -> _Message:
         try:
-            return parse_message(text)
+            return parse_message(text, max_depth=self._settings.request_max_json_depth)
         except ProtocolError as exc:
             self._refuse(CloseCode.BAD_MESSAGE, "bad_request", exc.message)
 

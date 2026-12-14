@@ -428,7 +428,10 @@ def test_the_apps_migration_creates_the_totals_table_and_its_key(
 @pytest.mark.parametrize("limit", [Decimal("0.00003")])
 async def test_an_action_calling_in_a_loop_reaches_its_limit(fake: FakeDriver) -> None:
     """An action that has queried reads the check in its own transaction (R36); on a repeatable-read database
-    that is the action's snapshot, which never shows its own later calls. The total this process wrote does."""
+    that is the action's snapshot, which never shows its own later calls. The total this process wrote does.
+    It can fail only on MySQL or MariaDB (Quinn L5): on SQLite and Postgres the read is fresh anyway, so run it
+    there (`scripts/test-db`) after touching the memory; `test_a_context_remembers_the_totals_its_calls_wrote_past_the_ttl`
+    pins the same rule on every database."""
     from bast.actions import Action
     from bast.organizations import Organization
 
@@ -489,9 +492,6 @@ async def test_reconcile_totals_forgets_the_remembered_totals_of_its_month(store
 
 
 # --- the totals this context wrote, with no TTL (R43) ------------------------------------------------------
-
-
-ON_SNAPSHOT_DATABASE = database_url(Path(".")).split(":", 1)[0].split("+", 1)[0] in ("mysql", "mariadb")
 
 
 @pytest.mark.parametrize("limit", [Decimal("0.00003")])

@@ -9,6 +9,7 @@ import pytest
 from bast import Bast
 from bast._context import context
 from bast.audit import AuditEntry
+from bast.views import pages as pages_module
 from tests.support import shop_actions as _shop_actions  # noqa: F401  # registers once, outside any snapshot
 from tests.views.support import (
     SYSTEM,
@@ -17,6 +18,7 @@ from tests.views.support import (
     browser,
     built_app,
     csrf_from,
+    listed_customers,
     make_world,
     post_form,
     sign_in,
@@ -67,15 +69,16 @@ async def test_txt_template_is_served_as_text(app: Bast) -> None:
     assert response.headers["x-content-type-options"] == "nosniff"
 
 
-async def test_a_signed_in_page_runs_actions_as_the_user(app: Bast, world: World) -> None:
+async def test_a_signed_in_page_runs_actions_as_the_user(app: Bast, world: World, monkeypatch: pytest.MonkeyPatch) -> None:
     async with browser(app) as client:
         signed_in = await sign_in(client, "solo@x.io", next_path="/customers")
         assert signed_in.status_code == 303
         assert signed_in.headers["location"] == "/customers"
+        monkeypatch.setattr(pages_module, "mask", lambda secret: "pgGrace6zEuokDJQ")  # a token that spells a name
         response = await client.get("/customers")
     assert response.status_code == 200
-    assert "<li>Ada</li>" in response.text
-    assert "Grace" not in response.text
+    assert csrf_from(response.text) == "pgGrace6zEuokDJQ"
+    assert listed_customers(response.text) == ["Ada"]
     assert response.headers["cache-control"] == "no-store"
 
 

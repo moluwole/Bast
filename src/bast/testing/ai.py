@@ -14,8 +14,7 @@ A driver that can be scripted (it has a `script(*replies)` method, as the fake d
 more. A driver that cannot (a real provider, replayed from recorded exchanges) overrides `script`,
 `scripted_tool_call` and `scripted_error` to prime its recording, or the cases that need them skip.
 
-`cancel_mid_stream_reports_usage` reads the optional `last_usage` attribute a driver exposes: the usage so
-far, set when a stream is closed early. A driver without the attribute skips that case.
+`cancel_mid_stream_reports_usage` reads the stream's own `usage` (`DriverStream.usage`) after closing it early.
 
 Importing this module needs the `testing` extra (it imports pytest).
 
@@ -274,16 +273,12 @@ class DriverSuite:
     async def test_cancel_mid_stream_reports_usage(
         self, driver: Driver, chat_model: str, script: Callable[..., None]
     ) -> None:
-        if not hasattr(driver, "last_usage"):
-            pytest.skip("this driver does not expose last_usage")
         script(_reply("abc", usage=_usage(input=7, output=2)))
         stream = driver.stream(_request(chat_model, "hi"))
         first = await anext(stream)
         assert first is not None
-        await stream.aclose()  # type: ignore[attr-defined]
-        usage: Usage | None = getattr(driver, "last_usage")  # noqa: B009
-        assert usage is not None
-        assert usage.input > 0
+        await stream.aclose()
+        assert stream.usage.input > 0  # the stream's own tokens so far, readable after it closed
 
 
 def _usage(**fields: int) -> Any:
@@ -308,7 +303,7 @@ def fake_ai(app: Bast) -> Generator[FakeDriver]:
         raise ConfigurationError("This app has no ai: add 'ai' to features in config/app.py")
     sizes = {m.model: m.dimensions for m in runtime.config.models.values() if m.dimensions is not None}
     fake = FakeDriver("fake", model_dimensions=sizes)
-    hooks.ai = replace(runtime, drivers={name: fake for name in runtime.drivers})
+    hooks.ai = replace(runtime, drivers={name: fake for name in runtime.drivers}, model_capabilities={})
     try:
         yield fake
     finally:

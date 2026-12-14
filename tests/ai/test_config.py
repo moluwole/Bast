@@ -71,7 +71,7 @@ def test_unset_key() -> None:
 
 
 def test_a_literal_none_key_is_accepted() -> None:
-    drivers = build_drivers(build_config(raw(providers={"main": provider(api_key=None)}), Settings()))
+    drivers, _ = build_drivers(build_config(raw(providers={"main": provider(api_key=None)}), Settings()))
     assert set(drivers) == {"main"}
 
 

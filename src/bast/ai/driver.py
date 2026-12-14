@@ -1,11 +1,35 @@
 """The driver interface: Bast's own message, tool and reply types, and the contract a provider driver meets.
 
 Nothing here imports a provider SDK. A driver maps these types to and from its provider, and raises the
-driver errors below, never the provider's exceptions.
+driver errors below, never the provider's exceptions (nor a `BastError`: Bast passes a `BastError` from a
+driver through unchanged, trusting it to carry no provider text).
+
+The contract every driver meets (`bast.testing.ai.DriverSuite` checks what it can):
+
+- **No provider or prompt text in an exception.** A driver error's message is a fixed phrase of the driver's
+  own. Never put the provider's error body, the prompt or the answer in it, nor chain the SDK's exception
+  (`raise ... from None`): the SDK's message can echo the request. Bast logs a driver error as the model, its
+  type and its `request_id` only, and answers the caller with an error of its own.
+- **Usage** (`Usage`) counts the provider's tokens for one attempt: `input` is uncached input only;
+  `cache_read` and `cache_write` are counted apart and are never part of `input`; `output` is every output
+  token billed, thinking included. Set `Capabilities.cache_tokens` when the driver reports cache tokens.
+- **A refusal the provider returns as an answer** (as Anthropic does, billed) is a `ModelReply` with
+  `stop="refused"`, its `refusal_category` and its usage, not a `RefusedError`. `RefusedError` is for a
+  provider that refuses with an error status.
+- **Errors carry what is known:** `usage` when the provider reported tokens for the failed attempt (None when
+  unknown: Bast then records a conservative estimate; `Usage()` when the request is known not to have been
+  billed), `retry_after` from the provider's header, and the provider's `request_id`.
+- **Map the SDK's timeouts and connection errors to `TemporaryError`**, and set the SDK's own retries to 0:
+  Bast retries, inside one deadline.
+- **Copy `output_schema` before changing it** (for a provider's strict-mode rules): the same dict is shared.
+- **`Message.provider_content`** is used only when the driver recognises it as its own (tag what it stores,
+  for example with the driver name); otherwise the driver rebuilds the message from `content`.
+- **Tools are sent in a stable order, sorted by name**, so a provider's prompt cache can reuse the prefix.
+- **`check_model`** refuses, at startup, a named model's option the driver does not know.
 """
 
 import math
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
 
@@ -14,6 +38,7 @@ __all__ = [
     "Driver",
     "DriverError",
     "DriverFactory",
+    "DriverStream",
     "Embeddings",
     "Finished",
     "Message",
@@ -93,10 +118,15 @@ class ModelRequest:
 
 @dataclass(frozen=True)
 class Usage:
+    """One attempt's tokens, as the provider counts them."""
+
     input: int = 0
+    """Uncached input tokens only: cache reads and writes are never part of it."""
     output: int = 0
     cache_read: int = 0
+    """Input tokens read from the provider's prompt cache."""
     cache_write: int = 0
+    """Input tokens written to the provider's prompt cache."""
 
 
 @dataclass(frozen=True)
@@ -107,6 +137,10 @@ class ModelReply:
     usage: Usage
     provider_content: object = None
     refusal_category: str | None = None
+    """Set with `stop == "refused"`: the provider's classification of the refusal (never shown to callers)."""
+    model: str | None = None
+    """The provider's id of the model that actually answered, when it says (a server-side fallback can answer
+    from another model); recorded as the usage row's `provider_model`."""
 
 
 @dataclass(frozen=True)
@@ -134,31 +168,52 @@ class Capabilities:
     structured_output: bool
     streaming: bool
     embeddings: bool
+    cache_tokens: bool = False
+    """The driver reports cache reads and writes (`Usage.cache_read`, `Usage.cache_write`): a positive limit then
+    needs the model's `cache_read` and `cache_write` prices."""
 
 
 class DriverError(Exception):
-    """A provider failure, in Bast's terms. The provider's own message is not carried."""
+    """A provider failure, in Bast's terms. The message is the driver's own fixed phrase: never the provider's
+    text or the prompt's.
+
+    `usage` is the attempt's tokens when the provider reported them (None: unknown, and Bast records an
+    estimate; `Usage()`: known not to have been billed), `retry_after` the provider's wait in seconds, and
+    `request_id` the provider's id of the request, which Bast logs."""
+
+    def __init__(
+        self,
+        message: str = "",
+        *,
+        usage: Usage | None = None,
+        retry_after: float | None = None,
+        request_id: str | None = None,
+    ) -> None:
+        if retry_after is not None and not (math.isfinite(retry_after) and retry_after >= 0):
+            raise ValueError(f"retry_after must be a finite number of seconds, zero or more, got {retry_after!r}")
+        super().__init__(message)
+        self.usage = usage
+        self.retry_after = retry_after
+        self.request_id = request_id
 
 
 class TemporaryError(DriverError):
-    """Connection, timeout, 5xx or overloaded: worth retrying."""
+    """Connection, timeout, 5xx or overloaded: worth retrying (after `retry_after` seconds when it says)."""
 
 
 class RateLimitedError(DriverError):
     """The provider's rate limit: worth retrying after `retry_after` seconds when it says."""
 
-    def __init__(self, message: str = "rate limited", *, retry_after: float | None = None) -> None:
-        if retry_after is not None and not (math.isfinite(retry_after) and retry_after >= 0):
-            raise ValueError(f"retry_after must be a finite number of seconds, zero or more, got {retry_after!r}")
-        super().__init__(message)
-        self.retry_after = retry_after
+    def __init__(self, message: str = "rate limited", **fields: Any) -> None:
+        super().__init__(message, **fields)
 
 
 class RefusedError(DriverError):
-    """The model refused the request. Not retried."""
+    """The model refused the request with an error status. Not retried. (A refusal returned as an answer is a
+    `ModelReply` with `stop="refused"` instead.)"""
 
-    def __init__(self, message: str = "refused", *, category: str | None = None) -> None:
-        super().__init__(message)
+    def __init__(self, message: str = "refused", *, category: str | None = None, **fields: Any) -> None:
+        super().__init__(message, **fields)
         self.category = category
 
 
@@ -166,15 +221,44 @@ class RequestRejected(DriverError):
     """The provider rejected the request (a 4xx other than a rate limit). Not retried."""
 
 
+class DriverStream(Protocol):
+    """A streamed answer: its events, in order, ending in `Finished`; and `usage`, the tokens seen so far."""
+
+    @property
+    def usage(self) -> Usage:
+        """The tokens the provider has reported so far for this stream (its input once the stream starts, the
+        whole reply's once it finishes); still readable after `aclose()`."""
+        ...
+
+    def __aiter__(self) -> "DriverStream": ...
+
+    async def __anext__(self) -> StreamEvent: ...
+
+    async def aclose(self) -> None: ...
+
+
 class Driver(Protocol):
     name: str
     capabilities: Capabilities
+    """The driver's own; `check_model` can answer a named model's instead."""
+
+    def check_model(self, model: str, kind: str, options: Mapping[str, Any]) -> Capabilities | None:
+        """Called at startup for each named model on this driver (`model` the provider's id, `kind` "chat" or
+        "embeddings", `options` the model's): raise `ConfigurationError` for an option the driver does not know,
+        and answer the model's capabilities, or None for the driver's own."""
+        ...
 
     async def generate(self, request: ModelRequest) -> ModelReply: ...
 
-    def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]: ...
+    def stream(self, request: ModelRequest) -> DriverStream: ...
 
-    async def embed(self, model: str, texts: list[str], timeout: float) -> Embeddings: ...
+    async def embed(
+        self, model: str, texts: list[str], timeout: float, *, purpose: Literal["query", "document"] | None = None
+    ) -> Embeddings:
+        """One vector per text, in order. `purpose` says whether the texts are search queries or stored
+        documents, for providers whose embeddings differ by input type; a driver that does not need it ignores
+        it."""
+        ...
 
     async def close(self) -> None: ...
 

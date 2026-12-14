@@ -32,8 +32,8 @@ class AiModule(Module):
             raise ConfigurationError(f"'ai' needs {where}: define providers and models there")
         config = build_config(raw, app.settings)
         usage = _usage_store(app.features, app.settings)  # a limit with no shared store stops startup here
-        drivers = build_drivers(config)  # a bad provider stops startup here
-        hooks.ai = AiRuntime(config=config, drivers=drivers, usage=usage)
+        drivers, capabilities = build_drivers(config)  # a bad provider or model option stops startup here
+        hooks.ai = AiRuntime(config=config, drivers=drivers, usage=usage, model_capabilities=capabilities)
 
         async def close() -> None:
             from bast.ai.calling import finish_writes

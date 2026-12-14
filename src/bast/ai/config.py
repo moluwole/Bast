@@ -7,7 +7,7 @@ from decimal import Decimal, InvalidOperation
 from types import MappingProxyType
 from typing import Any, Literal, cast
 
-from bast.ai.driver import Driver
+from bast.ai.driver import Capabilities, Driver
 from bast.ai.drivers import driver_for
 from bast.errors import ConfigurationError
 from bast.settings import Settings
@@ -191,18 +191,26 @@ def build_config(raw: Mapping[str, Any], settings: Settings) -> AiConfig:
     return AiConfig(MappingProxyType(providers), MappingProxyType(models), default)
 
 
-def build_drivers(config: AiConfig) -> dict[str, Driver]:
-    """One driver per provider, keyed by provider name. A factory's refusal is raised naming the provider; a
-    model needing embeddings on a driver without them is refused."""
+def build_drivers(config: AiConfig) -> tuple[dict[str, Driver], dict[str, Capabilities | None]]:
+    """One driver per provider, keyed by provider name, and each named model's capabilities as its driver's
+    `check_model` answered them (None: the driver's own), keyed by model name. A factory's refusal is raised
+    naming the provider, a model option the driver refuses naming the model; a model needing embeddings on a
+    driver without them is refused."""
     drivers: dict[str, Driver] = {}
     for name, provider in config.providers.items():
         try:
             drivers[name] = driver_for(provider.driver)(name, provider.options)
         except ConfigurationError as exc:
             raise ConfigurationError(f"provider '{name}': {exc}") from exc
+    capabilities: dict[str, Capabilities | None] = {}
     for model in config.models.values():
-        if model.kind == "embeddings" and not drivers[model.provider].capabilities.embeddings:
+        driver = drivers[model.provider]
+        try:
+            capabilities[model.name] = driver.check_model(model.model, model.kind, model.options)
+        except ConfigurationError as exc:
+            raise ConfigurationError(f"model {model.name!r}: {exc}") from exc
+        if model.kind == "embeddings" and not (capabilities[model.name] or driver.capabilities).embeddings:
             raise ConfigurationError(
                 f"model {model.name!r}: provider {model.provider!r}'s driver does not do embeddings"
             )
-    return drivers
+    return drivers, capabilities

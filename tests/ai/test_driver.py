@@ -9,6 +9,7 @@ import pytest
 from pydantic import SecretStr
 
 from bast.ai.driver import (
+    Capabilities,
     Driver,
     DriverError,
     Finished,
@@ -17,6 +18,7 @@ from bast.ai.driver import (
     ModelRequest,
     RateLimitedError,
     RefusedError,
+    RequestRejected,
     TemporaryError,
     TextDelta,
     TextPart,
@@ -99,7 +101,8 @@ async def test_fake_embeddings_are_deterministic_and_sized() -> None:
 
 
 def test_fake_capabilities_default_true_and_narrow() -> None:
-    assert all(vars(make_driver().capabilities).values())
+    flags = vars(make_driver().capabilities)
+    assert all(value for key, value in flags.items() if key != "cache_tokens")
     narrowed = make_driver(capabilities={"tools": False}).capabilities
     assert narrowed.tools is False and narrowed.streaming is True
     with pytest.raises(ConfigurationError, match="bogus"):
@@ -228,3 +231,139 @@ def test_rate_limited_refuses_a_retry_after_that_is_not_finite_or_is_negative(re
     with pytest.raises(ValueError, match="retry_after"):
         RateLimitedError(retry_after=retry_after)
     assert RateLimitedError(retry_after=0).retry_after == 0
+
+
+# --- the driver contract (R23, R25, R27, R28, R29, R31, R34) ----------------------------------------
+
+
+@pytest.mark.parametrize("cls", [DriverError, TemporaryError, RateLimitedError, RefusedError, RequestRejected])
+def test_every_driver_error_carries_usage_retry_after_and_request_id(cls: type[DriverError]) -> None:
+    error = cls("x", usage=Usage(input=4, output=1), retry_after=2.5, request_id="req_1")
+    assert error.usage == Usage(input=4, output=1)
+    assert error.retry_after == 2.5
+    assert error.request_id == "req_1"
+    bare = cls()
+    assert bare.usage is None and bare.retry_after is None and bare.request_id is None
+    with pytest.raises(TypeError):
+        cls("x", Usage())  # type: ignore[misc]
+
+
+@pytest.mark.parametrize("retry_after", [float("inf"), float("nan"), -1])
+def test_temporary_error_checks_retry_after_too(retry_after: float) -> None:
+    with pytest.raises(ValueError, match="retry_after"):
+        TemporaryError(retry_after=retry_after)
+
+
+def test_capabilities_cache_tokens_default_false() -> None:
+    assert Capabilities(True, True, True, True).cache_tokens is False
+    assert make_driver().capabilities.cache_tokens is False
+    assert make_driver(capabilities={"cache_tokens": True}).capabilities.cache_tokens is True
+
+
+def test_model_reply_names_the_served_model() -> None:
+    assert reply("x").model is None
+    assert ModelReply(text="", tool_calls=[], stop="end", usage=Usage(), model="m-2025").model == "m-2025"
+
+
+async def test_fake_with_nothing_scripted_is_a_configuration_error() -> None:
+    driver = make_driver()
+    driver.script(reply("one"))
+    await driver.generate(request())
+    with pytest.raises(ConfigurationError) as raised:
+        await driver.generate(request())
+    assert str(raised.value) == (
+        "the fake driver has no scripted reply left (request #2): script one with fake.script(...)"
+    )
+
+
+async def test_fake_records_embed_calls() -> None:
+    from bast.ai.drivers.fake import EmbedRequest
+
+    driver = make_driver()
+    await driver.embed("e", ["a", "b"], 5.0, purpose="query")
+    await driver.embed("e", ["c"], 5.0)
+    assert driver.embed_requests == [
+        EmbedRequest(model="e", texts=["a", "b"], timeout=5.0, purpose="query"),
+        EmbedRequest(model="e", texts=["c"], timeout=5.0, purpose=None),
+    ]
+    assert driver.requests == []
+
+
+def test_fake_check_model_refuses_unknown_options_when_told_its_options() -> None:
+    assert make_driver().check_model("m", "chat", {"anything": 1}) is None  # no known_options: accept anything
+    strict = make_driver(known_options=["temperature"])
+    assert strict.check_model("m", "chat", {"temperature": 0.2}) is None
+    with pytest.raises(ConfigurationError, match="'efort'"):
+        strict.check_model("m", "chat", {"efort": "low"})
+
+
+def test_fake_check_model_answers_per_model_capabilities() -> None:
+    driver = make_driver(model_capabilities={"small": {"structured_output": False}})
+    small = driver.check_model("small", "chat", {})
+    assert small is not None and small.structured_output is False and small.tools is True
+    assert driver.check_model("big", "chat", {}) is None
+
+
+async def test_a_stream_exposes_its_own_usage_after_it_is_closed() -> None:
+    driver = make_driver()
+    driver.script(
+        ModelReply(text="abc", tool_calls=[], stop="end", usage=Usage(input=7, output=2)),
+        ModelReply(text="xyz", tool_calls=[], stop="end", usage=Usage(input=9, output=3)),
+    )
+    first = driver.stream(request())
+    second = driver.stream(request())
+    await anext(first)
+    await anext(second)
+    await first.aclose()
+    assert first.usage == Usage(input=7)  # the input is known once the stream starts
+    events = [event async for event in second]
+    assert isinstance(events[-1], Finished)
+    assert second.usage == Usage(input=9, output=3)  # the whole reply's, once it finished
+    assert first.usage == Usage(input=7)  # not changed by the other stream
+    assert not hasattr(driver, "last_usage")
+
+
+async def test_a_scripted_stream_can_fail_part_way() -> None:
+    driver = make_driver()
+    driver.script_stream(["a", "b"], Usage(input=3, output=1), error=TemporaryError(usage=Usage(input=3, output=1)))
+    stream = driver.stream(request())
+    seen: list[str] = []
+    with pytest.raises(TemporaryError):
+        async for event in stream:
+            assert isinstance(event, TextDelta)
+            seen.append(event.text)
+    assert seen == ["a", "b"]
+
+
+async def test_a_streamed_reply_with_tool_calls_ends_in_finished() -> None:
+    driver = make_driver()
+    call = ToolCall(id="c1", name="lookup", arguments={"q": "x"})
+    driver.script(ModelReply(text="", tool_calls=[call], stop="tool_calls", usage=Usage(input=1, output=1)))
+    events = [event async for event in driver.stream(request())]
+    assert len(events) == 1
+    assert isinstance(events[0], Finished) and list(events[0].reply.tool_calls) == [call]
+
+
+def test_build_drivers_asks_each_model_and_keeps_its_capabilities() -> None:
+    from bast.ai.config import AiConfig, NamedModel, Provider, build_drivers
+
+    def named(name: str, model: str, options: dict[str, Any]) -> NamedModel:
+        return NamedModel(
+            name=name, provider="main", model=model, kind="chat", price=None, dimensions=None, max_output=10,
+            options=options, timeout=1, deadline=2, retries=0,
+        )
+
+    provider = Provider("main", "fake", {"known_options": ["temperature"], "model_capabilities": {"s": {"tools": False}}})
+    config = AiConfig(
+        providers={"main": provider},
+        models={"big": named("big", "b", {"temperature": 1}), "small": named("small", "s", {})},
+        default=None,
+    )
+    drivers, capabilities = build_drivers(config)
+    assert set(drivers) == {"main"}
+    assert capabilities["big"] is None
+    small = capabilities["small"]
+    assert small is not None and small.tools is False
+    bad = AiConfig(providers={"main": provider}, models={"big": named("big", "b", {"efort": 1})}, default=None)
+    with pytest.raises(ConfigurationError, match=r"model 'big'.*'efort'"):
+        build_drivers(bad)

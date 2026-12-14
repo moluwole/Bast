@@ -384,14 +384,16 @@ def near_misses(count: int) -> str:
 
 def test_many_near_misses_on_a_wide_type_are_validated_quickly() -> None:
     """The most near misses the default bounds let reach validation: one more is refused before it."""
-    defaults = Settings()
-    tokens, selections = defaults.graphql_max_tokens, defaults.graphql_max_selections
+    fields = Settings.model_fields
+    tokens, selections, overlaps = (
+        fields[f"graphql_max_{bound}"].default for bound in ("tokens", "selections", "overlaps")
+    )
     # each near miss is one token and one selection; `{ }` is two tokens, and the operation counts four selections
     count = min(tokens - 2, selections - 4)
 
     def refusal(query: str) -> str | None:
         document = parse(query, max_tokens=tokens)
-        return shape_error(document, max_selections=selections, max_overlaps=defaults.graphql_max_overlaps)
+        return shape_error(document, max_selections=selections, max_overlaps=overlaps)
 
     assert refusal(near_misses(count)) is None
     assert refusal(near_misses(count + 1)) is not None
@@ -399,28 +401,35 @@ def test_many_near_misses_on_a_wide_type_are_validated_quickly() -> None:
     document = parse(near_misses(count))
     rules = tuple(specified_rules)
     seconds = cpu_seconds(lambda: validate_document(schema, document, rules, hide_suggestions=True), runs=BEST_OF)
-    assert seconds < 0.05, seconds  # computing the suggestions takes about 0.25 s
+    assert seconds < 0.05, seconds  # with suggestions computed, it is several times over
 
 
 @pytest.mark.parametrize("hidden", [True, False])
 def test_hidden_suggestions_are_never_computed(monkeypatch: pytest.MonkeyPatch, hidden: bool) -> None:
-    """Counted, not timed: with suggestions hidden, no rule compares a name with its type's names. Shown, they are
-    compared (so the count reaches the rules that suggest)."""
-    from graphql.validation.rules import fields_on_correct_type, known_argument_names, known_type_names
+    """Counted, not timed: with suggestions hidden, nothing compares a name with the names it could have meant.
+    Shown, every place graphql-core suggests from is reached, so no count is empty because its place was missed."""
+    from importlib import import_module
 
-    calls: list[str] = []
-    for rule in (fields_on_correct_type, known_argument_names, known_type_names):
-        original = rule.suggestion_list
+    rules = ("fields_on_correct_type", "known_argument_names", "known_type_names")
+    names = (*(f"graphql.validation.rules.{rule}" for rule in rules), "graphql.utilities.validate_input_value")
+    places = tuple(import_module(name) for name in (*names, "graphql.type.definition"))
+    calls: dict[str, list[str]] = {place.__name__: [] for place in places}
+    for place in places:
+        original = place.suggestion_list
 
-        def counted(name: str, options: Any, original: Callable[..., list[str]] = original) -> list[str]:
-            calls.append(name)
+        def counted(name: str, options: Any, seen: list[str] = calls[place.__name__], original: Any = original) -> Any:
+            seen.append(name)
             return original(name, options)
 
-        monkeypatch.setattr(rule, "suggestion_list", counted)
-    schema = build_schema("type Query { field_number_0(limit: Int): Int }")
-    document = parse("{ fieldnumbe0 field_number_0(limt: 1) ...on Quer { field_number_0 } }")
+        monkeypatch.setattr(place, "suggestion_list", counted)
+    schema = build_schema("input Limit { most: Int } enum Colour { RED } type Query { f(limit: Limit, colour: Colour): Int }")
+    # an unknown field, argument, type, input field and enum value, each a near miss
+    document = parse("{ g f(limt: null) ...on Quer { f } f(limit: { mots: 1 }) f(colour: RDE) }")
     validate_document(schema, document, tuple(specified_rules), hide_suggestions=hidden)
-    assert (calls == []) is hidden, calls
+    if hidden:
+        assert all(seen == [] for seen in calls.values()), calls
+    else:
+        assert all(seen != [] for seen in calls.values()), calls
 
 
 async def test_a_lone_surrogate_is_a_syntax_error(http: httpx.AsyncClient) -> None:

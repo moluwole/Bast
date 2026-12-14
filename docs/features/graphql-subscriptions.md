@@ -271,7 +271,8 @@ and receives:
 {"type": "pong"}
 ```
 
-- `id` is a string of 1 to 64 characters you choose. `operationName` may name the operation to run.
+- `id` is a string of 1 to 64 characters you choose. `operationName` names the operation to run: a document
+  of one operation needs none, and one of several without it is answered `error` (`bad_request`), nothing run.
 - `complete` from the client ends a subscription; the server answers nothing. A `complete` for an id that is
   not running is ignored. The server sends `complete` when a subscription ends on its own (after a refused
   subscribe check, below, once `orderDeleted` has sent its id, or when the order an `orderUpdated(id:)` watches

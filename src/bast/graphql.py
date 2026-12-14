@@ -83,7 +83,9 @@ introspection is on; queries nested deeper than `Settings.graphql_max_depth`, or
 `Settings.graphql_max_root_fields` root fields (aliases and root fragments included), are refused before anything
 runs (`bad_request`); a document over `Settings.graphql_max_document_bytes` is refused before it is parsed, and,
 before validation, one over `Settings.graphql_max_tokens`, `graphql_max_selections` or `graphql_max_overlaps`
-(`bast._graphql_shape`, which the WebSocket's subscriptions share: one schema); past
+(`bast._graphql_shape`, which the WebSocket's subscriptions share: one schema); a document of more than one
+operation without `operationName` is refused (400 `bad_request`; `error` on the WebSocket) before an operation
+is picked, as GraphQL over HTTP asks (`_OneOperation`); past
 `Settings.graphql_max_relation_loads` relation fields in one request, further relation fields
 resolve to null with a `bad_request` error. GraphQL answers 200 even when a field
 fails: the errors are in the body.
@@ -139,7 +141,7 @@ from starlette.types import Receive, Scope, Send
 from strawberry.asgi import GraphQL
 from strawberry.dataloader import DataLoader
 from strawberry.exceptions import MissingQueryError
-from strawberry.extensions import AddValidationRules, QueryDepthLimiter
+from strawberry.extensions import AddValidationRules, QueryDepthLimiter, SchemaExtension
 from strawberry.http import GraphQLHTTPResponse, GraphQLRequestData
 from strawberry.scalars import JSON
 from strawberry.schema.config import StrawberryConfig
@@ -166,20 +168,19 @@ from bast.doors import (
     served,
 )
 from bast.errors import BastError, Busy, ConfigurationError, InvalidInput, TooLarge
-from bast.hooks import Caller
+from bast.hooks import Caller, get_hooks
 from bast.serialization import to_jsonable
 from bast.settings import Settings
 from bast.subscriptions import subscription
 from bast.uploads.multipart import (
     INCOMPLETE_BODY,
     NOT_MULTIPART,
-    media_type,
     not_sent,
     not_upload_field,
     part_content_type,
     part_filename,
 )
-from bast.uploads.upload import SpooledPart
+from bast.uploads.upload import SpooledPart, media_type
 
 if TYPE_CHECKING:
     from pydantic import BaseModel
@@ -677,14 +678,22 @@ def _as_graphql_error(exc: Exception, where: str) -> GraphQLError:
     return _internal_error()
 
 
-def _stopped_at_bound(exc: Exception) -> bool:
-    """Whether `exc` is a statement the database stopped at its context's bound (`open_context(statement_timeout=
-    ...)`)."""
-    from sqlalchemy.exc import DBAPIError  # a relation load ran: the database feature is loaded
-
-    from bast.database.session import is_statement_timeout
-
-    return isinstance(exc, DBAPIError) and is_statement_timeout(exc.orig)
+def _database_busy(exc: Exception) -> Busy | None:
+    """The retryable `Busy` that `exc` stands for, if the session provider says it is one (`translate_error`, as the
+    pipeline asks it of an action's error): a statement the database stopped at its context's bound
+    (`open_context(statement_timeout=...)`) or a lock wait that timed out. Else None: any other translation (an
+    `InvalidInput` for a constraint violation, which a read-only load cannot cause) stays `internal_error`, and so
+    does `exc` if the provider fails to translate it. The door never inspects a database exception itself."""
+    provider = get_hooks().session
+    try:
+        translated = None if provider is None else provider.translate_error(exc)
+    except Exception as failure:
+        # No traceback: it would chain `exc`, whose text holds the statement's bound values.
+        logger.error(
+            "The session provider could not translate an error in a relation load (%s)", type(failure).__name__
+        )
+        return None
+    return translated if isinstance(translated, Busy) else None
 
 
 def _copy_error(error: GraphQLError) -> GraphQLError:
@@ -713,6 +722,39 @@ class _RequestTooLarge(BastError):
     code = "bad_request"
     status = 400
     default_message = "This request loads too many relations"
+
+
+_OPERATION_NAME_REQUIRED: Final = "This document has more than one operation: `operationName` must name the one to run"
+
+
+class _OperationNameRequired(CannotGetOperationTypeError):
+    """A document of more than one operation sent without `operationName`. Raised as Strawberry's own "which
+    operation?" error, which both doors already answer `bad_request` before anything runs: 400 on HTTP
+    (`GraphQLApp.execute_single`), `error` on the WebSocket (Strawberry's stream, `bast.realtime.graphql_ws`)."""
+
+    def __init__(self) -> None:
+        super().__init__(None)
+
+    def as_http_error_reason(self) -> str:
+        return _OPERATION_NAME_REQUIRED
+
+
+class _OneOperation(SchemaExtension):
+    """Refuses a document of more than one operation sent without `operationName` (`_OperationNameRequired`),
+    from the document the request's one parse made and before Strawberry picks the operation: it would run the
+    first (`ExecutionContext.operation_name`), where GraphQL over HTTP asks for a request error. So nothing is
+    validated, no policy is checked and no action runs. A document of one operation needs no name."""
+
+    def on_parse(self) -> Iterator[None]:
+        yield
+        context = self.execution_context
+        document = context.graphql_document
+        # The name the client gave: `operation_name` itself falls back to the first operation's.
+        if document is None or context._provided_operation_name is not None:  # pyright: ignore[reportPrivateUsage]
+            return
+        operations = (node for node in document.definitions if isinstance(node, OperationDefinitionNode))
+        if next(operations, None) is not None and next(operations, None) is not None:
+            raise _OperationNameRequired
 
 
 def _root_field_limit(max_root_fields: int) -> type[ValidationRule]:
@@ -1561,12 +1603,14 @@ class _Builder:
                             results.append(_copy_error(converted[id(refusal)]))
                         return results
             except Exception as exc:
-                if request.statement_timeout is not None and _stopped_at_bound(exc):
-                    # The database stopped it (a subscription's shared load, past its event bound): retryable.
+                busy = _database_busy(exc)
+                if busy is not None:
+                    # The database stopped it (a subscription's shared load, past its event bound) or a lock
+                    # wait timed out: retryable. `busy.database` names the refusal, never a value.
                     logger.warning(
-                        "A relation load in %s was stopped after %ss by the database", where, request.statement_timeout
+                        "A relation load in %s was refused by the database as busy (%s)", where, busy.database
                     )
-                    exc = Busy()
+                    exc = busy
                 error = _as_graphql_error(exc, where)  # logged once for the whole batch
                 return [_copy_error(error) for _ in rows]
 
@@ -1792,6 +1836,7 @@ def build_schema(
                 max_tokens=max_tokens, max_selections=max_selections, max_overlaps=max_overlaps,
                 suggestions=suggestions,
             ),
+            lambda: _OneOperation(),  # before the operation is picked: a document of several must name one
             lambda: QueryDepthLimiter(max_depth=max_depth),
             lambda: AddValidationRules([root_limit]),
         ],

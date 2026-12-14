@@ -14,6 +14,7 @@ from typing import Any
 import pytest
 import sqlalchemy as sa
 import sqlalchemy.exc as sa_exc
+from sqlalchemy import event
 
 import bast
 from bast import Bast
@@ -844,6 +845,37 @@ async def test_a_failed_check_in_the_actions_transaction_leaves_it_usable(
     assert ran == [True]
     async with in_org(None, "test.read"):
         assert await Organization.where(slug="after").first() is not None
+
+
+_SAVEPOINT_SQL = ("SAVEPOINT", "RELEASE SAVEPOINT", "ROLLBACK TO SAVEPOINT", "SAVE TRANSACTION", "ROLLBACK TRANSACTION")
+
+
+@pytest.mark.parametrize("limit", [Decimal("1")])
+async def test_many_checks_in_one_context_reuse_one_savepoint_name(store: DatabaseUsage) -> None:
+    """Vera M1 (R52): the check's savepoint has the same name on every call. SQLAlchemy numbers its own
+    (`sa_savepoint_1`, `_2`, ...), and asyncpg prepares each new text again: past about 50-100 checks in one
+    context the check's p99 nears 10 ms. 200 checks in a context that holds a connection send each savepoint
+    statement with one text only, and still in a savepoint (the protection of the test above)."""
+    from bast.organizations import Organization
+
+    sent: list[str] = []
+
+    def listen(conn: Any, cursor: Any, statement: str, *args: Any) -> None:
+        if statement.upper().startswith(_SAVEPOINT_SQL):
+            sent.append(statement)
+
+    org = await new_organization("Acme")
+    event.listen(sa.Engine, "before_cursor_execute", listen)
+    try:
+        async with in_org(org):
+            await Organization.query().count()  # the context holds a connection: the check reads in it (R36)
+            for _ in range(200):
+                assert await store.check(org) == Decimal("1")
+    finally:
+        event.remove(sa.Engine, "before_cursor_execute", listen)
+    opened = [s for s in sent if s.upper().startswith(("SAVEPOINT", "SAVE TRANSACTION"))]
+    assert len(opened) == 200
+    assert len(set(sent)) <= 2, sorted(set(sent))[:5]
 
 
 # --- the stale delete's warning (Cody) ---------------------------------------------------------------------

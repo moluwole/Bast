@@ -39,7 +39,7 @@ if TYPE_CHECKING:
 
 __all__ = ["DriverSuite", "fake_ai"]
 
-ERROR_KINDS = ("temporary", "rate_limited", "refused", "rejected")
+ERROR_KINDS = ("temporary", "timeout", "rate_limited", "refused", "rejected")
 
 _SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -78,14 +78,17 @@ def _conforms(value: Any, schema: dict[str, Any]) -> bool:
 
 
 def _error_for(kind: str) -> DriverError:
-    from bast.ai.driver import RateLimitedError, RefusedError, RequestRejected, TemporaryError, Usage
+    """The error each kind maps to, carrying what the provider's answer says: a 529 overloaded (`temporary`), a 429
+    (`rate_limited`) and a 400 (`rejected`) are known not to have been billed (`Usage()`); a refusal with an error
+    status reports its tokens; an SDK read timeout after sending (`timeout`) knows none (None)."""
+    from bast.ai.driver import DriverTimeout, RateLimitedError, RefusedError, RequestRejected, TemporaryError, Usage
 
-    usage = Usage(input=5)
     errors: dict[str, DriverError] = {
-        "temporary": TemporaryError("temporary", usage=usage, request_id="req_suite"),
-        "rate_limited": RateLimitedError("rate limited", retry_after=1.5, usage=usage, request_id="req_suite"),
-        "refused": RefusedError("refused", category="policy", usage=usage, request_id="req_suite"),
-        "rejected": RequestRejected("rejected", usage=usage, request_id="req_suite"),
+        "temporary": TemporaryError("temporary", usage=Usage(), request_id="req_suite"),
+        "timeout": DriverTimeout("timed out", request_id="req_suite"),
+        "rate_limited": RateLimitedError("rate limited", retry_after=1.5, usage=Usage(), request_id="req_suite"),
+        "refused": RefusedError("refused", category="policy", usage=Usage(input=5), request_id="req_suite"),
+        "rejected": RequestRejected("rejected", usage=Usage(), request_id="req_suite"),
     }
     return errors[kind]
 
@@ -200,8 +203,11 @@ class DriverSuite:
 
     @pytest.fixture
     def scripted_error(self, driver: Driver) -> Callable[[str], None]:
-        """`scripted_error(kind)` makes the next call fail as that kind (see `ERROR_KINDS`), with usage
-        `Usage(input=5)` (and `retry_after=1.5` for a rate limit, `category="policy"` for a refusal)."""
+        """`scripted_error(kind)` makes the next call fail as that kind (see `ERROR_KINDS`): the provider's answer
+        has request id `req_suite`, a refusal reports `Usage(input=5)` and `category="policy"`, a rate limit
+        `retry_after=1.5`, and a 529 (`temporary`), a 429 and a 400 (`rejected`) report no tokens, as they are
+        not billed. `timeout` is the SDK's read timeout after the request was sent (`DriverTimeout`), with no
+        usage known. A recorded driver records those answers."""
         script = self._scriptable(driver)
         return lambda kind: script(_error_for(kind))
 
@@ -323,7 +329,11 @@ class DriverSuite:
     # --- tools and replay ------------------------------------------------------------------------------
 
     async def test_tool_call_round_trip(
-        self, driver: Driver, chat_model: str, scripted_tool_call: Callable[[], None]
+        self,
+        driver: Driver,
+        chat_model: str,
+        scripted_tool_call: Callable[[], None],
+        received_requests: Callable[[], Sequence[ModelRequest]],
     ) -> None:
         """The reply is replayed through `Message.from_reply`, as an agent does (thinking blocks and tool calls
         together)."""
@@ -344,10 +354,9 @@ class DriverSuite:
             Message(role="user", content=[ToolResult(call_id=c.id, content="found") for c in first.tool_calls]),
         ]
         final = await driver.generate(_request(chat_model, *history, tools=tools))
-        recorded = getattr(driver, "requests", None)
-        if recorded is not None:
-            assert ToolResult(call_id=call.id, content="found") in _parts(recorded[-1])
-            assert call in _parts(recorded[-1])  # the replayed call
+        sent = received_requests()[-1]
+        assert ToolResult(call_id=call.id, content="found") in _parts(sent)
+        assert call in _parts(sent)  # the replayed call
         assert final.text == "done"
         assert final.stop == "end"
 
@@ -475,6 +484,8 @@ class DriverSuite:
         assert all(len(vector) == dimensions for vector in result.vectors)
 
     async def test_embeddings_keep_order(self, driver: Driver, embeddings_model: tuple[str, int] | None) -> None:
+        """Each vector of a batch is nearest (by cosine similarity) to its own text's vector embedded alone: a
+        provider's embeddings are not bit-stable between calls, so they are compared by direction, not value."""
         if embeddings_model is None:
             pytest.skip("this driver has no embeddings model")
         model, _ = embeddings_model
@@ -482,8 +493,10 @@ class DriverSuite:
         together = (await driver.embed(model, texts, 30.0, purpose="document")).vectors
         alone = [(await driver.embed(model, [text], 30.0, purpose="document")).vectors[0] for text in texts]
         assert len(together) == len(texts)
-        for joined, single in zip(together, alone, strict=True):
-            assert max(abs(a - b) for a, b in zip(joined, single, strict=True)) < 1e-3
+        for position, joined in enumerate(together):
+            similarities = [_cosine(joined, single) for single in alone]
+            assert max(range(len(alone)), key=similarities.__getitem__) == position
+            assert similarities[position] > 0.99
 
     async def test_embeddings_of_nothing(self, driver: Driver, embeddings_model: tuple[str, int] | None) -> None:
         if embeddings_model is None:
@@ -509,18 +522,25 @@ class DriverSuite:
     async def test_error_detail_is_carried(
         self, driver: Driver, chat_model: str, scripted_error: Callable[[str], None], kind: str
     ) -> None:
-        """`retry_after` on a rate limit, `category` on a refusal, and the attempt's `usage` on each."""
-        from bast.ai.driver import DriverError, RateLimitedError, RefusedError
+        """The provider's `request_id` on each; `retry_after` on a rate limit, `category` on a refusal; and the
+        usage the provider's answer reported, no more: a refusal's tokens, `Usage()` for a request known not to
+        have been billed (a 529 or a 400; a 429 may also say None, which counts as zero), None for a timeout
+        after sending, whose tokens nobody knows."""
+        from bast.ai.driver import DriverError, RateLimitedError, RefusedError, Usage
 
         scripted_error(kind)
         with pytest.raises(DriverError) as raised:
             await driver.generate(_request(chat_model, "hi"))
         error = raised.value
+        assert error.request_id == "req_suite"
         if isinstance(error, RateLimitedError):
             assert error.retry_after == 1.5
-        if isinstance(error, RefusedError):
+            assert error.usage in (None, Usage())
+        elif isinstance(error, RefusedError):
             assert error.category
-        assert error.usage is not None and error.usage.input > 0
+            assert error.usage is not None and error.usage.input > 0
+        else:
+            assert error.usage == _error_for(kind).usage
 
     @pytest.mark.parametrize("kind", ERROR_KINDS)
     async def test_errors_carry_no_prompt_text(
@@ -544,6 +564,12 @@ class DriverSuite:
         driver.check_model(chat_model, "chat", {})  # no options: accepted
         with pytest.raises(ConfigurationError):
             driver.check_model(chat_model, "chat", unknown_model_option)
+
+
+def _cosine(a: Sequence[float], b: Sequence[float]) -> float:
+    dot = sum(x * y for x, y in zip(a, b, strict=True))
+    norm = (sum(x * x for x in a) * sum(y * y for y in b)) ** 0.5
+    return dot / norm if norm else 0.0
 
 
 def _usage(**fields: int) -> Any:

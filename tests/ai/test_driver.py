@@ -12,6 +12,7 @@ from bast.ai.driver import (
     Capabilities,
     Driver,
     DriverError,
+    DriverTimeout,
     Finished,
     Message,
     ModelReply,
@@ -236,7 +237,31 @@ def test_rate_limited_refuses_a_retry_after_that_is_not_finite_or_is_negative(re
 # --- the driver contract (R23, R25, R27, R28, R29, R31, R34) ----------------------------------------
 
 
-@pytest.mark.parametrize("cls", [DriverError, TemporaryError, RateLimitedError, RefusedError, RequestRejected])
+def test_a_driver_timeout_is_its_own_error_not_a_temporary_one() -> None:
+    """R42: an SDK timeout after the request was sent is not retried, so it cannot be a `TemporaryError`."""
+    import bast.ai.driver as driver_module
+
+    assert "DriverTimeout" in driver_module.__all__
+    assert issubclass(DriverTimeout, DriverError)
+    assert not issubclass(DriverTimeout, TemporaryError)
+
+
+async def test_a_fake_stream_whose_first_event_is_a_scripted_error_is_closed() -> None:
+    """Cody S1: a later `__anext__` neither sends the request again nor takes the next scripted reply."""
+    driver = FakeDriver("main")
+    driver.script(TemporaryError("down"), ModelReply(text="next", tool_calls=[], stop="end", usage=Usage()))
+    stream = driver.stream(request())
+    with pytest.raises(TemporaryError):
+        await anext(stream)
+    with pytest.raises(StopAsyncIteration):
+        await anext(stream)
+    assert len(driver.requests) == 1
+    assert (await driver.generate(request())).text == "next"
+
+
+@pytest.mark.parametrize(
+    "cls", [DriverError, TemporaryError, DriverTimeout, RateLimitedError, RefusedError, RequestRejected]
+)
 def test_every_driver_error_carries_usage_retry_after_and_request_id(cls: type[DriverError]) -> None:
     error = cls("x", usage=Usage(input=4, output=1), retry_after=2.5, request_id="req_1")
     assert error.usage == Usage(input=4, output=1)

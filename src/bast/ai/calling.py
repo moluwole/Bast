@@ -13,7 +13,7 @@ import math
 import random
 import time
 import traceback
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from decimal import ROUND_CEILING, Decimal
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
@@ -25,6 +25,7 @@ from bast.ai.config import NamedModel
 from bast.ai.driver import (
     Driver,
     DriverError,
+    DriverTimeout,
     Embeddings,
     Message,
     ModelReply,
@@ -86,30 +87,48 @@ def cost(named: NamedModel, usage: Usage) -> Decimal | None:
     return (total / MILLION).quantize(COST_PLACES, rounding=ROUND_CEILING)
 
 
-def _characters(message: Message) -> int:
+BYTES_PER_TOKEN: Final = 3
+"""The estimate's input tokens are the UTF-8 bytes ÷ 3, rounded up (R45): about a third over for English, and
+still not under for text outside ASCII (2 to 4 bytes a character, near a token a character)."""
+
+
+def _bytes(text: str) -> int:
+    return len(text.encode("utf-8", "surrogatepass"))
+
+
+def _json_bytes(value: Mapping[str, Any]) -> int:
+    return _bytes(json.dumps(dict(value), default=str))
+
+
+def _message_bytes(message: Message) -> int:
     if isinstance(message.content, str):
-        return len(message.content)
+        return _bytes(message.content)
     total = 0
     for part in message.content:
         if isinstance(part, TextPart):
-            total += len(part.text)
+            total += _bytes(part.text)
         elif isinstance(part, ToolCall):
-            total += len(part.name) + len(json.dumps(dict(part.arguments), default=str))
+            total += _bytes(part.name) + _json_bytes(part.arguments)
         else:
-            total += len(part.content)
+            total += _bytes(part.content)
     return total
 
 
+def input_estimate(size: int) -> int:
+    """The input tokens Bast estimates for `size` UTF-8 bytes of request (R45)."""
+    return math.ceil(size / BYTES_PER_TOKEN)
+
+
 def estimate(named: NamedModel, request: ModelRequest) -> Usage:
-    """A conservative guess at an attempt's tokens when the provider did not say (R23): input a token per 4
-    characters of the system prompt, the messages, the tools and the schema, rounded up; output the model's
-    whole `max_output`."""
-    characters = len(request.system or "") + sum(_characters(m) for m in request.messages)
+    """A conservative guess at an attempt's tokens when the provider did not say (R23): input a token per 3
+    UTF-8 bytes of the system prompt, the messages, the tools and the schema, rounded up (R45); output the
+    model's whole `max_output`."""
+    size = _bytes(request.system or "") + sum(_message_bytes(m) for m in request.messages)
     for tool in request.tools:
-        characters += len(tool.name) + len(tool.description) + len(json.dumps(dict(tool.input_schema), default=str))
+        size += _bytes(tool.name) + _bytes(tool.description) + _json_bytes(tool.input_schema)
     if request.output_schema is not None:
-        characters += len(json.dumps(dict(request.output_schema), default=str))
-    return Usage(input=math.ceil(characters / 4), output=named.max_output)
+        size += _json_bytes(request.output_schema)
+    return Usage(input=input_estimate(size), output=named.max_output)
 
 
 @dataclass(frozen=True)
@@ -262,6 +281,15 @@ async def _attempts[R](
                         wait = exc.retry_after
                     else:
                         wait = backoff(attempt) if ai.backoff else 0.0
+                except DriverTimeout as exc:
+                    # R42: the SDK timed out after sending; the provider may still be billing the answer.
+                    usage, estimated = known(exc)
+                    logger.warning(
+                        "AI model %s: the driver timed out waiting for the answer (request id %s)",
+                        named.name, exc.request_id,
+                    )
+                    final = _Final("failed", usage, started, error=AiUnavailable(), estimated=estimated)
+                    break
                 except RefusedError as exc:
                     usage, estimated = known(exc)
                     logger.info(
@@ -463,7 +491,7 @@ async def embed(
         return await driver.embed(named.model, batch, named.timeout, purpose=purpose)
 
     def guess() -> Usage:
-        return Usage(input=math.ceil(sum(len(text) for text in batch) / 4))
+        return Usage(input=input_estimate(sum(_bytes(text) for text in batch)))
 
     result = await _attempts(named, "embed", run, lambda embeddings: embeddings.usage, guess)
     vectors = result.vectors

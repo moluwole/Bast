@@ -20,6 +20,7 @@ from bast import Bast, Settings
 from bast.ai.driver import (
     Capabilities,
     DriverError,
+    DriverTimeout,
     Embeddings,
     Message,
     ModelReply,
@@ -1018,9 +1019,50 @@ async def test_an_unknown_usage_is_estimated_from_the_request(fake: FakeDriver, 
         await ai.generate("a" * 10, system="b" * 7)
     failed = usage.rows[0]
     assert failed.estimated
-    assert failed.input_tokens == 5  # ceil(17 characters ÷ 4)
+    assert failed.input_tokens == 6  # ceil(17 UTF-8 bytes ÷ 3)
     assert failed.output_tokens == 16000  # the model's max_output
-    assert failed.cost == Decimal("0.240015")
+    assert failed.cost == Decimal("0.240018")
+
+
+async def test_the_estimate_counts_utf8_bytes_so_non_latin_text_is_not_under_counted(
+    fake: FakeDriver, usage: RecordingUsage
+) -> None:
+    """R45: a token per 3 UTF-8 bytes. Text outside ASCII runs near a token a character (Japanese here: 8
+    characters, 24 bytes), which a token per 4 characters would count as 2."""
+    from bast import ai
+
+    text = "日本語のテキスト"
+    assert (len(text), len(text.encode())) == (8, 24)
+    fake.script(TemporaryError(), reply("ok"))
+    async with in_context():
+        await ai.generate(text)
+    assert usage.rows[0].input_tokens == 8  # ceil(24 ÷ 3): at least a token a character
+
+
+async def test_a_driver_timeout_ends_the_call_unretried_and_estimated(fake: FakeDriver, usage: RecordingUsage) -> None:
+    """R42: the SDK timed out reading an answer it had sent the request for: the provider may still be
+    generating, and billing, it, so the call ends as an attempt timeout does (no retry, an estimate)."""
+    from bast import ai
+
+    fake.script(DriverTimeout(request_id="req_1"), reply("never"))
+    async with in_context():
+        with pytest.raises(AiUnavailable) as raised:
+            await ai.generate("hi")
+    assert raised.value.__cause__ is None and raised.value.retry_after is None
+    assert len(fake.requests) == 1
+    [row] = usage.rows
+    assert row.outcome == "failed" and row.estimated and row.output_tokens == 16000
+
+
+async def test_a_driver_timeout_with_usage_records_it(fake: FakeDriver, usage: RecordingUsage) -> None:
+    from bast import ai
+
+    fake.script(DriverTimeout(usage=Usage(input=9, output=4)), reply("never"))
+    async with in_context():
+        with pytest.raises(AiUnavailable):
+            await ai.generate("hi")
+    [row] = usage.rows
+    assert (row.input_tokens, row.output_tokens, row.estimated) == (9, 4, False)
 
 
 async def test_the_estimate_counts_the_schema(fake: FakeDriver, usage: RecordingUsage) -> None:
@@ -1033,7 +1075,7 @@ async def test_the_estimate_counts_the_schema(fake: FakeDriver, usage: Recording
     async with in_context():
         await ai.extract(Weather, "where?")
     schema = json.dumps(Weather.model_json_schema())
-    assert usage.rows[0].input_tokens == math.ceil((len("where?") + len(schema)) / 4)
+    assert usage.rows[0].input_tokens == math.ceil((len("where?") + len(schema.encode())) / 3)
 
 
 @pytest.mark.parametrize(
@@ -1099,7 +1141,7 @@ async def test_an_embed_estimate_counts_the_texts_and_no_output(fake: FakeDriver
     async with in_context():
         await ai.embed(["abcd", "efgh"], model="embed")
     first = usage.rows[0]
-    assert first.estimated and (first.input_tokens, first.output_tokens) == (2, 0)
+    assert first.estimated and (first.input_tokens, first.output_tokens) == (3, 0)  # ceil(8 bytes ÷ 3)
 
 
 # --- R25: cache tokens need cache prices under a limit -------------------------------------------

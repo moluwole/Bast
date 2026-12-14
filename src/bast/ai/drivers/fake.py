@@ -63,7 +63,11 @@ class FakeStream:
         if self._closed:
             raise StopAsyncIteration
         if self._events is None:
-            item = self._driver._next(self._request)  # pyright: ignore[reportPrivateUsage]
+            try:
+                item = self._driver._next(self._request)  # pyright: ignore[reportPrivateUsage]
+            except BaseException:
+                self._closed = True  # a scripted error on the first event ends the stream: nothing is sent again
+                raise
             reply = FakeDriver._as_reply(item)  # pyright: ignore[reportPrivateUsage]
             if isinstance(item, _Streamed):
                 pieces, error = item.pieces, item.error

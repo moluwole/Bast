@@ -171,7 +171,7 @@ def test_per_model_overrides() -> None:
     }
     config = build_config(raw(models=models), Settings())
     default = config.models["default"]
-    assert (default.timeout, default.deadline, default.retries, default.max_output) == (60, 180, 2, 16000)
+    assert (default.timeout, default.deadline, default.retries, default.max_output) == (120, 180, 2, 16000)
     slow = config.models["slow"]
     assert (slow.timeout, slow.deadline, slow.retries, slow.max_output) == (5, 9, 0, 100)
     assert dict(slow.options) == {"effort": "low"}

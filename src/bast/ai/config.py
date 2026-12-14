@@ -12,7 +12,7 @@ from bast.ai.drivers import driver_for
 from bast.errors import ConfigurationError
 from bast.settings import Settings
 
-DEFAULT_TIMEOUT = 60
+DEFAULT_TIMEOUT = 120
 DEFAULT_DEADLINE = 180
 DEFAULT_RETRIES = 2
 DEFAULT_MAX_OUTPUT = 16000

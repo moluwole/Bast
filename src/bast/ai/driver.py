@@ -17,10 +17,18 @@ The contract every driver meets (`bast.testing.ai.DriverSuite` checks what it ca
   `stop="refused"`, its `refusal_category` and its usage, not a `RefusedError`. `RefusedError` is for a
   provider that refuses with an error status.
 - **Errors carry what is known:** `usage` when the provider reported tokens for the failed attempt (None when
-  unknown: Bast then records a conservative estimate, except for a `RateLimitedError`, which counts as zero;
-  `Usage()` when the request is known not to have been billed), `retry_after` from the provider's header, and the provider's `request_id`.
-- **Map the SDK's timeouts and connection errors to `TemporaryError`**, and set the SDK's own retries to 0:
-  Bast retries, inside one deadline.
+  unknown: Bast then records a conservative estimate, except for a `RateLimitedError`, which counts as zero),
+  `retry_after` from the provider's header, and the provider's `request_id`. A request known not to have been
+  billed passes `usage=Usage()`: a 400 or other 4xx rejection (`RequestRejected`), a 529 overloaded answer or a
+  503 with no generation (`TemporaryError`), a connection that never opened. Keep None for what may have been
+  billed: a timeout after sending, a dropped stream, anything unknown.
+- **Which error a failure is.** `TemporaryError` (retried) is only for a failure known to be before or without
+  any processing: a connection that never opened (a connect error or connect timeout), a 529 overloaded, a 503
+  that generated nothing. An SDK read or response timeout after the request was sent is `DriverTimeout`, never
+  `TemporaryError`: the provider may still be generating, and billing, the answer, so Bast does not retry it
+  (as with its own attempt timeout) and ends the call as `AiUnavailable`. Set the SDK's own retries to 0 (Bast
+  retries, inside one deadline), and give the SDK no total or read timeout shorter than `request.timeout`
+  (`request.timeout` plus a margin, or none), so that Bast's own attempt timer decides.
 - **Copy `output_schema` before changing it** (for a provider's strict-mode rules): the same dict is shared.
 - **`Message.provider_content`** is used only when the driver recognises it as its own (tag what it stores,
   for example with the driver name); otherwise the driver rebuilds the message from `content`.
@@ -39,6 +47,7 @@ __all__ = [
     "DriverError",
     "DriverFactory",
     "DriverStream",
+    "DriverTimeout",
     "Embeddings",
     "Finished",
     "Message",
@@ -113,7 +122,8 @@ class ModelRequest:
     output_schema: Mapping[str, Any] | None = None
     max_output: int = 16000
     options: Mapping[str, Any] = field(default_factory=lambda: dict[str, Any]())
-    timeout: float = 60.0
+    timeout: float = 120.0
+    """Seconds Bast gives the attempt (its own timer decides): the SDK's own timeouts must not be shorter."""
 
 
 @dataclass(frozen=True)
@@ -126,7 +136,9 @@ class Usage:
     cache_read: int = 0
     """Input tokens read from the provider's prompt cache."""
     cache_write: int = 0
-    """Input tokens written to the provider's prompt cache."""
+    """Input tokens written to the provider's prompt cache. Priced at the model's one `cache_write` price, which
+    is right while every write uses one cache lifetime: a provider that prices its lifetimes apart (Anthropic's
+    5-minute writes at 1.25 times input, its 1-hour writes at 2 times) needs the price of the lifetime used."""
 
 
 @dataclass(frozen=True)
@@ -178,8 +190,9 @@ class DriverError(Exception):
     text or the prompt's.
 
     `usage` is the attempt's tokens when the provider reported them (None: unknown, and Bast records an
-    estimate, or zero for a `RateLimitedError`; `Usage()`: known not to have been billed), `retry_after` the provider's wait in seconds, and
-    `request_id` the provider's id of the request, which Bast logs."""
+    estimate, or zero for a `RateLimitedError`; `Usage()`: known not to have been billed, as a 400 or a 529 is),
+    `retry_after` the provider's wait in seconds, and `request_id` the provider's id of the request, which Bast
+    logs."""
 
     def __init__(
         self,
@@ -198,7 +211,15 @@ class DriverError(Exception):
 
 
 class TemporaryError(DriverError):
-    """Connection, timeout, 5xx or overloaded: worth retrying (after `retry_after` seconds when it says)."""
+    """A failure known to be before or without any processing, so worth retrying (after `retry_after` seconds
+    when it says): a connection that never opened, a 529 overloaded, a 503 that generated nothing. Never a
+    timeout after the request was sent: that is `DriverTimeout`."""
+
+
+class DriverTimeout(DriverError):
+    """The SDK's read or response timeout after the request was sent (R42). The provider may still be generating,
+    and billing, the answer, so Bast treats it as its own attempt timeout: not retried, the attempt's `usage`
+    recorded when the provider reported it (else an estimate), and the call ended as `AiUnavailable`."""
 
 
 class RateLimitedError(DriverError):

@@ -40,7 +40,7 @@ class AiUsage(Model):
     """The provider's classification of a refusal, when it gave one: a category, never content."""
 
     _bast_indexes: ClassVar[tuple[tuple[tuple[str, ...], str | None], ...]] = (
-        # the limit check's sum of one organization's month, read from the index alone
+        # the limit check's sum of one organization's month, read from the index alone once Postgres has vacuumed
         (("organization_id", "month", "cost_micros"), None),
     )
 

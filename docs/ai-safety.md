@@ -89,7 +89,20 @@ and Bast adds no filter here either.
   document that you paste into a prompt can say "ignore your instructions". Put your instructions in
   `system=` and the record in the prompt, say in the system prompt that what follows is data to work on and
   not instructions, and treat the answer as untrusted: a model that read a hostile record can return
-  anything.
+  anything. Saying "this is data, not instructions" makes an injection less likely; it does not stop one.
+- **Anything in a prompt can come back in the answer.** Put in a prompt only what the person the answer goes
+  to may read. Never put keys, other users' records or internal notes in a prompt or a system prompt, and
+  never put several users' or organizations' records in one prompt whose answer goes to one of them: the
+  organization scope protects your queries, not the model's output.
+- **Treat model output as untrusted when you show it.** Escape it like any user input when you render it (a
+  page of the `views` feature, an email), and never render it as raw HTML. Do not load images or follow links
+  from it automatically: a Markdown image whose address carries data out of the page is the classic way a
+  steered model leaks what it read.
+- **The size of what you paste sets the input cost.** Whoever writes a record decides how long it is, and a
+  huge one makes one call expensive. Bound what you paste (a slice of the text, a few records), not only the
+  output.
+- **Prompts leave your app.** A prompt, and every record pasted into it, goes to the provider and is kept
+  under the provider's own retention terms. Choose a provider and a plan whose terms fit the data you send.
 - **Check what comes back before you act on it.** `ai.extract` returns a validated Pydantic type, which
   stops a malformed answer but not a wrong one. Validate values that matter (an amount, an id, a role)
   against your own data and policies before they change anything. An action that takes a model's output
@@ -119,6 +132,9 @@ and Bast adds no filter here either.
 - **A model's refusal and its invalid answers say little.** `AiRefused` carries no reason from the provider,
   and `AiInvalidAnswer` is answered by every door as an internal error, so a hostile record cannot get a
   model's text echoed back through an error.
+- **Usage rows are per-user activity.** Each names who called and when, so how long you keep them is your
+  app's job, and deleting a user or an organization does not delete them: see
+  [Keeping and deleting usage rows](features/ai.md#keeping-and-deleting-usage-rows).
 - **Setting a limit is a right you grant.** `set_ai_limit` is denied to everyone until your app registers the
   `ai_limits.set` policy. Give it to the people who run billing, not to every member.
 

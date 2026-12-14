@@ -109,10 +109,8 @@ class _Outages:
         self._dropped += dropped
         if self._due():
             what = "the record is queued for retry" if queued else "the queued records wait for the next retry"
-            self._warn(
-                during, exc,
-                f"{what} ({self._queued} queued, {self._dropped} dropped as the queue was full, since the last warning)",
-            )
+            counts = f"{self._queued} queued, {self._dropped} dropped as the queue was full, since the last warning"
+            self._warn(during, exc, f"{what} ({counts})")
             self._queued = self._dropped = 0
 
 

@@ -30,6 +30,8 @@ class FakeDriver:
         self.dimensions = dimensions
         self.capabilities = capabilities or Capabilities(True, True, True, True)
         self.requests: list[ModelRequest] = []
+        self.last_usage: Usage | None = None
+        """The input tokens of the reply whose stream was last closed early; None until then."""
         self._script: deque[ModelReply | DriverError | Sequence[str]] = deque()
 
     def script(self, *replies: ModelReply | DriverError | Sequence[str]) -> None:
@@ -56,9 +58,14 @@ class FakeDriver:
 
     async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:
         item = self._next(request)
-        for piece in [item.text] if isinstance(item, ModelReply) else item:
-            yield TextDelta(piece)
-        yield Finished(self._as_reply(item))
+        reply = self._as_reply(item)
+        try:
+            for piece in [item.text] if isinstance(item, ModelReply) else item:
+                yield TextDelta(piece)
+        except GeneratorExit:
+            self.last_usage = Usage(input=reply.usage.input)
+            raise
+        yield Finished(reply)
 
     async def embed(self, model: str, texts: list[str], timeout: float) -> Embeddings:
         vectors = [self._vector(text) for text in texts]

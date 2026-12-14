@@ -10,9 +10,10 @@ has its own entry replaced with one from its current values, or removed when it 
 an id with no record any more is removed. Records created after the bounds were read are indexed as they are saved.
 Each chunk can run again, so a retried job resumes after what earlier attempts committed and skips nothing. An
 external backend has no list of what it holds, so the reindex first clears each model's entries in the
-organizations it rebuilds (`clear_external`): inline before the first chunk, and in the job only on an attempt
-that starts from the first id, never on a retry that resumes after a committed chunk. Until each chunk is rebuilt
-its records are not found there. On the database backend a reindex of every
+organizations it rebuilds, through the last id in the bounds (`clear_external`): the entry of a record deleted
+behind Bast's back goes, and one of a record saved since the bounds were read stays. It clears inline before the
+first chunk, and in the job only on an attempt that starts from the first id, never on a retry that resumes after
+a committed chunk. Until each chunk is rebuilt its records are not found there. On the database backend a reindex of every
 organization then saves each model's declaration fingerprint (`bast.search.state`), which quiets the startup
 warning.
 
@@ -247,19 +248,24 @@ async def _owners(ctx: Context, target: Target, ids: list[int]) -> tuple[list[in
     return replaced, [target.organization_id] if target.organization_id in owner.values() else []
 
 
-async def clear_external(plan: Plan) -> None:
+async def clear_external(plan: Plan, bounds: Bounds) -> None:
     """With an external backend, remove every entry of the plan's models in its organizations (a global model's:
-    in none), before they are rebuilt: an external index keeps no list of what it holds, so this is how the entry
-    of a record deleted behind Bast's back (raw SQL) goes away. Nothing on the database backend, whose orphans
-    `plan_reindex` removes."""
+    in none) whose record id is at most the model's last id in `bounds`, before they are rebuilt: an external index
+    keeps no list of what it holds, so this is how the entry of a record deleted behind Bast's back (raw SQL) goes
+    away. A record saved since the bounds were read (a larger id) keeps its entry. A model with no record in
+    `bounds` is not cleared: nothing it holds can be told from a record saved meanwhile. Nothing on the database
+    backend, whose orphans `plan_reindex` removes."""
     from bast.search import runtime
 
     driver = runtime().driver
     if driver.kind != "external":
         return
     for searched in plan.models:
+        name = searched.__bast__.name
+        if name not in bounds:
+            continue
         for org in plan.organizations if searched.__bast__.tenant else [None]:
-            await driver.clear(searched.__bast__.name, org)
+            await driver.clear(name, org, through_id=bounds[name][1])
 
 
 async def finish(ctx: Context, models: "Sequence[type[Model]]", organization_id: int | None) -> None:
@@ -297,7 +303,7 @@ async def reindex_inline(model: str | None, organization_id: int | None, *, echo
         count = await _count(actor, searched, plan.organizations)
         total += count
         echo(f"{searched.__bast__.name}: {_records(count)}")
-    await clear_external(plan)
+    await clear_external(plan, bounds)
     rebuilt = 0
     for start in range(0, len(plan.rows), CHUNK):
         async with context(actor=actor, org=None, label="search.reindex") as ctx:
@@ -335,13 +341,13 @@ class ReindexSearch(Job):
         plan = await plan_reindex(ctx, model, organization_id, bounds)
         rows = plan.rows
         if not rows:
-            await clear_external(plan)
+            await clear_external(plan, bounds)
         first = True
         async for batch in ctx.chunks(rows, size=CHUNK):
             # The external index is cleared only on an attempt that starts from the first id (no committed
             # checkpoint): a retry resuming after a committed chunk would otherwise drop what that chunk rebuilt.
             if first and batch[0] == rows[0]:
-                await clear_external(plan)
+                await clear_external(plan, bounds)
             first = False
             await rebuild(ctx, batch)
         await finish(ctx, plan.models, organization_id)

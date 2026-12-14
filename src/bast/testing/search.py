@@ -256,6 +256,33 @@ class DriverSuite:
         page = await self.search(None, "warehouse", facets=True)
         assert (self.ids(page), page.facets, page.next_cursor) == ([], {"status": {}}, None)
 
+    async def test_clear_removes_entries_through_an_id_only(self, search_app: "Bast") -> None:
+        """An external driver's `clear(model, organization, through_id=...)` removes every entry of the partition
+        whose record id is at most `through_id`, whether its record still exists or not (the entry of one deleted
+        behind Bast's back goes, from the hits and the facet counts), and leaves every entry past it (a record
+        saved since a reindex read its bounds). An in-database driver has no `clear`."""
+        from bast import context, system
+        from bast.search import runtime
+        from bast.search.drivers import Entry
+
+        driver = runtime().driver
+        if driver.kind != "external":
+            pytest.skip("an in-database driver keeps its entries with the records: it has no clear")
+        org = await self.organization()
+        gone = await self.note(org, "Fleet report", status="closed")
+        kept = await self.note(org, "Fleet report", status="draft")
+        async with context(actor=system("driver-suite"), org=org):
+            record = await _note().query().where(id=gone).first()
+            assert record is not None
+            await record.delete()
+        # The entry a raw SQL delete would have left behind: the record is gone, its entry is not.
+        await driver.index([Entry("SuiteNote", gone, org, ("Fleet report", None, None, None), {"status": "closed"})])
+        new = await self.note(org, "Fleet report", status="open")
+        assert (await self.search(org, "fleet", facets=True)).facets == {"status": {"closed": 1, "draft": 1, "open": 1}}
+        await driver.clear("SuiteNote", org, through_id=kept)
+        page = await self.search(org, "fleet", facets=True)
+        assert (self.ids(page), page.facets) == ([new], {"status": {"open": 1}})
+
     async def test_a_deleted_record_is_gone(self, search_app: "Bast") -> None:
         from bast import context, system
 

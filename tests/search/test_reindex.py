@@ -484,7 +484,7 @@ async def test_reindex_on_an_external_backend_removes_an_emptied_record(memory_j
 
 
 def orphan(org: int, record_id: int = 9_999) -> Any:
-    """An entry the memory index holds for a record that no longer exists (deleted by raw SQL)."""
+    """An entry the memory index holds for a record that does not exist."""
     from bast.search.drivers import Entry
 
     return Entry(model="Note", record_id=record_id, organization_id=org, texts=("late fee orphan", None, None, None))
@@ -495,41 +495,53 @@ async def candidates(org: int, q: str) -> list[int]:
     return sorted(candidate.record_id for candidate in await driver.query("Note", parse_terms(q), org, {}, 50, 0))
 
 
+async def delete_behind_bast(app: Bast, record_id: int) -> None:
+    """Delete a note by raw SQL: the memory index keeps its entry."""
+    import tests.apps.searchmemory as notes
+
+    async with app.database.engine.begin() as conn:
+        table = notes.Note.__table__
+        await conn.execute(delete(table).where(table.c.id == record_id))
+
+
 async def test_an_inline_reindex_on_an_external_backend_clears_what_it_holds(memory_jobs: Bast) -> None:
-    """R14: an external index has no list of what it holds, so the reindex empties each model's partition before
-    rebuilding it: an entry of a record deleted behind Bast's back goes away (a driver counting facets would count
-    it otherwise)."""
+    """R14: an external index has no list of what it holds, so the reindex empties each model's partition (through
+    the last id it rebuilds) before rebuilding it: the entry of a record deleted by raw SQL goes away."""
     import tests.apps.searchmemory as notes
 
     org = await make_org("acme")
     async with context(actor=SYSTEM, org=org):
-        note = notes.Note(title="late fee kept")
-        await note.save()
-    driver: Any = runtime().driver
-    await driver.index([orphan(org)])
-    assert await candidates(org, "late fee") == [note.id, 9_999]
+        gone, kept = notes.Note(title="late fee gone"), notes.Note(title="late fee kept")
+        await gone.save()
+        await kept.save()
+    await delete_behind_bast(memory_jobs, gone.id)
+    assert await candidates(org, "late fee") == [gone.id, kept.id]
     await reindex("Note")
-    assert await candidates(org, "late fee") == [note.id]
+    assert await candidates(org, "late fee") == [kept.id]
 
 
 async def test_a_reindex_job_clears_on_its_first_delivery_only(memory_jobs: Bast, monkeypatch: pytest.MonkeyPatch) -> None:
-    """R14 for the job: the first delivery (no committed checkpoint) clears the index; the retry, resuming after a
-    committed chunk, does not, or it would drop what that chunk rebuilt. An orphan is gone either way."""
+    """R14 for the job: the first delivery (no committed checkpoint) clears the index through the last id read at
+    dispatch; the retry, resuming after a committed chunk, does not, or it would drop what that chunk rebuilt. The
+    entry of a record deleted by raw SQL is gone either way."""
     import bast.search.reindex as reindexing
     import tests.apps.searchmemory as notes
 
     org = await make_org("acme")
+    made: list[int] = []
     async with context(actor=SYSTEM, org=org):
-        for n in range(3):
-            await notes.Note(title=f"late fee {n}").save()
+        for n in range(4):
+            note = notes.Note(title=f"late fee {n}")
+            await note.save()
+            made.append(note.id)
+    await delete_behind_bast(memory_jobs, made[0])
     driver: Any = runtime().driver
-    await driver.index([orphan(org)])
-    cleared: list[tuple[str, int | None]] = []
+    cleared: list[tuple[str, int | None, int | None]] = []
     clear = driver.clear
 
-    async def counting(model: str, organization_id: int | None) -> None:
-        cleared.append((model, organization_id))
-        await clear(model, organization_id)
+    async def counting(model: str, organization_id: int | None, *, through_id: int | None = None) -> None:
+        cleared.append((model, organization_id, through_id))
+        await clear(model, organization_id, through_id=through_id)
 
     calls = 0
     rebuild = reindexing.rebuild
@@ -547,16 +559,35 @@ async def test_a_reindex_job_clears_on_its_first_delivery_only(memory_jobs: Bast
     monkeypatch.setattr(ReindexSearch, "backoff", 0.0)
     await reindexing.queue_reindex("Note", None)
     assert await run_pending(queues=("search",)) == 2
-    assert cleared == [("Note", org)]
-    assert len(await candidates(org, "late fee")) == 3
-    assert 9_999 not in await candidates(org, "late fee")
+    assert cleared == [("Note", org, made[-1])]
+    assert await candidates(org, "late fee") == made[1:]
 
 
-async def test_a_reindex_job_with_no_records_still_clears(memory_jobs: Bast) -> None:
-    """Every record gone behind Bast's back: no ids to rebuild, and the index is still emptied."""
+async def test_a_record_created_after_the_dispatch_survives_the_clear(memory_jobs: Bast) -> None:
+    """N1: a record saved after the reindex was queued (indexed by its own save) has an id past the dispatch's
+    bound, so the first chunk's clear leaves it, and it is still found afterwards."""
+    import tests.apps.searchmemory as notes
+
+    org = await make_org("acme")
+    async with context(actor=SYSTEM, org=org):
+        old = notes.Note(title="late fee old")
+        await old.save()
+    await queue_reindex("Note", None)
+    async with context(actor=SYSTEM, org=org):  # while the job waits in the queue
+        new = notes.Note(title="late fee new")
+        await new.save()
+    assert await run_pending(queues=("search",)) == 1
+    assert await candidates(org, "late fee") == [old.id, new.id]
+    assert await memory_titles(org, "late fee") == ["late fee new", "late fee old"]
+
+
+async def test_a_reindex_of_a_model_with_no_record_left_clears_nothing(memory_jobs: Bast) -> None:
+    """With no record at dispatch there is no bound: an entry left there cannot be told from one a record saved
+    meanwhile wrote, so nothing is cleared (it is never a hit: every hit is re-loaded)."""
     org = await make_org("acme")
     driver: Any = runtime().driver
     await driver.index([orphan(org)])
     await queue_reindex("Note", None)
     assert await run_pending(queues=("search",)) == 1
-    assert await candidates(org, "late fee") == []
+    assert await candidates(org, "late fee") == [9_999]
+    assert await memory_titles(org, "late fee") == []

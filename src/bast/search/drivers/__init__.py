@@ -146,8 +146,11 @@ class ExternalDriver(Protocol):
         Only called for a model with no policy scope."""
         ...
 
-    async def clear(self, model: str, organization_id: int | None) -> None:
-        """Remove every entry of `model` in `organization_id` (None: the global model's)."""
+    async def clear(self, model: str, organization_id: int | None, *, through_id: int | None = None) -> None:
+        """Remove every entry of `model` in `organization_id` (None: the global model's) whose record id is at most
+        `through_id` (None: every entry), whether that record still exists or not: by the id range, never by a list
+        of live records, so the entry of a record deleted behind Bast's back goes too. An entry past `through_id`
+        (a record saved since the reindex read its bounds) stays."""
         ...
 
 

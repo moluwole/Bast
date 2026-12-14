@@ -80,8 +80,10 @@ class MemoryDriver:
         for key in keys:
             self._discard(key)
 
-    async def clear(self, model: str, organization_id: int | None) -> None:
-        for key in self._entries.pop((model, organization_id), {}):
+    async def clear(self, model: str, organization_id: int | None, *, through_id: int | None = None) -> None:
+        partition = self._entries.get((model, organization_id), {})
+        for key in [key for key in partition if through_id is None or key.record_id <= through_id]:
+            del partition[key]
             del self._organization[key]
 
     def _matched(

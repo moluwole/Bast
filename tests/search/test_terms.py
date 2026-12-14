@@ -13,7 +13,8 @@ from bast.errors import ConfigurationError, InvalidInput
 from bast.search.sql import MSSQL_CONDITION_CHARS, SearchMatch, language_settings, match_and_rank
 from bast.search.tables import entries
 from bast.search.terms import Terms, parse_terms
-from tests.support.search_db import insert_entry, wait_for_population
+from bast.testing.database import wait_for_full_text
+from tests.support.search_db import insert_entry
 
 COMPILERS: dict[str, Dialect] = {
     "postgresql": postgresql.dialect(),
@@ -158,7 +159,7 @@ async def search(engine: AsyncEngine, q: str) -> list[int]:
     """The ids of the entries matching `q`, best first."""
     async with engine.connect() as conn:
         dialect = dialect_name(conn)
-        await wait_for_population(conn)
+        await wait_for_full_text(conn)
         match: SearchMatch = match_and_rank(dialect, parse_terms(q), language_settings("english", dialect))
         statement = (
             select(entries.c.id)

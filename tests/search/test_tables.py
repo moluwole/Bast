@@ -19,7 +19,8 @@ from bast.search import state as search_state
 from bast.search.config import LANGUAGES
 from bast.search.sql import check_full_text, ddl, language_settings
 from bast.search.tables import entries, state
-from tests.support.search_db import insert_entry, wait_for_population
+from bast.testing.database import wait_for_full_text
+from tests.support.search_db import insert_entry
 
 DIALECTS = ("postgresql", "mysql", "mariadb", "mssql", "sqlite")
 
@@ -36,7 +37,7 @@ MATCH_QUERIES = {
 async def matches(engine: AsyncEngine, word: str) -> list[int]:
     async with engine.connect() as conn:
         dialect = dialect_name(conn)
-        await wait_for_population(conn)
+        await wait_for_full_text(conn)
         rows = await conn.execute(text(MATCH_QUERIES[dialect]), {"q": word})
         return [row[0] for row in rows]
 

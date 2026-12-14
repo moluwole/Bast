@@ -32,6 +32,10 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Changed
 
+- `search` is now a reserved field name on every model, whether the `search` feature is on or not: `Model.search`
+  is the search method, so a model with a field called `search` fails at class definition ("'search' is reserved
+  by Bast"). Rename the field (and its column, with a migration).
+
 - A GraphQL relation load the database refuses as busy (a lock wait that timed out, or a statement stopped at
   its bound) is answered `busy` for each of its rows, retryable, as the same refusal is for an action: the
   door now asks the session provider (`translate_error`), as the pipeline does. A lock wait on a query's

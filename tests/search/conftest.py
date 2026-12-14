@@ -14,9 +14,9 @@ from bast.database import Database
 from bast.database import engine as bast_db
 from bast.database.dialect import dialect_name
 from bast.search.tables import create_search_tables, drop_search_tables
+from bast.testing.database import full_text_installed
 from bast.models import registry
 from tests.conftest import ALL_FEATURES
-from tests.support.search_db import full_text_installed
 
 SECRET = SecretStr("search-tests-secret-key-at-least-32-bytes")
 
@@ -26,8 +26,10 @@ async def engine(database: Database) -> AsyncIterator[AsyncEngine]:
     """The test database with the search tables (English), dropped afterwards."""
     engine = database.engine
     async with engine.connect() as conn:
-        if dialect_name(conn) == "mssql" and not await full_text_installed(conn):
-            pytest.skip("SQL Server's Full-Text Search component is not installed here")
+        mssql = dialect_name(conn) == "mssql"
+    if mssql and not await full_text_installed(engine):
+        pytest.skip("SQL Server's Full-Text Search component is not installed here")
+    async with engine.connect() as conn:
         await create_search_tables(conn, "english")
         await conn.commit()
     try:
@@ -51,10 +53,11 @@ async def searchshop(tmp_path: Path, fresh_process: None) -> AsyncIterator[Bast]
     app = Bast(modules=[SEARCHSHOP], features=(*ALL_FEATURES, "search"), settings=settings)
     engine = app.database.engine
     async with engine.connect() as conn:
-        if dialect_name(conn) == "mssql" and not await full_text_installed(conn):
-            await engine.dispose()
-            bast_db.reset()
-            pytest.skip("SQL Server's Full-Text Search component is not installed here")
+        mssql = dialect_name(conn) == "mssql"
+    if mssql and not await full_text_installed(engine):
+        await engine.dispose()
+        bast_db.reset()
+        pytest.skip("SQL Server's Full-Text Search component is not installed here")
     try:
         async with engine.connect() as conn:
             await conn.run_sync(registry.metadata.create_all)

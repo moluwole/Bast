@@ -374,8 +374,8 @@ safe, and a tiny call is never free), and `None` for a model without a price. **
 when the model sets `cache_read` or `cache_write`**: a model with no cache price adds nothing for them, which
 is why a limit needs those prices on a model whose driver reports cache tokens.
 
-**Money is a `Decimal` everywhere in the API, and stored as integer millionths** in the tables (an integer
-sum is exact, where a database's `Decimal` column here keeps two places).
+**Money is a `Decimal` everywhere in the API, and stored as integer millionths** in the tables (integer
+arithmetic is exact, where a database's `Decimal` column here keeps two places).
 
 ### The limit
 
@@ -383,7 +383,7 @@ Set `AI_USAGE_LIMIT` to the most an organization may spend in a calendar month, 
 or `0` means no limit. The month is the **UTC calendar month** (`"2026-12"`) of the moment a record is
 written.
 
-Before each call Bast adds up the month's cost for the organization. At or over the limit the call raises
+Before each call Bast reads the organization's running total for the month. At or over the limit the call raises
 `AiLimitReached` and nothing is sent. A call already running finishes, and nothing is reserved at the check,
 so **the limit is a soft cap, and the overshoot grows with concurrency.** Every call that starts while the
 total is under the limit passes its check, so N calls in flight at once can take the organization over its
@@ -415,7 +415,7 @@ The store follows the features that are on:
 
 | Features | Store | Limit |
 |---|---|---|
-| `database` | rows in the `bast_ai_usage` table; the month's total is their sum, read from an index on (organization, month, cost) alone | `AI_USAGE_LIMIT`, per organization through `bast_ai_limits` |
+| `database` | rows in the `bast_ai_usage` table (the history), and a running total per organization and month in `bast_ai_totals` | `AI_USAGE_LIMIT`, per organization through `bast_ai_limits` |
 | no `database`, `jobs` on Redis (Redis 7 or later) | each record logged; a running total per organization and month in Redis | `AI_USAGE_LIMIT` for each; no per-organization override |
 | neither | each record logged as one `INFO` line on the `bast.ai.usage_store` logger, with the record's fields as structured fields | none: **startup refuses `AI_USAGE_LIMIT`**, since nothing could enforce it across processes |
 
@@ -423,33 +423,66 @@ Records are written in a transaction of their own, so the usage of an action tha
 counts, with one exception: **on SQLite, the usage of an action that wrote before it rolled back is lost with
 it**, because a second connection cannot write while the action holds SQLite's write lock. The other databases keep it.
 
+**With the database store, the month's spending is a running total**, one `bast_ai_totals` row per
+organization and month (the calls made with no organization are organization `0`, which no id is). Each
+priced record adds its cost to it **in the record's own transaction**, so the row and its cost land together
+or not at all, and a retried record (below) carries both. The limit check and `ai.usage()` read that one
+row by its key, so their cost does not grow with the month's calls: summing the rows instead took 27 ms at
+1,000,000 rows for one organization's month on a laptop, where a key lookup stays under 1 ms at any size. The usage rows stay
+the history, for your own reports and billing disputes.
+
+- **Concurrent records lose no cost.** Bast's model layer has no atomic increment, so a record replaces
+  the total's row: it deletes the row it read and inserts the new total under the same unique key. Two
+  records for one organization and month that read the same total conflict on that key: one lands, and the
+  other's transaction is rolled back and tried again with the new total (up to 50 times; past that it waits
+  in the retry queue like any record that failed). Records finishing at once for one organization therefore
+  take turns on its total; records of different organizations do not wait on each other.
+- **What a record costs.** A priced record adds three statements to its own transaction: the total's read,
+  its delete and its insert. A record that lost a conflict pays its transaction again. The caller waits for
+  none of it longer than the record's 2 seconds (see
+  [If the usage store is down](#if-the-usage-store-is-down)).
+- **A record has an id of its own (`record_id`)**, made before its first write. A retry skips the records
+  already written, so a write whose commit landed though Bast saw it fail (a timeout just after the commit)
+  counts once.
+- **The totals follow the records, not the other way round.** Deleting usage rows does not lower a total:
+  see [Keeping and deleting usage rows](#keeping-and-deleting-usage-rows) for how to repair it.
 - **The Redis store needs Redis 7.** It sets each total's expiry with `EXPIRE ... NX`, which Redis 6 rejects:
   every record would then fail as an outage, and the totals stay at 0. Jobs on Redis need Redis 7 already.
-- **The database store's sum reads the index alone once Postgres has vacuumed the table**, which autovacuum
-  normally does within minutes of heavy writing. Until then (a table just bulk-loaded, say) Postgres may scan
-  the table instead. Either way the sum's cost grows with the organization's rows for the month: about 5 ms
-  at 100,000 rows and 27 ms at 1,000,000 on a laptop, small against a model call.
+- **`bast_ai_usage` keeps an index on (month, organization)**, for the history's reads: a month's rows when
+  you delete or reconcile it, and one organization's rows within it. The total needs no index of its own on
+  the usage rows any more.
 
-`bast_ai_usage` and `bast_ai_limits` have no REST, GraphQL or MCP endpoints, and you do not write to them:
-read totals through `ai.usage()`.
+`bast_ai_usage`, `bast_ai_totals` and `bast_ai_limits` have no REST, GraphQL or MCP endpoints, and you do not
+write to them: read totals through `ai.usage()`. Bast ships no migration for them: your app's
+`migration:create` writes their tables, as for every built-in table.
 
 ### Keeping and deleting usage rows
 
 **How long usage rows are kept is your app's job.** Each row names who called (`actor_type`, `actor_id`), for
 which organization, from which action, and when: per-user activity, which privacy law (the GDPR, among others)
 treats as personal data, even though a row holds no content. Bast never ages rows out. Decide how long you
-need them (for billing disputes, say) and delete the rest. Deleting a past month's rows changes only that
-month's total, which no limit reads any more.
+need them (for billing disputes, say) and delete the rest.
 
-**`organization_id` is a plain number, not a foreign key**, in both tables: deleting an organization or a
-user leaves its usage rows and its `bast_ai_limits` row behind. Delete them with it. (On SQLite a deleted
+**Deleting usage rows does not change any total.** The month's spending is the running total in
+`bast_ai_totals`, not a sum of the rows, so a month keeps its total after its rows are gone: what
+`ai.usage(month)` reports, and, for the current month, what the limit counts. That is usually what you want
+for a past month. To bring a month's totals back in line with the rows that are left, run
+`bast.ai.usage_store.reconcile_totals(month)`: it recomputes every organization's total for that month from
+its rows (a total with no rows left becomes 0) and returns how many it changed. It is safe while calls are
+running: a record that lands meanwhile conflicts with the repair, and one of the two tries again. To drop
+past months' totals along with their rows, delete their `AiTotal` rows too, as `delete_usage_before` below
+does. The same repair applies if totals are ever lost or edited by hand.
+
+**`organization_id` is a plain number, not a foreign key**, in all three tables: deleting an organization or
+a user leaves its usage rows, its totals and its `bast_ai_limits` row behind. Delete them with it. (On SQLite a deleted
 organization's id can be used again, and its old limit row would then apply to the new organization.)
 
 The models have no bulk delete, so delete a batch at a time, each batch in a context of its own. Run these
 from a script or a scheduled [job](jobs.md), as a system actor:
 
 ```python
-from bast.ai.models import AiLimit, AiUsage
+from bast.ai.models import AiLimit, AiTotal, AiUsage
+from bast.ai.usage_store import current_month, reconcile_totals
 from bast.models import Model
 
 RETENTION = bast.system("ai-retention")
@@ -470,7 +503,8 @@ async def delete_in_batches(model: type[Model], **filters: object) -> int:
 
 
 async def delete_usage_before(month: str) -> int:
-    """The usage rows of every month before `month` ("YYYY-MM")."""
+    """The usage rows and totals of every month before `month` ("YYYY-MM")."""
+    await delete_in_batches(AiTotal, month__lt=month)
     return await delete_in_batches(AiUsage, month__lt=month)
 
 
@@ -480,8 +514,9 @@ async def delete_usage_of(actor_type: str, actor_id: str) -> int:
 
 
 async def forget_organization(organization_id: int) -> int:
-    """A removed organization's limit row and usage rows."""
+    """A removed organization's limit row, totals and usage rows."""
     await delete_in_batches(AiLimit, organization_id=organization_id)
+    await delete_in_batches(AiTotal, organization_id=organization_id)
     return await delete_in_batches(AiUsage, organization_id=organization_id)
 
 
@@ -489,8 +524,11 @@ async def retention() -> None:
     assert await delete_usage_before("2000-01") == 0  # no row is that old
     assert await forget_organization(42) == 0  # no organization 42 here
     assert await delete_usage_of("system", "docs") > 0  # the calls this page made so far
+    # the totals back in line with the rows left (the fake's calls on this page cost nothing: none moves)
+    assert await reconcile_totals(current_month()) == 0
     async with bast.context(actor=RETENTION, org=None):
         assert await AiUsage.where(actor_id="docs").count() == 0
+        assert await AiTotal.where(month=current_month(), total_micros__gt=0).count() == 0
 
 
 asyncio.run(retention())
@@ -515,8 +553,9 @@ To keep rows for billing but not the person behind them, you can instead load a 
   most 1,000 rows, and a background task writes it with backoff once the database answers again. When the
   queue is full, the oldest row is dropped. The warning (at most one a minute) says how many rows were queued
   and how many dropped since the last one. At shutdown, Bast makes one last attempt at the queue (5 seconds at
-  most) and logs how many rows it could not write. A write that timed out just after it committed can be
-  written twice, so the total errs high, never low. The bounds are `RECORD_TIMEOUT`, `RETRY_QUEUE_SIZE` and
+  most) and logs how many rows it could not write. The row and its cost on the month's total are retried
+  together, and a write that timed out just after it committed is not counted twice: the retry finds its
+  `record_id` and skips it. The bounds are `RECORD_TIMEOUT`, `RETRY_QUEUE_SIZE` and
   `SHUTDOWN_DRAIN_TIMEOUT` in `bast.ai.usage_store`.
 - **With the Redis store, a record that cannot be written is skipped:** the answer is kept, and the warning
   says how many records were skipped since the last one. That cost is missing from the month's total.

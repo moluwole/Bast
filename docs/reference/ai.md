@@ -51,12 +51,19 @@ Which one is used follows the features that are on ([Where usage is kept](../fea
 
 Constants, in `bast.ai.usage_store`: `MICROS` = `6` (money is kept as integer millionths: `to_micros` and
 `from_micros` convert), `REDIS_PREFIX` = `"bast:ai:total:"`, `REDIS_TTL` = 40 days, `OUTAGE_RETRY_AFTER` = `1`
-second, and `OUTAGE_LOG_EVERY` = `60` seconds between two outage warnings.
+second, `OUTAGE_LOG_EVERY` = `60` seconds between two outage warnings, `NO_ORGANIZATION` = `0` (the
+`bast_ai_totals` key of the calls made with no organization) and `TOTAL_ATTEMPTS` = `50` (the transactions one
+usage write may try when its increment of the month's total conflicts with another's).
+
+::: bast.ai.usage_store.reconcile_totals
 
 ## The tables and the action
 
-With `database` on, `bast_ai_usage` (`AiUsage`) holds one row per attempt and `bast_ai_limits` (`AiLimit`) one
-limit per organization, in integer millionths. Neither is served on any door.
+With `database` on, `bast_ai_usage` (`AiUsage`) holds one row per attempt (the history), `bast_ai_totals`
+(`AiTotal`) one running total per organization and month, and `bast_ai_limits` (`AiLimit`) one limit per
+organization, all in integer millionths. None is served on any door.
+
+::: bast.ai.models.AiTotal
 
 ::: bast.ai.actions.SetAiLimit
 

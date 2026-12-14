@@ -463,7 +463,9 @@ the history, for your own reports and billing disputes.
   transaction stays usable (Postgres would otherwise refuse every later statement), and an action that falls
   back on `AiUnavailable` can still query and commit. Should the deadline cut the check off in the middle of
   a statement, the database driver can still leave the action's transaction unusable: let `AiUnavailable`
-  end such an action rather than carry on.
+  end such an action rather than carry on. Model calls gathered in one action (`asyncio.gather`) take turns on
+  the action's session for their checks (and, on SQLite, for their records), as a session runs one statement
+  at a time; each waits for the others' few milliseconds, never for their model calls.
 - **The check counts what it cannot read yet.** On MySQL and MariaDB the action's transaction reads one
   snapshot, taken at its first query, which shows none of the usage recorded since, the action's own calls
   included. So the context keeps the total its own calls committed for as long as it lives (whatever the
@@ -839,6 +841,7 @@ cannot pass by skipping.
 | `the fake driver has no scripted reply left (request #n)` | a test made a call it did not script | script it with `fake.script(...)`, or find the unexpected call |
 | `AiUnavailable` with no provider outage | the usage store is down: the database store fails its check closed always, the Redis store only when `AI_USAGE_LIMIT` is set | check the database or Redis; see the warning in the log |
 | `AI model 'x' has no price, and this organization has a usage limit: give it a price` | an organization's own limit (a `bast_ai_limits` row) is positive, and the call's model has no price, so its calls would count nothing | add `price` to the model, or set that organization's limit to `0` |
+| `internal_error` (500) from a call, and an ERROR line `AI usage limit check failed (...), not an outage` | the check failed for a reason that is not the database being down (a bug in Bast or the app's use of the session): the line names the error's type | report it with the type and the traceback of a debug run |
 | `internal_error` (500) from a call, and an ERROR line `the driver failed (KeyError)` | a bug in the driver: the line has its type and traceback frames, not its message | fix the driver, or report it to its package |
 
 ## Related

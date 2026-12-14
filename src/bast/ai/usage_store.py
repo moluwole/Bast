@@ -21,14 +21,15 @@ import uuid
 import warnings
 import weakref
 from collections import deque
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_CEILING, Decimal
 from typing import Any, Final, Literal, Protocol
 
 from bast._context import Actor, Context, current_context, open_context, system
-from bast.errors import AiLimitReached, AiUnavailable, ConfigurationError, InvalidInput, MissingContextError
+from bast.errors import AiLimitReached, AiUnavailable, BastError, ConfigurationError, InvalidInput, MissingContextError
 
 logger = logging.getLogger(__name__)
 
@@ -322,16 +323,41 @@ def _holding_context() -> Context | None:
     return ctx if ctx.has_session and ctx.session.in_transaction() else None
 
 
-def _check_reading() -> Any:
+def _session_turn(ctx: Context) -> asyncio.Lock:
+    """The lock that `ctx`'s model calls take turns on its session with (R48): a session runs one operation at a
+    time, and SQLAlchemy refuses a second savepoint opened while one is being set up, so calls gathered in one
+    context (`asyncio.gather`) would otherwise fail each other's checks."""
+    if ctx.ai_session_lock is None:
+        ctx.ai_session_lock = asyncio.Lock()
+    return ctx.ai_session_lock
+
+
+@asynccontextmanager
+async def _check_reading() -> AsyncIterator[None]:
     """Where a limit check reads (R36): in the current context's own transaction when it already holds a
     connection, so a check never waits on the pool for a second one while the caller holds the first (a pool of
     N, with N such callers, would otherwise deadlock until its timeout); else in a short context of its own, so
     a caller that has not queried still holds no connection across the model call. Read in the caller's
     transaction, the check sees the committed usage and the caller's own; it reads there inside a savepoint
     (the session's `begin_nested`), so a statement of the check that fails is rolled back to it and does not
-    leave the caller's transaction aborted (as Postgres would)."""
+    leave the caller's transaction aborted (as Postgres would), and on the context's turn (`_session_turn`)."""
     holder = _holding_context()
-    return _reading() if holder is None else holder.session.begin_nested()
+    if holder is None:
+        async with _reading():
+            yield
+        return
+    async with _session_turn(holder), holder.session.begin_nested():
+        yield
+
+
+def _outage(exc: BaseException) -> bool:
+    """Whether `exc` says the database could not be used: a connection or timeout error (`OSError`), a driver's
+    error (which SQLAlchemy wraps in its `DBAPIError`, matched by name: `bast.ai` imports no SQLAlchemy), or an
+    increment that kept conflicting. Anything else (a misused session, a warning raised as an error) is a fault,
+    which is not logged as the store being down."""
+    if isinstance(exc, (OSError, InvalidInput, _Conflict)):
+        return True
+    return any(cls.__name__ == "DBAPIError" and cls.__module__ == "sqlalchemy.exc" for cls in type(exc).__mro__)
 
 
 def _current_or_none() -> Context | None:
@@ -434,7 +460,7 @@ class DatabaseUsage:
                 # other writer can increment the total meanwhile, so it cannot conflict. In a savepoint, so a
                 # total that fails takes its row back with it (and the retry writes both). Not remembered: not
                 # committed until the context is, and it can still roll back with it.
-                async with writer.session.begin_nested():
+                async with _session_turn(writer), writer.session.begin_nested():
                     await _save_records([fields], landed_check=False)
                 return
             written = await asyncio.wait_for(self._write([fields]), RECORD_TIMEOUT)
@@ -473,7 +499,10 @@ class DatabaseUsage:
             self._dropped += 1
             dropped = 1
         self._pending.append(queued)
-        self._outages.queued("a record", exc, queued=1, dropped=dropped)
+        if _outage(exc):
+            self._outages.queued("a record", exc, queued=1, dropped=dropped)
+        else:
+            logger.error("AI usage record failed (%s), not an outage: it is queued for retry", type(exc).__name__)
         if self._draining:
             return  # `close` is writing the queue, this record too
         loop = asyncio.get_running_loop()
@@ -492,7 +521,10 @@ class DatabaseUsage:
                     self._write([queued.fields for queued in batch], retrying=True), RECORD_TIMEOUT
                 )
             except Exception as exc:
-                self._outages.queued("a retry", exc)
+                if _outage(exc):
+                    self._outages.queued("a retry", exc)
+                else:
+                    logger.error("AI usage retry failed (%s), not an outage: it is tried again", type(exc).__name__)
                 wait = min(wait * 2, RETRY_MAX_WAIT)
                 continue
             done = {id(queued) for queued in batch}  # by identity: a full queue may have dropped some meanwhile
@@ -559,6 +591,9 @@ class DatabaseUsage:
         except ConfigurationError:
             raise
         except Exception as exc:
+            if not _outage(exc):  # a fault (R48): an internal error, named by its type only
+                logger.error("AI usage limit check failed (%s), not an outage: the call is refused", type(exc).__name__)
+                raise BastError() from None
             self._outages.refused(exc)
             raise AiUnavailable(retry_after=OUTAGE_RETRY_AFTER) from None
         if limit_reached(total, limit):

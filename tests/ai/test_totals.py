@@ -722,3 +722,72 @@ async def test_on_sqlite_a_total_on_the_actions_session_is_not_remembered(fake: 
     fake.script(reply())
     await run_action(spec_for(_write_then_ask()), {"fail": False}, actor=bast.system("t"), organization_id=org, via="internal")
     assert store._remembered(org, current_month()) is None  # pyright: ignore[reportPrivateUsage]
+
+
+# --- calls gathered in one action share its session (R48, Cody H1) -------------------------------------------
+
+
+def _gather_in_one_action(write_first: bool) -> Any:
+    from bast.actions import Action
+    from bast.organizations import Organization
+
+    class GatherCalls(Action):
+        """Queries (or writes), then asks the model three times at once."""
+
+        policy = "public"
+
+        async def handle(self, ctx: bast.Context) -> list[str]:
+            from bast import ai
+
+            if write_first:
+                await Organization(name="Gathered", slug="gathered").save()  # SQLite: the records go on this session
+            else:
+                await Organization.query().count()  # the checks read on this session (R36)
+            answers = await asyncio.gather(*(ai.generate("hi") for _ in range(3)), return_exceptions=True)
+            return [answer if isinstance(answer, str) else type(answer).__name__ for answer in answers]
+
+    return GatherCalls
+
+
+@pytest.mark.parametrize("write_first", [False, True], ids=["queried", "wrote"])
+@pytest.mark.parametrize("limit", [None, Decimal(1)], ids=["no-limit", "limit"])
+async def test_calls_gathered_in_an_action_that_holds_its_connection_all_answer(
+    fake: FakeDriver, store: DatabaseUsage, write_first: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Cody H1: the checks (and on SQLite the records) of calls gathered in one action use the action's one
+    session; they take turns on it (a lock kept on the context), so none is refused, and nothing is logged as an
+    outage of the usage store."""
+    org = await new_organization("Acme")
+    fake.script(reply("a"), reply("b"), reply("c"))
+    answers = await run_action(
+        spec_for(_gather_in_one_action(write_first)), {}, actor=bast.system("t"), organization_id=org, via="internal"
+    )
+    await asyncio.wait_for(store.drained(), timeout=10)
+    assert sorted(answers) == ["a", "b", "c"]
+    assert [r.getMessage() for r in caplog.records if r.name == "bast.ai.usage_store" and r.levelno >= 30] == []
+    assert len(await usage_rows()) == 3
+    assert await _totals() == [(org, current_month(), 72)]
+
+
+@pytest.mark.parametrize("limit", [Decimal(1)])
+async def test_a_check_error_that_is_not_an_outage_is_not_logged_as_one(
+    fake: FakeDriver, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A misuse of the session (SQLAlchemy's `InvalidRequestError`, say) is Bast's fault, not the database's: the
+    call is refused with an internal error, logged at error level by its type, never as the store being down."""
+    from bast.errors import AiUnavailable, BastError
+
+    async def misused(self: DatabaseUsage, organization_id: int | None) -> None:
+        raise sa.exc.InvalidRequestError("concurrent operations are not permitted")
+
+    monkeypatch.setattr(DatabaseUsage, "_limit_for", misused)
+    fake.script(reply())
+    with pytest.raises(BastError) as raised:
+        async with in_org(None):
+            from bast import ai
+
+            await ai.generate("hi")
+    assert not isinstance(raised.value, AiUnavailable)
+    logged = [(r.levelname, r.getMessage()) for r in caplog.records if r.name == "bast.ai.usage_store"]
+    assert logged == [("ERROR", "AI usage limit check failed (InvalidRequestError), not an outage: the call is refused")]
+    assert fake.requests == []

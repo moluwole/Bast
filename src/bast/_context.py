@@ -106,6 +106,10 @@ class Context:
     kept by `bast.ai.usage_store` for the context's lifetime, so a limit check read in the context's own
     snapshot (MySQL, MariaDB) still sees them (R43). None until its first call: a plain default, so a context
     that never calls a model pays nothing for it."""
+    ai_session_lock: "asyncio.Lock | None" = field(default=None, repr=False)
+    """Held by `bast.ai.usage_store` while it uses this context's own session (a limit check read in its
+    transaction, a SQLite usage record): model calls gathered in one context take turns on it, as a session
+    allows one operation at a time (R48). None until first needed, as `ai_totals`."""
     # Framework-internal state, set by the jobs runtime's chunked loop (see `bast.jobs.chunks`).
     chunks_committed: int | None = field(default=None, repr=False)
     """Committed chunks of the running job's `chunks` loop; None if it never started one."""

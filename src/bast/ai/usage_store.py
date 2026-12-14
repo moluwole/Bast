@@ -18,6 +18,7 @@ import itertools
 import logging
 import time
 import uuid
+import warnings
 from collections import deque
 from collections.abc import Callable
 from contextlib import nullcontext
@@ -360,6 +361,7 @@ class DatabaseUsage:
     `chunks` loop commits each chunk on the job's session, so after a chunk commits its rows go there too."""
 
     def __init__(self, *, limit: Decimal | None, single_writer: bool = False) -> None:
+        _quiet_stale_deletes()
         self._default = limit
         self._single_writer = single_writer
         self._outages = _Outages("database")
@@ -509,23 +511,35 @@ def _writing() -> Any:
     )
 
 
+def _quiet_stale_deletes() -> None:
+    """An increment whose total another replaced since it read it deletes nothing, and then conflicts on its
+    insert, which is what tells it to try again (`_set_total`). The model layer warns about a delete that found
+    no row: expected here, so that one message, for this table only, is not shown. Installed when a store is
+    made (an app's start), not at import, so a test framework's per-test warning filters keep it too."""
+    warnings.filterwarnings(
+        "ignore", message=r"DELETE statement on table 'bast_ai_totals' expected to delete 1 row\(s\); 0 were matched"
+    )
+
+
 async def _current_total(key: int, month: str) -> Any:
-    """The month's `AiTotal` row of `key` (its newest version), or None: a lookup on the table's unique key."""
+    """The month's `AiTotal` row of `key`, or None: a lookup on the table's unique key."""
     from bast.ai.models import AiTotal
 
-    return await AiTotal.where(organization_id=key, month=month).order_by("-version").first()
+    return await AiTotal.where(organization_id=key, month=month).first()
 
 
 async def _set_total(key: int, month: str, current: Any, total_micros: int) -> None:
-    """Replace `current` (the row read, or None) with the next version holding `total_micros`: the new row first,
-    so an increment that read the same version conflicts on the unique key (`InvalidInput`) and nothing is
-    lost; then the row read goes, leaving one row per organization and month."""
+    """Replace `current` (the row read, or None) with one holding `total_micros`, under the same unique key.
+
+    The delete first frees the key in this transaction. If another increment replaced `current` since it was
+    read, the delete finds nothing, and the insert conflicts with the other's row (`InvalidInput`, after waiting
+    for it to commit where it has not yet): the caller rolls back and tries again with the new total. A month
+    with a row has one in every committed state, so however stale the read, the insert cannot slip in."""
     from bast.ai.models import AiTotal
 
-    version = 1 if current is None else current.version + 1
-    await AiTotal(organization_id=key, month=month, version=version, total_micros=total_micros).save()
     if current is not None:
         await current.delete()
+    await AiTotal(organization_id=key, month=month, total_micros=total_micros).save()
 
 
 async def _save_records(batch: list[dict[str, Any]], *, landed_check: bool) -> None:
@@ -555,12 +569,14 @@ async def reconcile_totals(month: str) -> int:
     many totals it changed: the repair after usage rows were deleted (retention) or the totals were lost.
 
     Framework-internal, run from a script or a job with the `database` feature on. Each organization is redone
-    in a transaction of its own: its total is read first, then its rows summed, then the next version written,
-    so a record that lands meanwhile conflicts with the repair (one of the two tries again) and is not lost.
+    in a transaction of its own: its total is read first, then its rows summed, then the total replaced as an
+    increment replaces it, so a record that lands meanwhile conflicts with the repair (one of the two tries
+    again) and is not lost.
     A total with no rows behind it becomes 0."""
     from bast.ai.models import AiTotal, AiUsage
     from bast.models.aggregate import Sum
 
+    _quiet_stale_deletes()
     async with _reading():
         keys = {total_key(row["organization_id"]) for row in await AiUsage.where(month=month).aggregate(
             organization_id="organization_id", total=Sum("cost_micros")

@@ -71,22 +71,22 @@ class AiTotal(Model):
     """An organization's running total for one month, in millionths: what the limit check and `ai.usage()` read.
 
     Added to in the transaction that writes each priced usage record (`bast.ai.usage_store.DatabaseUsage`), so
-    a record and its cost land together or not at all. One row per organization and month: an increment
-    writes the next `version` of the row and deletes the one it read, in that order, and the unique key over
-    (organization, month, version) makes two increments that read the same row conflict, so one retries
-    rather than losing the other's cost (optimistic concurrency, through the public model API). The usage rows
-    are the history: `bast.ai.usage_store.reconcile_totals` recomputes a month's totals from them."""
+    a record and its cost land together or not at all. One row per organization and month, kept by a unique
+    key over both. Bast's model layer has no atomic `UPDATE ... SET total = total + n`, so an increment
+    replaces the row instead: it deletes the row it read, then inserts the new total under the same key. Once
+    a month has a row, every committed state has one, so an increment that read a row another has replaced
+    since conflicts on the key at its insert (its delete found nothing), and its transaction is tried again
+    with the new total: no cost is lost, through the public model API alone (optimistic concurrency). The usage
+    rows are the history: `bast.ai.usage_store.reconcile_totals` recomputes a month's totals from them."""
 
     organization_id: int
     """The organization's id; `NO_ORGANIZATION` (0, which no id is) for the calls made with no organization: a
     NULL would not be one key on every database."""
     month: str = field(max_length=7)
     """The UTC calendar month, `"YYYY-MM"`."""
-    version: int
-    """1 for the month's first record, one more for each increment after it."""
     total_micros: int
 
-    _bast_unique_together: ClassVar[tuple[tuple[str, ...], ...]] = (("organization_id", "month", "version"),)
+    _bast_unique_together: ClassVar[tuple[tuple[str, ...], ...]] = (("organization_id", "month"),)
 
     class Meta:
         table = "bast_ai_totals"

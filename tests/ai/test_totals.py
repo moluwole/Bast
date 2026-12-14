@@ -89,7 +89,7 @@ def test_the_totals_table_is_keyed_by_organization_and_month(app: Bast) -> None:
         for constraint in table.constraints
         if isinstance(constraint, sa.UniqueConstraint)
     }
-    assert ("organization_id", "month", "version") in uniques
+    assert ("organization_id", "month") in uniques
     info = AiTotal.__bast__
     assert info.global_model and info.requires == ("ai", "database")
     assert not info.expose and not info.tools
@@ -230,7 +230,7 @@ async def test_the_total_is_read_from_the_totals_row_not_summed(store: DatabaseU
 
     org = await new_organization("Acme")
     async with bast.context(actor=READER, org=None, label="test.seed"):
-        await AiTotal(organization_id=org, month="2027-05", version=1, total_micros=1_500_000).save()
+        await AiTotal(organization_id=org, month="2027-05", total_micros=1_500_000).save()
         await AiUsage(
             organization_id=org, month="2027-05", record_id="f" * 32, actor_type="system", actor_id="x", action="a",
             via="internal", purpose="generate", named_model="default", provider="main", provider_model="m-1",
@@ -299,6 +299,34 @@ async def test_on_sqlite_the_total_goes_on_the_actions_session_and_rolls_back_wi
     assert len(await usage_rows()) == 1
 
 
+async def test_an_increment_that_read_a_total_since_replaced_twice_tries_again(
+    store: DatabaseUsage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A writer whose read is several increments old (a long-held snapshot, as MySQL's repeatable read gives):
+    its write must conflict and try again, never land beside the newer total or over it."""
+    import bast.ai.usage_store as usage_store
+    from bast.ai.models import AiTotal
+
+    org = await new_organization("Acme")
+    await store.record(_row(org))
+    async with bast.context(actor=READER, org=None, label="test.read"):
+        stale = await AiTotal.where(organization_id=org).first_or_fail()  # the total of 24, read now
+    await store.record(_row(org))
+    await store.record(_row(org))  # two increments since: 72
+    real = usage_store._current_total  # pyright: ignore[reportPrivateUsage]
+    reads = 0
+
+    async def stale_first(key: int, month: str) -> Any:
+        nonlocal reads
+        reads += 1
+        return stale if reads == 1 else await real(key, month)
+
+    monkeypatch.setattr(usage_store, "_current_total", stale_first)
+    await store.record(_row(org))
+    assert reads == 2  # the stale attempt conflicted, and the second read the true total
+    assert await _totals() == [(org, current_month(), 96)]
+
+
 # --- contention --------------------------------------------------------------------------------------------
 
 
@@ -345,7 +373,7 @@ async def test_reconcile_totals_recomputes_a_month_from_its_usage_rows(store: Da
     await store.record(_row(None))
     async with bast.context(actor=READER, org=None, label="test.retention"):
         await (await AiUsage.where(action="deleted").first_or_fail()).delete()
-        await AiTotal(organization_id=bolt, month=month, version=1, total_micros=99).save()  # no rows behind it
+        await AiTotal(organization_id=bolt, month=month, total_micros=99).save()  # no rows behind it
     assert await _totals() == sorted([(acme, month, 48), (bolt, month, 99), (NO_ORGANIZATION, month, 24)])
 
     assert await reconcile_totals(month) == 2  # Acme's and Bolt's changed; no organization's was right
@@ -389,6 +417,6 @@ def test_the_apps_migration_creates_the_totals_table_and_its_key(
         sys.modules.pop("ai_totals_app", None)
         bast_db.reset()
     assert "op.create_table('bast_ai_totals'" in source, source
-    assert "sa.UniqueConstraint('organization_id', 'month', 'version'" in source, source
+    assert "sa.UniqueConstraint('organization_id', 'month'" in source, source
     usage = source.split("op.create_table('bast_ai_usage'", 1)[1].split("op.create_table(", 1)[0]
     assert "sa.Column('record_id'" in usage, usage

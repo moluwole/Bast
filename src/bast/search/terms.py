@@ -8,6 +8,7 @@ text read as plain words. Words are casefolded and NFC-normalised, and a repeate
 
 import re
 import unicodedata
+from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Final
 
@@ -39,6 +40,27 @@ def _words(text: str) -> list[str]:
     folded = unicodedata.normalize("NFC", unicodedata.normalize("NFC", text).casefold())
     spaced = "".join(char if _is_word_char(char) else " " for char in folded)
     return [word for word in spaced.split() if _WORD_CHAR.search(word)]
+
+
+def word_spans(text: str) -> Iterator[tuple[int, int, str]]:
+    """Each word in `text` as `(start, end, word)`: the character range in `text` as given, and the word
+    as the engine sees it (the same words `parse_terms` reads, so a text word and a query word compare equal)."""
+    start = -1
+    for index, char in enumerate(text):
+        if _is_word_char(char):
+            if start < 0:
+                start = index
+        elif start >= 0:
+            yield from _span(text, start, index)
+            start = -1
+    if start >= 0:
+        yield from _span(text, start, len(text))
+
+
+def _span(text: str, start: int, end: int) -> Iterator[tuple[int, int, str]]:
+    words = _words(text[start:end])
+    if words:  # a run of only marks and underscores-free punctuation-like characters has no word in it
+        yield start, end, "".join(words)
 
 
 def _refuse(reason: str) -> InvalidInput:

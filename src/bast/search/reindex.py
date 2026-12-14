@@ -9,8 +9,10 @@ when the reindex was asked for (`id_bounds`), so a record deleted meanwhile shif
 has its own entry replaced with one from its current values, or removed when it has no searched text; the entry of
 an id with no record any more is removed. Records created after the bounds were read are indexed as they are saved.
 Each chunk can run again, so a retried job resumes after what earlier attempts committed and skips nothing. An
-external backend has no list of what it holds: an entry of a record deleted before the reindex (raw SQL) stays
-there, never a hit (every hit is re-loaded through the scoped query). On the database backend a reindex of every
+external backend has no list of what it holds, so the reindex first clears each model's entries in the
+organizations it rebuilds (`clear_external`): inline before the first chunk, and in the job only on an attempt
+that starts from the first id, never on a retry that resumes after a committed chunk. Until each chunk is rebuilt
+its records are not found there. On the database backend a reindex of every
 organization then saves each model's declaration fingerprint (`bast.search.state`), which quiets the startup
 warning.
 
@@ -245,6 +247,21 @@ async def _owners(ctx: Context, target: Target, ids: list[int]) -> tuple[list[in
     return replaced, [target.organization_id] if target.organization_id in owner.values() else []
 
 
+async def clear_external(plan: Plan) -> None:
+    """With an external backend, remove every entry of the plan's models in its organizations (a global model's:
+    in none), before they are rebuilt: an external index keeps no list of what it holds, so this is how the entry
+    of a record deleted behind Bast's back (raw SQL) goes away. Nothing on the database backend, whose orphans
+    `plan_reindex` removes."""
+    from bast.search import runtime
+
+    driver = runtime().driver
+    if driver.kind != "external":
+        return
+    for searched in plan.models:
+        for org in plan.organizations if searched.__bast__.tenant else [None]:
+            await driver.clear(searched.__bast__.name, org)
+
+
 async def finish(ctx: Context, models: "Sequence[type[Model]]", organization_id: int | None) -> None:
     """Save the rebuilt models' fingerprints, once every organization's entries were rebuilt (`organization_id`
     None): a one-organization reindex leaves the others' entries, and so the startup warning, as they were. The
@@ -280,6 +297,7 @@ async def reindex_inline(model: str | None, organization_id: int | None, *, echo
         count = await _count(actor, searched, plan.organizations)
         total += count
         echo(f"{searched.__bast__.name}: {_records(count)}")
+    await clear_external(plan)
     rebuilt = 0
     for start in range(0, len(plan.rows), CHUNK):
         async with context(actor=actor, org=None, label="search.reindex") as ctx:
@@ -315,6 +333,15 @@ class ReindexSearch(Job):
         self, ctx: Context, bounds: Bounds, model: str | None = None, organization_id: int | None = None
     ) -> None:
         plan = await plan_reindex(ctx, model, organization_id, bounds)
-        async for batch in ctx.chunks(plan.rows, size=CHUNK):
+        rows = plan.rows
+        if not rows:
+            await clear_external(plan)
+        first = True
+        async for batch in ctx.chunks(rows, size=CHUNK):
+            # The external index is cleared only on an attempt that starts from the first id (no committed
+            # checkpoint): a retry resuming after a committed chunk would otherwise drop what that chunk rebuilt.
+            if first and batch[0] == rows[0]:
+                await clear_external(plan)
+            first = False
             await rebuild(ctx, batch)
         await finish(ctx, plan.models, organization_id)

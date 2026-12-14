@@ -230,7 +230,8 @@ waits for it and then writes its own entry (on SQLite the batch holds the databa
 `memory` with SQLite, an edit that commits between the read and the index can still lose to the older text until the
 record is saved again. A job that fails and is retried resumes after its last committed batch, over the record ids
 fixed when it was queued, so records deleted in between make it skip nothing. A record created after it was queued
-is indexed as it is saved.
+is indexed as it is saved. On `memory` (an index with no list of what it holds) the reindex first empties each
+model's entries, so the entry of a record your own SQL deleted goes too; a retried job does not empty them again.
 
 ## Per database
 

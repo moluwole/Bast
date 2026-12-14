@@ -481,3 +481,82 @@ async def test_reindex_on_an_external_backend_removes_an_emptied_record(memory_j
     assert await memory_titles(org, "late fee") == ["late fee kept"]
     driver: Any = runtime().driver
     assert await driver.query("Note", parse_terms("emptied"), org, {}, 10, 0) == []
+
+
+def orphan(org: int, record_id: int = 9_999) -> Any:
+    """An entry the memory index holds for a record that no longer exists (deleted by raw SQL)."""
+    from bast.search.drivers import Entry
+
+    return Entry(model="Note", record_id=record_id, organization_id=org, texts=("late fee orphan", None, None, None))
+
+
+async def candidates(org: int, q: str) -> list[int]:
+    driver: Any = runtime().driver
+    return sorted(candidate.record_id for candidate in await driver.query("Note", parse_terms(q), org, {}, 50, 0))
+
+
+async def test_an_inline_reindex_on_an_external_backend_clears_what_it_holds(memory_jobs: Bast) -> None:
+    """R14: an external index has no list of what it holds, so the reindex empties each model's partition before
+    rebuilding it: an entry of a record deleted behind Bast's back goes away (a driver counting facets would count
+    it otherwise)."""
+    import tests.apps.searchmemory as notes
+
+    org = await make_org("acme")
+    async with context(actor=SYSTEM, org=org):
+        note = notes.Note(title="late fee kept")
+        await note.save()
+    driver: Any = runtime().driver
+    await driver.index([orphan(org)])
+    assert await candidates(org, "late fee") == [note.id, 9_999]
+    await reindex("Note")
+    assert await candidates(org, "late fee") == [note.id]
+
+
+async def test_a_reindex_job_clears_on_its_first_delivery_only(memory_jobs: Bast, monkeypatch: pytest.MonkeyPatch) -> None:
+    """R14 for the job: the first delivery (no committed checkpoint) clears the index; the retry, resuming after a
+    committed chunk, does not, or it would drop what that chunk rebuilt. An orphan is gone either way."""
+    import bast.search.reindex as reindexing
+    import tests.apps.searchmemory as notes
+
+    org = await make_org("acme")
+    async with context(actor=SYSTEM, org=org):
+        for n in range(3):
+            await notes.Note(title=f"late fee {n}").save()
+    driver: Any = runtime().driver
+    await driver.index([orphan(org)])
+    cleared: list[tuple[str, int | None]] = []
+    clear = driver.clear
+
+    async def counting(model: str, organization_id: int | None) -> None:
+        cleared.append((model, organization_id))
+        await clear(model, organization_id)
+
+    calls = 0
+    rebuild = reindexing.rebuild
+
+    async def failing_once(ctx: Any, batch: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("the index went away")
+        return await rebuild(ctx, batch)
+
+    monkeypatch.setattr(driver, "clear", counting)
+    monkeypatch.setattr(reindexing, "CHUNK", 1)
+    monkeypatch.setattr(reindexing, "rebuild", failing_once)
+    monkeypatch.setattr(ReindexSearch, "backoff", 0.0)
+    await reindexing.queue_reindex("Note", None)
+    assert await run_pending(queues=("search",)) == 2
+    assert cleared == [("Note", org)]
+    assert len(await candidates(org, "late fee")) == 3
+    assert 9_999 not in await candidates(org, "late fee")
+
+
+async def test_a_reindex_job_with_no_records_still_clears(memory_jobs: Bast) -> None:
+    """Every record gone behind Bast's back: no ids to rebuild, and the index is still emptied."""
+    org = await make_org("acme")
+    driver: Any = runtime().driver
+    await driver.index([orphan(org)])
+    await queue_reindex("Note", None)
+    assert await run_pending(queues=("search",)) == 1
+    assert await candidates(org, "late fee") == []

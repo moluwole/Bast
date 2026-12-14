@@ -13,7 +13,7 @@ import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Any, Final
+from typing import Any, Final, cast
 
 from pydantic import BaseModel, ValidationError
 
@@ -58,17 +58,16 @@ def backoff(attempt: int) -> float:
 
 
 def cost(named: NamedModel, usage: Usage) -> Decimal | None:
-    """Tokens × price ÷ 1,000,000, rounded to 6 places; None without a price. Cache tokens without a price of
-    their own are priced as input."""
+    """Tokens × price ÷ 1,000,000, rounded to 6 places; None without a price. Cache-read and cache-write tokens
+    are priced only when the model sets `cache_read` or `cache_write`: without one they add nothing."""
     price = named.price
     if price is None:
         return None
-    total = (
-        usage.input * price.input
-        + usage.output * price.output
-        + usage.cache_read * (price.cache_read if price.cache_read is not None else price.input)
-        + usage.cache_write * (price.cache_write if price.cache_write is not None else price.input)
-    )
+    total = usage.input * price.input + usage.output * price.output
+    if price.cache_read is not None:
+        total += usage.cache_read * price.cache_read
+    if price.cache_write is not None:
+        total += usage.cache_write * price.cache_write
     return (total / MILLION).quantize(COST_PLACES)
 
 
@@ -121,7 +120,11 @@ async def _attempts[R](
     usage_of: Callable[[R], Usage],
 ) -> R:
     """Run `run` against the model's driver: the limit check first, then up to `retries` + 1 attempts of
-    `timeout` each, all inside one `deadline`, with a usage record after each attempt."""
+    `timeout` each, all inside one `deadline`, with a usage record after each attempt.
+
+    The deadline bounds the attempts and the waits between them, not the record of the attempt that ends the
+    call: a reply, a refusal or a driver's error is held, the deadline scope left, and only then its row
+    written, so a slow usage write never turns a finished answer into `AiUnavailable`."""
     ctx = current_context()  # MissingContextError outside one, before anything is attempted
     driver, store = _driver(named)
     call = _Call(ctx, named, purpose, store)
@@ -129,17 +132,17 @@ async def _attempts[R](
     loop = asyncio.get_running_loop()
     retry_after: int | None = None
     attempts = named.retries + 1
+    # The attempt that ends the call: its outcome, usage and start, and its result or the error to raise.
+    final: tuple[Outcome, Usage, float, R | None, BaseException | None] | None = None
     try:
         async with asyncio.timeout(named.deadline) as deadline:
             for attempt in range(attempts):
                 started = time.monotonic()
                 wait = 0.0
+                attempt_timer = asyncio.timeout(named.timeout)
                 try:
-                    async with asyncio.timeout(named.timeout):
+                    async with attempt_timer:
                         result = await run(driver)
-                except TimeoutError:  # this attempt's own timeout: temporary, retried
-                    await call.record("failed", Usage(), started)
-                    wait = backoff(attempt)
                 except RateLimitedError as exc:
                     await call.record("failed", Usage(), started)
                     if exc.retry_after is not None:
@@ -151,24 +154,28 @@ async def _attempts[R](
                     await call.record("failed", Usage(), started)
                     wait = backoff(attempt)
                 except RefusedError:
-                    await call.record("refused", Usage(), started)
-                    raise AiRefused() from None
+                    final = ("refused", Usage(), started, None, AiRefused())
+                    break
                 except asyncio.CancelledError:
                     # The deadline cancels the attempt too; only the caller's cancellation is `cancelled`.
                     await call.record("failed" if deadline.expired() else "cancelled", Usage(), started)
                     raise
-                except Exception as exc:  # RequestRejected, or a driver's bug: propagated as it is, not retried
-                    await call.record("failed", Usage(), started)
-                    kind = "rejected the request" if isinstance(exc, DriverError) else "failed"
-                    logger.error("AI model %s: the driver %s (%s)", named.name, kind, type(exc).__name__)
-                    raise
+                except Exception as exc:
+                    if isinstance(exc, TimeoutError) and attempt_timer.expired():  # this attempt's timeout: retried
+                        await call.record("failed", Usage(), started)
+                        wait = backoff(attempt)
+                    else:  # RequestRejected, or a driver's bug (its own TimeoutError too): as it is, not retried
+                        kind = "rejected the request" if isinstance(exc, DriverError) else "failed"
+                        logger.error("AI model %s: the driver %s (%s)", named.name, kind, type(exc).__name__)
+                        final = ("failed", Usage(), started, None, exc)
+                        break
                 else:
                     usage = usage_of(result)
                     if isinstance(result, ModelReply) and result.stop == "refused":
-                        await call.record("refused", usage, started)
-                        raise AiRefused()
-                    await call.record("succeeded", usage, started)
-                    return result
+                        final = ("refused", usage, started, None, AiRefused())
+                    else:
+                        final = ("succeeded", usage, started, result, None)
+                    break
                 if attempt == attempts - 1:
                     break
                 when = deadline.when()
@@ -177,7 +184,13 @@ async def _attempts[R](
                     break
                 await asyncio.sleep(min(wait, left))
     except TimeoutError:
-        pass  # the deadline: not retried
+        pass  # the deadline: not retried (an attempt that had already finished is kept in `final`)
+    if final is not None:
+        outcome, usage, started, result, error = final
+        await call.record(outcome, usage, started)
+        if error is not None:
+            raise error
+        return cast("R", result)
     logger.warning(
         "AI model %s (provider %s) is unavailable: out of retries or past its deadline", named.name, named.provider
     )
@@ -248,7 +261,8 @@ async def extract[T: BaseModel](
     type_: type[T], prompt: str | Sequence[Message], *, model: str | None = None, system: str | None = None
 ) -> T:
     """The model's answer to `prompt` as a `type_`. An answer that does not validate is retried once, told the
-    error; a second invalid one raises `AiInvalidAnswer`."""
+    error; a second invalid one raises `AiInvalidAnswer`. The corrective retry is a second model call with its
+    own retries and deadline, so `extract` can take up to twice the model's deadline."""
     named = _named(model, "chat")
     driver, _ = _driver(named)
     schema = type_.model_json_schema()

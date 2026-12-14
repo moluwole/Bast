@@ -470,6 +470,81 @@ async def test_refusal_recorded_as_refused(fake: FakeDriver, usage: RecordingUsa
     assert [row.outcome for row in usage.rows] == ["refused"]
 
 
+def test_cache_tokens_are_priced_only_when_their_price_is_set(app: Bast) -> None:
+    from bast.ai.calling import cost
+    from bast.ai.config import Price
+
+    runtime = get_hooks().ai
+    assert runtime is not None
+    named = runtime.config.model("default")  # input 3, output 15, no cache prices
+    tokens = Usage(input=1000, output=0, cache_read=1000, cache_write=1000)
+    assert cost(named, tokens) == Decimal("0.003000")  # cache tokens add nothing without a price of their own
+    priced = replace(
+        named, price=Price(input=Decimal(3), output=Decimal(15), cache_read=Decimal("0.3"), cache_write=Decimal("3.75"))
+    )
+    assert cost(priced, tokens) == Decimal("0.007050")  # (3000 + 300 + 3750) ÷ 1,000,000
+
+
+async def test_a_drivers_own_timeout_error_is_a_driver_bug(fake: FakeDriver, usage: RecordingUsage) -> None:
+    from bast import ai
+
+    fake.script(reply("never"))
+
+    class TimesOutItself(FakeDriver):
+        async def generate(self, request: ModelRequest) -> ModelReply:
+            self.requests.append(request)
+            raise TimeoutError("the driver's own")
+
+    driver = TimesOutItself("own-timeout")
+    swap_driver(driver)
+    async with in_context():
+        with pytest.raises(TimeoutError, match="the driver's own"):
+            await ai.generate("hi")
+    assert len(driver.requests) == 1  # not retried
+    assert [row.outcome for row in usage.rows] == ["failed"]
+
+
+class SlowUsage(RecordingUsage):
+    async def record(self, row: UsageRow) -> None:
+        await asyncio.sleep(0.4)
+        self.rows.append(row)
+
+
+async def test_the_deadline_does_not_discard_a_finished_reply(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fresh_process: None
+) -> None:
+    from bast import ai
+
+    make_app(tmp_path, monkeypatch, timeout=5, deadline=0.1)
+    driver = FakeDriver("main")
+    driver.script(reply("finished"))
+    swap_driver(driver)
+    slow = SlowUsage()
+    runtime = get_hooks().ai
+    assert runtime is not None
+    get_hooks().ai = replace(runtime, usage=slow)
+    async with in_context():
+        assert await ai.generate("hi") == "finished"
+    assert [row.outcome for row in slow.rows] == ["succeeded"]
+
+
+async def test_retry_after_is_at_least_one_second(fake: FakeDriver, monkeypatch: pytest.MonkeyPatch) -> None:
+    from bast import ai
+
+    assert AiUnavailable(retry_after=0).retry_after == 1
+    assert AiUnavailable().retry_after is None
+
+    async def sleep(seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    fake.script(*[RateLimitedError(retry_after=0)] * 3)
+    async with in_context():
+        with pytest.raises(AiUnavailable) as raised:
+            await ai.generate("hi")
+    assert raised.value.retry_after == 1
+
+
 async def test_unpriced_model_has_no_cost(fake: FakeDriver, usage: RecordingUsage) -> None:
     from bast import ai
 

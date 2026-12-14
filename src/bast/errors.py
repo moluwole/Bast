@@ -210,8 +210,10 @@ class AiUnavailable(Busy):
 
     def __init__(self, message: str = "", *, retry_after: int | None = None) -> None:
         super().__init__(message)
-        self.retry_after: int | None = retry_after  # pyright: ignore[reportIncompatibleVariableOverride]
-        """Whole seconds the provider asked for, or None (no `Retry-After` header)."""
+        self.retry_after: int | None = (  # pyright: ignore[reportIncompatibleVariableOverride]
+            None if retry_after is None else max(1, retry_after)
+        )
+        """Whole seconds the provider asked for, never below 1; None when it did not say (no `Retry-After`)."""
 
 
 class AiRefused(BastError):

@@ -19,7 +19,7 @@ both sides, or null for a global model), so a stray entry can never surface in a
 The score is computed in the innermost `SELECT`, next to the match, since SQLite's `bm25` and MySQL's `MATCH`
 work only there. A hit is one record: its best entry wins (`nth = 1`). The window and the sort carry only narrow
 columns; the entry's text is joined back by its id for the page's rows alone, so a broad query over long bodies
-never sorts their text."""
+never sorts their text, and only the first `SNIPPET_SCAN_CHARS` characters of each text, what the snippet reads."""
 
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal
@@ -33,8 +33,8 @@ from bast.hooks import get_hooks
 from bast.search.declaration import SearchSpec
 from bast.search.drivers import RankedEntry
 from bast.search.results import MAX_DEPTH, SearchHit, SearchPage, cursor_key, decode_cursor, encode_cursor
-from bast.search.snippets import make_snippet
-from bast.search.sql import TEXT_COLUMNS, language_settings, match_and_rank
+from bast.search.snippets import SNIPPET_SCAN_CHARS, make_snippet
+from bast.search.sql import TEXT_COLUMNS, language_settings, match_and_rank, text_prefix
 from bast.search.tables import entries
 from bast.search.terms import Terms, parse_terms
 from bast.settings import get_settings
@@ -93,13 +93,14 @@ class DatabaseDriver:
             order_by=(matched.c.score.desc(), matched.c.source, matched.c.passage),
         )
         ranked = select(matched, nth.label("nth")).subquery("ranked")
+        dialect = dialect_name(ctx.session)
         statement = (
             select(
                 ranked.c.record_id,
                 ranked.c.score,
                 ranked.c.source,
                 ranked.c.passage,
-                *(entries.c[name] for name in TEXT_COLUMNS),
+                *(text_prefix(dialect, entries.c[name], SNIPPET_SCAN_CHARS).label(name) for name in TEXT_COLUMNS),
             )
             .select_from(ranked.join(entries, entries.c.id == ranked.c.entry_id))
             .where(ranked.c.nth == 1)

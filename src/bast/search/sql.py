@@ -393,6 +393,14 @@ def match_and_rank(
     )
 
 
+def text_prefix(dialect: str, text_column: ColumnElement[str], chars: int) -> ColumnElement[str]:
+    """The first `chars` characters of `text_column`: `substr` on SQLite (which has no `left`), `left` on the others
+    (SQL Server's `left` takes NVARCHAR(MAX), MySQL's and MariaDB's LONGTEXT, PostgreSQL's TEXT)."""
+    if dialect == "sqlite":
+        return func.substr(text_column, 1, chars, type_=text_column.type)
+    return func.left(text_column, chars, type_=text_column.type)
+
+
 async def check_full_text(session: AsyncSession | AsyncConnection) -> None:
     """On SQL Server, refuse (`ConfigurationError`) without the Full-Text Search component; elsewhere nothing."""
     if dialect_name(session) != "mssql":

@@ -8,9 +8,11 @@ words must appear next to each other, in order); an unclosed quote is ignored, i
 a repeated word or phrase counts once (as first typed); the engines are handed them as typed (`Terms.typed`)."""
 
 import re
+import sys
 import unicodedata
 from collections.abc import Iterator
 from dataclasses import dataclass, field
+from functools import cache
 from typing import Final
 
 from bast.errors import InvalidInput
@@ -22,6 +24,22 @@ MAX_TERMS: Final = 32
 _PHRASE: Final = re.compile(r'"([^"]*)"')
 _WORD_CHAR: Final = re.compile(r"\w")
 _LETTER_OR_DIGIT: Final = re.compile(r"[^\W_]")
+
+
+@cache
+def _word_run() -> re.Pattern[str]:
+    """A run of word characters: `\\w`, and the combining marks (Unicode category M) it leaves out, the same
+    characters as `_is_word_char`. Built on first use (it reads every code point once, about 60 ms)."""
+    codes = [code for code in range(sys.maxunicode + 1) if unicodedata.category(chr(code)).startswith("M")]
+    codes = [code for code in codes if not re.match(r"\w", chr(code))]
+    ranges: list[str] = []
+    start = previous = codes[0]
+    for code in [*codes[1:], -1]:
+        if code != previous + 1:
+            ranges.append(re.escape(chr(start)) if start == previous else f"{re.escape(chr(start))}-{re.escape(chr(previous))}")
+            start = code
+        previous = code
+    return re.compile(rf"[\w{''.join(ranges)}]+")
 
 
 @dataclass(frozen=True)
@@ -71,17 +89,10 @@ def _words(text: str) -> list[str]:
 
 def word_spans(text: str) -> Iterator[tuple[int, int, str]]:
     """Each word in `text` as `(start, end, word)`: the character range in `text` as given, and the word
-    as the engine sees it (the same words `parse_terms` reads, so a text word and a query word compare equal)."""
-    start = -1
-    for index, char in enumerate(text):
-        if _is_word_char(char):
-            if start < 0:
-                start = index
-        elif start >= 0:
-            yield from _span(text, start, index)
-            start = -1
-    if start >= 0:
-        yield from _span(text, start, len(text))
+    as the engine sees it (the same words `parse_terms` reads, so a text word and a query word compare equal).
+    Lazy: a caller that stops early reads no further."""
+    for run in _word_run().finditer(text):
+        yield from _span(text, run.start(), run.end())
 
 
 def _span(text: str, start: int, end: int) -> Iterator[tuple[int, int, str]]:

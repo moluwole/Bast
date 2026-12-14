@@ -425,3 +425,25 @@ async def test_a_word_typed_as_stored_is_found(searchshop: Bast, word: str) -> N
     assert ids(page) == [wanted]
     hit = page.hits[0]
     assert [hit.snippet[start:end] for start, end in hit.matches] == [word]
+
+
+async def test_a_hit_carries_only_the_text_its_snippet_reads(searchshop: Bast) -> None:
+    """Vera H1: the database hands back at most `SNIPPET_SCAN_CHARS` characters of each of a hit's texts, not the
+    whole 1 MB body, and the snippet is cut from them. (MySQL and MariaDB keep a free-text `str` in a TEXT column,
+    at most 64 KB, so the body there is just under that.)"""
+    from bast.search.snippets import SNIPPET_SCAN_CHARS
+
+    org = await make_org("acme")
+    async with searchshop.database.engine.connect() as conn:
+        repeats = 2_200 if dialect_name(conn) in MYSQL_FAMILY else 40_000
+    body = "zebra crossing clause " + "lorem ipsum dolor sit amet " * repeats
+    found = await make_contract(org, "Long one", body)
+    async with context(actor=CLERK, org=org) as ctx:
+        await wait_for_full_text(ctx.session)
+        driver: Any = get_hooks().search.driver  # pyright: ignore[reportOptionalMemberAccess]
+        [entry] = await driver.search(shop().Contract.query(), ctx, parse_terms("zebra"), offset=0, limit=10)
+    assert entry.record_id == found
+    assert entry.texts[0] == "Long one"
+    assert entry.texts[1] == body[:SNIPPET_SCAN_CHARS]
+    page = await search(CLERK, org, "zebra")
+    assert [page.hits[0].snippet[start:end] for start, end in page.hits[0].matches] == ["zebra"]

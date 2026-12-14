@@ -79,3 +79,43 @@ def test_no_markup() -> None:
     snippet, offsets = make_snippet(["a <b>bold</b> claim"], parse_terms("bold"))
     assert snippet == "a <b>bold</b> claim"
     assert [snippet[s:e] for s, e in offsets] == ["bold"]
+
+
+PAGE_SNIPPETS_SECONDS = 2.0
+"""The pinned bound: building the snippets of a full page (100 hits, `max_page_size`) of 1 MB bodies, on the event
+loop. Before the scan was bounded it took about 26 s (260 ms a hit); bounded, about 0.4 s."""
+
+
+def test_a_full_page_of_megabyte_bodies_builds_its_snippets_within_the_bound() -> None:
+    """Vera H1: a snippet scans at most `SNIPPET_SCAN_CHARS` characters of each text, and stops once the best
+    possible window is found, so a page of 1 MB bodies costs what a page of short ones does."""
+    words = "lorem ipsum dolor sit amet consectetur adipiscing elit "
+    half = words * (500_000 // len(words))
+    matched = ("Title", f"{half} payment due {half}", None, None)  # the match only in the body, half way in
+    unmatched = ("Title", half * 2, None, None)  # no match Bast sees (the database matched a stem): a full scan
+    terms = parse_terms("payment")
+    started = time.perf_counter()
+    for n in range(100):
+        make_snippet(matched if n % 2 else unmatched, terms)
+    assert time.perf_counter() - started < PAGE_SNIPPETS_SECONDS
+
+
+def test_the_snippet_stops_scanning_at_its_bound() -> None:
+    """A match past the first `SNIPPET_SCAN_CHARS` characters of a text is not looked for: the snippet is then the
+    text's first words, with no offsets, as when the database matched a stem Bast does not see."""
+    from bast.search.snippets import SNIPPET_SCAN_CHARS
+
+    text = "a" * 10 + " " + filler(SNIPPET_SCAN_CHARS // 4) + " needle"
+    snippet, offsets = make_snippet([text], parse_terms("needle"), width=5)
+    assert (snippet, offsets) == (f"{'a' * 10} w0 w1 w2 w3{ELLIPSIS}", ())
+    near, found = make_snippet([f"w0 needle {filler(SNIPPET_SCAN_CHARS)}"], parse_terms("needle"), width=5)
+    assert [near[s:e] for s, e in found] == ["needle"]
+
+
+def test_the_best_window_is_found_without_reading_the_rest() -> None:
+    """Once a window holds every term, nothing after it can beat it: the scan stops there, and the cut is the
+    same as a full read gives."""
+    text = f"{filler(50, 'a')} late fee {filler(50, 'b')} late fee {filler(50, 'c')}"
+    snippet, offsets = make_snippet([text], parse_terms("late fee"), width=6)
+    assert snippet == f"{ELLIPSIS}a48 a49 late fee b0 b1{ELLIPSIS}"
+    assert [snippet[s:e] for s, e in offsets] == ["late", "fee"]

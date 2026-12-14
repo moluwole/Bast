@@ -348,12 +348,18 @@ async def _rank_external[M: "Model"](
 ) -> RankedPage[M]:
     """A search on an external driver: the organization and the filters run in the driver, and every candidate is
     re-loaded through `query`, so the caller's policy scopes decide what becomes a hit. The driver counts the
-    facets, only for a model with no policy scope (startup refuses the other). A tenant model searched with no
+    facets, only for a model with no policy scope (refused at startup, and here for a scope registered since). A tenant model searched with no
     organization is an empty page, and the driver is not called."""
+    from bast.policies import has_scopes
     from bast.search.reload import reload_scoped
 
     info = model.__bast__
     name = info.name
+    if facet_columns and has_scopes(model):  # startup refuses this; a scope registered since is refused here
+        raise ConfigurationError(
+            f"{model.__name__} has a policy scope: the search backend counts facets in its own index, which would "
+            "reveal records the scope hides. Search it without facets, or use the database backend"
+        )
     if info.tenant and ctx.organization_id is None:
         # No organization sees no tenant record, as on the database backend. The driver is not asked: `None` means
         # "the global model's" to it, and a driver that read it as "no filter" would count every organization.

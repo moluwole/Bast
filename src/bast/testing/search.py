@@ -440,6 +440,26 @@ class DriverSuite:
         assert after is None
         assert sorted(seen) == sorted(made)
 
+    async def test_facets_on_a_model_whose_policy_scope_came_after_startup(self, search_app: "Bast") -> None:
+        """The startup refusal has a second line: a policy scope registered after the app was built (a module
+        imported late) makes an external backend refuse facets for the model at query time, rather than count
+        records the scope hides; the search itself still runs. An in-database backend counts over the scoped
+        query."""
+        from bast.errors import ConfigurationError
+        from bast.policies import scope
+        from bast.search import runtime
+
+        org = await self.organization()
+        await self.note(org, "Fleet report", status="open")
+        await self.note(org, "Fleet report", status="draft")
+        scope(_note())(lambda actor, query: query.where(status__in=["open", "closed"]))
+        if runtime().driver.kind == "external":
+            with pytest.raises(ConfigurationError, match=r"SuiteNote.*policy scope"):
+                await self.search(org, "fleet", facets=True)
+            assert len(self.ids(await self.search(org, "fleet"))) == 1
+        else:
+            assert (await self.search(org, "fleet", facets=True)).facets == {"status": {"open": 1}}
+
     async def test_facets_on_a_model_with_a_policy_scope(self, tmp_path: Path) -> None:
         """An external backend refuses at startup a model with both facets and a policy scope (its counts would
         reveal records the scope hides); an in-database one counts over the scoped query, so it builds."""

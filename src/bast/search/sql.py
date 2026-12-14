@@ -1,5 +1,5 @@
-"""The one place search branches on the database: each database's full-text DDL, its language settings and
-its startup check. (The match and rank SQL arrives alongside, in the same place.)
+"""The one place search branches on the database: each database's full-text DDL, its language settings, its
+startup check, and its match and rank SQL (`match_and_rank`).
 
 What each database gets, on top of the portable `bast.search.tables`:
 
@@ -19,15 +19,32 @@ What each database gets, on top of the portable `bast.search.tables`:
 from collections.abc import AsyncGenerator, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, field
+from functools import reduce
 from typing import Final
 
-from sqlalchemy import text
+from sqlalchemy import (
+    ColumnElement,
+    Float,
+    FromClause,
+    Integer,
+    Table,
+    cast,
+    column,
+    func,
+    literal,
+    literal_column,
+    table,
+    text,
+    type_coerce,
+)
+from sqlalchemy.dialects import mysql, postgresql
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession
 
 from bast._dialects import MYSQL_FAMILY
 from bast.database.dialect import dialect_name
 from bast.errors import ConfigurationError
 from bast.search.config import LANGUAGES
+from bast.search.terms import Terms
 
 TABLE: Final = "search_entries"
 PRIMARY_KEY: Final = "pk_search_entries"
@@ -168,6 +185,145 @@ def ddl(dialect: str, language: str) -> DdlPlan:
         return _mssql(settings)
     if dialect == "sqlite":
         return _sqlite(settings)
+    raise ConfigurationError(
+        f"the search feature's database backend does not support {dialect}: use PostgreSQL, MySQL, MariaDB, "
+        "SQL Server or SQLite, or the memory backend"
+    )
+
+
+CLASS_WEIGHTS: Final = (1.0, 0.4, 0.2, 0.1)
+"""How much a match in each weight class counts, `text_1` first: PostgreSQL's default ratio for A to D."""
+
+
+@dataclass(frozen=True)
+class SearchMatch:
+    """The SQL that finds and ranks the entries matching a query, for a `SELECT` from `source`.
+
+    Select from `source` (never from `entries` alone: on SQLite and SQL Server it joins `entries` to the
+    full-text results), filter by `where` and order by `score`, higher first. Every term in it is a bound
+    parameter."""
+
+    source: FromClause
+    """`entries`, or `entries` joined to SQLite's FTS5 table or SQL Server's `CONTAINSTABLE` results."""
+    where: ColumnElement[bool]
+    """True for the entries that have every word and every phrase."""
+    score: ColumnElement[float]
+    """How well an entry matches: higher is better, matches in a heavier class count more."""
+
+
+def _weighted_sum(weights: tuple[float, ...], parts: list[ColumnElement[float]]) -> ColumnElement[float]:
+    """`weight_1 * part_1 + ...`, the weights as bound values."""
+    terms = [literal(weight) * part for weight, part in zip(weights, parts, strict=True)]
+    return reduce(lambda left, right: left + right, terms)
+
+
+def _quoted(terms: Terms) -> list[str]:
+    """Each word and phrase in double quotes (they hold only word characters, so never a quote)."""
+    return [f'"{term}"' for term in (*terms.words, *(" ".join(phrase) for phrase in terms.phrases))]
+
+
+def _postgres_match(entries: Table, terms: Terms, settings: LanguageSettings, weights: tuple[float, ...]) -> SearchMatch:
+    config = cast(literal(settings.pg_config), postgresql.REGCONFIG)
+    parts: list[ColumnElement[str]] = []
+    if terms.words:
+        parts.append(func.plainto_tsquery(config, literal(" ".join(terms.words)), type_=postgresql.TSQUERY))
+    parts.extend(func.phraseto_tsquery(config, literal(" ".join(phrase)), type_=postgresql.TSQUERY) for phrase in terms.phrases)
+    query = reduce(lambda left, right: left.op("&&", return_type=postgresql.TSQUERY)(right), parts)
+    document = literal_column(f"{TABLE}.document", postgresql.TSVECTOR)
+    # ts_rank_cd takes the weights for D, C, B, A: text_4 first.
+    rank_weights = literal(list(reversed(weights)), postgresql.ARRAY(postgresql.REAL))
+    return SearchMatch(
+        source=entries,
+        where=document.bool_op("@@")(query),
+        score=func.ts_rank_cd(rank_weights, document, query, type_=Float),
+    )
+
+
+MYSQL_MIN_TOKEN_CHARS: Final = 3
+"""InnoDB's `innodb_ft_min_token_size` (MySQL's and MariaDB's default): shorter words are never indexed."""
+
+MYSQL_STOPWORDS: Final = frozenset(
+    "a about an are as at be by com de en for from how i in is it la of on or that the this to und was what "
+    "when where who will with www".split()
+)
+"""InnoDB's default stopwords (`INFORMATION_SCHEMA.INNODB_FT_DEFAULT_STOPWORD`, the same on MySQL 8 and
+MariaDB 11): never indexed."""
+
+
+def _mysql_boolean(terms: Terms) -> str:
+    """The boolean-mode query: every word and phrase required (`+late +fee +"late fee"`), except a word InnoDB
+    never indexes (a stopword, or under 3 characters), which `+` would make match nothing: it is left optional,
+    so it never filters, as PostgreSQL drops stopwords. A query of only such words matches nothing."""
+    words = (word if word in MYSQL_STOPWORDS or len(word) < MYSQL_MIN_TOKEN_CHARS else f"+{word}" for word in terms.words)
+    return " ".join((*words, *(f"+{phrase}" for phrase in _quoted(Terms((), terms.phrases)))))
+
+
+def _mysql_match(entries: Table, terms: Terms, weights: tuple[float, ...]) -> SearchMatch:
+    against = literal(_mysql_boolean(terms))
+
+    def relevance(name: str) -> ColumnElement[float]:
+        found = mysql.match(literal_column(f"{TABLE}.{name}"), against=against).in_boolean_mode()
+        return type_coerce(found, Float)
+
+    score = _weighted_sum(weights, [relevance(name) for name in TEXT_COLUMNS])
+    return SearchMatch(source=entries, where=relevance("text_all") > 0, score=score)
+
+
+def _mssql_match(entries: Table, terms: Terms, weights: tuple[float, ...]) -> SearchMatch:
+    quoted = _quoted(terms)
+
+    def containstable(name: str, condition: str, alias: str) -> FromClause:
+        found = func.CONTAINSTABLE(literal_column(TABLE), literal_column(name), literal(condition))
+        return found.table_valued(column("KEY", Integer), column("RANK", Integer)).alias(alias)
+
+    every = containstable("text_all", " AND ".join(quoted), "search_all")
+    source = entries.join(every, every.c.KEY == entries.c.id)
+    ranks: list[ColumnElement[float]] = []
+    for n, name in enumerate(TEXT_COLUMNS, start=1):
+        ranked = containstable(name, " OR ".join(quoted), f"search_{n}")
+        source = source.outerjoin(ranked, ranked.c.KEY == entries.c.id)
+        ranks.append(func.coalesce(ranked.c.RANK, 0, type_=Float))
+    return SearchMatch(source=source, where=every.c.KEY.is_not(None), score=_weighted_sum(weights, ranks))
+
+
+def _sqlite_match(entries: Table, terms: Terms, weights: tuple[float, ...]) -> SearchMatch:
+    fts = table(FTS_TABLE, column("rowid", Integer))
+    # bm25 is lower for a better match.
+    bm25 = func.bm25(literal_column(FTS_TABLE), *(literal(weight, Float) for weight in weights), type_=Float)
+    return SearchMatch(
+        source=entries.join(fts, fts.c.rowid == entries.c.id),
+        where=literal_column(FTS_TABLE).bool_op("MATCH")(literal(" ".join(_quoted(terms)))),
+        score=-bm25,
+    )
+
+
+def match_and_rank(
+    dialect: str, terms: Terms, language: LanguageSettings, weights: tuple[float, float, float, float] = CLASS_WEIGHTS
+) -> SearchMatch:
+    """How `dialect` finds the entries with every word and phrase of `terms` (from `parse_terms`), and ranks
+    them by `weights` (one per class, `text_1` first). The terms reach the database only as bound values:
+
+    - PostgreSQL: `document @@ plainto_tsquery(words) && phraseto_tsquery(phrase) && ...`, ranked by
+      `ts_rank_cd` with the class weights.
+    - MySQL and MariaDB: `MATCH(text_all) AGAINST('+w1 +w2 +"p1 p2"' IN BOOLEAN MODE)`, ranked by the weighted
+      sum of each class's `MATCH ... AGAINST` relevance. A stopword or a word under 3 characters, which InnoDB
+      never indexes, is left optional (no `+`), so it never stops a match.
+    - SQL Server: `entries` joined to `CONTAINSTABLE(search_entries, text_all, '"w1" AND "p1 p2"')`, ranked by
+      the weighted sum of each class's `CONTAINSTABLE` rank for any of the terms (0 for a class without one).
+    - SQLite: `search_entries_fts MATCH '"w1" "p1 p2"'`, ranked by FTS5's `bm25` with the class weights.
+    """
+    from bast.search.tables import entries  # tables imports this module for its names and DDL
+
+    if not terms.words and not terms.phrases:
+        raise ValueError("a search needs at least one word or phrase")
+    if dialect == "postgresql":
+        return _postgres_match(entries, terms, language, weights)
+    if dialect in MYSQL_FAMILY:
+        return _mysql_match(entries, terms, weights)
+    if dialect == "mssql":
+        return _mssql_match(entries, terms, weights)
+    if dialect == "sqlite":
+        return _sqlite_match(entries, terms, weights)
     raise ConfigurationError(
         f"the search feature's database backend does not support {dialect}: use PostgreSQL, MySQL, MariaDB, "
         "SQL Server or SQLite, or the memory backend"

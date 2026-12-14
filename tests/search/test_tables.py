@@ -2,24 +2,23 @@
 
 The database-backed tests run on whatever `TEST_DATABASE_URL` names (SQLite by default)."""
 
-import asyncio
-from collections.abc import AsyncIterator, Callable
+from collections.abc import Callable
 from typing import Any
 
 import pytest
 from sqlalchemy import select, text
-from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
+from sqlalchemy.ext.asyncio import AsyncEngine
 
 from bast import Bast, Settings
 from bast._dialects import MYSQL_FAMILY
-from bast.database import Database
 from bast.database.dialect import dialect_name
 from bast.errors import ConfigurationError
 from bast.hooks import get_hooks
 from bast.search import sql
 from bast.search.config import LANGUAGES
 from bast.search.sql import check_full_text, ddl, language_settings
-from bast.search.tables import create_search_tables, drop_search_tables, entries, state
+from bast.search.tables import entries, state
+from tests.support.search_db import insert_entry, wait_for_population
 
 DIALECTS = ("postgresql", "mysql", "mariadb", "mssql", "sqlite")
 
@@ -33,55 +32,12 @@ MATCH_QUERIES = {
 """The least each database needs to find an entry by a word (Task 4 builds the real queries)."""
 
 
-async def full_text_installed(conn: AsyncConnection) -> bool:
-    return await conn.scalar(text("SELECT FULLTEXTSERVICEPROPERTY('IsFullTextInstalled')")) == 1
-
-
-@pytest.fixture
-async def engine(database: Database) -> AsyncIterator[AsyncEngine]:
-    """The test database with the search tables (English), dropped afterwards."""
-    engine = database.engine
-    async with engine.connect() as conn:
-        if dialect_name(conn) == "mssql" and not await full_text_installed(conn):
-            pytest.skip("SQL Server's Full-Text Search component is not installed here")
-        await create_search_tables(conn, "english")
-        await conn.commit()
-    try:
-        yield engine
-    finally:
-        async with engine.connect() as conn:
-            await drop_search_tables(conn)
-            await conn.commit()
-
-
-async def insert_entry(engine: AsyncEngine, record_id: int = 1, **texts: str) -> int:
-    """One entry with `texts`, committed (MySQL's and SQL Server's full-text indexes see only committed rows)."""
-    async with engine.begin() as conn:
-        result = await conn.execute(entries.insert().values(model="Contract", record_id=record_id, **texts))
-        key = result.inserted_primary_key
-        assert key is not None
-        entry_id = int(key[0])
-        if dialect_name(conn) in {*MYSQL_FAMILY, "mssql"}:  # the indexer writes text_all (Task 5)
-            joined = "\n".join(texts.get(f"text_{n}") or "" for n in range(1, 5))
-            await conn.execute(text("UPDATE search_entries SET text_all = :t WHERE id = :id"), {"t": joined, "id": entry_id})
-    return entry_id
-
-
 async def matches(engine: AsyncEngine, word: str) -> list[int]:
     async with engine.connect() as conn:
         dialect = dialect_name(conn)
-        if dialect == "mssql":  # SQL Server fills its full-text index in the background, after commit
-            await _wait_for_population(conn)
+        await wait_for_population(conn)
         rows = await conn.execute(text(MATCH_QUERIES[dialect]), {"q": word})
         return [row[0] for row in rows]
-
-
-async def _wait_for_population(conn: AsyncConnection) -> None:
-    for _ in range(100):
-        await asyncio.sleep(0.1)  # change tracking starts after the commit; idle (0) is not yet "done" before it
-        if await conn.scalar(text("SELECT FULLTEXTCATALOGPROPERTY('bast_search', 'PopulateStatus')")) == 0:
-            return
-    raise AssertionError("SQL Server's full-text index was not filled within 10 seconds")
 
 
 async def test_create_search_tables_round_trip(engine: AsyncEngine) -> None:

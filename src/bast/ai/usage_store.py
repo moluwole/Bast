@@ -11,8 +11,12 @@ everywhere in the public API; the tables hold integer millionths (`to_micros`, `
 exactly. A record holds counts, never content: no prompt, no answer, no key.
 """
 
+import asyncio
+import contextvars
+import itertools
 import logging
 import time
+from collections import deque
 from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass
@@ -42,25 +46,74 @@ OUTAGE_LOG_EVERY: Final = 60.0
 OUTAGE_RETRY_AFTER: Final = 1
 """The `Retry-After` of the `AiUnavailable` a limit check answers with while its store is unreachable."""
 
+RECORD_TIMEOUT: Final = 2.0
+"""Seconds a database usage record may take (a pool wait included) before it is queued for retry instead: the
+caller waits no longer for its usage (R37)."""
+
+RETRY_QUEUE_SIZE: Final = 1000
+"""Usage records held in memory for retry at most; past it, the oldest is dropped (and counted in the warning)."""
+
+RETRY_FIRST_WAIT: Final = 0.1
+"""Seconds before the first retry of the queued records; doubled after each failed retry, up to `RETRY_MAX_WAIT`."""
+
+RETRY_MAX_WAIT: Final = 30.0
+
+RETRY_BATCH: Final = 100
+"""Queued records written in one transaction by one retry."""
+
+SHUTDOWN_DRAIN_TIMEOUT: Final = 5.0
+"""Seconds shutdown gives its one last attempt at the queued records; what it cannot write is logged as lost."""
+
 
 class _Outages:
     """One warning per `OUTAGE_LOG_EVERY` seconds about a store's outage, naming the error's type only (an error's
-    text can quote the store's URL, and with it a password)."""
+    text can quote the store's URL, and with it a password), and what it means for the call or the record: a
+    record's warning counts the records queued, dropped or skipped since the last warning."""
 
     def __init__(self, store: str, clock: Callable[[], float] = time.monotonic) -> None:
         self._store = store
         self._clock = clock
         self._logged_at: float | None = None
+        self._queued = 0
+        self._dropped = 0
+        self._skipped = 0
 
-    def warn(self, during: str, exc: BaseException) -> None:
+    def _due(self) -> bool:
         now = self._clock()
         if self._logged_at is not None and now - self._logged_at < OUTAGE_LOG_EVERY:
-            return
+            return False
         self._logged_at = now
+        return True
+
+    def _warn(self, during: str, exc: BaseException, consequence: str) -> None:
         logger.warning(
-            "AI usage store (%s) unavailable during %s (%s): limit checks fail closed, records are skipped",
-            self._store, during, type(exc).__name__,
+            "AI usage store (%s) unavailable during %s (%s): %s", self._store, during, type(exc).__name__, consequence
         )
+
+    def refused(self, exc: BaseException) -> None:
+        """A limit check failed: the call is refused (`AiUnavailable`)."""
+        if self._due():
+            self._warn("a limit check", exc, "the call is refused")
+
+    def skipped(self, exc: BaseException) -> None:
+        """A record could not be written and is not kept."""
+        self._skipped += 1
+        if self._due():
+            self._warn("a record", exc, f"the record is skipped ({self._skipped} skipped since the last warning)")
+            self._skipped = 0
+
+    def queued(self, during: str, exc: BaseException, *, queued: int = 0, dropped: int = 0) -> None:
+        """A record (or a retry of the queued ones) could not be written: `queued` more were kept for retry, and
+        `dropped` older ones let go as the queue was full."""
+        self._queued += queued
+        self._dropped += dropped
+        if self._due():
+            what = "the record is queued for retry" if queued else "the queued records wait for the next retry"
+            self._warn(
+                during, exc,
+                f"{what} ({self._queued} queued, {self._dropped} dropped as the queue was full, since the last warning)",
+            )
+            self._queued = self._dropped = 0
 
 
 def _now() -> datetime:
@@ -205,7 +258,7 @@ class RedisUsage:
                 pipe.expire(key, REDIS_TTL, nx=True)
                 await pipe.execute()
         except (RedisError, OSError) as exc:  # OSError covers TimeoutError
-            self._outages.warn("a record", exc)
+            self._outages.skipped(exc)
 
     async def check(self, organization_id: int | None, *, priced: bool = True) -> Decimal | None:
         from redis.exceptions import RedisError
@@ -215,7 +268,7 @@ class RedisUsage:
         try:
             total = await self.total(organization_id, current_month())
         except (RedisError, OSError) as exc:
-            self._outages.warn("a limit check", exc)
+            self._outages.refused(exc)
             raise AiUnavailable(retry_after=OUTAGE_RETRY_AFTER) from None
         if limit_reached(total, self._limit):
             raise AiLimitReached()
@@ -279,8 +332,15 @@ class DatabaseUsage:
 
     `check` reads the limit first, in one query (the organization's `AiLimit` row: one may exist whatever
     `AI_USAGE_LIMIT` says), and sums the month only when there is a limit, so an unlimited call costs that one
-    lookup. A database it cannot reach fails the check closed (`AiUnavailable`); a record it cannot write is
-    skipped with a warning, so the answer is kept.
+    lookup. It reads in the caller's own transaction when the caller already holds a connection (R36), else in a
+    short context of its own. A database it cannot reach fails the check closed (`AiUnavailable`).
+
+    A record has `RECORD_TIMEOUT` seconds (a wait for a pooled connection included). One that fails or runs out
+    of time is kept in a queue in memory (at most `RETRY_QUEUE_SIZE`, the oldest dropped past it) and written by
+    a background retry with backoff, so the answer is kept, the caller waits no longer, and a brief outage or a
+    starved pool loses no usage (R37). A write that timed out after its commit can be written twice: the total
+    then errs high, never low. `close` (at shutdown) makes one last attempt, within `SHUTDOWN_DRAIN_TIMEOUT`
+    seconds, and logs what it could not write.
 
     On SQLite (`single_writer`), a record made while the current context has written goes on that context's own
     session: a second connection could not write until the context's transaction ends. On SQLite, the usage of
@@ -292,26 +352,97 @@ class DatabaseUsage:
         self._default = limit
         self._single_writer = single_writer
         self._outages = _Outages("database")
+        self._pending: deque[dict[str, Any]] = deque()
+        """The records waiting for a retry, as `AiUsage` fields, oldest first."""
+        self._dropped = 0
+        """Records dropped from a full queue since the store started."""
+        self._retrier: asyncio.Task[None] | None = None
 
     async def record(self, row: UsageRow) -> None:
         from bast.ai.models import AiUsage
 
         fields: dict[str, Any] = asdict(row)
         cost = fields.pop("cost")
-        usage = AiUsage(**fields, month=current_month(), cost_micros=None if cost is None else to_micros(cost))
+        fields.update(month=current_month(), cost_micros=None if cost is None else to_micros(cost))
         try:
             if self._single_writer and _writing_context() is not None:
-                await usage.save()  # on the writing context's session, in its transaction
+                await AiUsage(**fields).save()  # on the writing context's session, in its transaction
                 return
-            async with open_context(
-                actor=USAGE_ACTOR, org=row.organization_id, via="internal", label="ai.usage", defer_events=True,
-                read_only=False, audit_writes=False,
-            ):
-                await usage.save()
+            await asyncio.wait_for(self._write([fields]), RECORD_TIMEOUT)
         except ConfigurationError:
             raise  # a mistake in the app or in Bast, not an outage
         except Exception as exc:  # the database's own errors are its driver's: Bast imports none of them here
-            self._outages.warn("a record", exc)
+            self._queue(fields, exc)
+
+    async def _write(self, batch: list[dict[str, Any]]) -> None:
+        """`batch` as `AiUsage` rows, in one context and transaction of its own."""
+        from bast.ai.models import AiUsage
+
+        async with open_context(
+            actor=USAGE_ACTOR, org=None, via="internal", label="ai.usage", defer_events=True, read_only=False,
+            audit_writes=False,
+        ):
+            for fields in batch:
+                await AiUsage(**fields).save()
+
+    def _queue(self, fields: dict[str, Any], exc: BaseException) -> None:
+        dropped = 0
+        if len(self._pending) >= RETRY_QUEUE_SIZE:
+            self._pending.popleft()
+            self._dropped += 1
+            dropped = 1
+        self._pending.append(fields)
+        self._outages.queued("a record", exc, queued=1, dropped=dropped)
+        loop = asyncio.get_running_loop()
+        if self._retrier is None or self._retrier.done() or self._retrier.get_loop() is not loop:
+            # In a fresh contextvars context: the retry is nobody's action, and outlives the caller's.
+            self._retrier = loop.create_task(self._retry(), context=contextvars.Context())
+
+    async def _retry(self) -> None:
+        """Write the queued records, a batch at a time, until none is left; wait longer after each failure."""
+        wait = RETRY_FIRST_WAIT
+        while self._pending:
+            await asyncio.sleep(wait)
+            batch = list(itertools.islice(self._pending, RETRY_BATCH))
+            try:
+                await asyncio.wait_for(self._write(batch), RECORD_TIMEOUT)
+            except Exception as exc:
+                self._outages.queued("a retry", exc)
+                wait = min(wait * 2, RETRY_MAX_WAIT)
+                continue
+            written = {id(fields) for fields in batch}  # by identity: a full queue may have dropped some meanwhile
+            self._pending = deque(fields for fields in self._pending if id(fields) not in written)
+            wait = RETRY_FIRST_WAIT
+
+    async def drained(self) -> None:
+        """Return once no record is queued for retry (tests, and operators who want the queue written)."""
+        loop = asyncio.get_running_loop()
+        while self._retrier is not None and not self._retrier.done() and self._retrier.get_loop() is loop:
+            await asyncio.wait({self._retrier})
+
+    async def close(self) -> None:
+        """At shutdown: stop the retry, make one last attempt at what is queued (at most `SHUTDOWN_DRAIN_TIMEOUT`
+        seconds in all), and log what could not be written."""
+        try:
+            async with asyncio.timeout(SHUTDOWN_DRAIN_TIMEOUT):
+                if self._retrier is not None:
+                    self._retrier.cancel()
+                    await asyncio.gather(self._retrier, return_exceptions=True)
+                    self._retrier = None
+                if self._pending:
+                    await self._write(list(self._pending))
+                    self._pending.clear()
+        except Exception as exc:
+            logger.warning(
+                "AI usage store (database): %d usage records could not be written before shutdown (%s) and are lost",
+                len(self._pending), type(exc).__name__,
+            )
+            self._pending.clear()
+        if self._dropped:
+            logger.warning(
+                "AI usage store (database): %d usage records were dropped from a full retry queue since start-up",
+                self._dropped,
+            )
 
     async def check(self, organization_id: int | None, *, priced: bool = True) -> Decimal | None:
         total, limit = Decimal(0), None
@@ -323,7 +454,7 @@ class DatabaseUsage:
         except ConfigurationError:
             raise
         except Exception as exc:
-            self._outages.warn("a limit check", exc)
+            self._outages.refused(exc)
             raise AiUnavailable(retry_after=OUTAGE_RETRY_AFTER) from None
         if limit_reached(total, limit):
             raise AiLimitReached()

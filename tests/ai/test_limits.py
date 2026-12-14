@@ -318,8 +318,9 @@ def test_record_outage_keeps_the_answer(
     with fake_ai(built) as fake:
         fake.script(reply("kept"))
         assert asyncio.run(call()) == "kept"
-    assert len(_warnings(caplog)) == 1
-    assert "sekret" not in _warnings(caplog)[0].getMessage()
+    [warning] = _warnings(caplog)
+    assert "sekret" not in warning.getMessage()
+    assert warning.getMessage().endswith(": the record is skipped (1 skipped since the last warning)")
 
 
 async def test_database_outage_on_check_fails_closed(fake: FakeDriver, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -341,6 +342,7 @@ async def test_database_outage_on_record_keeps_the_answer(
 ) -> None:
     from bast import ai
     from bast.ai.models import AiUsage
+    from bast.ai.usage_store import DatabaseUsage
 
     async def down(self: object) -> None:
         raise OSError("connection refused")
@@ -349,7 +351,11 @@ async def test_database_outage_on_record_keeps_the_answer(
     fake.script(reply("kept"))
     async with in_org(None):
         assert await ai.generate("hi") == "kept"
-    assert len(_warnings(caplog)) == 1
+    [warning] = _warnings(caplog)
+    assert "the record is queued for retry" in warning.getMessage()
+    store = _runtime().usage
+    assert isinstance(store, DatabaseUsage)
+    await store.close()  # the retry stops; the record it could not write is logged as lost
 
 
 @pytest.mark.parametrize("limit", [None])

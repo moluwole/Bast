@@ -407,14 +407,23 @@ read totals through `ai.usage()`.
 
 - **With the database store, a limit check fails closed whether or not `AI_USAGE_LIMIT` is set.** Each check
   first reads the organization's `bast_ai_limits` row, since an organization can have a limit of its own. If
-  that read fails the call raises `AiUnavailable` (503, `Retry-After: 1`) before anything is sent, and a
-  warning names the store and the error's type (at most one a minute).
+  that read fails, or the model's `deadline` ends it first, the call raises `AiUnavailable` (503,
+  `Retry-After: 1`) before anything is sent, and a warning names the store and the error's type and says the
+  call is refused (at most one a minute).
 - **With the Redis store, a check asks Redis only when `AI_USAGE_LIMIT` is set.** With no limit nothing is
   checked, so an unreachable Redis cannot stop a call. With a limit, an unreachable Redis fails the check
   closed in the same way.
 - **With the log-only store there is nothing to reach**, so nothing can fail.
-- **A record that cannot be written is skipped:** the answer is kept, and a warning is logged. That
-  attempt's cost is missing from the month's total.
+- **With the database store, a record that cannot be written in 2 seconds is queued for retry.** The answer
+  is kept, and the caller waits no longer than that for its usage. The row waits in memory, in a queue of at
+  most 1,000 rows, and a background task writes it with backoff once the database answers again. When the
+  queue is full, the oldest row is dropped. The warning (at most one a minute) says how many rows were queued
+  and how many dropped since the last one. At shutdown, Bast makes one last attempt at the queue (5 seconds at
+  most) and logs how many rows it could not write. A write that timed out just after it committed can be
+  written twice, so the total errs high, never low. The bounds are `RECORD_TIMEOUT`, `RETRY_QUEUE_SIZE` and
+  `SHUTDOWN_DRAIN_TIMEOUT` in `bast.ai.usage_store`.
+- **With the Redis store, a record that cannot be written is skipped:** the answer is kept, and the warning
+  says how many records were skipped since the last one. That cost is missing from the month's total.
 
 ### Reading usage
 

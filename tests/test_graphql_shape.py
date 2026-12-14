@@ -30,10 +30,15 @@ def overlaps_error(query: str, limit: int) -> str | None:
     return shape_error(parse(query), max_selections=WIDE, max_overlaps=limit)
 
 
-def cpu_seconds(run: Callable[[], object]) -> float:
-    """The best of three runs of `run`, in CPU time of this thread: a busy machine slows one run, not the cost."""
+# On a CI runner under `pytest -n auto`, one document's thread CPU time spreads up to 2x from run to run (the
+# workers share cores and caches), so a bound near the cost is read from the best of many runs (17tnw2btbzh).
+BEST_OF: Final = 10
+
+
+def cpu_seconds(run: Callable[[], object], runs: int = 3) -> float:
+    """The best of `runs` runs of `run`, in CPU time of this thread: a busy machine slows a run, not the cost."""
     best = float("inf")
-    for _ in range(3):
+    for _ in range(runs):
         started = time.thread_time()
         run()
         best = min(best, time.thread_time() - started)
@@ -345,10 +350,10 @@ async def test_documents_at_the_bounds_are_validated_quickly(http: httpx.AsyncCl
     for query in (chained, wide, repeated, merged, literals, padded, unused, operations, directives):
         assert shape_error(parse(query, max_tokens=1000), max_selections=600, max_overlaps=1000) is None
         validations.seconds.clear()
-        for _ in range(3):  # the best of three: a busy machine slows one run, not the cost
+        for _ in range(BEST_OF):  # a busy machine slows a run, not the cost
             body = await post(http, query, "Q" if query is operations else None)
             assert all(any(text in e["message"] for text in expected) for e in body.get("errors", []))
-        assert len(validations.seconds) == 3
+        assert len(validations.seconds) == BEST_OF
         assert min(validations.seconds) < 0.05, validations.seconds
 
 
@@ -372,11 +377,59 @@ async def test_suggestions_are_given_only_with_debug_on(fresh_process: None, deb
     assert ("Did you mean 'quote'?" in error["message"]) is debug
 
 
+def near_misses(count: int) -> str:
+    """`count` unknown fields, each a near miss of every field of a 100-field type."""
+    return "{ " + " ".join(f"fieldnumbe{i}" for i in range(count)) + " }"
+
+
 def test_many_near_misses_on_a_wide_type_are_validated_quickly() -> None:
+    """The most near misses the default bounds let reach validation: one more is refused before it."""
+    fields = Settings.model_fields
+    tokens, selections, overlaps = (
+        fields[f"graphql_max_{bound}"].default for bound in ("tokens", "selections", "overlaps")
+    )
+    # each near miss is one token and one selection; `{ }` is two tokens, and the operation counts four selections
+    count = min(tokens - 2, selections - 4)
+
+    def refusal(query: str) -> str | None:
+        document = parse(query, max_tokens=tokens)
+        return shape_error(document, max_selections=selections, max_overlaps=overlaps)
+
+    assert refusal(near_misses(count)) is None
+    assert refusal(near_misses(count + 1)) is not None
     schema = build_schema("type Query { " + " ".join(f"field_number_{i}: Int" for i in range(100)) + " }")
-    document = parse("{ " + " ".join(f"fieldnumbe{i}" for i in range(999)) + " }")  # near every field
-    seconds = cpu_seconds(lambda: validate_document(schema, document, tuple(specified_rules), hide_suggestions=True))
-    assert seconds < 0.05, seconds
+    document = parse(near_misses(count))
+    rules = tuple(specified_rules)
+    seconds = cpu_seconds(lambda: validate_document(schema, document, rules, hide_suggestions=True), runs=BEST_OF)
+    assert seconds < 0.05, seconds  # with suggestions computed, it is several times over
+
+
+@pytest.mark.parametrize("hidden", [True, False])
+def test_hidden_suggestions_are_never_computed(monkeypatch: pytest.MonkeyPatch, hidden: bool) -> None:
+    """Counted, not timed: with suggestions hidden, nothing compares a name with the names it could have meant.
+    Shown, every place graphql-core suggests from is reached, so no count is empty because its place was missed."""
+    from importlib import import_module
+
+    rules = ("fields_on_correct_type", "known_argument_names", "known_type_names")
+    names = (*(f"graphql.validation.rules.{rule}" for rule in rules), "graphql.utilities.validate_input_value")
+    places = tuple(import_module(name) for name in (*names, "graphql.type.definition"))
+    calls: dict[str, list[str]] = {place.__name__: [] for place in places}
+    for place in places:
+        original = place.suggestion_list
+
+        def counted(name: str, options: Any, seen: list[str] = calls[place.__name__], original: Any = original) -> Any:
+            seen.append(name)
+            return original(name, options)
+
+        monkeypatch.setattr(place, "suggestion_list", counted)
+    schema = build_schema("input Limit { most: Int } enum Colour { RED } type Query { f(limit: Limit, colour: Colour): Int }")
+    # an unknown field, argument, type, input field and enum value, each a near miss
+    document = parse("{ g f(limt: null) ...on Quer { f } f(limit: { mots: 1 }) f(colour: RDE) }")
+    validate_document(schema, document, tuple(specified_rules), hide_suggestions=hidden)
+    if hidden:
+        assert all(seen == [] for seen in calls.values()), calls
+    else:
+        assert all(seen != [] for seen in calls.values()), calls
 
 
 async def test_a_lone_surrogate_is_a_syntax_error(http: httpx.AsyncClient) -> None:

@@ -278,6 +278,15 @@ wheels = [
 ]
 
 [[package]]
+name = "archunitpython"
+version = "1.8.1"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/83/1f/db731b666894f2e924568ae449b83bff6944ce5bc065a213ff7cbade86f7/archunitpython-1.8.1.tar.gz", hash = "sha256:2d391317c8f0c637064665267bbdcd95ce0dfa164b2d0f6b6019076c124017e8", size = 413235, upload-time = "2026-10-06T11:44:49.692Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/cb/46/94ff161352061328e0b47df058813f8d1e496218e6a9c8a7e36061ece079/archunitpython-1.8.1-py3-none-any.whl", hash = "sha256:f8bc5f2cb8d662d4b0ea352bebaba99a2c07e03244b7e9792570814937812c2f", size = 88355, upload-time = "2026-10-06T11:44:48.399Z" },
+]
+
+[[package]]
 name = "argon2-cffi"
 version = "25.1.0"
 source = { registry = "https://pypi.org/simple" }
@@ -515,6 +524,7 @@ dev = [
     { name = "aiobotocore" },
     { name = "aiosqlite" },
     { name = "alembic" },
+    { name = "archunitpython" },
     { name = "argon2-cffi" },
     { name = "asyncmy" },
     { name = "asyncpg" },
@@ -638,6 +648,7 @@ requires-dist = [
     { name = "alembic", marker = "extra == 'oracle'", specifier = ">=1.20" },
     { name = "alembic", marker = "extra == 'postgres'", specifier = ">=1.20" },
     { name = "alembic", marker = "extra == 'sqlite'", specifier = ">=1.20" },
+    { name = "archunitpython", marker = "extra == 'dev'", specifier = ">=1.8.1,<2" },
     { name = "argon2-cffi", marker = "extra == 'all'", specifier = ">=25.1" },
     { name = "argon2-cffi", marker = "extra == 'auth'", specifier = ">=25.1" },
     { name = "argon2-cffi", marker = "extra == 'dev'", specifier = ">=25.1" },

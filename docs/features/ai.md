@@ -476,7 +476,9 @@ the history, for your own reports and billing disputes.
   its retry queue (below) for that organization and month. What other processes recorded since the action's
   snapshot can still be missed; those are calls that were in flight together, so the overshoot stays within
   the bound in [The limit](#the-limit). `reconcile_totals` clears the process's remembered totals of the
-  month it repairs (a context's own, which only err high, last until the context ends).
+  month it repairs (a context's own, which only err high, last until the context ends). Only the context that
+  made a call keeps its total: a call made in a `bast.context` opened inside an action is kept on that inner
+  context, so once it ends the action's later checks see that call through the process's 60 seconds only.
 - **The totals follow the records, not the other way round.** Deleting usage rows does not lower a total:
   see [Keeping and deleting usage rows](#keeping-and-deleting-usage-rows) for how to repair it.
 - **The Redis store needs Redis 7.** It sets each total's expiry with `EXPIRE ... NX`, which Redis 6 rejects:

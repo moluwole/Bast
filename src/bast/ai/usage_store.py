@@ -665,7 +665,9 @@ def _writing() -> Any:
 
 
 def _remember_on_owners(written_records: list[_Queued], written: dict[tuple[int, str], int]) -> None:
-    """Keep on each record's context, for its lifetime, the total its record's commit left (R43)."""
+    """Keep on each record's context, for its lifetime, the total its record's commit left (R43). Only the
+    calling context: an action that opened it (a `bast.context` inside the action) does not get it (Cody S1,
+    documented)."""
     for queued in written_records:
         owner = None if queued.owner is None else queued.owner()
         bucket = queued.bucket()

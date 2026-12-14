@@ -55,6 +55,13 @@ class SetAiLimit(Action):
         from bast.ai.models import AiLimit
 
         micros = _checked(limit)
+        if micros:  # a positive limit counts cost, which an unpriced model never has
+            from bast.ai import runtime
+
+            if any(model.price is None for model in runtime().config.models.values()):
+                raise InvalidInput(
+                    "AI limits need a price on every model", details={"limit": "Every model needs a price first"}
+                )
         row = await AiLimit.where(organization_id=ctx.organization_id).first()
         if row is None:
             row = AiLimit(organization_id=ctx.organization_id, limit_micros=micros)

@@ -117,5 +117,7 @@ and Bast adds no filter here either.
 
 ## Not built
 
-Retrieval over your records and agents that call your actions (the `ai` feature has neither yet), human approval for chosen actions, MCP resources and prompts, and OAuth sign-in for MCP clients (personal
-tokens are the sign-in until then) are not built. Until they exist, the guarantee above and your choice of what to mark are your protection.
+Retrieval over your records and agents that call your actions (the `ai` feature has neither yet), human
+approval for chosen actions, MCP resources and prompts, and OAuth sign-in for MCP clients (personal tokens are
+the sign-in until then) are not built. Until they exist, the guarantee above and your choice of what to mark
+are your protection.

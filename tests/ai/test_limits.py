@@ -204,7 +204,6 @@ async def test_limit_seen_across_processes_on_redis(redis_url: str, monkeypatch:
         await second.close()
 
 
-@pytest.mark.parametrize("limit", [None])
 async def test_ai_usage_summary(fake: FakeDriver, monkeypatch: pytest.MonkeyPatch) -> None:
     from bast import ai
     from bast.ai.usage_store import UsageSummary
@@ -219,7 +218,7 @@ async def test_ai_usage_summary(fake: FakeDriver, monkeypatch: pytest.MonkeyPatc
         assert await ai.usage() == UsageSummary(month="2027-05", total=Decimal("0.000024"), limit=Decimal("1.5"))
         assert await ai.usage(month="2027-04") == UsageSummary(month="2027-04", total=Decimal(0), limit=Decimal("1.5"))
     async with in_org(None):
-        assert await ai.usage() == UsageSummary(month="2027-05", total=Decimal(0), limit=None)
+        assert await ai.usage() == UsageSummary(month="2027-05", total=Decimal(0), limit=Decimal("0.00003"))  # the default
 
 
 def test_limit_without_store_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fresh_process: None) -> None:
@@ -373,3 +372,15 @@ def test_usage_index_is_organization_then_month(app: Bast) -> None:
     assert ("organization_id", "month") in indexed
     assert ("organization_id",) not in indexed
     assert ("month",) not in indexed
+
+
+@pytest.mark.parametrize("limit", [None])
+async def test_set_ai_limit_refuses_a_limit_while_a_model_is_unpriced(app: Bast) -> None:
+    """Without `AI_USAGE_LIMIT` startup does not check prices, so an organization's own limit would count
+    nothing for an unpriced model: a positive limit is refused; none or 0 is still accepted."""
+    _allow_setting_limits()
+    org = await new_organization("Acme")
+    with pytest.raises(InvalidInput, match="AI limits need a price on every model"):
+        await _set_limit(org, "5")
+    await _set_limit(org, "0")
+    await _set_limit(org, None)

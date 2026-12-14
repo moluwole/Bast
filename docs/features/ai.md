@@ -141,7 +141,8 @@ asyncio.run(main())
 A model call can take many seconds. A call made in a mutating action sits **inside that action's database
 transaction** for the whole time, holding what it holds. Prefer a [job](jobs.md), or an action declared
 `mutates = False`, for anything you do not need in the request itself. The usage record is written in a
-transaction of its own, so it does not lengthen the action's.
+transaction of its own, so it does not lengthen the action's (on SQLite that holds only until the action has
+written: see [Where usage is kept](#where-usage-is-kept)).
 
 <!-- skip: next "needs a built app with the ai feature on" -->
 ```python
@@ -284,8 +285,10 @@ Before each call Bast adds up the month's cost for the organization. At or over 
 `AiLimitReached` and nothing is sent. A call already running finishes, so an organization can end a month
 slightly over its limit.
 
-- **Every model needs a price once a limit is set**; otherwise its calls would cost nothing against it.
-  Startup stops, naming the model.
+- **Every model needs a price once `AI_USAGE_LIMIT` is set**; otherwise its calls would cost nothing against
+  it. Startup stops, naming the model. Without `AI_USAGE_LIMIT` that check does not run, so `set_ai_limit`
+  refuses a positive limit (`InvalidInput`: "AI limits need a price on every model") while any model is
+  unpriced. A limit of `0` or `null` is still accepted.
 - **`AI_USAGE_LIMIT` is the default for every organization**, not a cap over all of them: each organization
   has its own month and total. Without the `organizations` feature there is one app-wide total.
 - **A limit with no organization.** A call made with no organization (`org=None`) has its own total and its
@@ -311,9 +314,14 @@ read totals through `ai.usage()`.
 
 ### If the usage store is down
 
-- **With a limit set, a limit check fails closed:** the call raises `AiUnavailable` (503, `Retry-After: 1`)
-  before anything is sent, and a warning names the store and the error's type (at most one a minute).
-- **With no limit, nothing is checked**, so an unreachable store cannot stop a call.
+- **With the database store, a limit check fails closed whether or not `AI_USAGE_LIMIT` is set.** Each check
+  first reads the organization's `bast_ai_limits` row, since an organization can have a limit of its own. If
+  that read fails the call raises `AiUnavailable` (503, `Retry-After: 1`) before anything is sent, and a
+  warning names the store and the error's type (at most one a minute).
+- **With the Redis store, a check asks Redis only when `AI_USAGE_LIMIT` is set.** With no limit nothing is
+  checked, so an unreachable Redis cannot stop a call. With a limit, an unreachable Redis fails the check
+  closed in the same way.
+- **With the log-only store there is nothing to reach**, so nothing can fail.
 - **A record that cannot be written is skipped:** the answer is kept, and a warning is logged. That
   attempt's cost is missing from the month's total.
 
@@ -480,7 +488,7 @@ error mapped to its class. A driver that cannot be scripted overrides the `scrip
 | Message or symptom | Cause | Fix |
 |---|---|---|
 | `'ai' needs config/ai.py: define providers and models there` | no `config/ai.py` (an app built with `features=[...]` also needs `config_package=`) | add the file |
-| `The 'anthropic' driver needs its extra` | the built-in drivers are not shipped yet | use a driver from a package |
+| `The 'anthropic' driver needs its extra` | the built-in drivers are not shipped yet; the extra the message names is not published yet either, so installing it will not help | use a driver from a package |
 | `Unknown AI driver 'x' (available: ...)` | no built-in or entry-point driver has that name | install the package, or fix the name |
 | `no default AI model: set AI_MODEL or name one 'default'` | a call without `model=` and no default | set `AI_MODEL` or name a model `default` |
 | `no AI model named 'x' (defined: ...)` | the `model=` is not in `config/ai.py` | use a defined name |

@@ -36,6 +36,9 @@ class AiModule(Module):
         hooks.ai = AiRuntime(config=config, drivers=drivers, usage=usage)
 
         async def close() -> None:
+            from bast.ai.calling import finish_writes
+
+            await finish_writes()  # usage writes of cancelled callers land before their store closes
             for driver in drivers.values():
                 await driver.close()
             closing = getattr(usage, "close", None)

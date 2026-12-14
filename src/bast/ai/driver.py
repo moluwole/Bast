@@ -4,6 +4,7 @@ Nothing here imports a provider SDK. A driver maps these types to and from its p
 driver errors below, never the provider's exceptions.
 """
 
+import math
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
@@ -147,6 +148,8 @@ class RateLimitedError(DriverError):
     """The provider's rate limit: worth retrying after `retry_after` seconds when it says."""
 
     def __init__(self, message: str = "rate limited", *, retry_after: float | None = None) -> None:
+        if retry_after is not None and not (math.isfinite(retry_after) and retry_after >= 0):
+            raise ValueError(f"retry_after must be a finite number of seconds, zero or more, got {retry_after!r}")
         super().__init__(message)
         self.retry_after = retry_after
 

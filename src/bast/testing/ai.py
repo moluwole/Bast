@@ -294,7 +294,8 @@ def _usage(**fields: int) -> Any:
 
 @contextmanager
 def fake_ai(app: Bast) -> Generator[FakeDriver]:
-    """Swap every provider's driver for one `FakeDriver` while the block runs; script it, read its `requests`."""
+    """Swap every provider's driver for one `FakeDriver` while the block runs; script it, read its `requests`.
+    Its embeddings are each embeddings model's `dimensions` long."""
     from dataclasses import replace
 
     from bast.ai.drivers.fake import FakeDriver
@@ -305,7 +306,8 @@ def fake_ai(app: Bast) -> Generator[FakeDriver]:
     runtime = hooks.ai
     if "ai" not in app.features or runtime is None:
         raise ConfigurationError("This app has no ai: add 'ai' to features in config/app.py")
-    fake = FakeDriver("fake")
+    sizes = {m.model: m.dimensions for m in runtime.config.models.values() if m.dimensions is not None}
+    fake = FakeDriver("fake", model_dimensions=sizes)
     hooks.ai = replace(runtime, drivers={name: fake for name in runtime.drivers})
     try:
         yield fake

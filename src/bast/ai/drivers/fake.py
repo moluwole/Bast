@@ -31,9 +31,19 @@ class _Streamed:
 
 
 class FakeDriver:
-    def __init__(self, name: str, *, dimensions: int = 8, capabilities: Capabilities | None = None) -> None:
+    def __init__(
+        self,
+        name: str,
+        *,
+        dimensions: int = 8,
+        capabilities: Capabilities | None = None,
+        model_dimensions: Mapping[str, int] | None = None,
+    ) -> None:
         self.name = name
         self.dimensions = dimensions
+        """The length of a vector for a model `model_dimensions` does not name."""
+        self.model_dimensions: Mapping[str, int] = dict(model_dimensions or {})
+        """The length of each provider model's vectors (`fake_ai` sets each embeddings model's `dimensions`)."""
         self.capabilities = capabilities or Capabilities(True, True, True, True)
         self.requests: list[ModelRequest] = []
         self.last_usage: Usage | None = None
@@ -83,14 +93,14 @@ class FakeDriver:
         yield Finished(reply)
 
     async def embed(self, model: str, texts: list[str], timeout: float) -> Embeddings:
-        vectors = [self._vector(text) for text in texts]
+        size = self.model_dimensions.get(model, self.dimensions)
+        vectors = [self._vector(text, size) for text in texts]
         return Embeddings(vectors=vectors, usage=Usage(input=sum(len(t.split()) for t in texts)))
 
-    def _vector(self, text: str) -> list[float]:
+    @staticmethod
+    def _vector(text: str, size: int) -> list[float]:
         digest = hashlib.sha256(text.encode()).digest()
-        return [
-            digest[i % len(digest)] / 255 + (i // len(digest)) * 0.001 for i in range(self.dimensions)
-        ]
+        return [digest[i % len(digest)] / 255 + (i // len(digest)) * 0.001 for i in range(size)]
 
     async def close(self) -> None:
         return None

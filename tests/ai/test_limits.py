@@ -365,11 +365,14 @@ async def test_unlimited_check_reads_only_the_limit(fake: FakeDriver, monkeypatc
     await _ask(None)
 
 
-def test_usage_index_is_organization_then_month(app: Bast) -> None:
+def test_usage_index_is_organization_then_month_covering_the_cost(app: Bast) -> None:
+    """The limit check's sum reads the index alone: organization, month, then the cost it adds up."""
     from bast.ai.models import AiUsage
 
-    indexed = {tuple(column.name for column in index.columns) for index in AiUsage.__table__.indexes}
-    assert ("organization_id", "month") in indexed
+    indexes = {str(index.name): tuple(column.name for column in index.columns) for index in AiUsage.__table__.indexes}
+    assert indexes["ix_bast_ai_usage_organization_id_month_cost_micros"] == ("organization_id", "month", "cost_micros")
+    indexed = set(indexes.values())
+    assert ("organization_id", "month") not in indexed  # the covering index serves the same lookups
     assert ("organization_id",) not in indexed
     assert ("month",) not in indexed
 

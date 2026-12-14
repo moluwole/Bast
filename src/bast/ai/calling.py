@@ -5,6 +5,7 @@ API key reaches an error or a log line: errors are Bast's own, and logs name the
 """
 
 import asyncio
+import functools
 import json
 import logging
 import math
@@ -46,6 +47,12 @@ JSON_INSTRUCTION: Final = (
 
 _writing: set[asyncio.Future[None]] = set()
 """Usage writes still running after their caller was cancelled: held so they are not collected unfinished."""
+
+
+async def finish_writes() -> None:
+    """Wait for the usage writes still running after their callers were cancelled (at shutdown, before the
+    usage store and the drivers close). A write's own failure is the store's to log, not raised here."""
+    await asyncio.gather(*_writing, return_exceptions=True)
 
 
 def jitter() -> float:
@@ -286,6 +293,12 @@ def _correction(error: ValidationError) -> str:
     return f"That answer did not match the schema ({problems}). Answer again with only the corrected JSON object."
 
 
+@functools.lru_cache(maxsize=256)
+def _schema(type_: type[BaseModel]) -> dict[str, Any]:
+    """`type_`'s JSON schema, built once per type: drivers read it and do not change it."""
+    return type_.model_json_schema()
+
+
 async def extract[T: BaseModel](
     type_: type[T], prompt: str | Sequence[Message], *, model: str | None = None, system: str | None = None
 ) -> T:
@@ -294,7 +307,7 @@ async def extract[T: BaseModel](
     own retries and deadline, so `extract` can take up to twice the model's deadline."""
     named = _named(model, "chat")
     driver, _ = _driver(named)
-    schema = type_.model_json_schema()
+    schema = _schema(type_)
     if driver.capabilities.structured_output:
         fields: dict[str, Any] = {"output_schema": schema}
     else:
@@ -313,7 +326,8 @@ async def extract[T: BaseModel](
 
 
 async def embed(texts: Sequence[str], *, model: str | None = None) -> list[list[float]]:
-    """One vector per text, from an embeddings model."""
+    """One vector per text, from an embeddings model, each the model's `dimensions` long. A driver that answers
+    otherwise is a bug: logged (counts only) and raised as a generic `BastError`."""
     named = _named(model, "embeddings")
     batch = list(texts)
 
@@ -321,4 +335,13 @@ async def embed(texts: Sequence[str], *, model: str | None = None) -> list[list[
         return await driver.embed(named.model, batch, named.timeout)
 
     result = await _attempts(named, "embed", run, lambda embeddings: embeddings.usage)
-    return result.vectors
+    vectors = result.vectors
+    wrong = 0 if named.dimensions is None else sum(len(vector) != named.dimensions for vector in vectors)
+    if len(vectors) != len(batch) or wrong:
+        driver, _ = _driver(named)
+        logger.error(
+            "AI model %s: the driver (%s) answered %d vectors for %d texts, %d of them not %s long",
+            named.name, type(driver).__name__, len(vectors), len(batch), wrong, named.dimensions,
+        )
+        raise BastError()
+    return vectors

@@ -36,7 +36,8 @@ class AiUsage(Model):
     """Null until agent runs exist."""
 
     _bast_indexes: ClassVar[tuple[tuple[tuple[str, ...], str | None], ...]] = (
-        (("organization_id", "month"), None),  # the limit check's sum: one organization's month
+        # the limit check's sum of one organization's month, read from the index alone
+        (("organization_id", "month", "cost_micros"), None),
     )
 
     class Meta:

@@ -25,7 +25,7 @@ def config_package(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, b
     (package / "app.py").write_text('features = ["ai"]\n')
     if body is not None:
         (package / "ai.py").write_text(body)
-    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.syspath_prepend(str(tmp_path))  # pyright: ignore[reportUnknownMemberType]
     return name
 
 
@@ -38,7 +38,8 @@ def test_off_costs_nothing() -> None:
         "Bast(features=[], settings=Settings())\n"
         "assert 'bast.ai' not in sys.modules, 'bast.ai was imported'\n"
         "assert get_hooks().ai is None\n"
-        "assert not [t for t in registry.models if 'bast_ai_' in str(t)]\n"
+        "assert not [t for t in registry.metadata.tables if t.startswith('bast_ai_')], 'an ai table was built'\n"
+        "assert not {'AiUsage', 'AiLimit'} & set(registry.models), 'an ai model was registered'\n"
     )
     subprocess.run([sys.executable, "-c", script], check=True)
 
@@ -80,3 +81,33 @@ def test_a_bad_config_stops_startup(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     package = config_package(tmp_path, monkeypatch, "bad_ai_config", "providers = {}\nmodels = 3\n")
     with pytest.raises(ConfigurationError, match="models"):
         Bast(features=["ai"], settings=Settings(), config_package=package)
+
+
+async def test_shutdown_waits_for_usage_writes_before_closing_drivers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fresh_process: None
+) -> None:
+    import asyncio
+
+    from bast.ai import calling
+
+    package = config_package(tmp_path, monkeypatch, "shutdown_ai_config", CONFIG)
+    Bast(features=["ai"], settings=Settings(ai_model="default"), config_package=package)
+    ai = get_hooks().ai
+    assert ai is not None
+    order: list[str] = []
+
+    async def closed() -> None:
+        order.append("driver closed")
+
+    monkeypatch.setattr(ai.drivers["main"], "close", closed)
+
+    async def slow_write() -> None:
+        await asyncio.sleep(0.05)
+        order.append("usage written")
+
+    write = asyncio.ensure_future(slow_write())
+    calling._writing.add(write)  # pyright: ignore[reportPrivateUsage]
+    write.add_done_callback(calling._writing.discard)  # pyright: ignore[reportPrivateUsage]
+    for hook in get_hooks().shutdown:
+        await hook()
+    assert order == ["usage written", "driver closed"]

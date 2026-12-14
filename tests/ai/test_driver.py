@@ -221,3 +221,10 @@ def test_message_from_reply_without_text_has_only_the_tool_calls() -> None:
     message = Message.from_reply(ModelReply(text="", tool_calls=[call], stop="tool_calls", usage=Usage()))
     assert message.content == [call]
     assert message.provider_content is None
+
+
+@pytest.mark.parametrize("retry_after", [float("inf"), float("-inf"), float("nan"), -1, -0.5])
+def test_rate_limited_refuses_a_retry_after_that_is_not_finite_or_is_negative(retry_after: float) -> None:
+    with pytest.raises(ValueError, match="retry_after"):
+        RateLimitedError(retry_after=retry_after)
+    assert RateLimitedError(retry_after=0).retry_after == 0

@@ -10,6 +10,9 @@ from bast.ai.usage_store import UsageStore
 
 @dataclass(frozen=True)
 class AiRuntime:
+    """What the `ai` feature installed at startup, from `bast.ai.runtime()`: the checked `config/ai.py` (its
+    providers and named models), one driver per provider, and the usage store the features chose."""
+
     config: AiConfig
     drivers: Mapping[str, Driver]
     """Keyed by provider name."""

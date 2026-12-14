@@ -315,7 +315,7 @@ The store follows the features that are on:
 
 | Features | Store | Limit |
 |---|---|---|
-| `database` | rows in the `bast_ai_usage` table; the month's total is their sum, over an index on (organization, month) | `AI_USAGE_LIMIT`, per organization through `bast_ai_limits` |
+| `database` | rows in the `bast_ai_usage` table; the month's total is their sum, read from an index on (organization, month, cost) alone | `AI_USAGE_LIMIT`, per organization through `bast_ai_limits` |
 | no `database`, `jobs` on Redis | each record logged; a running total per organization and month in Redis | `AI_USAGE_LIMIT` for each; no per-organization override |
 | neither | each record logged as one `INFO` line on the `bast.ai.usage_store` logger, with the record's fields as structured fields | none: **startup refuses `AI_USAGE_LIMIT`**, since nothing could enforce it across processes |
 

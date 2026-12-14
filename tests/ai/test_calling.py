@@ -9,7 +9,7 @@ from contextlib import asynccontextmanager
 from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 import httpx
 import pytest
@@ -19,6 +19,7 @@ import bast
 from bast import Bast, Settings
 from bast.ai.driver import (
     Capabilities,
+    Embeddings,
     Message,
     ModelReply,
     ModelRequest,
@@ -44,6 +45,7 @@ models = {{
         "price": {{"input": 3, "output": 15}},
     }},
     "embed": {{"provider": "main", "model": "e-1", "kind": "embeddings", "dimensions": 8}},
+    "small": {{"provider": "main", "model": "e-small", "kind": "embeddings", "dimensions": 4}},
 }}
 """
 
@@ -136,14 +138,17 @@ def in_context(label: str = "test.call") -> Any:
 
 
 class SlowDriver(FakeDriver):
-    """Sleeps `delays[i]` seconds before its i-th reply (0 once they run out)."""
+    """Sleeps `delays[i]` seconds before its i-th reply (0 once they run out); `started` is set once it has
+    begun an attempt."""
 
     def __init__(self, delays: list[float]) -> None:
         super().__init__("slow")
         self.delays = delays
+        self.started = asyncio.Event()
 
     async def generate(self, request: ModelRequest) -> ModelReply:
         delay = self.delays.pop(0) if self.delays else 0
+        self.started.set()
         await asyncio.sleep(delay)
         return await super().generate(request)
 
@@ -291,13 +296,15 @@ async def test_attempt_timeout_is_retried(tmp_path: Path, monkeypatch: pytest.Mo
 async def test_deadline_stops_retries(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fresh_process: None) -> None:
     from bast import ai
 
-    make_app(tmp_path, monkeypatch, timeout=5, deadline=0.2, retries=5)
-    swap_driver(SlowDriver([10.0] * 6))
+    make_app(tmp_path, monkeypatch, timeout=60, deadline=0.2, retries=5)
+    slow = SlowDriver([60.0] * 6)
+    swap_driver(slow)
     started = time.monotonic()
     async with in_context():
         with pytest.raises(AiUnavailable):
-            await ai.generate("hi")
-    assert time.monotonic() - started < 0.5
+            await asyncio.wait_for(ai.generate("hi"), timeout=30)
+    assert time.monotonic() - started < 30  # well inside one attempt's 60 s: the deadline cut it, not the driver
+    assert len(slow.delays) == 5  # one attempt started, and none after the deadline
 
 
 async def test_a_wait_longer_than_the_time_left_ends_the_call_at_once(
@@ -451,7 +458,7 @@ async def test_cancelled_attempt_is_recorded_and_reraised(
             return await ai.generate("hi")
 
     task = asyncio.ensure_future(call())
-    await asyncio.sleep(0.05)
+    await slow.started.wait()  # the attempt is under way at the provider
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
@@ -581,9 +588,14 @@ async def test_a_drivers_own_timeout_error_is_a_driver_bug(
     assert leaked(caplog.records, PROMPT) == []
 
 
+DEADLINE = 0.5
+
+
 class SlowUsage(RecordingUsage):
+    """Writes each record in more than the whole deadline."""
+
     async def record(self, row: UsageRow) -> None:
-        await asyncio.sleep(0.4)
+        await asyncio.sleep(DEADLINE * 2)
         self.rows.append(row)
 
 
@@ -592,7 +604,7 @@ async def test_the_deadline_does_not_discard_a_finished_reply(
 ) -> None:
     from bast import ai
 
-    make_app(tmp_path, monkeypatch, timeout=5, deadline=0.1)
+    make_app(tmp_path, monkeypatch, timeout=5, deadline=DEADLINE)  # ample for the check and the reply
     driver = FakeDriver("main")
     driver.script(reply("finished"))
     swap_driver(driver)
@@ -650,6 +662,29 @@ async def test_extract_validates(fake: FakeDriver) -> None:
     assert fake.requests[0].output_schema == Weather.model_json_schema()
 
 
+class Counted(BaseModel):
+    """Counts how often its JSON schema is built."""
+
+    built: ClassVar[int] = 0
+    city: str
+
+    @classmethod
+    def model_json_schema(cls, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        Counted.built += 1
+        return super().model_json_schema(*args, **kwargs)
+
+
+async def test_extract_builds_a_types_schema_once(fake: FakeDriver) -> None:
+    from bast import ai
+
+    fake.script(reply('{"city": "Lagos"}'), reply('{"city": "Abuja"}'))
+    async with in_context():
+        await ai.extract(Counted, "where?")
+        await ai.extract(Counted, "and now?")
+    assert Counted.built == 1
+    assert fake.requests[0].output_schema == fake.requests[1].output_schema == Counted.model_json_schema()
+
+
 async def test_extract_retries_once_with_error_then_fails(fake: FakeDriver) -> None:
     from bast import ai
 
@@ -703,6 +738,47 @@ async def test_embed_returns_vectors_of_dimensions(fake: FakeDriver) -> None:
         vectors = await ai.embed(["late fee", "termination"], model="embed")
     assert len(vectors) == 2
     assert all(len(v) == 8 for v in vectors)
+
+
+async def test_fake_ai_embeds_at_each_models_dimensions(fake: FakeDriver) -> None:
+    from bast import ai
+
+    async with in_context():
+        assert [len(v) for v in await ai.embed(["a", "b"], model="small")] == [4, 4]
+        assert [len(v) for v in await ai.embed(["a"], model="embed")] == [8]
+
+
+class WrongVectors(FakeDriver):
+    """Answers `vectors` whatever it is asked."""
+
+    def __init__(self, vectors: list[list[float]]) -> None:
+        super().__init__("wrong")
+        self.vectors = vectors
+
+    async def embed(self, model: str, texts: list[str], timeout: float) -> Embeddings:
+        return Embeddings(vectors=self.vectors, usage=Usage(input=1))
+
+
+@pytest.mark.parametrize(
+    "vectors", [[[0.0] * 8], [[0.0] * 8, [0.0] * 8, [0.0] * 8], [[0.0] * 8, [0.0] * 7]], ids=["fewer", "more", "short"]
+)
+async def test_embed_refuses_a_wrong_answer(
+    fake: FakeDriver, usage: RecordingUsage, caplog: pytest.LogCaptureFixture, vectors: list[list[float]]
+) -> None:
+    from bast import ai
+    from bast.errors import BastError
+
+    swap_driver(WrongVectors(vectors))
+    caplog.set_level(logging.DEBUG)
+    async with in_context():
+        with pytest.raises(BastError) as raised:
+            await ai.embed([PROMPT, "second text"], model="embed")
+    assert type(raised.value) is BastError and raised.value.code == "internal_error"
+    assert [row.outcome for row in usage.rows] == ["succeeded"]  # the provider answered, and was paid
+    ours = [r for r in caplog.records if r.name.startswith("bast.ai") and r.levelno == logging.ERROR]
+    assert any("WrongVectors" in r.getMessage() or "vectors" in r.getMessage() for r in ours)
+    assert leaked(caplog.records, PROMPT) == []
+    assert leaked(caplog.records, "second text") == []
 
 
 async def test_embed_needs_an_embeddings_model(fake: FakeDriver) -> None:

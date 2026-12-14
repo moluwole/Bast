@@ -356,8 +356,9 @@ def _parse(url: str) -> "URL":
     return parsed
 
 
-FULL_TEXT_TIMEOUT: Final = 10.0
-"""How long `wait_for_full_text` waits, in seconds."""
+FULL_TEXT_TIMEOUT: Final = 30.0
+"""How long `wait_for_full_text` waits, in seconds. A fresh full-text index usually fills in under a second, but on a
+busy CI runner SQL Server 2017 once took more than 10."""
 
 
 async def wait_for_full_text(session: "AsyncSession | AsyncConnection") -> None:
@@ -365,7 +366,7 @@ async def wait_for_full_text(session: "AsyncSession | AsyncConnection") -> None:
     background, a short while after the commit); on every other database, and on SQL Server without the search
     feature's full-text catalog (search off, or on the memory backend), return at once.
 
-    Raises `AssertionError` when the index is still filling after 10 seconds."""
+    Raises `AssertionError` when the index is still filling after `FULL_TEXT_TIMEOUT` seconds."""
     from sqlalchemy import text
 
     from bast.database.dialect import dialect_name

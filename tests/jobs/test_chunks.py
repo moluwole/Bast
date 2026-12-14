@@ -288,6 +288,14 @@ def test_delivery_lost_is_exported() -> None:
     assert issubclass(error, Exception)
 
 
+def test_resumable_is_exported() -> None:
+    import bast.jobs
+    from bast.jobs.chunks import Resumable
+
+    assert "Resumable" in bast.jobs.__all__
+    assert bast.jobs.Resumable is Resumable
+
+
 def test_a_status_stored_before_checkpoints_existed_still_reads() -> None:
     """Redis stores a status as its JSON: one written by an older version has no `checkpoint`."""
     import json

@@ -25,6 +25,11 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   pluggable (`bast.search.drivers`) and proved by `bast.testing.search.DriverSuite`. See
   [Search](https://bast.readthedocs.io/en/latest/features/search/).
 
+- **`bast.jobs.Resumable`**: rows for `ctx.chunks` that keep a checkpoint of their own (`position`, `total`,
+  `resume(checkpoint)`), such as a keyset over ids. The loop stores their position as each chunk commits, and a
+  retry resumes from it, so rows deleted between attempts shift nothing. The search reindex reads its records
+  this way.
+
 ### Changed
 
 - A GraphQL relation load the database refuses as busy (a lock wait that timed out, or a statement stopped at

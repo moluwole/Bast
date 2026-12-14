@@ -309,6 +309,48 @@ generator over every row. Read them in a fixed order, as `order_by("id")` does a
 itself changes (such as "customers not yet imported"), or the retry skips the wrong ones.
 `panther jobs:retry` of a parked job resumes too.
 
+**Rows that resume themselves.** Rows that know where they stand can keep their own checkpoint instead of a
+count of rows: implement `bast.jobs.Resumable`, with a `position` (a whole number of 0 or more, such as the last
+id handed out), a `total` (or `None`), and `resume(checkpoint)`, which gives the rows after a checkpoint. Iterating
+them is `resume(0)`. The loop then stores `position` as each chunk commits, and a retry starts at
+`resume(checkpoint)`: it neither reads the committed rows again nor counts them, so rows deleted between attempts
+shift nothing. A keyset read over ids is the usual case: [search's reindex](search.md) reads its records this way.
+`done` still counts the rows committed, over every attempt, and `total` is the rows' own.
+
+```python
+import asyncio
+from collections.abc import AsyncIterator
+
+from bast.jobs import Resumable
+
+
+class EvenIds:
+    """The ids 2, 4, ... up to `last`, resuming after the last one handed out."""
+
+    def __init__(self, last: int) -> None:
+        self.last = last
+        self.position = 0
+        self.total: int | None = last // 2
+
+    def __aiter__(self) -> AsyncIterator[int]:
+        return self.resume(0)
+
+    async def resume(self, checkpoint: int) -> AsyncIterator[int]:
+        for record_id in range(checkpoint + 1, self.last + 1):
+            if record_id % 2 == 0:
+                self.position = record_id
+                yield record_id
+
+
+async def main() -> None:
+    rows = EvenIds(10)
+    assert isinstance(rows, Resumable)
+    assert [record_id async for record_id in rows.resume(6)] == [8, 10]  # what a retry after 6 reads
+
+
+asyncio.run(main())
+```
+
 The loop writes `done` itself, and its `done` counts committed rows only, so you do not need
 `ctx.progress` inside it. If you call it there, that is your own report: it holds until the next chunk
 commits, it stays in the status after a failed attempt until the retry's first chunk commits, and its

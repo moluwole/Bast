@@ -15,7 +15,10 @@ pre-release, pin the exact version. The `Bast` package on PyPI also holds 1.x: a
 1.x, and a range such as `Bast==2.*` behaves differently per tool until 2.0.0 exists (pip falls back to
 the newest pre-release, uv refuses it unless you pass `--prerelease=allow`).
 
-## Unreleased
+## 2.0.0a1
+
+These changes are between the development snapshots of `main` and 2.0.0a1. A project started on 2.0.0a1
+has nothing to do here; a project built on an earlier snapshot of `main` works through them.
 
 ### JSON nested more than 64 levels deep is refused on every door (`REQUEST_MAX_JSON_DEPTH`)
 
@@ -33,11 +36,6 @@ the setting, up to 200. A GraphQL variable's value sits two levels below the bod
 
 **A JSON body to `POST /graphql` must be UTF-8**, without a byte order mark: a body in UTF-16 or UTF-32, or
 starting with a UTF-8 BOM, is now `400` "Unable to parse request body as JSON", as it already was over REST.
-
-## 2.0.0a1
-
-These changes are between the development snapshots of `main` and 2.0.0a1. A project started on 2.0.0a1
-has nothing to do here; a project built on an earlier snapshot of `main` works through them.
 
 ### GraphQL documents have a shape bound, on HTTP and the WebSocket
 

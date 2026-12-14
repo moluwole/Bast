@@ -25,7 +25,8 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
   (`GRAPHQL_MAX_DOCUMENT_BYTES`, 64 KiB on HTTP; `GRAPHQL_MAX_SUBSCRIPTION_DOCUMENT_BYTES`, 8 KiB, on the
   WebSocket; then `GRAPHQL_MAX_TOKENS`, `GRAPHQL_MAX_SELECTIONS`, `GRAPHQL_MAX_OVERLAPS`), so the slowest
   document let through at the defaults takes a few milliseconds of loop time, not seconds. Raising them raises that.
-  Variables are not covered by these bounds: they are checked as the operation runs, within `REQUEST_MAX_BYTES`.
+  Variables are not covered by these bounds: they are checked as the operation runs, within `REQUEST_MAX_BYTES`
+  and `REQUEST_MAX_JSON_DEPTH` (64 levels, the whole body counted).
 - A GraphQL request holds at most `GRAPHQL_MAX_CONNECTIONS` (1) database connections at once: root fields
   and relation loads wait their turn, so a wide query cannot take the pool (while the setting stays below
   the pool size). At the default, its root fields read one after another rather than in parallel.
@@ -284,6 +285,8 @@ re-check. Beyond those:
 - CORS is built in and closed by default ([how](how-to/cors.md)). The cross-site guard is built in and on
   by default ([how](how-to/csrf.md)). Action middleware cannot use the
   database, does not run for jobs, and cannot change an action's input or result.
+- JSON is nested at most `REQUEST_MAX_JSON_DEPTH` (64) arrays and objects deep, on every door (REST, GraphQL over
+  HTTP and the WebSocket, `/realtime`, `/mcp`): deeper is refused before it is decoded. There is no per-field depth.
 - Every request body is capped: at `REQUEST_MAX_BYTES` (1 MiB) on every door, at
   `REQUEST_UPLOAD_MAX_BYTES` (10 MB) for multipart bodies on upload routes and GraphQL, and at the link's own
   `max_bytes` on a signed upload link. One cap covers the whole body: there is no per-action or

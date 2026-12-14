@@ -49,8 +49,15 @@ def app_key(fresh_process: None) -> Iterator[None]:
 
 def test_a_body_that_is_not_json_is_not_kept() -> None:
     with pytest.raises(InvalidInput) as raised:
-        _json_object(b'{"password": "hunter2"')
+        _json_object(b'{"password": "hunter2"', 64)
     assert_unchained(raised.value)
+
+
+def test_a_body_nested_too_deeply_is_not_kept() -> None:
+    with pytest.raises(InvalidInput) as raised:
+        _json_object(b'{"password": ' + b"[" * 100 + b'"hunter2"' + b"]" * 100 + b"}", 64)
+    assert_unchained(raised.value)
+    assert "hunter2" not in str(raised.value)
 
 
 def test_a_multipart_field_that_is_not_utf8_is_not_kept() -> None:

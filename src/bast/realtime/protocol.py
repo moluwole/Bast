@@ -19,6 +19,8 @@ from typing import Any, Final, cast
 
 import orjson
 
+from bast.json_depth import too_deep, too_deep_message
+
 MAX_ID_LENGTH: Final = 64
 """The longest message id a client may send."""
 
@@ -81,8 +83,11 @@ _ORDER: Final[dict[str, tuple[str, ...]]] = {
 _FIELDS: Final[dict[str, frozenset[str]]] = {kind: frozenset(names) for kind, names in _ORDER.items()}
 
 
-def parse(text: str | bytes) -> ClientMessage:
-    """The message `text` holds; `ProtocolError` for anything that is not one well-formed client message."""
+def parse(text: str | bytes, *, max_depth: int) -> ClientMessage:
+    """The message `text` holds; `ProtocolError` for anything that is not one well-formed client message,
+    one nested more than `max_depth` deep (`REQUEST_MAX_JSON_DEPTH`) included."""
+    if too_deep(text, max_depth):
+        raise ProtocolError(too_deep_message(max_depth))
     try:
         decoded: object = orjson.loads(text)
     except orjson.JSONDecodeError:

@@ -277,11 +277,9 @@ class DriverSuite:
         assert await driver.highest_id("SuiteNote", globex) == theirs
 
     async def _delete_by_raw_sql(self, search_app: "Bast", *ids: int) -> None:
-        from sqlalchemy import delete
-
-        table = _note().__table__
+        name = _note().__table__.name  # the suite's own table; the ids are whole numbers
         async with search_app.database.engine.begin() as conn:
-            await conn.execute(delete(table).where(table.c.id.in_(ids)))
+            await conn.exec_driver_sql(f"DELETE FROM {name} WHERE id IN ({', '.join(str(int(i)) for i in ids)})")
 
     async def _candidates(self, org: int, q: str) -> list[int]:
         """The record ids the driver itself matches (an external driver's orphans included; every hit is

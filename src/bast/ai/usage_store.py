@@ -580,7 +580,7 @@ class DatabaseUsage:
         key = total_key(organization_id)
         total = await _current_total(key, month)
         read = 0 if total is None else total.total_micros
-        own = 0 if owner is None else owner.ai_totals.get((key, month), 0)
+        own = 0 if owner is None or owner.ai_totals is None else owner.ai_totals.get((key, month), 0)
         known = max(read, self._remembered(key, month) or 0, own)
         return from_micros(known + self._queued_micros(key, month))
 
@@ -634,6 +634,8 @@ def _remember_on_owners(written_records: list[_Queued], written: dict[tuple[int,
         bucket = queued.bucket()
         if owner is None or bucket is None or bucket not in written:
             continue
+        if owner.ai_totals is None:
+            owner.ai_totals = {}
         owner.ai_totals[bucket] = max(owner.ai_totals.get(bucket, 0), written[bucket])
 
 

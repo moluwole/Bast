@@ -286,6 +286,35 @@ async def test_stopword_only_query_never_errors(searchshop: Bast) -> None:
         assert (ids(page), page.next_cursor, page.facets) == ([], None, {"status": {}}), q
 
 
+async def test_an_underscore_is_a_word_no_engine_indexes(searchshop: Bast) -> None:
+    """Review Focus 2: `_` is a `\\w` word, so `q="_"` and `q="fee _"` reach every engine, and none errors. No engine
+    indexes `_` as a word (PostgreSQL's and SQLite's tokenizers drop it; MySQL and MariaDB make a word under 3
+    characters optional; SQL Server's word breaker keeps no token for it): `_` alone finds nothing, and `fee _`
+    finds what `fee` finds."""
+    org = await make_org("acme")
+    late = await make_contract(org, "Late fee", "charged on overdue invoices")
+    overdue = await make_contract(org, "Invoice", "the tenant pays an overdue fee")
+    await make_contract(org, "Office lease", "nothing about it")
+    page = await search(CLERK, org, "_", facets=True)
+    assert (ids(page), page.next_cursor, page.facets) == ([], None, {"status": {}})
+    page = await search(CLERK, org, "fee _", facets=True)
+    assert (sorted(ids(page)), page.facets) == (sorted([late, overdue]), {"status": {"open": 2}})
+
+
+async def test_a_phrase_with_a_stopword_or_a_short_word_never_errors(searchshop: Bast) -> None:
+    """Minor 9, aimed at MySQL and MariaDB, where `+"fee of the month"` and `+"a late fee"` hold words InnoDB never
+    indexes (stopwords, words under 3 characters): such a phrase never errors, finds the text that holds it
+    verbatim, and the dropped words still keep their place, as PostgreSQL's `phraseto_tsquery` keeps the distance
+    (`"fee of month"` is not `fee of the month`). The same on every database."""
+    org = await make_org("acme")
+    month = await make_contract(org, "Billing", "the fee of the month is due")
+    late = await make_contract(org, "Billing", "we charge a late fee on overdue invoices")
+    await make_contract(org, "Billing", "the month fee is charged late")
+    found = {q: ids(await search(CLERK, org, q)) for q in ('"fee of the month"', '"a late fee"', '"charge a late"')}
+    assert found == {'"fee of the month"': [month], '"a late fee"': [late], '"charge a late"': [late]}
+    assert ids(await search(CLERK, org, '"fee of month"')) == []
+
+
 async def test_unusable_query_refused(searchshop: Bast) -> None:
     org = await make_org("acme")
     with pytest.raises(InvalidInput) as refused:

@@ -1,0 +1,149 @@
+"""The driver interface, the driver registry and the fake driver."""
+
+import importlib.metadata
+import sys
+from collections.abc import Mapping
+from typing import Any
+
+import pytest
+from pydantic import SecretStr
+
+from bast.ai.driver import (
+    Driver,
+    DriverError,
+    Finished,
+    Message,
+    ModelReply,
+    ModelRequest,
+    RateLimitedError,
+    TemporaryError,
+    TextDelta,
+    Usage,
+)
+from bast.ai.drivers import driver_for
+from bast.ai.drivers.fake import FakeDriver
+from bast.errors import ConfigurationError
+
+
+def make_driver(**options: Any) -> FakeDriver:
+    driver = driver_for("fake")("main", options)
+    assert isinstance(driver, FakeDriver)
+    return driver
+
+
+def request(text: str = "hi", model: str = "m") -> ModelRequest:
+    return ModelRequest(model=model, system=None, messages=[Message(role="user", content=text)])
+
+
+def reply(text: str, usage: Usage | None = None) -> ModelReply:
+    return ModelReply(text=text, tool_calls=[], stop="end", usage=usage or Usage())
+
+
+async def test_fake_replies_in_order() -> None:
+    driver = make_driver()
+    driver.script(reply("one"), reply("two"))
+    assert (await driver.generate(request())).text == "one"
+    assert (await driver.generate(request())).text == "two"
+
+
+async def test_fake_records_requests() -> None:
+    driver = make_driver()
+    driver.script(reply("a"), reply("b"))
+    first, second = request("x"), request("y")
+    await driver.generate(first)
+    await driver.generate(second)
+    assert driver.requests == [first, second]
+
+
+async def test_fake_raises_scripted_error() -> None:
+    driver = make_driver()
+    driver.script(RateLimitedError(retry_after=3.0), TemporaryError("down"), reply("ok"))
+    with pytest.raises(RateLimitedError) as limited:
+        await driver.generate(request())
+    assert limited.value.retry_after == 3.0
+    with pytest.raises(DriverError):
+        await driver.generate(request())
+    assert (await driver.generate(request())).text == "ok"
+
+
+async def test_fake_streams_pieces_then_finished() -> None:
+    driver = make_driver()
+    usage = Usage(input=3, output=2)
+    driver.script(["Hel", "lo"], reply("scripted", usage))
+    events = [event async for event in driver.stream(request())]
+    assert events[:2] == [TextDelta("Hel"), TextDelta("lo")]
+    last = events[-1]
+    assert isinstance(last, Finished) and last.reply.text == "Hello" and len(events) == 3
+    # a full reply streams as one piece, then Finished carrying its usage
+    events = [event async for event in driver.stream(request())]
+    assert events[0] == TextDelta("scripted")
+    assert isinstance(events[-1], Finished) and events[-1].reply.usage == usage
+
+
+async def test_fake_generate_joins_a_streamed_script() -> None:
+    driver = make_driver()
+    driver.script(["a", "b"])
+    assert (await driver.generate(request())).text == "ab"
+
+
+async def test_fake_embeddings_are_deterministic_and_sized() -> None:
+    driver = make_driver(dimensions=5)
+    first = await driver.embed("e", ["late fee", "termination"], 5.0)
+    again = await driver.embed("e", ["late fee"], 5.0)
+    assert [len(v) for v in first.vectors] == [5, 5]
+    assert first.vectors[0] == again.vectors[0] != first.vectors[1]
+    assert len((await make_driver().embed("e", ["x"], 5.0)).vectors[0]) == 8
+
+
+def test_fake_capabilities_default_true_and_narrow() -> None:
+    assert all(vars(make_driver().capabilities).values())
+    narrowed = make_driver(capabilities={"tools": False}).capabilities
+    assert narrowed.tools is False and narrowed.streaming is True
+    with pytest.raises(ConfigurationError, match="bogus"):
+        make_driver(capabilities={"bogus": True})
+
+
+def test_fake_options_are_checked() -> None:
+    with pytest.raises(ConfigurationError, match="'colour'"):
+        make_driver(colour="red")
+    with pytest.raises(ConfigurationError, match="api_key is not set"):
+        make_driver(api_key_required=True)
+    make_driver(api_key_required=True, api_key=SecretStr("k"))
+    make_driver(api_key=None)
+
+
+def test_fake_driver_satisfies_the_interface() -> None:
+    driver: Driver = make_driver()
+    assert driver.name == "main"
+
+
+def test_driver_for_unknown_lists_names() -> None:
+    with pytest.raises(ConfigurationError, match=r"'nope'.*available:.*fake"):
+        driver_for("nope")
+
+
+def test_driver_for_entry_point(monkeypatch: pytest.MonkeyPatch) -> None:
+    def factory(name: str, options: Mapping[str, Any]) -> Driver:
+        return FakeDriver(name)
+
+    class FakeEntryPoint:
+        name = "mistral"
+
+        def load(self) -> Any:
+            return factory
+
+    def entry_points(**_: Any) -> list[FakeEntryPoint]:
+        return [FakeEntryPoint()]
+
+    monkeypatch.setattr(importlib.metadata, "entry_points", entry_points)
+    assert driver_for("mistral") is factory
+    with pytest.raises(ConfigurationError, match="mistral"):
+        driver_for("other")
+
+
+@pytest.mark.parametrize("name", ["anthropic", "openai"])
+def test_missing_extra_names_install(name: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, name, None)
+    monkeypatch.setitem(sys.modules, f"bast.ai.drivers.{name}", None)
+    with pytest.raises(ConfigurationError, match=rf"pip install 'Bast\[{name}\]'"):
+        driver_for(name)

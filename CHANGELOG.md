@@ -12,15 +12,6 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ## [Unreleased]
 
-### Fixed
-
-- A GraphQL document of more than one operation sent without `operationName` is refused, as GraphQL over HTTP
-  asks: `POST /graphql` answers 400 `bad_request` ("This document has more than one operation: `operationName` must
-  name the one to run"), and a WebSocket
-  `subscribe` is answered `error` (`bad_request`), before an operation is picked, so nothing is validated, no
-  policy is checked and no action runs. It ran the first operation of the document instead. A document of one
-  operation still needs no `operationName`.
-
 ### Security
 
 - A GraphQL document with a syntax error is parsed once, not twice, on `POST /graphql` and on a WebSocket
@@ -76,6 +67,15 @@ Install it pinned, `pip install "Bast[sqlite,auth]==2.0.0a1"`. A plain `pip inst
   [Upgrading to 2.0 from 1.x](https://github.com/moluwole/Bast/blob/main/UPGRADE.md#upgrading-to-20-from-1x).
   The last 1.x source is at the [`v1-final`](https://github.com/moluwole/Bast/tree/v1-final) tag.
 - Python 3.12 or newer is required.
+
+### Fixed
+
+- A GraphQL document of more than one operation sent without `operationName` is refused, as GraphQL over HTTP
+  asks: `POST /graphql` answers 400 `bad_request` ("This document has more than one operation: `operationName` must
+  name the one to run"), and a WebSocket
+  `subscribe` is answered `error` (`bad_request`), before an operation is picked, so nothing is validated, no
+  policy is checked and no action runs. It ran the first operation of the document instead. A document of one
+  operation still needs no `operationName`.
 
 ### Security
 

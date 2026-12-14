@@ -292,7 +292,10 @@ def _mysql_boolean(terms: Terms) -> str:
     """The boolean-mode query: every word and phrase required (`+late +fee +"late fee"`), except a word InnoDB
     never indexes (a stopword, or under 3 characters), which `+` would make match nothing: it is left optional,
     so it never filters, as PostgreSQL drops stopwords. A query of only such words matches nothing."""
-    words = (word if word in MYSQL_STOPWORDS or len(word) < MYSQL_MIN_TOKEN_CHARS else f"+{word}" for word in terms.words)
+    words = (
+        word if word.lower() in MYSQL_STOPWORDS or len(word) < MYSQL_MIN_TOKEN_CHARS else f"+{word}"
+        for word in terms.words
+    )
     return " ".join((*words, *(f"+{phrase}" for phrase in _quoted(Terms((), terms.phrases)))))
 
 
@@ -375,6 +378,7 @@ def match_and_rank(
 
     if not terms.words and not terms.phrases:
         raise ValueError("a search needs at least one word or phrase")
+    terms = terms.typed()  # each engine folds the words as it folds the stored text
     if dialect == "postgresql":
         return _postgres_match(entries, terms, language, weights)
     if dialect in MYSQL_FAMILY:

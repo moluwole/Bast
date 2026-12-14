@@ -411,3 +411,17 @@ async def test_ranking_reads_the_text_only_for_the_page(searchshop: Bast, monkey
     carried = {(sub.name, name) for sub in subqueries(ranking) for name in sub.c.keys() if name in TEXT_COLUMNS}
     assert carried == set()
     assert {column.name for column in ranking.selected_columns} >= set(TEXT_COLUMNS)
+
+
+@pytest.mark.parametrize("word", ["Straße", "Weiß", "İstanbul", "ﬁnance"])
+async def test_a_word_typed_as_stored_is_found(searchshop: Bast, word: str) -> None:
+    """A word typed exactly as it is stored is found, on every database, even when its casefold is not its lowercase
+    (`ß` folds to `ss`, `İ` to `i` and a combining dot, the ligature `ﬁ` to `fi`): the engine folds the query word
+    the way it folds the stored text, so Bast hands it the word as typed, not casefolded."""
+    org = await make_org("acme")
+    wanted = await make_contract(org, f"{word} office")
+    await make_contract(org, "Other office")
+    page = await search(CLERK, org, word)
+    assert ids(page) == [wanted]
+    hit = page.hits[0]
+    assert [hit.snippet[start:end] for start, end in hit.matches] == [word]

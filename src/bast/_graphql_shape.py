@@ -32,6 +32,10 @@ bisection rather than by a scan of the document from its start: `IndexedSource.g
 node, and, for one at several, graphql-core's `graphql.language.location.get_locations`, which this module replaces
 with `_get_locations` (the same answer; any other source is left to graphql-core).
 
+The document is parsed once, here, even when it does not parse: Strawberry would parse it again to answer its
+syntax error (from a plain `Source`, located by a scan), so this module replaces the `parse` Strawberry calls with
+`_parse`, which raises the error of this parse instead (the same error: same text, same options, same locations).
+
 The walk stops at the first bound it passes, so it costs at most `GRAPHQL_MAX_SELECTIONS` steps.
 """
 
@@ -39,9 +43,10 @@ import re
 from bisect import bisect_right
 from itertools import accumulate
 from collections.abc import Iterator, Sequence
-from typing import Final
+from typing import Any, Final
 
 import graphql.language.location as graphql_location
+import strawberry.schema.schema as strawberry_schema
 from graphql import (
     ASTValidationRule,
     DocumentNode,
@@ -195,6 +200,31 @@ _get_locations.graphql_get_locations = _graphql_get_locations  # pyright: ignore
 graphql_location.get_locations = _get_locations  # `GraphQLError` imports it from there on each error
 
 
+_SYNTAX_ERROR: Final = "bast_syntax_error"
+"""The `parse_options` key under which `ShapeLimiter.on_parse` leaves the error its parse raised, for `_parse`."""
+
+_strawberrys_parse: Final = strawberry_schema.parse  # pyright: ignore[reportPrivateImportUsage]  # graphql's
+_graphql_parse: Final = getattr(  # graphql-core's own, even when this module is imported again
+    _strawberrys_parse, "graphql_parse", _strawberrys_parse
+)
+
+
+def _parse(source: Any, **options: Any) -> DocumentNode:
+    """graphql-core's `parse`, which Strawberry's `_parse_operation_document` calls with the request's
+    `parse_options` when no extension has parsed the document: given `_SYNTAX_ERROR`, the error
+    `ShapeLimiter.on_parse` got from parsing the same text with the same options, it raises that error and parses
+    nothing, so a document that does not parse is parsed once. Strawberry answers it as it answers any syntax
+    error, on every door."""
+    error = options.pop(_SYNTAX_ERROR, None)
+    if isinstance(error, GraphQLError):
+        raise error
+    return _graphql_parse(source, **options)
+
+
+_parse.graphql_parse = _graphql_parse  # pyright: ignore[reportFunctionMemberAccess]
+strawberry_schema.parse = _parse  # pyright: ignore[reportPrivateImportUsage]  # `_parse_operation_document` looks it up there on each request
+
+
 class ShapeLimiter(SchemaExtension):
     """Caps the parser at `max_tokens`, refuses before validation a document over `shape_error`'s bounds, and
     validates one within them itself (`validate_document`, suggestions hidden unless `suggestions`):
@@ -214,15 +244,18 @@ class ShapeLimiter(SchemaExtension):
 
     def on_parse(self) -> Iterator[None]:
         """Parse into an `IndexedSource`, which Strawberry then uses (it parses only a document not yet parsed).
-        A document that does not parse is left to Strawberry, which parses it again to answer its syntax error:
-        a second pass that the token and size caps bound, and that stops where the first did."""
+        The error of a document that does not parse is left in `parse_options` for `_parse`, which Strawberry
+        calls next: it raises it rather than parse the document again. The key is taken out again once
+        Strawberry's parse is done. Until then, any other `on_parse` hook that parses with `parse_options`
+        would see it. Bast's schema has none: `build_schema` lists its extensions itself."""
         context = self.execution_context
         if context.graphql_document is None and context.query:
             try:
                 context.graphql_document = parse(IndexedSource(context.query), **context.parse_options)
-            except GraphQLError:
-                pass
+            except GraphQLError as error:
+                context.parse_options[_SYNTAX_ERROR] = error  # pyright: ignore[reportGeneralTypeIssues]  # for `_parse`
         yield
+        context.parse_options.pop(_SYNTAX_ERROR, None)  # pyright: ignore[reportGeneralTypeIssues]
 
     def on_validate(self) -> Iterator[None]:
         context = self.execution_context

@@ -23,7 +23,7 @@ far, set when a stream is closed early. A driver without the attribute skips tha
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
@@ -185,22 +185,33 @@ class DriverSuite:
         assert final.text == "done"
         assert final.stop == "end"
 
+    @pytest.fixture
+    def received_requests(self, driver: Driver) -> Callable[[], Sequence[ModelRequest]]:
+        """What the driver received, as requests, for `provider_content_replayed`. The default reads the
+        `requests` a recording driver (the fake) keeps; override it to read a recorded exchange."""
+        recorded = getattr(driver, "requests", None)
+        if recorded is None:
+            pytest.skip("this driver does not record what it receives: override received_requests")
+        return lambda: recorded
+
     async def test_provider_content_replayed(
-        self, driver: Driver, chat_model: str, script: Callable[..., None]
+        self,
+        driver: Driver,
+        chat_model: str,
+        script: Callable[..., None],
+        received_requests: Callable[[], Sequence[ModelRequest]],
     ) -> None:
-        """The reply carries `provider_content` through untouched, and the next request (an agent run's
-        history with that reply in it) is accepted. The messages have no field for it: the agent layer
-        hands the reply back to the driver, which is why identity matters."""
+        """A reply's `provider_content`, replayed through `Message.from_reply`, reaches the driver unchanged."""
         from bast.ai.driver import Message
 
         content = {"blocks": [{"type": "thinking", "text": "hmm"}]}
         script(_reply("one", provider_content=content), _reply("two"))
         first = await driver.generate(_request(chat_model, "hi"))
         assert first.provider_content is content
-        second = await driver.generate(
-            _request(chat_model, "hi", Message(role="assistant", content="one"), "and?")
-        )
-        assert second.text == "two"
+        await driver.generate(_request(chat_model, "hi", Message.from_reply(first), "and?"))
+        replayed = received_requests()[-1].messages[1]
+        assert replayed.role == "assistant"
+        assert replayed.provider_content is content
 
     async def test_stream_order_and_final_usage(
         self, driver: Driver, chat_model: str, script: Callable[..., None]

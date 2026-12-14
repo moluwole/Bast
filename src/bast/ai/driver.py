@@ -59,6 +59,16 @@ Part = TextPart | ToolCall | ToolResult
 class Message:
     role: Literal["user", "assistant"]
     content: str | Sequence[Part]
+    provider_content: object = None
+    """Set on an assistant message built from a reply; a driver sends it back unchanged instead of
+    rebuilding the content from `content`."""
+
+    @classmethod
+    def from_reply(cls, reply: "ModelReply") -> "Message":
+        """The assistant message that replays `reply`: its text and tool calls, and its `provider_content`."""
+        parts: list[Part] = [TextPart(reply.text)] if reply.text else []
+        parts.extend(reply.tool_calls)
+        return cls(role="assistant", content=parts, provider_content=reply.provider_content)
 
 
 @dataclass(frozen=True)

@@ -19,6 +19,8 @@ from bast.ai.driver import (
     RefusedError,
     TemporaryError,
     TextDelta,
+    TextPart,
+    ToolCall,
     Usage,
 )
 from bast.ai.drivers import driver_for
@@ -173,3 +175,22 @@ def test_rate_limited_and_refused_fields_are_keyword_only() -> None:
         RateLimitedError("x", 2.5)  # type: ignore[misc]
     with pytest.raises(TypeError):
         RefusedError("x", "violence")  # type: ignore[misc]
+
+
+def test_message_from_reply_keeps_text_tool_calls_and_provider_content() -> None:
+    sentinel = object()
+    call = ToolCall(id="c1", name="lookup", arguments={"q": "x"})
+    source = ModelReply(
+        text="thinking aloud", tool_calls=[call], stop="tool_calls", usage=Usage(), provider_content=sentinel
+    )
+    message = Message.from_reply(source)
+    assert message.role == "assistant"
+    assert message.content == [TextPart("thinking aloud"), call]
+    assert message.provider_content is sentinel
+
+
+def test_message_from_reply_without_text_has_only_the_tool_calls() -> None:
+    call = ToolCall(id="c1", name="lookup", arguments={})
+    message = Message.from_reply(ModelReply(text="", tool_calls=[call], stop="tool_calls", usage=Usage()))
+    assert message.content == [call]
+    assert message.provider_content is None

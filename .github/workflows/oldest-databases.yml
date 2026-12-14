@@ -200,7 +200,9 @@ jobs:
   test-mssql-oldest:
     # Pinned: Microsoft's apt repository fails its signature check on newer runner images.
     runs-on: ubuntu-24.04
-    timeout-minutes: 30  # a hang fails the job, not six hours later
+    # 45, not 30, as ci.yml's test-mssql: the full-text image and the search proofs add about 9 minutes to the serial
+    # suite. A hang still fails the job.
+    timeout-minutes: 45
     # SQL Server is not a service container: search needs its Full-Text Search component, which Microsoft's image
     # leaves out, so a step builds scripts/docker/mssql-fts-2017 (FROM the pinned 2017-latest image, 2017 CU31,
     # 14.0.3570.2) and runs it.
@@ -284,7 +286,8 @@ jobs:
             --deselect tests/search/test_tables.py::test_sqlite_triggers_keep_the_index_in_step \
             --deselect tests/search/test_tables.py::test_mysql_text_is_case_insensitive | tee proofs.txt
           if grep -q SKIPPED proofs.txt; then echo "a live SQL Server proof was skipped" >&2; exit 1; fi
-      - run: uv run pytest -v  # serial: tests/conftest.py gives xdist workers their own database on Postgres only
+      # tests/search already ran in the proofs step, with every SQL Server test required to run: not twice.
+      - run: uv run pytest -v --ignore=tests/search  # serial: tests/conftest.py gives xdist workers their own database on Postgres only
 
   # SQLite is not a server, it is the library inside Python, and every Python the other jobs use bundles a recent
   # one. So this job builds SQLite 3.35.5 (the oldest supported: RETURNING and DROP COLUMN) and points the

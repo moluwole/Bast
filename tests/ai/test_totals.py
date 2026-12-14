@@ -1020,6 +1020,28 @@ def test_the_stale_delete_filter_is_installed_once_and_resets_no_warning_registr
     assert [str(w.message) for w in shown] == ["shown once per location"]
 
 
+@pytest.mark.parametrize(
+    "narrower",
+    [{"category": DeprecationWarning}, {"module": "an_app"}, {"lineno": 7}],
+    ids=["category", "module", "line"],
+)
+def test_a_narrower_filter_with_the_stale_deletes_message_does_not_stand_for_the_stores(
+    narrower: dict[str, Any],
+) -> None:
+    """Cody S1 (round 4): an app's filter with the same message but a narrower category, module or line does not
+    hide the stale delete, so the store still installs its own."""
+    import warnings
+
+    from bast.ai.usage_store import STALE_DELETE, _ignore_stale_deletes  # pyright: ignore[reportPrivateUsage]
+
+    with warnings.catch_warnings():
+        warnings.resetwarnings()
+        warnings.filterwarnings("ignore", message=STALE_DELETE, **narrower)
+        _ignore_stale_deletes()
+        store_filter = ("ignore", STALE_DELETE, Warning, None, 0)
+        assert [(a, m.pattern if m else None, c, mod, line) for a, m, c, mod, line in warnings.filters][0] == store_filter
+
+
 # --- SQLite: the row and its total on the action's session (Quinn L2, M-e) ---------------------------------
 
 

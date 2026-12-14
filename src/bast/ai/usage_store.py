@@ -691,9 +691,11 @@ def _ignore_stale_deletes() -> None:
     `filterwarnings` clears every module's "shown once" registry each time it is called (Cody L2). Not
     `catch_warnings`: it saves and restores the process-wide list, so two increments at once would restore each
     other's filter away. `bast.models` offers no delete by key that returns a row count, which would avoid the
-    warning altogether (R49)."""
-    for action, message, *_ in warnings.filters:
-        if action == "ignore" and message is not None and message.pattern == STALE_DELETE:
+    warning altogether (R49). Only a filter as wide as the store's counts: any category, module and line."""
+    for action, message, category, module, lineno in warnings.filters:
+        if (action, category, module, lineno) == ("ignore", Warning, None, 0) and (
+            message is not None and message.pattern == STALE_DELETE
+        ):
             return
     warnings.filterwarnings("ignore", message=STALE_DELETE)
 

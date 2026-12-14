@@ -372,9 +372,26 @@ async def test_suggestions_are_given_only_with_debug_on(fresh_process: None, deb
     assert ("Did you mean 'quote'?" in error["message"]) is debug
 
 
+def near_misses(count: int) -> str:
+    """`count` unknown fields, each a near miss of every field of a 100-field type."""
+    return "{ " + " ".join(f"fieldnumbe{i}" for i in range(count)) + " }"
+
+
 def test_many_near_misses_on_a_wide_type_are_validated_quickly() -> None:
+    """The most near misses the default bounds let reach validation: one more is refused before it."""
+    defaults = Settings()
+    tokens, selections = defaults.graphql_max_tokens, defaults.graphql_max_selections
+    # each near miss is one token and one selection; `{ }` is two tokens, and the operation counts four selections
+    count = min(tokens - 2, selections - 4)
+
+    def refusal(query: str) -> str | None:
+        document = parse(query, max_tokens=tokens)
+        return shape_error(document, max_selections=selections, max_overlaps=defaults.graphql_max_overlaps)
+
+    assert refusal(near_misses(count)) is None
+    assert refusal(near_misses(count + 1)) is not None
     schema = build_schema("type Query { " + " ".join(f"field_number_{i}: Int" for i in range(100)) + " }")
-    document = parse("{ " + " ".join(f"fieldnumbe{i}" for i in range(999)) + " }")  # near every field
+    document = parse(near_misses(count))
     seconds = cpu_seconds(lambda: validate_document(schema, document, tuple(specified_rules), hide_suggestions=True))
     assert seconds < 0.05, seconds
 

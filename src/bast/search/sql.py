@@ -451,9 +451,16 @@ async def write_state(session: Session, values: Mapping[str, str]) -> None:
     """Set the `search_state` `values` by key (each key's old value replaced). Safe when two writers set one key
     at once (two reindexes finishing together), on every database: each key is updated, and inserted only when no
     row was there; an insert that loses the race to another writer's row (the key's unique violation, in a
-    savepoint) updates that row instead. The last writer to commit wins."""
+    savepoint) updates that row instead. MySQL and MariaDB take one `INSERT ... ON DUPLICATE KEY UPDATE` per key
+    instead: under REPEATABLE READ an UPDATE that finds no row takes a gap lock, and two writers' inserts into the
+    same gap deadlock (1213). The last writer to commit wins."""
     from bast.search.tables import state
 
+    if dialect_name(session) in MYSQL_FAMILY:
+        for key, value in values.items():
+            upsert = mysql.insert(state).values(key=key, value=value)
+            await session.execute(upsert.on_duplicate_key_update(value=upsert.inserted.value))
+        return
     for key, value in values.items():
         if await _update_state(session, key, value):
             continue

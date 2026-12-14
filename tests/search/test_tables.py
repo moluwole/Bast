@@ -236,3 +236,34 @@ async def test_two_writers_of_one_state_key_both_succeed(engine: AsyncEngine) ->
         assert await sql.read_state(conn, "fingerprint:Race") == {"fingerprint:Race": "two"}
         await sql.write_state(conn, {"fingerprint:Race": "three"})  # an existing key is replaced
         assert await sql.read_state(conn, "fingerprint:Race") == {"fingerprint:Race": "three"}
+
+
+async def test_two_writers_of_an_absent_state_key_never_deadlock(
+    engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Minor 13, the both-absent race: two writers each look for the key, find none, and then both insert it. On
+    MySQL and MariaDB (REPEATABLE READ) an UPDATE that finds no row takes a gap lock, so two such inserts deadlock
+    (1213); both writers must succeed on every database, the last to commit winning."""
+    import asyncio
+
+    looked = asyncio.Barrier(2)
+    update_state = sql._update_state  # pyright: ignore[reportPrivateUsage]
+
+    async def both_look_first(session: Any, key: str, value: str) -> bool:
+        found = await update_state(session, key, value)
+        try:  # both writers have looked before either inserts (SQLite: the second waits on the write lock instead)
+            await asyncio.wait_for(looked.wait(), timeout=2)
+        except TimeoutError:
+            pass
+        return found
+
+    monkeypatch.setattr(sql, "_update_state", both_look_first)
+
+    async def write(conn: Any, value: str) -> None:
+        await sql.write_state(conn, {"fingerprint:Absent": value})
+        await conn.commit()
+
+    async with engine.connect() as first, engine.connect() as second:
+        await asyncio.wait_for(asyncio.gather(write(first, "one"), write(second, "two")), timeout=60)
+    async with engine.connect() as conn:
+        assert (await sql.read_state(conn, "fingerprint:Absent"))["fingerprint:Absent"] in ("one", "two")

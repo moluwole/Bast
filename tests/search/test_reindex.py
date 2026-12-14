@@ -5,6 +5,7 @@ when the search tables are missing."""
 
 import logging
 import os
+import re
 import subprocess
 import sys
 from collections.abc import AsyncIterator
@@ -717,3 +718,47 @@ async def test_a_record_saved_while_the_bounds_are_read_is_still_found(
     assert saved
     assert await candidates(org, "late fee") == [old.id, saved[0]]
     assert await memory_titles(org, "late fee") == ["late fee meanwhile", "late fee old"]
+
+
+async def test_removing_orphans_takes_exactly_the_entries_without_a_record_in_their_organization(
+    searchshop: Bast,
+) -> None:
+    """`remove_orphans` deletes an organization's entries whose record is gone, or belongs to another organization,
+    and nothing else; for a global model, the entries whose record is gone. It is a correlated `NOT EXISTS` on the
+    record's id (and organization), never a `NOT IN` over every id of the table, which PostgreSQL re-reads per
+    entry once the ids outgrow `work_mem`."""
+    from bast.search.indexing import remove_orphans
+
+    acme, globex = await make_org("acme"), await make_org("globex")
+    kept = await make_contract(acme, "Late fee schedule")
+    theirs = await make_contract(globex, "Late fee waiver")
+    article = await make_article("Late fee guide")
+    async with searchshop.database.engine.begin() as conn:
+        await conn.execute(delete(entries).where(entries.c.record_id == theirs, entries.c.model == "Contract"))
+        for record_id in (9_999, theirs):  # gone; and another organization's record
+            await conn.execute(insert(entries).values(model="Contract", record_id=record_id, organization_id=acme, text_1="x"))
+        await conn.execute(insert(entries).values(model="Contract", record_id=9_998, organization_id=globex, text_1="x"))
+        await conn.execute(insert(entries).values(model="Article", record_id=9_997, organization_id=None, text_1="x"))
+
+    statements: list[str] = []
+    async with context(actor=SYSTEM, org=None) as ctx:
+        from sqlalchemy import event
+
+        sync = searchshop.database.engine.sync_engine
+
+        def seen(conn: Any, cursor: Any, statement: str, *args: Any) -> None:
+            statements.append(statement)
+
+        event.listen(sync, "before_cursor_execute", seen)
+        try:
+            await remove_orphans(ctx.session, shop().Contract, acme)
+            await remove_orphans(ctx.session, shop().Article, None)
+        finally:
+            event.remove(sync, "before_cursor_execute", seen)
+
+    async with searchshop.database.engine.connect() as conn:
+        left = sorted((row.model, row.record_id, row.organization_id) for row in await conn.execute(select(entries)))
+    assert left == sorted([("Contract", kept, acme), ("Contract", 9_998, globex), ("Article", article, None)])
+    deletes = [s.upper() for s in statements if s.lstrip().upper().startswith("DELETE")]
+    assert len(deletes) == 2
+    assert all(re.search(r"NOT \(?EXISTS", s) and " IN (" not in s for s in deletes)

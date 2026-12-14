@@ -341,13 +341,18 @@ def _in_organization(organization_id: int | None) -> ColumnElement[bool]:
 
 
 async def remove_orphans(session: "AsyncSession", model: "type[Model]", organization_id: int | None) -> None:
-    """Delete the entries of `model` in `organization_id` (None: the global model's) whose record no longer exists."""
-    name = model.__bast__.name
-    live = select(model.__table__.c.id)
+    """Delete the entries of `model` in `organization_id` (None: the global model's) with no record of that id in
+    that organization: the record is gone, or (a stray entry) belongs to another one. A correlated `NOT EXISTS` on
+    the record's id (and organization), so each entry costs one primary-key lookup however large the table; a
+    `NOT IN` over every id of the table is re-read for each entry on PostgreSQL once the ids outgrow `work_mem`."""
+    info = model.__bast__
+    table_ = model.__table__
+    record = [table_.c.id == entries.c.record_id]
+    if info.tenant:
+        record.append(table_.c.organization_id == entries.c.organization_id)
+    live = select(table_.c.id).where(*record).exists()
     await session.execute(
-        delete(entries).where(
-            entries.c.model == name, _in_organization(organization_id), entries.c.record_id.not_in(live)
-        )
+        delete(entries).where(entries.c.model == info.name, _in_organization(organization_id), ~live)
     )
 
 

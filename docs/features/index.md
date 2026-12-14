@@ -54,7 +54,7 @@ and a `.env` with a fresh `APP_KEY`. Every setting, with its default, is in the
 | `rate_limits` | nothing (`REDIS_URL` with the default Redis store: a single Redis or Valkey server, not Cluster) | `Bast[rate-limits]` with `RATE_LIMIT_STORE=redis` (the default); none with `memory` | `RATE_LIMIT_STORE`, `RATE_LIMIT_FAIL`, `REDIS_URL`, `TRUSTED_PROXIES` |
 | `cache` | nothing (`REDIS_URL` with the default Redis store) | `Bast[cache]` with `CACHE_STORE=redis` (the default); none with `memory` | `CACHE_STORE`, `CACHE_PREFIX`, `CACHE_MAX_VALUE_BYTES`, `CACHE_TIMEOUT`, `CACHE_LOCK_TIMEOUT`, `CACHE_MEMORY_MAX_ENTRIES`, `REDIS_URL` |
 | `reports` | `database` | none beyond `database` | none |
-| `ai` | nothing | a driver's extra for its provider (`Bast[anthropic]`, `Bast[openai]`) | `AI_MODEL`, `AI_USAGE_LIMIT` |
+| `ai` | `config/ai.py` | none in this delivery: no provider driver is built in yet, drivers come from packages | `AI_MODEL`, `AI_USAGE_LIMIT` |
 
 The kernel's own settings (`APP_NAME`, `DEBUG`, `DEFAULT_PAGE_SIZE`, `MAX_PAGE_SIZE`,
 `GRAPHQL_MAX_DEPTH`, `GRAPHQL_MAX_ROOT_FIELDS`, `GRAPHQL_MAX_TOKENS`, `GRAPHQL_MAX_SELECTIONS`,

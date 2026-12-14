@@ -1,3 +1,498 @@
 # AI
 
-The `ai` feature gives the app named models from `config/ai.py`, each behind a provider's driver. This page is a stub until the feature is documented in full.
+The `ai` feature lets your code call **language models** through named models: `generate` for text,
+`extract` for an answer shaped like one of your Pydantic classes, and `embed` for vectors. Your code names a
+model (or none, for the default); `config/ai.py` says which provider and which provider model that name
+means. Each call checks a monthly spending limit first, retries what is worth retrying inside a deadline,
+and records its usage. Use it when your app needs a model's answer. It does not serve any model endpoint of
+its own.
+
+## What ships in this delivery
+
+Shipped:
+
+- `ai.generate`, `ai.extract` and `ai.embed`, with the limit, retries, deadline and usage records.
+- `ai.usage()` and the `set_ai_limit` action.
+- The four AI errors.
+- The **fake driver** and `fake_ai`, for tests.
+
+**Not shipped yet.** No provider driver is built in. The names `anthropic` and `openai` are reserved for
+drivers that come in a later delivery, and until then a provider that names one stops startup with
+`The 'anthropic' driver needs its extra`. To talk to a real provider now you need a driver from a package:
+see [Drivers](#drivers). Streaming, retrieval (`ai.answer`) and agents are not shipped either: none of them
+has an API yet, so nothing on this page describes one.
+
+## Turning it on
+
+```python
+# config/app.py
+features = ["database", "ai"]
+```
+
+Needs: `config/ai.py`, which defines the providers and models (below), and a driver for each provider. The
+`ai` feature needs no other feature. `database` is recommended: with it, usage and limits are kept in two
+tables and one limit can be set per organization. Without it, usage is only logged, and there is no limit
+(see [Usage and limits](#usage-and-limits)). Startup stops, naming the fix, when `config/ai.py` is missing,
+when a provider or model is wrongly defined, or when a driver refuses its options.
+
+## A basic example
+
+This example runs against the **fake driver**, so it needs no key and no network. It writes the two config
+files into the current directory, builds the app, and calls a model inside a context.
+
+```python
+import asyncio
+import pathlib
+from decimal import Decimal
+
+import bast
+from bast import Bast, Settings, ai
+from bast.models import registry
+from bast.testing.ai import fake_ai
+
+pathlib.Path("config").mkdir(exist_ok=True)
+pathlib.Path("config/__init__.py").write_text("")
+pathlib.Path("config/ai.py").write_text('''
+providers = {"main": {"driver": "fake"}}
+models = {
+    "default": {"provider": "main", "model": "m-1", "price": {"input": "4.00", "output": "20.00"}},
+    "embed": {"provider": "main", "model": "e-1", "kind": "embeddings", "dimensions": 8, "price": {"input": 0}},
+}
+''')
+
+app = Bast(
+    features=["database", "ai"],
+    config_package="config",
+    settings=Settings(database_url="sqlite+aiosqlite:///ai-docs.db", ai_usage_limit=Decimal("1.00")),
+)
+
+
+async def main() -> None:
+    async with app.database.engine.begin() as conn:
+        await conn.run_sync(registry.metadata.create_all)
+    with fake_ai(app) as fake:
+        fake.script("Hello, Ada!")
+        async with bast.context(actor=bast.system("docs"), org=None):
+            print(await ai.generate("Greet Ada"))
+
+
+asyncio.run(main())
+```
+
+In a real app you do not write the files from code: `config/app.py` and `config/ai.py` are ordinary files in
+your project, and a driver replaces `fake_ai`. Everything else is the same.
+
+## Calling a model
+
+The three calls are in `bast.ai`. Each needs a **context**: call it from an action, a job or a
+`bast.context(...)` block. Outside one it raises `MissingContextError`, because usage always records who
+asked and for which organization.
+
+```python
+import asyncio
+import bast
+from bast import ai
+from pydantic import BaseModel
+
+
+class Facts(BaseModel):
+    parties: list[str]
+    year: int
+
+
+async def main() -> None:
+    with fake_ai(app) as fake:
+        fake.script('{"parties": ["Acme", "Bolt"], "year": 2026}')
+        async with bast.context(actor=bast.system("docs"), org=None):
+            facts = await ai.extract(Facts, "Extract the parties and year: Acme and Bolt signed in 2026.")
+            print(facts.parties, facts.year)
+
+    with fake_ai(app) as fake:
+        async with bast.context(actor=bast.system("docs"), org=None):
+            vectors = await ai.embed(["late fee", "termination"], model="embed")
+            print(len(vectors), len(vectors[0]))
+
+
+asyncio.run(main())
+```
+
+| Call | Returns | Notes |
+|---|---|---|
+| `await ai.generate(prompt, *, model=None, system=None)` | the answer as `str` | needs a `chat` model |
+| `await ai.extract(Type, prompt, *, model=None, system=None)` | a `Type`, a Pydantic model | needs a `chat` model; see below |
+| `await ai.embed(texts, *, model=None)` | one `list[float]` per text, in order | needs an `embeddings` model |
+
+- `prompt` is a string, or a list of `bast.ai.driver.Message` objects for an exchange your app built itself
+  (Bast stores no conversation).
+- `model` is a name from `config/ai.py`. Without it the call uses the default model. A model of the wrong
+  kind (`embed` on a chat model, say) is a `ConfigurationError` naming both.
+- **`extract` retries an invalid answer once.** The model's answer is parsed as JSON and validated as
+  `Type`. If it does not validate, Bast asks again, telling the model which fields were wrong (field names
+  and messages, never the earlier answer's values). A second invalid answer raises `AiInvalidAnswer`. That
+  corrective retry is a second call with its own retries and its own deadline, so one `extract` can take up
+  to twice the model's `deadline`, and it can write more than one usage row.
+  A driver that supports structured output is given the schema; for one that does not, Bast adds it to the
+  system prompt and strips a Markdown code fence from the answer.
+- A prompt can include records from your database. Treat them as content a model may obey: see
+  [AI safety](../ai-safety.md#when-your-app-calls-models).
+
+### Where to call a model from
+
+A model call can take many seconds. A call made in a mutating action sits **inside that action's database
+transaction** for the whole time, holding what it holds. Prefer a [job](jobs.md), or an action declared
+`mutates = False`, for anything you do not need in the request itself. The usage record is written in a
+transaction of its own, so it does not lengthen the action's.
+
+<!-- skip: next "needs a built app with the ai feature on" -->
+```python
+from decimal import Decimal
+
+import bast
+from bast import Action, ai
+
+
+class SummariseTicket(Action):
+    """A summary of one ticket."""
+
+    policy = "tickets.read"
+    mutates = False
+
+    async def handle(self, ctx: bast.Context, ticket_id: int) -> dict[str, str]:
+        ticket = await Ticket.get(ticket_id)
+        summary = await ai.generate(f"Summarise this ticket in one line:\n{ticket.body}", model="fast")
+        return {"summary": summary}
+```
+
+## Configuring: `config/ai.py`
+
+`config/ai.py` defines two dicts and, optionally, three numbers. Read keys with `bast.settings.env(name)`:
+it returns the variable from the environment or `.env` as a `SecretStr`, or `None` when it is unset or empty
+(Bast's settings ignore names they do not declare, and `os.environ` alone misses `.env`).
+
+```python
+# config/ai.py
+from bast.settings import env
+
+providers = {
+    "main": {"driver": "my_driver", "api_key": env("MY_PROVIDER_KEY")},   # "my_driver": a driver from a package
+    "local": {"driver": "fake"},
+}
+models = {
+    "default": {"provider": "main", "model": "big-model-1",
+                "price": {"input": "4.00", "output": "20.00"}},           # per million tokens, your currency
+    "fast": {"provider": "main", "model": "small-model-1",
+             "price": {"input": "0.10", "output": "0.50"}, "options": {"effort": "low"}},
+    "embed": {"provider": "local", "model": "embedder-1", "kind": "embeddings",
+              "dimensions": 768, "price": {"input": 0}},
+}
+timeout = 60     # seconds per attempt (default)
+deadline = 180   # seconds for a whole call, retries included (default)
+retries = 2      # extra attempts after a temporary error or rate limit (default)
+```
+
+**Providers.** Each is a dict with a `driver` (the driver's name) and the driver's own options. The driver
+checks its options at startup and refuses unknown ones, naming the provider. A key left unset (`env(...)`
+returned `None`) is for the driver to refuse; a key is never logged, never in an error, and never in a usage
+record.
+
+**Models.** Each name maps to:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `provider` | required | a name in `providers` |
+| `model` | required | the provider's own model id: the only place it appears |
+| `kind` | `"chat"` | `"chat"` or `"embeddings"` |
+| `price` | none | per million tokens: `input` and `output`, and optionally `cache_read` and `cache_write`. Numbers or decimal strings, in your own currency. An embeddings model needs only `input` |
+| `dimensions` | none | the vector size: required for `embeddings`, refused for `chat` |
+| `max_output` | `16000` | the most tokens a chat answer may use |
+| `options` | none | passed to the driver as they are; the driver refuses ones it does not know |
+| `timeout`, `deadline`, `retries` | the file's values | per model |
+
+`price` is the `Price` of `bast.ai.config`: `input` and `output` are required for a chat model, and the cache
+prices are `None` unless set. **Bast ships no price list.** Prices are yours to keep current.
+
+**Which model is the default.** `AI_MODEL` names it. Without `AI_MODEL`, the model named `default` is. With
+neither, a call without `model=` is a `ConfigurationError`. An `AI_MODEL` that `config/ai.py` does not define
+stops startup.
+
+A model that sets an unknown key, names an undefined provider, gives `dimensions` to a chat model or omits it
+for an embeddings one, or has a negative or non-numeric price stops startup with a message naming the model.
+So does an embeddings model whose provider's driver cannot do embeddings.
+
+## Drivers
+
+A **driver** is the one place a provider's SDK or HTTP API is touched. Your code and `config/ai.py` never
+import one. A provider's `driver` is looked up by name:
+
+- `fake`: built in, for tests ([Testing](#testing)).
+- `anthropic` and `openai`: reserved for the built-in drivers of a later delivery. Not shipped yet.
+- Any other name is looked up in the **`bast.ai.drivers` entry-point group**, so a package can add a driver
+  by declaring an entry point there that points at a factory `(provider_name, options) -> Driver`. An unknown
+  name stops startup, listing the names available.
+
+A driver implements the `Driver` protocol of `bast.ai.driver` and raises that module's errors
+(`TemporaryError`, `RateLimitedError`, `RefusedError`, `RequestRejected`), never the provider's own. Run it
+against `bast.testing.ai.DriverSuite` ([below](#testing-a-driver)).
+
+## Deadlines and retries
+
+Every call has three limits, from the model's `timeout`, `deadline` and `retries` (the file's values unless
+the model sets its own):
+
+- **`timeout`** (60 s): one attempt.
+- **`deadline`** (180 s): the whole call, attempts and the waits between them.
+- **`retries`** (2): attempts after the first.
+
+What is retried: a temporary driver error (a dropped connection, a timeout, a 5xx), a rate limit, and an
+attempt that ran past its `timeout`. The wait after attempt *n* (counting from 0) is 1 second times 2 to the
+*n*, with random jitter of 0.5 to 1.5 times, or the provider's own `retry_after` when it gave one. A wait
+never runs past the deadline.
+
+What is not retried: a **refusal** (the model declined), a **rejected request** (the provider said the
+request itself is wrong, which means your app or Bast built it badly: logged at ERROR with the model name and
+the error's type, then raised as it came), and a driver bug. When retries run out, or the deadline passes,
+the call raises `AiUnavailable`, with `Retry-After` set if the provider said how long to wait.
+
+If the caller is cancelled (a client disconnects, a job times out), the provider request is cancelled and the
+attempt is recorded as `cancelled`.
+
+The deadline bounds the attempts, not the usage write: a reply that arrived in time is never turned into
+`AiUnavailable` because recording it was slow.
+
+## Usage and limits
+
+Every attempt that reached a provider writes one **usage record**: counts, never content. A record holds the
+organization, the actor, the action or job name, the door (`via`), what asked (`generate`, `extract` or
+`embed`), the named model, provider and provider model id, input, output, cache-read and cache-write tokens,
+the duration, the outcome (`succeeded`, `failed`, `refused` or `cancelled`) and the cost. It holds no
+prompt, no answer and no key. A call that is retried writes a row per attempt.
+
+**Cost** is tokens times price divided by 1,000,000, rounded to 6 decimal places, and `None` for a model
+without a price. **Cache tokens are priced only when the model sets `cache_read` or `cache_write`**: a model
+with no cache price adds nothing for them.
+
+**Money is a `Decimal` everywhere in the API, and stored as integer millionths** in the tables (an integer
+sum is exact, where a database's `Decimal` column here keeps two places).
+
+### The limit
+
+Set `AI_USAGE_LIMIT` to the most an organization may spend in a calendar month, in your own currency. Unset
+or `0` means no limit. The month is the **UTC calendar month** (`"2026-12"`) of the moment a record is
+written.
+
+Before each call Bast adds up the month's cost for the organization. At or over the limit the call raises
+`AiLimitReached` and nothing is sent. A call already running finishes, so an organization can end a month
+slightly over its limit.
+
+- **Every model needs a price once a limit is set**; otherwise its calls would cost nothing against it.
+  Startup stops, naming the model.
+- **`AI_USAGE_LIMIT` is the default for every organization**, not a cap over all of them: each organization
+  has its own month and total. Without the `organizations` feature there is one app-wide total.
+- **A limit with no organization.** A call made with no organization (`org=None`) has its own total and its
+  own limit, covering only calls made with no organization.
+- Override one organization's limit with the `set_ai_limit` action ([below](#set-an-organizations-limit)).
+
+### Where usage is kept
+
+The store follows the features that are on:
+
+| Features | Store | Limit |
+|---|---|---|
+| `database` | rows in the `bast_ai_usage` table; the month's total is their sum, over an index on (organization, month) | `AI_USAGE_LIMIT`, per organization through `bast_ai_limits` |
+| no `database`, `jobs` on Redis | each record logged; a running total per organization and month in Redis | `AI_USAGE_LIMIT` for each; no per-organization override |
+| neither | each record logged as one `INFO` line on the `bast.ai.usage_store` logger, with the record's fields as structured fields | none: **startup refuses `AI_USAGE_LIMIT`**, since nothing could enforce it across processes |
+
+Records are written in a transaction of their own, so the usage of an action that later rolls back still
+counts, with one exception: **on SQLite, the usage of an action that wrote before it rolled back is lost with
+it**, because a second connection cannot write while the action holds SQLite's write lock. The other databases keep it.
+
+`bast_ai_usage` and `bast_ai_limits` have no REST, GraphQL or MCP endpoints, and you do not write to them:
+read totals through `ai.usage()`.
+
+### If the usage store is down
+
+- **With a limit set, a limit check fails closed:** the call raises `AiUnavailable` (503, `Retry-After: 1`)
+  before anything is sent, and a warning names the store and the error's type (at most one a minute).
+- **With no limit, nothing is checked**, so an unreachable store cannot stop a call.
+- **A record that cannot be written is skipped:** the answer is kept, and a warning is logged. That
+  attempt's cost is missing from the month's total.
+
+### Reading usage
+
+`ai.usage()` returns the **current organization's** spending, for your own billing page. Bast serves no
+endpoint for it.
+
+```python
+import bast
+from bast import ai
+
+# usage() reads the month from the database, so it runs in a context of its own
+async def spending() -> None:
+    async with bast.context(actor=bast.system("docs"), org=None):
+        summary = await ai.usage()                  # this month
+        print(summary.month, summary.total, summary.limit)
+        earlier = await ai.usage("2026-11")         # a past month, "YYYY-MM"
+        print(earlier.total)
+```
+
+It returns a `UsageSummary` of `month`, `total` (`Decimal`) and `limit` (`Decimal`, or `None` for no limit).
+With no organization in the context, the figures are those of the calls made with no organization, not of
+the whole app.
+
+### Set an organization's limit
+
+With `database` on, `set_ai_limit` is an action served on the doors the app has, so an operator can set the
+current organization's limit: a number, `0` for no limit, or `null` to go back to `AI_USAGE_LIMIT`. A limit
+may have at most six decimal places and at most 9,000,000,000,000. Run with no organization, it sets the
+limit of the calls made with no organization.
+
+**It is denied to everyone until you say who may.** Register the policy `ai_limits.set` in your own policies:
+
+<!-- skip: next "registers a policy in a project's policies module" -->
+```python
+import bast
+
+
+@bast.policy("ai_limits.set")
+def only_admins(actor: bast.Actor, record: object) -> bool:
+    return actor.has_role("admin")
+```
+
+## Errors
+
+Every error is a `BastError`, so every door answers it as it answers the others (REST body, GraphQL error
+extensions, MCP tool error, realtime error message). They are importable from `bast.errors`.
+
+| Error | Code | Status | When |
+|---|---|---|---|
+| `AiLimitReached` | `ai_limit_reached` | 429, no `Retry-After` | the organization has reached its monthly limit; nothing was sent |
+| `AiUnavailable` | `ai_unavailable` | 503, with `Retry-After` when known | retries or the deadline ran out, or (with a limit set) the usage store could not be reached |
+| `AiRefused` | `ai_refused` | 422 | the model declined to answer. The message never carries the provider's reason |
+| `AiInvalidAnswer` | `ai_invalid_answer` | 502 internally | a typed answer from `extract` that did not validate, even after its one retry |
+
+**`AiInvalidAnswer` is never shown.** Every door answers it as its internal error (REST: `500`,
+`internal_error`), and the model's text is in no response, log line or error. Catch it in your action if you
+want to answer differently.
+
+`AiUnavailable` is a kind of `Busy` and is answered the same way, but it is its own class, so it is not
+logged as a database lock wait. Neither the prompt nor the key reaches an error or a log line: logs name the
+model and the error's type only.
+
+```python
+from bast.ai.driver import RefusedError
+from bast.errors import AiRefused
+
+
+async def declined() -> None:
+    with fake_ai(app) as fake:
+        fake.script(RefusedError("no", category="policy"))
+        try:
+            async with bast.context(actor=bast.system("docs"), org=None):
+                await ai.generate("something the model will not do")
+        except AiRefused as error:
+            print(error.status, error.code)               # 422 ai_refused
+
+
+asyncio.run(declined())
+```
+
+## Testing
+
+Tests must never call a real provider. `bast.testing.ai.fake_ai(app)` is a context manager that swaps every
+provider's driver for one **fake driver** while the block runs, and gives you that driver to script. It
+raises `ConfigurationError` if the app has no `ai` feature. Importing it needs the `testing` extra.
+
+```python
+from bast.ai.driver import ModelReply, TemporaryError, Usage
+
+
+def answer(text: str, tokens: int) -> ModelReply:
+    return ModelReply(text=text, tool_calls=[], stop="end", usage=Usage(input=tokens, output=tokens))
+
+
+async def scripted() -> None:
+    with fake_ai(app) as fake:
+        fake.script(
+            "first answer",                    # a string: a reply with that text and no usage
+            TemporaryError("hiccup"),          # an error is raised from the driver (and retried)
+            answer("second answer", 10),       # a ModelReply, to give it usage
+        )
+        async with bast.context(actor=bast.system("docs"), org=None):
+            print(await ai.generate("one"))
+            print(await ai.generate("two"))
+        print([request.messages[0].content for request in fake.requests])   # what the driver was sent
+
+
+asyncio.run(scripted())
+```
+
+- `fake.script(*items)` queues what the next requests return, in order: a string, a `ModelReply`, or a
+  driver error (`TemporaryError`, `RateLimitedError(retry_after=...)`, `RefusedError(category=...)`,
+  `RequestRejected`).
+- `fake.requests` lists every `ModelRequest` it received: the model id, system prompt, messages, schema and
+  options. Assert on those, not on the model's wording.
+- A call with nothing left scripted raises `AssertionError`, so a test that makes an unexpected call fails.
+- `fake.embed` needs no script: it returns a stable vector of 8 numbers for any text (`dimensions` is a fake
+  driver option).
+- The fake is still behind the real limit, retries and usage code, so a test can check a limit or a usage
+  row. A failed attempt that is retried waits the real backoff (a second or more): set `"retries": 0` on a
+  model that a test makes fail, or patch `bast.ai.calling.backoff` to return `0.0`.
+
+### Testing a limit
+
+This continues the examples above, against the same app, and goes last because it uses up the month's limit (1.00). At the prices configured
+there, 50,000 tokens in and 50,000 out cost 50,000 x 4 / 1,000,000 + 50,000 x 20 / 1,000,000 = 1.20. The
+first call starts under the limit and ends over it, so it finishes; the second is refused before anything is
+sent.
+
+```python
+from bast.errors import AiLimitReached
+
+
+async def over_the_limit() -> None:
+    with fake_ai(app) as fake:
+        fake.script(answer("long answer", 50_000))
+        async with bast.context(actor=bast.system("docs"), org=None):
+            await ai.generate("write a lot")
+            summary = await ai.usage()
+            print(summary.total, summary.limit)           # a figure over 1.00, and 1.00
+        try:
+            async with bast.context(actor=bast.system("docs"), org=None):
+                await ai.generate("one more")
+        except AiLimitReached as error:
+            print(error.status, error.code)               # 429 ai_limit_reached
+        assert len(fake.requests) == 1                    # the second call never reached the driver
+
+
+asyncio.run(over_the_limit())
+```
+
+### Testing a driver
+
+If you write a driver, subclass `bast.testing.ai.DriverSuite` and supply the `driver`, `chat_model` and
+(optionally) `embeddings_model` fixtures. The suite runs the cases every driver must pass: plain text, a
+typed answer that matches the schema, a tool-call round trip, embeddings of the right size, and each driver
+error mapped to its class. A driver that cannot be scripted overrides the `script`, `scripted_tool_call` and
+`scripted_error` fixtures with recorded exchanges; cases that need what it does not have skip.
+
+## Troubleshooting
+
+| Message or symptom | Cause | Fix |
+|---|---|---|
+| `'ai' needs config/ai.py: define providers and models there` | no `config/ai.py` (an app built with `features=[...]` also needs `config_package=`) | add the file |
+| `The 'anthropic' driver needs its extra` | the built-in drivers are not shipped yet | use a driver from a package |
+| `Unknown AI driver 'x' (available: ...)` | no built-in or entry-point driver has that name | install the package, or fix the name |
+| `no default AI model: set AI_MODEL or name one 'default'` | a call without `model=` and no default | set `AI_MODEL` or name a model `default` |
+| `no AI model named 'x' (defined: ...)` | the `model=` is not in `config/ai.py` | use a defined name |
+| `AI model 'x' is a embeddings model; this call needs a chat model` | the wrong call for the model's kind | use `embed` for embeddings models |
+| `model 'x' needs a price because AI_USAGE_LIMIT is set` | a limit needs every model priced | add `price` |
+| `AI_USAGE_LIMIT needs a shared store: turn on 'database', or run jobs on Redis` | a limit with no way to count across processes | turn on `database`, or `jobs` on Redis |
+| `MissingContextError` | a call outside an action, job or `bast.context` | open a context |
+| `AiUnavailable` with no provider outage | the usage store is down and a limit is set | check the database or Redis; see the warning in the log |
+
+## Related
+
+- [AI safety](../ai-safety.md): what a model reading your records can and cannot do.
+- [AI reference](../reference/ai.md): the signatures.
+- [Errors](../reference/errors.md): the four AI codes.
+- [Jobs](jobs.md): a better place for a slow model call than a request.

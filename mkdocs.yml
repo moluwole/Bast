@@ -116,6 +116,7 @@ nav:
       - Database: reference/database.md
       - Jobs: reference/jobs.md
       - Mail: reference/mail.md
+      - AI: reference/ai.md
       - Notifications: reference/notifications.md
       - Storage: reference/storage.md
       - Reports: reference/reports.md

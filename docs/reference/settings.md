@@ -229,6 +229,15 @@ The cross-site guard is on by default. See [Refuse cross-site requests (CSRF)](.
 
 See [Pages and templates](../features/views.md) and [Cookie sign-in](../features/sign-in.md).
 
+## AI
+
+| Variable | Type | Default | Used by | Description |
+|---|---|---|---|---|
+| `AI_MODEL` | text | none | `ai` | The default named model: a name defined in `config/ai.py`. Unset, the model named `default` is the default. A name `config/ai.py` does not define stops startup. An empty value reads as unset |
+| `AI_USAGE_LIMIT` | number, zero or more | none | `ai` | The most an organization may spend on AI in a calendar month (UTC), in your own currency; the default for every organization. `0` or unset: no limit. Every model needs a `price` when it is set, and it needs `database` or `jobs` on Redis (a store shared by every process). An empty value reads as unset |
+
+Keys for providers are not settings: read them in `config/ai.py` with `bast.settings.env("NAME")`. See [AI](../features/ai.md).
+
 ## Observability
 
 | Variable | Type | Default | Used by | Description |
@@ -251,6 +260,7 @@ See [Pages and templates](../features/views.md) and [Cookie sign-in](../features
 | `cache` | `REDIS_URL`, unless `CACHE_STORE=memory`. `APP_KEY` (at least 32 bytes), so the keys' digests of an action's inputs are keyed |
 | `storage` | For a local disk, `APP_KEY` of at least 32 bytes (its links are signed with a key derived from it) |
 | `views` | Nothing. With `SESSION_STORE=redis`, `REDIS_URL` |
+| `ai` | `config/ai.py`. `AI_USAGE_LIMIT`, if set, needs `database` or `jobs` on Redis |
 
 ## Related
 

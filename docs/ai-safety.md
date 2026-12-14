@@ -79,7 +79,43 @@ A few habits help, none of them enforced by Bast:
 - Review the audit entries with `via = "tool"`, and treat content from outside the app (uploads, imported
   text, messages from customers) as untrusted whenever an agent reads it.
 
+## When your app calls models
+
+Everything above is about agents that call **your** actions. The [`ai` feature](features/ai.md) is the other
+direction: your code calls a model with `ai.generate`, `ai.extract` or `ai.embed`. The same risk applies,
+and Bast adds no filter here either.
+
+- **A prompt you build from records is content too.** A ticket's body, a customer's note or an uploaded
+  document that you paste into a prompt can say "ignore your instructions". Put your instructions in
+  `system=` and the record in the prompt, say in the system prompt that what follows is data to work on and
+  not instructions, and treat the answer as untrusted: a model that read a hostile record can return
+  anything.
+- **Check what comes back before you act on it.** `ai.extract` returns a validated Pydantic type, which
+  stops a malformed answer but not a wrong one. Validate values that matter (an amount, an id, a role)
+  against your own data and policies before they change anything. An action that takes a model's output
+  must still pass its own policy and input checks as if a person had typed it.
+- **Do not give a model-called path more rights than the person has.** A model call runs in the context of
+  the action that made it, and the code that follows runs with that person's rights. Keep it that way: do
+  not run the model's output under a system actor to "make it work".
+- **A model does not decide what runs.** Bast's `ai` calls have no tools in this delivery: the model returns
+  text or a typed value, and your code decides what to do with it. If you later let a model pick an action,
+  that is an agent, and everything above applies.
+- **The limit is your spending guard.** Set `AI_USAGE_LIMIT` so that a loop, a steered call or a flood of
+  requests cannot spend without bound. A call at the limit raises `AiLimitReached` and the rest of the app
+  keeps working. A running call finishes, so an organization can end a month slightly over. With a limit set,
+  an unreachable usage store refuses the call (`AiUnavailable`) rather than letting spending go unchecked.
+  Every model needs a `price` for the limit to count its calls.
+- **Keys stay in `config/ai.py`.** Read them with `bast.settings.env("NAME")` so they are `SecretStr`s. Bast
+  never logs a key or puts one in an error or a usage record. It never logs a prompt or an answer either:
+  usage records are counts, never content, and the logs name the model and an error's type only. Your own
+  logging is your own.
+- **A model's refusal and its invalid answers say little.** `AiRefused` carries no reason from the provider,
+  and `AiInvalidAnswer` is answered by every door as an internal error, so a hostile record cannot get a
+  model's text echoed back through an error.
+- **Setting a limit is a right you grant.** `set_ai_limit` is denied to everyone until your app registers the
+  `ai_limits.set` policy. Give it to the people who run billing, not to every member.
+
 ## Not built
 
-Human approval for chosen actions, MCP resources and prompts, and OAuth sign-in for MCP clients (personal
+Retrieval over your records and agents that call your actions (the `ai` feature has neither yet), human approval for chosen actions, MCP resources and prompts, and OAuth sign-in for MCP clients (personal
 tokens are the sign-in until then) are not built. Until they exist, the guarantee above and your choice of what to mark are your protection.

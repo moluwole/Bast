@@ -12,6 +12,20 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ## [Unreleased]
 
+### Added
+
+- **The `ai` feature.** Named models from `config/ai.py`, each behind a provider's driver, called with
+  `ai.generate`, `ai.extract` (a Pydantic type, with one corrective retry) and `ai.embed`. Each call checks a
+  monthly spending limit first, retries temporary errors and rate limits inside a deadline, and records one
+  usage row per attempt (counts, never content). `AI_MODEL` picks the default model and `AI_USAGE_LIMIT` is
+  every organization's monthly limit; with `database`, `set_ai_limit` overrides it per organization, and is
+  denied until the app registers the `ai_limits.set` policy. `ai.usage()` reads an organization's spending.
+  Four errors, `AiLimitReached` (429), `AiUnavailable` (503), `AiRefused` (422) and `AiInvalidAnswer` (answered
+  as an internal error), and `bast.settings.env()` for reading a key. `bast.testing.ai` has `fake_ai` and
+  `DriverSuite`. No provider driver is built in yet (only the fake one); drivers come from the
+  `bast.ai.drivers` entry-point group. Streaming, retrieval and agents are not part of this delivery. See
+  [AI](https://bast.readthedocs.io/en/latest/features/ai/).
+
 ### Changed
 
 - A GraphQL relation load the database refuses as busy (a lock wait that timed out, or a statement stopped at

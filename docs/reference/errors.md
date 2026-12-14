@@ -20,6 +20,10 @@ is a `500` with a generic message.
 | `RateLimited` | 429 | `rate_limited` | The caller is over a [rate limit](../features/rate-limiting.md). Nothing ran | Yes. Jobs are never rate limited, so a job meets it only when its own code raises it |
 | `Busy` | 503 | `busy` | A database lock wait or statement timed out | Yes |
 | `RateLimitUnavailable` | 503 | `busy` | The rate-limit store could not be reached and a limit on the action fails closed. A `Busy`, answered the same way | Yes |
+| `AiLimitReached` | 429 | `ai_limit_reached` | The organization has reached its monthly [AI usage limit](../features/ai.md#the-limit). Nothing was sent to a model. No `Retry-After` | Yes |
+| `AiUnavailable` | 503 | `ai_unavailable` | The AI model could not answer within its retries and deadline, or, with a limit set, the usage store could not be reached. A `Busy` answered the same way, with `Retry-After` when the provider said how long | Yes |
+| `AiRefused` | 422 | `ai_refused` | The AI model declined to answer. The message never carries the provider's reason | Yes |
+| `AiInvalidAnswer` | 500 | `internal_error` | A typed answer from `ai.extract` that did not validate, even after its one retry. Every door answers it as its internal error and never shows the model's text | Yes |
 | `MissingContextError` | 500 | `internal_error` | Database code ran outside a Bast context | Yes |
 | `ConfigurationError` | 500 | `internal_error` | The app is set up wrongly: a feature is off, a setting is missing, a read-only action wrote | No: parked as `failed` |
 | `RelationNotLoaded` | 500 | `internal_error` | A relation attribute was read directly instead of through `await obj.related(name)` | Yes |
@@ -223,6 +227,14 @@ A batched request (a JSON array) is answered `400` with the REST error body and 
 ::: bast.errors.Busy
 
 ::: bast.errors.RateLimitUnavailable
+
+::: bast.errors.AiLimitReached
+
+::: bast.errors.AiUnavailable
+
+::: bast.errors.AiRefused
+
+::: bast.errors.AiInvalidAnswer
 
 ::: bast.errors.MissingContextError
 

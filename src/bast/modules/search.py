@@ -1,8 +1,8 @@
 """The `search` feature: full-text search over the models that declare what to search, on the app's own database.
 
 Off, `bast.search` is never imported. Installing reads the backend (`SEARCH_BACKEND`, else `config/search.py`,
-else `database`) and the language from `config/search.py`, and installs the runtime. With the `database`
-backend, startup checks the database can search (SQL Server needs its Full-Text Search component)."""
+else `database`) and the language from `config/search.py`, installs the runtime, and adds the listeners that
+index searchable records as they are written (`bast.search.indexing`). With the `database` backend, startup checks the database can search (SQL Server needs its Full-Text Search component)."""
 
 from typing import TYPE_CHECKING, Final, override
 
@@ -32,6 +32,9 @@ class SearchModule(Module):
             backend = config.backend
             if backend not in BACKENDS:
                 raise ConfigurationError(f"{where}: backend {backend!r} is not one of {', '.join(BACKENDS)}")
+        from bast.search.indexing import install_listeners
+
+        install_listeners()  # process-wide; each listener does nothing while no search runtime is installed
         hooks.search = SearchRuntime(backend=backend, language=config.language if config is not None else "english")
         if backend == "database":
             from bast.search.sql import startup_checks

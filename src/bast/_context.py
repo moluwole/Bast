@@ -88,6 +88,11 @@ class Context:
     invalidates: set[tuple[str | None, str]] = field(default_factory=lambda: set[tuple[str | None, str]](), repr=False)
     """Cache tags to invalidate once the context commits, as (organization segment, tag); segment None: across
     organizations. Filled by the `cache` feature's write listeners; cleared by each commit that invalidates them."""
+    search_changes: list[tuple[str, str, int, dict[str, object] | None]] = field(
+        default_factory=lambda: list[tuple[str, str, int, dict[str, object] | None]](), repr=False
+    )
+    """The search entries the context's flushes wrote, with the `memory` search backend, as (`"write"` or
+    `"delete"`, model name, record id, the entry's values or None): applied once the context commits."""
     published_changes: set[tuple[str, int, str]] = field(default_factory=lambda: set[tuple[str, int, str]](), repr=False)
     """The (model plural, id, event) changes handed to GraphQL subscriptions since the context's last commit: one
     each, at most `bast.subscriptions.CHANGES_PER_COMMIT`."""

@@ -53,7 +53,8 @@ Constants, in `bast.ai.usage_store`: `MICROS` = `6` (money is kept as integer mi
 `from_micros` convert), `REDIS_PREFIX` = `"bast:ai:total:"`, `REDIS_TTL` = 40 days, `OUTAGE_RETRY_AFTER` = `1`
 second, `OUTAGE_LOG_EVERY` = `60` seconds between two outage warnings, `NO_ORGANIZATION` = `0` (the
 `bast_ai_totals` key of the calls made with no organization) and `TOTAL_ATTEMPTS` = `50` (the transactions one
-usage write may try when its increment of the month's total conflicts with another's).
+usage write may try when its increment of the month's total conflicts with another's) and `WRITTEN_TOTAL_TTL` =
+`60` seconds (how long a database store remembers the last total it wrote, which a check counts at least).
 
 ::: bast.ai.usage_store.reconcile_totals
 

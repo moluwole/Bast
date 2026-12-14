@@ -73,6 +73,11 @@ TOTAL_ATTEMPTS: Final = 50
 """Transactions one write may try when its total's increment conflicts with another's (each conflict means
 another writer's increment landed): past them, the write fails as any other and is queued for retry."""
 
+WRITTEN_TOTAL_TTL: Final = 60.0
+"""Seconds a database store remembers the last total it wrote for an organization and month (R40): a check
+answers at least that, so a reader whose snapshot is older (an action's own transaction on MySQL or MariaDB,
+which read before its own calls were recorded) still sees this process's spending."""
+
 SHUTDOWN_DRAIN_TIMEOUT: Final = 5.0
 """Seconds shutdown gives its one last attempt at the queued records; what it cannot write is logged as lost."""
 
@@ -344,7 +349,10 @@ class DatabaseUsage:
     `check` reads the limit first, in one query (the organization's `AiLimit` row: one may exist whatever
     `AI_USAGE_LIMIT` says), and reads the month's total (a key lookup) only when there is a limit, so an
     unlimited call costs that one lookup. It reads in the caller's own transaction when the caller already holds a connection (R36), else in a
-    short context of its own. A database it cannot reach fails the check closed (`AiUnavailable`).
+    short context of its own. Read in the caller's transaction on MySQL or MariaDB, the total is the caller's
+    snapshot, older than its own calls; so the store remembers the last total it committed per organization
+    and month for `WRITTEN_TOTAL_TTL` seconds, and `check` and `total` answer the larger of the two (R40).
+    A database it cannot reach fails the check closed (`AiUnavailable`).
 
     A record has `RECORD_TIMEOUT` seconds (a wait for a pooled connection included). One that fails or runs out
     of time is kept in a queue in memory (at most `RETRY_QUEUE_SIZE`, the oldest dropped past it) and written by
@@ -360,10 +368,15 @@ class DatabaseUsage:
     call inside a `bast.context` nested in an action that wrote can still wait on the action's lock. A job's
     `chunks` loop commits each chunk on the job's session, so after a chunk commits its rows go there too."""
 
-    def __init__(self, *, limit: Decimal | None, single_writer: bool = False) -> None:
+    def __init__(
+        self, *, limit: Decimal | None, single_writer: bool = False, clock: Callable[[], float] = time.monotonic
+    ) -> None:
         _quiet_stale_deletes()
         self._default = limit
         self._single_writer = single_writer
+        self._clock = clock
+        self._written: dict[tuple[int, str], tuple[int, float]] = {}
+        """The last total this process committed per (organization key, month), and when (R40)."""
         self._outages = _Outages("database")
         self._pending: deque[dict[str, Any]] = deque()
         """The records waiting for a retry, as `AiUsage` fields, oldest first."""
@@ -397,7 +410,8 @@ class DatabaseUsage:
         for attempt in itertools.count(1):
             try:
                 async with _writing():
-                    await _save_records(batch, landed_check=retrying or attempt > 1)
+                    written = await _save_records(batch, landed_check=retrying or attempt > 1)
+                self._remember(written)  # committed: the context closed without an error
                 return
             except InvalidInput:  # a unique key refused a row: an increment that lost, or a record that landed
                 if attempt >= TOTAL_ATTEMPTS:
@@ -487,8 +501,32 @@ class DatabaseUsage:
             return await self._limit_for(organization_id)
 
     async def _total(self, organization_id: int | None, month: str) -> Decimal:
-        total = await _current_total(total_key(organization_id), month)
-        return Decimal(0) if total is None else from_micros(total.total_micros)
+        key = total_key(organization_id)
+        total = await _current_total(key, month)
+        read = 0 if total is None else total.total_micros
+        return from_micros(max(read, self._remembered(key, month) or 0))
+
+    def _remember(self, written: dict[tuple[int, str], int]) -> None:
+        """Keep the totals a committed write left, for `WRITTEN_TOTAL_TTL` seconds (R40). A total only grows
+        between repairs, so the newest is the largest; the expired entries go as new ones come."""
+        now = self._clock()
+        for bucket, micros in written.items():
+            previous = self._written.get(bucket)
+            if previous is None or previous[1] + WRITTEN_TOTAL_TTL <= now or previous[0] <= micros:
+                self._written[bucket] = (micros, now)
+        if len(self._written) > 1024:
+            self._written = {b: e for b, e in self._written.items() if e[1] + WRITTEN_TOTAL_TTL > now}
+
+    def _remembered(self, key: int, month: str) -> int | None:
+        """The total this process last wrote for `key` and `month`, while it is fresh; else None."""
+        entry = self._written.get((key, month))
+        if entry is None or entry[1] + WRITTEN_TOTAL_TTL <= self._clock():
+            return None
+        return entry[0]
+
+    def forget(self, month: str) -> None:
+        """Drop the remembered totals of `month` (`reconcile_totals` has just rewritten them)."""
+        self._written = {bucket: entry for bucket, entry in self._written.items() if bucket[1] != month}
 
     async def _limit_for(self, organization_id: int | None) -> Decimal | None:
         from bast.ai.models import AiLimit
@@ -542,11 +580,11 @@ async def _set_total(key: int, month: str, current: Any, total_micros: int) -> N
     await AiTotal(organization_id=key, month=month, total_micros=total_micros).save()
 
 
-async def _save_records(batch: list[dict[str, Any]], *, landed_check: bool) -> None:
+async def _save_records(batch: list[dict[str, Any]], *, landed_check: bool) -> dict[tuple[int, str], int]:
     """In the current context's transaction: each record of `batch` as an `AiUsage` row, then each month's total
     increased by the costs it adds (one increment per organization and month, in key order, so two batches never
     wait on each other's rows in opposite orders). With `landed_check`, the records already written (by an
-    earlier attempt whose commit landed) are skipped."""
+    earlier attempt whose commit landed) are skipped. Returns the totals written, by (organization key, month)."""
     from bast.ai.models import AiUsage
 
     if landed_check:
@@ -559,9 +597,12 @@ async def _save_records(batch: list[dict[str, Any]], *, landed_check: bool) -> N
         if fields["cost_micros"]:
             bucket = (total_key(fields["organization_id"]), fields["month"])
             added[bucket] = added.get(bucket, 0) + fields["cost_micros"]
+    written: dict[tuple[int, str], int] = {}
     for (key, month), micros in sorted(added.items()):
         current = await _current_total(key, month)
-        await _set_total(key, month, current, micros + (0 if current is None else current.total_micros))
+        written[key, month] = micros + (0 if current is None else current.total_micros)
+        await _set_total(key, month, current, written[key, month])
+    return written
 
 
 async def reconcile_totals(month: str) -> int:
@@ -598,6 +639,11 @@ async def reconcile_totals(month: str) -> int:
             except InvalidInput:
                 if attempt >= TOTAL_ATTEMPTS:
                     raise
+    from bast.hooks import get_hooks
+
+    ai = get_hooks().ai
+    if ai is not None and isinstance(ai.usage, DatabaseUsage):
+        ai.usage.forget(month)  # a remembered total may be higher than the repaired one
     return changed
 
 

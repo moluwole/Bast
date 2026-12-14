@@ -420,3 +420,69 @@ def test_the_apps_migration_creates_the_totals_table_and_its_key(
     assert "sa.UniqueConstraint('organization_id', 'month'" in source, source
     usage = source.split("op.create_table('bast_ai_usage'", 1)[1].split("op.create_table(", 1)[0]
     assert "sa.Column('record_id'" in usage, usage
+
+
+# --- the totals this process wrote (R40) -------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("limit", [Decimal("0.00003")])
+async def test_an_action_calling_in_a_loop_reaches_its_limit(fake: FakeDriver) -> None:
+    """An action that has queried reads the check in its own transaction (R36); on a repeatable-read database
+    that is the action's snapshot, which never shows its own later calls. The total this process wrote does."""
+    from bast.actions import Action
+    from bast.organizations import Organization
+
+    class AskInALoop(Action):
+        """Queries, then asks the model until the limit stops it (10 calls at most)."""
+
+        policy = "public"
+
+        async def handle(self, ctx: bast.Context) -> int:
+            from bast import ai
+
+            await Organization.query().count()  # the action now holds its connection and, on MySQL, its snapshot
+            for calls in range(10):
+                try:
+                    await ai.generate("hi")
+                except AiLimitReached:
+                    return calls
+            return 10
+
+    org = await new_organization("Acme")
+    fake.script(*(reply() for _ in range(10)))
+    calls = await run_action(spec_for(AskInALoop), {}, actor=bast.system("t"), organization_id=org, via="internal")
+    assert calls == 2  # 24, then 48 (a running call finishes), then refused
+
+
+def test_a_written_total_is_remembered_for_its_ttl_only() -> None:
+    from bast.ai.usage_store import WRITTEN_TOTAL_TTL
+
+    now = 1000.0
+    store = DatabaseUsage(limit=None, clock=lambda: now)
+    store._remember({(7, "2027-01"): 50, (NO_ORGANIZATION, "2027-01"): 9})  # pyright: ignore[reportPrivateUsage]
+    assert store._remembered(7, "2027-01") == 50  # pyright: ignore[reportPrivateUsage]
+    assert store._remembered(8, "2027-01") is None  # pyright: ignore[reportPrivateUsage]
+    now += WRITTEN_TOTAL_TTL - 0.001
+    assert store._remembered(NO_ORGANIZATION, "2027-01") == 9  # pyright: ignore[reportPrivateUsage]
+    now += 0.002
+    assert store._remembered(7, "2027-01") is None  # pyright: ignore[reportPrivateUsage]
+    assert WRITTEN_TOTAL_TTL == 60
+
+
+async def test_the_total_read_is_at_least_the_one_this_process_wrote(store: DatabaseUsage) -> None:
+    org = await new_organization("Acme")
+    store._remember({(org, "2027-05"): 1_000_000})  # pyright: ignore[reportPrivateUsage]
+    assert await store.total(org, "2027-05") == Decimal(1)  # nothing in the table: the remembered value wins
+    await store.record(_row(org))
+    assert await store.total(org, current_month()) == Decimal("0.000024")
+
+
+async def test_reconcile_totals_forgets_the_remembered_totals_of_its_month(store: DatabaseUsage) -> None:
+    from bast.ai.usage_store import reconcile_totals
+
+    org = await new_organization("Acme")
+    store._remember({(org, "2027-05"): 1_000_000, (org, "2027-06"): 5})  # pyright: ignore[reportPrivateUsage]
+    await reconcile_totals("2027-05")
+    assert store._remembered(org, "2027-05") is None  # pyright: ignore[reportPrivateUsage]
+    assert await store.total(org, "2027-05") == Decimal(0)
+    assert store._remembered(org, "2027-06") == 5  # pyright: ignore[reportPrivateUsage]

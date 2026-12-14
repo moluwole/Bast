@@ -444,6 +444,14 @@ the history, for your own reports and billing disputes.
 - **A record has an id of its own (`record_id`)**, made before its first write. A retry skips the records
   already written, so a write whose commit landed though Bast saw it fail (a timeout just after the commit)
   counts once.
+- **A check in an action that has queried reads in that action's transaction** (so it needs no second
+  connection). On MySQL and MariaDB that transaction reads one snapshot, taken at its first query, which
+  shows none of the usage recorded since, the action's own calls included. So each process also remembers,
+  for 60 seconds (`WRITTEN_TOTAL_TTL`), the last total it wrote for each organization and month, and a check
+  counts the larger of the two: an action that calls the model in a loop reaches its limit. What other
+  processes recorded since the action's snapshot can still be missed; those are calls that were in flight
+  together, so the overshoot stays within the bound in [The limit](#the-limit). `reconcile_totals` clears the
+  remembered totals of the month it repairs.
 - **The totals follow the records, not the other way round.** Deleting usage rows does not lower a total:
   see [Keeping and deleting usage rows](#keeping-and-deleting-usage-rows) for how to repair it.
 - **The Redis store needs Redis 7.** It sets each total's expiry with `EXPIRE ... NX`, which Redis 6 rejects:

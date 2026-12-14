@@ -80,3 +80,31 @@ async def test_fake_driver_reports_usage_when_a_stream_is_closed_early() -> None
     await anext(stream)
     await stream.aclose()  # type: ignore[attr-defined]
     assert fake.last_usage == Usage(input=7)
+
+
+async def test_fake_scripted_stream_carries_usage() -> None:
+    from bast.ai.driver import Finished, Message, ModelRequest
+
+    fake = FakeDriver("main")
+    fake.script_stream(["a", "b"], Usage(input=3, output=2))
+    request = ModelRequest(model="m", system=None, messages=[Message(role="user", content="hi")])
+    events = [event async for event in fake.stream(request)]
+    assert isinstance(events[-1], Finished)
+    assert events[-1].reply.usage == Usage(input=3, output=2)
+    assert events[-1].reply.text == "ab"
+
+
+async def test_fake_last_usage_resets_when_a_new_stream_starts() -> None:
+    from bast.ai.driver import Message, ModelRequest
+
+    fake = FakeDriver("main")
+    request = ModelRequest(model="m", system=None, messages=[Message(role="user", content="hi")])
+    fake.script(ModelReply(text="abc", tool_calls=[], stop="end", usage=Usage(input=7)), ["x"])
+    first = fake.stream(request)
+    await anext(first)
+    await first.aclose()  # type: ignore[attr-defined]
+    assert fake.last_usage == Usage(input=7)
+    second = fake.stream(request)
+    await anext(second)
+    assert fake.last_usage is None
+    await second.aclose()  # type: ignore[attr-defined]

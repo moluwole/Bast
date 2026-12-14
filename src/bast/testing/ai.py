@@ -17,6 +17,8 @@ more. A driver that cannot (a real provider, replayed from recorded exchanges) o
 `cancel_mid_stream_reports_usage` reads the optional `last_usage` attribute a driver exposes: the usage so
 far, set when a stream is closed early. A driver without the attribute skips that case.
 
+Importing this module needs the `testing` extra (it imports pytest).
+
 `bast.ai` is imported inside functions only: nothing outside `bast.ai` imports it at module level.
 """
 
@@ -176,12 +178,18 @@ class DriverSuite:
         assert len(first.tool_calls) == 1
         call = first.tool_calls[0]
         assert call.name == "lookup"
+        assert call.id
+        assert dict(call.arguments) == {"q": "x"}
         history = [
             Message(role="user", content="find x"),
             Message(role="assistant", content=list(first.tool_calls)),
             Message(role="user", content=[ToolResult(call_id=c.id, content="found") for c in first.tool_calls]),
         ]
         final = await driver.generate(_request(chat_model, *history, tools=tools))
+        recorded = getattr(driver, "requests", None)
+        if recorded is not None:
+            sent = [p for m in recorded[-1].messages if not isinstance(m.content, str) for p in m.content]
+            assert ToolResult(call_id=call.id, content="found") in sent
         assert final.text == "done"
         assert final.stop == "end"
 
@@ -194,38 +202,54 @@ class DriverSuite:
             pytest.skip("this driver does not record what it receives: override received_requests")
         return lambda: recorded
 
+    @pytest.fixture
+    def replies_carry_provider_content(self) -> bool:
+        """Override with False for a driver whose replies legitimately carry no `provider_content`."""
+        return True
+
     async def test_provider_content_replayed(
         self,
         driver: Driver,
         chat_model: str,
         script: Callable[..., None],
         received_requests: Callable[[], Sequence[ModelRequest]],
+        replies_carry_provider_content: bool,
     ) -> None:
         """A reply's `provider_content`, replayed through `Message.from_reply`, reaches the driver unchanged."""
         from bast.ai.driver import Message
 
-        content = {"blocks": [{"type": "thinking", "text": "hmm"}]}
-        script(_reply("one", provider_content=content), _reply("two"))
+        if not replies_carry_provider_content:
+            pytest.skip("this driver's replies carry no provider_content")
+        script(_reply("one", provider_content={"blocks": [{"type": "thinking", "text": "hmm"}]}), _reply("two"))
         first = await driver.generate(_request(chat_model, "hi"))
-        assert first.provider_content is content
+        assert first.provider_content is not None
         await driver.generate(_request(chat_model, "hi", Message.from_reply(first), "and?"))
         replayed = received_requests()[-1].messages[1]
         assert replayed.role == "assistant"
-        assert replayed.provider_content is content
+        assert replayed.provider_content is first.provider_content
+
+    @pytest.fixture
+    def scripted_stream(self, driver: Driver) -> Callable[[Sequence[str], Usage], None]:
+        """`scripted_stream(pieces, usage)` arranges one streamed reply of those pieces ending in that usage."""
+        script_stream = getattr(driver, "script_stream", None)
+        if script_stream is None:
+            pytest.skip("this driver cannot script a stream: override scripted_stream with a recording")
+        return script_stream
 
     async def test_stream_order_and_final_usage(
-        self, driver: Driver, chat_model: str, script: Callable[..., None]
+        self, driver: Driver, chat_model: str, scripted_stream: Callable[[Sequence[str], Usage], None]
     ) -> None:
         from bast.ai.driver import Finished, TextDelta, Usage
 
-        script(["a", "b", "c"])
+        scripted_stream(["a", "b", "c"], Usage(input=11, output=4))
         events = [event async for event in driver.stream(_request(chat_model, "hi"))]
         *deltas, last = events
         assert all(isinstance(e, TextDelta) for e in deltas)
-        assert "".join(e.text for e in deltas if isinstance(e, TextDelta)) == "abc"
+        assert [e.text for e in deltas if isinstance(e, TextDelta)] == ["a", "b", "c"]
         assert isinstance(last, Finished)
         assert last.reply.text == "abc"
-        assert isinstance(last.reply.usage, Usage)
+        assert last.reply.usage.input > 0
+        assert last.reply.usage.output > 0
 
     async def test_embeddings_dimensions(self, driver: Driver, embeddings_model: tuple[str, int] | None) -> None:
         if embeddings_model is None:

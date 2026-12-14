@@ -3,7 +3,7 @@
 import hashlib
 from collections import deque
 from collections.abc import AsyncIterator, Mapping, Sequence
-from dataclasses import fields
+from dataclasses import dataclass, fields
 from typing import Any
 
 from pydantic import SecretStr
@@ -24,6 +24,12 @@ from bast.errors import ConfigurationError
 _OPTIONS = ("api_key", "api_key_required", "dimensions", "capabilities")
 
 
+@dataclass(frozen=True)
+class _Streamed:
+    pieces: list[str]
+    reply: ModelReply
+
+
 class FakeDriver:
     def __init__(self, name: str, *, dimensions: int = 8, capabilities: Capabilities | None = None) -> None:
         self.name = name
@@ -32,13 +38,18 @@ class FakeDriver:
         self.requests: list[ModelRequest] = []
         self.last_usage: Usage | None = None
         """The input tokens of the reply whose stream was last closed early; None until then."""
-        self._script: deque[ModelReply | DriverError | Sequence[str]] = deque()
+        self._script: deque[ModelReply | DriverError | Sequence[str] | _Streamed] = deque()
 
     def script(self, *replies: ModelReply | DriverError | Sequence[str]) -> None:
         """Queue replies, in order. A sequence of strings is one streamed reply of those pieces."""
         self._script.extend(replies)
 
-    def _next(self, request: ModelRequest) -> ModelReply | Sequence[str]:
+    def script_stream(self, pieces: Sequence[str], usage: Usage) -> None:
+        """Queue one streamed reply of `pieces` whose final usage is `usage`."""
+        text = "".join(pieces)
+        self._script.append(_Streamed(list(pieces), ModelReply(text=text, tool_calls=[], stop="end", usage=usage)))
+
+    def _next(self, request: ModelRequest) -> ModelReply | Sequence[str] | _Streamed:
         self.requests.append(request)
         if not self._script:
             raise AssertionError("the fake driver has no scripted reply left")
@@ -48,7 +59,9 @@ class FakeDriver:
         return item
 
     @staticmethod
-    def _as_reply(item: ModelReply | Sequence[str]) -> ModelReply:
+    def _as_reply(item: ModelReply | Sequence[str] | _Streamed) -> ModelReply:
+        if isinstance(item, _Streamed):
+            return item.reply
         if isinstance(item, ModelReply):
             return item
         return ModelReply(text="".join(item), tool_calls=[], stop="end", usage=Usage())
@@ -57,10 +70,12 @@ class FakeDriver:
         return self._as_reply(self._next(request))
 
     async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:
+        self.last_usage = None
         item = self._next(request)
         reply = self._as_reply(item)
+        pieces = item.pieces if isinstance(item, _Streamed) else [item.text] if isinstance(item, ModelReply) else item
         try:
-            for piece in [item.text] if isinstance(item, ModelReply) else item:
+            for piece in pieces:
                 yield TextDelta(piece)
         except GeneratorExit:
             self.last_usage = Usage(input=reply.usage.input)

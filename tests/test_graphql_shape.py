@@ -30,10 +30,15 @@ def overlaps_error(query: str, limit: int) -> str | None:
     return shape_error(parse(query), max_selections=WIDE, max_overlaps=limit)
 
 
-def cpu_seconds(run: Callable[[], object]) -> float:
-    """The best of three runs of `run`, in CPU time of this thread: a busy machine slows one run, not the cost."""
+# On a CI runner under `pytest -n auto`, one document's thread CPU time spreads up to 2x from run to run (the
+# workers share cores and caches), so a bound near the cost is read from the best of many runs (17tnw2btbzh).
+BEST_OF: Final = 10
+
+
+def cpu_seconds(run: Callable[[], object], runs: int = 3) -> float:
+    """The best of `runs` runs of `run`, in CPU time of this thread: a busy machine slows a run, not the cost."""
     best = float("inf")
-    for _ in range(3):
+    for _ in range(runs):
         started = time.thread_time()
         run()
         best = min(best, time.thread_time() - started)
@@ -345,10 +350,10 @@ async def test_documents_at_the_bounds_are_validated_quickly(http: httpx.AsyncCl
     for query in (chained, wide, repeated, merged, literals, padded, unused, operations, directives):
         assert shape_error(parse(query, max_tokens=1000), max_selections=600, max_overlaps=1000) is None
         validations.seconds.clear()
-        for _ in range(3):  # the best of three: a busy machine slows one run, not the cost
+        for _ in range(BEST_OF):  # a busy machine slows a run, not the cost
             body = await post(http, query)
             assert all(any(text in e["message"] for text in expected) for e in body.get("errors", []))
-        assert len(validations.seconds) == 3
+        assert len(validations.seconds) == BEST_OF
         assert min(validations.seconds) < 0.05, validations.seconds
 
 
@@ -392,8 +397,30 @@ def test_many_near_misses_on_a_wide_type_are_validated_quickly() -> None:
     assert refusal(near_misses(count + 1)) is not None
     schema = build_schema("type Query { " + " ".join(f"field_number_{i}: Int" for i in range(100)) + " }")
     document = parse(near_misses(count))
-    seconds = cpu_seconds(lambda: validate_document(schema, document, tuple(specified_rules), hide_suggestions=True))
-    assert seconds < 0.05, seconds
+    rules = tuple(specified_rules)
+    seconds = cpu_seconds(lambda: validate_document(schema, document, rules, hide_suggestions=True), runs=BEST_OF)
+    assert seconds < 0.05, seconds  # computing the suggestions takes about 0.25 s
+
+
+@pytest.mark.parametrize("hidden", [True, False])
+def test_hidden_suggestions_are_never_computed(monkeypatch: pytest.MonkeyPatch, hidden: bool) -> None:
+    """Counted, not timed: with suggestions hidden, no rule compares a name with its type's names. Shown, they are
+    compared (so the count reaches the rules that suggest)."""
+    from graphql.validation.rules import fields_on_correct_type, known_argument_names, known_type_names
+
+    calls: list[str] = []
+    for rule in (fields_on_correct_type, known_argument_names, known_type_names):
+        original = rule.suggestion_list
+
+        def counted(name: str, options: Any, original: Callable[..., list[str]] = original) -> list[str]:
+            calls.append(name)
+            return original(name, options)
+
+        monkeypatch.setattr(rule, "suggestion_list", counted)
+    schema = build_schema("type Query { field_number_0(limit: Int): Int }")
+    document = parse("{ fieldnumbe0 field_number_0(limt: 1) ...on Quer { field_number_0 } }")
+    validate_document(schema, document, tuple(specified_rules), hide_suggestions=hidden)
+    assert (calls == []) is hidden, calls
 
 
 async def test_a_lone_surrogate_is_a_syntax_error(http: httpx.AsyncClient) -> None:

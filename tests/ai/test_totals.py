@@ -6,7 +6,7 @@ client-made `record_id`, so a retry of a write that in fact landed counts once."
 
 import asyncio
 from collections import deque
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncGenerator, AsyncIterator, Iterator
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -589,7 +589,7 @@ def _late_confirmations(monkeypatch: pytest.MonkeyPatch, late: list[bool]) -> No
     real = usage_store._writing  # pyright: ignore[reportPrivateUsage]
 
     @contextlib.asynccontextmanager
-    async def slow_ack() -> Any:
+    async def slow_ack() -> AsyncGenerator[Any]:
         from_caller = usage_store._current_or_none() is not None  # pyright: ignore[reportPrivateUsage]
         async with real() as ctx:
             yield ctx
@@ -1089,7 +1089,9 @@ async def test_a_check_error_that_is_not_an_outage_is_not_logged_as_one(
     from bast.errors import AiUnavailable, BastError
 
     async def misused(self: DatabaseUsage, organization_id: int | None) -> None:
-        raise sa.exc.InvalidRequestError("concurrent operations are not permitted")
+        from sqlalchemy.exc import InvalidRequestError
+
+        raise InvalidRequestError("concurrent operations are not permitted")
 
     monkeypatch.setattr(DatabaseUsage, "_limit_for", misused)
     fake.script(reply())

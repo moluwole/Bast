@@ -22,7 +22,7 @@ import uuid
 import warnings
 import weakref
 from collections import deque
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
@@ -334,7 +334,7 @@ def _session_turn(ctx: Context) -> asyncio.Lock:
 
 
 @asynccontextmanager
-async def _check_reading() -> AsyncIterator[None]:
+async def _check_reading() -> AsyncGenerator[None]:
     """Where a limit check reads (R36): in the current context's own transaction when it already holds a
     connection, so a check never waits on the pool for a second one while the caller holds the first (a pool of
     N, with N such callers, would otherwise deadlock until its timeout); else in a short context of its own, so

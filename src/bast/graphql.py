@@ -1572,7 +1572,9 @@ class _Builder:
                 if busy is not None:
                     # The database stopped it (a subscription's shared load, past its event bound) or a lock
                     # wait timed out: retryable. `busy.database` names the refusal, never a value.
-                    logger.warning("A relation load in %s was refused by the database as busy (%s)", where, busy.database)
+                    logger.warning(
+                        "A relation load in %s was refused by the database as busy (%s)", where, busy.database
+                    )
                     exc = busy
                 error = _as_graphql_error(exc, where)  # logged once for the whole batch
                 return [_copy_error(error) for _ in rows]

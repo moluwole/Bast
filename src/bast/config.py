@@ -209,11 +209,9 @@ def load_search_config(config_package: str = "config") -> "SearchConfig | None":
     no language means `english`."""
     from bast.search.config import LANGUAGES, SearchConfig
 
-    importlib.invalidate_caches()
-    with _working_directory_importable():
-        if not _exists(config_package) or not _exists(f"{config_package}.search"):
-            return None
-        search_config = importlib.import_module(f"{config_package}.search")
+    search_config = load_config_module("search", config_package)
+    if search_config is None:
+        return None
     where = f"{config_package.replace('.', '/')}/search.py"
     backend: object = getattr(search_config, "backend", None)
     language: object = getattr(search_config, "language", "english")

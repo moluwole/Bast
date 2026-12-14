@@ -6,6 +6,10 @@
     await empty_tables(engine)               # after each test: no rows, ids start again at 1
     await drop_tables(engine)                # at the end
 
+`DriverSuite` (`bast.testing.search`) reaches the database through the helpers below too: `table_names`,
+`drop_tables(engine, tables=...)`, `database_name`, `wait_for_full_text`, `full_text_installed`,
+`keep_configured_database` and `release_configured_database`.
+
 The tables are those of `bast.models.registry.metadata` as it is configured: building the app
 (`Bast(...)`) configures it for the app's features, so build the app first.
 
@@ -15,9 +19,11 @@ Postgres, MySQL and MariaDB (the pytest plugin does it itself). SQL Server is no
 SQLAlchemy and pytest are imported when a function needs them, so importing this module costs nothing.
 """
 
+import asyncio
 import contextlib
 import os
 import re
+from collections.abc import Generator, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
 
@@ -26,14 +32,20 @@ from bast._dialects import MYSQL_FAMILY
 if TYPE_CHECKING:
     from sqlalchemy import Table
     from sqlalchemy.engine import URL, Connection
-    from sqlalchemy.ext.asyncio import AsyncEngine
+    from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession
 
 __all__ = [
     "check_safe_to_empty",
     "create_tables",
+    "database_name",
     "drop_tables",
     "empty_tables",
+    "full_text_installed",
+    "keep_configured_database",
+    "release_configured_database",
+    "table_names",
     "test_database_url",
+    "wait_for_full_text",
     "worker_database_url",
 ]
 
@@ -135,15 +147,32 @@ async def create_tables(engine: "AsyncEngine") -> None:
         await conn.run_sync(registry.metadata.create_all)
 
 
-async def drop_tables(engine: "AsyncEngine", *, allowed_root: Path | None = None) -> None:
-    """Drop every table of the configured model registry, once the guard (`check_safe_to_empty`, with
-    `allowed_root`) allows it."""
+async def drop_tables(
+    engine: "AsyncEngine", *, allowed_root: Path | None = None, tables: "Sequence[Table] | None" = None
+) -> None:
+    """Drop every table of the configured model registry (only `tables`, when given), once the guard
+    (`check_safe_to_empty`, with `allowed_root`) allows it."""
     from bast.models import registry
 
     _check_safe(engine.url, allowed_root)
-
+    if tables is not None and not tables:
+        return
     async with engine.begin() as conn:
-        await conn.run_sync(registry.metadata.drop_all)
+        await conn.run_sync(lambda sync: registry.metadata.drop_all(sync, tables=tables))
+
+
+async def table_names(engine: "AsyncEngine") -> set[str]:
+    """The names of the tables in the database `engine` connects to."""
+    from sqlalchemy import inspect
+
+    async with engine.connect() as conn:
+        return set(await conn.run_sync(lambda sync: inspect(sync).get_table_names()))
+
+
+def database_name(url: str) -> str:
+    """The name of the database `url` names (empty when it names none); RuntimeError, without the URL, when
+    it cannot be read."""
+    return _parse(url).database or ""
 
 
 async def empty_tables(engine: "AsyncEngine", *, allowed_root: Path | None = None) -> None:
@@ -325,3 +354,62 @@ def _parse(url: str) -> "URL":
     if parsed is None:  # raised outside the `except`, so the exception has no __context__ (the URL text)
         raise RuntimeError(_UNREADABLE_URL)
     return parsed
+
+
+FULL_TEXT_TIMEOUT: Final = 10.0
+"""How long `wait_for_full_text` waits, in seconds."""
+
+
+async def wait_for_full_text(session: "AsyncSession | AsyncConnection") -> None:
+    """On SQL Server, wait until its full-text index has taken in the committed rows (it fills in the
+    background, a short while after the commit); on every other database, return at once.
+
+    Raises `AssertionError` when the index is still filling after 10 seconds."""
+    from sqlalchemy import text
+
+    from bast.database.dialect import dialect_name
+
+    if dialect_name(session) != "mssql":
+        return
+    for _ in range(int(FULL_TEXT_TIMEOUT / 0.1)):
+        await asyncio.sleep(0.1)  # change tracking starts after the commit: idle (0) right away is not yet "done"
+        status = await session.scalar(text("SELECT FULLTEXTCATALOGPROPERTY('bast_search', 'PopulateStatus')"))
+        if status == 0:
+            return
+    raise AssertionError(f"SQL Server's full-text index was not filled within {FULL_TEXT_TIMEOUT:g} seconds")
+
+
+async def full_text_installed(engine: "AsyncEngine") -> bool:
+    """Whether SQL Server's Full-Text Search component is installed on the server `engine` connects to."""
+    from sqlalchemy import text
+
+    async with engine.connect() as conn:
+        return await conn.scalar(text("SELECT FULLTEXTSERVICEPROPERTY('IsFullTextInstalled')")) == 1
+
+
+@contextlib.contextmanager
+def keep_configured_database() -> Generator[None]:
+    """The database Bast has configured (`bast.database.get_database()`) put back as it was afterwards, whatever
+    was configured inside."""
+    from bast.database import engine as bast_db
+
+    saved = bast_db._database  # pyright: ignore[reportPrivateUsage]
+    try:
+        yield
+    finally:
+        bast_db._database = saved  # pyright: ignore[reportPrivateUsage]
+
+
+async def release_configured_database() -> None:
+    """Dispose of the database Bast has configured, if any, and forget it."""
+    from bast.database import engine as bast_db
+    from bast.errors import ConfigurationError
+
+    try:
+        database = bast_db.get_database()
+    except ConfigurationError:
+        return
+    try:
+        await database.engine.dispose()
+    finally:
+        bast_db.reset()

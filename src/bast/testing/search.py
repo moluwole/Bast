@@ -1,8 +1,6 @@
 """Testing an app's search: waiting for SQL Server's full-text index to take in what was committed, and the driver
 test suite every search backend must pass (`DriverSuite`)."""
 
-import asyncio
-import importlib
 import os
 import sys
 from collections.abc import AsyncGenerator, AsyncIterator, Generator
@@ -13,33 +11,14 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final
 import pytest
 import pytest_asyncio
 from pydantic import SecretStr
-from sqlalchemy import inspect, text
-from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession
 
-from bast.database.dialect import dialect_name
+from bast.testing.database import FULL_TEXT_TIMEOUT, wait_for_full_text
 
 if TYPE_CHECKING:
     from bast.app import Bast
     from bast.search.results import SearchPage
 
-FULL_TEXT_TIMEOUT: Final = 10.0
-"""How long `wait_for_full_text` waits, in seconds."""
-
-
-async def wait_for_full_text(session: AsyncSession | AsyncConnection) -> None:
-    """On SQL Server, wait until its full-text index has taken in the committed rows (it fills in the
-    background, a short while after the commit); on every other database, return at once.
-
-    Raises `AssertionError` when the index is still filling after 10 seconds."""
-    if dialect_name(session) != "mssql":
-        return
-    for _ in range(int(FULL_TEXT_TIMEOUT / 0.1)):
-        await asyncio.sleep(0.1)  # change tracking starts after the commit: idle (0) right away is not yet "done"
-        status = await session.scalar(text("SELECT FULLTEXTCATALOGPROPERTY('bast_search', 'PopulateStatus')"))
-        if status == 0:
-            return
-    raise AssertionError(f"SQL Server's full-text index was not filled within {FULL_TEXT_TIMEOUT:g} seconds")
-
+__all__ = ["FULL_TEXT_TIMEOUT", "DriverSuite", "suite_database_url", "wait_for_full_text"]
 
 SUITE_MODELS: Final = "bast.testing._search_suite"
 """The module declaring the suite's model, `SuiteNote`."""
@@ -52,24 +31,24 @@ def suite_database_url(tmp_path: Path) -> str:
     `TEST_DATABASE_URL`, else a SQLite file under `tmp_path`; under pytest-xdist a server database is this worker's
     own, `<name>_<worker>` (created when missing; a URL already ending so is kept). A server database whose name
     does not say it is for tests is refused (`check_safe_to_empty`, RuntimeError) before anything is created."""
-    from bast.testing.database import URL_VARIABLES, check_safe_to_empty, test_database_url
+    from bast.testing.database import URL_VARIABLES, check_safe_to_empty, database_name, test_database_url
     from bast.testing.pytest import _backend_name, _worker_server_url  # pyright: ignore[reportPrivateUsage]
 
     url = next((value for name in URL_VARIABLES if (value := os.environ.get(name))), None)
     worker = os.environ.get("PYTEST_XDIST_WORKER", "")
     if url and worker and _backend_name(url) != "sqlite":
         check_safe_to_empty(url)
-        from sqlalchemy.engine import make_url
-
-        if (make_url(url).database or "").endswith(f"_{worker}"):
+        if database_name(url).endswith(f"_{worker}"):
             return url  # already this worker's (Bast's own suite splits the URL as each worker starts)
     return _worker_server_url(url, worker) or test_database_url(tmp_path)
 
 
 def _note() -> Any:
-    """The suite's model (importing its module registers it). Through `sys.modules`, never the package's attribute,
-    which still holds the module an earlier test imported."""
-    return importlib.import_module(SUITE_MODELS).SuiteNote
+    """The suite's model (importing its module registers it). A plain import of the submodule: it is found
+    through `sys.modules` (imported again when `_isolated` removed it), never a stale attribute of the package."""
+    import bast.testing._search_suite as suite_models
+
+    return suite_models.SuiteNote
 
 
 def _framework(module: str) -> bool:
@@ -83,62 +62,41 @@ def _isolated() -> Generator[None]:
     they were, and the models mapped again for the features they were configured for, so an app the session built
     before keeps working."""
     from bast import actions, hooks, policies
-    from bast.database import engine as bast_db
     from bast.models import registry
     from bast.settings import configure_settings, get_settings
+    from bast.testing.database import keep_configured_database
 
-    saved_hooks = hooks.get_hooks()
-    saved_settings = get_settings()
-    saved_features = registry._configured  # pyright: ignore[reportPrivateUsage]
-    saved_database = bast_db._database  # pyright: ignore[reportPrivateUsage]
-    sys.modules.pop(SUITE_MODELS, None)
-    try:
-        with (
-            registry._registry_snapshot(keep=lambda model: _framework(model.__module__)),  # pyright: ignore[reportPrivateUsage]
-            policies._registry_snapshot(),  # pyright: ignore[reportPrivateUsage]
-            actions._registry_snapshot(),  # pyright: ignore[reportPrivateUsage]
-        ):
-            for name, spec in list(actions.registry.items()):
-                owner: Any = getattr(spec.action_cls, "__bast_crud_model__", None) or spec.action_cls
-                if not _framework(owner.__module__):
-                    del actions.registry[name]
-            yield
-    finally:
+    with keep_configured_database():
+        saved_hooks = hooks.get_hooks()
+        saved_settings = get_settings()
+        saved_features = registry._configured  # pyright: ignore[reportPrivateUsage]
         sys.modules.pop(SUITE_MODELS, None)
-        registry._start_over()  # pyright: ignore[reportPrivateUsage]  # the suite's model was mapped: unmap it
-        if saved_features is not None:
-            registry.configure(features=saved_features)  # and map the session's models again
-        hooks.install(saved_hooks)
-        configure_settings(saved_settings)
-        bast_db._database = saved_database  # pyright: ignore[reportPrivateUsage]
+        try:
+            with (
+                registry._registry_snapshot(keep=lambda model: _framework(model.__module__)),  # pyright: ignore[reportPrivateUsage]
+                policies._registry_snapshot(),  # pyright: ignore[reportPrivateUsage]
+                actions._registry_snapshot(),  # pyright: ignore[reportPrivateUsage]
+            ):
+                for name, spec in list(actions.registry.items()):
+                    owner: Any = getattr(spec.action_cls, "__bast_crud_model__", None) or spec.action_cls
+                    if not _framework(owner.__module__):
+                        del actions.registry[name]
+                yield
+        finally:
+            sys.modules.pop(SUITE_MODELS, None)
+            registry._start_over()  # pyright: ignore[reportPrivateUsage]  # the suite's model was mapped: unmap it
+            if saved_features is not None:
+                registry.configure(features=saved_features)  # and map the session's models again
+            hooks.install(saved_hooks)
+            configure_settings(saved_settings)
 
 
-async def _release_database() -> None:
-    """Dispose of the database the suite's app configured, if it got that far."""
-    from bast.database import engine as bast_db
-    from bast.errors import ConfigurationError
-
-    try:
-        database = bast_db.get_database()
-    except ConfigurationError:
-        return
-    try:
-        await database.engine.dispose()
-    finally:
-        bast_db.reset()
-
-
-async def _table_names(engine: "AsyncEngine") -> set[str]:
-    async with engine.connect() as conn:
-        return set(await conn.run_sync(lambda sync: inspect(sync).get_table_names()))
-
-
-async def _clean(engine: "AsyncEngine", existing: set[str], in_database: bool, allowed_root: Path) -> None:
+async def _clean(engine: Any, existing: set[str], in_database: bool, allowed_root: Path) -> None:
     """Leave the database as the suite found it: the tables it created dropped, the ones that were there emptied."""
     from bast.models import registry
     from bast.search.sql import TABLE
     from bast.search.tables import drop_search_tables, entries, state
-    from bast.testing.database import empty_tables
+    from bast.testing.database import drop_tables, empty_tables
 
     if in_database:
         async with engine.connect() as conn:
@@ -153,9 +111,7 @@ async def _clean(engine: "AsyncEngine", existing: set[str], in_database: bool, a
     if any(table.name in existing for table in tables):
         await empty_tables(engine, allowed_root=allowed_root)
     created = [table for table in tables if table.name not in existing]
-    if created:
-        async with engine.begin() as conn:
-            await conn.run_sync(lambda sync: registry.metadata.drop_all(sync, tables=created))
+    await drop_tables(engine, allowed_root=allowed_root, tables=created)
 
 
 class DriverSuite:
@@ -193,7 +149,12 @@ class DriverSuite:
         from bast.search import runtime
         from bast.search.sql import TABLE
         from bast.search.tables import create_search_tables
-        from bast.testing.database import check_safe_to_empty
+        from bast.testing.database import (
+            check_safe_to_empty,
+            full_text_installed,
+            release_configured_database,
+            table_names,
+        )
 
         url = suite_database_url(tmp_path)
         check_safe_to_empty(url, allowed_root=tmp_path)
@@ -202,12 +163,9 @@ class DriverSuite:
                 app = self._build(url)
                 engine = app.database.engine
                 in_database = runtime().driver.kind == "in_database"
-                if in_database and engine.dialect.name == "mssql":
-                    async with engine.connect() as conn:
-                        installed = await conn.scalar(text("SELECT FULLTEXTSERVICEPROPERTY('IsFullTextInstalled')"))
-                    if installed != 1:
-                        pytest.skip("SQL Server's Full-Text Search component is not installed here")
-                existing = await _table_names(engine)
+                if in_database and engine.dialect.name == "mssql" and not await full_text_installed(engine):
+                    pytest.skip("SQL Server's Full-Text Search component is not installed here")
+                existing = await table_names(engine)
                 try:
                     async with engine.connect() as conn:
                         await conn.run_sync(registry.metadata.create_all)
@@ -218,7 +176,7 @@ class DriverSuite:
                 finally:
                     await _clean(engine, existing, in_database, tmp_path)
             finally:
-                await _release_database()
+                await release_configured_database()
 
     @pytest_asyncio.fixture
     async def search_app(self, tmp_path: Path) -> AsyncIterator["Bast"]:
@@ -370,8 +328,7 @@ class DriverSuite:
         from bast.policies import scope
         from bast.search import runtime
         from bast.search.drivers import driver_factory
-
-        from bast.testing.database import check_safe_to_empty
+        from bast.testing.database import check_safe_to_empty, release_configured_database
 
         external = driver_factory(self.backend)(self.language).kind == "external"
         url = suite_database_url(tmp_path)
@@ -387,4 +344,4 @@ class DriverSuite:
                     self._build(url)
                     assert runtime().driver.kind == "in_database"
             finally:
-                await _release_database()  # the database feature installed before search refused
+                await release_configured_database()  # the database feature installed before search refused

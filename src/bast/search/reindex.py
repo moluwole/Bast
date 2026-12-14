@@ -12,9 +12,10 @@ Records created after the bounds were read are indexed as they are saved. Each c
 job resumes after the last id an earlier attempt committed (`Keyset`, a `bast.jobs.chunks.Resumable`), so a
 record deleted in between shifts nothing and nothing is skipped. An external backend has no list of what it
 holds, so the reindex first clears each model's entries in the organizations it rebuilds (`clear_external`),
-through a bound read with the id bounds (`clear_bounds`): the larger of the model's last record id and the highest
-id the index holds for it. The entry of a record deleted behind Bast's back goes, even past the last record left or
-with none left, and one of a record saved since stays (ids are never reused: SQLite tables are AUTOINCREMENT).
+through a bound read with the id bounds (`read_bounds`): the larger of the model's last record id and the highest
+id the index holds for it, read first, so a record saved between the two reads is rebuilt. The entry of a record
+deleted behind Bast's back goes, even past the last record left or with none left, and one of a record saved
+since stays (ids are never reused: SQLite tables are AUTOINCREMENT).
 It clears inline before the first chunk, and in the job only on an attempt that starts from the beginning, never
 on a retry that resumes after a committed chunk. Until each chunk is rebuilt its
 records are not found there. On the database backend a reindex of every organization then saves each model's
@@ -266,30 +267,56 @@ async def _owners(ctx: Context, target: Target, ids: list[int]) -> tuple[list[in
     return ids, sorted(set(owner.values()))
 
 
-async def clear_bounds(
-    ctx: Context, models: "Sequence[type[Model]]", organization_id: int | None, bounds: Bounds
-) -> Through:
-    """With an external backend, each model's clear bound, read now: the larger of its last record id (`bounds`)
-    and the highest id the index holds for it in any organization rebuilt (`highest_id`), so the entries of
-    records deleted behind Bast's back go even past the last record left, or with none left. A record saved
-    after this has a larger id and keeps its entry. A model with neither has no bound. Empty on the database
-    backend."""
+async def held_ids(ctx: Context, models: "Sequence[type[Model]]", organization_id: int | None) -> Through:
+    """With an external backend, the highest id the index holds for each of `models` in any organization rebuilt
+    (`highest_id`; a model it holds nothing for is left out). Empty on the database backend. Read it before the
+    id bounds, in an earlier transaction (`read_bounds`)."""
     from bast.search import runtime
 
     driver = runtime().driver
     if driver.kind != "external":
         return {}
     organizations = await _organizations(ctx, organization_id) if any(m.__bast__.tenant for m in models) else []
-    through: Through = {}
+    held: Through = {}
     for searched in models:
         name = searched.__bast__.name
-        highest = [bounds[name][1]] if name in bounds else []
-        for org in organizations if searched.__bast__.tenant else [None]:
-            if (held := await driver.highest_id(name, org)) is not None:
-                highest.append(held)
-        if highest:
-            through[name] = max(highest)
+        found = [
+            highest
+            for org in (organizations if searched.__bast__.tenant else [None])
+            if (highest := await driver.highest_id(name, org)) is not None
+        ]
+        if found:
+            held[name] = max(found)
+    return held
+
+
+def clear_bounds(held: Through, bounds: Bounds) -> Through:
+    """Each model's clear bound: the larger of the highest id the index held (`held`) and its last record id
+    (`bounds`), so the entries of records deleted behind Bast's back go even past the last record left, or with
+    none left. A model with neither has no bound. Empty on the database backend (`held` is, and nothing is
+    cleared there)."""
+    from bast.search import runtime
+
+    if runtime().driver.kind != "external":
+        return {}
+    through = dict(held)
+    for name, (_, last) in bounds.items():
+        through[name] = max(through.get(name, last), last)
     return through
+
+
+async def read_bounds(
+    actor: Actor, models: "Sequence[type[Model]]", organization_id: int | None
+) -> tuple[Bounds, Through]:
+    """The id bounds and the clear bounds of a reindex, read now: what the index holds first, then (in a new
+    transaction, so a snapshot taken earlier cannot hide a later commit) the last record ids. A record saved in
+    between is indexed after it commits, so it is at most the last record id (rebuilt); one saved after both
+    reads has an id above both (left as indexed). None is cleared and lost."""
+    async with context(actor=actor, org=None, label="search.reindex") as ctx:
+        held = await held_ids(ctx, models, organization_id)
+    async with context(actor=actor, org=None, label="search.reindex") as ctx:
+        bounds = await id_bounds(ctx, models)
+    return bounds, clear_bounds(held, bounds)
 
 
 async def clear_external(plan: Plan, through: Through) -> None:
@@ -338,10 +365,8 @@ async def reindex_inline(model: str | None, organization_id: int | None, *, echo
     """Reindex in this process, committing every `CHUNK` ids and reporting progress to `echo`; returns how many
     records were rebuilt. `ReindexRefused` as `resolve_models`."""
     actor = system(ACTOR)
+    bounds, through = await read_bounds(actor, resolve_models(model, organization_id), organization_id)
     async with context(actor=actor, org=None, label="search.reindex") as ctx:
-        models = resolve_models(model, organization_id)
-        bounds = await id_bounds(ctx, models)
-        through = await clear_bounds(ctx, models, organization_id, bounds)
         plan = await plan_reindex(ctx, model, organization_id, bounds)
     total = 0
     for searched in plan.models:
@@ -373,10 +398,7 @@ async def queue_reindex(model: str | None, organization_id: int | None) -> str:
     `system("search:reindex")`, with the models' id bounds and clear bounds read now; returns the job's id.
     `ReindexRefused` as `resolve_models`."""
     actor = system(ACTOR)
-    models = resolve_models(model, organization_id)
-    async with context(actor=actor, org=None, label="search.reindex") as ctx:
-        bounds = await id_bounds(ctx, models)
-        through = await clear_bounds(ctx, models, organization_id, bounds)
+    bounds, through = await read_bounds(actor, resolve_models(model, organization_id), organization_id)
     return await ReindexSearch.dispatch(
         actor=actor, model=model, organization_id=organization_id, bounds=bounds, through=through
     )

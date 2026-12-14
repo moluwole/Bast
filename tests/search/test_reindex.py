@@ -682,3 +682,38 @@ async def test_a_reindex_job_queued_without_clear_bounds_clears_through_its_last
     )
     assert await run_pending(queues=("search",)) == 1
     assert await candidates(org, "late fee") == [made[0], made[2]]
+
+
+@pytest.mark.parametrize("how", ["job", "inline"])
+async def test_a_record_saved_while_the_bounds_are_read_is_still_found(
+    memory_jobs: Bast, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    """N4: a note saved (committed and indexed) while the reindex reads what the index holds is either above both
+    numbers read or at most the last record id read after them, so it is rebuilt or left, never cleared and lost."""
+    import tests.apps.searchmemory as notes
+
+    org = await make_org("acme")
+    async with context(actor=SYSTEM, org=org):
+        old = notes.Note(title="late fee old")
+        await old.save()
+    driver: Any = runtime().driver
+    highest_id = driver.highest_id
+    saved: list[int] = []
+
+    async def saving_one_meanwhile(model: str, organization_id: int | None) -> int | None:
+        if not saved:
+            async with context(actor=SYSTEM, org=org):
+                note = notes.Note(title="late fee meanwhile")
+                await note.save()
+            saved.append(note.id)
+        return await highest_id(model, organization_id)
+
+    monkeypatch.setattr(driver, "highest_id", saving_one_meanwhile)
+    if how == "job":
+        await queue_reindex("Note", None)
+        assert await run_pending(queues=("search",)) == 1
+    else:
+        await reindex("Note")
+    assert saved
+    assert await candidates(org, "late fee") == [old.id, saved[0]]
+    assert await memory_titles(org, "late fee") == ["late fee meanwhile", "late fee old"]

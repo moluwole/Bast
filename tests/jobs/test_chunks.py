@@ -144,6 +144,28 @@ async def test_rows_from_a_generator_have_no_total_and_resume(build: Build, cloc
     assert (status.state, status.done, status.total) == ("succeeded", 5, None)
 
 
+async def test_resumable_rows_keep_a_checkpoint_of_their_own(build: Build, clock: Clock) -> None:
+    """Rows that resume themselves (`bast.jobs.chunks.Resumable`, a keyset over ids, say): the checkpoint is their
+    `position` after the last committed batch, a retry starts from `resume(checkpoint)` rather than skipping rows
+    one by one, `done` counts the rows committed and `total` is theirs."""
+    await build()
+    shop().controls.fail_at_row = 7
+    shop().controls.resumed_from = []
+    job_id = await shop().ChunkedImport.dispatch(count=5, size=2, source="odd")
+    assert await run_pending() == 1
+    status = await status_of(job_id)
+    assert (status.done, status.checkpoint, status.total) == (2, 3, 5)
+    clock.advance(5)
+
+    assert await run_pending() == 1
+
+    assert await stored_rows() == [1, 3, 5, 7, 9]
+    assert batches() == [[1, 3], [5, 7], [5, 7], [9]]
+    assert shop().controls.resumed_from == [0, 3]
+    status = await status_of(job_id)
+    assert (status.state, status.done, status.checkpoint, status.total) == ("succeeded", 5, 9, 5)
+
+
 async def test_a_loop_ending_on_a_chunk_boundary_commits_no_empty_chunk(build: Build) -> None:
     await build()
     job_id = await shop().ChunkedImport.dispatch(count=4, size=2)

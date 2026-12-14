@@ -163,7 +163,8 @@ class Context:
         transaction is committed (everything it wrote so far), the events it emitted are dispatched
         (jobs it queued are queued then), and its status records the rows committed (`done`, with
         `total` = `len(rows)` when `rows` is sized). A retry resumes after the rows committed, so
-        `rows` must be the same rows in the same order on every attempt. `rows` is any iterable or
+        `rows` must be the same rows in the same order on every attempt; rows that keep a checkpoint of
+        their own (`bast.jobs.chunks.Resumable`) resume from it instead. `rows` is any iterable or
         async iterable; `size` a positive int. Leaving with `break` leaves that batch to the job's
         own commit. If another worker has meanwhile taken the job, the loop raises
         `bast.jobs.DeliveryLost`.

@@ -95,7 +95,13 @@ The declaration is checked when the class is defined. A mistake is a `Configurat
 
 A model's entries are built when its records are written. After you change a model's `Meta.search`, run
 `panther search:reindex`: records saved before keep the entries of the old declaration until you do. The app warns
-at startup, naming the command, about a model whose declaration changed and about one never reindexed.
+at startup, naming the command, about a model whose declaration changed and about one never reindexed (on the
+`database` backend; another backend keeps no record of the declaration, so it cannot warn).
+
+**Taking a field out of `Meta.search`, or making it `hidden`, does not take its text out of the index.** Until the
+reindex runs, the text of that field in every entry built before is still matched, and still quoted in snippets to
+anyone who can see the record. When a field leaves search because its text should not be found, run
+`panther search:reindex` as you deploy the change, before the app serves searches with it.
 
 ## Searching a model
 
@@ -140,7 +146,8 @@ them to the database as bound values:
   fields; `"late fee"` finds the two words next to each other, in that order.
 - Everything else is a separator, engine operators included: `late AND -fee*` is the three words `late`, `and` and
   `fee`. An unclosed quote is ignored, and its text read as plain words.
-- Case never matters, on any database.
+- Case never matters, on any database. The words reach the database as typed, and it folds them the way it folds
+  the text it stores, so a word typed as it is written is found: `Straße`, `İstanbul`, `ﬁnance`.
 - A text with no word in it (`!!!`, `***`, `_`) is `InvalidInput`: `The search text is not usable: Use at least one
   letter or digit` (details key `q`). So is an empty one, one over 200 characters, or one with over 32 words and
   phrases.
@@ -156,6 +163,13 @@ them to the database as bound values:
   where text was cut. Bast cuts it the same way on every database, from the record's own text. It holds no markup:
   `matches` are the `(start, end)` character offsets of the matched words in it, for you to highlight. `source` is
   `""` and `passage` is `0`: they name the record's own fields.
+- A snippet reads only the first **20,000 characters** of each text (what PostgreSQL indexes), and the database
+  sends no more of it, so a page of long bodies costs what a page of short ones does. When the words matched lie
+  past that point, or the database matched a stem Bast does not see (`fees` for `fee`), the snippet is the text's
+  first words, with no `matches`.
+- A word that only starts with a query word of 4 or more letters is marked too (`contractor` for `contract`), as
+  stemming databases match it. On MySQL, MariaDB and SQL Server, which do not stem, such a mark can fall on a word
+  the database did not match; the hit itself is right.
 - `facets`: for each facet asked for, how many matched records have each value. They count the results after the
   filters, the same set the hits come from: with `status="signed"`, the `status` facet has only `"signed"`. The
   values are text: `"true"` or `"false"` for a bool, the record's id for a belongs-to, under the relation's name
@@ -200,9 +214,19 @@ list. A system actor skips the policy scopes, as it does for `list`; it never sk
 
 On the `database` backend this is one statement: the scoped query joined to the search entries. A backend other
 than `database` keeps its own index: what it finds is loaded again through the scoped query, and a hit the caller
-may not see is dropped. A page can then come back shorter than `first`, with a cursor for the rest. Such a backend
-counts facets in its own index, which holds every record, so a model that declares both `facets` and a policy scope
-stops startup on it.
+may not see is dropped. A page can then come back shorter than `first`. It carries a cursor only when a further hit
+the caller may see was found; past 10 batches of hidden candidates the page ends there, with no cursor, so a
+search of a word that many hidden records hold can come back short, or empty, though visible records hold it too.
+Such a backend's cursor counts the candidates the scopes hid as well as the hits, so it is **sealed** with a key
+derived from `APP_KEY` (AES-GCM, with the `cryptography` package): it reads as nothing, and a changed one is refused.
+Paging on such a backend needs `APP_KEY` set and `cryptography` installed. How long a search takes still grows with
+the hidden candidates it reads. Such a backend counts facets in its own index, which holds every record, so a model
+that declares both `facets` and a policy scope stops startup on it, and a search asking for its facets is refused
+if a scope is registered after startup.
+
+A search does work in proportion to what it matches: every matching entry in the caller's scope is ranked before the
+page is cut, and each facet asked for runs the match again. Put a [rate limit](rate-limiting.md) on an action that
+searches, and a statement timeout on the database, so one broad query cannot hold it.
 
 ## Keeping the index in step
 
@@ -261,6 +285,13 @@ Search runs on each supported database's own full-text search. They differ, and 
   so a stopword matches like any other word.
 - **SQLite** uses FTS5, with the `porter` stemmer for English and none for the other languages. It indexes every
   word, stopwords included.
+- **A quoted phrase can span two fields** on PostgreSQL, MySQL and MariaDB: with the title `alpha` and the body
+  `zebra crossing`, `"alpha zebra"` finds the record (the fields of an entry are searched as one text, a line
+  apart). On SQL Server and SQLite it does not. The snippet then marks the phrase's words in one field only.
+- **CJK text is not split into words** on any database: Chinese, Japanese and Korean text without spaces is one
+  long word to every engine, so `日本語` does not find `日本語のテキスト`.
+- **Full-width Latin letters** (`ａｌｐｈａ`) find `alpha` on MySQL, MariaDB and SQL Server, whose collation or word
+  breaker unifies them; not on PostgreSQL 16 or SQLite.
 
 A query of only stopwords never errors, on any database: it finds nothing on PostgreSQL, MySQL and MariaDB, and the
 records with those words on SQL Server and SQLite.

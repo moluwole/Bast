@@ -447,3 +447,16 @@ async def test_a_hit_carries_only_the_text_its_snippet_reads(searchshop: Bast) -
     assert entry.texts[1] == body[:SNIPPET_SCAN_CHARS]
     page = await search(CLERK, org, "zebra")
     assert [page.hits[0].snippet[start:end] for start, end in page.hits[0].matches] == ["zebra"]
+
+
+async def test_the_documented_differences_between_databases(searchshop: Bast) -> None:
+    """The "Per database" notes of docs/features/search.md: a quoted phrase can run from the end of one searched
+    field into the start of the next on PostgreSQL, MySQL and MariaDB, never on SQL Server or SQLite; CJK text is not
+    split into words on any database, so a word inside a run of it is not found."""
+    org = await make_org("acme")
+    across = await make_contract(org, "alpha", "zebra crossing")
+    await make_contract(org, "日本語のテキスト")
+    async with searchshop.database.engine.connect() as conn:
+        spans_fields = dialect_name(conn) in {"postgresql", *MYSQL_FAMILY}
+    assert ids(await search(CLERK, org, '"alpha zebra"')) == ([across] if spans_fields else [])
+    assert ids(await search(CLERK, org, "日本語")) == []

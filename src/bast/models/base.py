@@ -56,8 +56,11 @@ from bast.models.fields import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from bast.cache.declare import Cached
     from bast.search.declaration import SearchSpec
+    from bast.search.results import SearchPage
     from bast.models.query import Query
 
 Operation = Literal["list", "get", "create", "update", "delete"]
@@ -206,6 +209,32 @@ class Model:
         if record is None:
             raise NotFound(f"{cls.__name__} not found")
         return record
+
+    @classmethod
+    async def search(
+        cls,
+        q: str,
+        *,
+        first: int | None = None,
+        after: str | None = None,
+        facets: "bool | Sequence[str]" = False,
+        **filters: Any,
+    ) -> "SearchPage[Self]":
+        """Full-text search of this model's records in the current context, scoped as `list` is (organization
+        first, then the actor's policy scopes): `await Contract.search("late fee", status="signed", facets=True)`.
+
+        `filters` are the model's declared `Meta.search` filters, `facets` the declared facets to count (`True`
+        for all). Raises `ConfigurationError` when the `search` feature is off or the model has no
+        `Meta.search`, and `InvalidInput` for an unusable query, filter, facet or cursor."""
+        from bast.hooks import get_hooks
+
+        if get_hooks().search is None:
+            raise ConfigurationError("the search feature is off: add 'search' to features in config/app.py")
+        if cls.__bast__.search is None:
+            raise ConfigurationError(f"{cls.__name__} is not searchable: declare what it searches in Meta.search")
+        from bast.search.database import search_model  # lazy: nothing of search is imported with it off
+
+        return await search_model(cls, q, first=first, after=after, facets=facets, filters=filters)
 
     async def save(self) -> None:
         """Insert or update this record in the current context."""

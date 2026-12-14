@@ -215,6 +215,13 @@ class Query[M: "Model"]:
     def _select(self, ctx: Context) -> Select[Any]:  # Select's parameters differ in SQLAlchemy 2.0/2.1
         return select(self._model).where(*self._scoped_conditions(ctx))
 
+    def scoped_select(self, ctx: Context) -> Select[Any]:
+        """For framework use (search): the `SELECT` of this query's records in `ctx`, scoped as `get()` is
+        (organization first, then the actor's policy scopes, then the query's filters), with no ordering.
+
+        Build on it (narrow its columns, join to it), never around it: it is the only scope there is."""
+        return self._select(ctx)
+
     # --- filters --------------------------------------------------------------------------------
 
     def _column(self, name: str, message: str) -> Column[Any]:

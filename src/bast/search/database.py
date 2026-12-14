@@ -1,0 +1,272 @@
+"""`Model.search` on the app's own database: one statement joins the model's scoped query to `search_entries`.
+
+The scoped query (`Query.scoped_select`: organization first, then the actor's policy scopes, then the search's
+filters) is the only scope there is: entries hold no status or policy data, so every path, the hits, the
+records loaded for them and the facet counts, is built on it. The join to the model's table is also what hides
+an entry whose record is gone. An entry matches only its own organization's record (`organization_id` equal on
+both sides, or null for a global model), so a stray entry can never surface in another organization.
+
+    SELECT record_id, score, source, passage, text_1 .. text_4 FROM (
+        SELECT *, ROW_NUMBER() OVER (PARTITION BY record_id ORDER BY score DESC, source, passage) AS nth FROM (
+            SELECT contracts.id AS record_id, <score> AS score, search_entries.source, ...
+            FROM <match source> JOIN contracts ON search_entries.model = 'Contract'
+                AND search_entries.record_id = contracts.id AND search_entries.organization_id = contracts.organization_id
+            WHERE <scoped conditions> AND <match>
+        ) AS matched
+    ) AS ranked
+    WHERE nth = 1 ORDER BY score DESC, record_id LIMIT <size + 1> OFFSET <offset>
+
+The score is computed in the innermost `SELECT`, next to the match, since SQLite's `bm25` and MySQL's `MATCH`
+work only there. A hit is one record: its best entry wins (`nth = 1`)."""
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal
+
+from sqlalchemy import ColumnElement, Subquery, and_, func, select
+
+from bast._context import Context, current_context
+from bast.database.dialect import dialect_name
+from bast.errors import ConfigurationError, InvalidInput
+from bast.hooks import get_hooks
+from bast.search.declaration import SearchSpec
+from bast.search.results import MAX_DEPTH, SearchHit, SearchPage, cursor_key, decode_cursor, encode_cursor
+from bast.search.snippets import make_snippet
+from bast.search.sql import TEXT_COLUMNS, language_settings, match_and_rank
+from bast.search.tables import entries
+from bast.search.terms import Terms, parse_terms
+from bast.settings import get_settings
+
+if TYPE_CHECKING:
+    from bast.models.base import Model
+    from bast.models.query import Query
+
+MAX_FACET_VALUES: Final = 50
+"""The most values counted per facet field, the most frequent first."""
+
+
+@dataclass(frozen=True)
+class RankedEntry:
+    """A record's best matching entry, as the database ranked it."""
+
+    record_id: int
+    score: float
+    source: str
+    passage: int
+    texts: tuple[str | None, ...]
+    """`text_1` to `text_4`."""
+
+
+class DatabaseDriver:
+    """Search on the app's own database (the `database` backend): matching and ranking run inside the
+    database, joined to the model's scoped query."""
+
+    kind: ClassVar[Literal["in_database"]] = "in_database"
+
+    def __init__(self, language: str) -> None:
+        self.language = language
+
+    def _matched(self, query: "Query[Any]", ctx: Context, terms: Terms) -> Subquery:
+        """Every entry that matches `terms` and whose record `query` allows in `ctx`, with its score."""
+        model = query.model
+        info = model.__bast__
+        table = model.__table__
+        dialect = dialect_name(ctx.session)
+        match = match_and_rank(dialect, terms, language_settings(self.language, dialect))
+        same_org: ColumnElement[bool]
+        if info.tenant:
+            same_org = entries.c.organization_id == table.c.organization_id
+        else:
+            same_org = entries.c.organization_id.is_(None)
+        on = and_(entries.c.model == info.name, entries.c.record_id == table.c.id, same_org)
+        statement = (
+            query.scoped_select(ctx)
+            .with_only_columns(
+                table.c.id.label("record_id"),
+                match.score.label("score"),
+                entries.c.source,
+                entries.c.passage,
+                *(entries.c[name] for name in TEXT_COLUMNS),
+            )
+            .select_from(match.source.join(table, on))
+            .where(match.where)
+        )
+        return statement.subquery("matched")
+
+    async def search(self, query: "Query[Any]", ctx: Context, terms: Terms, *, offset: int, limit: int) -> list[RankedEntry]:
+        """At most `limit` records' best entries, from the `offset`th on, best first (ties by record id)."""
+        matched = self._matched(query, ctx, terms)
+        nth = func.row_number().over(
+            partition_by=matched.c.record_id,
+            order_by=(matched.c.score.desc(), matched.c.source, matched.c.passage),
+        )
+        ranked = select(matched, nth.label("nth")).subquery("ranked")
+        statement = (
+            select(
+                ranked.c.record_id,
+                ranked.c.score,
+                ranked.c.source,
+                ranked.c.passage,
+                *(ranked.c[name] for name in TEXT_COLUMNS),
+            )
+            .where(ranked.c.nth == 1)
+            .order_by(ranked.c.score.desc(), ranked.c.record_id.asc())
+            .offset(offset)
+            .limit(limit)
+        )
+        result = await ctx.session.execute(statement)
+        return [
+            RankedEntry(
+                record_id=int(row.record_id),
+                score=float(row.score),
+                source=row.source,
+                passage=int(row.passage),
+                texts=tuple(getattr(row, name) for name in TEXT_COLUMNS),
+            )
+            for row in result
+        ]
+
+    async def facets(
+        self, query: "Query[Any]", ctx: Context, terms: Terms, fields: Mapping[str, str]
+    ) -> dict[str, dict[str, int]]:
+        """For each facet (output name to column), how many matched records have each value: at most
+        `MAX_FACET_VALUES` values, the most frequent first (ties by value), nulls not counted."""
+        table = query.model.__table__
+        matched = self._matched(query, ctx, terms)
+        hits = select(matched.c.record_id).distinct().subquery("hits")
+        counts: dict[str, dict[str, int]] = {}
+        for name, column_name in fields.items():
+            column = table.c[column_name]
+            n = func.count()
+            statement = (
+                select(column, n.label("n"))
+                .select_from(hits.join(table, table.c.id == hits.c.record_id))
+                .where(column.is_not(None))
+                .group_by(column)
+                .order_by(n.desc(), column.asc())
+                .limit(MAX_FACET_VALUES)
+            )
+            result = await ctx.session.execute(statement)
+            counts[name] = {_facet_key(value): int(count) for value, count in result}
+        return counts
+
+
+def _facet_key(value: object) -> str:
+    """A facet value as text: `true`/`false` for a bool, the id for a belongs-to."""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return str(value)
+
+
+def _names(model: "type[Model]") -> dict[str, str]:
+    """What a search filter or facet may be called (a column, or a belongs-to relation's name) to its column."""
+    names: dict[str, str] = {}
+    for spec in model.__bast__.fields.values():
+        names[spec.name] = spec.name
+        if spec.relation is not None:
+            names[spec.relation] = spec.name
+    return names
+
+
+def _public(model: "type[Model]", column: str) -> str:
+    """The name a facet is reported under: the belongs-to relation's name, else the column's."""
+    spec = model.__bast__.fields[column]
+    return spec.relation if spec.relation is not None else column
+
+
+def _filters(model: "type[Model]", spec: SearchSpec, filters: Mapping[str, Any]) -> dict[str, Any]:
+    """The filters by column, or `InvalidInput` naming a key that is not a declared filter. A None value is
+    no filter, as with `list`."""
+    names = _names(model)
+    out: dict[str, Any] = {}
+    for key, value in filters.items():
+        column = names.get(key)
+        if column is None or column not in spec.filters:
+            declared = ", ".join(_public(model, name) for name in spec.filters) or "none"
+            raise InvalidInput(
+                f"Cannot filter a search of {model.__name__} on {key!r}",
+                details={key: f"Not a search filter of {model.__name__} (filters: {declared})"},
+            )
+        if value is not None:
+            out[column] = value
+    return out
+
+
+def _facets(model: "type[Model]", spec: SearchSpec, facets: "bool | Sequence[str]") -> dict[str, str]:
+    """The facets asked for, output name to column: all declared ones for `True`, none for `False`."""
+    if facets is True:
+        return {_public(model, column): column for column in spec.facets}
+    if facets is False:
+        return {}
+    names = _names(model)
+    asked = [facets] if isinstance(facets, str) else list(facets)
+    out: dict[str, str] = {}
+    for name in asked:
+        column = names.get(name) if isinstance(name, str) else None  # pyright: ignore[reportUnnecessaryIsInstance]
+        if column is None or column not in spec.facets:
+            declared = ", ".join(_public(model, c) for c in spec.facets) or "none"
+            raise InvalidInput(
+                f"Cannot count {model.__name__} search results by {name!r}",
+                details={"facets": f"{name!r} is not a facet of {model.__name__} (facets: {declared})"},
+            )
+        out[_public(model, column)] = column
+    return out
+
+
+def _page_size(first: int | None) -> int:
+    settings = get_settings()
+    size = settings.default_page_size if first is None else first
+    if isinstance(size, bool) or not isinstance(size, int) or size < 1:  # pyright: ignore[reportUnnecessaryIsInstance]
+        raise InvalidInput("first must be a positive integer", details={"first": first})
+    return min(size, settings.max_page_size)
+
+
+def _driver() -> DatabaseDriver:
+    runtime = get_hooks().search
+    if runtime is None:
+        raise ConfigurationError("the search feature is off: add 'search' to features in config/app.py")
+    if runtime.backend != "database":
+        raise ConfigurationError(f"the {runtime.backend!r} search backend cannot run searches yet")
+    return DatabaseDriver(runtime.language)
+
+
+async def search_model[M: "Model"](
+    model: type[M],
+    q: str,
+    *,
+    first: int | None,
+    after: str | None,
+    facets: "bool | Sequence[str]",
+    filters: Mapping[str, Any],
+) -> SearchPage[M]:
+    """`Model.search`: see there."""
+    spec = model.__bast__.search
+    if spec is None:
+        raise ConfigurationError(f"{model.__name__} is not searchable: declare what it searches in Meta.search")
+    terms = parse_terms(q)
+    by_column = _filters(model, spec, filters)
+    facet_columns = _facets(model, spec, facets)
+    size = _page_size(first)
+    query = model.where(**by_column)  # coerces each value as `list` does, or InvalidInput
+    key = cursor_key(model.__bast__.name, terms, {k: str(v) for k, v in by_column.items()}, tuple(facet_columns))
+    offset = decode_cursor(after, key) if after is not None else 0
+    size = min(size, MAX_DEPTH - offset)
+    driver = _driver()
+    ctx = current_context()
+    ranked = await driver.search(query, ctx, terms, offset=offset, limit=size + 1)
+    more = len(ranked) > size and offset + size < MAX_DEPTH
+    ranked = ranked[:size]
+    loaded = await query.where(id__in=[entry.record_id for entry in ranked]).get() if ranked else []
+    records = {record.id: record for record in loaded}
+    hits: list[SearchHit[M]] = []
+    for entry in ranked:
+        record = records.get(entry.record_id)
+        if record is None:  # deleted since the first statement ran
+            continue
+        snippet, matches = make_snippet(entry.texts, terms)
+        hits.append(SearchHit(record, entry.score, snippet, matches, entry.source, entry.passage))
+    counts = await driver.facets(query, ctx, terms, facet_columns) if facet_columns else {}
+    return SearchPage(hits=hits, facets=counts, next_cursor=encode_cursor(offset + size, key) if more else None)
+
+
+__all__ = ["DatabaseDriver", "RankedEntry", "search_model"]

@@ -128,3 +128,36 @@ async def test_search_is_imported_from_bast_search(first: str) -> None:
     )
     done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
     assert done.returncode == 0, done.stderr
+
+
+async def test_only_the_merged_hits_are_loaded_and_snippeted(searchshop: Bast, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vera M4: each model is ranked for up to `limit` hits, but only the `limit` hits that survive the merge have
+    their records loaded and their snippets cut, not every model's whole page."""
+    import bast.search.database as database
+    from bast.models.query import Query
+
+    org = await make_org("acme")
+    for n in range(4):
+        await make_contract(org, f"Late fee {n}", "waived")
+        await make_article(f"Late fee {n}", "x")
+    snippets = 0
+    loaded = 0
+    cut, get = database.make_snippet, Query.get
+
+    def counted_snippet(*args: Any, **kwargs: Any) -> Any:
+        nonlocal snippets
+        snippets += 1
+        return cut(*args, **kwargs)
+
+    async def counted_get(self: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal loaded
+        records = await get(self, *args, **kwargs)
+        loaded += len(records)
+        return records
+
+    monkeypatch.setattr(database, "make_snippet", counted_snippet)
+    monkeypatch.setattr(Query, "get", counted_get)
+    results = await across(CLERK, org, "late fee", in_=[shop().Contract, shop().Article], limit=3)
+    assert [hit.model for hit in results.hits] == ["Contract", "Article", "Contract"]
+    assert all(hit.snippet for hit in results.hits)
+    assert (snippets, loaded) == (3, 3)

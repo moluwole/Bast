@@ -1,7 +1,9 @@
 """`search()`: full-text search of several models at once, the hits merged by reciprocal rank fusion.
 
-It is built only on `Model.search`, so each model is searched as `list` would read it (organization first, then the
-actor's policy scopes). It never reads entries itself."""
+It is built only on what `Model.search` runs (`bast.search.database.rank_model`, then `finish`), so each model is
+searched as `list` would read it (organization first, then the actor's policy scopes). It never reads entries
+itself. Each model is ranked for up to `limit` hits; only the `limit` hits the merge keeps have their records loaded
+and their snippets cut."""
 
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -12,7 +14,7 @@ from bast.errors import ConfigurationError, InvalidInput
 
 if TYPE_CHECKING:
     from bast.models.base import Model
-    from bast.search.results import SearchPage
+    from bast.search.results import SearchHit
 
 RANK_OFFSET: Final = 60
 """The constant in reciprocal rank fusion: a hit at rank `r` (1 is best) scores `1 / (RANK_OFFSET + r)`."""
@@ -83,23 +85,37 @@ async def search(
     if per != "record":  # pyright: ignore[reportUnnecessaryComparison]
         raise InvalidInput(f'per must be "record", not {per!r}', details={"per": 'Must be "record"'})
 
-    ranked: list[tuple[float, int, CrossHit]] = []
-    for position, model in enumerate(models):
-        page: SearchPage[Model] = await model.search(q, first=limit)
-        for rank, hit in enumerate(page.hits, start=1):
-            score = 1 / (RANK_OFFSET + rank)
-            cross = CrossHit(
-                model=model.__bast__.name,
-                record=hit.record,
+    from bast.search.database import Ranked, RankedPage, finish, rank_model
+
+    pages: list[RankedPage[Model]] = [await rank_model(model, q, first=limit) for model in models]
+    fused: list[tuple[float, int, int, Ranked]] = []
+    for position, page in enumerate(pages):
+        fused.extend((1 / (RANK_OFFSET + rank), position, rank, hit) for rank, hit in enumerate(page.hits, start=1))
+    fused.sort(key=lambda item: (-item[0], item[1], item[2]))
+    kept = fused[:limit]
+    # Only the merged hits have their records loaded and their snippets cut: one load per model.
+    finished: dict[tuple[int, int], SearchHit[Model]] = {}
+    for position, page in enumerate(pages):
+        mine = [hit for _, at, _, hit in kept if at == position]
+        for done in await finish(page, mine) if mine else []:
+            finished[(position, done.record.id)] = done
+    hits: list[CrossHit] = []
+    for score, position, _, hit in kept:
+        done = finished.get((position, hit.record_id))
+        if done is None:  # deleted since it was ranked
+            continue
+        hits.append(
+            CrossHit(
+                model=models[position].__bast__.name,
+                record=done.record,
                 score=score,
-                snippet=hit.snippet,
-                matches=hit.matches,
-                source=hit.source,
-                passage=hit.passage,
+                snippet=done.snippet,
+                matches=done.matches,
+                source=done.source,
+                passage=done.passage,
             )
-            ranked.append((score, position, cross))
-    ranked.sort(key=lambda item: (-item[0], item[1]))
-    return SearchResults(hits=[item[2] for item in ranked[:limit]])
+        )
+    return SearchResults(hits=hits)
 
 
 __all__ = ["CrossHit", "SearchResults", "search"]

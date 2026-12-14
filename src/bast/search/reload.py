@@ -15,13 +15,12 @@ from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any, Final
 
 from bast.search.drivers import Candidate
-from bast.search.results import MAX_DEPTH, SearchHit
-from bast.search.snippets import make_snippet
-from bast.search.terms import Terms
+from bast.search.results import MAX_DEPTH
 
 if TYPE_CHECKING:
     from bast.models.base import Model
     from bast.models.query import Query
+    from bast.search.database import Ranked
 
 MAX_BATCHES: Final = 10
 """The most batches of candidates read to fill one page."""
@@ -31,11 +30,14 @@ type Fetch = Callable[[int, int], Awaitable[list[Candidate]]]
 
 
 async def reload_scoped[M: "Model"](
-    query: "Query[M]", fetch: Fetch, terms: Terms, *, offset: int, size: int
-) -> tuple[list[SearchHit[M]], int | None]:
+    query: "Query[M]", fetch: Fetch, *, offset: int, size: int
+) -> tuple["list[Ranked]", int | None]:
     """A page of at most `size` hits from the candidates `fetch` reads from `offset` on, each a record `query`
-    returns in the current context, best first; and the candidate offset the next page starts at (None: no more)."""
-    hits: list[SearchHit[M]] = []
+    returns in the current context (loaded, its snippet not cut yet: `bast.search.database.finish`), best first;
+    and the candidate offset the next page starts at (None: no more)."""
+    from bast.search.database import Ranked
+
+    hits: list[Ranked] = []
     position = offset
     for _ in range(MAX_BATCHES):
         want = min(size + 1, MAX_DEPTH - position)
@@ -51,8 +53,8 @@ async def reload_scoped[M: "Model"](
                 continue
             if len(hits) == size:
                 return hits, position + n  # a further visible hit: the next page starts with it
-            snippet, matches = make_snippet(candidate.texts, terms)
-            hits.append(SearchHit(record, candidate.score, snippet, matches, candidate.source, candidate.passage))
+            c = candidate
+            hits.append(Ranked(c.record_id, c.score, c.source, c.passage, c.texts, record=record))
         position += len(candidates)
         if len(candidates) < want:
             return hits, None  # the candidates ran out

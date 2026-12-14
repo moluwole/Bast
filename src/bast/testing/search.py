@@ -249,6 +249,13 @@ class DriverSuite:
         assert self.ids(await self.search(globex, "warehouse")) == [theirs]
         assert self.ids(await self.search(None, "warehouse")) == []
 
+    async def test_no_organization_finds_nothing(self, search_app: "Bast") -> None:
+        """A caller with no organization gets an empty page of a tenant model: no hits, and no facet counts."""
+        org = await self.organization()
+        await self.note(org, "Warehouse inventory", status="open")
+        page = await self.search(None, "warehouse", facets=True)
+        assert (self.ids(page), page.facets, page.next_cursor) == ([], {"status": {}}, None)
+
     async def test_a_deleted_record_is_gone(self, search_app: "Bast") -> None:
         from bast import context, system
 

@@ -131,6 +131,30 @@ async def test_a_jobs_committed_chunks_are_applied_and_its_failed_chunk_is_not(n
     assert sorted(await find(READER, org, "imported")) == ["imported 1", "imported 2"]
 
 
+async def test_a_tenant_search_with_no_organization_never_asks_the_driver(
+    notes: Bast, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A caller with no organization finds nothing in a tenant model, and the driver is never asked: a third-party
+    driver could read "no organization" as "every organization"."""
+    driver = runtime().driver
+    assert isinstance(driver, MemoryDriver)
+    org = await make_org()
+    async with context(actor=SYSTEM, org=org):
+        await app_module().Note(title="budget open").save()
+    asked: list[str] = []
+
+    async def refuse(*args: Any, **kwargs: Any) -> Any:
+        asked.append("asked")
+        raise AssertionError("the driver was asked for a tenant model's records with no organization")
+
+    monkeypatch.setattr(driver, "query", refuse)
+    monkeypatch.setattr(driver, "facets", refuse)
+    async with context(actor=SYSTEM, org=None):
+        page: SearchPage[Any] = await app_module().Note.search("budget")
+    assert (page.hits, page.facets, page.next_cursor) == ([], {}, None)
+    assert asked == []
+
+
 async def test_policy_scope_reload_drops_hidden(notes: Bast) -> None:
     org = await make_org()
     async with context(actor=SYSTEM, org=org):

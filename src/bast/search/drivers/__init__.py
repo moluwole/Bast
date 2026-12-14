@@ -126,7 +126,8 @@ class ExternalDriver(Protocol):
         limit: int,
         offset: int,
     ) -> list[Candidate]:
-        """At most `limit` records of `model` in `organization_id` (None: the global model's) whose entries match
+        """At most `limit` records of `model` in `organization_id` (None: the global model's; a tenant model is never
+        asked with None, a caller with no organization gets an empty page without the driver) whose entries match
         every word and phrase of `terms` and whose values equal `filters` (column to value), from the `offset`th
         on: one candidate per record, its best entry, best first (ties by record id)."""
         ...

@@ -282,11 +282,16 @@ async def _search_external[M: "Model"](
 ) -> SearchPage[M]:
     """A search on an external driver: the organization and the filters run in the driver, and every candidate is
     re-loaded through `query`, so the caller's policy scopes decide what becomes a hit. The driver counts the
-    facets (only for a model with no policy scope: startup refuses the other)."""
+    facets (only for a model with no policy scope: startup refuses the other). A tenant model searched with no
+    organization is an empty page, and the driver is not called."""
     from bast.search.reload import reload_scoped
 
     info = model.__bast__
     name = info.name
+    if info.tenant and ctx.organization_id is None:
+        # No organization sees no tenant record, as on the database backend. The driver is not asked: `None` means
+        # "the global model's" to it, and a driver that read it as "no filter" would count every organization.
+        return SearchPage(hits=[], facets={output: {} for output in facet_columns}, next_cursor=None)
     organization = ctx.organization_id if info.tenant else None
     values = {column: query.filter_value(column, value) for column, value in by_key.values()}
 

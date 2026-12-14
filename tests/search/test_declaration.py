@@ -158,3 +158,18 @@ def test_is_filterable() -> None:
     assert is_filterable(plain)
     assert not is_filterable(FieldSpec(name="a", python_type=str, nullable=False, hidden=True))
     assert not is_filterable(FieldSpec(name="a", python_type=dict[str, Any], nullable=False))
+
+
+@pytest.mark.parametrize("name", ["q", "first", "after", "facets"])
+@pytest.mark.parametrize("key", ["filters", "facets"])
+def test_filter_or_facet_shadowing_a_search_parameter_refused(key: str, name: str) -> None:
+    class Meta:
+        search = {"text": ["title"], key: [name]}
+
+    namespace: dict[str, Any] = {
+        "__annotations__": {"title": str, name: Literal["x", "y"]},
+        "Meta": Meta,
+        "__module__": __name__,
+    }
+    with pytest.raises(ConfigurationError, match=rf"{name!r} shadows a parameter of Model\.search"):
+        cast(Any, type(Model))("Probe", (Model,), namespace)

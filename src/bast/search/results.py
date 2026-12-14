@@ -20,6 +20,8 @@ if TYPE_CHECKING:
 
 MAX_DEPTH: Final = 1000
 """How many hits deep a search goes: a cursor past this is refused."""
+MAX_CURSOR_CHARS: Final = 512
+"""The longest text read as a cursor (one Bast writes is under 60 characters)."""
 
 
 @dataclass(frozen=True)
@@ -61,14 +63,14 @@ class SearchPage[M: "Model"]:
 
 def cursor_key(model: str, terms: Terms, filters: Mapping[str, Any], facets: Sequence[str]) -> str:
     """The key a cursor carries: the first 16 hex digits of the SHA-256 of the model's registry name, the terms,
-    the filters (sorted by name) and the facets asked for."""
+    the filters (sorted by name) and the facets asked for (in any order)."""
     canonical = json.dumps(
         {
             "model": model,
             "words": terms.words,
             "phrases": terms.phrases,
             "filters": sorted(filters.items()),
-            "facets": list(facets),
+            "facets": sorted(facets),
         },
         separators=(",", ":"),
         default=str,
@@ -87,8 +89,11 @@ def _refused(reason: str) -> InvalidInput:
 
 
 def decode_cursor(cursor: str, key: str) -> int:
-    """The offset `cursor` carries, or `InvalidInput` (details key `after`) when it is not a cursor, belongs to
-    another search than `key`, or is `MAX_DEPTH` or more hits deep."""
+    """The offset `cursor` carries, or `InvalidInput` (details key `after`) when it is not a cursor (not text, or
+    over `MAX_CURSOR_CHARS` characters included), belongs to another search than `key`, or is `MAX_DEPTH` or more
+    hits deep."""
+    if not isinstance(cursor, str) or len(cursor) > MAX_CURSOR_CHARS:  # pyright: ignore[reportUnnecessaryIsInstance]
+        raise _refused("Not a search cursor")
     try:
         payload: Any = json.loads(base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)))
     except (ValueError, binascii.Error, UnicodeDecodeError):

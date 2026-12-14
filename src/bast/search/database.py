@@ -175,10 +175,10 @@ def _public(model: "type[Model]", column: str) -> str:
 
 
 def _filters(model: "type[Model]", spec: SearchSpec, filters: Mapping[str, Any]) -> dict[str, Any]:
-    """The filters by column, or `InvalidInput` naming a key that is not a declared filter. A None value is
-    no filter, as with `list`."""
+    """The filters by the key the caller gave, each to its column and value, or `InvalidInput` naming a key that
+    is not a declared filter. A None value is no filter, as with `list`."""
     names = _names(model)
-    out: dict[str, Any] = {}
+    out: dict[str, tuple[str, Any]] = {}
     for key, value in filters.items():
         column = names.get(key)
         if column is None or column not in spec.filters:
@@ -188,8 +188,20 @@ def _filters(model: "type[Model]", spec: SearchSpec, filters: Mapping[str, Any])
                 details={key: f"Not a search filter of {model.__name__} (filters: {declared})"},
             )
         if value is not None:
-            out[column] = value
+            out[key] = (column, value)
     return out
+
+
+def _filtered[M: "Model"](model: type[M], filters: Mapping[str, tuple[str, Any]]) -> "Query[M]":
+    """The model's query with `filters`, each value coerced as `list` coerces it; a value that is not one
+    is `InvalidInput` naming the key the caller gave."""
+    query = model.query()
+    for key, (column, value) in filters.items():
+        try:
+            query = query.where(**{column: value})
+        except InvalidInput:
+            raise InvalidInput(f"Invalid filter value for {key!r}", details={key: "Invalid value"}) from None
+    return query
 
 
 def _facets(model: "type[Model]", spec: SearchSpec, facets: "bool | Sequence[str]") -> dict[str, str]:
@@ -244,11 +256,12 @@ async def search_model[M: "Model"](
     if spec is None:
         raise ConfigurationError(f"{model.__name__} is not searchable: declare what it searches in Meta.search")
     terms = parse_terms(q)
-    by_column = _filters(model, spec, filters)
+    by_key = _filters(model, spec, filters)
     facet_columns = _facets(model, spec, facets)
     size = _page_size(first)
-    query = model.where(**by_column)  # coerces each value as `list` does, or InvalidInput
-    key = cursor_key(model.__bast__.name, terms, {k: str(v) for k, v in by_column.items()}, tuple(facet_columns))
+    query = _filtered(model, by_key)
+    by_column = {column: str(value) for column, value in by_key.values()}
+    key = cursor_key(model.__bast__.name, terms, by_column, sorted(facet_columns))
     offset = decode_cursor(after, key) if after is not None else 0
     size = min(size, MAX_DEPTH - offset)
     driver = _driver()

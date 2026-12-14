@@ -154,7 +154,7 @@ async def test_undeclared_filter_refused(searchshop: Bast) -> None:
     assert "internal_note" in hidden.value.details
     with pytest.raises(InvalidInput) as bad_value:
         await search(CLERK, org, "late fee", customer="not a number")
-    assert bad_value.value.details
+    assert "customer" in bad_value.value.details  # the key the caller gave, not the column behind it
     with pytest.raises(InvalidInput) as bad_facet:
         await search(CLERK, org, "late fee", facets=["customer"])
     assert "facets" in bad_facet.value.details
@@ -220,6 +220,19 @@ async def test_cursor_for_other_query_refused(searchshop: Bast) -> None:
     assert len(again.hits) == 1
 
 
+def test_cursor_key_ignores_facet_order() -> None:
+    terms = parse_terms("late fee")
+    assert cursor_key("Contract", terms, {}, ["a", "b"]) == cursor_key("Contract", terms, {}, ["b", "a"])
+
+
+def test_cursor_that_is_not_text_refused() -> None:
+    key = cursor_key("Contract", parse_terms("late fee"), {}, ())
+    for after in (12, None, b"abc", "x" * 513):
+        with pytest.raises(InvalidInput) as refused:
+            decode_cursor(after, key)  # pyright: ignore[reportArgumentType]
+        assert "after" in refused.value.details, after
+
+
 def test_cursor_round_trip() -> None:
     key = cursor_key("Contract", parse_terms("late fee"), {"status": "signed"}, ("status",))
     assert len(key) == 16
@@ -241,18 +254,24 @@ async def test_depth_cap(searchshop: Bast) -> None:
     assert (page.hits, page.next_cursor) == ([], None)
 
 
-async def test_stopword_only_query_returns_nothing(searchshop: Bast) -> None:
-    """Review Focus 1: a query of only stopwords or short words finds nothing and never errors, on every database."""
+async def test_stopword_only_query_never_errors(searchshop: Bast) -> None:
+    """Review Focus 1, as ruling R9 reads it: a query of only stopwords or short words never errors, on every
+    database. Whether it finds anything follows the engine: PostgreSQL, MySQL and MariaDB drop stopwords (no
+    hits); SQLite's FTS5 and SQL Server (no stoplist) index them, so they match like any other word."""
     org = await make_org("acme")
     await make_contract(org, "Late fee", "charged on overdue invoices")
+    with_stopwords = await make_contract(org, "Invoice", "the tenant pays an overdue fee")
     async with searchshop.database.engine.connect() as conn:
         drops_stopwords = dialect_name(conn) in ("postgresql", *MYSQL_FAMILY)
-    if drops_stopwords:  # SQLite and SQL Server (no stoplist) index every word, so there the text has none of them
-        await make_contract(org, "An invoice", "the tenant pays an overdue fee")
-    for q in ("the", "an", "of the", "ab", '"to be or not"'):
+    for q in ("the", "an"):
         page = await search(CLERK, org, q, facets=True)
-        assert (ids(page), page.next_cursor) == ([], None), q
-        assert page.facets == {"status": {}}, q
+        if drops_stopwords:
+            assert (ids(page), page.facets) == ([], {"status": {}}), q
+        else:
+            assert (ids(page), page.facets) == ([with_stopwords], {"status": {"open": 1}}), q
+    for q in ("of the", "ab", '"to be or not"'):  # in no text on any database
+        page = await search(CLERK, org, q, facets=True)
+        assert (ids(page), page.next_cursor, page.facets) == ([], None, {"status": {}}), q
 
 
 async def test_unusable_query_refused(searchshop: Bast) -> None:
@@ -285,7 +304,9 @@ async def test_orphaned_entry_never_a_hit(searchshop: Bast) -> None:
     gone = await make_contract(org, "Late fee", "gone")
     async with searchshop.database.engine.begin() as conn:
         await conn.execute(text("DELETE FROM contracts WHERE id = :id"), {"id": gone})
-    assert ids(await search(MANAGER, org, "late fee", facets=True)) == [kept]
+    page = await search(MANAGER, org, "late fee", facets=True)
+    assert ids(page) == [kept]
+    assert page.facets == {"status": {"open": 1}}  # the orphan is not counted either
 
 
 async def test_feature_off_raises(searchshop: Bast, monkeypatch: pytest.MonkeyPatch) -> None:

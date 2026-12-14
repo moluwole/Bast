@@ -18,6 +18,8 @@ KEYS: Final = ("text", "filters", "facets")
 LATER_KEYS: Final = ("meaning", "files")
 MAX_WEIGHTS: Final = 4
 FACET_KINDS: Final = "Literal, bool, int or a belongs-to relation"
+SEARCH_PARAMETERS: Final = frozenset({"q", "first", "after", "facets"})
+"""`Model.search`'s own parameters: a filter or facet by one of these names could never be asked for."""
 
 
 @dataclass(frozen=True)
@@ -82,9 +84,18 @@ def _text(where: str, raw: Any, declared: dict[str, FieldSpec], relations: "dict
     return tuple((name, classes[weight]) for name, weight in weights.items())
 
 
+def _not_a_parameter(where: str, name: str) -> None:
+    if name in SEARCH_PARAMETERS:
+        raise ConfigurationError(
+            f"{where}: {name!r} shadows a parameter of Model.search ({', '.join(sorted(SEARCH_PARAMETERS))}); "
+            "it cannot be a search filter or facet"
+        )
+
+
 def _filters(where: str, raw: Any, declared: dict[str, FieldSpec], relations: "dict[str, Relation]") -> tuple[str, ...]:
     out: list[str] = []
     for name in _names(f"{where}.filters", raw):
+        _not_a_parameter(f"{where}.filters", name)
         spec = _column(f"{where}.filters", name, declared, relations)
         _not_hidden(f"{where}.filters", spec, name)
         if not is_filterable(spec):
@@ -96,6 +107,7 @@ def _filters(where: str, raw: Any, declared: dict[str, FieldSpec], relations: "d
 def _facets(where: str, raw: Any, declared: dict[str, FieldSpec], relations: "dict[str, Relation]") -> tuple[str, ...]:
     out: list[str] = []
     for name in _names(f"{where}.facets", raw):
+        _not_a_parameter(f"{where}.facets", name)
         spec = _column(f"{where}.facets", name, declared, relations)
         _not_hidden(f"{where}.facets", spec, name)
         allowed = (

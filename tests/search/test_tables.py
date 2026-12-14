@@ -218,3 +218,21 @@ async def test_mssql_word_breakers_are_the_servers_own(engine: AsyncEngine) -> N
     assert {1035, 1038}.isdisjoint(available)
     neutral = {language for language in LANGUAGES if language_settings(language, "mssql").mssql_lcid == 0}
     assert neutral == {"simple", "finnish", "hungarian"}
+
+
+async def test_two_writers_of_one_state_key_both_succeed(engine: AsyncEngine) -> None:
+    """Minor 13: two reindexes finishing together each save the fingerprint. The second writer, waiting on the
+    first's uncommitted row, then sets it too, instead of failing on the key; the last to commit wins."""
+    import asyncio
+
+    async with engine.connect() as first, engine.connect() as second:
+        await sql.write_state(first, {"fingerprint:Race": "one"})
+        racing = asyncio.create_task(sql.write_state(second, {"fingerprint:Race": "two"}))
+        await asyncio.sleep(0.3)  # the second writer now waits on the first's row (SQLite: on its write lock)
+        await first.commit()
+        await asyncio.wait_for(racing, timeout=30)
+        await second.commit()
+    async with engine.connect() as conn:
+        assert await sql.read_state(conn, "fingerprint:Race") == {"fingerprint:Race": "two"}
+        await sql.write_state(conn, {"fingerprint:Race": "three"})  # an existing key is replaced
+        assert await sql.read_state(conn, "fingerprint:Race") == {"fingerprint:Race": "three"}

@@ -35,7 +35,6 @@ from sqlalchemy import (
     case,
     cast,
     column,
-    delete,
     func,
     insert,
     inspect,
@@ -45,9 +44,11 @@ from sqlalchemy import (
     table,
     text,
     type_coerce,
+    update,
 )
 from sqlalchemy.dialects import mysql, postgresql
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy.engine import CursorResult
+from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession
 
 from bast._dialects import MYSQL_FAMILY
@@ -447,10 +448,25 @@ async def read_state(session: Session, prefix: str) -> dict[str, str]:
 
 
 async def write_state(session: Session, values: Mapping[str, str]) -> None:
-    """Set the `search_state` `values` by key (each key's old value replaced)."""
+    """Set the `search_state` `values` by key (each key's old value replaced). Safe when two writers set one key
+    at once (two reindexes finishing together), on every database: each key is updated, and inserted only when no
+    row was there; an insert that loses the race to another writer's row (the key's unique violation, in a
+    savepoint) updates that row instead. The last writer to commit wins."""
     from bast.search.tables import state
 
-    if not values:
-        return
-    await session.execute(delete(state).where(state.c.key.in_(list(values))))
-    await session.execute(insert(state), [{"key": key, "value": value} for key, value in values.items()])
+    for key, value in values.items():
+        if await _update_state(session, key, value):
+            continue
+        try:
+            async with session.begin_nested():
+                await session.execute(insert(state).values(key=key, value=value))
+        except IntegrityError:  # another writer inserted the key since: set its row
+            await _update_state(session, key, value)
+
+
+async def _update_state(session: Session, key: str, value: str) -> bool:
+    """Set `key`'s value; whether a row was there (or `rowcount` cannot tell: then the insert settles it)."""
+    from bast.search.tables import state
+
+    result = await session.execute(update(state).where(state.c.key == key).values(value=value))
+    return isinstance(result, CursorResult) and result.rowcount > 0

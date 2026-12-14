@@ -61,6 +61,26 @@ def _fresh_app_modules() -> None:
             sys.modules.pop(name, None)
 
 
+def _empty_database(url: str) -> None:
+    """Drop every table, and on SQL Server the full-text index and catalog first: outside any transaction, which SQL
+    Server's full-text DDL refuses (error 574)."""
+
+    async def drop_full_text() -> None:
+        engine = create_async_engine(url, poolclass=pool.NullPool)
+        try:
+            async with engine.connect() as conn:
+                if conn.dialect.name != "mssql":
+                    return
+                autocommit = await conn.execution_options(isolation_level="AUTOCOMMIT")
+                for statement in ddl("mssql", "english").drop:
+                    await autocommit.execute(text(statement))
+        finally:
+            await engine.dispose()
+
+    asyncio.run(drop_full_text())
+    _in_database(url, _drop_everything)
+
+
 def _in_database[T](url: str, work: Callable[[Connection], T]) -> T:
     async def go() -> T:
         engine = create_async_engine(url, poolclass=pool.NullPool)
@@ -76,9 +96,6 @@ def _in_database[T](url: str, work: Callable[[Connection], T]) -> T:
 def _drop_everything(conn: Connection) -> None:
     if conn.dialect.name == "sqlite":  # FTS5's shadow tables go with their virtual table
         conn.execute(text("DROP TABLE IF EXISTS search_entries_fts"))
-    if conn.dialect.name == "mssql":
-        for statement in ddl("mssql", "english").drop:
-            conn.execute(text(statement))
     metadata = MetaData()
     metadata.reflect(conn)
     metadata.drop_all(conn)
@@ -101,13 +118,13 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fresh_process: None
     monkeypatch.setattr(sys, "path", [str(tmp_path), *sys.path])
     monkeypatch.setattr(sys, "dont_write_bytecode", True)  # config files are rewritten within a second
     _purge()
-    _in_database(url, _drop_everything)
+    _empty_database(url)
     try:
         yield tmp_path
     finally:
         _purge()
         bast_db.reset()
-        _in_database(url, _drop_everything)
+        _empty_database(url)
 
 
 def invoke(*args: str) -> Result:

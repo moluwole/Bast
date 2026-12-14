@@ -362,7 +362,8 @@ FULL_TEXT_TIMEOUT: Final = 10.0
 
 async def wait_for_full_text(session: "AsyncSession | AsyncConnection") -> None:
     """On SQL Server, wait until its full-text index has taken in the committed rows (it fills in the
-    background, a short while after the commit); on every other database, return at once.
+    background, a short while after the commit); on every other database, and on SQL Server without the search
+    feature's full-text catalog (search off, or on the memory backend), return at once.
 
     Raises `AssertionError` when the index is still filling after 10 seconds."""
     from sqlalchemy import text
@@ -374,7 +375,7 @@ async def wait_for_full_text(session: "AsyncSession | AsyncConnection") -> None:
     for _ in range(int(FULL_TEXT_TIMEOUT / 0.1)):
         await asyncio.sleep(0.1)  # change tracking starts after the commit: idle (0) right away is not yet "done"
         status = await session.scalar(text("SELECT FULLTEXTCATALOGPROPERTY('bast_search', 'PopulateStatus')"))
-        if status == 0:
+        if status is None or status == 0:  # NULL: there is no catalog, so nothing fills
             return
     raise AssertionError(f"SQL Server's full-text index was not filled within {FULL_TEXT_TIMEOUT:g} seconds")
 

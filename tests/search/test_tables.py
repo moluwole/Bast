@@ -203,3 +203,18 @@ def test_language_settings() -> None:
         assert language_settings(language, "postgresql").pg_config == language
     with pytest.raises(ConfigurationError, match="klingon"):
         language_settings("klingon", "postgresql")
+
+
+async def test_mssql_word_breakers_are_the_servers_own(engine: AsyncEngine) -> None:
+    """Every language's LCID is a word breaker the server has (`sys.fulltext_languages`), and the languages given
+    the neutral breaker (0) really have none of their own: Finnish (1035) and Hungarian (1038)."""
+    async with engine.connect() as conn:
+        if dialect_name(conn) != "mssql":
+            pytest.skip("only SQL Server names its word breakers by LCID")
+        available = {int(lcid) for lcid in (await conn.scalars(text("SELECT lcid FROM sys.fulltext_languages"))).all()}
+    assert 0 in available
+    for language in LANGUAGES:
+        assert language_settings(language, "mssql").mssql_lcid in available, language
+    assert {1035, 1038}.isdisjoint(available)
+    neutral = {language for language in LANGUAGES if language_settings(language, "mssql").mssql_lcid == 0}
+    assert neutral == {"simple", "finnish", "hungarian"}

@@ -26,6 +26,7 @@ from itertools import product
 from typing import Final
 
 from sqlalchemy import (
+    NVARCHAR,
     ColumnElement,
     Float,
     FromClause,
@@ -318,11 +319,19 @@ def _tie_scale(weights: tuple[float, ...]) -> float:
     return 0.9 * min(b - a for a, b in zip(sums, sums[1:]) if b - a > 1e-12)
 
 
+MSSQL_CONDITION_CHARS: Final = 1000
+"""How long a CONTAINSTABLE search condition may be bound as. CONTAINSTABLE refuses a MAX type (error 4110), and
+SQLAlchemy's pyodbc dialect binds a string as MAX when it is unbounded or 2,000 characters or longer; under that,
+as `nvarchar` of the value's length. A condition is at most about 430 characters: `q` is at most 200, with at most
+32 terms, each quoted and joined by ` AND `."""
+
+
 def _mssql_match(entries: Table, terms: Terms, weights: tuple[float, ...]) -> SearchMatch:
     quoted = _quoted(terms)
 
     def containstable(name: str, condition: str, alias: str) -> FromClause:
-        found = func.CONTAINSTABLE(literal_column(TABLE), literal_column(name), literal(condition))
+        # Bounded, or pyodbc binds it as MAX, which CONTAINSTABLE refuses (MSSQL_CONDITION_CHARS).
+        found = func.CONTAINSTABLE(literal_column(TABLE), literal_column(name), literal(condition, NVARCHAR(MSSQL_CONDITION_CHARS)))
         return found.table_valued(column("KEY", Integer), column("RANK", Integer)).alias(alias)
 
     every = containstable("text_all", " AND ".join(quoted), "search_all")

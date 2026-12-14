@@ -304,3 +304,24 @@ def test_worker_database_url_creates_the_worker_database() -> None:
             await engine.dispose()
 
     assert asyncio.run(probe()) == 1
+
+
+async def test_wait_for_full_text_returns_at_once_without_a_full_text_catalog(monkeypatch: pytest.MonkeyPatch) -> None:
+    """On SQL Server with no `bast_search` catalog (search on the memory backend, or off), there is nothing to fill:
+    FULLTEXTCATALOGPROPERTY is NULL, and waiting for it to reach 0 only timed out."""
+    import bast.database.dialect
+    from bast.testing.database import wait_for_full_text
+
+    def on_mssql(session: object) -> str:
+        return "mssql"
+
+    monkeypatch.setattr(bast.database.dialect, "dialect_name", on_mssql)
+    asked: list[str] = []
+
+    class NoCatalog:
+        async def scalar(self, statement: object) -> None:
+            asked.append(str(statement))
+            return None
+
+    await asyncio.wait_for(wait_for_full_text(NoCatalog()), timeout=1)  # pyright: ignore[reportArgumentType]
+    assert asked and "PopulateStatus" in asked[0]

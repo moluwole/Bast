@@ -3,14 +3,14 @@
 The database-backed tests run on whatever `TEST_DATABASE_URL` names (SQLite by default)."""
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import NVARCHAR, select
 from sqlalchemy.dialects import mssql, mysql, postgresql, sqlite
 from sqlalchemy.engine import Dialect
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from bast.database.dialect import dialect_name
 from bast.errors import ConfigurationError, InvalidInput
-from bast.search.sql import SearchMatch, language_settings, match_and_rank
+from bast.search.sql import MSSQL_CONDITION_CHARS, SearchMatch, language_settings, match_and_rank
 from bast.search.tables import entries
 from bast.search.terms import Terms, parse_terms
 from tests.support.search_db import insert_entry, wait_for_population
@@ -119,6 +119,23 @@ def test_each_database_gets_its_own_query_syntax() -> None:
     assert '"zebra" AND "quokka wombat"' in params("mssql")
     assert '"zebra" OR "quokka wombat"' in params("mssql")
     assert {"zebra", "quokka wombat"} <= set(map(str, params("postgresql")))
+
+
+def test_mssql_binds_each_search_condition_as_a_bounded_nvarchar() -> None:
+    """CONTAINSTABLE refuses a MAX type for its search condition (error 4110), and SQLAlchemy's pyodbc dialect binds
+    an unbounded string, or one of 2,000 characters or more, as MAX: each condition is an NVARCHAR under 2,000 (and
+    N, so any script stays intact), long enough for the longest query."""
+    terms = parse_terms('zebra "quokka wombat"')
+    match = match_and_rank("mssql", terms, language_settings("english", "mssql"))
+    statement = select(entries.c.id, match.score).select_from(match.source).where(match.where)
+    compiled = statement.compile(dialect=COMPILERS["mssql"])
+    conditions = [bind for bind in compiled.binds.values() if isinstance(bind.value, str)]
+    assert {bind.value for bind in conditions} == {'"zebra" AND "quokka wombat"', '"zebra" OR "quokka wombat"'}
+    for bind in conditions:
+        assert isinstance(bind.type, NVARCHAR) and bind.type.length is not None, (bind.value, bind.type)
+        assert bind.type.length < 2000, bind.type
+    most = parse_terms(" ".join(f"w{n:04}" for n in range(32)))  # 32 terms, 191 characters
+    assert len(" AND ".join(f'"{word}"' for word in most.words)) <= MSSQL_CONDITION_CHARS
 
 
 def test_unsupported_database_refused() -> None:

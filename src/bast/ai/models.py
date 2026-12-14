@@ -5,7 +5,7 @@ are read through `ai.usage()`. Both are global (the usage store writes and reads
 itself). Money is integer millionths (`bast.ai.usage_store.to_micros`): Bast's `Decimal` columns keep 2 places.
 """
 
-from typing import Literal
+from typing import ClassVar, Literal
 
 from bast.models import Model, field
 
@@ -13,8 +13,8 @@ from bast.models import Model, field
 class AiUsage(Model):
     """One model call attempt that reached a provider: counts, never content."""
 
-    organization_id: int | None = field(index=True)
-    month: str = field(max_length=7, index=True)
+    organization_id: int | None
+    month: str = field(max_length=7)
     """The UTC calendar month the record was written in, `"YYYY-MM"`."""
     actor_type: str
     actor_id: str | None
@@ -34,6 +34,10 @@ class AiUsage(Model):
     """The cost in millionths; None when the model has no price."""
     agent_run_id: int | None
     """Null until agent runs exist."""
+
+    _bast_indexes: ClassVar[tuple[tuple[tuple[str, ...], str | None], ...]] = (
+        (("organization_id", "month"), None),  # the limit check's sum: one organization's month
+    )
 
     class Meta:
         table = "bast_ai_usage"

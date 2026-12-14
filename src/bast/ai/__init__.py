@@ -19,5 +19,9 @@ def runtime() -> AiRuntime:
 
 async def usage(month: str | None = None) -> UsageSummary:
     """The current organization's AI spending for `month` (`"YYYY-MM"`, UTC; default: this month) and its monthly
-    limit (None: no limit), for an app's own billing page. Bast serves no endpoint for it."""
+    limit (None: no limit), for an app's own billing page. Bast serves no endpoint for it.
+
+    With no organization in the context, the total and limit are those of the calls made with no organization,
+    not of the whole app: each organization has its own month and limit (`AI_USAGE_LIMIT` is every one's
+    default)."""
     return await summary(runtime().usage, month)

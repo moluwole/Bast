@@ -15,6 +15,9 @@ from bast.policies import register_default
 
 POLICY: Final = "ai_limits.set"
 
+MAX_LIMIT: Final = Decimal(9_000_000_000_000)
+"""The largest limit: in millionths it still fits a BIGINT (9e18 < 2^63)."""
+
 
 def _nobody(actor: Actor, record: Any | None) -> bool:
     return False
@@ -28,6 +31,8 @@ def _checked(limit: Decimal | None) -> int | None:
         return None
     if not limit.is_finite() or limit < 0:
         raise InvalidInput("The limit must be zero or more", details={"limit": "Must be zero or more"})
+    if limit > MAX_LIMIT:  # before `quantize`, which a huge value would overflow
+        raise InvalidInput(f"The limit may be at most {MAX_LIMIT}", details={"limit": f"At most {MAX_LIMIT}"})
     if limit != limit.quantize(Decimal(1).scaleb(-MICROS)):
         raise InvalidInput(
             f"The limit may have at most {MICROS} decimal places",
@@ -37,7 +42,10 @@ def _checked(limit: Decimal | None) -> int | None:
 
 
 class SetAiLimit(Action):
-    """Set the current organization's monthly AI usage limit (0: no limit; null: the app's default)."""
+    """Set the current organization's monthly AI usage limit (0: no limit; null: the app's default).
+
+    Run with no organization, it sets the limit of the calls made with no organization only: it is not a cap over
+    every organization together (`AI_USAGE_LIMIT` is the default limit of each organization)."""
 
     policy = POLICY
     mutates = True

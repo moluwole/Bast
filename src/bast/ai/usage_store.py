@@ -12,13 +12,15 @@ exactly. A record holds counts, never content: no prompt, no answer, no key.
 """
 
 import logging
+import time
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_HALF_EVEN, Decimal
 from typing import Any, Final, Literal, Protocol
 
 from bast._context import Actor, Context, current_context, open_context, system
-from bast.errors import AiLimitReached, MissingContextError
+from bast.errors import AiLimitReached, AiUnavailable, ConfigurationError, MissingContextError
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +34,32 @@ REDIS_TTL: Final = timedelta(days=40)
 """A month's Redis total outlives its month, then goes: set on the key's first write."""
 
 USAGE_ACTOR: Final[Actor] = system("ai.usage")
+
+OUTAGE_LOG_EVERY: Final = 60.0
+"""Seconds between two warnings about an unreachable usage store: an outage must not flood the log."""
+
+OUTAGE_RETRY_AFTER: Final = 1
+"""The `Retry-After` of the `AiUnavailable` a limit check answers with while its store is unreachable."""
+
+
+class _Outages:
+    """One warning per `OUTAGE_LOG_EVERY` seconds about a store's outage, naming the error's type only (an error's
+    text can quote the store's URL, and with it a password)."""
+
+    def __init__(self, store: str, clock: Callable[[], float] = time.monotonic) -> None:
+        self._store = store
+        self._clock = clock
+        self._logged_at: float | None = None
+
+    def warn(self, during: str, exc: BaseException) -> None:
+        now = self._clock()
+        if self._logged_at is not None and now - self._logged_at < OUTAGE_LOG_EVERY:
+            return
+        self._logged_at = now
+        logger.warning(
+            "AI usage store (%s) unavailable during %s (%s): limit checks fail closed, records are skipped",
+            self._store, during, type(exc).__name__,
+        )
 
 
 def _now() -> datetime:
@@ -139,27 +167,48 @@ def redis_key(organization_id: int | None, month: str, prefix: str = REDIS_PREFI
 
 class RedisUsage:
     """Without `database`, with jobs on Redis: each record logged, the month's total in integer millionths an
-    `INCRBY` in Redis (exact, and atomic across workers), the limit `AI_USAGE_LIMIT` alone."""
+    `INCRBY` in Redis (exact, and atomic across workers), the limit `AI_USAGE_LIMIT` alone.
 
-    def __init__(self, url: str, *, limit: Decimal | None, prefix: str = REDIS_PREFIX) -> None:
+    The client gives up after `timeout` seconds (0.5), as the rate-limit store's does: it sits on every call.
+    With no limit, `check` asks Redis nothing. With one, an unreachable Redis fails the check closed
+    (`AiUnavailable`), while a record it cannot write is skipped with a warning, so the answer is kept."""
+
+    def __init__(self, url: str, *, limit: Decimal | None, prefix: str = REDIS_PREFIX, timeout: float = 0.5) -> None:
         import redis.asyncio as aioredis
 
-        self._redis: aioredis.Redis = aioredis.from_url(url, decode_responses=True)
+        self._redis: aioredis.Redis = aioredis.from_url(
+            url, decode_responses=True, socket_timeout=timeout, socket_connect_timeout=timeout
+        )
         self._limit = limit
         self._prefix = prefix
+        self._outages = _Outages("redis")
 
     async def record(self, row: UsageRow) -> None:
+        from redis.exceptions import RedisError
+
         _log(row)
         if row.cost is None:
             return
         key = redis_key(row.organization_id, current_month(), self._prefix)
-        async with self._redis.pipeline(transaction=True) as pipe:
-            pipe.incrby(key, to_micros(row.cost))
-            pipe.expire(key, REDIS_TTL, nx=True)
-            await pipe.execute()
+        try:
+            async with self._redis.pipeline(transaction=True) as pipe:
+                pipe.incrby(key, to_micros(row.cost))
+                pipe.expire(key, REDIS_TTL, nx=True)
+                await pipe.execute()
+        except (RedisError, OSError) as exc:  # OSError covers TimeoutError
+            self._outages.warn("a record", exc)
 
     async def check(self, organization_id: int | None) -> None:
-        if limit_reached(await self.total(organization_id, current_month()), self._limit):
+        from redis.exceptions import RedisError
+
+        if not self._limit:
+            return  # no limit: nothing to ask
+        try:
+            total = await self.total(organization_id, current_month())
+        except (RedisError, OSError) as exc:
+            self._outages.warn("a limit check", exc)
+            raise AiUnavailable(retry_after=OUTAGE_RETRY_AFTER) from None
+        if limit_reached(total, self._limit):
             raise AiLimitReached()
 
     async def total(self, organization_id: int | None, month: str) -> Decimal:
@@ -199,13 +248,21 @@ class DatabaseUsage:
     rolled-back action's calls still count; the month's total is the sum of its rows; the limit is the
     organization's `AiLimit`, else `AI_USAGE_LIMIT`.
 
+    `check` reads the limit first, in one query (the organization's `AiLimit` row: one may exist whatever
+    `AI_USAGE_LIMIT` says), and sums the month only when there is a limit, so an unlimited call costs that one
+    lookup. A database it cannot reach fails the check closed (`AiUnavailable`); a record it cannot write is
+    skipped with a warning, so the answer is kept.
+
     On SQLite (`single_writer`), a record made while the current context has written goes on that context's own
     session: a second connection could not write until the context's transaction ends. On SQLite, the usage of
-    an action that rolls back (after writing) is rolled back with it."""
+    an action that rolls back (after writing) is rolled back with it. Only the current context is looked at: a
+    call inside a `bast.context` nested in an action that wrote can still wait on the action's lock. A job's
+    `chunks` loop commits each chunk on the job's session, so after a chunk commits its rows go there too."""
 
     def __init__(self, *, limit: Decimal | None, single_writer: bool = False) -> None:
         self._default = limit
         self._single_writer = single_writer
+        self._outages = _Outages("database")
 
     async def record(self, row: UsageRow) -> None:
         from bast.ai.models import AiUsage
@@ -213,19 +270,32 @@ class DatabaseUsage:
         fields: dict[str, Any] = asdict(row)
         cost = fields.pop("cost")
         usage = AiUsage(**fields, month=current_month(), cost_micros=None if cost is None else to_micros(cost))
-        if self._single_writer and _writing_context() is not None:
-            await usage.save()  # on the writing context's session, in its transaction
-            return
-        async with open_context(
-            actor=USAGE_ACTOR, org=row.organization_id, via="internal", label="ai.usage", defer_events=True,
-            read_only=False, audit_writes=False,
-        ):
-            await usage.save()
+        try:
+            if self._single_writer and _writing_context() is not None:
+                await usage.save()  # on the writing context's session, in its transaction
+                return
+            async with open_context(
+                actor=USAGE_ACTOR, org=row.organization_id, via="internal", label="ai.usage", defer_events=True,
+                read_only=False, audit_writes=False,
+            ):
+                await usage.save()
+        except ConfigurationError:
+            raise  # a mistake in the app or in Bast, not an outage
+        except Exception as exc:  # the database's own errors are its driver's: Bast imports none of them here
+            self._outages.warn("a record", exc)
 
     async def check(self, organization_id: int | None) -> None:
-        async with _reading():
-            total = await self._total(organization_id, current_month())
-            limit = await self._limit_for(organization_id)
+        total, limit = Decimal(0), None
+        try:
+            async with _reading():
+                limit = await self._limit_for(organization_id)
+                if limit:
+                    total = await self._total(organization_id, current_month())
+        except ConfigurationError:
+            raise
+        except Exception as exc:
+            self._outages.warn("a limit check", exc)
+            raise AiUnavailable(retry_after=OUTAGE_RETRY_AFTER) from None
         if limit_reached(total, limit):
             raise AiLimitReached()
 

@@ -1,6 +1,8 @@
 """The monthly limit: checked before each call from the month's usage rows, `AI_USAGE_LIMIT` the default and
 `set_ai_limit` the per-organization override, refused at startup when no store is shared between processes."""
 
+import asyncio
+import logging
 from collections.abc import AsyncIterator, Iterator
 from decimal import Decimal
 from pathlib import Path
@@ -13,7 +15,7 @@ from bast import Bast
 from bast.actions import spec_for
 from bast.ai.drivers.fake import FakeDriver
 from bast.hooks import get_hooks
-from bast.errors import AiLimitReached, ConfigurationError, InvalidInput, PolicyDenied
+from bast.errors import AiLimitReached, AiUnavailable, ConfigurationError, InvalidInput, PolicyDenied
 from bast.pipeline import run_action
 from bast.testing.ai import fake_ai
 from tests.ai.usage_app import build, frozen, in_org, new_organization, reply, tables
@@ -135,9 +137,10 @@ async def test_set_ai_limit_needs_policy(app: Bast) -> None:
     async with in_org(None, "test.read"):
         [row] = await AiLimit.query().get()
     assert row.limit_micros is None
-    for refused in ("0.0000001", "-1"):
+    for refused in ("0.0000001", "-1", "1e30", "9000000000000.000001", "Infinity", "NaN"):
         with pytest.raises(InvalidInput):
             await _set_limit(org, refused)
+    await _set_limit(org, "9000000000000")  # the most: 9e18 millionths still fits a BIGINT
 
 
 async def test_set_ai_limit_without_organization_sets_the_app_wide_row(app: Bast) -> None:
@@ -244,3 +247,129 @@ def test_store_chosen_by_features(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert isinstance(_runtime().usage, LogUsage)
     build(tmp_path, monkeypatch, features=("database", "ai"), url=f"sqlite+aiosqlite:///{tmp_path}/x.db")
     assert isinstance(_runtime().usage, DatabaseUsage)
+
+
+# --- outages and cost -------------------------------------------------------------------------------------
+
+CLOSED = "redis://bast:sekret-password@127.0.0.1:1/0"
+"""A closed port, with credentials that must never reach a log line."""
+
+
+def _warnings(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [r for r in caplog.records if r.name == "bast.ai.usage_store" and r.levelno == logging.WARNING]
+
+
+async def test_unreachable_redis_with_a_limit_fails_closed(caplog: pytest.LogCaptureFixture) -> None:
+    from bast.ai.usage_store import RedisUsage
+
+    store = RedisUsage(CLOSED, limit=Decimal("5"))
+    try:
+        for _ in range(3):
+            with pytest.raises(AiUnavailable) as raised:
+                await store.check(7)
+            assert raised.value.retry_after == 1
+    finally:
+        await store.close()
+    [warning] = _warnings(caplog)  # once a minute at most
+    assert "sekret" not in warning.getMessage()
+
+
+async def test_unreachable_redis_without_a_limit_is_not_asked(caplog: pytest.LogCaptureFixture) -> None:
+    from bast.ai.usage_store import RedisUsage
+
+    for limit in (None, Decimal(0)):
+        store = RedisUsage(CLOSED, limit=limit)
+        try:
+            await store.check(7)  # touches no store: a closed port would fail closed
+        finally:
+            await store.close()
+    assert _warnings(caplog) == []
+
+
+def test_redis_client_fails_fast() -> None:
+    from bast.ai.usage_store import RedisUsage
+
+    store = RedisUsage(CLOSED, limit=None)
+    options = store._redis.connection_pool.connection_kwargs  # pyright: ignore[reportPrivateUsage]
+    assert (options["socket_timeout"], options["socket_connect_timeout"]) == (0.5, 0.5)
+
+
+def test_record_outage_keeps_the_answer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fresh_process: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    from pydantic import SecretStr
+
+    from bast import ai
+    from bast.ai.usage_store import RedisUsage
+
+    built = build(
+        tmp_path, monkeypatch, features=("jobs", "ai"), ai_usage_limit=Decimal(5), redis_url=SecretStr(CLOSED)
+    )
+    store = _runtime().usage
+    assert isinstance(store, RedisUsage)
+
+    async def call() -> str:
+        async with in_org(None):
+            return await ai.generate("hi")
+
+    async def unchecked(organization_id: int | None) -> None:
+        return None
+
+    monkeypatch.setattr(store, "check", unchecked)  # the record alone meets the outage
+    with fake_ai(built) as fake:
+        fake.script(reply("kept"))
+        assert asyncio.run(call()) == "kept"
+    assert len(_warnings(caplog)) == 1
+    assert "sekret" not in _warnings(caplog)[0].getMessage()
+
+
+async def test_database_outage_on_check_fails_closed(fake: FakeDriver, monkeypatch: pytest.MonkeyPatch) -> None:
+    from bast.ai.usage_store import DatabaseUsage
+
+    async def down(*args: object) -> None:
+        raise OSError("connection refused")
+
+    monkeypatch.setattr(DatabaseUsage, "_limit_for", down)
+    fake.script(reply())
+    with pytest.raises(AiUnavailable):
+        await _ask(None)
+    assert fake.requests == []
+
+
+async def test_database_outage_on_record_keeps_the_answer(
+    fake: FakeDriver, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from bast import ai
+    from bast.ai.models import AiUsage
+
+    async def down(self: object) -> None:
+        raise OSError("connection refused")
+
+    monkeypatch.setattr(AiUsage, "save", down)
+    fake.script(reply("kept"))
+    async with in_org(None):
+        assert await ai.generate("hi") == "kept"
+    assert len(_warnings(caplog)) == 1
+
+
+@pytest.mark.parametrize("limit", [None])
+async def test_unlimited_check_reads_only_the_limit(fake: FakeDriver, monkeypatch: pytest.MonkeyPatch) -> None:
+    from bast.ai.usage_store import DatabaseUsage
+
+    async def no_sum(*args: object) -> Decimal:
+        raise AssertionError("an unlimited check summed the month")
+
+    monkeypatch.setattr(DatabaseUsage, "_total", no_sum)
+    fake.script(reply(), reply())
+    org = await new_organization("Acme")
+    await _ask(org)
+    await _ask(None)
+
+
+def test_usage_index_is_organization_then_month(app: Bast) -> None:
+    from bast.ai.models import AiUsage
+
+    indexed = {tuple(column.name for column in index.columns) for index in AiUsage.__table__.indexes}
+    assert ("organization_id", "month") in indexed
+    assert ("organization_id",) not in indexed
+    assert ("month",) not in indexed

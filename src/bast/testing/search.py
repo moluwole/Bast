@@ -256,6 +256,72 @@ class DriverSuite:
         page = await self.search(None, "warehouse", facets=True)
         assert (self.ids(page), page.facets, page.next_cursor) == ([], {"status": {}}, None)
 
+    async def test_highest_id_is_the_largest_record_id_held_in_the_partition(self, search_app: "Bast") -> None:
+        """An external driver's `highest_id(model, organization)`: the largest record id it holds an entry for in
+        that partition, whether the record still exists or not (None: it holds none). Another organization's
+        entries do not count. An in-database driver has no `highest_id`."""
+        from bast.search import runtime
+        from bast.search.drivers import Entry
+
+        driver = runtime().driver
+        if driver.kind != "external":
+            pytest.skip("an in-database driver keeps its entries with the records: it has no highest_id")
+        acme, globex = await self.organization("acme"), await self.organization("globex")
+        assert await driver.highest_id("SuiteNote", acme) is None
+        first = await self.note(acme, "Fleet report")
+        theirs = await self.note(globex, "Fleet report")
+        assert await driver.highest_id("SuiteNote", acme) == first
+        # An entry whose record is gone (deleted by raw SQL) still counts: it is what a reindex must clear.
+        await driver.index([Entry("SuiteNote", theirs + 50, acme, ("Fleet report", None, None, None), {})])
+        assert await driver.highest_id("SuiteNote", acme) == theirs + 50
+        assert await driver.highest_id("SuiteNote", globex) == theirs
+
+    async def _delete_by_raw_sql(self, search_app: "Bast", *ids: int) -> None:
+        from sqlalchemy import delete
+
+        table = _note().__table__
+        async with search_app.database.engine.begin() as conn:
+            await conn.execute(delete(table).where(table.c.id.in_(ids)))
+
+    async def _candidates(self, org: int, q: str) -> list[int]:
+        """The record ids the driver itself matches (an external driver's orphans included; every hit is
+        re-loaded, so `search` never shows them)."""
+        from bast.search import runtime
+        from bast.search.terms import parse_terms
+
+        driver = runtime().driver
+        if driver.kind != "external":
+            return self.ids(await self.search(org, q))
+        return sorted(c.record_id for c in await driver.query("SuiteNote", parse_terms(q), org, {}, 50, 0))
+
+    async def test_a_reindex_drops_the_entries_of_the_newest_records_deleted_behind_bast(
+        self, search_app: "Bast"
+    ) -> None:
+        """Records deleted by raw SQL, the newest among them (ids past the last live record): after a reindex
+        their entries are gone from the matches and the facet counts."""
+        from bast.search.reindex import reindex_inline
+
+        org = await self.organization()
+        kept = await self.note(org, "Fleet report", status="draft")
+        newest = [await self.note(org, "Fleet report", status="closed") for _ in range(2)]
+        await self._delete_by_raw_sql(search_app, *newest)
+        await reindex_inline("SuiteNote", None, echo=lambda line: None)
+        assert await self._candidates(org, "fleet") == [kept]
+        assert (await self.search(org, "fleet", facets=True)).facets == {"status": {"draft": 1}}
+
+    async def test_a_reindex_drops_every_entry_of_a_model_whose_records_were_all_deleted_behind_bast(
+        self, search_app: "Bast"
+    ) -> None:
+        """Every record deleted by raw SQL: after a reindex nothing of them is matched or counted."""
+        from bast.search.reindex import reindex_inline
+
+        org = await self.organization()
+        gone = [await self.note(org, "Fleet report", status="closed") for _ in range(2)]
+        await self._delete_by_raw_sql(search_app, *gone)
+        await reindex_inline("SuiteNote", None, echo=lambda line: None)
+        assert await self._candidates(org, "fleet") == []
+        assert (await self.search(org, "fleet", facets=True)).facets == {"status": {}}
+
     async def test_clear_removes_entries_through_an_id_only(self, search_app: "Bast") -> None:
         """An external driver's `clear(model, organization, through_id=...)` removes every entry of the partition
         whose record id is at most `through_id`, whether its record still exists or not (the entry of one deleted

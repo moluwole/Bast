@@ -625,13 +625,60 @@ async def test_a_record_created_after_the_dispatch_survives_the_clear(memory_job
     assert await memory_titles(org, "late fee") == ["late fee new", "late fee old"]
 
 
-async def test_a_reindex_of_a_model_with_no_record_left_clears_nothing(memory_jobs: Bast) -> None:
-    """With no record at dispatch there is no bound: an entry left there cannot be told from one a record saved
-    meanwhile wrote, so nothing is cleared (it is never a hit: every hit is re-loaded)."""
+async def test_a_reindex_job_clears_a_model_whose_records_were_all_deleted_behind_bast(memory_jobs: Bast) -> None:
+    """R14 with no record left: every note deleted by raw SQL. The job's clear bound is the highest id the index
+    held at dispatch, so their entries go."""
+    import tests.apps.searchmemory as notes
+
     org = await make_org("acme")
-    driver: Any = runtime().driver
-    await driver.index([orphan(org)])
+    made: list[int] = []
+    async with context(actor=SYSTEM, org=org):
+        for n in range(2):
+            note = notes.Note(title=f"late fee {n}")
+            await note.save()
+            made.append(note.id)
+    for record_id in made:
+        await delete_behind_bast(memory_jobs, record_id)
     await queue_reindex("Note", None)
     assert await run_pending(queues=("search",)) == 1
-    assert await candidates(org, "late fee") == [9_999]
-    assert await memory_titles(org, "late fee") == []
+    assert await candidates(org, "late fee") == []
+
+
+async def test_a_reindex_job_clears_the_newest_records_deleted_behind_bast(memory_jobs: Bast) -> None:
+    """R14 past the last live record: the newest notes deleted by raw SQL have ids above every record left, and
+    their entries go too."""
+    import tests.apps.searchmemory as notes
+
+    org = await make_org("acme")
+    made: list[int] = []
+    async with context(actor=SYSTEM, org=org):
+        for n in range(3):
+            note = notes.Note(title=f"late fee {n}")
+            await note.save()
+            made.append(note.id)
+    for record_id in made[1:]:
+        await delete_behind_bast(memory_jobs, record_id)
+    await queue_reindex("Note", None)
+    assert await run_pending(queues=("search",)) == 1
+    assert await candidates(org, "late fee") == made[:1]
+
+
+async def test_a_reindex_job_queued_without_clear_bounds_clears_through_its_last_record(memory_jobs: Bast) -> None:
+    """A job queued before clear bounds travelled with it (inputs with `bounds` only) clears through each model's
+    last record id, as it did then: a middle note deleted by raw SQL still goes."""
+    import bast.search.reindex as reindexing
+    import tests.apps.searchmemory as notes
+
+    org = await make_org("acme")
+    made: list[int] = []
+    async with context(actor=SYSTEM, org=org):
+        for n in range(3):
+            note = notes.Note(title=f"late fee {n}")
+            await note.save()
+            made.append(note.id)
+    await delete_behind_bast(memory_jobs, made[1])
+    await ReindexSearch.dispatch(
+        actor=system(reindexing.ACTOR), model="Note", organization_id=None, bounds={"Note": (made[0], made[2])}
+    )
+    assert await run_pending(queues=("search",)) == 1
+    assert await candidates(org, "late fee") == [made[0], made[2]]

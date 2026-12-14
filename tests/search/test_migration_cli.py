@@ -386,7 +386,13 @@ def test_reindex_command_queues_the_job_with_jobs_on_redis(project: Path, monkey
     assert (envelope.name, envelope.queue) == (ReindexSearch.name, "search")
     # The ids to rebuild are fixed now, so a retry that resumes skips nothing if records go meanwhile.
     [(first, last)] = envelope.inputs["bounds"].values()
-    assert envelope.inputs == {"bounds": {"Note": [first, last]}, "model": "Note", "organization_id": None}
+    # On the database backend there is no external index to clear, so no clear bounds travel.
+    assert envelope.inputs == {
+        "bounds": {"Note": [first, last]},
+        "model": "Note",
+        "organization_id": None,
+        "through": {},
+    }
     assert last == first + 1
     assert (envelope.actor.type, envelope.actor.id) == ("system", "search:reindex")
     assert f"Queued search.reindex {envelope.job_id}" in result.output

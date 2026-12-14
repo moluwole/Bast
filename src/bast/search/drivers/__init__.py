@@ -146,6 +146,12 @@ class ExternalDriver(Protocol):
         Only called for a model with no policy scope."""
         ...
 
+    async def highest_id(self, model: str, organization_id: int | None) -> int | None:
+        """The largest record id `model` has an entry for in `organization_id` (None: the global model's), whether
+        that record still exists or not; None when it holds none. A reindex reads it when it is queued, to clear
+        the entries of records deleted behind Bast's back past the last one left."""
+        ...
+
     async def clear(self, model: str, organization_id: int | None, *, through_id: int | None = None) -> None:
         """Remove every entry of `model` in `organization_id` (None: the global model's) whose record id is at most
         `through_id` (None: every entry), whether that record still exists or not: by the id range, never by a list

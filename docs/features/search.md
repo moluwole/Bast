@@ -233,8 +233,9 @@ record is saved again. Each batch is the next 500 records by id (in the one orga
 reindex costs what its records cost. A job that fails and is retried resumes after the last record its committed
 batches rebuilt, so records deleted in between make it skip nothing. It rebuilds the records up to the last id
 there was when it was queued; a record created after that is indexed as it is saved. On `memory` (an index with no list of what it holds) the reindex first removes each
-model's entries up to the last record id it read when it was queued, so the entry of a record your own SQL deleted
-goes too, and one of a record saved since stays; a retried job does not remove them again.
+model's entries up to the highest id there was when it was queued (of its records, or of the entries the index
+held), so the entry of a record your own SQL deleted goes too, even the newest or the last one, and one of a record
+saved since stays; a retried job does not remove them again.
 
 ## Per database
 

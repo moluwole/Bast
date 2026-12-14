@@ -252,11 +252,11 @@ async def reader_search(org: int, q: str, first: int, after: str | None = None) 
         return await app_module().Note.search(q, first=first, after=after)
 
 
-@pytest.mark.parametrize(("hidden", "shown"), [(0, ["public"]), (7, ["public"]), (25, [])])
+@pytest.mark.parametrize(("hidden", "shown"), [(0, ["public"]), (7, ["public"]), (25, ["public"])])
 async def test_the_cursor_says_nothing_of_the_matches_a_scope_hides(notes: Bast, hidden: int, shown: list[str]) -> None:
     """Shadow M1: on an external backend a page carries a cursor only when a further *visible* hit exists, so a
-    reader gets no cursor whether 0, 7 or 25 private notes the reader cannot see also match. (Past `MAX_BATCHES`
-    batches of hidden candidates the page ends short, here empty: the documented limit of a scoped model on an
+    reader gets no cursor whether 0, 7 or 25 private notes the reader cannot see also match. (Past
+    `CANDIDATE_BUDGET` hidden candidates the page ends short: the documented limit of a scoped model on an
     external backend.)"""
     org = await make_org()
     async with context(actor=SYSTEM, org=org):
@@ -352,3 +352,44 @@ async def test_a_cursor_without_cryptography_is_a_configuration_error_not_a_cras
     monkeypatch.setitem(sys.modules, "cryptography.exceptions", None)
     with pytest.raises(ConfigurationError, match=r"pip install cryptography"):
         open_cursor("0123456789abcdef.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "0123456789abcdef")
+
+
+@pytest.mark.parametrize(("hidden", "shown"), [(8, ["public"]), (15, [])])
+async def test_how_deep_a_page_looks_past_hidden_candidates_never_depends_on_first(
+    notes: Bast, monkeypatch: pytest.MonkeyPatch, hidden: int, shown: list[str]
+) -> None:
+    """Shadow r2 N1: a page reads at most `CANDIDATE_BUDGET` candidates, whatever `first` is, so a caller who
+    varies `first` learns at most whether more than that many hidden records outrank a visible one, not how many.
+    (With the budget 12: 8 hidden notes leave the public one in reach, 15 put it out of reach, for every `first`.)"""
+    from bast.search import reload
+
+    monkeypatch.setattr(reload, "CANDIDATE_BUDGET", 12, raising=False)
+    org = await make_org()
+    async with context(actor=SYSTEM, org=org):
+        for n in range(hidden):
+            await app_module().Note(title=f"merger plan {n}", private=True).save()  # ranked above the public one
+        await app_module().Note(title="public", body="merger mention").save()
+    for first in (1, 2, 5, 11):  # a page larger than the budget reads first + 1
+        page = await reader_search(org, "merger", first=first)
+        assert ([hit.record.title for hit in page.hits], page.next_cursor) == (shown, None), first
+
+
+async def test_a_page_with_nothing_hidden_costs_one_driver_call_and_one_load(
+    notes: Bast, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bast.search.drivers.memory import MemoryDriver
+
+    org = await make_org()
+    async with context(actor=SYSTEM, org=org):
+        for n in range(6):
+            await app_module().Note(title=f"audit {n}").save()
+    calls: list[tuple[int, int]] = []
+    query = MemoryDriver.query
+
+    async def counted(self: MemoryDriver, *args: Any) -> Any:
+        calls.append((args[-2], args[-1]))
+        return await query(self, *args)
+
+    monkeypatch.setattr(MemoryDriver, "query", counted)
+    page = await reader_search(org, "audit", first=3)
+    assert (len(page.hits), page.next_cursor is not None, calls) == (3, True, [(4, 0)])

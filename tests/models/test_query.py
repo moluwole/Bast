@@ -419,6 +419,8 @@ async def test_invalid_cursor_raises_invalid_input(database: Database) -> None:
             encode({"id": "x"}),
             encode({"nope": 1}),
             encode({"id": 1, "v": ["5"]}),  # values for an ordering the query does not have
+            base64.urlsafe_b64encode(b"[" * 20_000 + b"]" * 20_000).decode(),  # `json` would recurse on it
+            base64.urlsafe_b64encode(json.dumps({"id": 1}).encode("utf-16")).decode(),  # `json` takes UTF-16
         ]:
             with pytest.raises(InvalidInput):
                 await Order.query().paginate(first=1, after=bad)

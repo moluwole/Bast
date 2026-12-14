@@ -303,6 +303,30 @@ async def test_a_bad_message_after_ack_closes_4400(client: TestClient, sent: str
         assert await ws.closed() == 4400
 
 
+@pytest.mark.parametrize("depth", [65, 300, 1025, 30_000])
+async def test_a_message_nested_past_the_cap_closes_4400(client: TestClient, depth: int) -> None:
+    # REQUEST_MAX_JSON_DEPTH (64), before the message is decoded: its variables never reach coercion.
+    async with socket(client) as ws:
+        await init(ws)
+        deep = "[" * depth + "]" * depth
+        await ws.send_text('{"type": "subscribe", "id": "a", "payload": {"query": "' + CREATED + '", "variables": {"v": ' + deep + "}}}")
+        assert await ws.closed() == 4400
+
+
+async def test_a_connection_init_nested_past_the_cap_closes_4400(client: TestClient) -> None:
+    async with socket(client) as ws:
+        await ws.send_text('{"type": "connection_init", "payload": {"token": ' + "[" * 100 + "]" * 100 + "}}")
+        assert await ws.closed() == 4400
+
+
+async def test_a_message_at_the_cap_is_served(client: TestClient) -> None:
+    async with socket(client) as ws:
+        await init(ws)
+        deep = "[" * 60 + "]" * 60  # {"payload": {"variables": {"v": …}}}: three levels above it, 63 in all
+        await ws.send_text('{"type": "subscribe", "id": "a", "payload": {"query": "' + CREATED + '", "variables": {"v": ' + deep + "}}}")
+        await pong(ws)
+
+
 async def test_a_binary_frame_closes_4400(client: TestClient) -> None:
     async with socket(client) as ws:
         await init(ws)

@@ -120,7 +120,8 @@ outage itself, at most once a minute. A `429` from `RateLimited` carries `Retry-
 until the call can succeed.
 
 An empty request body for `POST` or `PATCH` is `{}`. A body that is not valid JSON, or is JSON but not an
-object, is a `422`.
+object, is a `422`. So is a body nested more than `REQUEST_MAX_JSON_DEPTH` (64) arrays and objects deep,
+refused before it is decoded: "The JSON is nested more deeply than allowed (64 levels)".
 
 ## A database refusal
 

@@ -40,6 +40,7 @@ from bast._context import Context, current_context
 from bast.database.dialect import _LIKE_ESCAPE, _ContainsPattern, dialect_name, nulls_last  # pyright: ignore[reportPrivateUsage]
 from bast.database.refusal import refused_input, refusal_of
 from bast.errors import ConfigurationError, InvalidInput, NotFound
+from bast.json_depth import too_deep
 from bast.models.fields import is_json_dict, literal_values
 from bast.settings import get_settings
 
@@ -48,6 +49,8 @@ if TYPE_CHECKING:
     from bast.models.base import Model
 
 LOOKUPS: Final[frozenset[str]] = frozenset({"gt", "gte", "lt", "lte", "in", "contains", "isnull"})
+_CURSOR_DEPTH: Final = 4
+"""How deeply a cursor's JSON may nest: one this module writes is `{"id": …, "v": [values]}`, two deep."""
 BIGINT_MIN: Final = -(2**63)
 BIGINT_MAX: Final = 2**63 - 1
 
@@ -331,8 +334,14 @@ class Query[M: "Model"]:
         """The ordering values a cursor carries (matching `_full_ordering()`), or InvalidInput."""
         invalid = _invalid_cursor
         try:
-            payload: Any = json.loads(base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)))
+            text = base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)).decode("utf-8")
         except (ValueError, binascii.Error, UnicodeDecodeError):
+            raise invalid() from None
+        if too_deep(text, _CURSOR_DEPTH):  # a client's text: `json` would recurse on it (RecursionError, a 500)
+            raise invalid()
+        try:
+            payload: Any = json.loads(text)
+        except ValueError:
             raise invalid() from None
         if not isinstance(payload, dict):
             raise invalid()

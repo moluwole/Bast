@@ -216,14 +216,25 @@ async def test_malformed_envelope_gets_a_fixed_answer(toolbox: Bast, headers: di
 @pytest.mark.parametrize("headers", [LEGACY, MODERN], ids=["legacy", "modern"])
 @pytest.mark.parametrize(
     "content",
-    [b"{not json", b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":' + b"[" * 5000 + b"]" * 5000 + b"}", b"\xff", b""],
-    ids=["broken", "deep", "not-utf8", "empty"],
+    [b"{not json", b"\xff", b""],
+    ids=["broken", "not-utf8", "empty"],
 )
 async def test_unparsable_body_gets_a_fixed_parse_error(toolbox: Bast, headers: dict[str, str], content: bytes) -> None:
     async with running(toolbox), http(toolbox) as client:
         response = await client.post(PATH, content=content, headers=headers)
     assert response.status_code == 400, response.text
     assert response.json() == PARSE_ERROR
+
+
+@pytest.mark.parametrize("headers", [LEGACY, MODERN], ids=["legacy", "modern"])
+async def test_a_body_nested_past_the_json_depth_cap_gets_a_parse_error_naming_the_cap(
+    toolbox: Bast, headers: dict[str, str]
+) -> None:
+    content = b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":' + b"[" * 5000 + b"]" * 5000 + b"}"
+    async with running(toolbox), http(toolbox) as client:
+        response = await client.post(PATH, content=content, headers=headers)
+    assert response.status_code == 400, response.text
+    assert response.json() == {**PARSE_ERROR, "error": {**PARSE_ERROR["error"], "data": {"code": "bad_request", "max_depth": 64}}}
 
 
 async def test_well_formed_envelopes_still_reach_the_sdk(toolbox: Bast) -> None:

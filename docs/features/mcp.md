@@ -132,8 +132,10 @@ echo what the client sent:
 - A body that is a JSON-RPC envelope but malformed (not an object, a batch, a `method` that is not a string,
   an `id` that is not a string or integer, a `jsonrpc` other than `"2.0"`, `params` that are not an object)
   gets `400` with `{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid Request"}}`.
-- A body that is not parsable JSON (including JSON nested deeper than 1024 levels) gets `400` with
+- A body that is not parsable JSON gets `400` with
   `{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}`.
+- A body nested more than `REQUEST_MAX_JSON_DEPTH` arrays and objects deep (64) gets `400` before it is decoded, with
+  `{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error","data":{"code":"bad_request","max_depth":64}}}`.
 
 A body over `REQUEST_MAX_BYTES` (1 MiB by default) gets `413`, refused on its `Content-Length` before a
 byte is read or the moment it passes the cap, with

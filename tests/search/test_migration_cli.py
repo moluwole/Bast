@@ -365,6 +365,8 @@ def test_reindex_command_queues_the_job_with_jobs_on_redis(project: Path, monkey
     from bast.jobs.envelope import Envelope
 
     _migrated(project)
+    _save("Late fee schedule")
+    _save("Late fee waiver")
     (project / "config" / "app.py").write_text("features = ['database', 'jobs', 'search']\n")
     monkeypatch.setenv("QUEUE_DRIVER", "redis")
     monkeypatch.setenv("REDIS_URL", "redis://127.0.0.1:1/0")
@@ -381,7 +383,11 @@ def test_reindex_command_queues_the_job_with_jobs_on_redis(project: Path, monkey
     monkeypatch.setattr(cli, "_check_queue", reachable)
     result = ok("search:reindex", "Note")
     [envelope] = pushed
-    assert (envelope.name, envelope.queue, envelope.inputs) == (ReindexSearch.name, "search", {"model": "Note", "organization_id": None})
+    assert (envelope.name, envelope.queue) == (ReindexSearch.name, "search")
+    # The ids to rebuild are fixed now, so a retry that resumes skips nothing if records go meanwhile.
+    [(first, last)] = envelope.inputs["bounds"].values()
+    assert envelope.inputs == {"bounds": {"Note": [first, last]}, "model": "Note", "organization_id": None}
+    assert last == first + 1
     assert (envelope.actor.type, envelope.actor.id) == ("system", "search:reindex")
     assert f"Queued search.reindex {envelope.job_id}" in result.output
     assert "panther worker --queue search" in result.output

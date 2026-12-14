@@ -24,7 +24,7 @@ from bast.jobs.runtime import runtime as jobs_runtime
 from bast.models import registry
 from bast.organizations import Organization
 from bast.search import runtime
-from bast.search.reindex import ReindexRefused, ReindexSearch, reindex_inline  # registers the job before an app is built
+from bast.search.reindex import ReindexRefused, ReindexSearch, queue_reindex, reindex_inline  # registers the job before an app is built
 from bast.search.terms import parse_terms
 from bast.search.tables import create_search_tables, drop_search_tables, entries, state
 from bast.testing.search import wait_for_full_text
@@ -194,7 +194,7 @@ async def test_reindex_as_job(jobshop: Bast) -> None:
     second = await make_contract(globex, "Late fee waiver")
     await wipe_entries(jobshop)
 
-    job_id = await ReindexSearch.dispatch(actor=system("search:reindex"), model="Contract")
+    job_id = await queue_reindex("Contract", None)
     assert await run_pending(queues=("search",)) == 1
 
     status = await jobs_runtime().driver.get_status(job_id)
@@ -205,8 +205,48 @@ async def test_reindex_as_job(jobshop: Bast) -> None:
     assert "fingerprint:Contract" in await stored_state(jobshop)
 
 
+async def test_a_retried_reindex_job_skips_nothing_when_records_go_between_attempts(
+    jobshop: Bast, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Important 2: the job's first chunk commits, its second fails, and a record before the checkpoint is deleted
+    before the retry. The retry still rebuilds every record after the checkpoint (it resumes over the ids the
+    dispatch fixed, not over the records left), and only then is the fingerprint saved."""
+    import bast.search.reindex as reindexing
+
+    acme = await make_org("acme")
+    first = await make_contract(acme, "Late fee one")
+    second = await make_contract(acme, "Late fee two")
+    third = await make_contract(acme, "Late fee three")
+    await wipe_entries(jobshop)
+
+    calls = 0
+    rebuild = reindexing.rebuild
+
+    async def failing_once(ctx: Any, batch: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        if calls == 2:  # after the first chunk committed: the first record goes, behind Bast's back
+            async with jobshop.database.engine.begin() as conn:
+                table = shop().Contract.__table__
+                await conn.execute(delete(table).where(table.c.id == first))
+            raise RuntimeError("the worker restarted")
+        return await rebuild(ctx, batch)
+
+    monkeypatch.setattr(reindexing, "CHUNK", 1)
+    monkeypatch.setattr(reindexing, "rebuild", failing_once)
+    monkeypatch.setattr(ReindexSearch, "backoff", 0.0)
+    job_id = await reindexing.queue_reindex("Contract", None)
+    assert await run_pending(queues=("search",)) == 2
+
+    status = await jobs_runtime().driver.get_status(job_id)
+    assert status is not None
+    assert (status.state, status.attempts) == ("succeeded", 2)
+    assert sorted(await found(acme, "late fee")) == sorted([second, third])
+    assert "fingerprint:Contract" in await stored_state(jobshop)
+
+
 async def test_reindex_job_is_system_only(jobshop: Bast) -> None:
-    job_id = await ReindexSearch.dispatch(actor=CLERK, model="Contract")
+    job_id = await ReindexSearch.dispatch(actor=CLERK, model="Contract", bounds={})
     assert await run_pending(queues=("search",)) == 1
     status = await jobs_runtime().driver.get_status(job_id)
     assert status is not None
@@ -364,17 +404,17 @@ async def test_a_retried_reindex_job_on_an_external_backend_loses_nothing(
     calls = 0
     rebuild = reindexing.rebuild
 
-    async def failing_once(ctx: Any, batch: Any) -> None:
+    async def failing_once(ctx: Any, batch: Any) -> Any:
         nonlocal calls
         calls += 1
         if calls == 2:
             raise RuntimeError("the index went away")
-        await rebuild(ctx, batch)
+        return await rebuild(ctx, batch)
 
     monkeypatch.setattr(reindexing, "CHUNK", 1)
     monkeypatch.setattr(reindexing, "rebuild", failing_once)
     monkeypatch.setattr(ReindexSearch, "backoff", 0.0)
-    job_id = await ReindexSearch.dispatch(actor=system("search:reindex"), model="Note")
+    job_id = await reindexing.queue_reindex("Note", None)
     assert await run_pending(queues=("search",)) == 2
 
     status = await jobs_runtime().driver.get_status(job_id)

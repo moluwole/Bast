@@ -550,11 +550,10 @@ def search_reindex(ctx: click.Context, model: str | None, organization: int | No
 
 
 async def _queue_reindex(model: str | None, organization: int | None) -> str:
-    from bast._context import system
-    from bast.search.reindex import ACTOR, ReindexSearch
+    from bast.search.reindex import queue_reindex
 
     await _check_queue()
-    return await ReindexSearch.dispatch(actor=system(ACTOR), model=model, organization_id=organization)
+    return await queue_reindex(model, organization)
 
 
 async def _reindex_inline(model: str | None, organization: int | None) -> int:

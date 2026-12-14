@@ -4,22 +4,27 @@ Needed after changing a model's `Meta.search`, and after writes Bast does not se
 runs as `system("search:reindex")`, model by model (every searchable model when none is named), organization by
 organization (every organization when none is named; a global model's records have none), reading the records
 through each organization's own context. On the database backend it first removes the entries of records that no
-longer exist. Then it rebuilds the records' entries 500 at a time: each record's own entry is replaced with one from
-its current values, or removed when it has no searched text (or was deleted since). Each chunk can run again, so a
-retried job resumes without losing what earlier attempts committed. An external backend has no list of what it
-holds: an entry of a record deleted before the reindex (raw SQL) stays there, never a hit (every hit is re-loaded
-through the scoped query). On the database backend a reindex of every organization then saves each model's
-declaration fingerprint (`bast.search.state`), which quiets the startup warning.
+longer exist. Then it rebuilds the entries 500 ids at a time: the ids from each model's first to its last record
+when the reindex was asked for (`id_bounds`), so a record deleted meanwhile shifts nothing. Each record of those ids
+has its own entry replaced with one from its current values, or removed when it has no searched text; the entry of
+an id with no record any more is removed. Records created after the bounds were read are indexed as they are saved.
+Each chunk can run again, so a retried job resumes after what earlier attempts committed and skips nothing. An
+external backend has no list of what it holds: an entry of a record deleted before the reindex (raw SQL) stays
+there, never a hit (every hit is re-loaded through the scoped query). On the database backend a reindex of every
+organization then saves each model's declaration fingerprint (`bast.search.state`), which quiets the startup
+warning.
 
-With `jobs` (on a queue a worker can see) the command queues `ReindexSearch`, a chunked job (`ctx.chunks`: each
-500 records commit together and count as progress); otherwise `reindex_inline` runs it in the command, committing
-each 500 and printing progress. This module is imported only with `jobs` (the search module's `imports_with`), or by
-the command."""
+With `jobs` (on a queue a worker can see) the command queues `ReindexSearch` (`queue_reindex`: the bounds travel in
+its inputs), a chunked job (`ctx.chunks`: each 500 ids commit together and count as progress); otherwise
+`reindex_inline` runs it in the command, committing each 500 and printing progress. This module is imported only
+with `jobs` (the search module's `imports_with`), or by the command."""
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from itertools import groupby
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, overload
+
+from sqlalchemy import func, select
 
 from bast._context import Actor, Context, context, system
 from bast.errors import InvalidInput
@@ -34,7 +39,7 @@ if TYPE_CHECKING:
     from bast.search.drivers import Entry
 
 CHUNK: Final = 500
-"""Records rebuilt (and committed) together."""
+"""Ids rebuilt (and committed) together."""
 ACTOR: Final = "search:reindex"
 
 
@@ -52,18 +57,60 @@ register_builtin("search.reindex", _system_only)
 
 @dataclass(frozen=True)
 class Target:
-    """One model's records in one organization (None: a global model's)."""
+    """One model's records: in one organization, or (None) in every organization (a tenant model) or none (a
+    global model)."""
 
     model: "type[Model]"
     organization_id: int | None
+
+
+type Bounds = dict[str, tuple[int, int]]
+"""Each model's first and last record id (by model name) when the reindex was asked for: a model with no record
+then has none."""
+
+
+class Rows(Sequence[tuple[Target, int]]):
+    """The ids to rebuild, as (target, id), target by target in id order: every id from each target model's first
+    to its last in the bounds, whether a record has it or not. The same on every attempt of a job, so a checkpoint
+    (an offset into them) always names the same ids."""
+
+    def __init__(self, spans: Sequence[tuple[Target, int, int]]) -> None:
+        self._spans = list(spans)
+        self._starts: list[int] = []
+        total = 0
+        for _, first, last in self._spans:
+            self._starts.append(total)
+            total += last - first + 1
+        self._total = total
+
+    def __len__(self) -> int:
+        return self._total
+
+    @overload
+    def __getitem__(self, index: int) -> tuple[Target, int]: ...
+    @overload
+    def __getitem__(self, index: slice) -> list[tuple[Target, int]]: ...
+    def __getitem__(self, index: int | slice) -> tuple[Target, int] | list[tuple[Target, int]]:
+        if isinstance(index, slice):
+            return [self[i] for i in range(*index.indices(self._total))]
+        if index < 0:
+            index += self._total
+        if not 0 <= index < self._total:
+            raise IndexError(index)
+        for (target, first, _), start in zip(reversed(self._spans), reversed(self._starts), strict=True):
+            if index >= start:
+                return target, first + index - start
+        raise IndexError(index)  # pragma: no cover - the starts begin at 0
 
 
 @dataclass(frozen=True)
 class Plan:
     models: "list[type[Model]]"
     """The models rebuilt."""
-    rows: list[tuple[Target, int]]
-    """Every record to rebuild, as (target, record id), target by target, in id order."""
+    organizations: list[int]
+    """The organizations a tenant model's records are rebuilt in (every one, or the one asked for)."""
+    rows: Rows
+    """Every id to rebuild."""
 
 
 def _features() -> frozenset[str]:
@@ -100,43 +147,60 @@ async def _organizations(ctx: Context, organization_id: int | None) -> list[int]
     return await scoped_ids(ctx, Organization)
 
 
-async def plan_reindex(ctx: Context, model: str | None, organization_id: int | None) -> Plan:
-    """What to rebuild; on the database backend, the entries of records that no longer exist are removed first
-    (in `ctx`'s transaction)."""
+async def id_bounds(ctx: Context, models: "Sequence[type[Model]]") -> Bounds:
+    """Each of `models`' first and last record id now, in every organization (ids only, read in `ctx`'s
+    transaction): the ids a reindex rebuilds."""
+    bounds: Bounds = {}
+    for searched in models:
+        table = searched.__table__
+        row = (await ctx.session.execute(select(func.min(table.c.id), func.max(table.c.id)))).one()
+        if row[0] is not None:
+            bounds[searched.__bast__.name] = (int(row[0]), int(row[1]))
+    return bounds
+
+
+async def plan_reindex(ctx: Context, model: str | None, organization_id: int | None, bounds: Bounds) -> Plan:
+    """What to rebuild, within `bounds`; on the database backend, the entries of records that no longer exist are
+    removed first (in `ctx`'s transaction)."""
     from bast.search import runtime
 
     models = resolve_models(model, organization_id)
     driver = runtime().driver
     organizations = await _organizations(ctx, organization_id) if any(m.__bast__.tenant for m in models) else []
-    rows: list[tuple[Target, int]] = []
+    spans: list[tuple[Target, int, int]] = []
     for searched in models:
-        for org in organizations if searched.__bast__.tenant else [None]:
-            target = Target(searched, org)
-            async with context(actor=ctx.actor, org=org, label="search.reindex.read") as reading:
-                ids = await scoped_ids(reading, searched)
-            if driver.kind == "in_database":
+        info = searched.__bast__
+        if driver.kind == "in_database":
+            for org in organizations if info.tenant else [None]:
                 await remove_orphans(ctx.session, searched, org)
-            rows.extend((target, record_id) for record_id in ids)
-    return Plan(models, rows)
+        if info.name in bounds:
+            first, last = bounds[info.name]
+            spans.append((Target(searched, organization_id if info.tenant else None), first, last))
+    return Plan(models, organizations, Rows(spans))
 
 
-async def rebuild(ctx: Context, batch: Sequence[tuple[Target, int]]) -> None:
-    """Rebuild the entries of `batch`'s records: read in their organization, written in `ctx` (or to the external
-    index)."""
+async def rebuild(ctx: Context, batch: Sequence[tuple[Target, int]]) -> int:
+    """Rebuild the entries of `batch`'s ids: each record read in its own organization, written in `ctx` (or to the
+    external index); the entry of an id with no record removed. Returns how many records were rebuilt."""
     from bast.search import runtime
 
     driver = runtime().driver
     external = driver.kind == "external"
     dialect = "external" if external else session_dialect(ctx.session)
+    rebuilt = 0
     for target, group in groupby(batch, key=lambda row: row[0]):
         ids = [record_id for _, record_id in group]
         info = target.model.__bast__
         spec = info.search
         assert spec is not None
+        replaced, organizations = await _owners(ctx, target, ids)
         rows: list[dict[str, object]] = []
         indexed: list[Entry] = []
-        async with context(actor=ctx.actor, org=target.organization_id, label="search.reindex.read"):
-            for record in await target.model.where(id__in=ids).get():
+        for org in organizations:
+            async with context(actor=ctx.actor, org=org, label="search.reindex.read"):
+                records = await target.model.where(id__in=ids).get()
+            rebuilt += len(records)
+            for record in records:
                 if external:
                     entry = external_entry(record, spec)
                     if entry is not None:
@@ -145,12 +209,28 @@ async def rebuild(ctx: Context, batch: Sequence[tuple[Target, int]]) -> None:
                     rows.append(values)
         if driver.kind == "external":
             # Idempotent, as a chunk is run again on a retry: each record's entry is replaced (`index`), and the
-            # entry of one with no text now, or deleted since the plan, removed.
+            # entry of one with no text now, or with no record, removed.
             await driver.index(indexed)
             kept = {entry.record_id for entry in indexed}
-            await driver.remove([EntryKey(info.name, record_id) for record_id in ids if record_id not in kept])
+            await driver.remove([EntryKey(info.name, record_id) for record_id in replaced if record_id not in kept])
         else:
-            await replace_entries(ctx.session, info.name, ids, rows)
+            await replace_entries(ctx.session, info.name, replaced, rows)
+    return rebuilt
+
+
+async def _owners(ctx: Context, target: Target, ids: list[int]) -> tuple[list[int], Sequence[int | None]]:
+    """Of `ids`, those whose entry the rebuild replaces (all but another organization's records, when `target`
+    is one organization), and the organizations their records are read in. Reads only ids and organization ids,
+    in every organization: the records themselves are read through each organization's scoped query."""
+    if not target.model.__bast__.tenant:
+        return ids, [None]
+    table = target.model.__table__
+    statement = select(table.c.id, table.c.organization_id).where(table.c.id.in_(ids))
+    owner = {int(record_id): int(org) for record_id, org in await ctx.session.execute(statement)}
+    if target.organization_id is None:
+        return ids, sorted(set(owner.values()))
+    replaced = [record_id for record_id in ids if owner.get(record_id, target.organization_id) == target.organization_id]
+    return replaced, [target.organization_id] if target.organization_id in owner.values() else []
 
 
 async def finish(ctx: Context, models: "Sequence[type[Model]]", organization_id: int | None) -> None:
@@ -167,36 +247,62 @@ def _records(count: int) -> str:
     return f"{count} record" if count == 1 else f"{count} records"
 
 
-async def reindex_inline(model: str | None, organization_id: int | None, *, echo: Callable[[str], None]) -> int:
-    """Reindex in this process, committing every `CHUNK` records and reporting progress to `echo`; returns how
-    many records were rebuilt. `ReindexRefused` as `resolve_models`."""
-    actor = system(ACTOR)
-    async with context(actor=actor, org=None, label="search.reindex") as ctx:
-        plan = await plan_reindex(ctx, model, organization_id)
-    for searched in plan.models:
-        count = sum(1 for target, _ in plan.rows if target.model is searched)
-        echo(f"{searched.__bast__.name}: {_records(count)}")
-    total = len(plan.rows)
-    for start in range(0, total, CHUNK):
-        async with context(actor=actor, org=None, label="search.reindex") as ctx:
-            await rebuild(ctx, plan.rows[start : start + CHUNK])
-        echo(f"{min(start + CHUNK, total)}/{total}")
-    async with context(actor=actor, org=None, label="search.reindex") as ctx:
-        await finish(ctx, plan.models, organization_id)
-    echo(f"Reindexed {_records(total)}")
+async def _count(actor: Actor, searched: "type[Model]", organizations: list[int]) -> int:
+    """How many records of `searched` the reindex reads, in each of `organizations` (a global model: in none)."""
+    total = 0
+    for org in organizations if searched.__bast__.tenant else [None]:
+        async with context(actor=actor, org=org, label="search.reindex.read"):
+            total += await searched.query().count()
     return total
 
 
+async def reindex_inline(model: str | None, organization_id: int | None, *, echo: Callable[[str], None]) -> int:
+    """Reindex in this process, committing every `CHUNK` ids and reporting progress to `echo`; returns how many
+    records were rebuilt. `ReindexRefused` as `resolve_models`."""
+    actor = system(ACTOR)
+    async with context(actor=actor, org=None, label="search.reindex") as ctx:
+        bounds = await id_bounds(ctx, resolve_models(model, organization_id))
+        plan = await plan_reindex(ctx, model, organization_id, bounds)
+    total = 0
+    for searched in plan.models:
+        count = await _count(actor, searched, plan.organizations)
+        total += count
+        echo(f"{searched.__bast__.name}: {_records(count)}")
+    rebuilt = 0
+    for start in range(0, len(plan.rows), CHUNK):
+        async with context(actor=actor, org=None, label="search.reindex") as ctx:
+            rebuilt += await rebuild(ctx, plan.rows[start : start + CHUNK])
+        echo(f"{rebuilt}/{total}")
+    async with context(actor=actor, org=None, label="search.reindex") as ctx:
+        await finish(ctx, plan.models, organization_id)
+    echo(f"Reindexed {_records(rebuilt)}")
+    return rebuilt
+
+
+async def queue_reindex(model: str | None, organization_id: int | None) -> str:
+    """Queue `ReindexSearch` for `model` (None: every searchable model) in `organization_id` (None: every one), as
+    `system("search:reindex")`, with the models' id bounds read now; returns the job's id. `ReindexRefused` as
+    `resolve_models`."""
+    actor = system(ACTOR)
+    models = resolve_models(model, organization_id)
+    async with context(actor=actor, org=None, label="search.reindex") as ctx:
+        bounds = await id_bounds(ctx, models)
+    return await ReindexSearch.dispatch(actor=actor, model=model, organization_id=organization_id, bounds=bounds)
+
+
 class ReindexSearch(Job):
-    """Rebuild the search entries of one model (or every searchable model), in one organization (or all of them)."""
+    """Rebuild the search entries of one model (or every searchable model), in one organization (or all of them),
+    within the id `bounds` read when it was queued (`queue_reindex`)."""
 
     name = "search.reindex"
     policy = "search.reindex"
     queue = "search"
     requires = ("search",)
 
-    async def handle(self, ctx: Context, model: str | None = None, organization_id: int | None = None) -> None:
-        plan = await plan_reindex(ctx, model, organization_id)
+    async def handle(
+        self, ctx: Context, bounds: Bounds, model: str | None = None, organization_id: int | None = None
+    ) -> None:
+        plan = await plan_reindex(ctx, model, organization_id, bounds)
         async for batch in ctx.chunks(plan.rows, size=CHUNK):
             await rebuild(ctx, batch)
         await finish(ctx, plan.models, organization_id)

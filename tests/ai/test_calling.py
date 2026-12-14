@@ -595,8 +595,9 @@ async def test_a_hung_limit_check_fails_closed_at_the_deadline(
     assert runtime is not None
     get_hooks().ai = replace(runtime, usage=hanging)
     async with in_context():
-        with pytest.raises(AiUnavailable):
+        with pytest.raises(AiUnavailable) as raised:
             await asyncio.wait_for(ai.generate("hi"), timeout=5)
+    assert raised.value.retry_after == 1  # R38: as when the store's own wait ends the check (OUTAGE_RETRY_AFTER)
     assert hanging.checked == [None]
     assert driver.requests == []
     assert hanging.rows == []

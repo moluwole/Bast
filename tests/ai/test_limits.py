@@ -330,8 +330,9 @@ async def test_database_outage_on_check_fails_closed(fake: FakeDriver, monkeypat
 
     monkeypatch.setattr(DatabaseUsage, "_limit_for", down)
     fake.script(reply())
-    with pytest.raises(AiUnavailable):
+    with pytest.raises(AiUnavailable) as raised:
         await _ask(None)
+    assert raised.value.retry_after == 1  # R38: the same hint as a check the deadline ends
     assert fake.requests == []
 
 

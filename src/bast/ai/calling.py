@@ -36,7 +36,7 @@ from bast.ai.driver import (
     ToolCall,
     Usage,
 )
-from bast.ai.usage_store import Outcome, UsageRow, UsageStore
+from bast.ai.usage_store import OUTAGE_RETRY_AFTER, Outcome, UsageRow, UsageStore
 from bast.errors import AiInvalidAnswer, AiRefused, AiUnavailable, BastError, ConfigurationError
 
 if TYPE_CHECKING:
@@ -227,6 +227,7 @@ async def _attempts[R](
     last: DriverError | None = None  # the last retried failure, named in the log when the call runs out
     attempts = named.retries + 1
     final: _Final[R] | None = None
+    checked = False  # the limit check has answered: a deadline before then is the usage store's, not the model's
 
     def known(exc: DriverError) -> tuple[Usage, bool]:
         if exc.usage is not None:
@@ -240,6 +241,7 @@ async def _attempts[R](
             # Inside the deadline: a check stuck on a starved pool or a slow store fails closed (`AiUnavailable`).
             unpriced = ai.unpriced(named)
             limit = await store.check(ctx.organization_id, priced=unpriced is None)
+            checked = True
             if limit and unpriced is not None:  # its calls would under-count against the limit
                 raise ConfigurationError(
                     f"AI model {named.name!r} {unpriced}, and this organization has a usage limit: "
@@ -324,6 +326,9 @@ async def _attempts[R](
         if final.error is not None:
             raise final.error from None  # a driver error's text and cause never travel with Bast's own error
         return cast("R", final.result)
+    if not checked:  # R38: a starved or slow store, as when its own wait ends the check
+        logger.warning("AI model %s: the usage limit check ran past the deadline; the call is refused", named.name)
+        raise AiUnavailable(retry_after=OUTAGE_RETRY_AFTER)
     logger.warning(
         "AI model %s (provider %s) is unavailable: out of retries or past its deadline (last error: %s, request id %s)",
         named.name, named.provider, type(last).__name__ if last else None, last.request_id if last else None,

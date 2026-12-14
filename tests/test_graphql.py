@@ -545,6 +545,118 @@ async def test_failed_batch_fails_each_row_and_logs_once(
     assert [r.getMessage() for r in caplog.records] == ["Unhandled error in relation customer"]
 
 
+class _Locked(Exception):
+    """A driver error saying the database is locked (SQLite's busy timeout)."""
+
+
+class _Canceled(Exception):
+    """A driver error for a statement PostgreSQL stopped at its bound (SQLSTATE 57014, query_canceled)."""
+
+    pgcode = "57014"
+
+
+@pytest.mark.parametrize(
+    "driver_error",
+    [_Locked("database is locked"), _Canceled("canceling statement due to statement timeout")],
+    ids=["lock-wait", "statement-stopped"],
+)
+async def test_a_relation_load_the_database_refused_as_busy_is_busy_per_row(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, driver_error: Exception
+) -> None:
+    """The session provider tells a lock wait or a stopped statement from other errors (`translate_error`, as for an
+    action): the door answers each row `busy`, retryable, and logs the refusal's names, never its bound values."""
+    org, auth = await make_member("owner@shop.io")
+    for name in ("Ada", "Bob"):
+        await make_order(org, name=name)
+    from sqlalchemy.exc import OperationalError
+
+    from bast.models import persistence
+
+    async def refused(records: Any, name: str) -> Any:
+        statement = "SELECT * FROM customers WHERE id IN (?)"
+        raise OperationalError(statement, ("secret-person@example.com",), driver_error)
+
+    monkeypatch.setattr(persistence, "load_related", refused)
+    with caplog.at_level(logging.WARNING, logger="bast.graphql"):
+        body = await gql(client, "{ orders { items { id customer { name } } } }", auth)
+    assert [item["customer"] for item in body["data"]["orders"]["items"]] == [None, None]
+    assert codes(body) == ["busy", "busy"]
+    assert [error["extensions"]["retryAfter"] for error in body["errors"]] == [1, 1]
+    [record] = caplog.records
+    assert record.levelno == logging.WARNING and "relation customer" in record.getMessage()
+    assert "OperationalError" in record.getMessage()
+    assert record.exc_info is None
+    assert "secret-person" not in f"{body} {caplog.text}"
+
+
+async def test_a_session_provider_that_fails_to_translate_logs_no_bound_value(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A provider whose `translate_error` raises leaves the load `internal_error`, and its failure is logged without
+    a traceback, which would chain the database error and its bound values."""
+    org, auth = await make_member("owner@shop.io")
+    await make_order(org, name="Ada")
+    from sqlalchemy.exc import OperationalError
+
+    from bast.hooks import get_hooks
+    from bast.models import persistence
+
+    async def fails(records: Any, name: str) -> Any:
+        raise OperationalError("SELECT 1", ("secret-person@example.com",), Exception("connection lost"))
+
+    def broken(exc: BaseException) -> None:
+        raise RuntimeError("provider fell over")
+
+    monkeypatch.setattr(persistence, "load_related", fails)
+    monkeypatch.setattr(get_hooks().session, "translate_error", broken)
+    with caplog.at_level(logging.ERROR, logger="bast.graphql"):
+        body = await gql(client, "{ orders { items { customer { name } } } }", auth)
+    assert codes(body) == ["internal_error"]
+    assert "The session provider could not translate an error in a relation load (RuntimeError)" in caplog.text
+    translating = [r for r in caplog.records if "could not translate" in r.getMessage()]
+    assert [r.exc_info for r in translating] == [None]
+    assert all("secret-person" not in r.getMessage() for r in translating)
+    assert "secret-person" not in str(body)
+
+
+async def test_a_relation_load_error_without_a_session_provider_stays_internal(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With no session provider to ask, no error is taken for `busy`: the load is `internal_error`."""
+    org, auth = await make_member("owner@shop.io")
+    await make_order(org, name="Ada")
+    from bast.hooks import get_hooks
+    from bast.models import persistence
+
+    async def fails(records: Any, name: str) -> Any:
+        raise RuntimeError("database fell over")
+
+    monkeypatch.setattr(persistence, "load_related", fails)
+    monkeypatch.setattr(get_hooks(), "session", None)
+    body = await gql(client, "{ orders { items { customer { name } } } }", auth)
+    assert codes(body) == ["internal_error"]
+
+
+async def test_a_relation_load_error_translated_as_anything_but_busy_stays_internal(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only `Busy` is taken from the session provider: a constraint violation (`InvalidInput` for an action) on a
+    read-only relation load is the server's fault, `internal_error`."""
+    org, auth = await make_member("owner@shop.io")
+    await make_order(org, name="Ada")
+    from sqlalchemy.exc import IntegrityError
+
+    from bast.models import persistence
+
+    async def conflicting(records: Any, name: str) -> Any:
+        raise IntegrityError("SELECT 1", ("secret-person@example.com",), Exception("UNIQUE constraint failed: x.y"))
+
+    monkeypatch.setattr(persistence, "load_related", conflicting)
+    body = await gql(client, "{ orders { items { customer { name } } } }", auth)
+    assert codes(body) == ["internal_error"]
+    assert "secret-person" not in str(body)
+
+
 async def test_failing_list_policy_logs_once_per_batch(
     client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:

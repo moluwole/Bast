@@ -66,12 +66,7 @@ DOOR_SIDE = (
 
 # (kernel module, module, name): the only name that kernel module may take from that module at module
 # level though it is not kernel, and why. Each is a candidate to move into the kernel.
-LOADING_EXCEPTIONS = {
-    ("bast.uploads.resolve", "bast.uploads.multipart", "media_type"): (
-        "a one-line content-type helper that lives with the multipart parser; importing it loads the "
-        "parser and bast.body_limit (Starlette), which are installed with every app"
-    ),
-}
+LOADING_EXCEPTIONS: dict[tuple[str, str, str], str] = {}
 
 
 def _internal(edge: ImportEdge) -> bool:

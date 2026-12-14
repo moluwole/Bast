@@ -3,11 +3,14 @@
 
 import asyncio
 import json
+import logging
 import os
 import socket
 import subprocess
 import sys
 import time
+import warnings
+from collections import Counter
 from pathlib import Path
 from typing import Any, cast
 
@@ -419,11 +422,80 @@ async def test_slow_consumers_are_closed_1013_at_the_default_send_queue() -> Non
     assert run["publishes_until_all_closed"] is not None
     assert run["healthy"]["unexpected_closes"] == 0
     assert run["healthy"]["subscribers"] == 3
+    # Every event reached all 3, or the server reported it gave up on that push (a starved runner): never part.
+    assert run["healthy"]["partly_missed_events"] == 0
+    assert run["healthy"]["missed_events"] <= run["healthy"]["server_missed_pushes"]
     assert run["published"] == run["publishes_until_all_closed"]
     assert run["server_cpu_us_per_event"] is not None and run["server_cpu_us_per_event"] > 0
     assert run["after"]["connections"] == 0
     assert run["per_round"][-1]["published"] == run["published"]
     assert run["failures"] == []
+    if run["healthy"]["starved"]:  # passed, but say so: a runner starved often enough shows in the warnings summary
+        warnings.warn(f"starved: the server missed {run['healthy']['server_missed_pushes']} pushes", stacklevel=1)
+
+
+def test_a_shortfall_is_explained_only_by_whole_misses_the_server_reported() -> None:
+    receipts = Counter({0: 3, 1: 3, 3: 3})  # event 2 reached nobody
+    assert subscriptions.shortfall(receipts, range(4), 3, 1) == {
+        "missed_events": 1, "partly_missed_events": 0, "server_missed_pushes": 1, "explained": True
+    }
+    assert not subscriptions.shortfall(receipts, range(4), 3, 0)["explained"]  # a miss the server did not report
+    partly = subscriptions.shortfall(Counter({0: 3, 1: 2}), range(2), 3, 5)  # event 1 reached 2 of 3: a lost frame
+    assert partly["partly_missed_events"] == 1 and not partly["explained"]
+    assert subscriptions.shortfall(Counter({0: 3}), range(1), 3, 0)["explained"]
+
+
+async def test_the_bench_app_counts_the_pushes_the_server_reports_missed(
+    caplog: pytest.LogCaptureFixture, request: pytest.FixtureRequest
+) -> None:
+    from types import SimpleNamespace
+
+    from bast.realtime import runtime
+    from bench.ladder import subscriptions_app
+
+    logger = logging.getLogger("bast.realtime")
+    filters, level = list(logger.filters), logger.level
+
+    def restore() -> None:  # leave the logger as found
+        for each in [f for f in logger.filters if f not in filters]:
+            logger.removeFilter(each)
+        logger.setLevel(level)
+
+    request.addfinalizer(restore)
+    subscriptions_app._count_missed_pushes()  # pyright: ignore[reportPrivateUsage]
+    subscriptions_app._count_missed_pushes()  # pyright: ignore[reportPrivateUsage]  # once only: not counted twice
+    assert len(logger.filters) == len(filters) + 1
+    before = subscriptions_app._missed[0]  # pyright: ignore[reportPrivateUsage]
+    sent: list[Any] = []
+
+    async def read(actor: Any, organization: int | None) -> Any:
+        if actor == "late":
+            raise RuntimeError("the re-read failed")
+        return {"id": 1}
+
+    def send(members: list[Any], actor: Any, organization: int | None, value: Any) -> None:
+        sent.append(members)
+
+    receivers: list[Any] = [SimpleNamespace(caller=SimpleNamespace(actor=actor)) for actor in ("late", "late", "fine")]
+    await runtime._per_group(receivers, None, read, send, "Tick", "here")  # pyright: ignore[reportPrivateUsage]
+    assert subscriptions_app._missed[0] - before == 1  # pyright: ignore[reportPrivateUsage]  # one group of two missed it
+    assert len(sent) == 1
+    assert "delivered to 1 of 2 receiver groups" in caplog.text  # counted, and still logged
+
+
+def test_the_healthy_verdict_fails_a_loss_the_server_did_not_report() -> None:
+    explained = subscriptions.shortfall(Counter({0: 3}), range(2), 3, 1)  # event 1 missed by all, 1 reported
+    assert subscriptions.healthy_verdict(0, True, explained) == ([], True)  # starved, not failed
+    assert subscriptions.healthy_verdict(0, False, explained) == ([], False)
+    unreported = subscriptions.shortfall(Counter({0: 3}), range(2), 3, 0)
+    failures, starved = subscriptions.healthy_verdict(0, True, unreported)
+    assert failures == ["healthy subscribers: 0 closed, incomplete: True, 1 events missed by all and 0 by some, "
+                        "against 0 pushes the server reported missed"]
+    assert not starved
+    partly = subscriptions.shortfall(Counter({0: 3, 1: 2}), range(2), 3, 1)
+    assert subscriptions.healthy_verdict(0, True, partly)[0]  # a lost frame fails whatever the server reported
+    closed = subscriptions.healthy_verdict(1, False, explained)
+    assert closed[0] and closed[0][0].startswith("healthy subscribers: 1 closed") and not closed[1]
 
 
 async def test_the_slow_control_arm_has_no_slow_socket() -> None:

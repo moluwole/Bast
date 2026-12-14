@@ -376,6 +376,8 @@ class _Fanout:
         self.warm: list[asyncio.Event] = [asyncio.Event() for _ in sockets]
         self.round: set[int] = set()
         self.received = 0
+        self.receipts = Counter[int]()
+        """How many sockets received each event number while its round was being counted."""
         self.done = asyncio.Event()
         self.next_n = 0
         self.receivers: list[asyncio.Task[None]] = []
@@ -435,6 +437,7 @@ class _Fanout:
                 now = time.perf_counter()
                 self.last[n] = max(self.last.get(n, 0.0), now)
                 self.received += 1
+                self.receipts[n] += 1
                 self._check()
 
     def listen(self) -> None:
@@ -506,6 +509,36 @@ class _Fanout:
         if not complete:
             result["incomplete"] = True
         return result
+
+
+def shortfall(receipts: Counter[int], numbers: Iterable[int], receivers: int, missed_pushes: int) -> dict[str, Any]:
+    """Which of the events `numbers` did not reach all `receivers` sockets of one receiver group, given how many
+    sockets received each (`receipts`), and whether the server's own missed pushes explain that. The server
+    pushes an event to a group's sockets together, after one re-read for the group; a re-read that fails or
+    outlasts its bound makes the group miss the push (logged, and counted by the bench app as `missed_pushes`).
+    So an event missed by every socket is a push the server gave up on, and one missed by some but not all is a
+    lost frame. `explained`: no partial event, and no more whole misses than the server reported. The match is
+    by count, not by event: the server's warning does not say which event it missed."""
+    whole = partial = 0
+    for n in numbers:
+        got = receipts.get(n, 0)
+        if got == 0:
+            whole += 1
+        elif got < receivers:
+            partial += 1
+    return {"missed_events": whole, "partly_missed_events": partial, "server_missed_pushes": missed_pushes,
+            "explained": partial == 0 and whole <= missed_pushes}
+
+
+def healthy_verdict(closed: int, incomplete: bool, short: dict[str, Any]) -> tuple[list[str], bool]:
+    """The failure (if any) of the healthy side of a slow-consumer arm, and whether it was `starved`: incomplete,
+    but only by pushes the server reported missed (`shortfall`). A closed healthy socket fails it, and so does an
+    incomplete round the server's misses do not explain."""
+    if closed or (incomplete and not short["explained"]):
+        return [f"healthy subscribers: {closed} closed, incomplete: {incomplete}, {short['missed_events']} events "
+                f"missed by all and {short['partly_missed_events']} by some, against {short['server_missed_pushes']} "
+                "pushes the server reported missed"], False
+    return [], incomplete
 
 
 def combine(rounds: list[dict[str, Any]], delays: list[float]) -> dict[str, Any]:
@@ -1548,7 +1581,10 @@ async def measure_slow(
     must run with an idle timeout longer than the run (`_server` sets an hour): a socket that never reads never
     answers the server's idle ping either, and would otherwise be closed 4408 first. After the run the server
     must hold nothing more than before it (`after`). With `stop_when_closed` the arm ends once every close is
-    decided (or at `publishes`), as a smoke test wants."""
+    decided (or at `publishes`), as a smoke test wants. The healthy subscribers must receive every event, except
+    those the server reported it gave up on (`shortfall`): on a starved machine a receiver group's re-read can
+    outlast its bound, and that push is missed by design. A run with such misses and nothing else is `starved`,
+    not a failure; an event missed by some sockets only, or more misses than the server reported, still is one."""
     import httpx
     from websockets.exceptions import ConnectionClosed
 
@@ -1614,13 +1650,18 @@ async def measure_slow(
     assert fanout is not None  # set before anything that could fail without raising out of here
     decided = _closes(after, before)
     healthy = combine(rounds, [fanout.last[n] - fanout.sent[n] for n in fanout.last])
+    # Every socket here is anonymous: one receiver group, so one missed push is one event missed by all. The misses
+    # count from `before` (after warm-up): a warm-up push missed and logged after it widens the allowance by one,
+    # which excuses a real loss only if that loss is whole (every socket, in the same run); partial loss never is.
+    short = shortfall(fanout.receipts, range(fanout.next_n), subscribers,
+                      after.get("missed_pushes", 0) - before.get("missed_pushes", 0))
     failures: list[str] = leftovers(left, FEW_FD_SLACK)
     if decided.get("1013", 0) != slow or set(decided) - {"1013"}:
         failures.append(f"the server's close decisions were {decided}, expected {slow} x 1013")
     if set(codes) - {"1013", "none"}:
         failures.append(f"the slow sockets read close codes {dict(codes)}")
-    if _closed[0] or healthy.get("incomplete"):
-        failures.append(f"healthy subscribers: {_closed[0]} closed, incomplete: {bool(healthy.get('incomplete'))}")
+    healthy_failures, starved = healthy_verdict(_closed[0], bool(healthy.get("incomplete")), short)
+    failures += healthy_failures
     server = footprint["server"]
     return {
         "send_queue": after["send_queue"], "idle_timeout": after["idle_timeout"],
@@ -1628,7 +1669,8 @@ async def measure_slow(
         "server_close_decisions": decided, "slow_closed_1013": decided.get("1013", 0),
         "slow_close_codes": dict(codes),
         "healthy": {**healthy, "open_seconds": round(opened, 3), "unexpected_closes": _closed[0],
-                    "busy_retries": fanout.retries},
+                    "busy_retries": fanout.retries, **{k: v for k, v in short.items() if k != "explained"},
+                    "starved": starved},
         "server_cpu_us_per_event": (round(server["cpu_seconds"] / healthy["delivered"] * 1e6, 1)
                                     if server is not None and healthy["delivered"] else None),
         "per_round": per_round, "after": left, "failures": failures, "server": server,

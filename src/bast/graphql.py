@@ -166,7 +166,7 @@ from bast.doors import (
     served,
 )
 from bast.errors import BastError, Busy, ConfigurationError, InvalidInput, TooLarge
-from bast.hooks import Caller
+from bast.hooks import Caller, get_hooks
 from bast.json_depth import too_deep, too_deep_message
 from bast.serialization import to_jsonable
 from bast.settings import Settings
@@ -174,13 +174,12 @@ from bast.subscriptions import subscription
 from bast.uploads.multipart import (
     INCOMPLETE_BODY,
     NOT_MULTIPART,
-    media_type,
     not_sent,
     not_upload_field,
     part_content_type,
     part_filename,
 )
-from bast.uploads.upload import SpooledPart
+from bast.uploads.upload import SpooledPart, media_type
 
 if TYPE_CHECKING:
     from pydantic import BaseModel
@@ -678,14 +677,22 @@ def _as_graphql_error(exc: Exception, where: str) -> GraphQLError:
     return _internal_error()
 
 
-def _stopped_at_bound(exc: Exception) -> bool:
-    """Whether `exc` is a statement the database stopped at its context's bound (`open_context(statement_timeout=
-    ...)`)."""
-    from sqlalchemy.exc import DBAPIError  # a relation load ran: the database feature is loaded
-
-    from bast.database.session import is_statement_timeout
-
-    return isinstance(exc, DBAPIError) and is_statement_timeout(exc.orig)
+def _database_busy(exc: Exception) -> Busy | None:
+    """The retryable `Busy` that `exc` stands for, if the session provider says it is one (`translate_error`, as the
+    pipeline asks it of an action's error): a statement the database stopped at its context's bound
+    (`open_context(statement_timeout=...)`) or a lock wait that timed out. Else None: any other translation (an
+    `InvalidInput` for a constraint violation, which a read-only load cannot cause) stays `internal_error`, and so
+    does `exc` if the provider fails to translate it. The door never inspects a database exception itself."""
+    provider = get_hooks().session
+    try:
+        translated = None if provider is None else provider.translate_error(exc)
+    except Exception as failure:
+        # No traceback: it would chain `exc`, whose text holds the statement's bound values.
+        logger.error(
+            "The session provider could not translate an error in a relation load (%s)", type(failure).__name__
+        )
+        return None
+    return translated if isinstance(translated, Busy) else None
 
 
 def _copy_error(error: GraphQLError) -> GraphQLError:
@@ -1589,12 +1596,14 @@ class _Builder:
                             results.append(_copy_error(converted[id(refusal)]))
                         return results
             except Exception as exc:
-                if request.statement_timeout is not None and _stopped_at_bound(exc):
-                    # The database stopped it (a subscription's shared load, past its event bound): retryable.
+                busy = _database_busy(exc)
+                if busy is not None:
+                    # The database stopped it (a subscription's shared load, past its event bound) or a lock
+                    # wait timed out: retryable. `busy.database` names the refusal, never a value.
                     logger.warning(
-                        "A relation load in %s was stopped after %ss by the database", where, request.statement_timeout
+                        "A relation load in %s was refused by the database as busy (%s)", where, busy.database
                     )
-                    exc = Busy()
+                    exc = busy
                 error = _as_graphql_error(exc, where)  # logged once for the whole batch
                 return [_copy_error(error) for _ in rows]
 

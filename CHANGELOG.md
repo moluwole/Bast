@@ -75,6 +75,15 @@ Install it pinned, `pip install "Bast[sqlite,auth]==2.0.0a1"`. A plain `pip inst
   The last 1.x source is at the [`v1-final`](https://github.com/moluwole/Bast/tree/v1-final) tag.
 - Python 3.12 or newer is required.
 
+### Fixed
+
+- A GraphQL document of more than one operation sent without `operationName` is refused, as GraphQL over HTTP
+  asks: `POST /graphql` answers 400 `bad_request` ("This document has more than one operation: `operationName` must
+  name the one to run"), and a WebSocket
+  `subscribe` is answered `error` (`bad_request`), before an operation is picked, so nothing is validated, no
+  policy is checked and no action runs. It ran the first operation of the document instead. A document of one
+  operation still needs no `operationName`.
+
 ### Security
 
 - A GraphQL document's shape is bounded before it is validated, on `POST /graphql` and on a WebSocket

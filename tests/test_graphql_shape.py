@@ -220,8 +220,8 @@ async def http(fresh_process: None) -> AsyncIterator[httpx.AsyncClient]:
         yield client
 
 
-async def post(client: httpx.AsyncClient, query: str) -> dict[str, Any]:
-    response = await client.post("/graphql", json={"query": query})
+async def post(client: httpx.AsyncClient, query: str, operation_name: str | None = None) -> dict[str, Any]:
+    response = await client.post("/graphql", json={"query": query, "operationName": operation_name})
     assert response.status_code == 200, response.text
     body: dict[str, Any] = response.json()
     return body
@@ -343,7 +343,7 @@ async def test_documents_at_the_bounds_are_validated_quickly(http: httpx.AsyncCl
     # Up to 100 errors, each located in the document: newlines are not tokens, and unused fragments are cheap ones.
     padded = "{ " + "\n" * 60000 + " ".join(f"n{i}" for i in range(110)) + " }"
     unused = "\n" * 50000 + " ".join(f"fragment F{i} on Query {{ a }}" for i in range(118)) + " { __typename }"
-    # errors at two nodes each (a name defined twice), located by `get_locations`
+    # errors at two nodes each (a name defined twice), located by `get_locations`; named, or it is refused unvalidated
     operations = "\n" * 50000 + " ".join("query Q { __typename }" for _ in range(119))  # 595 selections
     directives = "{ __typename" + "\n" * 60000 + " @skip(if: false)" * 140 + " }"  # 983 tokens
     expected = ("root fields", "Int cannot", "Cannot query field", "error limit reached", "only one", "can only be used")
@@ -351,7 +351,7 @@ async def test_documents_at_the_bounds_are_validated_quickly(http: httpx.AsyncCl
         assert shape_error(parse(query, max_tokens=1000), max_selections=600, max_overlaps=1000) is None
         validations.seconds.clear()
         for _ in range(BEST_OF):  # a busy machine slows a run, not the cost
-            body = await post(http, query)
+            body = await post(http, query, "Q" if query is operations else None)
             assert all(any(text in e["message"] for text in expected) for e in body.get("errors", []))
         assert len(validations.seconds) == BEST_OF
         assert min(validations.seconds) < 0.05, validations.seconds

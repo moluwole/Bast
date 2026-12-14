@@ -38,6 +38,15 @@ describes. Each limit is explained with the [GraphQL door's limits](docs/archite
 **With `DEBUG` off, a GraphQL error for an unknown name no longer ends in "Did you mean ...?".** A test that
 matches the whole message needs the suggestion dropped, or `DEBUG` on.
 
+### A document of several operations must name the one to run
+
+**Likelihood of impact: low.**
+
+A GraphQL document defining more than one operation, sent without `operationName`, is now answered 400
+`bad_request` on `POST /graphql` (`error`, `bad_request`, for a WebSocket `subscribe`) instead of running its
+first operation. **If a client of yours keeps several operations in one document,** send `operationName` with
+each request. A document of one operation is unchanged.
+
 ### Database and SMTP errors are no longer chained to the error raised in their place
 
 **Likelihood of impact: low.**

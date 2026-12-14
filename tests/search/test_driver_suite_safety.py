@@ -162,11 +162,12 @@ async def test_the_suite_fails_a_driver_that_reads_other_organizations(
 ) -> None:
     """Shadow M2: a driver whose `query` and `facets` read another organization's entries (or the global
     partition's) fails the suite, though every hit is re-loaded through the scoped query and so looks right."""
-    from bast.search.drivers import register_driver
+    import bast.search.drivers as drivers
 
     monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
     monkeypatch.delenv("TEST_DATABASE_URL", raising=False)
     monkeypatch.delenv("BAST_TEST_DATABASE_URL", raising=False)
-    register_driver("orgblind", lambda language: OrgBlind())
+    # Registered as `register_driver` would, and taken out again afterwards: other tests list the backends.
+    monkeypatch.setitem(drivers._registered, "orgblind", lambda language: OrgBlind())  # pyright: ignore[reportPrivateUsage]
     assert await suite_failures(OrgBlindSuite(), tmp_path / "orgblind")
     assert await suite_failures(MemorySuite(), tmp_path / "memory") == []

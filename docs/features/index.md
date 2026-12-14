@@ -222,6 +222,13 @@ series. It is an action, so the policy, organization scoping and rate limits app
 serve it. `Query.aggregate()` gives grouped counts, sums and day, month and year buckets, and a report can
 keep its answer for a short time. [Read the full page](reports.md).
 
+## `search`
+
+Full-text search of the models that declare what to search (`Meta.search`), on the app's own database: weighted
+fields, all words must match, quoted phrases, filters, facet counts and snippets, one hit per record. A search is
+scoped as `list` is, organization first and then the policy scopes, and the index is written in the same
+transaction as the record. `search()` searches several models at once. [Read the full page](search.md).
+
 ## The `panther` command
 
 `panther` creates projects, writes code stubs, runs migrations, serves the app, and runs workers

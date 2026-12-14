@@ -297,6 +297,9 @@ or ends, the batch the job just handled is **committed as a chunk**, in this ord
    stays whatever the status already had, such as a total you reported with `ctx.progress` before the
    loop, or `null`.
 
+With the [`search`](search.md) feature on a backend that keeps its own index (`memory`), each chunk's search
+changes reach that index as the chunk commits; a chunk that rolls back sends none.
+
 An error in the loop body rolls back only the chunk not yet committed, and the job is retried as
 usual. The retry **resumes**: the loop skips the rows already committed, so the job must give the
 **same rows in the same order** on every attempt. A list (any sequence) resumes at once, by index,

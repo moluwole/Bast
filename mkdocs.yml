@@ -119,6 +119,7 @@ nav:
       - Notifications: reference/notifications.md
       - Storage: reference/storage.md
       - Reports: reference/reports.md
+      - Search: reference/search.md
       - MCP: reference/mcp.md
       - Views: reference/views.md
       - Testing: reference/testing.md

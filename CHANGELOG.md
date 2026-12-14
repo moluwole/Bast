@@ -12,6 +12,19 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ## [Unreleased]
 
+### Added
+
+- **Search** (the `search` feature): full-text search of the models that declare what to search in
+  `Meta.search` (weighted text fields, filters, facets), on PostgreSQL, MySQL, MariaDB, SQL Server and SQLite, each
+  with its own full-text index, or on the `memory` backend. `Model.search()` returns one hit per record, every word
+  and phrase matching, with a snippet and match offsets, facet counts (at most 50 values each) and a cursor (at most
+  1,000 hits deep, no total). `bast.search.search()` searches several models and merges them by reciprocal rank
+  fusion. Every search is scoped as `list` is, organization first and then the policy scopes; the index is written
+  in the record's own transaction. `panther search:migration` writes the search tables' migration, and
+  `panther search:reindex` rebuilds the entries after a declaration change or raw SQL writes. Backends are
+  pluggable (`bast.search.drivers`) and proved by `bast.testing.search.DriverSuite`. See
+  [Search](https://bast.readthedocs.io/en/latest/features/search/).
+
 ### Changed
 
 - A GraphQL relation load the database refuses as busy (a lock wait that timed out, or a statement stopped at

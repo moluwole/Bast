@@ -1,10 +1,34 @@
 # Search
 
-The `search` feature finds records by the words in them, on the app's own database. It is off until you list it in
-`features` in `config/app.py`, and it needs `database`.
+The `search` feature gives you **full-text search** of your models, on the app's own database. A model says
+which of its fields are searched, how much each one weighs, and which fields a search may filter and count by.
+`Model.search()` then finds its records by the words in them, ranked, with a snippet around the words that
+matched. `search()` does the same across several models at once.
 
-This page covers turning it on and its settings; the declarations and queries are added with the feature's later
-parts.
+A search is scoped as `list` is: organization first, then the caller's policy scopes. It never shows a record the
+caller could not list. The index is kept in step with your writes in the same transaction, so a record is
+searchable as soon as it commits, and a rollback takes its entry away with it.
+
+## Turning it on
+
+```python
+# config/app.py
+features = ["database", "search"]
+```
+
+Needs: `database`. No install extra. Then write the migration that creates the search tables, and run it:
+
+```sh
+panther search:migration
+panther migration:run
+```
+
+The search tables are not models, and autogenerate cannot write their full-text indexes, so
+[`panther search:migration`](../cli/commands.md#searchmigration) writes their migration for you. Until it has run,
+an app on the `database` backend refuses to start: `The search tables are missing: run 'panther search:migration'
+then 'panther migration:run'`.
+
+With `search` off, nothing of it is imported: no listener, no table, no query.
 
 ## Settings
 
@@ -14,13 +38,244 @@ parts.
 - `config/search.py` may set `backend` and `language`. `language` is `english` by default; the others are `simple`,
   `danish`, `dutch`, `finnish`, `french`, `german`, `hungarian`, `italian`, `norwegian`, `portuguese`, `romanian`,
   `russian`, `spanish`, `swedish` and `turkish`. Any other name stops startup with an error that lists them.
+  [Each database](#per-database) does something different with it.
+
+```python
+# config/search.py
+backend = "database"
+language = "english"
+```
+
+## Declaring what is searched
+
+Add `search` to the model's `Meta`:
+
+```python
+# models.py
+from typing import Literal
+
+from bast import Model, field
+
+
+class Customer(Model):
+    name: str = field(max_length=200)
+
+
+class Contract(Model):
+    title: str = field(max_length=200)
+    body: str
+    status: Literal["draft", "signed"] = "draft"
+    customer: Customer
+
+    class Meta:
+        search = {
+            "text": {"title": 3, "body": 1},       # the fields searched, with their weights
+            "filters": ["status", "customer"],     # exact filters, as list's
+            "facets": ["status", "customer"],      # counted per value
+        }
+```
+
+- `text` names the fields searched: a dict of field to weight, or a list when they all weigh the same
+  (`"text": ["title", "body"]`). Each must be a `str` field (`str | None` too). Weights are positive whole numbers,
+  at most 4 different ones; a match in a field that weighs more ranks higher.
+- `filters` are fields a search may narrow by, exactly as `list` filters by them. A belongs-to relation is named by
+  the relation (`customer`) or its column (`customer_id`).
+- `facets` are fields a search may count its matches by. A facet is a `Literal`, `bool` or `int` field, or a
+  belongs-to relation: fields with few values to group by.
+
+The declaration is checked when the class is defined. A mistake is a `ConfigurationError` that names it:
+
+- A **hidden** field can never be searched, filtered or counted: `'password_hash' is a hidden field, and a hidden
+  field can never be searched`.
+- A field that is not a `str` cannot be in `text`: `'status' is not a text (str) field`.
+- A filter or facet may not be called `q`, `first`, `after` or `facets`, the parameters of `Model.search`:
+  `'first' shadows a parameter of Model.search (after, facets, first, q); it cannot be a search filter or facet`.
+- `Model.search` itself reserves the name `search`: no model can have a field called `search`
+  (`Note.search: 'search' is reserved by Bast`).
+
+A model's entries are built when its records are written. After you change a model's `Meta.search`, run
+`panther search:reindex`: records saved before keep the entries of the old declaration until you do. The app warns
+at startup, naming the command, about a model whose declaration changed and about one never reindexed.
+
+## Searching a model
+
+`Model.search` runs in the current context, like any query, so call it in an action's `handle`, a job, or
+`bast.context(...)`:
+
+<!-- skip: next "needs a built app with the search feature on" -->
+```python
+page = await Contract.search("late fee", status="signed", facets=True)
+
+for hit in page.hits:
+    print(hit.record.title, hit.snippet, hit.matches)
+
+page.facets        # {"status": {"signed": 12, "draft": 3}, "customer": {"1": 9, "4": 6}}
+page.next_cursor   # pass it as after= for the next page; None on the last
+```
+
+Its parameters:
+
+| Parameter | Meaning |
+|---|---|
+| `q` | The search text: 1 to 200 characters (after stripping), at most 32 words and phrases |
+| `first` | How many hits per page: `DEFAULT_PAGE_SIZE` when left out, at most `MAX_PAGE_SIZE` |
+| `after` | The `next_cursor` of the page before |
+| `facets` | `True` for every declared facet, a list of some of them, or `False` (the default) for none |
+| any other name | A declared filter, such as `status="signed"`. `None` is no filter, as with `list` |
+
+A filter or facet that is not declared, a filter value of the wrong type, or a cursor that is not one, is
+`InvalidInput` naming it. With the `search` feature off, or on a model with no `Meta.search`, the call raises
+`ConfigurationError`.
+
+`Model.search` checks no policy itself: the action that calls it has its own. What it can find is the set `list`
+would show the caller (see [Scoping](#scoping)).
+
+### The search text
+
+The caller's text is never a database's search syntax. Bast reads only words (runs of letters and digits) and
+`"quoted phrases"`, and hands them to the database as bound values:
+
+- **Every word and every phrase must match.** `late fee` finds records with both words, anywhere in the searched
+  fields; `"late fee"` finds the two words next to each other, in that order.
+- Everything else is a separator, engine operators included: `late AND -fee*` is the three words `late`, `and` and
+  `fee`. An unclosed quote is ignored, and its text read as plain words.
+- Case never matters, on any database.
+- A text with no word in it (`!!!`, `***`) is `InvalidInput`: `The search text is not usable: Use at least one
+  letter or digit` (details key `q`). So is an empty one, one over 200 characters, or one with over 32 words and
+  phrases.
+
+### What a page holds
+
+`Model.search` returns a `SearchPage`:
+
+- `hits`: the matches, best first. **A hit is one record**: a `SearchHit` with the `record`, its `score`, a
+  `snippet` and the `matches` in it. The score orders the hits of one search; it means nothing compared across
+  searches or databases.
+- `snippet` is about 30 words of the record's searched text, around the place with the most matched words, with `…`
+  where text was cut. Bast cuts it the same way on every database, from the record's own text. It holds no markup:
+  `matches` are the `(start, end)` character offsets of the matched words in it, for you to highlight. `source` is
+  `""` and `passage` is `0`: they name the record's own fields.
+- `facets`: for each facet asked for, how many matched records have each value. The values are text: `"true"` or
+  `"false"` for a bool, the record's id for a belongs-to, under the relation's name (`customer`). Each facet has at
+  most **50 values**, the most frequent first; records with no value are not counted.
+- `next_cursor`: the cursor of the next page, or `None` on the last.
+
+**There is no total.** An exact count would cost a second full-text query on every search, so a page tells you
+only whether there is more. A search goes at most **1,000 hits** deep: past that there is no next page, and a
+cursor further than that is refused.
+
+A cursor belongs to its search. Reused with another text, other filters or other facets, it is `InvalidInput`:
+`Invalid cursor: This cursor belongs to a different search` (details key `after`).
+
+## Searching several models
+
+`search()` searches several models in one call and merges their hits:
+
+<!-- skip: next "needs a built app with the search feature on" -->
+```python
+from bast.search import search
+
+results = await search("late fee", in_=[Contract, Note], limit=10)
+for hit in results.hits:
+    print(hit.model, hit.record, hit.snippet)
+```
+
+Import it from `bast.search`: `bast` does not export it. Each model is searched with `Model.search`, with its own
+scoping and ranking, and the lists are merged by **reciprocal rank fusion**: the hit at rank `r` in its model scores
+`1 / (60 + r)`, so the best hit of each model comes before the second best of any. Ties go to the model listed first
+in `in_`. A `CrossHit` has the `model` (its name), the `record`, the fused `score`, and the `snippet`, `matches`,
+`source` and `passage` of its `SearchHit`.
+
+`limit` is 10 by default and at most `MAX_PAGE_SIZE`. There is no cursor. An empty `in_` or a `limit` out of range
+is `InvalidInput`; a model with no `Meta.search` is `ConfigurationError`.
+
+## Scoping
+
+Every search path is built on the model's scoped query, the one `list` uses: the organization first (with
+`organizations` on), then every policy list scope, then the search's filters. The hits, the records loaded for them
+and the facet counts all come from that same set, so a search never shows, or counts, a record the caller could not
+list. A system actor skips the policy scopes, as it does for `list`; it never skips the organization.
+
+On the `database` backend this is one statement: the scoped query joined to the search entries. A backend other
+than `database` keeps its own index: what it finds is loaded again through the scoped query, and a hit the caller
+may not see is dropped. A page can then come back shorter than `first`, with a cursor for the rest. Such a backend
+counts facets in its own index, which holds every record, so a model that declares both `facets` and a policy scope
+stops startup on it.
+
+## Keeping the index in step
+
+On the `database` backend a record's entry is written in the same transaction as the record: when it is created,
+updated (only when a searched field changed: a change to other fields writes nothing) or deleted. A rollback takes
+the entry away with the record. A record whose searched fields are all empty has no entry, and is never a hit. On
+`memory`, the changes reach the index once the context commits.
+
+Bast sees only the writes it makes. **Raw SQL leaves the index stale**: a row your own SQL inserts, changes or
+deletes is not searched as it now is. So does an ORM bulk `insert`, `update` or `delete` statement on a searchable
+model; Bast logs a warning naming the command. After such writes, and after you change a model's `Meta.search`,
+rebuild the entries:
+
+```sh
+panther search:reindex                     # every searchable model
+panther search:reindex Contract            # one model
+panther search:reindex Contract --organization 3
+```
+
+It runs as the system actor `search:reindex`, 500 records at a time. With the `jobs` feature on Redis it queues the
+`search.reindex` job on the `search` queue (run `panther worker --queue search`); otherwise it runs in the command,
+with progress lines. See [`search:reindex`](../cli/commands.md#searchreindex).
+
+## Per database
+
+Search runs on each supported database's own full-text search. They differ, and Bast does not hide it:
+
+| | PostgreSQL | MySQL, MariaDB | SQL Server | SQLite |
+|---|---|---|---|---|
+| Stemming (`fees` finds `fee`) | yes, in `language` | none | none (`language` picks the word breaker) | English only (`porter`) |
+| Words never indexed | stopwords | stopwords, and words under 3 characters | none | none |
+| A query of only stopwords | no hits | no hits | matches like any word | matches like any word |
+| A change is searchable | at commit | at commit | a moment after commit | at commit |
+
+- **PostgreSQL** indexes the first **20,000 characters** of each weight class (the text of the fields that share a
+  weight). The entry keeps all of the text, but a word past that point of a very long body is not found. This keeps
+  every write under PostgreSQL's 1 MB limit for a search document. `simple` stems nothing and drops no stopwords.
+- **MySQL and MariaDB** stem nothing, and never index InnoDB's stopwords (`the`, `of`, `about`, ...) or words under
+  3 characters (`innodb_ft_min_token_size`). Such a word never stops a match: `the fee` finds what `fee` finds. A
+  query of only such words finds nothing, and never errors. A free-text `str` field (no `max_length`) is a `TEXT`
+  column there, which holds 64 KB; the search entries are `LONGTEXT`, so search keeps whatever the record holds.
+- **SQL Server** needs its **Full-Text Search** component (`mssql-server-fts` on Linux; Azure SQL has it). Without
+  it, startup stops: `SQL Server's Full-Text Search component is not installed`. SQL Server fills its full-text index
+  **in the background**: a change is searchable a moment after it commits, not at once. Its index has no stoplist,
+  so a stopword matches like any other word.
+- **SQLite** uses FTS5, with the `porter` stemmer for English and none for the other languages. It indexes every
+  word, stopwords included.
+
+A query of only stopwords never errors, on any database: it finds nothing on PostgreSQL, MySQL and MariaDB, and the
+records with those words on SQL Server and SQLite.
+
+Changing `language` changes the index: run `panther search:migration` again (or with `--language NAME`). It writes a
+migration that rebuilds only the full-text index in the new language, keeping every entry.
+
+## Testing
+
+On SQL Server a change is searchable a moment after its commit, so a test that writes and then searches waits for
+the index first, with `wait_for_full_text` from `bast.testing.database`. It returns at once on every other database:
+
+<!-- skip: next "needs a built app with the search feature on" -->
+```python
+from bast.testing.database import wait_for_full_text
+
+async with bast.context(actor=bast.system("test"), org=None):
+    await Contract(title="Late fee policy", body="A late fee applies.", customer=acme).save()
+async with bast.context(actor=bast.system("test"), org=None) as ctx:
+    await wait_for_full_text(ctx.session)
+    page = await Contract.search("late fee")
+```
+
+It raises `AssertionError` when the index is still filling after 30 seconds.
 
 ## Backends
 
-A backend other than `database` keeps its own index. What it finds is re-loaded through the model's scoped query
-(organization first, then the policy scopes), so it never shows a record the caller cannot see; on a model with
-policy scopes a page can come back shorter than asked, with a cursor for the rest. Such a backend counts facets in
-its own index, so a model that declares both `facets` and a policy scope stops startup on it.
+A backend other than `database` keeps its own index (see [Scoping](#scoping) for what that changes).
 
 A package adds a backend by naming a driver factory in the `bast.search.drivers` entry-point group (or calling
 `bast.search.drivers.register_driver`), and proves it with the driver test suite:
@@ -32,3 +287,5 @@ from bast.testing.search import DriverSuite
 class TestMyBackend(DriverSuite):
     backend = "mine"
 ```
+
+The API is in the [search reference](../reference/search.md).

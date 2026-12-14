@@ -1,0 +1,16 @@
+# The architecture rules are a reviewed design decision, not a test to adjust: see tests/architecture/__init__.py.
+# This requests the owner's review on every change to them; it blocks a merge once main's branch protection
+# turns on "Require review from Code Owners".
+/tests/architecture/ @moluwole
+# What could switch the rules off: CI, the pytest configuration, and this file.
+/.github/ @moluwole
+/pyproject.toml @moluwole
+/uv.lock @moluwole
+/tests/**/conftest.py @moluwole
+/tests/conftest.py @moluwole
+/src/bast/testing/pytest.py @moluwole
+/conftest.py @moluwole
+/pytest.ini @moluwole
+/setup.cfg @moluwole
+/tox.ini @moluwole
+**/.archignore @moluwole

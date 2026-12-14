@@ -40,7 +40,7 @@ pip install -e ".[dev,postgres]"
 
 ## Running the checks
 
-CI runs these and every one must pass before a pull request can merge: the tests on Python 3.12 and 3.13 (with `-n auto` on SQLite and Postgres, serially on MySQL, MariaDB and SQL Server), pyright on 3.12 (its configured `pythonVersion`).
+CI runs these and every one must pass before a pull request can merge: the tests on Python 3.12 and 3.13 (with `-n auto` on SQLite, Postgres, MySQL and MariaDB, serially on SQL Server), pyright on 3.12 (its configured `pythonVersion`).
 
 ```sh
 uv run pytest -q        # the test suite, on a throwaway SQLite database
@@ -86,7 +86,7 @@ TEST_REDIS_URL=redis://127.0.0.1:6379/0 pytest -q
 docker stop bast-test-redis
 ```
 
-The tests use their own `bast:test:` key prefix and delete every key under it before and after each test. Even so, point `TEST_REDIS_URL` at a throwaway Redis rather than one that holds data you care about. Under `pytest -n`, worker *N* uses Redis db *N + 1* and the Postgres database `<name>_gwN` instead of the ones named in the URLs. Only Postgres gets a database per worker: on MySQL, MariaDB and SQL Server the workers would share one database, so run those serially. The worker databases are created on first use and kept, and with `TEST_REDIS_URL` set you can run at most 15 workers (`-n 15`), because Redis has 16 dbs. CI also turns off Postgres's disk syncs (`fsync`, `synchronous_commit`, `full_page_writes`) for speed. That is safe only for a throwaway database. The `dev` extra already includes the `redis` package. It combines with `TEST_DATABASE_URL`.
+The tests use their own `bast:test:` key prefix and delete every key under it before and after each test. Even so, point `TEST_REDIS_URL` at a throwaway Redis rather than one that holds data you care about. Under `pytest -n`, worker *N* uses Redis db *N + 1* and the database `<name>_gwN` (on Postgres, MySQL and MariaDB) instead of the ones named in the URLs. SQL Server has no database per worker yet: run its tests serially. The worker databases are created on first use and kept, and with `TEST_REDIS_URL` set you can run at most 15 workers (`-n 15`), because Redis has 16 dbs. CI also turns off Postgres's disk syncs (`fsync`, `synchronous_commit`, `full_page_writes`) for speed. That is safe only for a throwaway database. The `dev` extra already includes the `redis` package. It combines with `TEST_DATABASE_URL`.
 
 The S3 storage tests (`tests/storage/test_s3_server.py`, marked `s3`) are skipped unless `TEST_S3_URL` is set. `scripts/test-s3` starts a throwaway SeaweedFS server in Docker and prints the line that sets it:
 

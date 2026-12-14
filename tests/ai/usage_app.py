@@ -124,15 +124,11 @@ async def new_organization(name: str) -> int:
 
 def frozen(monkeypatch: pytest.MonkeyPatch) -> Callable[[str], None]:
     """`freeze("2027-01-31T23:59:59")` makes the usage clock read that UTC time."""
-    import sys
     from datetime import UTC, datetime
-
-    # By the module object: `bast.ai.usage` the attribute is the function `ai.usage()`, not this module.
-    module = sys.modules["bast.ai.usage"]
 
     def freeze(when: str) -> None:
         moment = datetime.fromisoformat(when).replace(tzinfo=UTC)
-        monkeypatch.setattr(module, "_now", lambda: moment)
+        monkeypatch.setattr("bast.ai.usage_store._now", lambda: moment)
 
     return freeze
 

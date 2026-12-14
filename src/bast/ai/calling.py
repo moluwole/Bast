@@ -31,7 +31,7 @@ from bast.ai.driver import (
     TemporaryError,
     Usage,
 )
-from bast.ai.usage import Outcome, UsageRow, UsageStore
+from bast.ai.usage_store import Outcome, UsageRow, UsageStore
 from bast.errors import AiInvalidAnswer, AiRefused, AiUnavailable, ConfigurationError
 
 logger = logging.getLogger(__name__)

@@ -2,7 +2,7 @@
 
 Neither is served on any door (no `Meta.expose`, no tools): `set_ai_limit` is the only way in, and the records
 are read through `ai.usage()`. Both are global (the usage store writes and reads them across organizations
-itself). Money is integer millionths (`bast.ai.usage.to_micros`): Bast's `Decimal` columns keep 2 places.
+itself). Money is integer millionths (`bast.ai.usage_store.to_micros`): Bast's `Decimal` columns keep 2 places.
 """
 
 from typing import Literal

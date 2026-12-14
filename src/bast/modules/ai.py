@@ -14,7 +14,7 @@ from bast.modules import Module
 from bast.settings import Settings
 
 if TYPE_CHECKING:
-    from bast.ai.usage import UsageStore
+    from bast.ai.usage_store import UsageStore
     from bast.app import Bast
 
 
@@ -46,11 +46,11 @@ class AiModule(Module):
 
 
 def _usage_store(features: frozenset[str], settings: Settings) -> "UsageStore":
-    from bast.ai.usage import DatabaseUsage, LogUsage, RedisUsage
+    from bast.ai.usage_store import DatabaseUsage, LogUsage, RedisUsage, single_writer
 
     limit = settings.ai_usage_limit or None  # 0 is no limit
     if "database" in features:
-        return DatabaseUsage(limit=limit)
+        return DatabaseUsage(limit=limit, single_writer=single_writer(settings.database_url))
     if "jobs" in features and settings.queue_driver == "redis" and settings.redis_url is not None:
         return RedisUsage(settings.redis_url.get_secret_value(), limit=limit)
     if limit is not None:

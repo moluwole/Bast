@@ -89,7 +89,7 @@ async def test_limit_zero_means_none(fake: FakeDriver) -> None:
 
 async def test_org_override_beats_default(fake: FakeDriver) -> None:
     from bast.ai.models import AiLimit
-    from bast.ai.usage import to_micros
+    from bast.ai.usage_store import to_micros
 
     _allow_setting_limits()
     roomy, unlimited, tight = [await new_organization(name) for name in ("Roomy", "Unlimited", "Tight")]
@@ -164,7 +164,7 @@ async def test_only_set_ai_limit_is_served(app: Bast) -> None:
 
 async def test_limit_seen_across_processes(fake: FakeDriver) -> None:
     """Two stores with nothing in memory between them, as two workers have: the limit is read from the table."""
-    from bast.ai.usage import DatabaseUsage
+    from bast.ai.usage_store import DatabaseUsage
 
     org = await new_organization("Acme")
     first, second = DatabaseUsage(limit=Decimal("0.00003")), DatabaseUsage(limit=Decimal("0.00003"))
@@ -183,7 +183,7 @@ async def test_limit_seen_across_processes(fake: FakeDriver) -> None:
 
 
 async def test_limit_seen_across_processes_on_redis(redis_url: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    from bast.ai.usage import RedisUsage
+    from bast.ai.usage_store import RedisUsage
     from tests.ai.test_usage import _row  # pyright: ignore[reportPrivateUsage]
 
     frozen(monkeypatch)("2027-01-10T00:00:00")
@@ -204,7 +204,7 @@ async def test_limit_seen_across_processes_on_redis(redis_url: str, monkeypatch:
 @pytest.mark.parametrize("limit", [None])
 async def test_ai_usage_summary(fake: FakeDriver, monkeypatch: pytest.MonkeyPatch) -> None:
     from bast import ai
-    from bast.ai.usage import UsageSummary
+    from bast.ai.usage_store import UsageSummary
 
     _allow_setting_limits()
     frozen(monkeypatch)("2027-05-02T08:00:00")
@@ -229,7 +229,7 @@ def test_limit_without_store_refused(tmp_path: Path, monkeypatch: pytest.MonkeyP
 def test_store_chosen_by_features(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fresh_process: None) -> None:
     from pydantic import SecretStr
 
-    from bast.ai.usage import DatabaseUsage, LogUsage, RedisUsage
+    from bast.ai.usage_store import DatabaseUsage, LogUsage, RedisUsage
 
     build(tmp_path, monkeypatch, features=("ai",), ai_usage_limit=Decimal(0))
     assert isinstance(_runtime().usage, LogUsage)

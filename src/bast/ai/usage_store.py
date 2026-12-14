@@ -17,8 +17,8 @@ from datetime import UTC, datetime, timedelta
 from decimal import ROUND_HALF_EVEN, Decimal
 from typing import Any, Final, Literal, Protocol
 
-from bast._context import Actor, current_context, open_context, system
-from bast.errors import AiLimitReached
+from bast._context import Actor, Context, current_context, open_context, system
+from bast.errors import AiLimitReached, MissingContextError
 
 logger = logging.getLogger(__name__)
 
@@ -138,8 +138,8 @@ def redis_key(organization_id: int | None, month: str, prefix: str = REDIS_PREFI
 
 
 class RedisUsage:
-    """Without `database`, with jobs on Redis: each record logged, the month's total an `INCRBYFLOAT` in Redis
-    (atomic across workers), the limit `AI_USAGE_LIMIT` alone."""
+    """Without `database`, with jobs on Redis: each record logged, the month's total in integer millionths an
+    `INCRBY` in Redis (exact, and atomic across workers), the limit `AI_USAGE_LIMIT` alone."""
 
     def __init__(self, url: str, *, limit: Decimal | None, prefix: str = REDIS_PREFIX) -> None:
         import redis.asyncio as aioredis
@@ -154,8 +154,7 @@ class RedisUsage:
             return
         key = redis_key(row.organization_id, current_month(), self._prefix)
         async with self._redis.pipeline(transaction=True) as pipe:
-            # The exact decimal as Redis reads it, not a float's repr (the stubs type the increment as a float).
-            pipe.execute_command("INCRBYFLOAT", key, str(row.cost))  # pyright: ignore[reportUnknownMemberType]
+            pipe.incrby(key, to_micros(row.cost))
             pipe.expire(key, REDIS_TTL, nx=True)
             await pipe.execute()
 
@@ -165,7 +164,7 @@ class RedisUsage:
 
     async def total(self, organization_id: int | None, month: str) -> Decimal:
         value = await self._redis.get(redis_key(organization_id, month, self._prefix))
-        return Decimal(0) if value is None else Decimal(str(value)).quantize(Decimal(1).scaleb(-MICROS))
+        return Decimal(0) if value is None else from_micros(int(value))
 
     async def limit_for(self, organization_id: int | None) -> Decimal | None:
         return self._limit
@@ -181,24 +180,47 @@ def _reading() -> Any:
     )
 
 
+def single_writer(database_url: str | None) -> bool:
+    """Whether `DATABASE_URL` names SQLite, whose one writer at a time is whoever holds its write lock."""
+    return database_url is not None and database_url.split(":", 1)[0].split("+", 1)[0] == "sqlite"
+
+
+def _writing_context() -> Context | None:
+    """The current context when it has written in its transaction (so it holds its database's write lock)."""
+    try:
+        ctx = current_context()
+    except MissingContextError:
+        return None
+    return ctx if ctx.wrote and ctx.has_session and not ctx.read_only else None
+
+
 class DatabaseUsage:
     """With `database`: one `AiUsage` row per record, written in a context (and transaction) of its own, so a
     rolled-back action's calls still count; the month's total is the sum of its rows; the limit is the
-    organization's `AiLimit`, else `AI_USAGE_LIMIT`."""
+    organization's `AiLimit`, else `AI_USAGE_LIMIT`.
 
-    def __init__(self, *, limit: Decimal | None) -> None:
+    On SQLite (`single_writer`), a record made while the current context has written goes on that context's own
+    session: a second connection could not write until the context's transaction ends. On SQLite, the usage of
+    an action that rolls back (after writing) is rolled back with it."""
+
+    def __init__(self, *, limit: Decimal | None, single_writer: bool = False) -> None:
         self._default = limit
+        self._single_writer = single_writer
 
     async def record(self, row: UsageRow) -> None:
         from bast.ai.models import AiUsage
 
         fields: dict[str, Any] = asdict(row)
         cost = fields.pop("cost")
+        usage = AiUsage(**fields, month=current_month(), cost_micros=None if cost is None else to_micros(cost))
+        if self._single_writer and _writing_context() is not None:
+            await usage.save()  # on the writing context's session, in its transaction
+            return
         async with open_context(
             actor=USAGE_ACTOR, org=row.organization_id, via="internal", label="ai.usage", defer_events=True,
             read_only=False, audit_writes=False,
         ):
-            await AiUsage(**fields, month=current_month(), cost_micros=None if cost is None else to_micros(cost)).save()
+            await usage.save()
 
     async def check(self, organization_id: int | None) -> None:
         async with _reading():

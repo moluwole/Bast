@@ -9,7 +9,7 @@ from typing import Any, Final
 
 from bast._context import Actor, Context
 from bast.actions import Action
-from bast.ai.usage import MICROS, from_micros, to_micros
+from bast.ai.usage_store import MICROS, from_micros, to_micros
 from bast.errors import InvalidInput
 from bast.policies import register_default
 

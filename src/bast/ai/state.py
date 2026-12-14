@@ -5,7 +5,7 @@ from dataclasses import dataclass
 
 from bast.ai.config import AiConfig
 from bast.ai.driver import Driver
-from bast.ai.usage import UsageStore
+from bast.ai.usage_store import UsageStore
 
 
 @dataclass(frozen=True)

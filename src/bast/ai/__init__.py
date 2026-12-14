@@ -2,7 +2,7 @@
 
 from bast.ai.calling import embed, extract, generate
 from bast.ai.state import AiRuntime
-from bast.ai.usage import UsageSummary, summary
+from bast.ai.usage_store import UsageSummary, summary
 from bast.errors import ConfigurationError
 from bast.hooks import get_hooks
 
@@ -19,7 +19,5 @@ def runtime() -> AiRuntime:
 
 async def usage(month: str | None = None) -> UsageSummary:
     """The current organization's AI spending for `month` (`"YYYY-MM"`, UTC; default: this month) and its monthly
-    limit (None: no limit), for an app's own billing page. Bast serves no endpoint for it.
-
-    The name is this function's: `bast.ai.usage` the module (the usage store) is reached by importing from it."""
+    limit (None: no limit), for an app's own billing page. Bast serves no endpoint for it."""
     return await summary(runtime().usage, month)

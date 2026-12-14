@@ -29,7 +29,7 @@ from bast.ai.driver import (
     Usage,
 )
 from bast.ai.drivers.fake import FakeDriver
-from bast.ai.usage import UsageRow
+from bast.ai.usage_store import UsageRow
 from bast.errors import AiInvalidAnswer, AiLimitReached, AiRefused, AiUnavailable, Busy, MissingContextError
 from bast.hooks import get_hooks
 from bast.testing.ai import fake_ai

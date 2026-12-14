@@ -120,10 +120,18 @@ asyncio.run(main())
 |---|---|---|
 | `await ai.generate(prompt, *, model=None, system=None)` | the answer as `str` | needs a `chat` model |
 | `await ai.extract(Type, prompt, *, model=None, system=None)` | a `Type`, a Pydantic model | needs a `chat` model; see below |
-| `await ai.embed(texts, *, model=None)` | one `list[float]` per text, in order | needs an `embeddings` model |
+| `await ai.embed(texts, *, model=None, purpose=None)` | one `list[float]` per text, in order | needs an `embeddings` model |
 
 - `prompt` is a string, or a list of `bast.ai.driver.Message` objects for an exchange your app built itself
-  (Bast stores no conversation).
+  (Bast stores no conversation). An empty prompt, or no messages, raises `ValueError` before anything is
+  sent.
+- `texts` is a list. A bare string raises `TypeError` ("pass a list of texts"), rather than embedding each
+  character. An empty list returns `[]` without calling the provider or writing a usage record. `purpose`
+  (`"query"` or `"document"`) tells a model whose embeddings differ by input type whether the texts are search
+  queries or stored documents; a driver that does not need it ignores it.
+- **An answer cut at the model's `max_output`.** `generate` returns it as it is and logs a warning naming the
+  model (never the text). `extract` raises `AiInvalidAnswer` at once, with no corrective retry, since a
+  second answer would be cut at the same place.
 - `model` is a name from `config/ai.py`. Without it the call uses the default model. A model of the wrong
   kind (`embed` on a chat model, say) is a `ConfigurationError` naming both.
 - **`extract` retries an invalid answer once.** The model's answer is parsed as JSON and validated as
@@ -206,7 +214,7 @@ record.
 | `price` | none | per million tokens: `input` and `output`, and optionally `cache_read` and `cache_write`. Numbers or decimal strings, in your own currency. An embeddings model needs only `input` |
 | `dimensions` | none | the vector size: required for `embeddings`, refused for `chat` |
 | `max_output` | `16000` | the most tokens a chat answer may use |
-| `options` | none | passed to the driver as they are; the driver refuses ones it does not know |
+| `options` | none | passed to the driver as they are; the driver refuses ones it does not know at startup (its `check_model`) |
 | `timeout`, `deadline`, `retries` | the file's values | per model |
 
 `price` is the `Price` of `bast.ai.config`: `input` and `output` are required for a chat model, and the cache
@@ -218,7 +226,8 @@ stops startup.
 
 A model that sets an unknown key, names an undefined provider, gives `dimensions` to a chat model or omits it
 for an embeddings one, or has a negative or non-numeric price stops startup with a message naming the model.
-So does an embeddings model whose provider's driver cannot do embeddings.
+So does an embeddings model whose provider's driver cannot do embeddings, a model option its driver does not
+know, and a `timeout` longer than the model's `deadline` (no attempt could run to it).
 
 ## Drivers
 
@@ -232,8 +241,52 @@ import one. A provider's `driver` is looked up by name:
   name stops startup, listing the names available.
 
 A driver implements the `Driver` protocol of `bast.ai.driver` and raises that module's errors
-(`TemporaryError`, `RateLimitedError`, `RefusedError`, `RequestRejected`), never the provider's own. Run it
-against `bast.testing.ai.DriverSuite` ([below](#testing-a-driver)).
+(`TemporaryError`, `RateLimitedError`, `RefusedError`, `RequestRejected`), never the provider's own and never
+a `BastError` (Bast passes a `BastError` from a driver through unchanged). Run it against
+`bast.testing.ai.DriverSuite` ([below](#testing-a-driver)).
+
+### Writing a driver
+
+A driver is a factory `(provider_name, options) -> Driver` that checks the provider's options and raises
+`ConfigurationError` for one it does not know. Its object has a `name`, its `capabilities` (`tools`,
+`structured_output`, `streaming`, `embeddings`, `cache_tokens`), and these methods: `check_model`,
+`generate`, `stream`, `embed` and `close`. The rules it follows:
+
+- **Never put provider or prompt text in an exception.** A driver error's message is a fixed phrase of
+  your own. Do not copy the provider's error body into it, and do not chain the SDK's exception: raise
+  `... from None`. The SDK's message can echo the request. Bast logs a driver error as the model, its type
+  and its `request_id` only, and the caller gets Bast's own error: `AiUnavailable`, `AiRefused`, or for a
+  `RequestRejected` a plain `BastError` (`internal_error`), each raised `from None`.
+- **Pass the provider's request id** as `request_id=` on every driver error, and its `retry-after` as
+  `retry_after=` (seconds) on a `RateLimitedError` or a `TemporaryError` (an overloaded answer often has one).
+- **Report usage as Bast counts it.** In `Usage`, `input` is the **uncached** input tokens only;
+  `cache_read` and `cache_write` are the tokens read from and written to the provider's prompt cache, counted
+  apart and never part of `input` (convert if your provider includes them); `output` is every output token
+  billed, thinking included. If the driver reports cache tokens, set `capabilities.cache_tokens`: a positive
+  limit then needs the model's `cache_read` and `cache_write` prices. On an error, pass `usage=` when the
+  provider said what the failed attempt used, `usage=Usage()` when the request is known not to have been
+  billed (refused before it was sent), and nothing when you do not know: Bast then records an estimate.
+- **A refusal the provider returns as an answer** (billed, as Anthropic's is) is a `ModelReply` with
+  `stop="refused"`, its `refusal_category` and its usage, not a `RefusedError`. `RefusedError` is for a
+  provider that refuses with an error status. A reply cut at the output cap has `stop="max_output"`. Set
+  `ModelReply.model` to the id of the model that actually answered when the provider says.
+- **Map the SDK's timeouts and connection errors to `TemporaryError`**, and set the SDK's own retries to 0.
+  Bast retries, inside one deadline. A bare `TimeoutError` escaping the driver is treated as a driver bug.
+- **Copy `output_schema` before changing it** (to meet a provider's strict-mode rules, say). Bast gives each
+  attempt its own copy, but the dict inside the request is still not yours to keep.
+- **Use `Message.provider_content` only when you recognise it as your own.** Tag what you store there (with
+  the driver's name, say). A message replayed from another driver, or built by hand, is rebuilt from its
+  `content`. Replayed history is only ever appended to.
+- **Send tools in a stable order, sorted by name**, then the system prompt, then the messages, so the
+  provider's prompt cache can reuse the prefix.
+- **`check_model(model, kind, options)`** is called at startup for each named model on the driver. Raise
+  `ConfigurationError` for an option you do not know, and return the model's own `Capabilities` (when they
+  differ from the driver's, as tools and JSON output do between models on one local server), or `None`.
+- **`stream(request)`** returns a `DriverStream`: an async iterator of `TextDelta` pieces ending in
+  `Finished`, whose `usage` is the tokens seen so far (the input once the stream starts, the whole reply's at
+  the end) and stays readable after `aclose()`.
+- **`embed(model, texts, timeout, *, purpose=None)`** answers one vector per text, in order, and `[]` for no
+  texts.
 
 ## Deadlines and retries
 
@@ -244,24 +297,30 @@ the model sets its own):
 - **`deadline`** (180 s): the whole call: the limit check, the attempts and the waits between them.
 - **`retries`** (2): attempts after the first.
 
-What is retried: a temporary driver error (a dropped connection, a timeout, a 5xx), a rate limit, and an
-attempt that ran past its `timeout`. The wait after attempt *n* (counting from 0) is 1 second times 2 to the
-*n*, with random jitter of 0.5 to 1.5 times, or the provider's own `retry_after` when it gave one. A wait
-never runs past the deadline: when it is as long as the time left, or longer, the call ends at once with
-`AiUnavailable`, its `Retry-After` that wait rounded up to whole seconds, instead of sleeping until the
-deadline.
+What is retried: a temporary driver error (a dropped connection, a provider-side timeout, a 5xx) and a rate
+limit. The wait after attempt *n* (counting from 0) is 1 second times 2 to the *n*, with random jitter of 0.5
+to 1.5 times, or the provider's own `retry_after` when it gave one. A wait never runs past the deadline: when
+it is as long as the time left, or longer, the call ends at once with `AiUnavailable`, its `Retry-After` that
+wait rounded up to whole seconds, instead of sleeping until the deadline. The `Retry-After` comes from the
+last failure only.
+
+**An attempt that runs past its `timeout` is not retried.** It ends the call with `AiUnavailable`. A
+generation that timed out is usually still running, and billing, at the provider, so a retry would pay for it
+again. Give a model that writes long answers a longer `timeout`.
 
 What is not retried: a **refusal** (the model declined), a **rejected request** (the provider said the
-request itself is wrong, which means your app or Bast built it badly: logged at ERROR with the model name and
-the error's type, then raised as it came), and a driver bug. A **driver bug** (an exception that is neither a
+request itself is wrong, which means your app or Bast built it badly: logged at ERROR with the model name,
+the error's type and the provider's request id, then raised as a plain `BastError`, which every door answers
+as `internal_error`), and a driver bug. A **driver bug** (an exception that is neither a
 driver error nor a `BastError`, including a driver's own `TimeoutError` when the attempt's `timeout` did not
 run out) is recorded as `failed`, logged at ERROR with the error's type and its traceback's frames but never
 its message (which could quote the prompt), and raised as a plain `BastError`: every door answers it as
 `internal_error` (500). When retries run out, or the deadline passes, the call raises `AiUnavailable`, with
-`Retry-After` set if the provider said how long to wait.
+`Retry-After` set if the provider said how long to wait, and a warning names the model and the last error's
+type and request id.
 
 If the caller is cancelled (a client disconnects, a job times out), the provider request is cancelled and the
-attempt is recorded as `cancelled`.
+attempt is recorded as `cancelled`, at an estimated cost (below).
 
 The deadline bounds the limit check and the attempts, not the usage write: a reply that arrived in time is
 never turned into `AiUnavailable` because recording it was slow. A limit check that has not answered by the
@@ -277,12 +336,22 @@ once.
 Every attempt that reached a provider writes one **usage record**: counts, never content. A record holds the
 organization, the actor, the action or job name, the door (`via`), what asked (`generate`, `extract` or
 `embed`), the named model, provider and provider model id, input, output, cache-read and cache-write tokens,
-the duration, the outcome (`succeeded`, `failed`, `refused` or `cancelled`) and the cost. It holds no
-prompt, no answer and no key. A call that is retried writes a row per attempt.
+the duration, the outcome (`succeeded`, `failed`, `refused` or `cancelled`), the cost, whether the tokens are
+`estimated`, and a refusal's `refusal_category` (the provider's classification, never its text; also logged
+at INFO with the model). It holds no prompt, no answer and no key. A call that is retried writes a row per
+attempt. When the provider says which model actually answered (a fallback), that id is the row's
+`provider_model`; the cost still uses the named model's price.
 
-**Cost** is tokens times price divided by 1,000,000, rounded to 6 decimal places, and `None` for a model
-without a price. **Cache tokens are priced only when the model sets `cache_read` or `cache_write`**: a model
-with no cache price adds nothing for them.
+**An attempt whose tokens are unknown is estimated, on the high side.** An attempt that timed out, was
+cancelled, or failed without the driver saying what it used may still have been billed. Its row is marked
+`estimated` and counts input as one token per 4 characters of the system prompt, the messages, the tools and
+the schema (rounded up), and output as the model's whole `max_output`. So calls that keep timing out still
+reach the limit.
+
+**Cost** is tokens times price divided by 1,000,000, rounded **up** to 6 decimal places (so a limit errs
+safe, and a tiny call is never free), and `None` for a model without a price. **Cache tokens are priced only
+when the model sets `cache_read` or `cache_write`**: a model with no cache price adds nothing for them, which
+is why a limit needs those prices on a model whose driver reports cache tokens.
 
 **Money is a `Decimal` everywhere in the API, and stored as integer millionths** in the tables (an integer
 sum is exact, where a database's `Decimal` column here keeps two places).
@@ -303,6 +372,10 @@ slightly over its limit.
   unpriced. A limit of `0` or `null` is still accepted. And a call checks it too: a call to an unpriced model
   for an organization whose limit is positive (a row set before the model lost its price, say) raises
   `ConfigurationError`, naming the model, before anything is sent.
+- **A model whose driver reports cache tokens also needs `cache_read` and `cache_write` prices** once a limit
+  applies (its driver's `capabilities.cache_tokens`). Without them its cache reads and writes, often most of a
+  long prompt, would count nothing. The same three checks apply: at startup with `AI_USAGE_LIMIT`, in
+  `set_ai_limit`, and at call time.
 - **`AI_USAGE_LIMIT` is the default for every organization**, not a cap over all of them: each organization
   has its own month and total. Without the `organizations` feature there is one app-wide total.
 - **A limit with no organization.** A call made with no organization (`org=None`) has its own total and its
@@ -411,7 +484,8 @@ want to answer differently.
 
 `AiUnavailable` is a kind of `Busy` and is answered the same way, but it is its own class, so it is not
 logged as a database lock wait. Neither the prompt nor the key reaches an error or a log line: logs name the
-model and the error's type only.
+model, the error's type and the provider's request id only. A driver error never reaches your code or a door:
+it becomes one of these, or a plain `BastError` (`internal_error`), raised with no cause.
 
 ```python
 from bast.ai.driver import RefusedError
@@ -466,9 +540,17 @@ asyncio.run(scripted())
   `RequestRejected`).
 - `fake.requests` lists every `ModelRequest` it received: the model id, system prompt, messages, schema and
   options. Assert on those, not on the model's wording.
-- A call with nothing left scripted raises `AssertionError`, so a test that makes an unexpected call fails.
+- A call with nothing left scripted raises `ConfigurationError("the fake driver has no scripted reply left
+  (request #n): script one with fake.script(...)")`, so a test that makes an unexpected call fails and says
+  which request it was.
 - `fake.embed` needs no script: it returns a stable vector of 8 numbers for any text (`dimensions` is a fake
-  driver option).
+  driver option; under `fake_ai`, each embeddings model's `dimensions`). Its usage is the texts' word count.
+  `fake.embed_requests` lists every embed call (`model`, `texts`, `timeout`, `purpose`).
+- `fake.script_stream(pieces, usage, *, error=None, stop="end", refusal_category=None)` queues one streamed
+  reply; with `error`, the stream raises it after the pieces.
+- As a provider in `config/ai.py`, the fake takes `capabilities` (a dict of flags: all on except
+  `cache_tokens`), `known_options` (the model options its `check_model` accepts; unset accepts any),
+  `model_capabilities` (flags per provider model id) and `dimensions`.
 - The fake is still behind the real limit, retries and usage code, so a test can check a limit or a usage
   row. A failed attempt that is retried waits the real backoff (a second or more): set `"retries": 0` on a
   model that a test makes fail, or patch `bast.ai.calling.backoff` to return `0.0`.
@@ -505,10 +587,26 @@ asyncio.run(over_the_limit())
 ### Testing a driver
 
 If you write a driver, subclass `bast.testing.ai.DriverSuite` and supply the `driver`, `chat_model` and
-(optionally) `embeddings_model` fixtures. The suite runs the cases every driver must pass: plain text, a
-typed answer that matches the schema, a tool-call round trip, embeddings of the right size, and each driver
-error mapped to its class. A driver that cannot be scripted overrides the `script`, `scripted_tool_call` and
-`scripted_error` fixtures with recorded exchanges; cases that need what it does not have skip.
+(optionally) `embeddings_model` fixtures. The suite runs the cases every driver must pass:
+
+- plain text; a typed answer through `output_schema` (the schema reaching the provider), and through the
+  prompt for a driver without `structured_output`;
+- a refusal returned as a reply, with its category and usage; a `max_output` stop; cache tokens reported
+  apart from `input`;
+- the system prompt and tools reaching the provider, tools sorted by name;
+- a tool-call round trip replayed through `Message.from_reply`; two tool calls in one reply answered in one
+  message, one of them a `ToolResult(is_error=True)`; `provider_content` replayed unchanged;
+- each driver error mapped to its class, carrying its `retry_after`, `category` and `usage`, with a canary
+  from the prompt in none of its message, arguments or cause chain;
+- streams: pieces in order ending in `Finished` with the stream's own `usage`; an error before the first
+  piece; a streamed tool-call reply; a refusal after text has streamed; usage readable after closing early;
+- embeddings: the right size, in order, and an empty list;
+- `check_model` refusing an unknown model option (override `unknown_model_option` to name one).
+
+A driver that cannot be scripted overrides the `script`, `scripted_tool_call`, `scripted_parallel_tool_calls`,
+`scripted_error`, `scripted_stream` and `received_requests` fixtures with recorded exchanges; cases that need
+what it does not have skip. Set `strict = True` on your subclass to make those skips failures, so the driver
+cannot pass by skipping.
 
 ## Troubleshooting
 
@@ -524,6 +622,10 @@ error mapped to its class. A driver that cannot be scripted overrides the `scrip
 | `model 'x' needs a price because AI_USAGE_LIMIT is set` | a limit needs every model priced | add `price` |
 | `AI_USAGE_LIMIT needs a shared store: turn on 'database', or run jobs on Redis` | a limit with no way to count across processes | turn on `database`, or `jobs` on Redis |
 | `MissingContextError` | a call outside an action, job or `bast.context` | open a context |
+| `model 'x': timeout (60 s) is longer than its deadline (30 s), ...` | no attempt could run to its timeout | make `timeout` at most `deadline` |
+| `model 'x': unknown model option 'y' ...` | the model's `options` has a key its driver does not know | fix the option's name |
+| `model 'x' has no cache_read and cache_write prices, and its driver reports cache tokens: AI_USAGE_LIMIT is set, ...` | a limit would not count the model's cache tokens | add `cache_read` and `cache_write` to its `price` |
+| `the fake driver has no scripted reply left (request #n)` | a test made a call it did not script | script it with `fake.script(...)`, or find the unexpected call |
 | `AiUnavailable` with no provider outage | the usage store is down: the database store fails its check closed always, the Redis store only when `AI_USAGE_LIMIT` is set | check the database or Redis; see the warning in the log |
 | `AI model 'x' has no price, and this organization has a usage limit: give it a price` | an organization's own limit (a `bast_ai_limits` row) is positive, and the call's model has no price, so its calls would count nothing | add `price` to the model, or set that organization's limit to `0` |
 | `internal_error` (500) from a call, and an ERROR line `the driver failed (KeyError)` | a bug in the driver: the line has its type and traceback frames, not its message | fix the driver, or report it to its package |

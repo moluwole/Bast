@@ -79,6 +79,8 @@ The policy it checks is `ai_limits.set`, denied to everyone until your app regis
 
 ::: bast.ai.driver.Embeddings
 
+::: bast.ai.driver.DriverStream
+
 The errors a driver raises, never the provider's own:
 
 ::: bast.ai.driver.DriverError

@@ -107,7 +107,8 @@ and Bast adds no filter here either.
   Every model needs a `price` for the limit to count its calls.
 - **Keys stay in `config/ai.py`.** Read them with `bast.settings.env("NAME")` so they are `SecretStr`s. Bast
   never logs a key or puts one in an error or a usage record. It never logs a prompt or an answer either:
-  usage records are counts, never content, and the logs name the model and an error's type only. Your own
+  usage records are counts, never content, and the logs name the model, an error's type and the provider's
+  request id only: a driver error's own text, and anything chained to it, is never logged or passed on. Your own
   logging is your own.
 - **A model's refusal and its invalid answers say little.** `AiRefused` carries no reason from the provider,
   and `AiInvalidAnswer` is answered by every door as an internal error, so a hostile record cannot get a

@@ -16,6 +16,7 @@ import asyncio
 import contextvars
 import itertools
 import logging
+import re
 import time
 import uuid
 import warnings
@@ -674,6 +675,30 @@ def _remember_on_owners(written_records: list[_Queued], written: dict[tuple[int,
         owner.ai_totals[bucket] = max(owner.ai_totals.get(bucket, 0), written[bucket])
 
 
+def _ignore_stale_deletes() -> None:
+    """Install the filter that hides the stale delete's warning, unless it is installed already: checked before
+    every delete, as a test framework's per-test filters drop it between tests. Only when missing, since
+    `filterwarnings` clears every module's "shown once" registry each time it is called (Cody L2). Not
+    `catch_warnings`: it saves and restores the process-wide list, so two increments at once would restore each
+    other's filter away. `bast.models` offers no delete by key that returns a row count, which would avoid the
+    warning altogether (R49)."""
+    for action, message, *_ in warnings.filters:
+        if action == "ignore" and message is not None and message.pattern == STALE_DELETE:
+            return
+    warnings.filterwarnings("ignore", message=STALE_DELETE)
+
+
+def _is_stale_delete(warning: Warning) -> bool:
+    """Whether `warning` is the model layer's stale delete: SQLAlchemy's `SAWarning` (matched by name and module,
+    as `bast.ai` imports no SQLAlchemy) with `STALE_DELETE`'s message."""
+    kind = type(warning)
+    return (
+        kind.__name__ == "SAWarning"
+        and kind.__module__ == "sqlalchemy.exc"
+        and re.match(STALE_DELETE, str(warning)) is not None
+    )
+
+
 class _Conflict(Exception):
     """An increment's delete found no row, under a warning filter that turns its warning into an error: another
     increment replaced the row, so it is a conflict, tried again as the insert's would be."""
@@ -696,16 +721,16 @@ async def _set_total(key: int, month: str, current: Any, total_micros: int) -> N
     from bast.ai.models import AiTotal
 
     if current is not None:
-        # The model layer warns about a delete that found no row: expected here, so that message is not shown.
-        # The filter is put (back) first before every delete, so a test framework's per-test filters, which
-        # drop it between tests and may put "error" before it, cannot lose it; `filterwarnings` replaces an
-        # equal filter, so the list does not grow. Not `catch_warnings`: it saves and restores the process-wide
-        # list, so two increments at once restore each other's filter away. Should the warning still arrive as
-        # an exception (a filter put first meanwhile), it is the same conflict, and is tried again as one.
-        warnings.filterwarnings("ignore", message=STALE_DELETE)
+        # The model layer warns about a delete that found no row: expected here, so that message is not shown
+        # (`_ignore_stale_deletes`). Should it still arrive as an exception (an "error" filter put ahead of the
+        # store's), it is the same conflict, and is tried again as one; any other warning raised as an error
+        # is not a conflict, and ends the write as any other error would (R49).
+        _ignore_stale_deletes()
         try:
             await current.delete()
-        except Warning:
+        except Warning as warning:
+            if not _is_stale_delete(warning):
+                raise
             raise _Conflict() from None
     await AiTotal(organization_id=key, month=month, total_micros=total_micros).save()
 

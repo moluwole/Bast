@@ -5,6 +5,7 @@ The usage rows stay the history; `reconcile_totals` recomputes a month's totals 
 client-made `record_id`, so a retry of a write that in fact landed counts once."""
 
 import asyncio
+from collections import deque
 from collections.abc import AsyncIterator, Iterator
 from decimal import Decimal
 from pathlib import Path
@@ -678,12 +679,128 @@ async def test_a_conflicting_increment_is_retried_under_an_error_warning_filter(
         return stale if reads == 1 else await real(key, month)
 
     monkeypatch.setattr(usage_store, "_current_total", stale_first)
+    raised: list[str] = []
+    real_delete = AiTotal.delete
+
+    async def delete(total: Any) -> None:
+        try:
+            await real_delete(total)
+        except Warning as warning:
+            raised.append(type(warning).__name__)
+            raise
+
+    monkeypatch.setattr(AiTotal, "delete", delete)
     with warnings.catch_warnings():
         warnings.resetwarnings()
         warnings.simplefilter("error")
         await store.record(_row(org))
+    assert raised == []  # the store's filter, installed again, hid the stale delete: it did not raise
     assert reads == 2  # tried again at once: not queued
     assert await _totals() == [(org, current_month(), 72)]
+
+
+async def test_the_stale_delete_raised_as_an_error_is_a_conflict_tried_again_at_once(
+    store: DatabaseUsage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Quinn L4: an "error" filter for the stale delete put ahead of the store's own (after it was installed),
+    so the delete does raise it: that exact warning is the conflict it reports, and the increment is tried
+    again at once with the new total."""
+    import warnings
+
+    import bast.ai.usage_store as usage_store
+    from bast.ai.models import AiTotal
+    from bast.ai.usage_store import STALE_DELETE
+
+    org = await new_organization("Acme")
+    await store.record(_row(org))  # the store's filter is installed by now
+    async with bast.context(actor=READER, org=None, label="test.read"):
+        stale = await AiTotal.where(organization_id=org).first_or_fail()
+    await store.record(_row(org))
+    real = usage_store._current_total  # pyright: ignore[reportPrivateUsage]
+    reads = 0
+
+    async def stale_first(key: int, month: str) -> Any:
+        nonlocal reads
+        reads += 1
+        return stale if reads == 1 else await real(key, month)
+
+    monkeypatch.setattr(usage_store, "_current_total", stale_first)
+    raised: list[str] = []
+    real_delete = AiTotal.delete
+
+    async def delete(total: Any) -> None:
+        try:
+            await real_delete(total)
+        except Warning as warning:
+            raised.append(type(warning).__name__)
+            raise
+
+    monkeypatch.setattr(AiTotal, "delete", delete)
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message=STALE_DELETE)  # ahead of the store's: the delete raises
+        await store.record(_row(org))
+    assert raised == ["SAWarning"]  # the branch ran: the stale delete arrived as an exception
+    assert reads == 2  # and was a conflict, tried again at once: not queued
+    assert store._pending == deque()  # pyright: ignore[reportPrivateUsage]
+    assert await _totals() == [(org, current_month(), 72)]
+
+
+async def test_another_warning_raised_during_the_increment_surfaces_at_once_and_is_not_retried(
+    store: DatabaseUsage, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Cody L1: only the stale delete is a conflict. Any other warning raised as an error in the increment (a
+    deprecation after an upgrade, under a suite's `filterwarnings = error`) ends the write at its first attempt,
+    and the log names its type, not an outage."""
+    import warnings
+
+    import bast.ai.usage_store as usage_store
+    from bast.ai.models import AiTotal
+
+    org = await new_organization("Acme")
+    await store.record(_row(org))
+    real_delete = AiTotal.delete
+    deprecated = [True]
+    attempts = 0
+
+    async def delete(total: Any) -> None:
+        nonlocal attempts
+        attempts += 1
+        if deprecated[0]:
+            warnings.warn("this delete is deprecated", DeprecationWarning, stacklevel=1)
+        await real_delete(total)
+
+    monkeypatch.setattr(AiTotal, "delete", delete)
+    monkeypatch.setattr(usage_store, "RETRY_FIRST_WAIT", 60.0)  # the queue stays queued for the test
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        await store.record(_row(org))
+    assert attempts == 1  # not retried as a conflict (TOTAL_ATTEMPTS times)
+    assert len(store._pending) == 1  # pyright: ignore[reportPrivateUsage]
+    logged = [(r.levelname, r.getMessage()) for r in caplog.records if r.name == "bast.ai.usage_store"]
+    assert logged == [("ERROR", "AI usage record failed (DeprecationWarning), not an outage: it is queued for retry")]
+    deprecated[0] = False  # the teardown's drain writes it
+
+
+def test_the_stale_delete_filter_is_installed_once_and_resets_no_warning_registry() -> None:
+    """Cody L2: `filterwarnings` clears every module's "shown once" registry each time it is called, so the
+    store adds its filter only when it is missing: a warning shown once stays shown once across increments."""
+    import warnings
+
+    from bast.ai.usage_store import _ignore_stale_deletes  # pyright: ignore[reportPrivateUsage]
+
+    def warn_here() -> None:
+        warnings.warn("shown once per location", UserWarning, stacklevel=1)
+
+    with warnings.catch_warnings(record=True) as shown:
+        warnings.simplefilter("default")
+        _ignore_stale_deletes()
+        count = len(warnings.filters)
+        warn_here()
+        for _ in range(5):
+            _ignore_stale_deletes()
+            warn_here()
+        assert len(warnings.filters) == count
+    assert [str(w.message) for w in shown] == ["shown once per location"]
 
 
 # --- SQLite: the row and its total on the action's session (Quinn L2, M-e) ---------------------------------

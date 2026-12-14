@@ -2,10 +2,12 @@ name: CI
 
 # Branch pushes are tested through their pull request, so only `main` runs on push: testing both doubled the
 # jobs per push and left them queueing for runners. A newer push to a pull request cancels its older run.
+# workflow_dispatch: a branch with no pull request yet can still prove itself (`gh workflow run ci.yml --ref <branch>`).
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.ref }}
@@ -258,19 +260,10 @@ jobs:
     strategy:
       matrix:
         python-version: ["3.12", "3.13"]
+    # SQL Server is not a service container: search needs its Full-Text Search component, which Microsoft's image
+    # leaves out, so a step builds scripts/docker/mssql-fts (FROM the pinned 2022-latest image, 2022 CU27 GDR2,
+    # 16.0.4315.2; CU28 was withdrawn from MCR) and runs it.
     services:
-      mssql:
-        image: mcr.microsoft.com/mssql/server@sha256:11927f5edc5122658e90b3a80ee36e8aef779310bf771415c1d89271859c73fd  # 2022-latest (2022 CU27 GDR2, 16.0.4315.2; CU28 was withdrawn from MCR)
-        env:
-          ACCEPT_EULA: "Y"
-          MSSQL_SA_PASSWORD: Bast_Test_2026
-        ports:
-          - 1433:1433
-        options: >-
-          --health-cmd "/opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P Bast_Test_2026 -b -Q 'SELECT 1'"
-          --health-interval 10s
-          --health-timeout 10s
-          --health-retries 30
       redis:
         image: redis@sha256:6b645a37f49b0546582468706b32e71a8b7fbb5ba4583d0f9e27a8004716b738  # redis:7 (7.4.12)
         ports:
@@ -302,14 +295,30 @@ jobs:
           sudo apt-get update
           sudo ACCEPT_EULA=Y apt-get install -y msodbcsql18
           odbcinst -q -d -n "ODBC Driver 18 for SQL Server"
-      - name: Create the test database
+      - name: Build SQL Server with its Full-Text Search component
+        run: docker build -t bast-mssql-fts scripts/docker/mssql-fts
+      - name: Start SQL Server
+        shell: bash
+        run: |
+          docker run -d --name mssql -p 1433:1433 -e ACCEPT_EULA=Y -e MSSQL_SA_PASSWORD=Bast_Test_2026 bast-mssql-fts
+          for _ in $(seq 1 60); do
+            if docker exec mssql /opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P Bast_Test_2026 -b -Q "SELECT 1" >/dev/null 2>&1; then
+              exit 0
+            fi
+            sleep 5
+          done
+          docker logs mssql >&2
+          echo "SQL Server did not become ready" >&2
+          exit 1
+      - name: Create the test database, and check full-text search is installed
         # The image has no POSTGRES_DB equivalent. Read committed snapshot isolation (RCSI) is what
         # Bast requires on SQL Server: readers do not wait on writers, as on Postgres and MySQL.
         run: >-
-          docker exec ${{ job.services.mssql.id }}
+          docker exec mssql
           /opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P Bast_Test_2026 -b
           -Q "IF DB_ID('bast_test') IS NULL CREATE DATABASE bast_test;
-          ALTER DATABASE bast_test SET READ_COMMITTED_SNAPSHOT ON"
+          ALTER DATABASE bast_test SET READ_COMMITTED_SNAPSHOT ON;
+          IF FULLTEXTSERVICEPROPERTY('IsFullTextInstalled') <> 1 THROW 50000, 'Full-Text Search is not installed', 1"
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
         with:
           version: "0.11.21"
@@ -317,12 +326,17 @@ jobs:
           enable-cache: true
           cache-dependency-glob: uv.lock
       - run: uv sync --locked --extra dev --extra mssql
-      - name: Live SQL Server proofs (refresh-token row lock and burst, literal [ in contains, exact emails, revoking thousands of tokens), never skipped
+      # tests/search: the full-text DDL, CONTAINSTABLE and ranking on a real full-text index. Its two tests of
+      # another database's own DDL (SQLite's triggers, MySQL's collation) skip here by design, so they are left out.
+      - name: Live SQL Server proofs (refresh-token row lock and burst, literal [ in contains, exact emails, revoking thousands of tokens, search), never skipped
         shell: bash
         run: |
           uv run pytest -v -rs tests/auth/test_refresh_concurrency.py tests/auth/test_refresh_burst.py \
             tests/auth/test_email_identity.py tests/auth/test_many_tokens.py tests/models/test_nullable_unique.py \
-            "tests/models/test_portable_ordering.py::test_contains_treats_brackets_literally" | tee proofs.txt
+            "tests/models/test_portable_ordering.py::test_contains_treats_brackets_literally" \
+            tests/search \
+            --deselect tests/search/test_tables.py::test_sqlite_triggers_keep_the_index_in_step \
+            --deselect tests/search/test_tables.py::test_mysql_text_is_case_insensitive | tee proofs.txt
           if grep -q SKIPPED proofs.txt; then echo "a live SQL Server proof was skipped" >&2; exit 1; fi
       - run: uv run pytest -v  # serial: bast.testing.database.worker_database_url has no per-worker databases on SQL Server yet
 

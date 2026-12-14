@@ -324,13 +324,21 @@ def _holding_context() -> Context | None:
     return ctx if ctx.has_session and ctx.session.in_transaction() else None
 
 
+SESSION_TURN: Final = "bast_ai_turn"
+"""The key of the turn lock in a session's `info` (`_session_turn`)."""
+
+
 def _session_turn(ctx: Context) -> asyncio.Lock:
-    """The lock that `ctx`'s model calls take turns on its session with (R48): a session runs one operation at a
+    """The lock that model calls take turns on `ctx`'s session with (R48): a session runs one operation at a
     time, and SQLAlchemy refuses a second savepoint opened while one is being set up, so calls gathered in one
-    context (`asyncio.gather`) would otherwise fail each other's checks."""
-    if ctx.ai_session_lock is None:
-        ctx.ai_session_lock = asyncio.Lock()
-    return ctx.ai_session_lock
+    context (`asyncio.gather`) would otherwise fail each other's checks. Kept in the session's `info`, not on
+    the context (R53): contexts sharing one session (those that join a request) take turns too, so no two
+    checks' savepoints, which have one name (`CHECK_SAVEPOINT`), are ever open on a session at once."""
+    info = ctx.session.info
+    lock = info.get(SESSION_TURN)
+    if lock is None:
+        lock = info[SESSION_TURN] = asyncio.Lock()
+    return lock
 
 
 @asynccontextmanager
@@ -341,7 +349,7 @@ async def _check_reading() -> AsyncGenerator[None]:
     a caller that has not queried still holds no connection across the model call. Read in the caller's
     transaction, the check sees the committed usage and the caller's own; it reads there inside a savepoint
     (`_check_savepoint`), so a statement of the check that fails is rolled back to it and does not leave the
-    caller's transaction aborted (as Postgres would), and on the context's turn (`_session_turn`)."""
+    caller's transaction aborted (as Postgres would), and on the session's turn (`_session_turn`)."""
     holder = _holding_context()
     if holder is None:
         async with _reading():
@@ -355,45 +363,32 @@ CHECK_SAVEPOINT: Final = "bast_ai_check"
 """The name of the check's savepoint, the same on every call (R52)."""
 
 
-def _savepoint_sql(dialect: str) -> tuple[str, str | None, str]:
-    """The statements that open, release and roll back to the check's savepoint on `dialect` (SQL Server has
-    no release: its savepoint ends with the transaction)."""
-    if dialect == "mssql":
-        return f"SAVE TRANSACTION {CHECK_SAVEPOINT}", None, f"ROLLBACK TRANSACTION {CHECK_SAVEPOINT}"
-    return (
-        f"SAVEPOINT {CHECK_SAVEPOINT}", f"RELEASE SAVEPOINT {CHECK_SAVEPOINT}",
-        f"ROLLBACK TO SAVEPOINT {CHECK_SAVEPOINT}",
-    )
-
-
 @asynccontextmanager
 async def _check_savepoint(ctx: Context) -> AsyncGenerator[None]:
     """A savepoint around the check's reads in `ctx`'s transaction, with one name on every call (R52). The
     session's `begin_nested` numbers its savepoints per connection (`sa_savepoint_1`, `_2`, ...), each a new
     statement text, which asyncpg prepares again and caches, evicting others: past about 50-100 checks in one
     context the check's p99 neared 10 ms (Vera M1). As `begin_nested` does, pending changes are flushed first,
-    so none is flushed inside the savepoint (and undone by its rollback, unseen by the session). Only the
-    session's own API is used: `bast.ai` imports no SQLAlchemy. The context's turn (`_session_turn`) is held,
-    so no other savepoint of `bast.ai` is open on the session meanwhile."""
+    so none is flushed inside the savepoint (and undone by its rollback, unseen by the session). The statements
+    are the dialect's own (`do_savepoint`, `do_rollback_to_savepoint`, `do_release_savepoint`, through the
+    connection's `run_sync`), as `begin_nested` sends them: SQL Server's `SAVE TRANSACTION` with no release,
+    and no RELEASE on Oracle, which has none (R53). Only the session's and dialect's public API is used:
+    `bast.ai` imports no SQLAlchemy. The session's turn (`_session_turn`) is held, so no other savepoint of
+    `bast.ai` is open on the session meanwhile."""
     session = ctx.session
     await session.flush()
     connection = await session.connection()
-    opening, release, rollback = _savepoint_sql(connection.dialect.name)
-    if connection.dialect.name == "mssql":
-        await connection.exec_driver_sql("IF @@TRANCOUNT = 0 BEGIN TRANSACTION")  # as SQLAlchemy's dialect does
-    await connection.exec_driver_sql(opening)
+    await connection.run_sync(lambda c: c.dialect.do_savepoint(c, CHECK_SAVEPOINT))
     try:
         yield
     except BaseException:
         try:
-            await connection.exec_driver_sql(rollback)
-            if release is not None:
-                await connection.exec_driver_sql(release)
+            await connection.run_sync(lambda c: c.dialect.do_rollback_to_savepoint(c, CHECK_SAVEPOINT))
+            await connection.run_sync(lambda c: c.dialect.do_release_savepoint(c, CHECK_SAVEPOINT))
         except Exception:  # the connection is gone (an outage): the check's own error is the one to raise
             logger.debug("AI usage limit check: its savepoint could not be rolled back", exc_info=True)
         raise
-    if release is not None:
-        await connection.exec_driver_sql(release)
+    await connection.run_sync(lambda c: c.dialect.do_release_savepoint(c, CHECK_SAVEPOINT))
 
 
 _SQLALCHEMY_OUTAGES: Final = frozenset({"DBAPIError", "TimeoutError", "DisconnectionError"})

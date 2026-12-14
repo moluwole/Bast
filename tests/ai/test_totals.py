@@ -878,6 +878,219 @@ async def test_many_checks_in_one_context_reuse_one_savepoint_name(store: Databa
     assert len(set(sent)) <= 2, sorted(set(sent))[:5]
 
 
+@pytest.mark.parametrize("limit", [Decimal("1")])
+async def test_the_checks_savepoint_goes_through_the_dialect(
+    store: DatabaseUsage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cody M1 (R53): the check's savepoint is the dialect's own (`do_savepoint`, `do_release_savepoint`,
+    `do_rollback_to_savepoint`), named `bast_ai_check`, not SQL written by hand. Oracle has no RELEASE
+    SAVEPOINT, and its dialect's release sends nothing: a dialect made to release as Oracle's does sends no
+    RELEASE, and its checks still pass. No Oracle server is tested (`scripts/test-db` has none)."""
+    from bast._context import current_context
+    from bast.errors import AiUnavailable
+    from bast.organizations import Organization
+
+    calls: list[tuple[str, str]] = []
+    sent: list[str] = []
+
+    def listen(conn: Any, cursor: Any, statement: str, *args: Any) -> None:
+        sent.append(statement.upper())
+
+    org = await new_organization("Acme")
+    event.listen(sa.Engine, "before_cursor_execute", listen)
+    try:
+        async with in_org(org):
+            await Organization.query().count()  # the context holds a connection: the check reads in it (R36)
+            dialect = (await current_context().session.connection()).dialect
+            opening, rolling_back = dialect.do_savepoint, dialect.do_rollback_to_savepoint
+
+            def savepoint(connection: Any, name: str) -> None:
+                calls.append(("savepoint", name))
+                opening(connection, name)
+
+            def release(connection: Any, name: str) -> None:
+                calls.append(("release", name))  # as Oracle's dialect: no statement
+
+            def rollback(connection: Any, name: str) -> None:
+                calls.append(("rollback", name))
+                rolling_back(connection, name)
+
+            monkeypatch.setattr(dialect, "do_savepoint", savepoint)
+            monkeypatch.setattr(dialect, "do_release_savepoint", release)
+            monkeypatch.setattr(dialect, "do_rollback_to_savepoint", rollback)
+            for _ in range(3):
+                assert await store.check(org) == Decimal("1")
+
+            async def broken(self: DatabaseUsage, organization_id: int | None) -> None:
+                await current_context().session.execute(sa.text("SELECT no_such_column FROM bast_ai_totals"))
+
+            monkeypatch.setattr(DatabaseUsage, "_limit_for", broken)
+            with pytest.raises(AiUnavailable):
+                await store.check(org)
+            assert await Organization.query().count() >= 1  # the transaction is still usable
+    finally:
+        event.remove(sa.Engine, "before_cursor_execute", listen)
+    assert calls == [("savepoint", "bast_ai_check"), ("release", "bast_ai_check")] * 3 + [
+        ("savepoint", "bast_ai_check"), ("rollback", "bast_ai_check"), ("release", "bast_ai_check")
+    ]
+    assert not [s for s in sent if s.startswith("RELEASE")]
+
+
+async def test_two_contexts_on_one_session_take_turns_at_the_check(store: DatabaseUsage) -> None:
+    """Cody L1 (R53): the check's savepoint has one name, so only one may be open on a session at a time (on
+    MySQL, MariaDB and SQL Server a second of that name would replace or shadow the first). The turn is kept
+    per session, not per context: two contexts sharing one session (as contexts that join a request do) never
+    have two checks open at once."""
+    import dataclasses
+
+    from bast._context import _current, current_context  # pyright: ignore[reportPrivateUsage]
+    from bast.ai.usage_store import _check_reading  # pyright: ignore[reportPrivateUsage]
+    from bast.organizations import Organization
+
+    org = await new_organization("Acme")
+    async with in_org(org):
+        await Organization.query().count()  # holds a connection: the check reads in the session (R36)
+        first = current_context()
+        second = dataclasses.replace(first)
+        assert second.session is first.session and second is not first
+        order: list[str] = []
+        held = asyncio.Event()
+        release = asyncio.Event()
+
+        async def check_in(ctx: bast.Context, name: str) -> None:
+            _current.set(ctx)
+            async with _check_reading():
+                order.append(f"{name} in")
+                if name == "first":
+                    held.set()
+                    await release.wait()
+                order.append(f"{name} out")
+
+        one = asyncio.create_task(check_in(first, "first"))
+        await held.wait()
+        two = asyncio.create_task(check_in(second, "second"))
+        for _ in range(20):
+            await asyncio.sleep(0)
+        assert order == ["first in"]  # the second waits for the session's turn
+        release.set()
+        await asyncio.gather(one, two)
+        assert order == ["first in", "first out", "second in", "second out"]
+
+
+@pytest.mark.parametrize("limit", [Decimal("1")])
+@pytest.mark.parametrize("nested", ["commit", "rollback"])
+@pytest.mark.parametrize("outer", ["commit", "rollback"])
+async def test_checks_inside_the_actions_own_savepoint(
+    fake: FakeDriver, monkeypatch: pytest.MonkeyPatch, nested: str, outer: str
+) -> None:
+    """Cody L2 (R53): an action holds its own `begin_nested`, and inside it makes one model call whose check
+    passes and one whose check fails. The check's savepoint opens and ends inside the action's, which then
+    commits or rolls back as it chooses, and the action's transaction then commits or rolls back: only the
+    action's own choices decide which of its rows are kept."""
+    from bast.actions import Action
+    from bast.errors import AiUnavailable
+    from bast.organizations import Organization
+
+    from bast._context import current_context
+
+    real = DatabaseUsage._limit_for  # pyright: ignore[reportPrivateUsage]
+    calls = 0
+
+    async def second_fails(self: DatabaseUsage, organization_id: int | None) -> Decimal | None:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            await current_context().session.execute(sa.text("SELECT no_such_column FROM bast_ai_totals"))
+        return await real(self, organization_id)
+
+    monkeypatch.setattr(DatabaseUsage, "_limit_for", second_fails)
+
+    class Undone(Exception):
+        pass
+
+    class Nested(Action):
+        """Writes around and inside a savepoint of its own, with model calls inside it."""
+
+        policy = "public"
+
+        async def handle(self, ctx: bast.Context) -> list[str]:
+            from bast import ai
+
+            answers: list[str] = []
+            await Organization(name="A", slug="a").save()
+            savepoint = await ctx.session.begin_nested()
+            await Organization(name="B", slug="b").save()
+            answers.append(await ai.generate("hi"))
+            try:
+                await ai.generate("hi")
+            except AiUnavailable:
+                answers.append("unavailable")
+            await Organization(name="C", slug="c").save()
+            await (savepoint.commit() if nested == "commit" else savepoint.rollback())
+            await Organization(name="D", slug="d").save()
+            if outer == "rollback":
+                raise Undone
+            return answers
+
+    org = await new_organization("Acme")
+    fake.script(reply())
+    run = run_action(spec_for(Nested), {}, actor=bast.system("t"), organization_id=org, via="internal")
+    if outer == "rollback":
+        with pytest.raises(Undone):
+            await run
+        kept: list[str] = []
+    else:
+        assert await run == ["ok", "unavailable"]
+        kept = ["a", "b", "c", "d"] if nested == "commit" else ["a", "d"]
+    async with in_org(None, "test.read"):
+        slugs = [o.slug for o in await Organization.query().order_by("slug").get() if o.slug != "acme"]
+    assert slugs == kept
+    assert calls == 2
+
+
+@pytest.mark.parametrize("limit", [Decimal("0.00003")])
+async def test_an_unflushed_change_survives_a_failed_check(fake: FakeDriver, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Quinn M1 (round 6): the check flushes the action's pending changes before its savepoint, as
+    `begin_nested` does. Unflushed, the check's first SELECT would autoflush them inside the savepoint, its
+    rollback would undo them, and the session, which thinks them written, would commit without them. An action
+    renames a row without saving, makes a call whose check fails, and commits: the rename is kept."""
+    from bast.actions import Action
+    from bast.errors import AiUnavailable
+    from bast.organizations import Organization
+
+    from bast._context import current_context
+
+    async def broken(self: DatabaseUsage, organization_id: int | None) -> None:
+        await current_context().session.execute(sa.text("SELECT no_such_column FROM bast_ai_totals"))
+
+    monkeypatch.setattr(DatabaseUsage, "_limit_for", broken)
+
+    class Rename(Action):
+        """Renames its organization without saving, then asks the model."""
+
+        policy = "public"
+
+        async def handle(self, ctx: bast.Context) -> str:
+            from bast import ai
+
+            organization = await Organization.where(slug="acme").first()
+            assert organization is not None
+            organization.name = "Renamed"  # pending: not flushed before the call
+            try:
+                return await ai.generate("hi")
+            except AiUnavailable:
+                return "fallback"
+
+    org = await new_organization("Acme")
+    fake.script(reply())
+    assert await run_action(spec_for(Rename), {}, actor=bast.system("t"), organization_id=org, via="internal") == (
+        "fallback"
+    )
+    async with in_org(None, "test.read"):
+        organization = await Organization.where(slug="acme").first()
+    assert organization is not None and organization.name == "Renamed"
+
+
 # --- the stale delete's warning (Cody) ---------------------------------------------------------------------
 
 

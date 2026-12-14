@@ -2,12 +2,10 @@ name: CI
 
 # Branch pushes are tested through their pull request, so only `main` runs on push: testing both doubled the
 # jobs per push and left them queueing for runners. A newer push to a pull request cancels its older run.
-# workflow_dispatch: a branch with no pull request yet can still prove itself (`gh workflow run ci.yml --ref <branch>`).
 on:
   push:
     branches: [main]
   pull_request:
-  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.ref }}

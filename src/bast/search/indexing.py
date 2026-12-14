@@ -28,13 +28,13 @@ from collections.abc import Sequence
 from itertools import groupby
 from typing import TYPE_CHECKING, Final, cast
 
-from sqlalchemy import ColumnElement, column, delete, event, insert, select, table
+from sqlalchemy import ColumnElement, column, delete, event, func, insert, select, table
 from sqlalchemy.orm import ORMExecuteState, Session, SessionTransaction, UOWTransaction, attributes
 
 from bast._context import Context
 from bast._dialects import MYSQL_FAMILY
 from bast._lazy import is_model_class
-from bast.database.dialect import dialect_name
+from bast.database.dialect import dialect_name, for_update
 from bast.hooks import get_hooks
 from bast.search.declaration import SearchSpec
 from bast.search.drivers import Entry, EntryKey
@@ -272,6 +272,37 @@ async def remove_orphans(session: "AsyncSession", model: "type[Model]", organiza
     )
 
 
+async def id_bounds(session: "AsyncSession", model: "type[Model]") -> tuple[int, int] | None:
+    """`model`'s first and last record id, in every organization (ids only); None when it has no record."""
+    table_ = model.__table__
+    first, last = (await session.execute(select(func.min(table_.c.id), func.max(table_.c.id)))).one()
+    return None if first is None else (int(first), int(last))
+
+
+async def record_organizations(session: "AsyncSession", model: "type[Model]", ids: Sequence[int]) -> dict[int, int]:
+    """The organization of each of `ids` that is a record of the tenant `model` (ids and organization ids only, in
+    every organization: which organizations' scoped queries to read the records through)."""
+    table_ = model.__table__
+    statement = select(table_.c.id, table_.c.organization_id).where(table_.c.id.in_(list(ids)))
+    return {int(record_id): int(org) for record_id, org in await session.execute(statement)}
+
+
+async def locked_records(ctx: Context, model: "type[Model]", organization_id: int | None, ids: Sequence[int]) -> "list[Model]":
+    """The records of `ids` that `ctx`'s actor may see in `organization_id` (scoped as `get()` is), read in `ctx`'s
+    transaction with their rows locked until it ends (`for_update`; SQLite has no row locks): an edit of one waits
+    for the reindex's chunk to commit, rather than have its entry replaced with the text read before it."""
+    scope = Context(actor=ctx.actor, organization_id=organization_id)
+    statement = for_update(model.query().where(id__in=list(ids)).scoped_select(scope), model.__table__)
+    return list((await ctx.session.execute(statement)).scalars().all())
+
+
+async def delete_entries(session: "AsyncSession", model: str, record_ids: Sequence[int]) -> None:
+    """Delete the own-field entries of `model`'s `record_ids`."""
+    if record_ids:
+        own = (entries.c.model == model, entries.c.record_id.in_(list(record_ids)), entries.c.source == "")
+        await session.execute(delete(entries).where(*own))
+
+
 async def replace_entries(
     session: "AsyncSession", model: str, record_ids: Sequence[int], rows: Sequence[dict[str, object]]
 ) -> None:
@@ -279,8 +310,7 @@ async def replace_entries(
     row is left with no entry)."""
     if not record_ids:
         return
-    own = (entries.c.model == model, entries.c.record_id.in_(list(record_ids)), entries.c.source == "")
-    await session.execute(delete(entries).where(*own))
+    await delete_entries(session, model, record_ids)
     if rows:
         target = _with_text_all if session_dialect(session) in TEXT_ALL_DIALECTS else entries
         await session.execute(insert(target), list(rows))

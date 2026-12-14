@@ -24,14 +24,23 @@ from dataclasses import dataclass
 from itertools import groupby
 from typing import TYPE_CHECKING, Any, Final, overload
 
-from sqlalchemy import func, select
-
 from bast._context import Actor, Context, context, system
 from bast.errors import InvalidInput
 from bast.jobs.job import Job
 from bast.policies import register_builtin
 from bast.search.drivers import EntryKey
-from bast.search.indexing import entry_values, external_entry, remove_orphans, replace_entries, scoped_ids, session_dialect
+from bast.search.indexing import (
+    delete_entries,
+    entry_values,
+    external_entry,
+    id_bounds as model_id_bounds,
+    locked_records,
+    record_organizations,
+    remove_orphans,
+    replace_entries,
+    scoped_ids,
+    session_dialect,
+)
 from bast.search.state import save_fingerprints, searchable_models
 
 if TYPE_CHECKING:
@@ -148,14 +157,12 @@ async def _organizations(ctx: Context, organization_id: int | None) -> list[int]
 
 
 async def id_bounds(ctx: Context, models: "Sequence[type[Model]]") -> Bounds:
-    """Each of `models`' first and last record id now, in every organization (ids only, read in `ctx`'s
-    transaction): the ids a reindex rebuilds."""
+    """Each of `models`' first and last record id now, in every organization (read in `ctx`'s transaction): the
+    ids a reindex rebuilds."""
     bounds: Bounds = {}
     for searched in models:
-        table = searched.__table__
-        row = (await ctx.session.execute(select(func.min(table.c.id), func.max(table.c.id)))).one()
-        if row[0] is not None:
-            bounds[searched.__bast__.name] = (int(row[0]), int(row[1]))
+        if (found := await model_id_bounds(ctx.session, searched)) is not None:
+            bounds[searched.__bast__.name] = found
     return bounds
 
 
@@ -180,8 +187,15 @@ async def plan_reindex(ctx: Context, model: str | None, organization_id: int | N
 
 
 async def rebuild(ctx: Context, batch: Sequence[tuple[Target, int]]) -> int:
-    """Rebuild the entries of `batch`'s ids: each record read in its own organization, written in `ctx` (or to the
-    external index); the entry of an id with no record removed. Returns how many records were rebuilt."""
+    """Rebuild the entries of `batch`'s ids: each record read through its own organization's scoped query, in
+    `ctx`'s transaction and locked until it commits, and written in `ctx` (or to the external index, before that
+    commit); the entry of an id with no record removed. Returns how many records were rebuilt.
+
+    The lock keeps a concurrent edit from being overwritten with the text read before it: the edit waits for the
+    chunk, then writes its own entry. SQLite has no row locks, so there the entries are deleted first, which takes
+    the database's write lock before the records are read. An external backend is indexed under the same row
+    locks; but on SQLite, and with the snapshot an edit hands it after its commit, an edit committed between the
+    read and the index call can still lose to the older text, until the record is next saved."""
     from bast.search import runtime
 
     driver = runtime().driver
@@ -194,11 +208,12 @@ async def rebuild(ctx: Context, batch: Sequence[tuple[Target, int]]) -> int:
         spec = info.search
         assert spec is not None
         replaced, organizations = await _owners(ctx, target, ids)
+        if dialect == "sqlite":  # no row locks: hold the write lock from before the read
+            await delete_entries(ctx.session, info.name, replaced)
         rows: list[dict[str, object]] = []
         indexed: list[Entry] = []
         for org in organizations:
-            async with context(actor=ctx.actor, org=org, label="search.reindex.read"):
-                records = await target.model.where(id__in=ids).get()
+            records = await locked_records(ctx, target.model, org, ids)
             rebuilt += len(records)
             for record in records:
                 if external:
@@ -220,13 +235,10 @@ async def rebuild(ctx: Context, batch: Sequence[tuple[Target, int]]) -> int:
 
 async def _owners(ctx: Context, target: Target, ids: list[int]) -> tuple[list[int], Sequence[int | None]]:
     """Of `ids`, those whose entry the rebuild replaces (all but another organization's records, when `target`
-    is one organization), and the organizations their records are read in. Reads only ids and organization ids,
-    in every organization: the records themselves are read through each organization's scoped query."""
+    is one organization), and the organizations their records are read in."""
     if not target.model.__bast__.tenant:
         return ids, [None]
-    table = target.model.__table__
-    statement = select(table.c.id, table.c.organization_id).where(table.c.id.in_(ids))
-    owner = {int(record_id): int(org) for record_id, org in await ctx.session.execute(statement)}
+    owner = await record_organizations(ctx.session, target.model, ids)
     if target.organization_id is None:
         return ids, sorted(set(owner.values()))
     replaced = [record_id for record_id in ids if owner.get(record_id, target.organization_id) == target.organization_id]

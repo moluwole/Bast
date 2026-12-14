@@ -165,6 +165,49 @@ async def test_reindex_drops_the_entry_of_a_record_left_without_text(searchshop:
     assert await entry_count(searchshop, record_id=emptied, model="Contract") == 0
 
 
+async def test_a_reindex_never_overwrites_a_concurrent_edit_with_stale_text(
+    searchshop: Bast, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Important 5: a user edits a record after the reindex read it and before it wrote the entry. The edit waits
+    for the reindex's chunk (the records are locked, on SQLite the database's write lock is held, while the chunk
+    is read and written), so its own entry, from the new text, is the one left."""
+    import asyncio
+
+    import bast.search.reindex as reindexing
+
+    acme = await make_org("acme")
+    contract = await make_contract(acme, "Original wording")
+    edits: list[asyncio.Task[None]] = []
+    entry_values = reindexing.entry_values
+
+    async def edit() -> None:
+        async with context(actor=SYSTEM, org=acme):
+            record = await shop().Contract.query().where(id=contract).first()
+            assert record is not None
+            record.title = "Revised wording"
+            await record.save()
+
+    def editing_meanwhile(record: Any, spec: Any, dialect: str) -> Any:
+        if not edits:  # the reindex has read the record: the user edits it now
+            edits.append(asyncio.get_running_loop().create_task(edit()))
+        return entry_values(record, spec, dialect)
+
+    async def reindex_slowly() -> None:
+        async def pause_then(*args: Any) -> Any:
+            await asyncio.sleep(0.3)  # time for the edit to commit, were nothing holding it back
+            return await replace(*args)
+
+        replace = reindexing.replace_entries
+        monkeypatch.setattr(reindexing, "replace_entries", pause_then)
+        await reindex("Contract")
+
+    monkeypatch.setattr(reindexing, "entry_values", editing_meanwhile)
+    await reindex_slowly()
+    await asyncio.wait_for(edits[0], timeout=30)
+    assert await found(acme, "revised") == [contract]
+    assert await found(acme, "original") == []
+
+
 @pytest.fixture
 async def jobshop(tmp_path: Path, fresh_process: None) -> AsyncIterator[Bast]:
     """The searchshop app with `jobs` on the memory queue, its tables and the search tables."""

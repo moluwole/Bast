@@ -225,6 +225,13 @@ It runs as the system actor `search:reindex`, 500 records at a time. With the `j
 `search.reindex` job on the `search` queue (run `panther worker --queue search`); otherwise it runs in the command,
 with progress lines. See [`search:reindex`](../cli/commands.md#searchreindex).
 
+It is safe to run on a live app. Each batch locks the records it reads until it commits, so an edit made meanwhile
+waits for it and then writes its own entry (on SQLite the batch holds the database's write lock instead). On
+`memory` with SQLite, an edit that commits between the read and the index can still lose to the older text until the
+record is saved again. A job that fails and is retried resumes after its last committed batch, over the record ids
+fixed when it was queued, so records deleted in between make it skip nothing. A record created after it was queued
+is indexed as it is saved.
+
 ## Per database
 
 Search runs on each supported database's own full-text search. They differ, and Bast does not hide it:

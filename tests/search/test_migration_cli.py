@@ -24,6 +24,7 @@ from sqlalchemy.ext.asyncio import create_async_engine
 
 from bast import cli
 from bast.database import engine as bast_db
+from bast.search.reindex import ReindexSearch  # registers the job before any app (or registry snapshot) is built
 from bast.search.sql import ddl, language_ddl
 
 PROJECT_MODULES = ("smapp", "smmodels", "config", "config.app", "config.search")
@@ -380,7 +381,7 @@ def test_reindex_command_queues_the_job_with_jobs_on_redis(project: Path, monkey
     monkeypatch.setattr(cli, "_check_queue", reachable)
     result = ok("search:reindex", "Note")
     [envelope] = pushed
-    assert (envelope.name, envelope.queue, envelope.inputs) == ("search.reindex", "search", {"model": "Note", "organization_id": None})
+    assert (envelope.name, envelope.queue, envelope.inputs) == (ReindexSearch.name, "search", {"model": "Note", "organization_id": None})
     assert (envelope.actor.type, envelope.actor.id) == ("system", "search:reindex")
     assert f"Queued search.reindex {envelope.job_id}" in result.output
     assert "panther worker --queue search" in result.output

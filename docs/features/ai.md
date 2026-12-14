@@ -367,8 +367,14 @@ or `0` means no limit. The month is the **UTC calendar month** (`"2026-12"`) of 
 written.
 
 Before each call Bast adds up the month's cost for the organization. At or over the limit the call raises
-`AiLimitReached` and nothing is sent. A call already running finishes, so an organization can end a month
-slightly over its limit.
+`AiLimitReached` and nothing is sent. A call already running finishes, and nothing is reserved at the check,
+so **the limit is a soft cap, and the overshoot grows with concurrency.** Every call that starts while the
+total is under the limit passes its check, so N calls in flight at once can take the organization over its
+limit by up to N times the worst-case cost of one call: `retries + 1` attempts, each its full input plus
+`max_output`, and twice that for `extract`, whose corrective retry is a second call. One call at a time
+overshoots by at most one call. Against a flood of calls (a fan-out job, a burst of requests), put a
+[rate limit](rate-limiting.md) on the actions that call models: it bounds how many run at once, and so the
+overshoot.
 
 - **Every model needs a price once `AI_USAGE_LIMIT` is set**; otherwise its calls would cost nothing against
   it. Startup stops, naming the model. Without `AI_USAGE_LIMIT` that check does not run, so `set_ai_limit`
@@ -453,6 +459,12 @@ With `database` on, `set_ai_limit` is an action served on the doors the app has,
 current organization's limit: a number, `0` for no limit, or `null` to go back to `AI_USAGE_LIMIT`. A limit
 may have at most six decimal places and at most 9,000,000,000,000. Run with no organization, it sets the
 limit of the calls made with no organization.
+
+!!! warning "`0` lifts the cap: it does not block"
+    A limit of `0` means **no limit** for that organization, even when `AI_USAGE_LIMIT` is set, so setting `0`
+    to cut an organization off removes its cap instead. No limit refuses every call: the smallest one still
+    lets a call through. To stop an organization calling models, deny it in the policy of the actions that
+    call them.
 
 **It is denied to everyone until you say who may.** Register the policy `ai_limits.set` in your own policies.
 A limit is what you sell, so let only your own staff set it. Bast has no operator or staff identity of its

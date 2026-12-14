@@ -89,6 +89,50 @@ async def test_limit_zero_means_none(fake: FakeDriver) -> None:
     assert len(fake.requests) == 3
 
 
+async def test_set_ai_limit_zero_lifts_the_cap_and_does_not_block(fake: FakeDriver) -> None:
+    """Shadow L4: an organization's limit of `0` means no limit, even with `AI_USAGE_LIMIT` set. It never blocks:
+    to stop an organization, deny it in the policy of the actions that call models."""
+    _allow_setting_limits()
+    org = await new_organization("Acme")
+    await _set_limit(org, "0")
+    fake.script(*(reply(input=1000, output=1000) for _ in range(3)))  # 0.024 each, far past 0.00003
+    for _ in range(3):
+        await _ask(org)
+    assert len(fake.requests) == 3
+
+
+N_CONCURRENT = 5
+
+
+async def test_concurrent_calls_just_under_the_limit_all_pass_and_overshoot_by_at_most_their_cost(
+    fake: FakeDriver, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Quinn M4, Shadow L1: nothing is reserved at the check, so N calls that start while the total is under the
+    limit all pass it. The overshoot is at most N × the worst-case cost of one call (here one attempt, 24
+    millionths); the next call is refused."""
+    from bast import ai
+
+    org = await new_organization("Acme")
+    fake.script(*(reply() for _ in range(N_CONCURRENT + 1)))
+    await _ask(org)  # 24 millionths: just under the limit of 30
+    all_checked = asyncio.Barrier(N_CONCURRENT)
+    answer = fake.generate
+
+    async def after_every_check(request: object) -> object:
+        await all_checked.wait()  # no reply (and so no record) until every call has passed its check
+        return await answer(request)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(fake, "generate", after_every_check)
+    await asyncio.wait_for(asyncio.gather(*(_ask(org) for _ in range(N_CONCURRENT))), timeout=10)
+    async with in_org(org):
+        total = (await ai.usage()).total
+    limit, one_call = Decimal("0.00003"), Decimal("0.000024")
+    assert total == one_call * (N_CONCURRENT + 1)
+    assert total - limit <= N_CONCURRENT * one_call
+    with pytest.raises(AiLimitReached):
+        await _ask(org)
+
+
 async def test_org_override_beats_default(fake: FakeDriver) -> None:
     from bast.ai.models import AiLimit
     from bast.ai.usage_store import to_micros

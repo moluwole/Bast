@@ -102,9 +102,15 @@ and Bast adds no filter here either.
   that is an agent, and everything above applies.
 - **The limit is your spending guard.** Set `AI_USAGE_LIMIT` so that a loop, a steered call or a flood of
   requests cannot spend without bound. A call at the limit raises `AiLimitReached` and the rest of the app
-  keeps working. A running call finishes, so an organization can end a month slightly over. With a limit set,
-  an unreachable usage store refuses the call (`AiUnavailable`) rather than letting spending go unchecked.
-  Every model needs a `price` for the limit to count its calls.
+  keeps working. The limit is a soft cap: nothing is reserved at the check, so every call that starts under
+  the limit finishes, and N calls in flight at once can overshoot it by up to N times the worst-case cost of
+  one call (`retries + 1` attempts at full input plus `max_output`, twice that for `extract`). Against floods,
+  [rate-limit](features/rate-limiting.md) the actions that call models: that bounds the calls in flight, and
+  so the overshoot. With a limit set, an unreachable usage store refuses the call (`AiUnavailable`) rather
+  than letting spending go unchecked. Every model needs a `price` for the limit to count its calls, and a model
+  whose driver reports cache tokens needs `cache_read` and `cache_write` prices too.
+- **A limit of `0` lifts the cap; it does not block.** To stop an organization calling models, deny it in the
+  policy of the actions that call them.
 - **Keys stay in `config/ai.py`.** Read them with `bast.settings.env("NAME")` so they are `SecretStr`s. Bast
   never logs a key or puts one in an error or a usage record. It never logs a prompt or an answer either:
   usage records are counts, never content, and the logs name the model, an error's type and the provider's

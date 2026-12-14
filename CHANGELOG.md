@@ -14,25 +14,12 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Security
 
-- A GraphQL document's shape is bounded before it is validated, on `POST /graphql` and on a WebSocket
-  `subscribe`: at most `GRAPHQL_MAX_TOKENS` tokens (1000; parsing stops at the first one over), at most
-  `GRAPHQL_MAX_SELECTIONS` selections once its fragments are expanded (600), and at most `GRAPHQL_MAX_OVERLAPS`
-  pairs of overlapping selections (1000: fields with one response name, fragment spreads, or a field and a
-  spread, at one place). Over any of them the document is answered `bad_request` and not validated. An HTTP
-  document is also capped before it is parsed, at `GRAPHQL_MAX_DOCUMENT_BYTES` (64 KiB), and a subscription
-  sent over HTTP is refused after one parse instead of three. Validation errors are located in the document by
-  bisection, not by a scan from its start per error, and GraphQL's "Did you mean" suggestions are only given with
-  `DEBUG` on: each compared an unknown name with every name of its type, and they named the schema's fields. Validation runs on the event loop, and a
-  crafted document of a few kilobytes (263 fragments spread into one selection) held it for a large part of a
-  second. A real document past the defaults needs the setting raised.
+- A GraphQL document with a syntax error is parsed once, not twice, on `POST /graphql` and on a WebSocket
+  `subscribe`: Strawberry answered the error by parsing the document again and scanning it from its start to
+  place the error, so a 64 KiB document with its error at the end held the event loop about twice as long. The
+  error is unchanged: same message, same locations.
 
-- The GraphiQL page (`GRAPHQL_IDE`) no longer keeps its headers editor, where the bearer token or API key
-  goes, in the browser's `localStorage`: header persistence is off, and the headers GraphiQL saves with each
-  query in its history, favourites and tabs are dropped. The headers 2.0.0a1 saved are removed the next time
-  the page loads on that origin. A Strawberry release whose GraphiQL page Bast cannot change this way is
-  refused when the app is built with `GRAPHQL_IDE` on (`ConfigurationError`).
-
-## [2.0.0a1] - 2026-12-11
+## [2.0.0a1] - 2026-12-13
 
 The first pre-release of Bast 2 on PyPI. Bast 2 is a rewrite: it shares the name, the `panther` command
 and the Laravel inspiration with 1.x, and nothing else. An alpha may still change its public API; see
@@ -80,6 +67,25 @@ Install it pinned, `pip install "Bast[sqlite,auth]==2.0.0a1"`. A plain `pip inst
   [Upgrading to 2.0 from 1.x](https://github.com/moluwole/Bast/blob/main/UPGRADE.md#upgrading-to-20-from-1x).
   The last 1.x source is at the [`v1-final`](https://github.com/moluwole/Bast/tree/v1-final) tag.
 - Python 3.12 or newer is required.
+
+### Security
+
+- A GraphQL document's shape is bounded before it is validated, on `POST /graphql` and on a WebSocket
+  `subscribe`: at most `GRAPHQL_MAX_TOKENS` tokens (1000; parsing stops at the first one over), at most
+  `GRAPHQL_MAX_SELECTIONS` selections once its fragments are expanded (600), and at most `GRAPHQL_MAX_OVERLAPS`
+  pairs of overlapping selections (1000: fields with one response name, fragment spreads, or a field and a
+  spread, at one place). Over any of them the document is answered `bad_request` and not validated. An HTTP
+  document is also capped before it is parsed, at `GRAPHQL_MAX_DOCUMENT_BYTES` (64 KiB), and a subscription
+  sent over HTTP is refused after one parse instead of three. Validation errors are located in the document by
+  bisection, not by a scan from its start per error, and GraphQL's "Did you mean" suggestions are only given with
+  `DEBUG` on: each compared an unknown name with every name of its type, and they named the schema's fields.
+  Validation runs on the event loop, and a crafted document of a few kilobytes (263 fragments spread into one
+  selection) held it for a large part of a second. A real document past the defaults needs the setting raised.
+- The GraphiQL page (`GRAPHQL_IDE`) does not keep its headers editor, where the bearer token or API key
+  goes, in the browser's `localStorage`: header persistence is off, and the headers GraphiQL saves with each
+  query in its history, favourites and tabs are dropped. Headers saved there by a development snapshot of
+  `main` are removed the next time the page loads on that origin. A Strawberry release whose GraphiQL page
+  Bast cannot change this way is refused when the app is built with `GRAPHQL_IDE` on (`ConfigurationError`).
 
 [Unreleased]: https://github.com/moluwole/Bast/compare/v2.0.0a1...HEAD
 [2.0.0a1]: https://github.com/moluwole/Bast/releases/tag/v2.0.0a1

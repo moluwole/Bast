@@ -298,7 +298,7 @@ MySQL's `only_full_group_by` mode satisfied on every database.
   cannot, it prints a warning naming the table, and `UPGRADE.md` shows how to rebuild that table. A SQLite
   table made by an older release keeps reusing ids until you rebuild it, and restoring an older backup
   rewinds the counters on any database: see
-  [`UPGRADE.md`](https://github.com/moluwole/Bast/blob/main/UPGRADE.md#unreleased).
+  [`UPGRADE.md`](https://github.com/moluwole/Bast/blob/main/UPGRADE.md#sqlite-no-longer-hands-out-a-deleted-rows-id-again).
 - **CockroachDB (best-effort)** can end a transaction with a serialization error (SQLSTATE `40001`)
   that the client is expected to retry. Bast does not retry it for you: the request fails, so retry it
   from the client. Jobs go through the usual job retries.

@@ -127,7 +127,8 @@ class DriverSuite:
     empty. The suite creates the tables that are missing and, after each test, drops those it created and empties
     the others (a session's own tables are emptied, never dropped). The suite's app is built for each test, and
     the models are mapped again afterwards for the features they had, so an app the session built keeps working.
-    The tests cover matching (every term), ranking by weight, organization isolation, deletion, re-indexing, a
+    The tests cover matching (every term), ranking by weight, organization isolation (of the hits, and of what the
+    driver itself finds and counts), deletion, re-indexing, a
     filter or facet value changed, a rolled-back change, filters, facets, pages, and the facet refusal rule: an
     external backend refuses at startup a model with both facets and a policy scope."""
 
@@ -248,6 +249,26 @@ class DriverSuite:
         assert self.ids(await self.search(acme, "warehouse")) == [ours]
         assert self.ids(await self.search(globex, "warehouse")) == [theirs]
         assert self.ids(await self.search(None, "warehouse")) == []
+
+    async def test_a_query_reads_only_its_organization(self, search_app: "Bast") -> None:
+        """What the driver itself finds, before Bast re-loads it, is one organization's: an external driver's
+        `query` returns no candidate, and its `facets` count no entry, of another organization or of the global
+        partition. (Every hit is re-loaded through the scoped query, so the hits alone would not show a driver
+        that reads every organization; its candidates and its facet counts do.)"""
+        from bast.search import runtime
+        from bast.search.drivers import Entry
+
+        acme, globex = await self.organization("acme"), await self.organization("globex")
+        ours = await self.note(acme, "Merger plan", status="open")
+        theirs = sorted([await self.note(globex, "Merger plan", status="closed") for _ in range(2)])
+        driver = runtime().driver
+        if driver.kind == "external":
+            stray = Entry("SuiteNote", theirs[-1] + 50, None, ("Merger plan", None, None, None), {"status": "draft"})
+            await driver.index([stray])  # an entry in the global partition: no tenant search may read it
+        assert await self._candidates(acme, "merger") == [ours]
+        assert await self._candidates(globex, "merger") == theirs
+        assert (await self.search(acme, "merger", facets=True)).facets == {"status": {"open": 1}}
+        assert (await self.search(globex, "merger", facets=True)).facets == {"status": {"closed": 2}}
 
     async def test_no_organization_finds_nothing(self, search_app: "Bast") -> None:
         """A caller with no organization gets an empty page of a tenant model: no hits, and no facet counts."""

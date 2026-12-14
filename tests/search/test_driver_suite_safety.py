@@ -3,6 +3,7 @@ does (`BAST_TEST_DATABASE_URL` first, one database per xdist worker, the `test`-
 table it did not create, and leaves the models an app of the session mapped."""
 
 from pathlib import Path
+from typing import Any
 
 import pytest
 from sqlalchemy import func, inspect, select
@@ -12,6 +13,7 @@ from bast.database import Database
 from bast.database.engine import create_engine
 from bast.models import registry
 from bast.organizations import Organization
+from bast.search.drivers.memory import MemoryDriver
 from bast.search.tables import create_search_tables, entries
 from bast.testing import pytest as plugin
 from bast.testing.search import DriverSuite, suite_database_url
@@ -114,3 +116,57 @@ async def test_an_app_of_the_session_keeps_its_models_mapped(
     assert Organization.__bast__.mapped
     async with context(actor=SYSTEM, org=None):
         assert [org.slug for org in await Organization.query().get()] == ["acme"]
+
+
+class OrgBlind(MemoryDriver):
+    """Indexes each organization's entries in their own partition, but `query` and `facets` read every partition of
+    the model, the global one included (Shadow's probe: it passed the whole suite)."""
+
+    def _matched(self, model: str, terms: Any, organization_id: int | None, filters: Any) -> Any:  # pyright: ignore[reportIncompatibleMethodOverride]
+        found: list[Any] = []
+        for name, org in list(self._entries):  # pyright: ignore[reportPrivateUsage]
+            if name == model:
+                found += MemoryDriver._matched(self, model, terms, org, filters)  # pyright: ignore[reportPrivateUsage]
+        return sorted(found, key=lambda item: (-item[0], item[1].record_id))
+
+
+class OrgBlindSuite(DriverSuite):
+    backend = "orgblind"
+
+
+async def suite_failures(suite: DriverSuite, tmp_path: Path) -> list[str]:
+    """The names of the suite's tests (those run on its app) that fail on its backend."""
+    failed: list[str] = []
+    tmp_path.mkdir()
+    for name in sorted(dir(DriverSuite)):
+        test = getattr(suite, name)
+        if not name.startswith("test_") or "search_app" not in inspect_signature(test):
+            continue
+        (tmp_path / name).mkdir(exist_ok=True)
+        async with suite.app(tmp_path / name) as app:
+            try:
+                await test(app)
+            except AssertionError:
+                failed.append(name)
+    return failed
+
+
+def inspect_signature(function: Any) -> list[str]:
+    import inspect as pyinspect
+
+    return list(pyinspect.signature(function).parameters)
+
+
+async def test_the_suite_fails_a_driver_that_reads_other_organizations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Shadow M2: a driver whose `query` and `facets` read another organization's entries (or the global
+    partition's) fails the suite, though every hit is re-loaded through the scoped query and so looks right."""
+    from bast.search.drivers import register_driver
+
+    monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
+    monkeypatch.delenv("TEST_DATABASE_URL", raising=False)
+    monkeypatch.delenv("BAST_TEST_DATABASE_URL", raising=False)
+    register_driver("orgblind", lambda language: OrgBlind())
+    assert await suite_failures(OrgBlindSuite(), tmp_path / "orgblind")
+    assert await suite_failures(MemorySuite(), tmp_path / "memory") == []

@@ -146,8 +146,9 @@ them to the database as bound values:
   fields; `"late fee"` finds the two words next to each other, in that order.
 - Everything else is a separator, engine operators included: `late AND -fee*` is the three words `late`, `and` and
   `fee`. An unclosed quote is ignored, and its text read as plain words.
-- Case never matters, on any database. The words reach the database as typed, and it folds them the way it folds
-  the text it stores, so a word typed as it is written is found: `Straße`, `İstanbul`, `ﬁnance`.
+- Case does not matter for most letters. The words reach the database as typed, and it folds them the way it folds
+  the text it stores, so a word typed as it is written is always found, on every database: `Straße`, `İstanbul`,
+  `ﬁnance`. A few letters do not fold alike across case everywhere (see [Per database](#per-database)).
 - A text with no word in it (`!!!`, `***`, `_`) is `InvalidInput`: `The search text is not usable: Use at least one
   letter or digit` (details key `q`). So is an empty one, one over 200 characters, or one with over 32 words and
   phrases.
@@ -215,12 +216,20 @@ list. A system actor skips the policy scopes, as it does for `list`; it never sk
 On the `database` backend this is one statement: the scoped query joined to the search entries. A backend other
 than `database` keeps its own index: what it finds is loaded again through the scoped query, and a hit the caller
 may not see is dropped. A page can then come back shorter than `first`. It carries a cursor only when a further hit
-the caller may see was found; past 10 batches of hidden candidates the page ends there, with no cursor, so a
-search of a word that many hidden records hold can come back short, or empty, though visible records hold it too.
+the caller may see was found. A page reads at most **500 candidates** past where it starts (or `first + 1`, for a
+larger page), whatever `first` is; past that the page ends, with no cursor, so a search of a word that many hidden
+records hold can come back short, or empty, though visible records hold it too.
+
+**On such a backend, the shape of a page can reveal hidden records.** A caller who knows a visible record holds a
+word, and sees a page come back short or empty without it, learns that more than 500 records they cannot see hold
+the word too and rank above it. The budget does not depend on `first`, so varying it tells them no more than that;
+how long the search takes is a second, rougher signal of how many hidden records it read. This stays inside the
+caller's organization (the driver reads only its partition), and never happens on the `database` backend, which
+filters in the database. Weigh it before you put a scoped model on an external backend.
 Such a backend's cursor counts the candidates the scopes hid as well as the hits, so it is **sealed** with a key
 derived from `APP_KEY` (AES-GCM, with the `cryptography` package): it reads as nothing, and a changed one is refused.
-So such a backend needs `APP_KEY` (at least 32 bytes) and the `cryptography` package: the app does not start without them. How long a search takes still grows with
-the hidden candidates it reads. Such a backend counts facets in its own index, which holds every record, so a model
+So such a backend needs `APP_KEY` (at least 32 bytes) and the `cryptography` package: the app does not start
+without them. Such a backend counts facets in its own index, which holds every record, so a model
 that declares both `facets` and a policy scope stops startup on it, and a search asking for its facets is refused
 if a scope is registered after startup.
 
@@ -290,6 +299,9 @@ Search runs on each supported database's own full-text search. They differ, and 
   apart). On SQL Server and SQLite it does not. The snippet then marks the phrase's words in one field only.
 - **CJK text is not split into words** on any database: Chinese, Japanese and Korean text without spaces is one
   long word to every engine, so `日本語` does not find `日本語のテキスト`.
+- **Letters that fold differently across case**: SQL Server does not match `İstanbul` with `istanbul` or
+  `ISTANBUL` (nor the reverse), nor `Straße` with `STRAẞE`; PostgreSQL does not match a final sigma with the other
+  (`ΣΑΣ` with `σας`). Typed as it is stored, each is found.
 - **Full-width Latin letters** (`ａｌｐｈａ`) find `alpha` on MySQL, MariaDB and SQL Server, whose collation or word
   breaker unifies them; not on PostgreSQL 16 or SQLite.
 

@@ -133,6 +133,44 @@ async def test_concurrent_calls_just_under_the_limit_all_pass_and_overshoot_by_a
         await _ask(org)
 
 
+async def test_concurrent_calls_that_retry_overshoot_by_at_most_every_attempt_of_each(
+    app: Bast, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Quinn L6: the documented worst case. N calls pass the check together, and each then fails `retries`
+    times before it answers; every attempt is recorded at its cost, so the overshoot is at most N × (`retries`
+    + 1) attempts (here 3 of 24 millionths each), and the next call is refused."""
+    from bast import ai
+    from bast.ai.driver import TemporaryError, Usage
+
+    org = await new_organization("Acme")
+    with fake_ai(app, no_backoff=True) as fake:
+        fake.script(*(reply() for _ in range(N_CONCURRENT + 1)))
+        await _ask(org)  # 24 millionths: just under the limit of 30
+        all_checked = asyncio.Barrier(N_CONCURRENT)
+        answer = fake.generate
+        attempts: dict[object, int] = {}
+
+        async def fail_twice_after_every_check(request: object) -> object:
+            task = asyncio.current_task()
+            attempts[task] = attempts.get(task, 0) + 1
+            if attempts[task] == 1:
+                await all_checked.wait()  # no record until every call has passed its check
+            if attempts[task] <= 2:
+                raise TemporaryError("overloaded", usage=Usage(input=1, output=1))
+            return await answer(request)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(fake, "generate", fail_twice_after_every_check)
+        await asyncio.wait_for(asyncio.gather(*(_ask(org) for _ in range(N_CONCURRENT))), timeout=10)
+        async with in_org(org):
+            total = (await ai.usage()).total
+        limit, one_attempt, attempts_per_call = Decimal("0.00003"), Decimal("0.000024"), 3
+        assert sorted(attempts.values()) == [attempts_per_call] * N_CONCURRENT
+        assert total == one_attempt * (1 + N_CONCURRENT * attempts_per_call)
+        assert total - limit <= N_CONCURRENT * attempts_per_call * one_attempt
+        with pytest.raises(AiLimitReached):
+            await _ask(org)
+
+
 async def test_org_override_beats_default(fake: FakeDriver) -> None:
     from bast.ai.models import AiLimit
     from bast.ai.usage_store import to_micros

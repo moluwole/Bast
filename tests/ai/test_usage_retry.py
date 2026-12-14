@@ -47,17 +47,21 @@ async def store(app: Bast) -> AsyncIterator[DatabaseUsage]:
 
 
 class FlakySave:
-    """`AiUsage.save` that fails (`OSError`) or hangs while told to, then writes for real."""
+    """`AiUsage.save` that fails (`OSError`) or hangs while told to, then writes for real; a record whose action
+    is in `bad` always fails (a row the database refuses)."""
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch, mode: str = "fail") -> None:
         from bast.ai.models import AiUsage
 
         self.mode: str | None = mode
+        self.bad: set[str] = set()
         self.real = AiUsage.save
+        self.saves = 0
         flaky = self
 
         async def save(record: Any) -> None:
-            if flaky.mode == "fail":
+            flaky.saves += 1
+            if flaky.mode == "fail" or record.action in flaky.bad:
                 raise OSError("connection refused")
             if flaky.mode == "hang":
                 await asyncio.Event().wait()
@@ -82,7 +86,7 @@ def _warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
 
 
 def test_the_bounds_are_module_constants() -> None:
-    assert (RECORD_TIMEOUT, RETRY_QUEUE_SIZE, SHUTDOWN_DRAIN_TIMEOUT) == (2, 1000, 5)
+    assert (RECORD_TIMEOUT, RETRY_QUEUE_SIZE, SHUTDOWN_DRAIN_TIMEOUT) == (0.5, 1000, 5)  # R46: 0.5 s a record
 
 
 async def test_a_record_that_hangs_returns_at_its_timeout_and_lands_later(
@@ -232,3 +236,159 @@ async def test_a_starved_pool_does_not_fail_the_group_and_every_row_lands(
             await asyncio.wait_for(ai_runtime.usage.drained(), timeout=10)
             assert [r.outcome for r in await usage_rows()] == ["succeeded"] * 3
             await ai_runtime.usage.close()
+
+
+# --- the shutdown drain (Cody L1, L2; Quinn L3) ------------------------------------------------------------
+
+
+async def test_shutdown_writes_each_queued_record_on_its_own_so_a_bad_one_loses_only_itself(
+    store: DatabaseUsage, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    flaky = FlakySave(monkeypatch)
+    monkeypatch.setattr("bast.ai.usage_store.RETRY_FIRST_WAIT", 60.0)  # the retry never runs: shutdown writes them
+    for action in ("one", "bad", "three"):
+        await store.record(_row(action=action))
+    flaky.mode = None
+    flaky.bad = {"bad"}
+    await asyncio.wait_for(store.close(), timeout=SHUTDOWN_DRAIN_TIMEOUT + 1)
+    assert [r.action for r in await usage_rows()] == ["one", "three"]
+    assert _warnings(caplog)[-1] == (
+        "AI usage store (database): 1 usage records could not be written before shutdown (OSError) and are lost"
+    )
+
+
+async def test_shutdown_writes_a_record_queued_while_it_drains(
+    store: DatabaseUsage, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Quinn L3: a late writer (a job still running) queues a record while the drain is writing: the drain
+    writes it too, rather than clearing it unlogged."""
+    monkeypatch.setattr("bast.ai.usage_store.RECORD_TIMEOUT", 0.05)
+    monkeypatch.setattr("bast.ai.usage_store.RETRY_FIRST_WAIT", 60.0)
+    flaky = FlakySave(monkeypatch)
+    await store.record(_row(action="early"))
+    flaky.mode = None
+    real = DatabaseUsage._write  # pyright: ignore[reportPrivateUsage]
+    draining, release = asyncio.Event(), asyncio.Event()
+
+    async def held(self: DatabaseUsage, batch: list[dict[str, Any]], **kwargs: Any) -> Any:
+        if not draining.is_set():
+            draining.set()
+        await release.wait()  # every write waits: the drain's first, and the late record's (it times out)
+        return await real(self, batch, **kwargs)
+
+    monkeypatch.setattr(DatabaseUsage, "_write", held)
+    closing = asyncio.ensure_future(store.close())
+    await asyncio.wait_for(draining.wait(), timeout=5)
+    await store.record(_row(action="late"))  # times out against the held write: queued during the drain
+    release.set()
+    await asyncio.wait_for(closing, timeout=SHUTDOWN_DRAIN_TIMEOUT + 1)
+    assert sorted(r.action for r in await usage_rows()) == ["early", "late"]
+    assert not any("are lost" in message for message in _warnings(caplog))
+
+
+async def test_a_driver_that_fails_to_close_does_not_stop_the_usage_drain(
+    app: Bast, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Cody L2: a driver's `close()` that raises is logged (its name and the error's type) and the shutdown
+    carries on: the queued usage is still written."""
+    flaky = FlakySave(monkeypatch)
+    monkeypatch.setattr("bast.ai.usage_store.RETRY_FIRST_WAIT", 60.0)
+    ai = get_hooks().ai
+    assert ai is not None and isinstance(ai.usage, DatabaseUsage)
+    await ai.usage.record(_row(action="queued"))
+    flaky.mode = None
+
+    async def broken_close(self: FakeDriver) -> None:
+        raise RuntimeError("the SDK's client is already closed: sk-secret")
+
+    monkeypatch.setattr(FakeDriver, "close", broken_close)
+    for hook in get_hooks().shutdown:
+        await hook()
+    assert [r.action for r in await usage_rows()] == ["queued"]
+    failures = [r.getMessage() for r in caplog.records if r.name == "bast.modules.ai"]
+    assert failures == ["AI driver main failed to close (RuntimeError); shutdown carries on"]
+    assert "sk-secret" not in caplog.text
+
+
+# --- the retry's own rules (Quinn L4) ----------------------------------------------------------------------
+
+
+async def test_the_retry_waits_double_after_each_failure_up_to_its_cap(
+    store: DatabaseUsage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("bast.ai.usage_store.RETRY_FIRST_WAIT", 1.0)
+    monkeypatch.setattr("bast.ai.usage_store.RETRY_MAX_WAIT", 5.0)
+    flaky = FlakySave(monkeypatch)
+    waits: list[float] = []
+    real_sleep = asyncio.sleep
+
+    async def sleep(seconds: float) -> None:
+        waits.append(seconds)
+        if len(waits) >= 6:
+            flaky.mode = None  # the database comes back
+        await real_sleep(0)
+
+    monkeypatch.setattr("bast.ai.usage_store.asyncio.sleep", sleep)
+    await store.record(_row())
+    await asyncio.wait_for(store.drained(), timeout=10)
+    assert waits == [1.0, 2.0, 4.0, 5.0, 5.0, 5.0]
+    assert len(await usage_rows()) == 1
+
+
+async def test_the_retry_writes_the_queue_a_batch_at_a_time(store: DatabaseUsage, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("bast.ai.usage_store.RETRY_BATCH", 2)
+    flaky = FlakySave(monkeypatch)
+    for n in range(5):
+        await store.record(_row(action=f"r{n}"))
+    batches: list[int] = []
+    real = DatabaseUsage._write  # pyright: ignore[reportPrivateUsage]
+
+    async def counted(self: DatabaseUsage, batch: list[dict[str, Any]], **kwargs: Any) -> Any:
+        batches.append(len(batch))
+        return await real(self, batch, **kwargs)
+
+    monkeypatch.setattr(DatabaseUsage, "_write", counted)
+    flaky.mode = None
+    await asyncio.wait_for(store.drained(), timeout=10)
+    assert batches == [2, 2, 1]
+    assert [r.action for r in await usage_rows()] == [f"r{n}" for n in range(5)]
+
+
+async def test_a_write_out_of_conflict_attempts_is_queued(store: DatabaseUsage, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every attempt conflicts (`InvalidInput`, as a unique key's refusal is): after `TOTAL_ATTEMPTS`, the
+    record goes to the retry queue like any failed write, and lands once the conflicts stop."""
+    from bast.ai.models import AiTotal
+    from bast.errors import InvalidInput
+
+    monkeypatch.setattr("bast.ai.usage_store.TOTAL_ATTEMPTS", 3)
+    real = AiTotal.save
+    conflicts = [0]
+    conflicting = True
+
+    async def save(total: Any) -> None:
+        if conflicting:
+            conflicts[0] += 1
+            raise InvalidInput("unique")
+        await real(total)
+
+    monkeypatch.setattr(AiTotal, "save", save)
+    await store.record(_row())
+    assert conflicts[0] == 3
+    assert await usage_rows() == []  # each attempt rolled its row back
+    conflicting = False
+    await asyncio.wait_for(store.drained(), timeout=10)
+    assert len(await usage_rows()) == 1
+
+
+async def test_shutdown_says_how_many_were_dropped_from_a_full_queue_since_start_up(
+    store: DatabaseUsage, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr("bast.ai.usage_store.RETRY_QUEUE_SIZE", 1)
+    flaky = FlakySave(monkeypatch)
+    for action in ("one", "two", "three"):
+        await store.record(_row(action=action))
+    flaky.mode = None
+    await asyncio.wait_for(store.close(), timeout=SHUTDOWN_DRAIN_TIMEOUT + 1)
+    assert _warnings(caplog)[-1] == (
+        "AI usage store (database): 2 usage records were dropped from a full retry queue since start-up"
+    )

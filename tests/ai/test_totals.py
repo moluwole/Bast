@@ -486,3 +486,239 @@ async def test_reconcile_totals_forgets_the_remembered_totals_of_its_month(store
     assert store._remembered(org, "2027-05") is None  # pyright: ignore[reportPrivateUsage]
     assert await store.total(org, "2027-05") == Decimal(0)
     assert store._remembered(org, "2027-06") == 5  # pyright: ignore[reportPrivateUsage]
+
+
+# --- the totals this context wrote, with no TTL (R43) ------------------------------------------------------
+
+
+ON_SNAPSHOT_DATABASE = database_url(Path(".")).split(":", 1)[0].split("+", 1)[0] in ("mysql", "mariadb")
+
+
+@pytest.mark.parametrize("limit", [Decimal("0.00003")])
+async def test_an_action_calling_in_a_loop_with_calls_minutes_apart_reaches_its_limit(
+    fake: FakeDriver, store: DatabaseUsage
+) -> None:
+    """Quinn H1: on MySQL and MariaDB the action's snapshot never shows its own calls, and the process's memory
+    of them lasts 60 s. Each call here comes 61 s after the last (the store's own clock), so only the totals
+    kept on the action's context, for its whole lifetime, stop it. It can fail only on a repeatable-read
+    database (MySQL, MariaDB): elsewhere the read itself is fresh."""
+    from bast.actions import Action
+    from bast.organizations import Organization
+
+    now = [1000.0]
+    store._clock = lambda: now[0]  # pyright: ignore[reportPrivateUsage]
+
+    class AskEveryMinuteAndABit(Action):
+        """Queries, then asks the model once every 61 s until the limit stops it (10 calls at most)."""
+
+        policy = "public"
+
+        async def handle(self, ctx: bast.Context) -> int:
+            from bast import ai
+
+            await Organization.query().count()  # the action now holds its connection and, on MySQL, its snapshot
+            for calls in range(10):
+                now[0] += 61.0  # more than WRITTEN_TOTAL_TTL since the last call
+                try:
+                    await ai.generate("hi")
+                except AiLimitReached:
+                    return calls
+            return 10
+
+    org = await new_organization("Acme")
+    fake.script(*(reply() for _ in range(10)))
+    calls = await run_action(
+        spec_for(AskEveryMinuteAndABit), {}, actor=bast.system("t"), organization_id=org, via="internal"
+    )
+    assert calls == 2  # 24, then 48, then refused
+
+
+@pytest.mark.parametrize("limit", [Decimal("0.00003")])
+async def test_a_context_remembers_the_totals_its_calls_wrote_past_the_ttl(
+    fake: FakeDriver, store: DatabaseUsage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The same rule on every database: a read that stays as old as the context's snapshot (stubbed here)
+    still answers at least what the context's own calls committed, however long ago."""
+    import bast.ai.usage_store as usage_store
+    from bast import ai
+
+    now = [1000.0]
+    store._clock = lambda: now[0]  # pyright: ignore[reportPrivateUsage]
+    org = await new_organization("Acme")
+    fake.script(reply(), reply(), reply())
+    real = usage_store._current_total  # pyright: ignore[reportPrivateUsage]
+    stale = [False]
+
+    async def snapshot(key: int, month: str) -> Any:
+        return None if stale[0] else await real(key, month)  # the snapshot: taken before any call
+
+    monkeypatch.setattr(usage_store, "_current_total", snapshot)
+    async with in_org(org):
+        stale[0] = True
+        await ai.generate("hi")
+        now[0] += 3600.0
+        await ai.generate("hi")
+        now[0] += 3600.0
+        with pytest.raises(AiLimitReached):
+            await ai.generate("hi")
+    async with in_org(org):  # a new context remembers nothing of the last one's: its own read decides
+        stale[0] = False
+        with pytest.raises(AiLimitReached):
+            await ai.generate("hi")
+
+
+# --- the records still queued count (R44) ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("limit", [Decimal("0.00003")])
+async def test_a_check_counts_this_processs_queued_records(store: DatabaseUsage, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Shadow L1: records waiting in the retry queue are not in the table yet, but the check counts them."""
+    from bast.ai.models import AiUsage
+
+    real = AiUsage.save
+    failing = True
+
+    async def save(record: Any) -> None:
+        if failing:
+            raise OSError("connection refused")
+        await real(record)
+
+    monkeypatch.setattr(AiUsage, "save", save)
+    monkeypatch.setattr("bast.ai.usage_store.RETRY_FIRST_WAIT", 60.0)  # the queue stays queued for the test
+    org, other = await new_organization("Acme"), await new_organization("Bolt")
+    await store.record(_row(org))
+    await store.record(_row(org))  # 48 millionths queued: over the limit of 30
+    await store.record(_row(other, "0.000010"))
+    assert await _totals() == []
+    with pytest.raises(AiLimitReached):
+        await store.check(org)
+    assert await store.check(other) == Decimal("0.00003")  # another organization's queue is its own
+    assert await store.total(org, current_month()) == Decimal("0.000048")
+    failing = False
+
+
+# --- the check inside the caller's transaction (Cody: Postgres) --------------------------------------------
+
+
+@pytest.mark.parametrize("limit", [Decimal("0.00003")])
+async def test_a_failed_check_in_the_actions_transaction_leaves_it_usable(
+    fake: FakeDriver, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The check reads in the action's own transaction once it holds a connection (R36). A statement of the
+    check that fails must not leave that transaction aborted (Postgres aborts a transaction on any failed
+    statement): the check runs in a savepoint, so an action that falls back on `AiUnavailable` can still query
+    and commit. On the other databases a failed statement leaves the transaction usable anyway."""
+    from bast.actions import Action
+    from bast.ai.usage_store import DatabaseUsage
+    from bast.errors import AiUnavailable
+    from bast.organizations import Organization
+
+    from bast._context import current_context
+
+    ran: list[bool] = []
+
+    async def broken(self: DatabaseUsage, organization_id: int | None) -> None:
+        session = current_context().session
+        ran.append(session.in_transaction())  # the action's own transaction (R36)
+        await session.execute(sa.text("SELECT no_such_column FROM bast_ai_totals"))
+
+    monkeypatch.setattr(DatabaseUsage, "_limit_for", broken)
+
+    class FallBack(Action):
+        """Queries, asks the model, and writes a record whatever the answer."""
+
+        policy = "public"
+
+        async def handle(self, ctx: bast.Context) -> str:
+            from bast import ai
+
+            await Organization.query().count()
+            try:
+                answer = await ai.generate("hi")
+            except AiUnavailable:
+                answer = "fallback"
+            await Organization(name="After", slug="after").save()
+            return answer
+
+    org = await new_organization("Acme")
+    fake.script(reply())
+    assert await run_action(spec_for(FallBack), {}, actor=bast.system("t"), organization_id=org, via="internal") == (
+        "fallback"
+    )
+    assert ran == [True]
+    async with in_org(None, "test.read"):
+        assert await Organization.where(slug="after").first() is not None
+
+
+# --- the stale delete's warning (Cody) ---------------------------------------------------------------------
+
+
+async def test_a_conflicting_increment_is_retried_under_an_error_warning_filter(
+    store: DatabaseUsage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An app's suite with `filterwarnings = ["error"]`, and a store built before this test's warning filters
+    were set (the store's own filter long gone): the expected empty delete still neither shows nor raises, and
+    the increment tries again at once instead of going to the retry queue."""
+    import warnings
+
+    import bast.ai.usage_store as usage_store
+    from bast.ai.models import AiTotal
+
+    org = await new_organization("Acme")
+    await store.record(_row(org))
+    async with bast.context(actor=READER, org=None, label="test.read"):
+        stale = await AiTotal.where(organization_id=org).first_or_fail()
+    await store.record(_row(org))
+    real = usage_store._current_total  # pyright: ignore[reportPrivateUsage]
+    reads = 0
+
+    async def stale_first(key: int, month: str) -> Any:
+        nonlocal reads
+        reads += 1
+        return stale if reads == 1 else await real(key, month)
+
+    monkeypatch.setattr(usage_store, "_current_total", stale_first)
+    with warnings.catch_warnings():
+        warnings.resetwarnings()
+        warnings.simplefilter("error")
+        await store.record(_row(org))
+    assert reads == 2  # tried again at once: not queued
+    assert await _totals() == [(org, current_month(), 72)]
+
+
+# --- SQLite: the row and its total on the action's session (Quinn L2, M-e) ---------------------------------
+
+
+@pytest.mark.skipif(not ON_SQLITE, reason="SQLite only: the row and its total go on the action's session")
+async def test_on_sqlite_a_failed_total_on_the_actions_session_leaves_no_row_counted_without_it(
+    fake: FakeDriver, store: DatabaseUsage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The row and its total are one savepoint in the action's transaction: a total that fails takes its row
+    back with it, and the retry writes both once the action has let go of SQLite's write lock."""
+    from bast.ai.models import AiTotal
+
+    real = AiTotal.save
+    fails = [1]
+
+    async def save(total: Any) -> None:
+        if fails[0]:
+            fails[0] -= 1
+            raise OSError("disk I/O error")
+        await real(total)
+
+    monkeypatch.setattr(AiTotal, "save", save)
+    org = await new_organization("Acme")
+    fake.script(reply())
+    await run_action(spec_for(_write_then_ask()), {"fail": False}, actor=bast.system("t"), organization_id=org, via="internal")
+    await asyncio.wait_for(store.drained(), timeout=10)
+    assert len(await usage_rows()) == 1
+    assert await _totals() == [(org, current_month(), 24)]
+
+
+@pytest.mark.skipif(not ON_SQLITE, reason="SQLite only: the row and its total go on the action's session")
+async def test_on_sqlite_a_total_on_the_actions_session_is_not_remembered(fake: FakeDriver, store: DatabaseUsage) -> None:
+    """Quinn M-e: that total is not committed until the action is, and can still roll back with it."""
+    org = await new_organization("Acme")
+    fake.script(reply())
+    await run_action(spec_for(_write_then_ask()), {"fail": False}, actor=bast.system("t"), organization_id=org, via="internal")
+    assert store._remembered(org, current_month()) is None  # pyright: ignore[reportPrivateUsage]

@@ -101,6 +101,10 @@ class Context:
     statement_timeout: float | None = field(default=None, repr=False)
     """Seconds the database may take over any one statement of the context, where the dialect can stop one
     (`open_context(statement_timeout=...)`); None: no bound."""
+    ai_totals: dict[tuple[int, str], int] = field(default_factory=lambda: dict[tuple[int, str], int](), repr=False)
+    """The AI usage totals this context's own model calls committed, in millionths, by (organization key, month):
+    kept by `bast.ai.usage_store` for the context's lifetime, so a limit check read in the context's own
+    snapshot (MySQL, MariaDB) still sees them (R43)."""
     # Framework-internal state, set by the jobs runtime's chunked loop (see `bast.jobs.chunks`).
     chunks_committed: int | None = field(default=None, repr=False)
     """Committed chunks of the running job's `chunks` loop; None if it never started one."""

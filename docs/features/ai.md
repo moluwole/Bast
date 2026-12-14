@@ -158,7 +158,7 @@ DATABASE_MAX_OVERFLOW` such calls at once, and about that many divided by the mo
 second: a pool of 15 and a 10-second model is 1.5 calls a second, however idle the CPU. An action that calls
 the model **before** it touches the database holds no connection while it waits. The limit check never needs
 a second connection (it reads on the action's own once it holds one), and a usage record that cannot get one
-within 2 seconds is queued and written once a connection is free (see
+within half a second is queued and written once a connection is free (see
 [If the usage store is down](#if-the-usage-store-is-down)), so a full pool slows calls down but does not
 deadlock them.
 
@@ -356,10 +356,11 @@ The deadline bounds the limit check and the attempts, not the usage write: a rep
 never turned into `AiUnavailable` because recording it was slow. A limit check that has not answered by the
 deadline (a starved connection pool, a slow store) fails closed: `AiUnavailable`, and nothing is sent.
 
-**Size the connection pool for it.** With the database store, the limit check and each usage record use a
-connection of their own, not the action's. So each AI call in an action that already holds a connection
-takes a second one, for the check and the records: allow for one more connection per AI call running at
-once.
+**The connection pool.** With the database store, the limit check of an action that already holds a
+connection reads on that connection, so it never waits for a second one. Each usage record is written on a
+connection of its own (so a rolled-back action's usage still counts), and one that cannot get a connection
+within half a second is queued and written later. See
+[Where to call a model from](#where-to-call-a-model-from) for sizing the pool for the model's latency.
 
 ## Usage and limits
 
@@ -452,19 +453,27 @@ the history, for your own reports and billing disputes.
   take turns on its total; records of different organizations do not wait on each other.
 - **What a record costs.** A priced record adds three statements to its own transaction: the total's read,
   its delete and its insert. A record that lost a conflict pays its transaction again. The caller waits for
-  none of it longer than the record's 2 seconds (see
+  none of it longer than the record's half a second (see
   [If the usage store is down](#if-the-usage-store-is-down)).
 - **A record has an id of its own (`record_id`)**, made before its first write. A retry skips the records
   already written, so a write whose commit landed though Bast saw it fail (a timeout just after the commit)
   counts once.
 - **A check in an action that has queried reads in that action's transaction** (so it needs no second
-  connection). On MySQL and MariaDB that transaction reads one snapshot, taken at its first query, which
-  shows none of the usage recorded since, the action's own calls included. So each process also remembers,
-  for 60 seconds (`WRITTEN_TOTAL_TTL`), the last total it wrote for each organization and month, and a check
-  counts the larger of the two: an action that calls the model in a loop reaches its limit. What other
-  processes recorded since the action's snapshot can still be missed; those are calls that were in flight
-  together, so the overshoot stays within the bound in [The limit](#the-limit). `reconcile_totals` clears the
-  remembered totals of the month it repairs.
+  connection), inside a savepoint: a statement of the check that fails is rolled back to it, so the action's
+  transaction stays usable (Postgres would otherwise refuse every later statement), and an action that falls
+  back on `AiUnavailable` can still query and commit. Should the deadline cut the check off in the middle of
+  a statement, the database driver can still leave the action's transaction unusable: let `AiUnavailable`
+  end such an action rather than carry on.
+- **The check counts what it cannot read yet.** On MySQL and MariaDB the action's transaction reads one
+  snapshot, taken at its first query, which shows none of the usage recorded since, the action's own calls
+  included. So the context keeps the total its own calls committed for as long as it lives (whatever the
+  time between its calls), each process remembers for 60 seconds (`WRITTEN_TOTAL_TTL`) the last total it
+  wrote for each organization and month, and a check counts the largest of the three: an action that calls
+  the model in a loop reaches its limit. To that it adds the cost of the records this process still holds in
+  its retry queue (below) for that organization and month. What other processes recorded since the action's
+  snapshot can still be missed; those are calls that were in flight together, so the overshoot stays within
+  the bound in [The limit](#the-limit). `reconcile_totals` clears the process's remembered totals of the
+  month it repairs (a context's own, which only err high, last until the context ends).
 - **The totals follow the records, not the other way round.** Deleting usage rows does not lower a total:
   see [Keeping and deleting usage rows](#keeping-and-deleting-usage-rows) for how to repair it.
 - **The Redis store needs Redis 7.** It sets each total's expiry with `EXPIRE ... NX`, which Redis 6 rejects:
@@ -490,7 +499,13 @@ need them (for billing disputes, say) and delete the rest.
 for a past month. To bring a month's totals back in line with the rows that are left, run
 `bast.ai.usage_store.reconcile_totals(month)`: it recomputes every organization's total for that month from
 its rows (a total with no rows left becomes 0) and returns how many it changed. It is safe while calls are
-running: a record that lands meanwhile conflicts with the repair, and one of the two tries again. To drop
+running: a record that lands meanwhile conflicts with the repair, and one of the two tries again.
+
+**`reconcile_totals` on the current month lowers what the limit counts** by the cost of every row deleted
+from it: the organization can spend that again this month. It is meant for closed months (and for totals
+lost or edited by hand). To erase a person from the current month, keep their rows and remove their id
+instead (`pseudonymize_usage_of` below): the cost stays counted. Delete their rows, if you must, only once
+the month is over, or do not reconcile the current month after deleting. To drop
 past months' totals along with their rows, delete their `AiTotal` rows too, as `delete_usage_before` below
 does. The same repair applies if totals are ever lost or edited by hand.
 
@@ -529,9 +544,19 @@ async def delete_usage_before(month: str) -> int:
     return await delete_in_batches(AiUsage, month__lt=month)
 
 
-async def delete_usage_of(actor_type: str, actor_id: str) -> int:
-    """One caller's usage rows: a user's are actor_type "user" and their id as a string."""
-    return await delete_in_batches(AiUsage, actor_type=actor_type, actor_id=actor_id)
+async def pseudonymize_usage_of(actor_type: str, actor_id: str) -> int:
+    """One caller's usage rows kept, cost and all, without their id (a user's are actor_type "user" and their
+    id as a string): the month's total, and so the limit, still counts them."""
+    changed = 0
+    while True:
+        async with bast.context(actor=RETENTION, org=None, label="ai.retention"):
+            batch = await AiUsage.where(actor_type=actor_type, actor_id=actor_id).limit(BATCH).get()
+            for row in batch:
+                row.actor_id = None
+                await row.save()
+        changed += len(batch)
+        if len(batch) < BATCH:
+            return changed
 
 
 async def forget_organization(organization_id: int) -> int:
@@ -544,19 +569,20 @@ async def forget_organization(organization_id: int) -> int:
 async def retention() -> None:
     assert await delete_usage_before("2000-01") == 0  # no row is that old
     assert await forget_organization(42) == 0  # no organization 42 here
-    assert await delete_usage_of("system", "docs") > 0  # the calls this page made so far
-    # the totals back in line with the rows left (the fake's calls on this page cost nothing: none moves)
-    assert await reconcile_totals(current_month()) == 0
+    assert await pseudonymize_usage_of("system", "docs") > 0  # the calls this page made so far
+    # a closed month's totals back in line with the rows left (none that old here: nothing moves)
+    assert await reconcile_totals("2000-01") == 0
     async with bast.context(actor=RETENTION, org=None):
         assert await AiUsage.where(actor_id="docs").count() == 0
-        assert await AiTotal.where(month=current_month(), total_micros__gt=0).count() == 0
+        assert await AiUsage.where(actor_type="system", actor_id=None, month=current_month()).count() > 0
 
 
 asyncio.run(retention())
 ```
 
-To keep rows for billing but not the person behind them, you can instead load a user's rows and set
-`actor_id` to `None` before you save them.
+`pseudonymize_usage_of` keeps the rows for billing but not the person behind them. Deleting them instead
+(`delete_in_batches(AiUsage, actor_type=..., actor_id=...)`) lowers no total either, until a
+`reconcile_totals` of their month.
 
 ### If the usage store is down
 
@@ -569,12 +595,16 @@ To keep rows for billing but not the person behind them, you can instead load a 
   checked, so an unreachable Redis cannot stop a call. With a limit, an unreachable Redis fails the check
   closed in the same way.
 - **With the log-only store there is nothing to reach**, so nothing can fail.
-- **With the database store, a record that cannot be written in 2 seconds is queued for retry.** The answer
+- **With the database store, a record that cannot be written in half a second is queued for retry.** The answer
   is kept, and the caller waits no longer than that for its usage. The row waits in memory, in a queue of at
   most 1,000 rows, and a background task writes it with backoff once the database answers again. When the
   queue is full, the oldest row is dropped. The warning (at most one a minute) says how many rows were queued
-  and how many dropped since the last one. At shutdown, Bast makes one last attempt at the queue (5 seconds at
-  most) and logs how many rows it could not write. The row and its cost on the month's total are retried
+  and how many dropped since the last one. A limit check counts the queued rows' cost for their organization
+  and month. At shutdown, Bast makes one last attempt at the queue (5 seconds at most), a row at a time, so
+  one row the database refuses loses only itself; a row queued while it runs is written too. It logs how many
+  rows it could not write. A process that dies without shutting down (a crash, an out-of-memory kill) loses
+  its queue, and the queued rows' cost is then missing from the month's total. A driver whose `close()`
+  fails at shutdown is logged (its name and the error's type), and the queue is still written. The row and its cost on the month's total are retried
   together, and a write that timed out just after it committed is not counted twice: the retry finds its
   `record_id` and skips it. The bounds are `RECORD_TIMEOUT`, `RETRY_QUEUE_SIZE` and
   `SHUTDOWN_DRAIN_TIMEOUT` in `bast.ai.usage_store`.

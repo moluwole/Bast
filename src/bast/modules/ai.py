@@ -6,12 +6,15 @@ models and `set_ai_limit` load with `database`, through `imports_with`); without
 per month in Redis; with neither, log lines only, so `AI_USAGE_LIMIT` is refused then (nothing could enforce it
 across processes)."""
 
+import logging
 from typing import TYPE_CHECKING, Final, override
 
 from bast.errors import ConfigurationError
 from bast.hooks import Hooks
 from bast.modules import Module
 from bast.settings import Settings
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from bast.ai.usage_store import UsageStore
@@ -41,7 +44,12 @@ class AiModule(Module):
 
             await finish_writes()  # usage writes of cancelled callers land before their store closes
             for driver in drivers.values():
-                await driver.close()
+                try:
+                    await driver.close()
+                except Exception as exc:  # a package driver's: the usage drain still runs
+                    logger.warning(
+                        "AI driver %s failed to close (%s); shutdown carries on", driver.name, type(exc).__name__
+                    )
             closing = getattr(usage, "close", None)
             if closing is not None:
                 await closing()

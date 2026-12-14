@@ -19,9 +19,9 @@ import logging
 import time
 import uuid
 import warnings
+import weakref
 from collections import deque
 from collections.abc import Callable
-from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_CEILING, Decimal
@@ -49,9 +49,10 @@ OUTAGE_LOG_EVERY: Final = 60.0
 OUTAGE_RETRY_AFTER: Final = 1
 """The `Retry-After` of the `AiUnavailable` a limit check answers with while its store is unreachable."""
 
-RECORD_TIMEOUT: Final = 2.0
+RECORD_TIMEOUT: Final = 0.5
 """Seconds a database usage record may take (a pool wait included) before it is queued for retry instead: the
-caller waits no longer for its usage (R37)."""
+caller waits no longer for its usage (R37, R46). The queue absorbs the rest, and `record_id` keeps a retry of a
+write that in fact landed from counting twice."""
 
 RETRY_QUEUE_SIZE: Final = 1000
 """Usage records held in memory for retry at most; past it, the oldest is dropped (and counted in the warning)."""
@@ -76,7 +77,11 @@ another writer's increment landed): past them, the write fails as any other and 
 WRITTEN_TOTAL_TTL: Final = 60.0
 """Seconds a database store remembers the last total it wrote for an organization and month (R40): a check
 answers at least that, so a reader whose snapshot is older (an action's own transaction on MySQL or MariaDB,
-which read before its own calls were recorded) still sees this process's spending."""
+which read before its own calls were recorded) still sees this process's spending. The totals a context's own
+calls wrote are kept on the context too, for its whole lifetime (`Context.ai_totals`, R43)."""
+
+STALE_DELETE: Final = r"DELETE statement on table 'bast_ai_totals' expected to delete 1 row\(s\); 0 were matched"
+"""The model layer's warning about an increment's delete that found no row: expected (`_set_total`)."""
 
 SHUTDOWN_DRAIN_TIMEOUT: Final = 5.0
 """Seconds shutdown gives its one last attempt at the queued records; what it cannot write is logged as lost."""
@@ -322,8 +327,33 @@ def _check_reading() -> Any:
     connection, so a check never waits on the pool for a second one while the caller holds the first (a pool of
     N, with N such callers, would otherwise deadlock until its timeout); else in a short context of its own, so
     a caller that has not queried still holds no connection across the model call. Read in the caller's
-    transaction, the check sees the committed usage and the caller's own."""
-    return nullcontext() if _holding_context() is not None else _reading()
+    transaction, the check sees the committed usage and the caller's own; it reads there inside a savepoint
+    (the session's `begin_nested`), so a statement of the check that fails is rolled back to it and does not
+    leave the caller's transaction aborted (as Postgres would)."""
+    holder = _holding_context()
+    return _reading() if holder is None else holder.session.begin_nested()
+
+
+def _current_or_none() -> Context | None:
+    try:
+        return current_context()
+    except MissingContextError:
+        return None
+
+
+@dataclass(eq=False)
+class _Queued:
+    """A record waiting for a retry: its `AiUsage` fields, and the context that made it (held weakly), whose
+    own memory of its totals (`Context.ai_totals`) the retry updates once it lands."""
+
+    fields: dict[str, Any]
+    owner: "weakref.ref[Context] | None" = None
+
+    def bucket(self) -> tuple[int, str] | None:
+        """The (organization key, month) total it adds to, or None when it adds nothing (no price)."""
+        if not self.fields["cost_micros"]:
+            return None
+        return total_key(self.fields["organization_id"]), self.fields["month"]
 
 
 def single_writer(database_url: str | None) -> bool:
@@ -351,19 +381,23 @@ class DatabaseUsage:
     unlimited call costs that one lookup. It reads in the caller's own transaction when the caller already holds a connection (R36), else in a
     short context of its own. Read in the caller's transaction on MySQL or MariaDB, the total is the caller's
     snapshot, older than its own calls; so the store remembers the last total it committed per organization
-    and month for `WRITTEN_TOTAL_TTL` seconds, and `check` and `total` answer the larger of the two (R40).
-    A database it cannot reach fails the check closed (`AiUnavailable`).
+    and month for `WRITTEN_TOTAL_TTL` seconds (R40), the context keeps the totals its own calls committed for
+    as long as it lives (R43), and `check` and `total` answer the largest of the three, plus what this process
+    still has queued for that organization and month (R44). A database it cannot reach fails the check closed
+    (`AiUnavailable`).
 
     A record has `RECORD_TIMEOUT` seconds (a wait for a pooled connection included). One that fails or runs out
     of time is kept in a queue in memory (at most `RETRY_QUEUE_SIZE`, the oldest dropped past it) and written by
     a background retry with backoff, so the answer is kept, the caller waits no longer, and a brief outage or a
     starved pool loses no usage (R37). The row and its total are retried together. Each record carries a
     `record_id` made before its first write, and a retry skips the records already written, so a write whose
-    commit landed though the caller saw it fail (a timeout) counts once. `close` (at shutdown) makes one last attempt, within `SHUTDOWN_DRAIN_TIMEOUT`
-    seconds, and logs what it could not write.
+    commit landed though the caller saw it fail (a timeout) counts once. `close` (at shutdown) makes one last
+    attempt, within `SHUTDOWN_DRAIN_TIMEOUT` seconds, a record at a time (one that fails loses only itself, and
+    one queued meanwhile is written too), and logs what it could not write.
 
     On SQLite (`single_writer`), a record made while the current context has written goes on that context's own
-    session: a second connection could not write until the context's transaction ends. On SQLite, the usage of
+    session, in a savepoint (the row and its total land or fail together): a second connection could not write
+    until the context's transaction ends. Its total is not remembered, as it is not committed yet. On SQLite, the usage of
     an action that rolls back (after writing) is rolled back with it, its cost on the month's total too. Only the current context is looked at: a
     call inside a `bast.context` nested in an action that wrote can still wait on the action's lock. A job's
     `chunks` loop commits each chunk on the job's session, so after a chunk commits its rows go there too."""
@@ -371,15 +405,16 @@ class DatabaseUsage:
     def __init__(
         self, *, limit: Decimal | None, single_writer: bool = False, clock: Callable[[], float] = time.monotonic
     ) -> None:
-        _quiet_stale_deletes()
         self._default = limit
         self._single_writer = single_writer
         self._clock = clock
         self._written: dict[tuple[int, str], tuple[int, float]] = {}
         """The last total this process committed per (organization key, month), and when (R40)."""
         self._outages = _Outages("database")
-        self._pending: deque[dict[str, Any]] = deque()
-        """The records waiting for a retry, as `AiUsage` fields, oldest first."""
+        self._pending: deque[_Queued] = deque()
+        """The records waiting for a retry, oldest first."""
+        self._draining = False
+        """`close` is writing the queue: a record queued meanwhile is left to it, with no retry of its own."""
         self._dropped = 0
         """Records dropped from a full queue since the store started."""
         self._retrier: asyncio.Task[None] | None = None
@@ -390,41 +425,57 @@ class DatabaseUsage:
         fields.update(
             month=current_month(), cost_micros=None if cost is None else to_micros(cost), record_id=uuid.uuid4().hex
         )
+        owner = _current_or_none()
+        queued = _Queued(fields, None if owner is None else weakref.ref(owner))
         try:
-            if self._single_writer and _writing_context() is not None:
+            writer = _writing_context() if self._single_writer else None
+            if writer is not None:
                 # On the writing context's session, in its transaction, which holds SQLite's one write lock: no
-                # other writer can increment the total meanwhile, so it cannot conflict.
-                await _save_records([fields], landed_check=False)
+                # other writer can increment the total meanwhile, so it cannot conflict. In a savepoint, so a
+                # total that fails takes its row back with it (and the retry writes both). Not remembered: not
+                # committed until the context is, and it can still roll back with it.
+                async with writer.session.begin_nested():
+                    await _save_records([fields], landed_check=False)
                 return
-            await asyncio.wait_for(self._write([fields]), RECORD_TIMEOUT)
+            written = await asyncio.wait_for(self._write([fields]), RECORD_TIMEOUT)
         except ConfigurationError:
             raise  # a mistake in the app or in Bast, not an outage
         except Exception as exc:  # the database's own errors are its driver's: Bast imports none of them here
-            self._queue(fields, exc)
+            self._queue(queued, exc)
+            return
+        _remember_on_owners([queued], written)
 
-    async def _write(self, batch: list[dict[str, Any]], *, retrying: bool = False) -> None:
+    async def _write(self, batch: list[dict[str, Any]], *, retrying: bool = False) -> dict[tuple[int, str], int]:
         """`batch` as `AiUsage` rows and their costs added to the months' totals, in one context and transaction
-        of its own. A conflicting increment (another writer's landed first) rolls the whole transaction back and
-        tries again, up to `TOTAL_ATTEMPTS` times. A retry (`retrying`, or a second attempt) first skips the
-        records whose `record_id` is already written: a write that failed after its commit landed."""
+        of its own, and the totals it committed, by (organization key, month). A conflicting increment (another
+        writer's landed first) rolls the whole transaction back and tries again, up to `TOTAL_ATTEMPTS` times.
+        A retry (`retrying`, or a second attempt) first skips the records whose `record_id` is already written:
+        a write that failed after its commit landed.
+
+        Every `InvalidInput` is taken for a conflict, as the model layer reports any integrity refusal so; a
+        refusal that is not one (a NOT NULL a hand-edited migration added, say) costs `TOTAL_ATTEMPTS`
+        transactions per write before the record is queued: a known cost of a broken schema (Cody S2)."""
         for attempt in itertools.count(1):
             try:
                 async with _writing():
                     written = await _save_records(batch, landed_check=retrying or attempt > 1)
                 self._remember(written)  # committed: the context closed without an error
-                return
-            except InvalidInput:  # a unique key refused a row: an increment that lost, or a record that landed
+                return written
+            except (InvalidInput, _Conflict):  # a unique key refused a row: an increment that lost, or a landed record
                 if attempt >= TOTAL_ATTEMPTS:
                     raise
+        raise AssertionError("unreachable")  # pragma: no cover
 
-    def _queue(self, fields: dict[str, Any], exc: BaseException) -> None:
+    def _queue(self, queued: _Queued, exc: BaseException) -> None:
         dropped = 0
         if len(self._pending) >= RETRY_QUEUE_SIZE:
             self._pending.popleft()
             self._dropped += 1
             dropped = 1
-        self._pending.append(fields)
+        self._pending.append(queued)
         self._outages.queued("a record", exc, queued=1, dropped=dropped)
+        if self._draining:
+            return  # `close` is writing the queue, this record too
         loop = asyncio.get_running_loop()
         if self._retrier is None or self._retrier.done() or self._retrier.get_loop() is not loop:
             # In a fresh contextvars context: the retry is nobody's action, and outlives the caller's.
@@ -437,14 +488,21 @@ class DatabaseUsage:
             await asyncio.sleep(wait)
             batch = list(itertools.islice(self._pending, RETRY_BATCH))
             try:
-                await asyncio.wait_for(self._write(batch, retrying=True), RECORD_TIMEOUT)
+                written = await asyncio.wait_for(
+                    self._write([queued.fields for queued in batch], retrying=True), RECORD_TIMEOUT
+                )
             except Exception as exc:
                 self._outages.queued("a retry", exc)
                 wait = min(wait * 2, RETRY_MAX_WAIT)
                 continue
-            written = {id(fields) for fields in batch}  # by identity: a full queue may have dropped some meanwhile
-            self._pending = deque(fields for fields in self._pending if id(fields) not in written)
+            done = {id(queued) for queued in batch}  # by identity: a full queue may have dropped some meanwhile
+            self._pending = deque(queued for queued in self._pending if id(queued) not in done)
+            _remember_on_owners(batch, written)
             wait = RETRY_FIRST_WAIT
+
+    def _queued_micros(self, key: int, month: str) -> int:
+        """The cost this process still has queued for `key` and `month` (R44): not in the table yet."""
+        return sum(queued.fields["cost_micros"] for queued in self._pending if queued.bucket() == (key, month))
 
     async def drained(self) -> None:
         """Return once no record is queued for retry (tests, and operators who want the queue written)."""
@@ -454,22 +512,36 @@ class DatabaseUsage:
 
     async def close(self) -> None:
         """At shutdown: stop the retry, make one last attempt at what is queued (at most `SHUTDOWN_DRAIN_TIMEOUT`
-        seconds in all), and log what could not be written."""
+        seconds in all), and log what could not be written. Each record is written in a transaction of its own,
+        so one that fails loses only itself; one queued while the drain runs (a late writer) is written too."""
+        self._draining = True
+        lost, error = 0, ""
+        writing: _Queued | None = None
         try:
             async with asyncio.timeout(SHUTDOWN_DRAIN_TIMEOUT):
                 if self._retrier is not None:
                     self._retrier.cancel()
                     await asyncio.gather(self._retrier, return_exceptions=True)
                     self._retrier = None
-                if self._pending:
-                    await self._write(list(self._pending), retrying=True)
-                    self._pending.clear()
-        except Exception as exc:
+                while self._pending:
+                    writing = self._pending.popleft()
+                    try:
+                        written = await self._write([writing.fields], retrying=True)
+                    except Exception as exc:
+                        lost, error = lost + 1, type(exc).__name__
+                    else:
+                        _remember_on_owners([writing], written)
+                    writing = None
+        except TimeoutError:
+            lost, error = lost + len(self._pending) + (writing is not None), "TimeoutError"
+            self._pending.clear()
+        finally:
+            self._draining = False
+        if lost:
             logger.warning(
                 "AI usage store (database): %d usage records could not be written before shutdown (%s) and are lost",
-                len(self._pending), type(exc).__name__,
+                lost, error,
             )
-            self._pending.clear()
         if self._dropped:
             logger.warning(
                 "AI usage store (database): %d usage records were dropped from a full retry queue since start-up",
@@ -478,11 +550,12 @@ class DatabaseUsage:
 
     async def check(self, organization_id: int | None, *, priced: bool = True) -> Decimal | None:
         total, limit = Decimal(0), None
+        owner = _current_or_none()
         try:
             async with _check_reading():
                 limit = await self._limit_for(organization_id)
                 if limit and priced:
-                    total = await self._total(organization_id, current_month())
+                    total = await self._total(organization_id, current_month(), owner)
         except ConfigurationError:
             raise
         except Exception as exc:
@@ -493,18 +566,23 @@ class DatabaseUsage:
         return limit
 
     async def total(self, organization_id: int | None, month: str) -> Decimal:
+        owner = _current_or_none()
         async with _reading():
-            return await self._total(organization_id, month)
+            return await self._total(organization_id, month, owner)
 
     async def limit_for(self, organization_id: int | None) -> Decimal | None:
         async with _reading():
             return await self._limit_for(organization_id)
 
-    async def _total(self, organization_id: int | None, month: str) -> Decimal:
+    async def _total(self, organization_id: int | None, month: str, owner: Context | None) -> Decimal:
+        """The month's total: the largest of the row read, what this process last committed (while fresh, R40)
+        and what `owner`'s own calls committed (R43), plus what this process has queued for it (R44)."""
         key = total_key(organization_id)
         total = await _current_total(key, month)
         read = 0 if total is None else total.total_micros
-        return from_micros(max(read, self._remembered(key, month) or 0))
+        own = 0 if owner is None else owner.ai_totals.get((key, month), 0)
+        known = max(read, self._remembered(key, month) or 0, own)
+        return from_micros(known + self._queued_micros(key, month))
 
     def _remember(self, written: dict[tuple[int, str], int]) -> None:
         """Keep the totals a committed write left, for `WRITTEN_TOTAL_TTL` seconds (R40). A total only grows
@@ -549,14 +627,19 @@ def _writing() -> Any:
     )
 
 
-def _quiet_stale_deletes() -> None:
-    """An increment whose total another replaced since it read it deletes nothing, and then conflicts on its
-    insert, which is what tells it to try again (`_set_total`). The model layer warns about a delete that found
-    no row: expected here, so that one message, for this table only, is not shown. Installed when a store is
-    made (an app's start), not at import, so a test framework's per-test warning filters keep it too."""
-    warnings.filterwarnings(
-        "ignore", message=r"DELETE statement on table 'bast_ai_totals' expected to delete 1 row\(s\); 0 were matched"
-    )
+def _remember_on_owners(written_records: list[_Queued], written: dict[tuple[int, str], int]) -> None:
+    """Keep on each record's context, for its lifetime, the total its record's commit left (R43)."""
+    for queued in written_records:
+        owner = None if queued.owner is None else queued.owner()
+        bucket = queued.bucket()
+        if owner is None or bucket is None or bucket not in written:
+            continue
+        owner.ai_totals[bucket] = max(owner.ai_totals.get(bucket, 0), written[bucket])
+
+
+class _Conflict(Exception):
+    """An increment's delete found no row, under a warning filter that turns its warning into an error: another
+    increment replaced the row, so it is a conflict, tried again as the insert's would be."""
 
 
 async def _current_total(key: int, month: str) -> Any:
@@ -576,7 +659,17 @@ async def _set_total(key: int, month: str, current: Any, total_micros: int) -> N
     from bast.ai.models import AiTotal
 
     if current is not None:
-        await current.delete()
+        # The model layer warns about a delete that found no row: expected here, so that message is not shown.
+        # The filter is put (back) first before every delete, so a test framework's per-test filters, which
+        # drop it between tests and may put "error" before it, cannot lose it; `filterwarnings` replaces an
+        # equal filter, so the list does not grow. Not `catch_warnings`: it saves and restores the process-wide
+        # list, so two increments at once restore each other's filter away. Should the warning still arrive as
+        # an exception (a filter put first meanwhile), it is the same conflict, and is tried again as one.
+        warnings.filterwarnings("ignore", message=STALE_DELETE)
+        try:
+            await current.delete()
+        except Warning:
+            raise _Conflict() from None
     await AiTotal(organization_id=key, month=month, total_micros=total_micros).save()
 
 
@@ -617,7 +710,6 @@ async def reconcile_totals(month: str) -> int:
     from bast.ai.models import AiTotal, AiUsage
     from bast.models.aggregate import Sum
 
-    _quiet_stale_deletes()
     async with _reading():
         keys = {total_key(row["organization_id"]) for row in await AiUsage.where(month=month).aggregate(
             organization_id="organization_id", total=Sum("cost_micros")
@@ -636,7 +728,7 @@ async def reconcile_totals(month: str) -> int:
                         await _set_total(key, month, current, total)
                         changed += 1
                 break
-            except InvalidInput:
+            except (InvalidInput, _Conflict):
                 if attempt >= TOTAL_ATTEMPTS:
                     raise
     from bast.hooks import get_hooks

@@ -304,18 +304,42 @@ async def test_attempt_timeout_ends_the_call_unretried(
     assert row.outcome == "failed" and row.estimated
 
 
+class FailsAfter(FakeDriver):
+    """Each attempt waits `delay` seconds, then fails as temporary, reporting its tokens; `attempts` counts."""
+
+    def __init__(self, delay: float) -> None:
+        super().__init__("failing")
+        self.delay = delay
+        self.attempts = 0
+
+    async def generate(self, request: ModelRequest) -> ModelReply:
+        self.attempts += 1
+        await asyncio.sleep(self.delay)
+        raise TemporaryError("overloaded", usage=Usage(input=1, output=1))
+
+
 async def test_deadline_stops_retries(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fresh_process: None) -> None:
+    """Quinn L1: a chain of retries, each attempt well inside its timeout, that only the deadline can stop. The
+    attempt the deadline cuts is recorded `failed`, at an estimate (not `cancelled`: no caller cancelled it)."""
     from bast import ai
 
-    make_app(tmp_path, monkeypatch, timeout=0.2, deadline=0.2, retries=5)  # a timeout may not outlast the deadline
-    slow = SlowDriver([60.0] * 6)
-    swap_driver(slow)
-    started = time.monotonic()
-    async with in_context():
-        with pytest.raises(AiUnavailable):
-            await asyncio.wait_for(ai.generate("hi"), timeout=30)
-    assert time.monotonic() - started < 30  # well inside the driver's 60 s: the call was cut, not waited out
-    assert len(slow.delays) == 5  # one attempt started, and none after the deadline
+    app = make_app(tmp_path, monkeypatch, timeout=0.5, deadline=0.5, retries=50)
+    failing = FailsAfter(0.2)
+    with fake_ai(app, no_backoff=True):
+        swap_driver(failing)
+        recording = RecordingUsage()
+        runtime = get_hooks().ai
+        assert runtime is not None
+        get_hooks().ai = replace(runtime, usage=recording)
+        started = time.monotonic()
+        async with in_context():
+            with pytest.raises(AiUnavailable):
+                await asyncio.wait_for(ai.generate("hi"), timeout=30)
+    assert time.monotonic() - started < 3  # cut at the deadline, not after 51 attempts of 0.2 s
+    assert 2 <= failing.attempts <= 4  # about 0.5 ÷ 0.2: the deadline, not the retries, ended the chain
+    *retried, cut = recording.rows
+    assert all(row.outcome == "failed" and not row.estimated for row in retried)  # each reported its tokens
+    assert cut.outcome == "failed" and cut.estimated  # the deadline cut it mid-attempt
 
 
 async def test_a_wait_longer_than_the_time_left_ends_the_call_at_once(

@@ -1,8 +1,13 @@
 """Cutting the snippet shown with a hit: the best cluster of matched words, with offsets, no markup."""
 
+import gc
 import time
+from collections.abc import Iterator
 
-from bast.search.snippets import make_snippet
+import pytest
+
+from bast.search import snippets
+from bast.search.snippets import SNIPPET_SCAN_CHARS, make_snippet
 from bast.search.terms import Terms, parse_terms
 
 ELLIPSIS = "…"
@@ -94,10 +99,36 @@ def test_a_full_page_of_megabyte_bodies_builds_its_snippets_within_the_bound() -
     matched = ("Title", f"{half} payment due {half}", None, None)  # the match only in the body, half way in
     unmatched = ("Title", half * 2, None, None)  # no match Bast sees (the database matched a stem): a full scan
     terms = parse_terms("payment")
-    started = time.perf_counter()
-    for n in range(100):
-        make_snippet(matched if n % 2 else unmatched, terms)
-    assert time.perf_counter() - started < PAGE_SNIPPETS_SECONDS
+
+    def page() -> float:
+        started = time.perf_counter()
+        for n in range(100):
+            make_snippet(matched if n % 2 else unmatched, terms)
+        return time.perf_counter() - started
+
+    # The fastest of three runs, with the collector off: what the page costs, not what a busy CI runner adds.
+    gc.disable()
+    try:
+        fastest = min(page() for _ in range(3))
+    finally:
+        gc.enable()
+    assert fastest < PAGE_SNIPPETS_SECONDS
+
+
+def test_a_snippet_never_reads_past_its_bound(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The same bound without a clock: however long a text, the scan is handed at most `SNIPPET_SCAN_CHARS` of it."""
+    read: list[int] = []
+    spans = snippets.word_spans
+
+    def counting(text: str) -> Iterator[tuple[int, int, str]]:
+        read.append(len(text))
+        return spans(text)
+
+    monkeypatch.setattr(snippets, "word_spans", counting)
+    body = "lorem ipsum " * 100_000
+    make_snippet(("Title", f"{body} payment {body}", None, None), parse_terms("payment"))
+    make_snippet(("Title", body * 2, None, None), parse_terms("payment"))
+    assert read and max(read) <= SNIPPET_SCAN_CHARS
 
 
 def test_the_snippet_stops_scanning_at_its_bound() -> None:

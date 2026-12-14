@@ -286,7 +286,9 @@ class DriverSuite:
 
         driver = runtime().driver
         if driver.kind != "external":
-            pytest.skip("an in-database driver keeps its entries with the records: it has no highest_id")
+            # An in-database driver keeps its entries with the records: it has no highest_id, and must not grow one.
+            assert not hasattr(driver, "highest_id")
+            return
         acme, globex = await self.organization("acme"), await self.organization("globex")
         assert await driver.highest_id("SuiteNote", acme) is None
         first = await self.note(acme, "Fleet report")
@@ -352,7 +354,9 @@ class DriverSuite:
 
         driver = runtime().driver
         if driver.kind != "external":
-            pytest.skip("an in-database driver keeps its entries with the records: it has no clear")
+            # An in-database driver keeps its entries with the records: it has no clear, and must not grow one.
+            assert not hasattr(driver, "clear")
+            return
         org = await self.organization()
         gone = await self.note(org, "Fleet report", status="closed")
         kept = await self.note(org, "Fleet report", status="draft")

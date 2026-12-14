@@ -3,7 +3,7 @@
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
-from bast.ai.config import AiConfig, NamedModel
+from bast.ai.config import AiConfig, NamedModel, under_counts
 from bast.ai.driver import Capabilities, Driver
 from bast.ai.usage_store import UsageStore
 
@@ -28,8 +28,4 @@ class AiRuntime:
     def unpriced(self, named: NamedModel) -> str | None:
         """Why `named`'s calls would under-count against a limit (no price, or no cache price while its driver
         reports cache tokens); None when it is fully priced for what its driver reports."""
-        if named.price is None:
-            return "has no price"
-        if self.capabilities(named).cache_tokens and (named.price.cache_read is None or named.price.cache_write is None):
-            return "has no cache_read and cache_write prices, and its driver reports cache tokens"
-        return None
+        return under_counts(named, self.capabilities(named))

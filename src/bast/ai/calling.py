@@ -5,6 +5,7 @@ API key reaches an error or a log line: errors are Bast's own, and logs name the
 """
 
 import asyncio
+import copy
 import functools
 import json
 import logging
@@ -13,9 +14,9 @@ import random
 import time
 import traceback
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass
-from decimal import Decimal
-from typing import Any, Final, cast
+from dataclasses import dataclass, replace
+from decimal import ROUND_CEILING, Decimal
+from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
 from pydantic import BaseModel, ValidationError
 
@@ -31,10 +32,15 @@ from bast.ai.driver import (
     RateLimitedError,
     RefusedError,
     TemporaryError,
+    TextPart,
+    ToolCall,
     Usage,
 )
 from bast.ai.usage_store import Outcome, UsageRow, UsageStore
 from bast.errors import AiInvalidAnswer, AiRefused, AiUnavailable, BastError, ConfigurationError
+
+if TYPE_CHECKING:
+    from bast.ai.state import AiRuntime
 
 logger = logging.getLogger(__name__)
 
@@ -66,8 +72,9 @@ def backoff(attempt: int) -> float:
 
 
 def cost(named: NamedModel, usage: Usage) -> Decimal | None:
-    """Tokens × price ÷ 1,000,000, rounded to 6 places; None without a price. Cache-read and cache-write tokens
-    are priced only when the model sets `cache_read` or `cache_write`: without one they add nothing."""
+    """Tokens × price ÷ 1,000,000, rounded up to 6 places (so a limit errs safe); None without a price.
+    Cache-read and cache-write tokens are priced only when the model sets `cache_read` or `cache_write`: without
+    one they add nothing (and a positive limit is refused for a model whose driver reports them)."""
     price = named.price
     if price is None:
         return None
@@ -76,7 +83,33 @@ def cost(named: NamedModel, usage: Usage) -> Decimal | None:
         total += usage.cache_read * price.cache_read
     if price.cache_write is not None:
         total += usage.cache_write * price.cache_write
-    return (total / MILLION).quantize(COST_PLACES)
+    return (total / MILLION).quantize(COST_PLACES, rounding=ROUND_CEILING)
+
+
+def _characters(message: Message) -> int:
+    if isinstance(message.content, str):
+        return len(message.content)
+    total = 0
+    for part in message.content:
+        if isinstance(part, TextPart):
+            total += len(part.text)
+        elif isinstance(part, ToolCall):
+            total += len(part.name) + len(json.dumps(dict(part.arguments), default=str))
+        else:
+            total += len(part.content)
+    return total
+
+
+def estimate(named: NamedModel, request: ModelRequest) -> Usage:
+    """A conservative guess at an attempt's tokens when the provider did not say (R23): input a token per 4
+    characters of the system prompt, the messages, the tools and the schema, rounded up; output the model's
+    whole `max_output`."""
+    characters = len(request.system or "") + sum(_characters(m) for m in request.messages)
+    for tool in request.tools:
+        characters += len(tool.name) + len(tool.description) + len(json.dumps(dict(tool.input_schema), default=str))
+    if request.output_schema is not None:
+        characters += len(json.dumps(dict(request.output_schema), default=str))
+    return Usage(input=math.ceil(characters / 4), output=named.max_output)
 
 
 @dataclass(frozen=True)
@@ -88,7 +121,16 @@ class _Call:
     purpose: str
     store: UsageStore
 
-    async def record(self, outcome: Outcome, usage: Usage, started: float) -> None:
+    async def record(
+        self,
+        outcome: Outcome,
+        usage: Usage,
+        started: float,
+        *,
+        estimated: bool = False,
+        provider_model: str | None = None,
+        refusal_category: str | None = None,
+    ) -> None:
         """Write one usage row, shielded: a cancellation of the caller does not cut the write short."""
         row = UsageRow(
             organization_id=self.ctx.organization_id,
@@ -99,19 +141,35 @@ class _Call:
             purpose=self.purpose,
             named_model=self.named.name,
             provider=self.named.provider,
-            provider_model=self.named.model,
+            provider_model=provider_model or self.named.model,
             input_tokens=usage.input,
             output_tokens=usage.output,
             cache_read_tokens=usage.cache_read,
             cache_write_tokens=usage.cache_write,
             duration_ms=max(0, round((time.monotonic() - started) * 1000)),
             outcome=outcome,
-            cost=cost(self.named, usage),
+            cost=cost(self.named, usage),  # the named model's price, whichever model the provider served
+            estimated=estimated,
+            refusal_category=refusal_category,
         )
         write = asyncio.ensure_future(self.store.record(row))
         _writing.add(write)
         write.add_done_callback(_writing.discard)
         await asyncio.shield(write)
+
+
+@dataclass(frozen=True)
+class _Final[R]:
+    """The attempt that ends the call: its row, and its result or the error to raise."""
+
+    outcome: Outcome
+    usage: Usage
+    started: float
+    result: R | None = None
+    error: BaseException | None = None
+    estimated: bool = False
+    provider_model: str | None = None
+    refusal_category: str | None = None
 
 
 class _DriverBug(Exception):
@@ -128,11 +186,19 @@ def _log_driver_bug(named: NamedModel, exc: BaseException) -> None:
     )
 
 
-def _driver(named: NamedModel) -> tuple[Driver, UsageStore]:
+def _runtime() -> "AiRuntime":
     from bast.ai import runtime
 
-    ai = runtime()
+    return runtime()
+
+
+def _driver(named: NamedModel) -> tuple[Driver, UsageStore]:
+    ai = _runtime()
     return ai.drivers[named.provider], ai.usage
+
+
+def _under_limit_fix(named: NamedModel) -> str:
+    return "give it a price" if named.price is None else "give it cache_read and cache_write prices"
 
 
 async def _attempts[R](
@@ -140,74 +206,99 @@ async def _attempts[R](
     purpose: str,
     run: Callable[[Driver], Awaitable[R]],
     usage_of: Callable[[R], Usage],
+    guess: Callable[[], Usage],
 ) -> R:
     """Run `run` against the model's driver: the limit check, then up to `retries` + 1 attempts of `timeout`
-    each, all inside one `deadline`, with a usage record after each attempt.
+    each, all inside one `deadline`, with a usage record after each attempt (`guess` its usage when the
+    provider did not say, though the request may have reached it).
 
     The deadline bounds the attempts and the waits between them, not the record of the attempt that ends the
     call: a reply, a refusal or a driver's error is held, the deadline scope left, and only then its row
-    written, so a slow usage write never turns a finished answer into `AiUnavailable`."""
+    written, so a slow usage write never turns a finished answer into `AiUnavailable`.
+
+    A driver error never reaches the caller: it is logged as the model, its type and its request id only, and
+    answered with Bast's own error, raised `from None`."""
     ctx = current_context()  # MissingContextError outside one, before anything is attempted
-    driver, store = _driver(named)
+    ai = _runtime()
+    driver, store = ai.drivers[named.provider], ai.usage
     call = _Call(ctx, named, purpose, store)
     loop = asyncio.get_running_loop()
     retry_after: int | None = None
+    last: DriverError | None = None  # the last retried failure, named in the log when the call runs out
     attempts = named.retries + 1
-    # The attempt that ends the call: its outcome, usage and start, and its result or the error to raise.
-    final: tuple[Outcome, Usage, float, R | None, BaseException | None] | None = None
+    final: _Final[R] | None = None
+
+    def known(exc: DriverError) -> tuple[Usage, bool]:
+        return (exc.usage, False) if exc.usage is not None else (guess(), True)
+
     try:
         async with asyncio.timeout(named.deadline) as deadline:
             # Inside the deadline: a check stuck on a starved pool or a slow store fails closed (`AiUnavailable`).
-            limit = await store.check(ctx.organization_id, priced=named.price is not None)
-            if limit and named.price is None:  # its calls would count nothing against the limit
+            unpriced = ai.unpriced(named)
+            limit = await store.check(ctx.organization_id, priced=unpriced is None)
+            if limit and unpriced is not None:  # its calls would under-count against the limit
                 raise ConfigurationError(
-                    f"AI model {named.name!r} has no price, and this organization has a usage limit: give it a price"
+                    f"AI model {named.name!r} {unpriced}, and this organization has a usage limit: "
+                    f"{_under_limit_fix(named)}"
                 )
             for attempt in range(attempts):
                 started = time.monotonic()
-                wait = 0.0
                 attempt_timer = asyncio.timeout(named.timeout)
                 try:
                     async with attempt_timer:
                         result = await run(driver)
-                except RateLimitedError as exc:
-                    await call.record("failed", Usage(), started)
-                    if exc.retry_after is not None:
-                        retry_after = math.ceil(exc.retry_after)
-                        wait = exc.retry_after
-                    else:
-                        wait = backoff(attempt)
-                except TemporaryError:
-                    await call.record("failed", Usage(), started)
-                    wait = backoff(attempt)
-                except RefusedError:
-                    final = ("refused", Usage(), started, None, AiRefused())
+                except (RateLimitedError, TemporaryError) as exc:
+                    usage, estimated = known(exc)
+                    await call.record("failed", usage, started, estimated=estimated)
+                    last = exc
+                    retry_after = None if exc.retry_after is None else math.ceil(exc.retry_after)  # this failure's
+                    wait = exc.retry_after if exc.retry_after is not None else backoff(attempt)
+                except RefusedError as exc:
+                    usage, estimated = known(exc)
+                    logger.info(
+                        "AI model %s: refused (%s, category %s, request id %s)",
+                        named.name, type(exc).__name__, exc.category, exc.request_id,
+                    )
+                    final = _Final(
+                        "refused", usage, started, error=AiRefused(), estimated=estimated,
+                        refusal_category=exc.category,
+                    )
                     break
                 except asyncio.CancelledError:
-                    # The deadline cancels the attempt too; only the caller's cancellation is `cancelled`.
-                    await call.record("failed" if deadline.expired() else "cancelled", Usage(), started)
+                    # The deadline cancels the attempt too; only the caller's cancellation is `cancelled`. Either
+                    # way the request may have reached the provider: its tokens are estimated.
+                    outcome: Outcome = "failed" if deadline.expired() else "cancelled"
+                    await call.record(outcome, guess(), started, estimated=True)
                     raise
                 except Exception as exc:
-                    if isinstance(exc, TimeoutError) and attempt_timer.expired():  # this attempt's timeout: retried
-                        await call.record("failed", Usage(), started)
-                        wait = backoff(attempt)
-                    elif isinstance(exc, DriverError | BastError):  # RequestRejected, or Bast's own: as it is
-                        if isinstance(exc, DriverError):
-                            logger.error(
-                                "AI model %s: the driver rejected the request (%s)", named.name, type(exc).__name__
-                            )
-                        final = ("failed", Usage(), started, None, exc)
-                        break
+                    if isinstance(exc, TimeoutError) and attempt_timer.expired():
+                        # This attempt's timeout: not retried, as a timed-out generation is usually still billing.
+                        logger.warning("AI model %s: an attempt ran past its timeout (%ss)", named.name, named.timeout)
+                        final = _Final("failed", guess(), started, error=AiUnavailable(), estimated=True)
+                    elif isinstance(exc, DriverError):  # RequestRejected: the request itself was wrong
+                        usage, estimated = known(exc)
+                        logger.error(
+                            "AI model %s: the driver rejected the request (%s, request id %s)",
+                            named.name, type(exc).__name__, exc.request_id,
+                        )
+                        final = _Final("failed", usage, started, error=BastError(), estimated=estimated)
+                    elif isinstance(exc, BastError):  # Bast's own (the fake's "nothing scripted"): as it is
+                        final = _Final("failed", Usage(), started, error=exc)
                     else:  # a driver's bug (its own TimeoutError too): not retried, and its message never shown
                         _log_driver_bug(named, exc)
-                        final = ("failed", Usage(), started, None, _DriverBug())
-                        break
+                        final = _Final("failed", Usage(), started, error=_DriverBug())
+                    break
                 else:
                     usage = usage_of(result)
+                    served = result.model if isinstance(result, ModelReply) else None
                     if isinstance(result, ModelReply) and result.stop == "refused":
-                        final = ("refused", usage, started, None, AiRefused())
+                        logger.info("AI model %s: refused (category %s)", named.name, result.refusal_category)
+                        final = _Final(
+                            "refused", usage, started, error=AiRefused(), provider_model=served,
+                            refusal_category=result.refusal_category,
+                        )
                     else:
-                        final = ("succeeded", usage, started, result, None)
+                        final = _Final("succeeded", usage, started, result=result, provider_model=served)
                     break
                 if attempt == attempts - 1:
                     break
@@ -220,15 +311,18 @@ async def _attempts[R](
     except TimeoutError:
         pass  # the deadline: not retried (an attempt that had already finished is kept in `final`)
     if final is not None:
-        outcome, usage, started, result, error = final
-        await call.record(outcome, usage, started)
-        if isinstance(error, _DriverBug):
+        await call.record(
+            final.outcome, final.usage, final.started, estimated=final.estimated,
+            provider_model=final.provider_model, refusal_category=final.refusal_category,
+        )
+        if isinstance(final.error, _DriverBug):
             raise BastError() from None  # the bug's message can quote the prompt: neither chained nor shown
-        if error is not None:
-            raise error
-        return cast("R", result)
+        if final.error is not None:
+            raise final.error from None  # a driver error's text and cause never travel with Bast's own error
+        return cast("R", final.result)
     logger.warning(
-        "AI model %s (provider %s) is unavailable: out of retries or past its deadline", named.name, named.provider
+        "AI model %s (provider %s) is unavailable: out of retries or past its deadline (last error: %s, request id %s)",
+        named.name, named.provider, type(last).__name__ if last else None, last.request_id if last else None,
     )
     raise AiUnavailable(retry_after=retry_after)
 
@@ -237,9 +331,12 @@ async def call_model(named: NamedModel, request: ModelRequest, *, purpose: str) 
     """Send `request` to `named`'s driver with the limit check, retries, deadline and usage records."""
 
     async def run(driver: Driver) -> ModelReply:
-        return await driver.generate(request)
+        if request.output_schema is None:
+            return await driver.generate(request)
+        # a copy per attempt: a driver that changes the schema (strict-mode rules) cannot change the next call's
+        return await driver.generate(replace(request, output_schema=copy.deepcopy(request.output_schema)))
 
-    return await _attempts(named, purpose, run, lambda reply: reply.usage)
+    return await _attempts(named, purpose, run, lambda reply: reply.usage, lambda: estimate(named, request))
 
 
 def _named(model: str | None, kind: str) -> NamedModel:
@@ -252,7 +349,11 @@ def _named(model: str | None, kind: str) -> NamedModel:
 
 
 def _messages(prompt: str | Sequence[Message]) -> list[Message]:
-    return [Message(role="user", content=prompt)] if isinstance(prompt, str) else list(prompt)
+    """The prompt as messages; ValueError, before anything is sent, for an empty prompt or no messages."""
+    messages = [Message(role="user", content=prompt)] if isinstance(prompt, str) else list(prompt)
+    if not messages or prompt == "":
+        raise ValueError("an AI prompt cannot be empty: pass the prompt's text, or at least one message")
+    return messages
 
 
 def _request(named: NamedModel, system: str | None, messages: Sequence[Message], **fields: Any) -> ModelRequest:
@@ -268,9 +369,13 @@ def _request(named: NamedModel, system: str | None, messages: Sequence[Message],
 
 
 async def generate(prompt: str | Sequence[Message], *, model: str | None = None, system: str | None = None) -> str:
-    """The model's text answer to `prompt` (a string, or messages of an app-built exchange)."""
+    """The model's text answer to `prompt` (a string, or messages of an app-built exchange). An answer cut at the
+    model's `max_output` is returned as it is, with a warning in the log naming the model."""
+    messages = _messages(prompt)
     named = _named(model, "chat")
-    reply = await call_model(named, _request(named, system, _messages(prompt)), purpose="generate")
+    reply = await call_model(named, _request(named, system, messages), purpose="generate")
+    if reply.stop == "max_output":
+        logger.warning("AI model %s: the answer stopped at max_output, so it may be cut short", named.name)
     return reply.text
 
 
@@ -295,7 +400,7 @@ def _correction(error: ValidationError) -> str:
 
 @functools.lru_cache(maxsize=256)
 def _schema(type_: type[BaseModel]) -> dict[str, Any]:
-    """`type_`'s JSON schema, built once per type: drivers read it and do not change it."""
+    """`type_`'s JSON schema, built once per type. Never handed out as it is: each request gets a copy."""
     return type_.model_json_schema()
 
 
@@ -304,19 +409,22 @@ async def extract[T: BaseModel](
 ) -> T:
     """The model's answer to `prompt` as a `type_`. An answer that does not validate is retried once, told the
     error; a second invalid one raises `AiInvalidAnswer`. The corrective retry is a second model call with its
-    own retries and deadline, so `extract` can take up to twice the model's deadline."""
+    own retries and deadline, so `extract` can take up to twice the model's deadline. An answer cut at the
+    model's `max_output` is not retried (it would be cut again): it raises `AiInvalidAnswer` at once."""
+    messages = _messages(prompt)
     named = _named(model, "chat")
-    driver, _ = _driver(named)
     schema = _schema(type_)
-    if driver.capabilities.structured_output:
-        fields: dict[str, Any] = {"output_schema": schema}
+    if _runtime().capabilities(named).structured_output:
+        fields: dict[str, Any] = {"output_schema": copy.deepcopy(schema)}
     else:
         instruction = JSON_INSTRUCTION + json.dumps(schema)
         system = f"{system}\n\n{instruction}" if system else instruction
         fields = {}
-    messages = _messages(prompt)
     for attempt in range(2):
         reply = await call_model(named, _request(named, system, messages, **fields), purpose="extract")
+        if reply.stop == "max_output":
+            logger.warning("AI model %s: the typed answer stopped at max_output; not retried", named.name)
+            break
         try:
             return type_.model_validate_json(_unfenced(reply.text))
         except ValidationError as exc:
@@ -325,16 +433,27 @@ async def extract[T: BaseModel](
     raise AiInvalidAnswer()  # outside the `except`: the invalid answer is not chained
 
 
-async def embed(texts: Sequence[str], *, model: str | None = None) -> list[list[float]]:
-    """One vector per text, from an embeddings model, each the model's `dimensions` long. A driver that answers
-    otherwise is a bug: logged (counts only) and raised as a generic `BastError`."""
-    named = _named(model, "embeddings")
+async def embed(
+    texts: Sequence[str], *, model: str | None = None, purpose: Literal["query", "document"] | None = None
+) -> list[list[float]]:
+    """One vector per text, from an embeddings model, each the model's `dimensions` long. `purpose` says whether
+    the texts are search queries or stored documents, for models whose embeddings differ by input type. A bare
+    string is refused (`TypeError`); no texts answer `[]` with no call. A driver that answers otherwise is a bug:
+    logged (counts only) and raised as a generic `BastError`."""
+    if isinstance(texts, str):
+        raise TypeError("ai.embed takes a list of texts, not one string: pass a list of texts")
     batch = list(texts)
+    named = _named(model, "embeddings")
+    if not batch:
+        return []
 
     async def run(driver: Driver) -> Embeddings:
-        return await driver.embed(named.model, batch, named.timeout)
+        return await driver.embed(named.model, batch, named.timeout, purpose=purpose)
 
-    result = await _attempts(named, "embed", run, lambda embeddings: embeddings.usage)
+    def guess() -> Usage:
+        return Usage(input=math.ceil(sum(len(text) for text in batch) / 4))
+
+    result = await _attempts(named, "embed", run, lambda embeddings: embeddings.usage, guess)
     vectors = result.vectors
     wrong = 0 if named.dimensions is None else sum(len(vector) != named.dimensions for vector in vectors)
     if len(vectors) != len(batch) or wrong:

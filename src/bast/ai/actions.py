@@ -58,9 +58,15 @@ class SetAiLimit(Action):
         if micros:  # a positive limit counts cost, which an unpriced model never has
             from bast.ai import runtime
 
-            if any(model.price is None for model in runtime().config.models.values()):
+            ai = runtime()
+            if any(model.price is None for model in ai.config.models.values()):
                 raise InvalidInput(
                     "AI limits need a price on every model", details={"limit": "Every model needs a price first"}
+                )
+            if any(ai.unpriced(model) is not None for model in ai.config.models.values()):
+                raise InvalidInput(
+                    "AI limits need cache_read and cache_write prices on every model whose driver reports cache tokens",
+                    details={"limit": "Every model whose driver reports cache tokens needs cache prices first"},
                 )
         row = await AiLimit.where(organization_id=ctx.organization_id).first()
         if row is None:

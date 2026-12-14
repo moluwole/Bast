@@ -280,30 +280,39 @@ async def test_unavailable_carries_the_last_retry_after_rounded_up(
     assert raised.value.retry_after == 3
 
 
-async def test_attempt_timeout_is_retried(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fresh_process: None) -> None:
+async def test_attempt_timeout_ends_the_call_unretried(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fresh_process: None
+) -> None:
     from bast import ai
 
     make_app(tmp_path, monkeypatch, timeout=0.05, deadline=5)
     slow = SlowDriver([1.0])
     slow.script(reply("never seen"), reply("fast"))
     swap_driver(slow)
-    monkeypatch.setattr("bast.ai.calling.jitter", lambda: -0.5)  # no wait between attempts
+    recording = RecordingUsage()
+    runtime = get_hooks().ai
+    assert runtime is not None
+    get_hooks().ai = replace(runtime, usage=recording)
     async with in_context():
-        assert await ai.generate("hi") == "never seen"  # the first scripted reply, sent on the second attempt
-    assert len(slow.requests) == 1  # the slow attempt was cut off before the driver recorded it
+        with pytest.raises(AiUnavailable) as raised:
+            await ai.generate("hi")
+    assert raised.value.__cause__ is None
+    assert slow.delays == []  # one attempt only: a timed-out generation is usually still billing
+    [row] = recording.rows
+    assert row.outcome == "failed" and row.estimated
 
 
 async def test_deadline_stops_retries(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fresh_process: None) -> None:
     from bast import ai
 
-    make_app(tmp_path, monkeypatch, timeout=60, deadline=0.2, retries=5)
+    make_app(tmp_path, monkeypatch, timeout=0.2, deadline=0.2, retries=5)  # a timeout may not outlast the deadline
     slow = SlowDriver([60.0] * 6)
     swap_driver(slow)
     started = time.monotonic()
     async with in_context():
         with pytest.raises(AiUnavailable):
             await asyncio.wait_for(ai.generate("hi"), timeout=30)
-    assert time.monotonic() - started < 30  # well inside one attempt's 60 s: the deadline cut it, not the driver
+    assert time.monotonic() - started < 30  # well inside the driver's 60 s: the call was cut, not waited out
     assert len(slow.delays) == 5  # one attempt started, and none after the deadline
 
 
@@ -364,16 +373,70 @@ async def test_rejected_request_is_internal_and_not_retried(
     fake: FakeDriver, caplog: pytest.LogCaptureFixture
 ) -> None:
     from bast import ai
+    from bast.errors import BastError
 
-    fake.script(RequestRejected("bad request body"), reply("never"))
+    fake.script(RequestRejected("bad request body", request_id="req_abc"), reply("never"))
     caplog.set_level(logging.DEBUG)
     async with in_context():
-        with pytest.raises(RequestRejected):
+        with pytest.raises(BastError) as raised:
             await ai.generate("hi")
+    assert type(raised.value) is BastError and raised.value.code == "internal_error"
+    assert raised.value.__cause__ is None and raised.value.__suppress_context__
     assert len(fake.requests) == 1
     errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
-    assert any("RequestRejected" in r.getMessage() for r in errors)
+    assert any("RequestRejected" in r.getMessage() and "req_abc" in r.getMessage() for r in errors)
     assert not any("bad request body" in r.getMessage() for r in caplog.records)
+
+
+async def test_unavailable_logs_the_last_errors_type_and_request_id_only(
+    fake: FakeDriver, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from bast import ai
+
+    async def sleep(seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    caplog.set_level(logging.DEBUG)
+    fake.script(*[TemporaryError(f"overloaded {PROMPT}", request_id="req_last")] * 3)
+    async with in_context():
+        with pytest.raises(AiUnavailable) as raised:
+            await ai.generate("hi")
+    assert raised.value.__cause__ is None and raised.value.__context__ is None
+    ours = [r for r in caplog.records if r.name.startswith("bast.ai") and r.levelno >= logging.WARNING]
+    assert any("TemporaryError" in r.getMessage() and "req_last" in r.getMessage() for r in ours)
+    assert leaked(caplog.records, PROMPT) == []
+
+
+async def test_a_bast_error_from_a_driver_passes_through(fake: FakeDriver) -> None:
+    from bast import ai
+    from bast.errors import ConfigurationError
+
+    async with in_context():
+        with pytest.raises(ConfigurationError, match=r"no scripted reply left \(request #1\)"):
+            await ai.generate("hi")
+
+
+async def test_rejected_request_leaks_nothing_through_rest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fresh_process: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    from bast.testing import TestClient
+
+    app = make_app(tmp_path, monkeypatch, modules=("tests.apps.aishop",))
+    try:
+        raise ValueError(f"the provider's 400 body quoting {PROMPT}")
+    except ValueError as sdk_error:
+        rejected = RequestRejected(f"rejected because of {PROMPT}")
+        rejected.__cause__ = sdk_error
+    caplog.set_level(logging.DEBUG)
+    with fake_ai(app) as driver:
+        driver.script(rejected)
+        async with TestClient(app) as client:
+            result = await client.call("ask", {"question": "hi"})
+    assert result.status == 500 and result.error == "internal_error"
+    assert result.raw is not None and PROMPT not in result.raw.text
+    assert any(r.name.startswith("bast.rest") and r.levelno >= logging.ERROR for r in caplog.records)
+    assert leaked(caplog.records, PROMPT) == []
 
 
 def leaked(records: list[logging.LogRecord], secret: str) -> list[str]:
@@ -477,7 +540,8 @@ async def test_usage_checked_first_and_recorded_per_attempt(fake: FakeDriver, us
     assert usage.checked == [None]
     failed, succeeded = usage.rows
     assert failed.outcome == "failed"
-    assert failed.input_tokens == 0
+    assert failed.estimated  # the error said nothing of its tokens: a conservative estimate
+    assert not succeeded.estimated
     assert succeeded.outcome == "succeeded"
     assert succeeded.action == "tickets.summarise"
     assert succeeded.actor_type == "system"
@@ -521,7 +585,7 @@ async def test_a_hung_limit_check_fails_closed_at_the_deadline(
 ) -> None:
     from bast import ai
 
-    make_app(tmp_path, monkeypatch, timeout=5, deadline=0.2)
+    make_app(tmp_path, monkeypatch, timeout=0.2, deadline=0.2)
     driver = FakeDriver("main")
     driver.script(reply("never"))
     swap_driver(driver)
@@ -604,7 +668,7 @@ async def test_the_deadline_does_not_discard_a_finished_reply(
 ) -> None:
     from bast import ai
 
-    make_app(tmp_path, monkeypatch, timeout=5, deadline=DEADLINE)  # ample for the check and the reply
+    make_app(tmp_path, monkeypatch, timeout=DEADLINE, deadline=DEADLINE)  # ample for the check and the reply
     driver = FakeDriver("main")
     driver.script(reply("finished"))
     swap_driver(driver)
@@ -755,7 +819,7 @@ class WrongVectors(FakeDriver):
         super().__init__("wrong")
         self.vectors = vectors
 
-    async def embed(self, model: str, texts: list[str], timeout: float) -> Embeddings:
+    async def embed(self, model: str, texts: list[str], timeout: float, **kw: Any) -> Embeddings:
         return Embeddings(vectors=self.vectors, usage=Usage(input=1))
 
 
@@ -799,6 +863,7 @@ async def test_key_and_prompt_never_in_errors(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fresh_process: None, caplog: pytest.LogCaptureFixture
 ) -> None:
     from bast import ai
+    from bast.errors import BastError
 
     make_app(tmp_path, monkeypatch)
     runtime = get_hooks().ai
@@ -830,7 +895,7 @@ async def test_key_and_prompt_never_in_errors(
             await ai.extract(Weather, PROMPT)
         except Exception as exc:  # noqa: BLE001
             raised.append(exc)
-    assert [type(e) for e in raised] == [AiUnavailable, AiUnavailable, AiRefused, RequestRejected, AiInvalidAnswer]
+    assert [type(e) for e in raised] == [AiUnavailable, AiUnavailable, AiRefused, BastError, AiInvalidAnswer]
     for exc in raised:
         assert KEY not in str(exc) and PROMPT not in str(exc)
         assert KEY not in repr(exc.args) and PROMPT not in repr(exc.args)
@@ -904,3 +969,351 @@ def test_invalid_answer_is_internal_on_rest() -> None:
     assert response.status_code == 500
     assert b"internal_error" in response.body
 
+
+
+# --- R23: conservative cost for unknown usage ------------------------------------------------------
+
+
+async def test_a_failed_attempt_records_the_errors_own_usage(fake: FakeDriver, usage: RecordingUsage) -> None:
+    from bast import ai
+
+    fake.script(TemporaryError(usage=Usage(input=10, output=2)), reply("ok"))
+    async with in_context():
+        await ai.generate("hi")
+    failed = usage.rows[0]
+    assert (failed.input_tokens, failed.output_tokens, failed.estimated) == (10, 2, False)
+    assert failed.cost == Decimal("0.000060")  # (10 × 3 + 2 × 15) ÷ 1,000,000
+
+
+async def test_an_unknown_usage_is_estimated_from_the_request(fake: FakeDriver, usage: RecordingUsage) -> None:
+    from bast import ai
+
+    fake.script(TemporaryError(), reply("ok"))
+    async with in_context():
+        await ai.generate("a" * 10, system="b" * 7)
+    failed = usage.rows[0]
+    assert failed.estimated
+    assert failed.input_tokens == 5  # ceil(17 characters ÷ 4)
+    assert failed.output_tokens == 16000  # the model's max_output
+    assert failed.cost == Decimal("0.240015")
+
+
+async def test_the_estimate_counts_the_schema(fake: FakeDriver, usage: RecordingUsage) -> None:
+    import json
+    import math
+
+    from bast import ai
+
+    fake.script(TemporaryError(), reply('{"city": "Lagos", "temperature": 1}'))
+    async with in_context():
+        await ai.extract(Weather, "where?")
+    schema = json.dumps(Weather.model_json_schema())
+    assert usage.rows[0].input_tokens == math.ceil((len("where?") + len(schema)) / 4)
+
+
+@pytest.mark.parametrize(
+    ("error", "estimated"),
+    [(RequestRejected(usage=Usage()), False), (RequestRejected(), True), (RefusedError(), True)],
+    ids=["rejected-unbilled", "rejected-unknown", "refused-unknown"],
+)
+async def test_rejected_and_refused_errors_estimate_only_when_usage_is_unknown(
+    fake: FakeDriver, usage: RecordingUsage, error: Exception, estimated: bool
+) -> None:
+    from bast import ai
+    from bast.errors import BastError
+
+    fake.script(error)
+    async with in_context():
+        with pytest.raises(BastError):
+            await ai.generate("hi")
+    [row] = usage.rows
+    assert row.estimated is estimated
+    assert (row.input_tokens > 0) is estimated
+
+
+async def test_a_cancelled_attempt_is_estimated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fresh_process: None
+) -> None:
+    from bast import ai
+
+    make_app(tmp_path, monkeypatch)
+    slow = SlowDriver([10.0])
+    slow.script(reply("never"))
+    swap_driver(slow)
+    recording = RecordingUsage()
+    runtime = get_hooks().ai
+    assert runtime is not None
+    get_hooks().ai = replace(runtime, usage=recording)
+
+    async def call() -> str:
+        async with in_context():
+            return await ai.generate("hi")
+
+    task = asyncio.ensure_future(call())
+    await slow.started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    [row] = recording.rows
+    assert row.outcome == "cancelled" and row.estimated and row.output_tokens == 16000
+
+
+async def test_an_embed_estimate_counts_the_texts_and_no_output(fake: FakeDriver, usage: RecordingUsage) -> None:
+    from bast import ai
+
+    class FailsOnce(FakeDriver):
+        failed = False
+
+        async def embed(self, model: str, texts: list[str], timeout: float, **kw: Any) -> Embeddings:
+            if not self.failed:
+                self.failed = True
+                raise TemporaryError()
+            return await super().embed(model, texts, timeout, **kw)
+
+    swap_driver(FailsOnce("x", model_dimensions={"e-1": 8}))
+    async with in_context():
+        await ai.embed(["abcd", "efgh"], model="embed")
+    first = usage.rows[0]
+    assert first.estimated and (first.input_tokens, first.output_tokens) == (2, 0)
+
+
+# --- R25: cache tokens need cache prices under a limit -------------------------------------------
+
+
+class LimitedUsage(RecordingUsage):
+    """A positive limit, never reached."""
+
+    async def check(self, organization_id: int | None, *, priced: bool = True) -> Decimal | None:
+        self.checked.append(organization_id)
+        self.priced = priced
+        return Decimal(100)
+
+
+async def test_a_model_reporting_cache_tokens_without_cache_prices_is_refused_under_a_limit(fake: FakeDriver) -> None:
+    from bast import ai
+    from bast.errors import ConfigurationError
+
+    runtime = get_hooks().ai
+    assert runtime is not None
+    limited = LimitedUsage()
+    caching = Capabilities(True, True, True, True, cache_tokens=True)
+    get_hooks().ai = replace(runtime, usage=limited, model_capabilities={"default": caching})
+    fake.script(reply("never"))
+    async with in_context():
+        with pytest.raises(ConfigurationError, match=r"'default'.*cache_read and cache_write"):
+            await ai.generate("hi")
+    assert limited.priced is False
+    assert fake.requests == []
+
+
+# --- R26: costs round up --------------------------------------------------------------------------
+
+
+def test_a_tiny_cost_rounds_up_not_to_zero(app: Bast) -> None:
+    from bast.ai.calling import cost
+    from bast.ai.config import Price
+    from bast.ai.usage_store import to_micros
+
+    runtime = get_hooks().ai
+    assert runtime is not None
+    named = replace(runtime.config.model("embed"), price=Price(input=Decimal("0.02"), output=Decimal(0)))
+    assert cost(named, Usage(input=20)) == Decimal("0.000001")  # 0.0000004, rounded up
+    assert to_micros(Decimal("0.0000241")) == 25
+
+
+# --- R27, R28: per-model capabilities, embed purpose -----------------------------------------------
+
+
+async def test_calls_use_the_models_own_capabilities(fake: FakeDriver) -> None:
+    from bast import ai
+
+    runtime = get_hooks().ai
+    assert runtime is not None
+    get_hooks().ai = replace(runtime, model_capabilities={"default": Capabilities(True, False, True, True)})
+    fake.script(reply('{"city": "Lagos", "temperature": 1}'))
+    async with in_context():
+        await ai.extract(Weather, "weather?")
+    [sent] = fake.requests
+    assert sent.output_schema is None and sent.system is not None and "JSON" in sent.system
+
+
+async def test_embed_passes_its_purpose(fake: FakeDriver) -> None:
+    from bast import ai
+
+    async with in_context():
+        await ai.embed(["where is it?"], model="embed", purpose="query")
+        await ai.embed(["a stored text"], model="embed")
+    assert [r.purpose for r in fake.embed_requests] == ["query", None]
+    assert fake.embed_requests[0].texts == ["where is it?"]
+
+
+# --- R30: the max_output stop ---------------------------------------------------------------------
+
+
+async def test_generate_warns_of_a_cut_answer_naming_the_model_only(
+    fake: FakeDriver, caplog: pytest.LogCaptureFixture
+) -> None:
+    from bast import ai
+
+    caplog.set_level(logging.DEBUG)
+    fake.script(reply(f"cut short {PROMPT}", stop="max_output"))
+    async with in_context():
+        assert await ai.generate("hi") == f"cut short {PROMPT}"
+    warnings = [r for r in caplog.records if r.name.startswith("bast.ai") and r.levelno == logging.WARNING]
+    assert any("default" in r.getMessage() and "max_output" in r.getMessage() for r in warnings)
+    assert leaked(caplog.records, PROMPT) == []
+
+
+async def test_extract_does_not_retry_a_cut_answer(fake: FakeDriver) -> None:
+    from bast import ai
+
+    fake.script(reply('{"city": "Lag', stop="max_output"), reply('{"city": "Lagos", "temperature": 1}'))
+    async with in_context():
+        with pytest.raises(AiInvalidAnswer) as raised:
+            await ai.extract(Weather, "weather?")
+    assert len(fake.requests) == 1
+    assert raised.value.__cause__ is None and raised.value.__context__ is None
+
+
+# --- R31: the served model ------------------------------------------------------------------------
+
+
+async def test_the_served_model_is_recorded_and_priced_as_the_named_one(
+    fake: FakeDriver, usage: RecordingUsage
+) -> None:
+    from bast import ai
+
+    fake.script(reply("ok", usage=Usage(input=1000, output=0), model="m-1-fallback"))
+    async with in_context():
+        await ai.generate("hi")
+    [row] = usage.rows
+    assert row.provider_model == "m-1-fallback"
+    assert row.cost == Decimal("0.003000")
+
+
+# --- R32: the refusal category --------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "scripted",
+    [RefusedError(category="cyber"), reply("", stop="refused", refusal_category="cyber", usage=Usage(input=4))],
+    ids=["error", "reply"],
+)
+async def test_the_refusal_category_is_logged_and_recorded(
+    fake: FakeDriver, usage: RecordingUsage, caplog: pytest.LogCaptureFixture, scripted: Any
+) -> None:
+    from bast import ai
+
+    caplog.set_level(logging.DEBUG)
+    fake.script(scripted)
+    async with in_context():
+        with pytest.raises(AiRefused) as raised:
+            await ai.generate("hi")
+    assert "cyber" not in str(raised.value)
+    [row] = usage.rows
+    assert row.refusal_category == "cyber" and row.outcome == "refused"
+    infos = [r for r in caplog.records if r.name.startswith("bast.ai") and r.levelno == logging.INFO]
+    assert any("cyber" in r.getMessage() and "default" in r.getMessage() and "refused" in r.getMessage() for r in infos)
+
+
+# --- R33: retry_after from the last failure only ---------------------------------------------------
+
+
+async def test_retry_after_comes_from_the_last_failure_only(fake: FakeDriver, monkeypatch: pytest.MonkeyPatch) -> None:
+    from bast import ai
+
+    async def sleep(seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    fake.script(RateLimitedError(retry_after=2), TemporaryError(), TemporaryError())
+    async with in_context():
+        with pytest.raises(AiUnavailable) as raised:
+            await ai.generate("hi")
+    assert raised.value.retry_after is None
+
+
+async def test_a_temporary_errors_retry_after_is_honoured(fake: FakeDriver, monkeypatch: pytest.MonkeyPatch) -> None:
+    from bast import ai
+
+    waits: list[float] = []
+
+    async def sleep(seconds: float) -> None:
+        waits.append(seconds)
+
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    fake.script(TemporaryError(retry_after=1.25), reply("ok"))
+    async with in_context():
+        assert await ai.generate("hi") == "ok"
+    assert waits == [1.25]
+
+
+# --- R34: input checks ----------------------------------------------------------------------------
+
+
+async def test_embed_refuses_a_bare_string(fake: FakeDriver, usage: RecordingUsage) -> None:
+    from bast import ai
+
+    async with in_context():
+        with pytest.raises(TypeError, match="pass a list of texts"):
+            await ai.embed("hello", model="embed")
+    assert fake.embed_requests == [] and usage.rows == [] and usage.checked == []
+
+
+async def test_embed_of_nothing_is_nothing(fake: FakeDriver, usage: RecordingUsage) -> None:
+    from bast import ai
+
+    async with in_context():
+        assert await ai.embed([], model="embed") == []
+    assert fake.embed_requests == [] and usage.rows == [] and usage.checked == []
+
+
+@pytest.mark.parametrize("prompt", ["", []], ids=["empty-prompt", "no-messages"])
+async def test_an_empty_prompt_is_refused_before_any_call(
+    fake: FakeDriver, usage: RecordingUsage, prompt: Any
+) -> None:
+    from bast import ai
+
+    async with in_context():
+        with pytest.raises(ValueError, match="prompt"):
+            await ai.generate(prompt)
+        with pytest.raises(ValueError, match="prompt"):
+            await ai.extract(Weather, prompt)
+    assert fake.requests == [] and usage.rows == [] and usage.checked == []
+
+
+@pytest.mark.parametrize("month", ["garbage", "2026-13", "2026-1", "26-01", "2026-00"])
+async def test_usage_refuses_a_month_that_is_not_yyyy_mm(fake: FakeDriver, month: str) -> None:
+    from bast import ai
+
+    async with in_context():
+        with pytest.raises(ValueError, match="YYYY-MM"):
+            await ai.usage(month)
+        assert (await ai.usage("2026-12")).month == "2026-12"
+
+
+# --- M9: the cached schema ------------------------------------------------------------------------
+
+
+class Strict(FakeDriver):
+    """Changes the schema it is sent in place, as a strict-mode driver might."""
+
+    async def generate(self, request: ModelRequest) -> ModelReply:
+        assert request.output_schema is not None
+        request.output_schema["additionalProperties"] = False  # type: ignore[index]
+        return await super().generate(request)
+
+
+async def test_a_driver_changing_the_schema_does_not_change_the_next_call(fake: FakeDriver) -> None:
+    from bast import ai
+
+    strict = Strict("strict")
+    strict.script(reply('{"city": "a", "temperature": 1}'), reply('{"city": "b", "temperature": 2}'))
+    swap_driver(strict)
+    async with in_context():
+        await ai.extract(Weather, "one")
+        await ai.extract(Weather, "two")
+    from bast.ai.calling import _schema  # pyright: ignore[reportPrivateUsage]
+
+    assert "additionalProperties" not in _schema(Weather)  # the cached schema is unchanged
+    assert strict.requests[1].output_schema is not strict.requests[0].output_schema

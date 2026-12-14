@@ -34,6 +34,10 @@ class AiUsage(Model):
     """The cost in millionths; None when the model has no price."""
     agent_run_id: int | None
     """Null until agent runs exist."""
+    estimated: bool = False
+    """The tokens are Bast's conservative estimate: the provider did not say, though it may have billed."""
+    refusal_category: str | None = None
+    """The provider's classification of a refusal, when it gave one: a category, never content."""
 
     _bast_indexes: ClassVar[tuple[tuple[tuple[str, ...], str | None], ...]] = (
         # the limit check's sum of one organization's month, read from the index alone

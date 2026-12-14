@@ -43,8 +43,8 @@ def fake(app: Bast) -> Iterator[FakeDriver]:
 
 def test_micros_round_trip() -> None:
     assert to_micros(Decimal("0.000024")) == 24
-    assert to_micros(Decimal("0.0000245")) == 24  # half to even
-    assert to_micros(Decimal("0.0000255")) == 26
+    assert to_micros(Decimal("0.0000245")) == 25  # rounded up, so a limit errs safe (R26)
+    assert to_micros(Decimal("0.0000241")) == 25
     assert from_micros(24) == Decimal("0.000024")
     assert from_micros(30) == Decimal("0.00003")
 

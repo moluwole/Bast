@@ -410,3 +410,62 @@ async def test_an_unpriced_model_under_an_organizations_limit_is_refused_at_call
     async with in_org(unlimited):
         await ai.generate("hi", model="free")  # no limit: an unpriced model is fine
     assert len(fake.requests) == 2
+
+
+async def test_set_ai_limit_refuses_a_limit_while_a_caching_model_has_no_cache_prices(app: Bast) -> None:
+    """R25: a model whose driver reports cache tokens needs cache_read and cache_write prices for a limit."""
+    from dataclasses import replace
+
+    from bast.ai.driver import Capabilities
+
+    _allow_setting_limits()
+    org = await new_organization("Acme")
+    runtime = get_hooks().ai
+    assert runtime is not None
+    caching = Capabilities(True, True, True, True, cache_tokens=True)
+    get_hooks().ai = replace(runtime, model_capabilities={"default": caching})
+    try:
+        with pytest.raises(InvalidInput, match="cache"):
+            await _set_limit(org, "5")
+        await _set_limit(org, "0")
+    finally:
+        get_hooks().ai = runtime
+
+
+@pytest.mark.parametrize("limit", [Decimal(1)])
+async def test_calls_that_always_time_out_still_reach_the_limit(fake: FakeDriver) -> None:
+    """Shadow M1, R23: an attempt that outlasts its timeout may still be billing at the provider, so it is
+    recorded at a conservative estimate (input from the request, output the model's max_output), and repeated
+    timeouts reach the limit after a bounded number of calls."""
+    from dataclasses import replace
+
+    from bast import ai
+    from bast.ai.driver import ModelReply, ModelRequest
+    from bast.errors import AiUnavailable
+
+    class Outlasts(FakeDriver):
+        async def generate(self, request: ModelRequest) -> ModelReply:
+            self.requests.append(request)
+            await asyncio.sleep(30)
+            raise AssertionError("never reached")
+
+    runtime = get_hooks().ai
+    assert runtime is not None
+    models = dict(runtime.config.models)
+    models["default"] = replace(models["default"], timeout=0.02)
+    slow = Outlasts("slow")
+    get_hooks().ai = replace(
+        runtime, config=replace(runtime.config, models=models), drivers={n: slow for n in runtime.drivers}
+    )
+    org = await new_organization("Acme")
+    calls = 0
+    try:
+        with pytest.raises(AiLimitReached):
+            for _ in range(10):
+                calls += 1
+                with pytest.raises(AiUnavailable):
+                    await _ask(org)
+    finally:
+        get_hooks().ai = runtime
+    assert calls == 5  # each estimate is 1 × 4 + 16,000 × 20 per million = 0.320004: four reach 1.00
+    assert len(slow.requests) == 4

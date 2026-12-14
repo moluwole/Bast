@@ -166,6 +166,13 @@ def build_config(raw: Mapping[str, Any], settings: Settings) -> AiConfig:
         options: object = values.get("options") or {}
         if not isinstance(options, Mapping):
             raise ConfigurationError(f"model {name!r}: options must be a dict")
+        model_timeout = _number(values.get("timeout", timeout), f"model {name!r}: timeout")
+        model_deadline = _number(values.get("deadline", deadline), f"model {name!r}: deadline")
+        if model_timeout > model_deadline:
+            raise ConfigurationError(
+                f"model {name!r}: timeout ({model_timeout:g} s) is longer than its deadline ({model_deadline:g} s), so "
+                "no attempt could run to it: make the timeout at most the deadline"
+            )
         models[name] = NamedModel(
             name=name,
             provider=provider,
@@ -177,8 +184,8 @@ def build_config(raw: Mapping[str, Any], settings: Settings) -> AiConfig:
                 _number(values.get("max_output", DEFAULT_MAX_OUTPUT), f"model {name!r}: max_output", integer=True, minimum=1)
             ),
             options=MappingProxyType(dict(cast("Mapping[str, Any]", options))),
-            timeout=_number(values.get("timeout", timeout), f"model {name!r}: timeout"),
-            deadline=_number(values.get("deadline", deadline), f"model {name!r}: deadline"),
+            timeout=model_timeout,
+            deadline=model_deadline,
             retries=int(_number(values.get("retries", retries), f"model {name!r}: retries", integer=True, minimum=0)),
         )
 
@@ -191,11 +198,24 @@ def build_config(raw: Mapping[str, Any], settings: Settings) -> AiConfig:
     return AiConfig(MappingProxyType(providers), MappingProxyType(models), default)
 
 
-def build_drivers(config: AiConfig) -> tuple[dict[str, Driver], dict[str, Capabilities | None]]:
+def under_counts(model: NamedModel, capabilities: Capabilities) -> str | None:
+    """Why `model`'s calls would count too little against a limit: no price, or no cache prices while its
+    driver reports cache tokens (R25). None when it is priced for everything its driver reports."""
+    if model.price is None:
+        return "has no price"
+    if capabilities.cache_tokens and (model.price.cache_read is None or model.price.cache_write is None):
+        return "has no cache_read and cache_write prices, and its driver reports cache tokens"
+    return None
+
+
+def build_drivers(
+    config: AiConfig, *, limited: bool = False
+) -> tuple[dict[str, Driver], dict[str, Capabilities | None]]:
     """One driver per provider, keyed by provider name, and each named model's capabilities as its driver's
     `check_model` answered them (None: the driver's own), keyed by model name. A factory's refusal is raised
     naming the provider, a model option the driver refuses naming the model; a model needing embeddings on a
-    driver without them is refused."""
+    driver without them is refused. With `limited` (`AI_USAGE_LIMIT` is set), a model whose driver reports
+    cache tokens needs its cache prices."""
     drivers: dict[str, Driver] = {}
     for name, provider in config.providers.items():
         try:
@@ -213,4 +233,7 @@ def build_drivers(config: AiConfig) -> tuple[dict[str, Driver], dict[str, Capabi
             raise ConfigurationError(
                 f"model {model.name!r}: provider {model.provider!r}'s driver does not do embeddings"
             )
+        reason = under_counts(model, capabilities[model.name] or driver.capabilities) if limited else None
+        if reason is not None:
+            raise ConfigurationError(f"model {model.name!r} {reason}: AI_USAGE_LIMIT is set, so give it those prices")
     return drivers, capabilities

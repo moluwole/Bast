@@ -32,7 +32,8 @@ class AiModule(Module):
             raise ConfigurationError(f"'ai' needs {where}: define providers and models there")
         config = build_config(raw, app.settings)
         usage = _usage_store(app.features, app.settings)  # a limit with no shared store stops startup here
-        drivers, capabilities = build_drivers(config)  # a bad provider or model option stops startup here
+        limited = bool(app.settings.ai_usage_limit)
+        drivers, capabilities = build_drivers(config, limited=limited)  # a bad provider or model stops startup here
         hooks.ai = AiRuntime(config=config, drivers=drivers, usage=usage, model_capabilities=capabilities)
 
         async def close() -> None:

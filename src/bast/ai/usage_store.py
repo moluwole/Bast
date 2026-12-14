@@ -16,7 +16,7 @@ import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
-from decimal import ROUND_HALF_EVEN, Decimal
+from decimal import ROUND_CEILING, Decimal
 from typing import Any, Final, Literal, Protocol
 
 from bast._context import Actor, Context, current_context, open_context, system
@@ -73,8 +73,8 @@ def current_month() -> str:
 
 
 def to_micros(amount: Decimal) -> int:
-    """`amount` in integer millionths, rounded half to even."""
-    return int((amount * 10**MICROS).quantize(Decimal(1), rounding=ROUND_HALF_EVEN))
+    """`amount` in integer millionths, rounded up (so a limit errs safe)."""
+    return int((amount * 10**MICROS).quantize(Decimal(1), rounding=ROUND_CEILING))
 
 
 def from_micros(micros: int) -> Decimal:
@@ -107,6 +107,11 @@ class UsageRow:
     """Tokens × price ÷ 1,000,000, to 6 places; None when the model has no price."""
     agent_run_id: int | None = None
     """The agent run the call belongs to (agent runs come in a later delivery)."""
+    estimated: bool = False
+    """The tokens are Bast's conservative estimate (the provider did not say, though the request may have
+    reached it): input from the request's length, output the model's `max_output`."""
+    refusal_category: str | None = None
+    """The provider's classification of a refusal (`outcome` "refused"), when it gave one."""
 
 
 @dataclass(frozen=True)

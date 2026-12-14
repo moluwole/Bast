@@ -182,3 +182,34 @@ def test_file_level_defaults() -> None:
     config = build_config(raw(timeout=10, deadline=20, retries=1), Settings())
     model = config.models["default"]
     assert (model.timeout, model.deadline, model.retries) == (10, 20, 1)
+
+
+@pytest.mark.parametrize("where", ["file", "model"])
+def test_a_timeout_longer_than_the_deadline_is_refused(where: str) -> None:
+    model: dict[str, Any] = {"provider": "main", "model": "m-1"}
+    values = raw(models={"slow": model})
+    if where == "file":
+        values.update(timeout=60, deadline=30)
+    else:
+        model.update(timeout=60, deadline=30)
+    with pytest.raises(ConfigurationError, match=r"model 'slow'.*timeout.*deadline"):
+        build_config(values, Settings())
+
+
+def test_a_model_option_the_driver_does_not_know_stops_startup() -> None:
+    providers = {"main": provider(known_options=["temperature"])}
+    models = {"default": {"provider": "main", "model": "m-1", "options": {"efort": "low"}}}
+    with pytest.raises(ConfigurationError, match=r"model 'default'.*'efort'"):
+        build_drivers(build_config(raw(providers=providers, models=models), Settings()))
+
+
+def test_a_limit_needs_cache_prices_on_a_model_whose_driver_reports_cache_tokens() -> None:
+    providers = {"main": provider(capabilities={"cache_tokens": True})}
+    priced = {"input": 3, "output": 15}
+    settings = Settings(ai_usage_limit=Decimal(10))
+    models = {"default": {"provider": "main", "model": "m-1", "price": priced}}
+    with pytest.raises(ConfigurationError, match=r"model 'default'.*cache_read and cache_write.*AI_USAGE_LIMIT"):
+        build_drivers(build_config(raw(providers=providers, models=models), settings), limited=True)
+    full = {"default": {"provider": "main", "model": "m-1", "price": {**priced, "cache_read": 0.3, "cache_write": 3.75}}}
+    build_drivers(build_config(raw(providers=providers, models=full), settings), limited=True)
+    build_drivers(build_config(raw(providers=providers, models=models), Settings()), limited=False)

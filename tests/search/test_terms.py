@@ -47,6 +47,17 @@ def test_punctuation_only_refused() -> None:
         refused(q)
 
 
+def test_a_run_with_no_letter_or_digit_is_no_word() -> None:
+    """`_` is a `\\w` character but no engine indexes a word of only underscores; SQL Server would AND it in and
+    match nothing. So it is dropped like punctuation: `fee _` is `fee`, `_` alone is unusable, and a word that has a
+    letter or digit keeps its underscores."""
+    assert parse_terms("fee _") == Terms(words=("fee",), phrases=())
+    assert parse_terms('fee "__ late" ___') == Terms(words=("fee", "late"), phrases=())
+    assert parse_terms("under_score _9") == Terms(words=("under_score", "_9"), phrases=())
+    for q in ("_", "___", '"_ _"', "_ - _"):
+        refused(q)
+
+
 def test_too_long_refused() -> None:
     error = refused("a" * 201)
     assert "200" in str(error.details["q"])

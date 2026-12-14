@@ -132,15 +132,16 @@ would show the caller (see [Scoping](#scoping)).
 
 ### The search text
 
-The caller's text is never a database's search syntax. Bast reads only words (runs of letters and digits) and
-`"quoted phrases"`, and hands them to the database as bound values:
+The caller's text is never a database's search syntax. Bast reads only words (runs of letters, digits and
+underscores with at least one letter or digit: `under_score` is one word, `_` none) and `"quoted phrases"`, and hands
+them to the database as bound values:
 
 - **Every word and every phrase must match.** `late fee` finds records with both words, anywhere in the searched
   fields; `"late fee"` finds the two words next to each other, in that order.
 - Everything else is a separator, engine operators included: `late AND -fee*` is the three words `late`, `and` and
   `fee`. An unclosed quote is ignored, and its text read as plain words.
 - Case never matters, on any database.
-- A text with no word in it (`!!!`, `***`) is `InvalidInput`: `The search text is not usable: Use at least one
+- A text with no word in it (`!!!`, `***`, `_`) is `InvalidInput`: `The search text is not usable: Use at least one
   letter or digit` (details key `q`). So is an empty one, one over 200 characters, or one with over 32 words and
   phrases.
 

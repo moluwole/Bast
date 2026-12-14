@@ -2,9 +2,9 @@
 
 Only runs of word characters (`\\w`, and the combining marks Python's `\\w` leaves out, so `हिन्दी` and a
 decomposed `café` stay whole) survive: everything else, engine operators included (`AND`, `-`, `*`,
-`NEAR(...)`), is a separator, so `late AND -fee*` is the three words `late`, `and` and `fee`. Text in double
-quotes is a phrase (its words must appear next to each other, in order); an unclosed quote is ignored, its
-text read as plain words. Words are casefolded and NFC-normalised, and a repeated word or phrase counts once."""
+`NEAR(...)`), is a separator, so `late AND -fee*` is the three words `late`, `and` and `fee`. A run with no
+letter or digit in it (`_`, `__`) is no word either, on every database. Text in double quotes is a phrase (its
+words must appear next to each other, in order); an unclosed quote is ignored, its text read as plain words. Words are casefolded and NFC-normalised, and a repeated word or phrase counts once."""
 
 import re
 import unicodedata
@@ -20,6 +20,7 @@ MAX_TERMS: Final = 32
 
 _PHRASE: Final = re.compile(r'"([^"]*)"')
 _WORD_CHAR: Final = re.compile(r"\w")
+_LETTER_OR_DIGIT: Final = re.compile(r"[^\W_]")
 
 
 @dataclass(frozen=True)
@@ -36,10 +37,11 @@ def _is_word_char(char: str) -> bool:
 
 
 def _words(text: str) -> list[str]:
-    """The words in `text`: NFC-normalised (before and after casefolding), each with at least one `\\w`."""
+    """The words in `text`: NFC-normalised (before and after casefolding), each with at least one letter or digit.
+    A run of only underscores (and marks) is no word: no engine indexes one, and SQL Server would require it."""
     folded = unicodedata.normalize("NFC", unicodedata.normalize("NFC", text).casefold())
     spaced = "".join(char if _is_word_char(char) else " " for char in folded)
-    return [word for word in spaced.split() if _WORD_CHAR.search(word)]
+    return [word for word in spaced.split() if _LETTER_OR_DIGIT.search(word)]
 
 
 def word_spans(text: str) -> Iterator[tuple[int, int, str]]:

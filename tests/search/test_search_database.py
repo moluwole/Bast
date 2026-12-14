@@ -286,25 +286,21 @@ async def test_stopword_only_query_never_errors(searchshop: Bast) -> None:
         assert (ids(page), page.next_cursor, page.facets) == ([], None, {"status": {}}), q
 
 
-async def test_an_underscore_is_a_word_no_engine_indexes(searchshop: Bast) -> None:
-    """Review Focus 2: `_` is a `\\w` word, so `q="_"` and `q="fee _"` reach every engine, and none errors. No engine
-    indexes `_` as a word, so `_` alone finds nothing. With another word, the engines differ: PostgreSQL's and
-    SQLite's tokenizers drop `_` from the query, and MySQL and MariaDB make a word under 3 characters optional, so
-    `fee _` finds what `fee` finds; SQL Server requires every term (`"fee" AND "_"`), and `_` matches no entry, so
-    it finds nothing."""
+async def test_an_underscore_is_no_word_on_any_engine(searchshop: Bast) -> None:
+    """Review Focus 2 and N3: a run with no letter or digit (`_`) is no word, so every database agrees: `q="_"` is
+    unusable (`InvalidInput`, like `!!!`), and `fee _` finds exactly what `fee` finds (SQL Server never gets an
+    AND'd `"_"` that matches nothing)."""
     org = await make_org("acme")
     late = await make_contract(org, "Late fee", "charged on overdue invoices")
     overdue = await make_contract(org, "Invoice", "the tenant pays an overdue fee")
     await make_contract(org, "Office lease", "nothing about it")
-    async with searchshop.database.engine.connect() as conn:
-        requires_every_term = dialect_name(conn) == "mssql"
-    page = await search(CLERK, org, "_", facets=True)
-    assert (ids(page), page.next_cursor, page.facets) == ([], None, {"status": {}})
+    for q in ("_", "__ _"):
+        with pytest.raises(InvalidInput) as refused:
+            await search(CLERK, org, q)
+        assert "q" in refused.value.details, q
     page = await search(CLERK, org, "fee _", facets=True)
-    if requires_every_term:
-        assert (ids(page), page.next_cursor, page.facets) == ([], None, {"status": {}})
-    else:
-        assert (sorted(ids(page)), page.facets) == (sorted([late, overdue]), {"status": {"open": 2}})
+    assert (sorted(ids(page)), page.facets) == (sorted([late, overdue]), {"status": {"open": 2}})
+    assert sorted(ids(await search(CLERK, org, "fee"))) == sorted(ids(page))
 
 
 async def test_a_phrase_with_a_stopword_or_a_short_word_never_errors(searchshop: Bast) -> None:

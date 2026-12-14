@@ -121,8 +121,11 @@ class UsageSummary:
 class UsageStore(Protocol):
     async def record(self, row: UsageRow) -> None: ...
 
-    async def check(self, organization_id: int | None) -> None:
-        """Raise `AiLimitReached` when the organization is at its limit."""
+    async def check(self, organization_id: int | None, *, priced: bool = True) -> Decimal | None:
+        """The organization's limit for this call (None or 0: no limit); `AiLimitReached` when it is at it.
+
+        With `priced` False (the model has no price, so its calls add nothing) the month is not summed: the
+        limit alone is answered, and the caller refuses a positive one."""
         ...
 
     async def total(self, organization_id: int | None, month: str) -> Decimal: ...
@@ -150,7 +153,7 @@ class LogUsage:
     async def record(self, row: UsageRow) -> None:
         _log(row)
 
-    async def check(self, organization_id: int | None) -> None:
+    async def check(self, organization_id: int | None, *, priced: bool = True) -> Decimal | None:
         return None
 
     async def total(self, organization_id: int | None, month: str) -> Decimal:
@@ -198,11 +201,11 @@ class RedisUsage:
         except (RedisError, OSError) as exc:  # OSError covers TimeoutError
             self._outages.warn("a record", exc)
 
-    async def check(self, organization_id: int | None) -> None:
+    async def check(self, organization_id: int | None, *, priced: bool = True) -> Decimal | None:
         from redis.exceptions import RedisError
 
-        if not self._limit:
-            return  # no limit: nothing to ask
+        if not self._limit or not priced:
+            return self._limit  # no limit, or nothing to add up for an unpriced model: nothing to ask
         try:
             total = await self.total(organization_id, current_month())
         except (RedisError, OSError) as exc:
@@ -210,6 +213,7 @@ class RedisUsage:
             raise AiUnavailable(retry_after=OUTAGE_RETRY_AFTER) from None
         if limit_reached(total, self._limit):
             raise AiLimitReached()
+        return self._limit
 
     async def total(self, organization_id: int | None, month: str) -> Decimal:
         value = await self._redis.get(redis_key(organization_id, month, self._prefix))
@@ -284,12 +288,12 @@ class DatabaseUsage:
         except Exception as exc:  # the database's own errors are its driver's: Bast imports none of them here
             self._outages.warn("a record", exc)
 
-    async def check(self, organization_id: int | None) -> None:
+    async def check(self, organization_id: int | None, *, priced: bool = True) -> Decimal | None:
         total, limit = Decimal(0), None
         try:
             async with _reading():
                 limit = await self._limit_for(organization_id)
-                if limit:
+                if limit and priced:
                     total = await self._total(organization_id, current_month())
         except ConfigurationError:
             raise
@@ -298,6 +302,7 @@ class DatabaseUsage:
             raise AiUnavailable(retry_after=OUTAGE_RETRY_AFTER) from None
         if limit_reached(total, limit):
             raise AiLimitReached()
+        return limit
 
     async def total(self, organization_id: int | None, month: str) -> Decimal:
         async with _reading():

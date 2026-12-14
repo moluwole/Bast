@@ -18,7 +18,7 @@ Shipped:
 
 **Not shipped yet.** No provider driver is built in. The names `anthropic` and `openai` are reserved for
 drivers that come in a later delivery, and until then a provider that names one stops startup with
-`The 'anthropic' driver needs its extra`. To talk to a real provider now you need a driver from a package:
+`The 'anthropic' driver is not shipped yet; install a package that provides it under the bast.ai.drivers entry point.` To talk to a real provider now you need a driver from a package:
 see [Drivers](#drivers). Streaming, retrieval (`ai.answer`) and agents are not shipped either: none of them
 has an API yet, so nothing on this page describes one.
 
@@ -241,24 +241,36 @@ Every call has three limits, from the model's `timeout`, `deadline` and `retries
 the model sets its own):
 
 - **`timeout`** (60 s): one attempt.
-- **`deadline`** (180 s): the whole call, attempts and the waits between them.
+- **`deadline`** (180 s): the whole call: the limit check, the attempts and the waits between them.
 - **`retries`** (2): attempts after the first.
 
 What is retried: a temporary driver error (a dropped connection, a timeout, a 5xx), a rate limit, and an
 attempt that ran past its `timeout`. The wait after attempt *n* (counting from 0) is 1 second times 2 to the
 *n*, with random jitter of 0.5 to 1.5 times, or the provider's own `retry_after` when it gave one. A wait
-never runs past the deadline.
+never runs past the deadline: when it is as long as the time left, or longer, the call ends at once with
+`AiUnavailable`, its `Retry-After` that wait rounded up to whole seconds, instead of sleeping until the
+deadline.
 
 What is not retried: a **refusal** (the model declined), a **rejected request** (the provider said the
 request itself is wrong, which means your app or Bast built it badly: logged at ERROR with the model name and
-the error's type, then raised as it came), and a driver bug. When retries run out, or the deadline passes,
-the call raises `AiUnavailable`, with `Retry-After` set if the provider said how long to wait.
+the error's type, then raised as it came), and a driver bug. A **driver bug** (an exception that is neither a
+driver error nor a `BastError`, including a driver's own `TimeoutError` when the attempt's `timeout` did not
+run out) is recorded as `failed`, logged at ERROR with the error's type and its traceback's frames but never
+its message (which could quote the prompt), and raised as a plain `BastError`: every door answers it as
+`internal_error` (500). When retries run out, or the deadline passes, the call raises `AiUnavailable`, with
+`Retry-After` set if the provider said how long to wait.
 
 If the caller is cancelled (a client disconnects, a job times out), the provider request is cancelled and the
 attempt is recorded as `cancelled`.
 
-The deadline bounds the attempts, not the usage write: a reply that arrived in time is never turned into
-`AiUnavailable` because recording it was slow.
+The deadline bounds the limit check and the attempts, not the usage write: a reply that arrived in time is
+never turned into `AiUnavailable` because recording it was slow. A limit check that has not answered by the
+deadline (a starved connection pool, a slow store) fails closed: `AiUnavailable`, and nothing is sent.
+
+**Size the connection pool for it.** With the database store, the limit check and each usage record use a
+connection of their own, not the action's. So each AI call in an action that already holds a connection
+takes a second one, for the check and the records: allow for one more connection per AI call running at
+once.
 
 ## Usage and limits
 
@@ -288,7 +300,9 @@ slightly over its limit.
 - **Every model needs a price once `AI_USAGE_LIMIT` is set**; otherwise its calls would cost nothing against
   it. Startup stops, naming the model. Without `AI_USAGE_LIMIT` that check does not run, so `set_ai_limit`
   refuses a positive limit (`InvalidInput`: "AI limits need a price on every model") while any model is
-  unpriced. A limit of `0` or `null` is still accepted.
+  unpriced. A limit of `0` or `null` is still accepted. And a call checks it too: a call to an unpriced model
+  for an organization whose limit is positive (a row set before the model lost its price, say) raises
+  `ConfigurationError`, naming the model, before anything is sent.
 - **`AI_USAGE_LIMIT` is the default for every organization**, not a cap over all of them: each organization
   has its own month and total. Without the `organizations` feature there is one app-wide total.
 - **A limit with no organization.** A call made with no organization (`org=None`) has its own total and its
@@ -354,17 +368,30 @@ current organization's limit: a number, `0` for no limit, or `null` to go back t
 may have at most six decimal places and at most 9,000,000,000,000. Run with no organization, it sets the
 limit of the calls made with no organization.
 
-**It is denied to everyone until you say who may.** Register the policy `ai_limits.set` in your own policies:
+**It is denied to everyone until you say who may.** Register the policy `ai_limits.set` in your own policies.
+A limit is what you sell, so let only your own staff set it. Bast has no operator or staff identity of its
+own, so name your staff yourself: here, a list of their user ids, plus system actors (your scripts and
+`bast.system(...)` tasks):
 
-<!-- skip: next "registers a policy in a project's policies module" -->
 ```python
 import bast
 
+OPERATORS = frozenset({"1", "7"})  # your own staff's user ids
+
 
 @bast.policy("ai_limits.set")
-def only_admins(actor: bast.Actor, record: object) -> bool:
-    return actor.has_role("admin")
+def only_operators(actor: bast.Actor, record: object) -> bool:
+    return actor.type == "system" or (actor.type == "user" and actor.id in OPERATORS)
+
+
+assert only_operators(bast.Actor(type="user", id="7"), None)
+assert not only_operators(bast.Actor(type="user", id="42", roles=frozenset({"admin"})), None)
 ```
+
+!!! warning "Do not check a membership role here"
+    Roles are per organization: every customer organization has its own owner and admins. A policy of
+    `actor.has_role("admin")` would let each organization's admin set its own organization's limit, and so
+    lift its own cap.
 
 ## Errors
 
@@ -374,7 +401,7 @@ extensions, MCP tool error, realtime error message). They are importable from `b
 | Error | Code | Status | When |
 |---|---|---|---|
 | `AiLimitReached` | `ai_limit_reached` | 429, no `Retry-After` | the organization has reached its monthly limit; nothing was sent |
-| `AiUnavailable` | `ai_unavailable` | 503, with `Retry-After` when known | retries or the deadline ran out, or (with a limit set) the usage store could not be reached |
+| `AiUnavailable` | `ai_unavailable` | 503, with `Retry-After` when known | retries or the deadline ran out, or the usage store could not be reached for the limit check (the database store: always; the Redis store: only with a limit set) |
 | `AiRefused` | `ai_refused` | 422 | the model declined to answer. The message never carries the provider's reason |
 | `AiInvalidAnswer` | `ai_invalid_answer` | 502 internally | a typed answer from `extract` that did not validate, even after its one retry |
 
@@ -488,7 +515,8 @@ error mapped to its class. A driver that cannot be scripted overrides the `scrip
 | Message or symptom | Cause | Fix |
 |---|---|---|
 | `'ai' needs config/ai.py: define providers and models there` | no `config/ai.py` (an app built with `features=[...]` also needs `config_package=`) | add the file |
-| `The 'anthropic' driver needs its extra` | the built-in drivers are not shipped yet; the extra the message names is not published yet either, so installing it will not help | use a driver from a package |
+| `The 'anthropic' driver is not shipped yet; install a package that provides it under the bast.ai.drivers entry point.` | the built-in drivers are not shipped yet | use a driver from a package |
+| `The 'x' driver failed to load (ImportError): check the package that provides it` | a package's entry-point driver raised while loading (its own import failed, often a missing SDK) | fix or reinstall that package; the original error is chained as the cause |
 | `Unknown AI driver 'x' (available: ...)` | no built-in or entry-point driver has that name | install the package, or fix the name |
 | `no default AI model: set AI_MODEL or name one 'default'` | a call without `model=` and no default | set `AI_MODEL` or name a model `default` |
 | `no AI model named 'x' (defined: ...)` | the `model=` is not in `config/ai.py` | use a defined name |
@@ -496,7 +524,9 @@ error mapped to its class. A driver that cannot be scripted overrides the `scrip
 | `model 'x' needs a price because AI_USAGE_LIMIT is set` | a limit needs every model priced | add `price` |
 | `AI_USAGE_LIMIT needs a shared store: turn on 'database', or run jobs on Redis` | a limit with no way to count across processes | turn on `database`, or `jobs` on Redis |
 | `MissingContextError` | a call outside an action, job or `bast.context` | open a context |
-| `AiUnavailable` with no provider outage | the usage store is down and a limit is set | check the database or Redis; see the warning in the log |
+| `AiUnavailable` with no provider outage | the usage store is down: the database store fails its check closed always, the Redis store only when `AI_USAGE_LIMIT` is set | check the database or Redis; see the warning in the log |
+| `AI model 'x' has no price, and this organization has a usage limit: give it a price` | an organization's own limit (a `bast_ai_limits` row) is positive, and the call's model has no price, so its calls would count nothing | add `price` to the model, or set that organization's limit to `0` |
+| `internal_error` (500) from a call, and an ERROR line `the driver failed (KeyError)` | a bug in the driver: the line has its type and traceback frames, not its message | fix the driver, or report it to its package |
 
 ## Related
 

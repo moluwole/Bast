@@ -10,6 +10,7 @@ import logging
 import math
 import random
 import time
+import traceback
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
@@ -32,7 +33,7 @@ from bast.ai.driver import (
     Usage,
 )
 from bast.ai.usage_store import Outcome, UsageRow, UsageStore
-from bast.errors import AiInvalidAnswer, AiRefused, AiUnavailable, ConfigurationError
+from bast.errors import AiInvalidAnswer, AiRefused, AiUnavailable, BastError, ConfigurationError
 
 logger = logging.getLogger(__name__)
 
@@ -106,6 +107,20 @@ class _Call:
         await asyncio.shield(write)
 
 
+class _DriverBug(Exception):
+    """Marks the end of a call by a driver's bug; the caller gets a generic `BastError` instead."""
+
+
+def _log_driver_bug(named: NamedModel, exc: BaseException) -> None:
+    """A driver's bug at error level: its type and its traceback's frames, never its message (which can quote
+    the prompt)."""
+    frames = "".join(traceback.format_tb(exc.__traceback__))
+    logger.error(
+        "AI model %s: the driver failed (%s); its message is not logged. Traceback (most recent call last):\n%s",
+        named.name, type(exc).__name__, frames,
+    )
+
+
 def _driver(named: NamedModel) -> tuple[Driver, UsageStore]:
     from bast.ai import runtime
 
@@ -119,8 +134,8 @@ async def _attempts[R](
     run: Callable[[Driver], Awaitable[R]],
     usage_of: Callable[[R], Usage],
 ) -> R:
-    """Run `run` against the model's driver: the limit check first, then up to `retries` + 1 attempts of
-    `timeout` each, all inside one `deadline`, with a usage record after each attempt.
+    """Run `run` against the model's driver: the limit check, then up to `retries` + 1 attempts of `timeout`
+    each, all inside one `deadline`, with a usage record after each attempt.
 
     The deadline bounds the attempts and the waits between them, not the record of the attempt that ends the
     call: a reply, a refusal or a driver's error is held, the deadline scope left, and only then its row
@@ -128,7 +143,6 @@ async def _attempts[R](
     ctx = current_context()  # MissingContextError outside one, before anything is attempted
     driver, store = _driver(named)
     call = _Call(ctx, named, purpose, store)
-    await store.check(ctx.organization_id)
     loop = asyncio.get_running_loop()
     retry_after: int | None = None
     attempts = named.retries + 1
@@ -136,6 +150,12 @@ async def _attempts[R](
     final: tuple[Outcome, Usage, float, R | None, BaseException | None] | None = None
     try:
         async with asyncio.timeout(named.deadline) as deadline:
+            # Inside the deadline: a check stuck on a starved pool or a slow store fails closed (`AiUnavailable`).
+            limit = await store.check(ctx.organization_id, priced=named.price is not None)
+            if limit and named.price is None:  # its calls would count nothing against the limit
+                raise ConfigurationError(
+                    f"AI model {named.name!r} has no price, and this organization has a usage limit: give it a price"
+                )
             for attempt in range(attempts):
                 started = time.monotonic()
                 wait = 0.0
@@ -164,10 +184,16 @@ async def _attempts[R](
                     if isinstance(exc, TimeoutError) and attempt_timer.expired():  # this attempt's timeout: retried
                         await call.record("failed", Usage(), started)
                         wait = backoff(attempt)
-                    else:  # RequestRejected, or a driver's bug (its own TimeoutError too): as it is, not retried
-                        kind = "rejected the request" if isinstance(exc, DriverError) else "failed"
-                        logger.error("AI model %s: the driver %s (%s)", named.name, kind, type(exc).__name__)
+                    elif isinstance(exc, DriverError | BastError):  # RequestRejected, or Bast's own: as it is
+                        if isinstance(exc, DriverError):
+                            logger.error(
+                                "AI model %s: the driver rejected the request (%s)", named.name, type(exc).__name__
+                            )
                         final = ("failed", Usage(), started, None, exc)
+                        break
+                    else:  # a driver's bug (its own TimeoutError too): not retried, and its message never shown
+                        _log_driver_bug(named, exc)
+                        final = ("failed", Usage(), started, None, _DriverBug())
                         break
                 else:
                     usage = usage_of(result)
@@ -179,15 +205,18 @@ async def _attempts[R](
                 if attempt == attempts - 1:
                     break
                 when = deadline.when()
-                left = wait if when is None else when - loop.time()
-                if left <= 0:
+                left = math.inf if when is None else when - loop.time()
+                if wait >= left:  # the wait would outlast the deadline: say so now, not at the deadline
+                    retry_after = math.ceil(wait)
                     break
-                await asyncio.sleep(min(wait, left))
+                await asyncio.sleep(wait)
     except TimeoutError:
         pass  # the deadline: not retried (an attempt that had already finished is kept in `final`)
     if final is not None:
         outcome, usage, started, result, error = final
         await call.record(outcome, usage, started)
+        if isinstance(error, _DriverBug):
+            raise BastError() from None  # the bug's message can quote the prompt: neither chained nor shown
         if error is not None:
             raise error
         return cast("R", result)

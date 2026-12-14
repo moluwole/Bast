@@ -105,10 +105,11 @@ class RecordingUsage:
         await asyncio.sleep(0)
         self.rows.append(row)
 
-    async def check(self, organization_id: int | None) -> None:
+    async def check(self, organization_id: int | None, *, priced: bool = True) -> Decimal | None:
         self.checked.append(organization_id)
         if self.limit_reached:
             raise AiLimitReached()
+        return None
 
     async def total(self, organization_id: int | None, month: Any) -> Decimal:
         return Decimal(0)
@@ -299,21 +300,34 @@ async def test_deadline_stops_retries(tmp_path: Path, monkeypatch: pytest.Monkey
     assert time.monotonic() - started < 0.5
 
 
-async def test_waits_never_pass_the_deadline(
+async def test_a_wait_longer_than_the_time_left_ends_the_call_at_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fresh_process: None
 ) -> None:
     from bast import ai
 
-    make_app(tmp_path, monkeypatch, timeout=5, deadline=0.3, retries=3)
+    make_app(tmp_path, monkeypatch, timeout=5, deadline=10, retries=3)
     driver = FakeDriver("main")
-    driver.script(RateLimitedError(retry_after=30), reply("never"))
+    driver.script(RateLimitedError(retry_after=29.2), reply("never"))
     swap_driver(driver)
-    started = time.monotonic()
+    recording = RecordingUsage()
+    runtime = get_hooks().ai
+    assert runtime is not None
+    get_hooks().ai = replace(runtime, usage=recording)
+    waits: list[float] = []
+    real_sleep = asyncio.sleep
+
+    async def sleep(seconds: float) -> None:
+        waits.append(seconds)
+        await real_sleep(0)
+
+    monkeypatch.setattr(asyncio, "sleep", sleep)
     async with in_context():
         with pytest.raises(AiUnavailable) as raised:
             await ai.generate("hi")
-    assert time.monotonic() - started < 1.0
-    assert raised.value.retry_after == 30
+    assert raised.value.retry_after == 30  # the provider's wait, rounded up
+    assert [w for w in waits if w > 0] == []  # no sleeping to the deadline
+    assert len(driver.requests) == 1
+    assert [row.outcome for row in recording.rows] == ["failed"]
 
 
 async def test_refusal_not_retried(fake: FakeDriver) -> None:
@@ -355,41 +369,67 @@ async def test_rejected_request_is_internal_and_not_retried(
     assert not any("bad request body" in r.getMessage() for r in caplog.records)
 
 
+def leaked(records: list[logging.LogRecord], secret: str) -> list[str]:
+    """The records (any logger, any level) whose message, arguments or formatted traceback holds `secret`."""
+    formatter = logging.Formatter()
+    found: list[str] = []
+    for record in records:
+        text = record.getMessage() + repr(record.args) + (record.exc_text or "")
+        if record.exc_info:
+            text += formatter.formatException(record.exc_info)
+        if secret in text:
+            found.append(f"{record.name}:{record.levelname}")
+    return found
+
+
+class Buggy(FakeDriver):
+    """A driver with a bug that quotes the prompt in its exception's message."""
+
+    async def generate(self, request: ModelRequest) -> ModelReply:
+        self.requests.append(request)
+        raise KeyError(f"bad key in {request.messages[0].content}")
+
+
 async def test_driver_bug_is_internal_and_counted(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fresh_process: None, caplog: pytest.LogCaptureFixture
 ) -> None:
     from bast import ai
+    from bast.errors import BastError
+    from bast.testing import TestClient
 
     app = make_app(tmp_path, monkeypatch, modules=("tests.apps.aishop",))
-
-    class Buggy(FakeDriver):
-        async def generate(self, request: ModelRequest) -> ModelReply:
-            self.requests.append(request)
-            raise KeyError("secret-ish")
-
     buggy = Buggy("buggy")
     swap_driver(buggy)
     recording = RecordingUsage()
     runtime = get_hooks().ai
     assert runtime is not None
     get_hooks().ai = replace(runtime, usage=recording)
-    caplog.set_level(logging.INFO)
+    caplog.set_level(logging.DEBUG)
 
     async with in_context():
-        with pytest.raises(KeyError):
-            await ai.generate("hi")
+        with pytest.raises(BastError) as raised:
+            await ai.generate(PROMPT)
+    assert type(raised.value) is BastError
+    assert raised.value.code == "internal_error" and raised.value.status == 500
+    assert raised.value.__cause__ is None and raised.value.__suppress_context__
+    assert PROMPT not in str(raised.value) and PROMPT not in repr(raised.value.args)
     assert len(buggy.requests) == 1  # not retried
     assert [row.outcome for row in recording.rows] == ["failed"]
-    assert "secret-ish" not in repr(recording.rows)
-    ours = [r for r in caplog.records if r.name.startswith("bast.ai") and r.levelno >= logging.INFO]
+    assert PROMPT not in repr(recording.rows)
+    ours = [r for r in caplog.records if r.name.startswith("bast.ai") and r.levelno == logging.ERROR]
     assert any("KeyError" in r.getMessage() for r in ours)
-    assert not any("secret-ish" in r.getMessage() or "secret-ish" in (r.exc_text or "") for r in ours)
+    assert any("generate" in r.getMessage() for r in ours)  # the frames, so the bug can be found
+    assert leaked(caplog.records, PROMPT) == []
 
-    async with client_for(app) as c:
-        r = await c.post("/api/ask", json={"question": "hi"})
-    assert r.status_code == 500
-    assert r.json()["error"]["code"] == "internal_error"
-    assert "secret-ish" not in r.text
+    caplog.clear()
+    async with TestClient(app) as client:
+        result = await client.call("ask", {"question": PROMPT})
+    assert result.status == 500
+    assert result.error == "internal_error"
+    assert result.raw is not None and PROMPT not in result.raw.text
+    door = [r for r in caplog.records if r.name.startswith("bast.rest") and r.levelno >= logging.ERROR]
+    assert door  # the door logged its internal error
+    assert leaked(caplog.records, PROMPT) == []
 
 
 async def test_cancelled_attempt_is_recorded_and_reraised(
@@ -460,6 +500,36 @@ async def test_limit_reached_attempts_nothing(fake: FakeDriver, usage: Recording
     assert usage.rows == []
 
 
+class HangingCheck(RecordingUsage):
+    """A limit check that never answers, as on a starved connection pool."""
+
+    async def check(self, organization_id: int | None, *, priced: bool = True) -> Decimal | None:
+        self.checked.append(organization_id)
+        await asyncio.Event().wait()
+        return None
+
+
+async def test_a_hung_limit_check_fails_closed_at_the_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fresh_process: None
+) -> None:
+    from bast import ai
+
+    make_app(tmp_path, monkeypatch, timeout=5, deadline=0.2)
+    driver = FakeDriver("main")
+    driver.script(reply("never"))
+    swap_driver(driver)
+    hanging = HangingCheck()
+    runtime = get_hooks().ai
+    assert runtime is not None
+    get_hooks().ai = replace(runtime, usage=hanging)
+    async with in_context():
+        with pytest.raises(AiUnavailable):
+            await asyncio.wait_for(ai.generate("hi"), timeout=5)
+    assert hanging.checked == [None]
+    assert driver.requests == []
+    assert hanging.rows == []
+
+
 async def test_refusal_recorded_as_refused(fake: FakeDriver, usage: RecordingUsage) -> None:
     from bast import ai
 
@@ -485,23 +555,30 @@ def test_cache_tokens_are_priced_only_when_their_price_is_set(app: Bast) -> None
     assert cost(priced, tokens) == Decimal("0.007050")  # (3000 + 300 + 3750) ÷ 1,000,000
 
 
-async def test_a_drivers_own_timeout_error_is_a_driver_bug(fake: FakeDriver, usage: RecordingUsage) -> None:
+async def test_a_drivers_own_timeout_error_is_a_driver_bug(
+    fake: FakeDriver, usage: RecordingUsage, caplog: pytest.LogCaptureFixture
+) -> None:
     from bast import ai
+    from bast.errors import BastError
 
     fake.script(reply("never"))
 
     class TimesOutItself(FakeDriver):
         async def generate(self, request: ModelRequest) -> ModelReply:
             self.requests.append(request)
-            raise TimeoutError("the driver's own")
+            raise TimeoutError(f"the driver's own, about {request.messages[0].content}")
 
     driver = TimesOutItself("own-timeout")
     swap_driver(driver)
+    caplog.set_level(logging.DEBUG)
     async with in_context():
-        with pytest.raises(TimeoutError, match="the driver's own"):
-            await ai.generate("hi")
+        with pytest.raises(BastError) as raised:
+            await ai.generate(PROMPT)
+    assert type(raised.value) is BastError and raised.value.code == "internal_error"
     assert len(driver.requests) == 1  # not retried
     assert [row.outcome for row in usage.rows] == ["failed"]
+    assert any("TimeoutError" in r.getMessage() for r in caplog.records if r.name.startswith("bast.ai"))
+    assert leaked(caplog.records, PROMPT) == []
 
 
 class SlowUsage(RecordingUsage):

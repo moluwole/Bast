@@ -311,7 +311,7 @@ def test_record_outage_keeps_the_answer(
         async with in_org(None):
             return await ai.generate("hi")
 
-    async def unchecked(organization_id: int | None) -> None:
+    async def unchecked(organization_id: int | None, *, priced: bool = True) -> Decimal | None:
         return None
 
     monkeypatch.setattr(store, "check", unchecked)  # the record alone meets the outage
@@ -384,3 +384,26 @@ async def test_set_ai_limit_refuses_a_limit_while_a_model_is_unpriced(app: Bast)
         await _set_limit(org, "5")
     await _set_limit(org, "0")
     await _set_limit(org, None)
+
+
+@pytest.mark.parametrize("limit", [None])
+async def test_an_unpriced_model_under_an_organizations_limit_is_refused_at_call_time(fake: FakeDriver) -> None:
+    """A limit row written before a model lost its price (or by hand) is caught when the call is made: the
+    unpriced model's calls would count nothing against it."""
+    from bast import ai
+    from bast.ai.models import AiLimit
+
+    limited, unlimited = await new_organization("Limited"), await new_organization("Unlimited")
+    async with in_org(None, "test.seed"):
+        await AiLimit(organization_id=limited, limit_micros=5_000_000).save()
+        await AiLimit(organization_id=unlimited, limit_micros=0).save()
+    fake.script(reply(), reply())
+    async with in_org(limited):
+        with pytest.raises(ConfigurationError, match="'free'"):
+            await ai.generate("hi", model="free")
+    assert fake.requests == []
+    async with in_org(limited):
+        await ai.generate("hi")  # the priced model is counted against the limit as usual
+    async with in_org(unlimited):
+        await ai.generate("hi", model="free")  # no limit: an unpriced model is fine
+    assert len(fake.requests) == 2

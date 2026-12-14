@@ -145,11 +145,38 @@ def test_driver_for_entry_point(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.parametrize("name", ["anthropic", "openai"])
-def test_missing_extra_names_install(name: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setitem(sys.modules, name, None)
-    monkeypatch.setitem(sys.modules, f"bast.ai.drivers.{name}", None)
-    with pytest.raises(ConfigurationError, match=rf"pip install 'Bast\[{name}\]'"):
+def test_unshipped_built_in_driver_is_a_configuration_error(name: str) -> None:
+    # nothing stubbed: the built-in driver modules do not exist yet
+    with pytest.raises(ConfigurationError) as raised:
         driver_for(name)
+    assert str(raised.value) == (
+        f"The {name!r} driver is not shipped yet; install a package that provides it under the bast.ai.drivers "
+        "entry point."
+    )
+    assert "Bast[" not in str(raised.value)
+    assert isinstance(raised.value.__cause__, ImportError)
+
+
+def test_broken_package_driver_is_a_configuration_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    class BrokenEntryPoint:
+        name = "mistral"
+
+        def load(self) -> Any:
+            raise ImportError("its SDK is missing")
+
+    def entry_points(**_: Any) -> list[BrokenEntryPoint]:
+        return [BrokenEntryPoint()]
+
+    monkeypatch.setattr(importlib.metadata, "entry_points", entry_points)
+    with pytest.raises(ConfigurationError, match="'mistral'") as raised:
+        driver_for("mistral")
+    assert isinstance(raised.value.__cause__, ImportError)
+
+    from bast.ai.config import AiConfig, Provider, build_drivers
+
+    config = AiConfig(providers={"main": Provider("main", "mistral", {})}, models={}, default=None)
+    with pytest.raises(ConfigurationError, match=r"provider 'main'.*'mistral'"):
+        build_drivers(config)
 
 
 @pytest.mark.parametrize("error", [ImportError("circular"), ModuleNotFoundError("no dep", name="some_other_dep")])

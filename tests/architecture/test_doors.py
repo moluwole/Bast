@@ -76,7 +76,7 @@ DYNAMIC_EXCEPTIONS = {
     "bast/__init__.py": (1, "the lazy public names: each loads the module _EXPORTS names for it"),
     "bast/app.py": (2, "the app's own packages (Bast(modules=...)), imported with every module in them"),
     "bast/cli.py": (1, "the app named on the command line (module:attr)"),
-    "bast/config.py": (7, "the app's config package (its app, schedule, mail, storage, limits, cache)"),
+    "bast/config.py": (1, "the app's config package: every config/<name>.py, through load_config_module"),
     "bast/modules/__init__.py": (3, "a feature's module definition and the Bast packages it declares"),
     "bast/storage/s3.py": (1, "the HTTP library's error type, for whichever of aiohttp or httpx is installed"),
     "bast/testing/pytest.py": (1, "the app factory named in the pytest options (module:function)"),

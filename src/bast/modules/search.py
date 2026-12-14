@@ -5,7 +5,9 @@ else `database`) and the language from `config/search.py`, installs the runtime,
 index searchable records as they are written (`bast.search.indexing`). An unknown backend is refused, naming the
 installed ones (`bast.search.drivers`); on an external backend, so is a model with both facets and a policy scope.
 With the `database` backend, startup checks the database can search (SQL Server needs its Full-Text Search
-component)."""
+component), refuses when the search tables are missing (`panther search:migration`), and warns about each model whose
+search declaration changed since its entries were built (`bast.search.state`). With `jobs`, `ReindexSearch` is
+registered (`bast.search.reindex`)."""
 
 from typing import TYPE_CHECKING, Final, override
 
@@ -66,4 +68,6 @@ def _refuse_scoped_facets(app: "Bast", backend: str) -> None:
             )
 
 
-MODULE: Final = SearchModule(name="search", requires=("database",), imports=("bast.search",))
+MODULE: Final = SearchModule(
+    name="search", requires=("database",), imports=("bast.search",), imports_with=(("jobs", "bast.search.reindex"),)
+)

@@ -24,10 +24,11 @@ nothing while no search runtime is installed."""
 
 import logging
 import weakref
+from collections.abc import Sequence
 from itertools import groupby
 from typing import TYPE_CHECKING, Final, cast
 
-from sqlalchemy import column, delete, event, insert, table
+from sqlalchemy import ColumnElement, column, delete, event, insert, select, table
 from sqlalchemy.orm import ORMExecuteState, Session, SessionTransaction, UOWTransaction, attributes
 
 from bast._context import Context
@@ -41,6 +42,8 @@ from bast.search.sql import TABLE, TEXT_COLUMNS
 from bast.search.tables import entries
 
 if TYPE_CHECKING:
+    from sqlalchemy.ext.asyncio import AsyncSession
+
     from bast.models.base import Model
 
 _logger: Final = logging.getLogger(__name__)
@@ -116,7 +119,7 @@ def entry_values(record: "Model", spec: SearchSpec, dialect: str) -> dict[str, o
     return values
 
 
-def _entry(record: "Model", spec: SearchSpec) -> Entry | None:
+def external_entry(record: "Model", spec: SearchSpec) -> Entry | None:
     """The `Entry` an external driver indexes for `record`'s own fields, with its filter and facet values; None
     when every field `spec` searches is empty."""
     values = entry_values(record, spec, "external")
@@ -203,7 +206,7 @@ def _after_flush(session: Session, flush_context: UOWTransaction) -> None:
         return
     if external:
         for record, spec in written:
-            entry = _entry(record, spec)
+            entry = external_entry(record, spec)
             ctx.search_changes.append(EntryKey(type(record).__bast__.name, record.id) if entry is None else entry)
         for record in removed:
             ctx.search_changes.append(EntryKey(type(record).__bast__.name, record.id))
@@ -235,3 +238,49 @@ def _do_orm_execute(state: ORMExecuteState) -> None:
     _logger.warning(
         "A bulk %s of %s is not indexed for search: run `panther search:reindex %s` once it commits", kind, name, name
     )
+
+
+# --- rebuilding entries (`panther search:reindex`, `bast.search.reindex`) ---------------------------------------
+
+
+def session_dialect(session: "AsyncSession") -> str:
+    """The dialect `session` runs on, as `entry_values` takes it."""
+    return dialect_name(session)
+
+
+async def scoped_ids(ctx: Context, model: "type[Model]") -> list[int]:
+    """The ids of the records of `model` that `ctx` may see (its organization, then the actor's scopes, as `get()`
+    is), in id order."""
+    table_ = model.__table__
+    statement = model.query().scoped_select(ctx).with_only_columns(table_.c.id).order_by(table_.c.id)
+    return [int(record_id) for record_id in (await ctx.session.execute(statement)).scalars()]
+
+
+def _in_organization(organization_id: int | None) -> ColumnElement[bool]:
+    column_ = entries.c.organization_id
+    return column_.is_(None) if organization_id is None else column_ == organization_id
+
+
+async def remove_orphans(session: "AsyncSession", model: "type[Model]", organization_id: int | None) -> None:
+    """Delete the entries of `model` in `organization_id` (None: the global model's) whose record no longer exists."""
+    name = model.__bast__.name
+    live = select(model.__table__.c.id)
+    await session.execute(
+        delete(entries).where(
+            entries.c.model == name, _in_organization(organization_id), entries.c.record_id.not_in(live)
+        )
+    )
+
+
+async def replace_entries(
+    session: "AsyncSession", model: str, record_ids: Sequence[int], rows: Sequence[dict[str, object]]
+) -> None:
+    """Replace the own-field entries of `model`'s `record_ids` with `rows` (from `entry_values`; a record with no
+    row is left with no entry)."""
+    if not record_ids:
+        return
+    own = (entries.c.model == model, entries.c.record_id.in_(list(record_ids)), entries.c.source == "")
+    await session.execute(delete(entries).where(*own))
+    if rows:
+        target = _with_text_all if session_dialect(session) in TEXT_ALL_DIALECTS else entries
+        await session.execute(insert(target), list(rows))

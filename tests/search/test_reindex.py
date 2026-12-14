@@ -1,0 +1,308 @@
+"""`panther search:reindex`, in process (tests/apps/searchshop.py on the database backend, searchmemory.py on the
+`memory` one): entries are rebuilt from the records, in one organization or all of them, inline or as the
+`ReindexSearch` job; each model's declaration fingerprint is saved, and startup warns when one differs or refuses
+when the search tables are missing."""
+
+import logging
+import os
+import subprocess
+import sys
+from collections.abc import AsyncIterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+from sqlalchemy import delete, func, insert, select
+
+from bast import Bast, PolicyDenied, Settings, policies
+from bast._context import Actor, context, current_context, system
+from bast.database import engine as bast_db
+from bast.errors import ConfigurationError
+from bast.hooks import get_hooks
+from bast.jobs import run_pending
+from bast.jobs.runtime import runtime as jobs_runtime
+from bast.models import registry
+from bast.organizations import Organization
+from bast.search import runtime
+from bast.search.reindex import ReindexRefused, ReindexSearch, reindex_inline  # registers the job before an app is built
+from bast.search.tables import create_search_tables, drop_search_tables, entries, state
+from bast.testing.search import wait_for_full_text
+from tests.conftest import ALL_FEATURES
+from tests.search.conftest import SEARCHSHOP, SECRET
+
+SYSTEM = system("test")
+CLERK = Actor(type="user", id="clerk", roles=frozenset({"clerk"}))
+
+
+def shop() -> Any:
+    import tests.apps.searchshop as module
+
+    return module
+
+
+async def make_org(name: str) -> int:
+    async with context(actor=SYSTEM, org=None):
+        org = Organization(name=name, slug=name)
+        await org.save()
+        return org.id
+
+
+async def make_contract(org: int, title: str) -> int:
+    async with context(actor=SYSTEM, org=org):
+        customer = shop().Customer(name="Ada")
+        await customer.save()
+        contract = shop().Contract(title=title, customer_id=customer.id)
+        await contract.save()
+        return contract.id
+
+
+async def make_article(title: str) -> int:
+    async with context(actor=SYSTEM, org=None):
+        article = shop().Article(title=title)
+        await article.save()
+        return article.id
+
+
+async def found(org: int | None, q: str, model: str = "Contract") -> list[int]:
+    async with context(actor=CLERK, org=org):
+        await wait_for_full_text(current_context().session)
+        page = await getattr(shop(), model).search(q)
+    return [hit.record.id for hit in page.hits]
+
+
+async def entry_count(app: Bast, **where: Any) -> int:
+    async with app.database.engine.connect() as conn:
+        conditions = [entries.c[name] == value for name, value in where.items()]
+        return int(await conn.scalar(select(func.count()).select_from(entries).where(*conditions)) or 0)
+
+
+async def wipe_entries(app: Bast) -> None:
+    async with app.database.engine.begin() as conn:
+        await conn.execute(delete(entries))
+
+
+async def stored_state(app: Bast) -> dict[str, str]:
+    async with app.database.engine.connect() as conn:
+        return {row.key: row.value for row in await conn.execute(select(state))}
+
+
+async def reindex(model: str | None = None, organization_id: int | None = None) -> list[str]:
+    lines: list[str] = []
+    await reindex_inline(model, organization_id, echo=lines.append)
+    return lines
+
+
+async def test_reindex_inline_rebuilds(searchshop: Bast) -> None:
+    acme, globex = await make_org("acme"), await make_org("globex")
+    first = await make_contract(acme, "Late fee schedule")
+    second = await make_contract(globex, "Late fee waiver")
+    article = await make_article("Late fee guide")
+    await wipe_entries(searchshop)
+    async with searchshop.database.engine.begin() as conn:  # an entry whose record no longer exists
+        await conn.execute(insert(entries).values(model="Contract", record_id=9999, organization_id=acme, text_1="late fee"))
+    assert await found(acme, "late fee") == []
+
+    lines = await reindex()
+
+    assert await found(acme, "late fee") == [first]
+    assert await found(globex, "late fee") == [second]
+    assert await found(None, "late fee", "Article") == [article]
+    assert await entry_count(searchshop, record_id=9999) == 0
+    assert lines[-1] == "Reindexed 3 records"
+    assert any("Contract" in line for line in lines)
+    fingerprints = await stored_state(searchshop)
+    assert fingerprints["fingerprint:Contract"] == shop().Contract.__bast__.search.fingerprint
+    assert fingerprints["fingerprint:Article"] == shop().Article.__bast__.search.fingerprint
+
+
+async def test_reindex_one_org(searchshop: Bast) -> None:
+    acme, globex = await make_org("acme"), await make_org("globex")
+    first = await make_contract(acme, "Late fee schedule")
+    await make_contract(globex, "Late fee waiver")
+    await make_article("Late fee guide")
+    await wipe_entries(searchshop)
+
+    lines = await reindex("Contract", acme)
+
+    assert await found(acme, "late fee") == [first]
+    assert await found(globex, "late fee") == []
+    assert await entry_count(searchshop, model="Article") == 0
+    assert lines[-1] == "Reindexed 1 record"
+    assert set(await stored_state(searchshop)) == {"fingerprint:Contract"}
+
+
+async def test_reindex_refuses_an_unknown_model(searchshop: Bast) -> None:
+    with pytest.raises(ReindexRefused, match="Customer is not a searchable model; searchable models: Article, Contract"):
+        await reindex("Customer")
+    with pytest.raises(ReindexRefused, match="Article is a global model: it has no organization"):
+        await reindex("Article", 1)
+
+
+async def test_reindex_drops_the_entry_of_a_record_left_without_text(searchshop: Bast) -> None:
+    """A record raw SQL left with no searched text loses its entry; a record that has text keeps its own."""
+    acme = await make_org("acme")
+    kept = await make_contract(acme, "Late fee schedule")
+    emptied = await make_contract(acme, "Late fee waiver")
+    async with searchshop.database.engine.begin() as conn:  # raw SQL the indexer never saw
+        await conn.execute(shop().Contract.__table__.update().where(shop().Contract.__table__.c.id == emptied).values(title=" "))
+    await reindex("Contract")
+    assert await found(acme, "late fee") == [kept]
+    assert await entry_count(searchshop, record_id=emptied, model="Contract") == 0
+
+
+@pytest.fixture
+async def jobshop(tmp_path: Path, fresh_process: None) -> AsyncIterator[Bast]:
+    """The searchshop app with `jobs` on the memory queue, its tables and the search tables."""
+    sys.modules.pop(SEARCHSHOP, None)
+    url = os.environ.get("TEST_DATABASE_URL") or f"sqlite+aiosqlite:///{tmp_path}/reindex.db"
+    settings = Settings(_env_file=None, database_url=url, app_key=SECRET, queue_driver="memory")  # pyright: ignore[reportCallIssue]
+    app = Bast(modules=[SEARCHSHOP], features=(*ALL_FEATURES, "jobs", "search"), settings=settings)
+    engine = app.database.engine
+    try:
+        async with engine.connect() as conn:
+            await conn.run_sync(registry.metadata.create_all)
+            await create_search_tables(conn, "english")
+            await conn.commit()
+        yield app
+    finally:
+        async with engine.connect() as conn:
+            await drop_search_tables(conn)
+            await conn.run_sync(registry.metadata.drop_all)
+            await conn.commit()
+        await engine.dispose()
+        bast_db.reset()
+
+
+async def test_reindex_as_job(jobshop: Bast) -> None:
+    acme, globex = await make_org("acme"), await make_org("globex")
+    first = await make_contract(acme, "Late fee schedule")
+    second = await make_contract(globex, "Late fee waiver")
+    await wipe_entries(jobshop)
+
+    job_id = await ReindexSearch.dispatch(actor=system("search:reindex"), model="Contract")
+    assert await run_pending(queues=("search",)) == 1
+
+    status = await jobs_runtime().driver.get_status(job_id)
+    assert status is not None
+    assert (status.state, status.done, status.total) == ("succeeded", 2, 2)
+    assert await found(acme, "late fee") == [first]
+    assert await found(globex, "late fee") == [second]
+    assert "fingerprint:Contract" in await stored_state(jobshop)
+
+
+async def test_reindex_job_is_system_only(jobshop: Bast) -> None:
+    job_id = await ReindexSearch.dispatch(actor=CLERK, model="Contract")
+    assert await run_pending(queues=("search",)) == 1
+    status = await jobs_runtime().driver.get_status(job_id)
+    assert status is not None
+    assert status.state == "denied"
+    with pytest.raises(PolicyDenied):
+        await policies.check("search.reindex", CLERK, None)
+    await policies.check("search.reindex", system("search:reindex"), None)
+
+
+def test_reindex_job_is_imported_only_with_jobs() -> None:
+    code = (
+        "import sys\n"
+        "from bast import Bast, Settings\n"
+        "Bast(features=['database', 'search'], settings=Settings(database_url='sqlite+aiosqlite://'))\n"
+        "assert 'bast.search.reindex' not in sys.modules\n"
+        "Bast(features=['database', 'jobs', 'search'], settings=Settings(database_url='sqlite+aiosqlite://', queue_driver='memory'))\n"
+        "assert 'bast.search.reindex' in sys.modules\n"
+    )
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+
+
+async def test_reindex_on_the_memory_backend(tmp_path: Path, fresh_process: None) -> None:
+    sys.modules.pop("tests.apps.searchmemory", None)
+    url = os.environ.get("TEST_DATABASE_URL") or f"sqlite+aiosqlite:///{tmp_path}/memory.db"
+    settings = Settings(_env_file=None, database_url=url, app_key=SECRET, search_backend="memory")  # pyright: ignore[reportCallIssue]
+    app = Bast(modules=["tests.apps.searchmemory"], features=(*ALL_FEATURES, "search"), settings=settings)
+    import tests.apps.searchmemory as notes
+
+    try:
+        async with app.database.engine.begin() as conn:
+            await conn.run_sync(registry.metadata.create_all)
+        org = await make_org("acme")
+        async with context(actor=SYSTEM, org=org):
+            note = notes.Note(title="Late fee schedule")
+            await note.save()
+        driver: Any = runtime().driver
+        await driver.clear("Note", org)
+        async with context(actor=SYSTEM, org=org):
+            assert (await notes.Note.search("late fee")).hits == []
+        assert (await reindex())[-1] == "Reindexed 1 record"
+        async with context(actor=SYSTEM, org=org):
+            assert [hit.record.id for hit in (await notes.Note.search("late fee")).hits] == [note.id]
+    finally:
+        async with app.database.engine.begin() as conn:
+            await conn.run_sync(registry.metadata.drop_all)
+        await app.database.engine.dispose()
+        bast_db.reset()
+
+
+async def start(app: Bast) -> None:
+    """Run the app's startup checks (its lifespans) once."""
+    for lifespan in get_hooks().lifespans:
+        async with lifespan():
+            pass
+
+
+async def test_changed_declaration_warns_at_startup(searchshop: Bast, caplog: pytest.LogCaptureFixture) -> None:
+    await reindex()  # stores every searchable model's fingerprint
+    caplog.set_level(logging.WARNING)
+    await start(searchshop)
+    assert not [r for r in caplog.records if "search declaration changed" in r.getMessage()]
+
+    async with searchshop.database.engine.begin() as conn:
+        await conn.execute(state.update().where(state.c.key == "fingerprint:Contract").values(value="0123456789abcdef"))
+    await start(searchshop)
+    warnings = [r.getMessage() for r in caplog.records if "search declaration changed" in r.getMessage()]
+    assert warnings == ["Contract's search declaration changed: run 'panther search:reindex Contract'"]
+
+    caplog.clear()
+    await reindex("Contract")
+    await start(searchshop)
+    assert not [r for r in caplog.records if "search declaration changed" in r.getMessage()]
+
+
+async def test_a_model_never_indexed_warns_at_startup(searchshop: Bast, caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.WARNING)
+    await start(searchshop)
+    warnings = sorted(r.getMessage() for r in caplog.records if "search declaration changed" in r.getMessage())
+    assert warnings == [
+        "Article's search declaration changed: run 'panther search:reindex Article'",
+        "Contract's search declaration changed: run 'panther search:reindex Contract'",
+    ]
+
+
+async def test_missing_tables_refuse_startup(tmp_path: Path, fresh_process: None) -> None:
+    """A database of its own (a SQLite file), so it surely has no search tables."""
+    url = f"sqlite+aiosqlite:///{tmp_path}/bare.db"
+    app = Bast(features=["database", "search"], settings=Settings(_env_file=None, database_url=url))  # pyright: ignore[reportCallIssue]
+    try:
+        with pytest.raises(ConfigurationError) as raised:
+            await start(app)
+        assert str(raised.value) == (
+            "The search tables are missing: run 'panther search:migration' then 'panther migration:run'"
+        )
+    finally:
+        await app.database.engine.dispose()
+        bast_db.reset()
+
+
+async def test_an_unreachable_database_does_not_stop_startup(
+    fresh_process: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    """As on every other startup check: the search checks are skipped, with a warning, when the database cannot be
+    reached."""
+    url = "postgresql+asyncpg://nobody:nothing@127.0.0.1:1/bast_test"
+    app = Bast(features=["database", "search"], settings=Settings(_env_file=None, database_url=url))  # pyright: ignore[reportCallIssue]
+    try:
+        caplog.set_level(logging.WARNING)
+        await start(app)
+        assert any("Could not connect to the database at start-up" in r.getMessage() for r in caplog.records)
+    finally:
+        await app.database.engine.dispose()
+        bast_db.reset()

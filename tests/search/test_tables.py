@@ -15,6 +15,7 @@ from bast.database.dialect import dialect_name
 from bast.errors import ConfigurationError
 from bast.hooks import get_hooks
 from bast.search import sql
+from bast.search import state as search_state
 from bast.search.config import LANGUAGES
 from bast.search.sql import check_full_text, ddl, language_settings
 from bast.search.tables import entries, state
@@ -144,7 +145,12 @@ async def test_startup_runs_the_full_text_check(fresh_process: None, monkeypatch
     async def record(session: object) -> None:
         checked.append(session)
 
+    async def nothing(conn: object) -> None:
+        pass
+
     monkeypatch.setattr(sql, "check_full_text", record)
+    monkeypatch.setattr(sql, "check_search_tables", nothing)  # no search tables here (tests/search/test_reindex.py)
+    monkeypatch.setattr(search_state, "warn_changed", nothing)
     monkeypatch.setattr(sql, "dialect_name", on("mssql"))
     Bast(features=["database", "search"], settings=Settings(database_url="sqlite+aiosqlite://"))
     for lifespan in get_hooks().lifespans:
@@ -173,6 +179,15 @@ def test_ddl_plan_names_language() -> None:
     # No stoplist: with one, a noise word in an AND condition makes SQL Server return no rows.
     assert any("STOPLIST = OFF" in s for s in ddl("mssql", "english").outside_transaction)
     assert all(not ddl(d, "english").outside_transaction for d in DIALECTS if d != "mssql")
+
+
+def test_ddl_guards_the_catalog_and_updates_fts_on_text_only() -> None:
+    """A second `CREATE FULLTEXT CATALOG` (a language revision, a catalog left behind) is no error, and SQLite's
+    update trigger fires only when a text column changes."""
+    create_catalog = ddl("mssql", "english").outside_transaction[0]
+    assert create_catalog.startswith("IF NOT EXISTS (SELECT 1 FROM sys.fulltext_catalogs WHERE name = 'bast_search')")
+    trigger = next(s for s in ddl("sqlite", "english").transactional if "search_entries_au" in s)
+    assert "AFTER UPDATE OF text_1, text_2, text_3, text_4 ON search_entries" in trigger
 
 
 def test_ddl_refuses_an_unsupported_database() -> None:

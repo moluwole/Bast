@@ -17,7 +17,8 @@ What each database gets, on top of the portable `bast.search.tables`:
   stemmer for English and `unicode61` for every other language.
 """
 
-from collections.abc import AsyncGenerator, Callable
+import logging
+from collections.abc import AsyncGenerator, Callable, Mapping
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, field
 from functools import reduce
@@ -31,14 +32,19 @@ from sqlalchemy import (
     Table,
     cast,
     column,
+    delete,
     func,
+    insert,
+    inspect,
     literal,
     literal_column,
+    select,
     table,
     text,
     type_coerce,
 )
 from sqlalchemy.dialects import mysql, postgresql
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession
 
 from bast._dialects import MYSQL_FAMILY
@@ -46,6 +52,8 @@ from bast.database.dialect import dialect_name
 from bast.errors import ConfigurationError
 from bast.search.config import LANGUAGES
 from bast.search.terms import Terms
+
+_logger: Final = logging.getLogger("bast.search")
 
 TABLE: Final = "search_entries"
 PRIMARY_KEY: Final = "pk_search_entries"
@@ -144,7 +152,7 @@ def _mssql(settings: LanguageSettings) -> DdlPlan:
     return DdlPlan(
         transactional=[f"ALTER TABLE {TABLE} ADD text_all NVARCHAR(MAX) NULL"],
         outside_transaction=[
-            f"CREATE FULLTEXT CATALOG {CATALOG}",
+            f"IF NOT EXISTS (SELECT 1 FROM sys.fulltext_catalogs WHERE name = '{CATALOG}') CREATE FULLTEXT CATALOG {CATALOG}",
             f"CREATE FULLTEXT INDEX ON {TABLE} ({columns}) KEY INDEX {PRIMARY_KEY} ON {CATALOG} "
             "WITH (CHANGE_TRACKING = AUTO, STOPLIST = OFF)",
         ],
@@ -167,7 +175,7 @@ def _sqlite(settings: LanguageSettings) -> DdlPlan:
             f"tokenize='{settings.sqlite_tokenizer}')",
             f"CREATE TRIGGER {TABLE}_ai AFTER INSERT ON {TABLE} BEGIN {insert} END",
             f"CREATE TRIGGER {TABLE}_ad AFTER DELETE ON {TABLE} BEGIN {remove} END",
-            f"CREATE TRIGGER {TABLE}_au AFTER UPDATE ON {TABLE} BEGIN {remove} {insert} END",
+            f"CREATE TRIGGER {TABLE}_au AFTER UPDATE OF {columns} ON {TABLE} BEGIN {remove} {insert} END",
         ],
         drop=[
             *(f"DROP TRIGGER IF EXISTS {TABLE}_{suffix}" for suffix in ("ai", "ad", "au")),
@@ -191,6 +199,30 @@ def ddl(dialect: str, language: str) -> DdlPlan:
         f"the search feature's database backend does not support {dialect}: use PostgreSQL, MySQL, MariaDB, "
         "SQL Server or SQLite, or the memory backend"
     )
+
+
+def language_ddl(dialect: str, language: str) -> DdlPlan:
+    """The DDL that moves existing search tables on `dialect` to `language` (a `panther search:migration
+    --language` revision), keeping every entry: PostgreSQL's `document` column and its index are made again,
+    SQL Server's full-text index is made again in the new word breaker (the catalog stays), SQLite's FTS5 table and
+    triggers are made again with the new tokenizer and rebuilt from the entries. MySQL and MariaDB do not stem:
+    nothing changes there."""
+    plan = ddl(dialect, language)
+    if dialect == "postgresql":
+        return DdlPlan(
+            transactional=[
+                f"DROP INDEX IF EXISTS ix_{TABLE}_document",
+                f"ALTER TABLE {TABLE} DROP COLUMN IF EXISTS document",
+                *plan.transactional,
+            ]
+        )
+    if dialect == "mssql":
+        drop_index, _ = plan.drop
+        _, create_index = plan.outside_transaction
+        return DdlPlan(outside_transaction=[drop_index, create_index])
+    if dialect == "sqlite":
+        return DdlPlan(transactional=[*plan.drop, *plan.transactional, f"INSERT INTO {FTS_TABLE}({FTS_TABLE}) VALUES ('rebuild')"])
+    return DdlPlan()
 
 
 CLASS_WEIGHTS: Final = (1.0, 0.4, 0.2, 0.1)
@@ -340,17 +372,61 @@ async def check_full_text(session: AsyncSession | AsyncConnection) -> None:
         raise ConfigurationError(FULL_TEXT_MISSING)
 
 
+TABLES_MISSING: Final = "The search tables are missing: run 'panther search:migration' then 'panther migration:run'"
+
+
+async def check_search_tables(conn: AsyncConnection) -> None:
+    """Refuse (`ConfigurationError`) when the database has no `search_state` table: the search migration has not
+    run."""
+    from bast.search.tables import state  # tables imports this module for its names and DDL
+
+    if not await conn.run_sync(lambda sync: inspect(sync).has_table(state.name)):
+        raise ConfigurationError(TABLES_MISSING)
+
+
 def startup_checks(engine: Callable[[], AsyncEngine]) -> Callable[[], AbstractAsyncContextManager[None]]:
-    """The `hooks.lifespans` entry that checks the database can search when the app starts (connecting only
-    on a database that needs a check). `engine` is read when the app starts."""
+    """The `hooks.lifespans` entry that checks the database can search when the app starts: SQL Server's
+    Full-Text Search component, and the search tables (`check_search_tables`); then it warns about each model whose
+    search declaration changed since its entries were built (`bast.search.state.warn_changed`). A database that
+    cannot be reached is not refused (a warning is logged), as `Database.check_server` does. `engine` is read when the
+    app starts."""
 
     @asynccontextmanager
     async def lifespan() -> AsyncGenerator[None]:
-        bind = engine()
-        if dialect_name(bind) == "mssql":
-            async with bind.connect() as conn:
+        from bast.search.state import warn_changed
+
+        try:
+            async with engine().connect() as conn:
                 await check_full_text(conn)
+                await check_search_tables(conn)
+                await warn_changed(conn)
+        except (DBAPIError, OSError) as error:
+            # Unreachable: as for the database's own checks, start anyway (a search then fails until it is up).
+            _logger.warning(
+                "Could not connect to the database at start-up to check it can search (%s)", type(error).__name__
+            )
         yield
 
     return lifespan
 
+
+type Session = AsyncSession | AsyncConnection
+"""What the search feature's statements run on: a context's session, or a connection."""
+
+
+async def read_state(session: Session, prefix: str) -> dict[str, str]:
+    """The `search_state` values whose key starts with `prefix`, by key."""
+    from bast.search.tables import state
+
+    rows = await session.execute(select(state.c.key, state.c.value).where(state.c.key.startswith(prefix, autoescape=True)))
+    return {str(key): str(value) for key, value in rows}
+
+
+async def write_state(session: Session, values: Mapping[str, str]) -> None:
+    """Set the `search_state` `values` by key (each key's old value replaced)."""
+    from bast.search.tables import state
+
+    if not values:
+        return
+    await session.execute(delete(state).where(state.c.key.in_(list(values))))
+    await session.execute(insert(state), [{"key": key, "value": value} for key, value in values.items()])

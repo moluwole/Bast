@@ -51,8 +51,8 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from bast import actions
 from bast.actions import ActionSpec, runs_with
 from bast.cors import url_origin
-from bast.doors import audit_refused_caller, error_details, resolve_caller, run_served
-from bast.errors import BastError, Busy, RateLimitUnavailable, TooLarge
+from bast.doors import audit_refused_caller, error_details, resolve_caller, retry_after, run_served
+from bast.errors import AiUnavailable, BastError, Busy, RateLimitUnavailable, TooLarge
 from bast.hooks import get_hooks
 from bast.mcp.tools import tool_definitions
 from bast.rest import error_body, json_response
@@ -251,9 +251,10 @@ def _bast_error(exc: BastError, tool: str) -> CallToolResult:
     """REST's error body for `exc` as a tool error: a server-side error never shows its message; Busy
     is answered as it is (the client may retry) and logged without a traceback."""
     if isinstance(exc, Busy):
-        if not isinstance(exc, RateLimitUnavailable):  # the limiter logs a store outage itself, once a minute
+        if not isinstance(exc, RateLimitUnavailable | AiUnavailable):  # the limiter and `bast.ai` log their own outages
             logger.warning("Tool %s: the database was busy (a lock wait or a statement timed out)", tool)
-        return _error(error_body(exc.code, exc.message, {"retry_after": exc.retry_after}))  # REST's Retry-After
+        wait = retry_after(exc)  # REST's Retry-After; none when a model outage did not say when
+        return _error(error_body(exc.code, exc.message, {"retry_after": wait} if wait is not None else None))
     if exc.status >= 500:
         logger.error("Server error in tool %s", tool, exc_info=exc)
         return _internal_error()

@@ -16,6 +16,7 @@ from bast.ai.driver import (
     ModelReply,
     ModelRequest,
     RateLimitedError,
+    RefusedError,
     TemporaryError,
     TextDelta,
     Usage,
@@ -147,3 +148,28 @@ def test_missing_extra_names_install(name: str, monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setitem(sys.modules, f"bast.ai.drivers.{name}", None)
     with pytest.raises(ConfigurationError, match=rf"pip install 'Bast\[{name}\]'"):
         driver_for(name)
+
+
+@pytest.mark.parametrize("error", [ImportError("circular"), ModuleNotFoundError("no dep", name="some_other_dep")])
+def test_other_import_failures_are_not_reported_as_a_missing_extra(
+    error: ImportError, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import bast.ai.drivers as package
+
+    (tmp_path / "anthropic.py").write_text(f"raise {error.__class__.__name__}({error.args[0]!r}, **{({'name': error.name} if error.name else {})!r})\n")
+    monkeypatch.setattr(package, "__path__", [str(tmp_path), *package.__path__])
+    monkeypatch.delitem(sys.modules, "bast.ai.drivers.anthropic", raising=False)
+    with pytest.raises(ImportError) as info:
+        driver_for("anthropic")
+    assert not isinstance(info.value, ConfigurationError)
+    assert str(info.value) == str(error)
+
+
+def test_rate_limited_and_refused_fields_are_keyword_only() -> None:
+    assert RateLimitedError(retry_after=2.5).retry_after == 2.5
+    assert RefusedError(category="violence").category == "violence"
+    assert str(RateLimitedError("slow down")) == "slow down"
+    with pytest.raises(TypeError):
+        RateLimitedError("x", 2.5)  # type: ignore[misc]
+    with pytest.raises(TypeError):
+        RefusedError("x", "violence")  # type: ignore[misc]

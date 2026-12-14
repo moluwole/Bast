@@ -136,7 +136,7 @@ class TemporaryError(DriverError):
 class RateLimitedError(DriverError):
     """The provider's rate limit: worth retrying after `retry_after` seconds when it says."""
 
-    def __init__(self, message: str = "rate limited", retry_after: float | None = None) -> None:
+    def __init__(self, message: str = "rate limited", *, retry_after: float | None = None) -> None:
         super().__init__(message)
         self.retry_after = retry_after
 
@@ -144,7 +144,7 @@ class RateLimitedError(DriverError):
 class RefusedError(DriverError):
     """The model refused the request. Not retried."""
 
-    def __init__(self, message: str = "refused", category: str | None = None) -> None:
+    def __init__(self, message: str = "refused", *, category: str | None = None) -> None:
         super().__init__(message)
         self.category = category
 

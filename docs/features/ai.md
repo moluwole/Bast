@@ -265,7 +265,9 @@ A driver is a factory `(provider_name, options) -> Driver` that checks the provi
   billed, thinking included. If the driver reports cache tokens, set `capabilities.cache_tokens`: a positive
   limit then needs the model's `cache_read` and `cache_write` prices. On an error, pass `usage=` when the
   provider said what the failed attempt used, `usage=Usage()` when the request is known not to have been
-  billed (refused before it was sent), and nothing when you do not know: Bast then records an estimate.
+  billed (refused before it was sent), and nothing when you do not know: Bast then records an estimate. A
+  `RateLimitedError` with no `usage` counts as zero instead: a rate-limited request is refused before it is
+  processed.
 - **A refusal the provider returns as an answer** (billed, as Anthropic's is) is a `ModelReply` with
   `stop="refused"`, its `refusal_category` and its usage, not a `RefusedError`. `RefusedError` is for a
   provider that refuses with an error status. A reply cut at the output cap has `stop="max_output"`. Set
@@ -346,7 +348,9 @@ attempt. When the provider says which model actually answered (a fallback), that
 cancelled, or failed without the driver saying what it used may still have been billed. Its row is marked
 `estimated` and counts input as one token per 4 characters of the system prompt, the messages, the tools and
 the schema (rounded up), and output as the model's whole `max_output`. So calls that keep timing out still
-reach the limit.
+reach the limit. A rate-limited attempt (`RateLimitedError`) that did not say what it used counts as zero, not
+an estimate: the provider refused it before processing it, and an estimate per refusal would use up the limit
+during a burst of rate limiting.
 
 **Cost** is tokens times price divided by 1,000,000, rounded **up** to 6 decimal places (so a limit errs
 safe, and a tiny call is never free), and `None` for a model without a price. **Cache tokens are priced only

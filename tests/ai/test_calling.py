@@ -986,6 +986,29 @@ async def test_a_failed_attempt_records_the_errors_own_usage(fake: FakeDriver, u
     assert failed.cost == Decimal("0.000060")  # (10 × 3 + 2 × 15) ÷ 1,000,000
 
 
+async def test_a_rate_limited_attempt_without_usage_records_zero(fake: FakeDriver, usage: RecordingUsage) -> None:
+    """R35: a 429 is refused before the provider processes the request, so it costs nothing; estimating
+    `max_output` per 429 would trip limits during a rate-limit storm. A temporary error still estimates."""
+    from bast import ai
+
+    fake.script(RateLimitedError(retry_after=0), TemporaryError(), reply("ok"))
+    async with in_context():
+        await ai.generate("a" * 10)
+    limited, temporary, _ = usage.rows
+    assert (limited.input_tokens, limited.output_tokens, limited.estimated) == (0, 0, False)
+    assert limited.cost == Decimal(0)
+    assert temporary.estimated and temporary.output_tokens == 16000
+
+
+async def test_a_rate_limited_attempt_with_usage_records_it(fake: FakeDriver, usage: RecordingUsage) -> None:
+    from bast import ai
+
+    fake.script(RateLimitedError(retry_after=0, usage=Usage(input=3, output=1)), reply("ok"))
+    async with in_context():
+        await ai.generate("hi")
+    assert (usage.rows[0].input_tokens, usage.rows[0].output_tokens, usage.rows[0].estimated) == (3, 1, False)
+
+
 async def test_an_unknown_usage_is_estimated_from_the_request(fake: FakeDriver, usage: RecordingUsage) -> None:
     from bast import ai
 

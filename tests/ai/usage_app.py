@@ -1,9 +1,10 @@
 """An app with `ai` and `database` on, its tables created, for the usage and limit tests.
 
-The database is `TEST_DATABASE_URL` when set (every CI database), else a SQLite file in the test's directory.
+The database is `bast.testing.database.test_database_url`'s (`BAST_TEST_DATABASE_URL`, then `TEST_DATABASE_URL`,
+else a SQLite file in the test's directory), and its tables are dropped through `drop_tables`, behind the
+safe-to-empty guard.
 """
 
-import os
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from decimal import Decimal
@@ -20,6 +21,7 @@ import bast.ai.models
 from bast.ai.driver import ModelReply, Usage
 from bast.database import engine as bast_db
 from bast.models import registry
+from bast.testing.database import drop_tables, test_database_url
 
 CONFIG = """
 from pydantic import SecretStr
@@ -45,8 +47,8 @@ SECRET = SecretStr("usage-tests-secret-key-at-least-32-bytes")
 _packages = iter(range(1_000_000))
 
 
-def database_url(tmp_path: Path, name: str = "usage") -> str:
-    return os.environ.get("TEST_DATABASE_URL") or f"sqlite+aiosqlite:///{tmp_path}/{name}.db"
+def database_url(tmp_path: Path) -> str:
+    return test_database_url(tmp_path)
 
 
 def config_package(
@@ -89,9 +91,10 @@ async def tables(app: Bast) -> AsyncGenerator[Bast]:
             await conn.run_sync(registry.metadata.create_all)
         yield app
     finally:
-        async with engine.begin() as conn:
-            await conn.run_sync(registry.metadata.drop_all)
-        await engine.dispose()
+        try:
+            await drop_tables(engine)
+        finally:
+            await engine.dispose()
         bast_db.reset()
 
 

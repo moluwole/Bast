@@ -17,8 +17,8 @@ The contract every driver meets (`bast.testing.ai.DriverSuite` checks what it ca
   `stop="refused"`, its `refusal_category` and its usage, not a `RefusedError`. `RefusedError` is for a
   provider that refuses with an error status.
 - **Errors carry what is known:** `usage` when the provider reported tokens for the failed attempt (None when
-  unknown: Bast then records a conservative estimate; `Usage()` when the request is known not to have been
-  billed), `retry_after` from the provider's header, and the provider's `request_id`.
+  unknown: Bast then records a conservative estimate, except for a `RateLimitedError`, which counts as zero;
+  `Usage()` when the request is known not to have been billed), `retry_after` from the provider's header, and the provider's `request_id`.
 - **Map the SDK's timeouts and connection errors to `TemporaryError`**, and set the SDK's own retries to 0:
   Bast retries, inside one deadline.
 - **Copy `output_schema` before changing it** (for a provider's strict-mode rules): the same dict is shared.
@@ -178,7 +178,7 @@ class DriverError(Exception):
     text or the prompt's.
 
     `usage` is the attempt's tokens when the provider reported them (None: unknown, and Bast records an
-    estimate; `Usage()`: known not to have been billed), `retry_after` the provider's wait in seconds, and
+    estimate, or zero for a `RateLimitedError`; `Usage()`: known not to have been billed), `retry_after` the provider's wait in seconds, and
     `request_id` the provider's id of the request, which Bast logs."""
 
     def __init__(

@@ -229,7 +229,11 @@ async def _attempts[R](
     final: _Final[R] | None = None
 
     def known(exc: DriverError) -> tuple[Usage, bool]:
-        return (exc.usage, False) if exc.usage is not None else (guess(), True)
+        if exc.usage is not None:
+            return exc.usage, False
+        if isinstance(exc, RateLimitedError):  # R35: refused before it was processed, so nothing to bill
+            return Usage(), False
+        return guess(), True
 
     try:
         async with asyncio.timeout(named.deadline) as deadline:

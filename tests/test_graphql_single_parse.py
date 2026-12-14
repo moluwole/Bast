@@ -69,15 +69,6 @@ def graphql_cores_error(query: str) -> dict[str, Any]:
     return {**raised.value.formatted, "extensions": {"code": "bad_request"}}
 
 
-def plain_parse(query: str) -> None:
-    """What Strawberry's second parse did: graphql-core's parse of the `str`, its error located from a plain
-    `Source`."""
-    try:
-        parse(query, max_tokens=MAX_TOKENS)
-    except GraphQLSyntaxError as error:
-        assert error.formatted.get("locations")
-
-
 async def loop_seconds(run: Callable[[], Awaitable[object]]) -> float:
     """CPU time of the loop's thread for one run of `run` (everything an in-process request does runs there)."""
     started = time.thread_time()
@@ -96,27 +87,23 @@ def test_the_late_errors_are_at_the_caps() -> None:
         assert position >= CAP - 2, (name, position)  # at the end
 
 
-ONE_PARSE: Final = 1.6
-"""How many plain parses of the document a request with a late syntax error may cost. Locally one parse costs
-1.0-1.4 of them and two cost 2.0-2.9: a ratio, so it holds on a runner of any speed."""
+BEST_OF: Final = 10
+"""Timed requests per document. The best is kept: a busy machine slows a run, not the cost."""
 
 
 @pytest.mark.parametrize("name", sorted(LATE_ERRORS))
-async def test_a_late_syntax_error_costs_one_parse(http: httpx.AsyncClient, name: str) -> None:
-    """The best of seven, the request and a plain parse taken in turn: a busy machine slows a run, not the cost.
-    One pass over 64 KiB is 4-11 ms locally and two were 10-17. CI's runners are about 4.4 times slower, so one
-    pass there is 20-47 ms: under 50 ms, the escaped string closest. The ratio is what tells one pass from two
-    on any runner."""
+async def test_a_late_syntax_error_costs_one_parse(http: httpx.AsyncClient, parses: list[str], name: str) -> None:
+    """Each timed request parses its document exactly once. That is counted, not timed, so a second parse fails
+    on a runner of any speed or load. The best of the runs bounds what the costliest documents that reach the
+    parser and fail it cost: under 50 ms."""
     query = LATE_ERRORS[name]
     await error_of(http, query)  # warm: the first request builds what later ones reuse
-    request = baseline = float("inf")
-    for _ in range(7):
-        request = min(request, await loop_seconds(lambda: error_of(http, query)))
-        started = time.thread_time()
-        plain_parse(query)
-        baseline = min(baseline, time.thread_time() - started)
-    assert request < 0.05, request
-    assert request < ONE_PARSE * baseline, (request, baseline)
+    best = float("inf")
+    for run in range(BEST_OF):
+        parses.clear()
+        best = min(best, await loop_seconds(lambda: error_of(http, query)))
+        assert [body == query for body in parses] == [True], run  # one parse, of this document
+    assert best < 0.05, best
 
 
 ERRORS: Final = {

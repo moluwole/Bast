@@ -351,7 +351,7 @@ async def test_password_reset_ends_every_session(app: Bast, world: World) -> Non
 async def test_removed_member_loses_the_organization_at_once(app: Bast, world: World) -> None:
     async with browser(app) as client:
         await sign_in(client, "solo@x.io")
-        assert "Ada" in (await client.get("/customers")).text
+        assert listed_customers((await client.get("/customers")).text) == ["Ada"]
         async with context(actor=SYSTEM, org=None):
             membership = await Membership.where(user_id=world.solo, organization_id=world.org).first()
             assert membership is not None

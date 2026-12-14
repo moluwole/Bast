@@ -439,7 +439,6 @@ async def test_calls_that_always_time_out_still_reach_the_limit(fake: FakeDriver
     timeouts reach the limit after a bounded number of calls."""
     from dataclasses import replace
 
-    from bast import ai
     from bast.ai.driver import ModelReply, ModelRequest
     from bast.errors import AiUnavailable
 

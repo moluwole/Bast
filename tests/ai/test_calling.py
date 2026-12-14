@@ -19,6 +19,7 @@ import bast
 from bast import Bast, Settings
 from bast.ai.driver import (
     Capabilities,
+    DriverError,
     Embeddings,
     Message,
     ModelReply,
@@ -1017,7 +1018,7 @@ async def test_the_estimate_counts_the_schema(fake: FakeDriver, usage: Recording
     ids=["rejected-unbilled", "rejected-unknown", "refused-unknown"],
 )
 async def test_rejected_and_refused_errors_estimate_only_when_usage_is_unknown(
-    fake: FakeDriver, usage: RecordingUsage, error: Exception, estimated: bool
+    fake: FakeDriver, usage: RecordingUsage, error: DriverError, estimated: bool
 ) -> None:
     from bast import ai
     from bast.errors import BastError

@@ -5,16 +5,19 @@ from pathlib import Path
 import pytest
 
 from bast import Bast, Settings
-from bast.ai.driver import Driver, ModelReply, Usage
+from bast.ai.driver import Capabilities, Driver, ModelReply, Usage
 from bast.ai.drivers.fake import FakeDriver
 from bast.hooks import get_hooks
 from bast.testing.ai import DriverSuite, fake_ai
 
 
 class TestFake(DriverSuite):
+    strict = True  # the fake can script every case: none may skip for want of a script
+
     @pytest.fixture
     def driver(self) -> Driver:
-        return FakeDriver("main", dimensions=8)
+        caching = Capabilities(True, True, True, True, cache_tokens=True)
+        return FakeDriver("main", dimensions=8, capabilities=caching, known_options=set())
 
     @pytest.fixture
     def chat_model(self) -> str:
@@ -80,3 +83,17 @@ async def test_fake_scripted_stream_carries_usage() -> None:
     assert isinstance(events[-1], Finished)
     assert events[-1].reply.usage == Usage(input=3, output=2)
     assert events[-1].reply.text == "ab"
+
+
+def test_a_strict_suite_fails_where_it_would_skip() -> None:
+    class Lenient(DriverSuite):
+        pass
+
+    class Strict(DriverSuite):
+        strict = True
+
+    with pytest.raises(pytest.skip.Exception, match="cannot be scripted"):
+        Lenient().cannot("this driver cannot be scripted")
+    with pytest.raises(pytest.fail.Exception, match="cannot be scripted"):
+        Strict().cannot("this driver cannot be scripted")
+    assert DriverSuite.strict is False

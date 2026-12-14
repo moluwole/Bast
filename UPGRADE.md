@@ -576,11 +576,11 @@ What replaces what:
 | A Tornado server | An ASGI app, served by Granian with `panther run` |
 | Controllers and routes | Actions, served for you as REST endpoints and GraphQL fields; see [Concepts](docs/concepts.md#define-once) |
 | Checks written inside controllers | Policies and scopes, applied the same way through every door |
-| Route middleware (`panther create:middleware`) | None. Who may call an action is a policy; CORS and rate limiting go in a proxy in front (see [known limitations](docs/limitations.md)) |
-| Orator models and migrations | `bast.Model` and the `database` feature, with `panther migration:create` and `panther migration:run`; see [Features](docs/features/database.md) |
+| Route middleware (`panther create:middleware`) | [Middleware](docs/features/middleware.md) for what runs around requests (headers, logging); CORS is built in ([settings](docs/how-to/cors.md)); rate limits are the `rate_limits` feature ([Rate limiting](docs/features/rate-limiting.md)); who may call an action is a policy. There is no `create:middleware` command |
+| Orator models and migrations | `bast.Model` and the `database` feature, with `panther migration:create` and `panther migration:run`; see [Database](docs/features/database.md) |
 | The validator module | Typed action inputs and model fields, validated before your action runs |
-| Sessions | The `auth` feature: login with access and rotating refresh tokens, and API keys; see [Features](docs/features/auth.md) |
-| Jinja2 views and static files | None: Bast 2 serves APIs. Put a frontend or a template server in front of it |
+| Sessions | The `auth` feature: login with access and rotating refresh tokens, and API keys; see [Auth](docs/features/auth.md). With `views` on, people sign in to your pages with a [cookie](docs/features/sign-in.md) |
+| Jinja2 views and static files | The `views` feature: pages that run your actions and render Jinja2 templates, with static files; see [Pages and templates](docs/features/views.md). Or put a frontend of your own in front of the API |
 
 Bast 2 also adds what 1.x did not have: tenancy, audit, background jobs, mail and file storage,
 each switched on in `config/app.py` (see [opt-in features](docs/concepts.md#features-are-opt-in)).

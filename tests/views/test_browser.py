@@ -31,6 +31,7 @@ async def test_browser_signs_in_and_reads_pages(app: Bast, monkeypatch: pytest.M
             page = (await browser.get("/customers")).assert_status(200)
         assert page.csrf_token() == "pgGrace6zEuokDJQ"
         assert listed_customers(page.html) == ["Ada"]
+        await browser.get("/customers")  # a real token again: the forms below post the last one seen
         (await browser.get(f"/customers/{world.other_customer}")).assert_status(404)
         created = await browser.submit("/customers", {"name": XSS, "email": "x@x.io"})
         assert created.location is not None

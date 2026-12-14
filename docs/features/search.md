@@ -222,10 +222,16 @@ records hold can come back short, or empty, though visible records hold it too.
 
 **On such a backend, the shape of a page can reveal hidden records.** A caller who knows a visible record holds a
 word, and sees a page come back short or empty without it, learns that more than 500 records they cannot see hold
-the word too and rank above it. The budget does not depend on `first`, so varying it tells them no more than that;
-how long the search takes is a second, rougher signal of how many hidden records it read. This stays inside the
-caller's organization (the driver reads only its partition), and never happens on the `database` backend, which
-filters in the database. Weigh it before you put a scoped model on an external backend.
+the word too and rank above it. A caller who knows many visible records that hold the word, and rank below the
+hidden ones (their own notes, say), learns more: a short page holds the visible ones that fit in the 500 candidates,
+so its hit count gives the exact number of hidden records, for any number between 500 minus `first` and 500. With
+100 such notes and `first=100`, 420 hidden records give 80 hits, 450 give 50 and 470 give 30. The budget does not
+depend on `first` up to 499, but raising `MAX_PAGE_SIZE` past 499 lets `first` move it again (a page reads
+`first + 1` candidates when that is more). How long the search takes is a second, rougher signal of how many hidden
+records it read. This stays inside the caller's organization (the driver reads only its partition), and never
+happens on the `database` backend, which filters in the database. Weigh it before you put a scoped model on an
+external backend.
+
 Such a backend's cursor counts the candidates the scopes hid as well as the hits, so it is **sealed** with a key
 derived from `APP_KEY` (AES-GCM, with the `cryptography` package): it reads as nothing, and a changed one is refused.
 So such a backend needs `APP_KEY` (at least 32 bytes) and the `cryptography` package: the app does not start

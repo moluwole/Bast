@@ -1,6 +1,7 @@
 """Reading a multipart request body on a REST route whose action takes an `Upload`, and the refusals
 both doors share: the GraphQL door uses `not_sent`,
-`part_content_type`, `part_filename`, `not_upload_field`, `media_type`, `NOT_MULTIPART` and `INCOMPLETE_BODY` too.
+`part_content_type`, `part_filename`, `not_upload_field`, `NOT_MULTIPART` and `INCOMPLETE_BODY` too. (`media_type`, which
+both doors and `Accept` compare by, is in `bast.uploads.upload`.)
 
 `parse_multipart` streams a `multipart/form-data` body into python-multipart's `MultipartParser`:
 
@@ -63,12 +64,6 @@ _FILENAME_STAR: Final = re.compile(rb";\s*filename\*\s*=", re.IGNORECASE)
 NOT_MULTIPART: Final = "The request body is not valid multipart/form-data"
 INCOMPLETE_BODY: Final = "The request body was not complete"
 """The `bad_request` answer to a client that disconnected mid-body (nobody reads it), on both doors."""
-
-
-def media_type(content_type: str) -> str:
-    """`type/subtype` of a content type, lower-cased, without parameters (`Text/CSV; charset=utf-8`
-    is `text/csv`): what the doors and `Accept` compare."""
-    return content_type.split(";", 1)[0].strip().lower()
 
 
 def _spool() -> SpooledTemporaryFile[bytes]:

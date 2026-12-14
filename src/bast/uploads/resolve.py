@@ -21,9 +21,8 @@ from typing import TYPE_CHECKING, Any, Final, cast
 
 from bast.errors import InvalidInput
 from bast.hooks import get_hooks
-from bast.uploads.multipart import media_type
 from bast.uploads.references import InvalidReference, read_reference
-from bast.uploads.upload import INVALID_REFERENCE, PLACEHOLDER, Accept, SpooledPart, Upload, UploadParam
+from bast.uploads.upload import INVALID_REFERENCE, PLACEHOLDER, Accept, SpooledPart, Upload, UploadParam, media_type
 
 if TYPE_CHECKING:
     from bast._context import Context

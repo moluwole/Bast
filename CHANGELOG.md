@@ -12,6 +12,20 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ## [Unreleased]
 
+### Changed
+
+- A GraphQL relation load the database refuses as busy (a lock wait that timed out, or a statement stopped at
+  its bound) is answered `busy` for each of its rows, retryable, as the same refusal is for an action: the
+  door now asks the session provider (`translate_error`), as the pipeline does. A lock wait on a query's
+  relation load was `internal_error` before; a subscription's stopped load was already `busy`.
+
+### Security
+
+- A GraphQL document with a syntax error is parsed once, not twice, on `POST /graphql` and on a WebSocket
+  `subscribe`: Strawberry answered the error by parsing the document again and scanning it from its start to
+  place the error, so a 64 KiB document with its error at the end held the event loop about twice as long. The
+  error is unchanged: same message, same locations.
+
 ## [2.0.0a1] - 2026-12-13
 
 The first pre-release of Bast 2 on PyPI. Bast 2 is a rewrite: it shares the name, the `panther` command
@@ -60,6 +74,15 @@ Install it pinned, `pip install "Bast[sqlite,auth]==2.0.0a1"`. A plain `pip inst
   [Upgrading to 2.0 from 1.x](https://github.com/moluwole/Bast/blob/main/UPGRADE.md#upgrading-to-20-from-1x).
   The last 1.x source is at the [`v1-final`](https://github.com/moluwole/Bast/tree/v1-final) tag.
 - Python 3.12 or newer is required.
+
+### Fixed
+
+- A GraphQL document of more than one operation sent without `operationName` is refused, as GraphQL over HTTP
+  asks: `POST /graphql` answers 400 `bad_request` ("This document has more than one operation: `operationName` must
+  name the one to run"), and a WebSocket
+  `subscribe` is answered `error` (`bad_request`), before an operation is picked, so nothing is validated, no
+  policy is checked and no action runs. It ran the first operation of the document instead. A document of one
+  operation still needs no `operationName`.
 
 ### Security
 

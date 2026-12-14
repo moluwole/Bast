@@ -96,11 +96,12 @@ async def test_a_document_of_many_errors_is_validated_quickly(served: AppFactory
 async def test_a_document_of_errors_at_two_nodes_is_validated_quickly(
     served: AppFactory, validations: Validations
 ) -> None:
-    """A name defined twice is an error at both definitions: graphql-core's `get_locations` places it."""
+    """A name defined twice is an error at both definitions: graphql-core's `get_locations` places it. The
+    subscription is named: a document of several operations without `operationName` is refused unvalidated."""
     padded = "\n" * 6000 + " ".join("subscription Q { noteCreated { id } }" for _ in range(50))
     async with served() as client, acked(client) as ws:
         for id in ("a", "b", "c"):  # the best of three
-            await subscribe(ws, id, padded)
+            await ws.send_json({"id": id, "type": "subscribe", "payload": {"query": padded, "operationName": "Q"}})
             answer = await ws.receive_json()
             assert answer["type"] == "error" and "only one operation named 'Q'" in answer["payload"][0]["message"]
             assert answer["payload"][0]["locations"][0]["line"] == 6001

@@ -32,6 +32,96 @@ for where the notes are.
 These changes are between the development snapshots of `main` and 2.0.0a1. A project started on 2.0.0a1
 has nothing to do here; a project built on an earlier snapshot of `main` works through them.
 
+### GraphQL documents have a shape bound, on HTTP and the WebSocket
+
+**Likelihood of impact: low.**
+
+A GraphQL document is now refused with `bad_request`, before it is validated, when it has more than
+`GRAPHQL_MAX_TOKENS` tokens (1000), more than `GRAPHQL_MAX_SELECTIONS` selections once its fragments are
+expanded (600; each fragment counts where it is defined and again wherever it is spread, and each operation
+and fragment definition counts four more), or more than
+`GRAPHQL_MAX_OVERLAPS` pairs of overlapping selections (1000: fields with one response name, fragment spreads,
+or a field and a spread, at one place). An HTTP request's document larger than `GRAPHQL_MAX_DOCUMENT_BYTES`
+(64 KiB, the `query` string; variables are not counted) is refused the same way before it is parsed.
+GraphiQL's introspection query and ordinary queries are far below them. **If a client of yours sends very large
+generated documents** (one document batching hundreds of aliased fields, say), raise the setting its error
+describes. Each limit is explained with the [GraphQL door's limits](../architecture/doors.md#limits).
+
+**With `DEBUG` off, a GraphQL error for an unknown name no longer ends in "Did you mean ...?".** A test that
+matches the whole message needs the suggestion dropped, or `DEBUG` on.
+
+### A document of several operations must name the one to run
+
+**Likelihood of impact: low.**
+
+A GraphQL document defining more than one operation, sent without `operationName`, is now answered 400
+`bad_request` on `POST /graphql` (`error`, `bad_request`, for a WebSocket `subscribe`) instead of running its
+first operation. **If a client of yours keeps several operations in one document,** send `operationName` with
+each request. A document of one operation is unchanged.
+
+### Database and SMTP errors are no longer chained to the error raised in their place
+
+**Likelihood of impact: low.**
+
+- **`InvalidInput` and `Busy` for a database refusal have no `__cause__` or `__context__`.** This covers
+  a constraint violation from `save()`, `delete()`, a query or an action, and a lock wait that timed
+  out. SQLAlchemy's error held every bound value of the statement. **If your code read
+  `error.__cause__`** to tell a constraint violation apart, read `error.database` instead. It is a
+  `DatabaseRefusal` (`error`, `code`, `constraint`), for example
+  `error.database is not None and error.database.error == "IntegrityError"`.
+- **A failed SMTP send raises its `MailError` with no `__cause__` or `__context__`**, because smtplib's
+  error held the recipients. Its message still names smtplib's class and the reply code.
+- **A session provider of your own:** the pipeline now raises what `translate_error` returns with no
+  chain. To keep a summary for operators, set it on the result's `database`.
+- Error reporters that capture frame locals (Sentry by default) can still send those values. See
+  [Error reporters and frame locals](../deployment/observability.md#error-reporters-and-frame-locals).
+
+### Mail: background delivery without `jobs`, a max age for queued mail, canonical content types
+
+**Likelihood of impact: low.**
+
+- **Without `jobs`, mail sent from an action is delivered in a background task** once the action
+  commits, so the response no longer waits on the provider (a password reset for a known address no
+  longer answers slower). The memory and console transports still deliver before the action returns,
+  so tests on `MAIL_MAILER=memory` and `MailFake` are unchanged. **If a test sends through a transport
+  of your own**, `await bast.mail.flush()` before you look at what it received. On shutdown the app
+  waits up to 10 seconds for deliveries still running; those it does not wait for are lost.
+- **A queued mail older than `MAIL_JOB_MAX_AGE` (a day by default) is not sent.** A worker parks it
+  as `failed`, error `MailExpired`. `panther jobs:retry` alone expires it again (the time it was queued
+  is signed and kept): send the mail again, or raise the setting above its age and retry it.
+- **Resend gets an `Idempotency-Key`** (`bast-mail-<job id>`) for queued mail, the same on every retry.
+- **An attachment's content type is kept in one form.** `" text/plain;charset=utf-8;"` is accepted
+  (it was refused) and becomes `text/plain; charset=utf-8`. Code that reads `message.attachments[i].content_type`
+  back sees that form. SMTP and SES now keep its parameters (a charset) on the attachment's part.
+  A content type that names the same parameter twice (`charset=a; Charset=b`), or is longer than 1024
+  characters, or holds an encoded word (`=?`) in a parameter value, is now refused as `InvalidInput`. A
+  `name` or `filename*` parameter is dropped: the attachment's filename is the only name it carries.
+
+### Read-only actions: every write through the session is refused
+
+**Likelihood of impact: low.** A read-only action (`mutates = False`) could write by hiding the write
+where Bast did not look: inside a `WITH` (`WITH x AS (INSERT ... RETURNING id) SELECT ...`), or through
+the session's connection (`(await ctx.session.connection()).execute(...)`). Every statement sent on the
+context's connection is now checked, and textual SQL counts as a read only when it is recognisably one
+(see [Writes are noticed](../architecture/transactions-and-events.md#writes-are-noticed-not-declared)).
+On PostgreSQL a read-only action's transaction is also `READ ONLY`. What changes:
+
+- **Refused in a read-only action, with the same `ConfigurationError` as any write:** a row lock
+  (`SELECT ... FOR UPDATE`, `FOR SHARE`); `SELECT ... INTO`; more than one statement in one call; a
+  statement that does not start with a read keyword (`SET`, `CALL`, `DO`, `EXEC`); on SQLite a `PRAGMA`
+  that sets a value or does work (`PRAGMA optimize`); transaction control other than a savepoint
+  (`COMMIT`, a bare `ROLLBACK`, `BEGIN` except SQLite's, `START TRANSACTION`); on PostgreSQL a function
+  that writes (`SELECT nextval('s')`) or changes the session past the transaction (`set_config(...,
+  false)`, `pg_advisory_lock`, `dblink`). If one of your read-only actions does any of these, declare it mutating
+  (drop `mutates = False`).
+- **A raw write in a plain context is now audited.** A write sent through the session's connection, or
+  hidden in a `WITH`, in `bast.context()` now records the context's audit entry, as a model save does.
+  So does a row lock (`SELECT ... FOR UPDATE`), and a raw write that fails (recorded as `failed`). A
+  read-only action that catches its own refused write and answers normally is audited too.
+- **`SessionProvider.request()` takes `read_only`.** A custom session provider (`bast.hooks`) must
+  accept `request(*, read_only: bool = False)`. The REST and MCP doors pass it. Bast's own provider is
+  unaffected.
+
 ### Chunked commits in jobs add an audit column and a session provider method
 
 **Likelihood of impact: high for an app with `audit` on, low otherwise.** Jobs can now commit their work
@@ -63,24 +153,388 @@ a chunk at a time with `ctx.chunks`, and a retry resumes after the last chunk th
   job's chunked loop fails when it commits its first chunk. **If you do not install your own session
   provider, there is nothing to do.**
 
+### Secret job inputs are sealed in the queue
+
+**Likelihood of impact: medium if a job takes a hidden field or a `SecretStr`, none otherwise.** A job's
+secret inputs (a hidden field of its models, or a `SecretStr`, `SecretBytes` or `Secret[...]`, wherever
+it is passed) used to sit in clear in the queue, in Redis. They are now encrypted into a signed
+`sealed` field of the job, and `inputs` holds `"[redacted]"` in their place. A job with no secret is
+stored exactly as before. See [secret inputs](../features/jobs.md#secret-inputs).
+
+- **A `SecretStr` job input now reaches `handle` as its real value.** Before, it arrived as
+  `"**********"`. That was a bug: if a job worked around it, remove the workaround.
+- **Queuing such a job needs `APP_KEY`.** Without a usable one it raises `ConfigurationError` and
+  nothing is queued. Without one, a schedule entry with secret inputs is refused at start-up.
+- **A plain `str` is still stored in clear.** Type a secret parameter as `SecretStr`.
+- **A secret input below a serializer of your own is refused.** A `SecretStr`, `SecretBytes` or
+  `Secret[...]` job input, or a model with a hidden field, under a `field_serializer`,
+  `PlainSerializer`, `WrapSerializer` or `model_serializer` could be stored in clear, so `dispatch`
+  refuses the job with `InvalidInput` naming the field. Remove the serializer from the job's input
+  type and reveal the secret in `handle`.
+- **Some untyped inputs are refused too.** In an `Any` or `dict[str, Any]` input, `dispatch` refuses
+  (`InvalidInput`: "a secret input in this shape cannot be queued") a secret or a hidden-field model
+  below a serializer of your own, a generator, and an enum member whose value is or holds a model or
+  a secret. Pass a list, dict or tuple, or type the field.
+- **An optional secret left out needs nothing.** A secret whose value is `None` is not encrypted, and
+  needs no `APP_KEY`.
+- **`JobsFake.queued()` shows `"[redacted]"` for a secret input.** A test that read a hidden field's
+  value from `queued()` now sees the placeholder. `JobsFake.assert_queued` still matches on the real
+  value: it opens the sealed inputs with the test app's `APP_KEY`.
+- **Upgrade workers before, or together with, the processes that queue jobs.** An old worker does not
+  know the `sealed` field. It parks a job with sealed inputs as `EnvelopeRejected` and never runs it
+  with `"[redacted]"`. `panther jobs:retry` refuses a job parked as `EnvelopeRejected`. After the
+  upgrade, review it with `panther jobs:reseal JOB_ID`: the Redis driver keeps the envelope as it was
+  queued, so the command can read it, and it queues the job again once you confirm.
+- **Jobs already queued keep their inputs in clear.** A job queued before the upgrade is not sealed
+  afterwards: its inputs stay as they were until it runs. Let the queue drain, or delete and queue
+  those jobs again.
+- **Audit entries** now show `"[redacted]"` for a `SecretStr` input too.
+
+### GraphQL requests hold one database connection at a time
+
+**Likelihood of impact: low.** A GraphQL query's root fields used to run their database work in
+parallel, one connection each, so one query with 20 root fields could take every connection of the
+default 15-connection pool and leave other requests waiting. A new setting, `GRAPHQL_MAX_CONNECTIONS`
+(default `1`), bounds the connections one GraphQL request holds at once; root fields and relation loads
+past it wait their turn inside the request, and none is refused. Two things change:
+
+- **At the default, a query's root fields read one after another.** A query with many root fields takes
+  longer than before when the server is otherwise idle; under load, other requests keep their
+  connections. To get the old parallelism back for such queries, set `GRAPHQL_MAX_CONNECTIONS` higher,
+  but below `DATABASE_POOL_SIZE` + `DATABASE_MAX_OVERFLOW`, so one request cannot hold every connection.
+- **`GRAPHQL_MAX_CONNECTIONS` above `DATABASE_POOL_SIZE` + `DATABASE_MAX_OVERFLOW` is refused when
+  settings load.** Only a value you set yourself can be; the default always fits.
+
 ### Audit redaction runs before every audit sink
 
-**Likelihood of impact: low.** A custom audit sink installed through `bast.hooks` now receives
-entries with secret-named keys and hidden fields already redacted. `DatabaseAuditSink` no longer
-redacts by key name itself: it only cleans the inputs to JSON.
+**Likelihood of impact: low.** Bast now redacts the inputs of an audit entry before the entry
+reaches any audit sink. A custom sink installed through `bast.hooks` now receives entries with
+secret-named keys and hidden fields already redacted. Before, only the database sink redacted by
+key name. In turn, `DatabaseAuditSink` no longer redacts by key name itself: it only cleans the
+inputs to JSON.
 
-An app that builds its own `AuditRecord` and hands it to a sink (including through a fan-out sink
-that forwards to the database sink) now has its inputs stored as given. Redact them yourself, by key
-name and by hidden field, before you hand the record to a sink. Any other app has nothing to do. See
-[Custom audit sinks](../features/audit.md#custom-audit-sinks).
+Only an app that builds its own `AuditRecord` and hands it to a sink is affected, including
+through a fan-out sink that forwards to the database sink. Its inputs are now stored as given.
+**If you do not do that, there is nothing to do.**
+
+- Redact the inputs yourself, by key name and by hidden field, before you hand the record to a sink.
+
+See [Custom audit sinks](../features/audit.md#custom-audit-sinks).
+
+### Every request body is capped at 1 MiB (`REQUEST_MAX_BYTES`)
+
+**Likelihood of impact: medium.** Before, only REST routes whose action takes an `Upload` and multipart
+GraphQL requests had a body cap; every other body was read whole, however large, before the caller was
+known. Now every request body on every door is capped by a new setting, `REQUEST_MAX_BYTES` (default
+`1048576`, 1 MiB). A body over it is refused on its `Content-Length` before a byte is read, or the
+moment a streamed body passes it:
+
+- **REST and GraphQL:** `413` with `{"error": {"code": "too_large", "message": "The request body is larger
+  than allowed (1048576 bytes)", "details": null}}`.
+- **`/mcp`:** `413` with `{"jsonrpc": "2.0", "id": null, "error": {"code": -32600, "message": "Request
+  body too large", "data": {"code": "too_large", "max_bytes": 1048576}}}`. It was `413` with the plain
+  text `Request body too large`, and only past 4 MiB.
+
+What to do:
+
+- **If a client sends JSON bodies over 1 MiB** (bulk imports, large GraphQL variables, long tool
+  arguments), raise `REQUEST_MAX_BYTES`, or send the data as a file (an `Upload`).
+- **`REQUEST_UPLOAD_MAX_BYTES` must now be at least `REQUEST_MAX_BYTES`**, or the app refuses to start
+  with a `ConfigurationError`: an upload route is never stricter than any other.
+  If you lowered `REQUEST_UPLOAD_MAX_BYTES` below 1 MiB, lower `REQUEST_MAX_BYTES` with it.
+- **Your own app middleware and routes are capped too.** A middleware that reads the body, or a route a
+  module adds, gets `REQUEST_MAX_BYTES`; a body over it is answered `413 too_large`.
+- **A JSON body sent to a REST route whose action takes an `Upload` is capped at `REQUEST_MAX_BYTES`**,
+  no longer at `REQUEST_UPLOAD_MAX_BYTES`: it names its files by upload reference, so it is small. Only
+  a multipart body (the file bytes themselves) may be as large as `REQUEST_UPLOAD_MAX_BYTES`.
+- **A multipart body sent to a REST route whose action takes no `Upload`** is still `415`, but is no
+  longer read before it is refused; neither is a body that is neither JSON nor multipart sent to one
+  that does.
+
+An oversized body is refused before the caller is resolved, so it is not audited.
+
+### A DATABASE_URL that names no driver is refused, whatever is installed
+
+**Likelihood of impact: low.** Bast has always refused a `DATABASE_URL` that names no driver, such as
+`postgresql://`, but it relied on SQLAlchemy choosing a synchronous default. With psycopg 3 installed,
+SQLAlchemy chose psycopg for a bare `postgresql://`, and Bast let it through. Bast now refuses a URL that
+names no driver itself, before SQLAlchemy chooses one. **If your URL names a driver
+(`postgresql+asyncpg://` and so on), there is nothing to do.** Otherwise, add the driver the error
+message names.
+
+### File uploads for actions: a `storage` extra, a 415 and two settings
+
+**Likelihood of impact: low.** Actions can now take files: a parameter typed `Upload`, sent by upload
+link reference or inside a multipart request. See
+[Uploads in actions](../features/storage.md#uploads-in-actions). Three things change for existing
+apps:
+
+- **A new `storage` extra.** Multipart uploads need `python-multipart` 0.0.31 or later, which comes
+  with `pip install "Bast[storage]"`. Earlier versions have published denial-of-service advisories
+  (unbounded part headers, large preambles), and the parser runs before the caller is checked, so if
+  your own lock file pins an older one, upgrade it. `Bast[s3]` now includes it, and so does `Bast[all]`. An app with the
+  `storage` feature on that serves an action taking an `Upload` refuses to start without it, with a
+  `ConfigurationError` naming `Bast[storage]`. **If none of your actions takes an `Upload`, there is
+  nothing to do.**
+- **A multipart body sent to a REST route whose action takes no `Upload` is now `415`**
+  (`unsupported_media_type`: `This action does not accept a body of this content type`). It was `422`
+  (`validation_error`: `The request body is not valid JSON`). A client that checks for `422` there
+  should check for `415`. Other bodies that are not JSON are still `422` on those routes. The caller
+  is still checked first, so a caller who is refused (credentials that are not valid: `401`) gets the
+  same answer as before.
+- **Two new settings**, both checked at start-up when `storage` is on:
+    - `REQUEST_UPLOAD_MAX_BYTES` (default `10485760`, 10 MB): the largest request body on a REST route
+      whose action takes an `Upload`, JSON or multipart, and the largest multipart GraphQL request.
+      Must be above zero.
+    - `UPLOAD_REFERENCE_LIFETIME` (default `86400`, 24 hours): seconds an upload reference stays valid,
+      from `60` to `604800`.
+
+    `UPLOAD_MAX_BYTES` keeps its meaning: the ceiling of `upload_link(max_bytes=...)`.
+
+`UploadLink` has a new field, `reference` (`None` unless the link was made by a caller in its
+organization, with a usable `APP_KEY`). Code that builds an `UploadLink` itself, or compares one
+field by field, sees it.
+
+### Cross-site requests without credentials are refused
+
+**Likelihood of impact: medium.** A cross-site guard is now on by default. It refuses a state-changing
+request (any method but `GET`, `HEAD` and `OPTIONS`) to `/api`, any path under `/api/`, `/graphql` or
+(with `storage`) any path under `/storage/` that a browser marks as sent from another origin, including
+a sibling subdomain of the same site, and that carries neither a bearer token (`Authorization: Bearer`)
+nor an API key (`X-API-Key`). HTTP authentication a browser adds by itself (`Authorization: Basic`,
+`Digest`, `Negotiate` or `NTLM`) does not exempt a request, and in an app with no caller steps (no `auth`
+feature, no caller step of your own) nothing does.
+Before, such a request reached the action: a plain HTML form on another origin that posts to a public
+action, or a `fetch` with `mode: "no-cors"`. It now gets a `403` with the message
+`Cross-site request refused`, and no action runs.
+
+Servers, CLIs, AI clients and callers that send a bearer token or an API key are unaffected, and so are
+pages on the app's own origin with `APP_URL` set to that origin (an older browser that sends no
+`Sec-Fetch-Site` relies on `APP_URL`). `/mcp`, `/health` and paths outside those above are not guarded.
+A page on an origin listed in `CORS_ALLOWED_ORIGINS` (as an exact origin or a pattern, not `*`) or on
+`APP_URL`'s origin is trusted.
+
+- **A sibling subdomain posts to your app:** an HTML form at `https://www.example.com` that posts to a
+  public action at `https://api.example.com` needs no CORS, so it worked before. The browser marks it
+  `same-site`, and it is now refused. List its origin: `CSRF_TRUSTED_ORIGINS=https://www.example.com`.
+- **A partner site's pages call your public actions without credentials:** list its origin in
+  `CSRF_TRUSTED_ORIGINS`, such as `CSRF_TRUSTED_ORIGINS=https://partner.example.com`.
+- **You use `CORS_ALLOWED_ORIGINS=*` with a browser front end:** a lone `*` trusts no origin. A front end
+  on another origin that calls a public action without a token (sign-in, registration, password reset)
+  now gets a `403`, and so does its browser upload to a signed storage link (a `PUT`). Fix it by listing
+  the front end's origin in `CORS_ALLOWED_ORIGINS` or in `CSRF_TRUSTED_ORIGINS`, such as
+  `CSRF_TRUSTED_ORIGINS=https://app.example.com`.
+- **To keep the old behaviour:** set `CSRF_PROTECTION=false`.
+
+See [Refuse cross-site requests (CSRF)](../how-to/csrf.md).
+
+### A schedule entry whose cron can never fire stops startup
+
+**Likelihood of impact: very low.** An entry in `config/schedule.py` whose cron names only days of the
+month that its months never have, such as `0 0 30 2 *` (February 30) or `0 0 31 4,6,9,11 *`, now stops
+the app with a `ConfigurationError` naming the entry. Before, the app started and the entry silently never
+queued anything (`panther scheduler` listed its next fire as `-`). A leap day (`0 0 29 2 *`) is still
+accepted, and so is a cron that restricts both the day of the month and the day of the week, since either
+one matching is enough. **If your app still starts after upgrading, there is nothing to do.**
+
+- If it now refuses to start, fix the entry's cron (for the last day of a month, use the 28th, or one
+  entry per month length), or remove the entry.
+
+### An action input with an unresolvable forward reference stops startup
+
+**Likelihood of impact: low.** `Bast(...)` now refuses to start, with a `ConfigurationError`, when an
+action the app runs has an input model (or a model, `TypedDict` or dataclass nested in it) with a string
+forward reference that cannot be resolved, such as `customer: "Ghost"` when no `Ghost` exists, or a local
+class defined after the model inside a function. The error names the action, the class that holds the
+reference and the missing name. Before, the app started and every call to that action failed with a `500`.
+A forward reference that resolves later in the same module still works, and an action the app does not
+run (its feature is off) is not checked. **If your app still starts after upgrading, there is nothing to do.**
+
+- If the app now refuses to start, define or import the named class at module level in the module that
+  holds the reference. A class defined inside a function after the model cannot be found from the model's annotation.
+
+### SQLite no longer hands out a deleted row's id again
+
+**Likelihood of impact: low.** On SQLite, Bast tables are now created with `AUTOINCREMENT`, so in a table
+created this way the id of a deleted row is not given to a later row. Before, SQLite reused the highest
+id once its row was deleted. A revoked or rotated API key's id could then go to a newly created key, and a
+job queued by the old key would run as the new one. PostgreSQL, MySQL 8 and later, MariaDB 10.2.4 and later, and SQL Server never
+reused ids. **If you use one of those, there is nothing to do.**
+
+A SQLite database that already exists keeps its old tables, and they keep reusing ids. `migration:create`
+does not see the difference, so it writes no migration for it.
+
+- **Development database:** delete the database file and run `panther migration:run` again. The tables
+  are created new, with `AUTOINCREMENT`. Empty the job queue too: the new file hands out ids from 1 again,
+  and a job queued against the old file (it names its user or API key by id) would run as whoever has
+  that id now. Bast has no command for this: with `QUEUE_DRIVER=redis`, delete the keys that start with
+  `bast:jobs:` on the server your `REDIS_URL` names, or flush your development Redis:
+
+    ```sh
+    redis-cli -u "$REDIS_URL" --scan --pattern 'bast:jobs:*' | xargs -r redis-cli -u "$REDIS_URL" del
+    ```
+
+    `-r` skips the `del` when nothing matches (GNU and macOS `xargs` both accept it). `QUEUE_DRIVER=memory`
+    loses its queue when the process stops. Restoring an older backup has the same effect on any database,
+    since the backup's id counters are older too: empty the queue then as well.
+- **A database you must keep:** rebuild its tables with a migration. `migration:create` writes nothing
+  here, so add the file yourself in `migrations/versions/`. Give it a new `revision`, and set
+  `down_revision` to the revision of your latest migration (it is in that file's name). Put this in
+  `upgrade()` and run `panther migration:run`:
+
+    ```python
+    import sqlalchemy as sa
+    from alembic import op
+
+
+    def upgrade() -> None:
+        if op.get_bind().dialect.name != "sqlite":
+            return
+        for table in sa.inspect(op.get_bind()).get_table_names():
+            if table == "alembic_version":
+                continue
+            with op.batch_alter_table(table, recreate="always", table_kwargs={"sqlite_autoincrement": True}):
+                pass
+    ```
+
+    This copies each table and keeps its rows, columns, indexes, foreign keys and unique constraints. The
+    primary key's constraint name (`pk_<table>`) is not kept; nothing in Bast uses it on SQLite. A table
+    without a single integer primary key (a composite or text key) is rebuilt as it was, without
+    `AUTOINCREMENT`, which SQLite allows only on an integer primary key. An id freed *before* the rebuild can
+    still be handed out once; an id freed after it is not. Back up the file first.
+
+    A later migration that rebuilds one of these tables on SQLite (Alembic does this to drop or alter a
+    column, or to change a constraint) keeps both `AUTOINCREMENT` and the table's id counter. That is done by
+    `bast.models.migrate`, which the generated `env.py` imports: keep that import if you edit `env.py`. If a
+    rebuild cannot carry them over, it prints a warning on stderr naming the table: when it cannot tell which
+    table it copies (two tables whose names share their first 37 characters), or when the table spells
+    `AUTOINCREMENT` in a form Bast does not recognise (a comment between `PRIMARY KEY` and `AUTOINCREMENT`, or
+    `PRIMARY KEY (id AUTOINCREMENT)`). To repair that table, rebuild it on its own with the recipe's line,
+    `op.batch_alter_table("<table>", recreate="always", table_kwargs={"sqlite_autoincrement": True})`. That
+    restores `AUTOINCREMENT` but not the counter: an id freed before then can be handed out once.
+
+See [Database notes](../features/database.md#database-notes).
+
+### Invitations record who sent them
+
+**Likelihood of impact: medium.** Invitations now record the user who sent them, in a new nullable column,
+`invitations.invited_by_id`. Removing a member now also cancels the unaccepted invitations they sent in
+that organization, to any address, as well as those to their own address.
+
+- Run `panther migration:create` and `panther migration:run` **before** you deploy the new code. Every
+  read of the `invitations` table selects the new column, so inviting, accepting and removing members fail
+  until it exists.
+- Invitations sent before the upgrade have no recorded sender, so removing the person who sent them does
+  not cancel them (only those to that person's own address). They expire within seven days. During that
+  time, when you remove an owner or admin you do not trust, check the `invitations` table for unaccepted
+  rows in the organization and delete the ones you did not expect.
+- An invitation sent with an API key records no sender either, and API keys stay when a member is
+  removed. Revoke the keys a removed manager could have used.
+
+See [Members](../features/organizations.md#members).
+
+### Personal MCP tokens are capped per user
+
+**Likelihood of impact: low.** With the `mcp` and `auth` features, a user can now hold at most
+`MCP_TOKEN_MAX_PER_USER` live (unexpired) personal MCP tokens, 25 by default, per organization (per user
+without `organizations`). A user who already holds that many cannot create another until they revoke one
+or one expires, and the attempt is refused with a `422` `validation_error`. Tokens that exist keep working.
+
+- To allow more, set `MCP_TOKEN_MAX_PER_USER` (1 to 1000; 0 and "unlimited" are refused at start-up).
+- Expired tokens do not count, so only users with 25 or more live tokens are affected.
+- Creating a token now deletes the caller's own expired tokens in that organization, so their names can be reused and
+  they no longer appear in the list.
+
+See [Personal MCP tokens](../features/mcp-tokens.md#the-cap-on-live-tokens).
+
+### Email verification adds a column and a table
+
+**Likelihood of impact: low.** Email verification is new and off by default. It adds a nullable column,
+`users.email_verified`, and a table, `email_verifications` (`user_id`, `email`, `purpose`, `generation`,
+`token_hash`, `expires_at`, `used_at`). Nothing about sign-in, registration or any policy changes until you
+set `EMAIL_VERIFICATION` to `optional` or `required`.
+
+- Run `panther migration:create` and `panther migration:run` **before** you deploy the new code.
+- A NULL `users.email_verified` counts as verified. Existing users, accounts registered while
+  `EMAIL_VERIFICATION` is `off`, and users made by seeds or scripts keep NULL and stay subject to nothing.
+  Only registering under `optional` or `required` stores `false`.
+- Setting `EMAIL_VERIFICATION` to anything but `off` needs the `mail` feature, or the app refuses to start.
+- `EMAIL_VERIFICATION_URL`, when set, must be an absolute `https` URL (plain `http` only to localhost).
+- The built-in policy is named `email.verified`. An app policy named `verified` is yours and unaffected.
+- Accepting an invitation stores an account it creates as verified; it no longer marks an existing
+  account verified.
+- Switching to `required` leaves access tokens already issued working for at most `ACCESS_TOKEN_TTL`
+  seconds. Refresh tokens are checked at once. API keys created by an unverified owner keep working.
+
+See [Email verification](../features/auth.md#email-verification).
+
+### Accepting an invitation for an existing account needs proof
+
+**Likelihood of impact: medium.** `AcceptInvitation` (`POST /api/auth/invitations/accept`, the GraphQL
+mutation and the MCP tool) used to ignore `password` when the invited address already had an account, so
+the token alone joined that account to the organization. The token proves only who reads the mailbox,
+and someone else may have registered the address first. Now the caller must prove control of the account.
+
+- **Clients that accept for an existing user with the token only now get `422`**
+  (`This invitation is for an existing account: sign in as that account, or send its password`, with
+  `details: {"password": "Sign in as the invited account, or send its password"}`). Nothing is written and
+  the invitation stays usable. Send the user's access token as a bearer (a personal MCP token on the MCP
+  door), or send `password` with the account's current password. A wrong password gives `422`
+  `Incorrect password`. API keys and agents are not proof. An AI client using the user's own personal MCP token
+  counts as the user. Being signed in as a different account is not proof. A client that proves control
+  by password should not send a stale or expired bearer token: it gets `401` `Invalid or expired access
+  token` before the password is checked. An account that is already a member needs proof too.
+- **New accounts work as before** (`password` and `name`), with two client-visible changes. The 12-character
+  minimum is now checked in the action: a short password gives `The password must be at least 12 characters`
+  with `details: {"password": "Must be at least 12 characters"}`, a dict instead of the list of errors
+  pydantic gave. The API schema now shows `password` with `minLength` 1 instead of 12, because the
+  action also takes the password of an existing account, which may be shorter. Update any client that
+  reads the old error shape or the schema's `minLength`.
+- **A squatted address:** a password reset alone does not give the account back. The real owner resets the
+  password (the reset mail goes to the address, and it signs out every session), then revokes the account's
+  [personal MCP tokens](../features/mcp-tokens.md#list-and-revoke) in each organization it belongs to,
+  reviews the [API keys](../how-to/api-keys-and-roles.md#revoke-or-rotate-an-api-key) of each
+  organization the account administers (keys belong to the organization and record no creator), leaves or
+  deletes organizations they did not create, and only then accepts the invitation. See
+  [Invitations](../features/organizations.md#invitations).
+- **An invitation works once.** If two accepts of the same invitation run at the same time, one succeeds and
+  the other gets `Invalid or expired invitation`.
+- An existing account's email verification is unchanged by accepting.
+- **Limited out of the box:** with the `rate_limits` feature on, `accept_invitation` is limited (20 a minute
+  per address; 10 an hour per invitation token), because the password proof makes it a guessing door. After ten wrong passwords for one invitation the next
+  attempt is refused for about 6 minutes, and sustained guessing is held to 10 an hour. See
+  [the built-in auth limits](../features/rate-limiting.md#the-built-in-auth-limits).
+
+See [Invitations](../features/organizations.md#invitations).
+
+### `field(hidden=True)` is no longer accepted as input
+
+**Likelihood of impact: low.** A hidden field is now read-only unless you declare it
+`read_only=False`. The generated create and update, and `Model.input_model()`, no longer take it: a
+client that sends one gets a `422` (`validation_error`) on REST, and GraphQL answers with an error
+because the argument does not exist; an MCP tool's input schema no longer lists it and a call that
+sends it fails validation. Your own code can still set it.
+
+- A model exposed for `create` that has a hidden field with no default, and that is not `| None`,
+  now refuses to start with a `ConfigurationError`: a read-only field needs a default, since
+  clients cannot send it. Give the field a default or `| None`.
+- If clients are meant to send the value but never read it back (a PIN, a webhook secret), write
+  `field(hidden=True, read_only=False)`. That is the explicit opt-in for a write-only field. It makes
+  the field writable on both create and update, so use it only when every caller allowed to update
+  may also replace the secret.
+- `Model.input_model()`, as used in a custom action, no longer includes hidden fields. A custom action
+  that builds a record from it must set the hidden value in code, or the insert fails if the column
+  has no default.
+- `field(hidden=True, read_only=True)` keeps working and needs no change; the `read_only=True` is now
+  redundant.
 
 ### `DATABASE_URL` needs `@`, `#` and `?` percent-encoded on server databases
 
-**Likelihood of impact: low.** On PostgreSQL, MySQL, MariaDB and SQL Server, start-up refuses a
+**Likelihood of impact: low.** On PostgreSQL, MySQL, MariaDB and SQL Server, start-up now refuses a
 `DATABASE_URL` in which Bast cannot tell where the password ends. Earlier, such a URL could connect to
 the wrong host, or show part of the password in a connection error. SQLite URLs are not affected.
 
-- A raw `@` in a query value must be written as `%40`: write
+- A raw `@` in a query value must now be written as `%40`: write
   `postgresql+asyncpg://u:p@h/db?application_name=a%40b`, not `...application_name=a@b`.
 - A user name or password that contains `#`, `?` or `@`, or a user name that contains `/`, is refused
   unless percent-encoded: `u:a#b@h/db` becomes `u:a%23b@h/db`, and an Azure-style `user@server` becomes
@@ -138,11 +592,11 @@ What 2.0 needs:
 | A Tornado server | An ASGI app, served by Granian with `panther run` |
 | Controllers and routes | Actions, served for you as REST endpoints and GraphQL fields; see [Concepts](../concepts.md#define-once) |
 | Checks written inside controllers | Policies and scopes, applied the same way through every door |
-| Route middleware (`panther create:middleware`) | [Middleware](../features/middleware.md) for what runs around requests (headers, logging); CORS is built in ([settings](../how-to/cors.md)); who may call an action is a policy. There is no `create:middleware` command |
+| Route middleware (`panther create:middleware`) | [Middleware](../features/middleware.md) for what runs around requests (headers, logging); CORS is built in ([settings](../how-to/cors.md)); rate limits are the `rate_limits` feature ([Rate limiting](../features/rate-limiting.md)); who may call an action is a policy. There is no `create:middleware` command |
 | Orator models and migrations | `bast.Model` and the `database` feature, with `panther migration:create` and `panther migration:run`; see [Database](../features/database.md) |
 | The validator module | Typed action inputs and model fields, validated before your action runs |
-| Sessions | The `auth` feature: login with access and rotating refresh tokens, and API keys; see [Auth](../features/auth.md) |
-| Jinja2 views and static files | None: Bast 2 serves APIs. Put a frontend or a template server in front of it |
+| Sessions | The `auth` feature: login with access and rotating refresh tokens, and API keys; see [Auth](../features/auth.md). With `views` on, people sign in to your pages with a [cookie](../features/sign-in.md) |
+| Jinja2 views and static files | The `views` feature: pages that run your actions and render Jinja2 templates, with static files; see [Pages and templates](../features/views.md). Or put a frontend of your own in front of the API |
 
 Bast 2 also adds what 1.x did not have: tenancy, audit, background jobs, mail and file storage, each
 switched on in `config/app.py` (see [opt-in features](../concepts.md#features-are-opt-in)).
@@ -157,9 +611,49 @@ switched on in `config/app.py` (see [opt-in features](../concepts.md#features-ar
    Moving existing data is yours to plan; Bast 2 does not read Orator's migration history.
 4. Port each controller as an action, and write the policy that guards it.
 5. Move permission checks from middleware into policies; port the rest to [middleware](../features/middleware.md), or to your proxy ([Reverse proxy and HTTPS](../deployment/reverse-proxy.md)).
-6. Replace views and static files with a frontend served elsewhere.
+6. Port views and static files to the `views` feature ([Pages and templates](../features/views.md)), or
+   replace them with a frontend served elsewhere.
 7. Test over HTTP ([Testing](../testing/index.md)) and deploy following the
    [production checklist](../deployment/checklist.md).
+
+## Upgrading between 2.0 development releases: personal MCP tokens
+
+**Likelihood of impact: low for most apps, but not for an app with `audit` on.** Only an app with `auth` and
+`mcp` both on, or with `audit` on, has anything to do, and only if it already has a database created by an earlier 2.0 development release (a new project gets
+everything from its first migration). This is a change between development snapshots of `main` before
+2.0.0a1, not between published versions. Two schema changes arrive:
+
+- **A new table, `bast_mcp_tokens`**, for [personal MCP tokens](../features/mcp-tokens.md). It exists
+  only with both `auth` and `mcp` in `features`; with either off, nothing is created.
+- **A new nullable column, `bast_audit_entries.credential`**, with `audit` on. It holds the name of the
+  personal token a tool call came through; it is empty for existing rows and for every other call.
+
+Neither needs code changes. With `audit` on, **until the `credential` column is migrated, every mutating
+request returns a 500** (requests refused for invalid input still get 422), because the new code writes the column on every audit entry, and a refused call is
+audited too. That includes sign-in and token refresh, so nobody can sign in. An audited call's own data change is
+committed before the audit write fails, so the 500 does not mean the change was rolled back. Generate and apply a
+migration as for any model change, with the new Bast installed and your `features` as they will run:
+
+```sh
+panther migration:create -m "personal mcp tokens"
+panther migration:run
+```
+
+Read the generated file before you commit it (it should hold only these two changes), and apply it on each
+deploy before the new version starts serving, as the [deploying guide](../deploying.md#migrations) describes.
+
+Three other things to know about personal tokens:
+
+- **Every new token expires.** A token created without `expires_in_days` (or with `null`) now lasts
+  `MCP_TOKEN_DEFAULT_TTL_DAYS` days, 90 by default (set it between 1 and 3650). Tokens created earlier with no
+  expiry keep working and the list shows them with `expires_at: null`; revoke and re-create them to give them one.
+
+- **Turning `organizations` off later unbinds tokens.** Without `organizations`, a token's stored organization is
+  ignored and the token acts with its user's app-wide roles. If you ever switch the feature off, revoke the
+  existing tokens first, or accept that they now act with those app-wide roles.
+- **Turning `organizations` on later keeps tokens working.** `panther organizations:backfill` moves each existing
+  personal token into the new organization and dates each new membership to its user's `created_at`, so the
+  tokens do not count as belonging to a former member. Existing tokens keep working after the backfill.
 
 ## Related
 

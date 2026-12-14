@@ -12,6 +12,13 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ## [Unreleased]
 
+### Security
+
+- A GraphQL document with a syntax error is parsed once, not twice, on `POST /graphql` and on a WebSocket
+  `subscribe`: Strawberry answered the error by parsing the document again and scanning it from its start to
+  place the error, so a 64 KiB document with its error at the end held the event loop about twice as long. The
+  error is unchanged: same message, same locations.
+
 ## [2.0.0a1] - 2026-12-13
 
 The first pre-release of Bast 2 on PyPI. Bast 2 is a rewrite: it shares the name, the `panther` command

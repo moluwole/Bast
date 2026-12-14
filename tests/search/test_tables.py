@@ -238,29 +238,39 @@ async def test_two_writers_of_one_state_key_both_succeed(engine: AsyncEngine) ->
         assert await sql.read_state(conn, "fingerprint:Race") == {"fingerprint:Race": "three"}
 
 
-async def test_two_writers_of_an_absent_state_key_never_deadlock(
-    engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Minor 13, the both-absent race: two writers each look for the key, find none, and then both insert it. On
-    MySQL and MariaDB (REPEATABLE READ) an UPDATE that finds no row takes a gap lock, so two such inserts deadlock
-    (1213); both writers must succeed on every database, the last to commit winning."""
+async def test_two_writers_of_an_absent_state_key_never_deadlock(engine: AsyncEngine) -> None:
+    """Minor 13, the both-absent race: two writers set one key no row holds yet, each holding its transaction open
+    after its first statement until the other has run its own (or 2 s have passed: a writer the database makes
+    wait never gets there). Whatever statements `write_state` uses, they overlap. On MySQL and MariaDB
+    (REPEATABLE READ) an UPDATE that finds no row takes a gap lock, so an update then an insert by each writer
+    deadlocks (1213); the upsert they use instead makes the second writer wait for the first's row. Both writers
+    must succeed on every database, the last to commit winning."""
     import asyncio
 
-    looked = asyncio.Barrier(2)
-    update_state = sql._update_state  # pyright: ignore[reportPrivateUsage]
+    first_ran = asyncio.Barrier(2)
 
-    async def both_look_first(session: Any, key: str, value: str) -> bool:
-        found = await update_state(session, key, value)
-        try:  # both writers have looked before either inserts (SQLite: the second waits on the write lock instead)
-            await asyncio.wait_for(looked.wait(), timeout=2)
-        except TimeoutError:
-            pass
-        return found
+    class OverlappingWriter:
+        """`conn`, waiting for the other writer after its first statement."""
 
-    monkeypatch.setattr(sql, "_update_state", both_look_first)
+        def __init__(self, conn: Any) -> None:
+            self._conn = conn
+            self._statements = 0
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._conn, name)
+
+        async def execute(self, *args: Any, **kwargs: Any) -> Any:
+            result = await self._conn.execute(*args, **kwargs)
+            self._statements += 1
+            if self._statements == 1:
+                try:
+                    await asyncio.wait_for(first_ran.wait(), timeout=2)
+                except TimeoutError:
+                    pass
+            return result
 
     async def write(conn: Any, value: str) -> None:
-        await sql.write_state(conn, {"fingerprint:Absent": value})
+        await sql.write_state(OverlappingWriter(conn), {"fingerprint:Absent": value})  # pyright: ignore[reportArgumentType]
         await conn.commit()
 
     async with engine.connect() as first, engine.connect() as second:

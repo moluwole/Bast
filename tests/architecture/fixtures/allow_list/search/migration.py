@@ -1,4 +1,4 @@
-"""Planted: read as `bast.search.migration`, which may import SQLAlchemy, Alembic and the database layer."""
+"""Planted: read as `bast.search.migration`, which may import Alembic, but not SQLAlchemy nor the database layer."""
 
 
 def engine() -> object:

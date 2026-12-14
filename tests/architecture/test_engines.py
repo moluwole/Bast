@@ -37,6 +37,10 @@ SQLALCHEMY = (
     "organizations.backfill",
     "organizations.request",
     "realtime.runtime",  # the existence check behind a lost subscription (never sent to anyone)
+    "search.database",
+    "search.indexing",
+    "search.sql",
+    "search.tables",
     "testing.database",
     "testing.pytest",
     "views.sessions",
@@ -94,7 +98,7 @@ STARLETTE = (
     "views.static",
 )
 
-ALEMBIC = ("cli", "models.migrate", "organizations.backfill")
+ALEMBIC = ("cli", "models.migrate", "organizations.backfill", "search.migration")
 GRANIAN = ("cli",)
 
 RULES = {

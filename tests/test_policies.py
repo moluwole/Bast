@@ -234,3 +234,33 @@ async def test_scope_applies_to_find_and_paginate(database: Database) -> None:
         assert await Order.find(bobs.id) is None
         page = await Order.query().paginate(first=10)
         assert [o.customer_id for o in page.items] == [ada]
+
+
+async def test_default_policy_denies_until_the_app_registers_its_own() -> None:
+    from bast.policies import register_default
+
+    def nobody(actor: Actor, record: object | None) -> bool:
+        return False
+
+    register_default("test.defaulted", nobody)
+    ensure_registered(["test.defaulted"])  # a default counts as registered: startup does not refuse it
+    with pytest.raises(PolicyDenied):
+        await check("test.defaulted", MANAGER)
+    with policies._registry_snapshot():  # pyright: ignore[reportPrivateUsage]
+
+        @policy("test.defaulted")
+        def managers(actor: Actor, record: object | None) -> bool:
+            return actor.has_role("manager")
+
+        await check("test.defaulted", MANAGER)
+        with pytest.raises(ConfigurationError, match="already registered"):
+
+            @policy("test.defaulted")
+            def again(actor: Actor, record: object | None) -> bool:
+                return True
+
+    with pytest.raises(PolicyDenied):  # the app's policy went with its snapshot; the default is back
+        await check("test.defaulted", MANAGER)
+    register_default("test.defaulted", nobody)  # the same default again is fine
+    with pytest.raises(ConfigurationError, match="already registered"):
+        register_default("test.defaulted", managers)

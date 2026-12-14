@@ -81,6 +81,11 @@ def scope[M: "Model"](
     return decorator
 
 
+def has_scopes(model: type) -> bool:
+    """True if a policy scope is registered for `model`."""
+    return bool(_scopes.get(model))
+
+
 async def check(name: str, actor: Actor, record: Any | None = None) -> None:
     """Raise PolicyDenied unless policy `name` allows `actor` (for `record`, when given)."""
     fn = _policies.get(name)

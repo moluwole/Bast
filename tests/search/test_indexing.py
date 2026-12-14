@@ -16,6 +16,7 @@ from bast.database.dialect import dialect_name
 from bast.hooks import get_hooks
 from bast.organizations import Organization
 from bast.search._runtime import SearchRuntime
+from bast.search.drivers import Entry, EntryKey
 from bast.search.indexing import TEXT_ALL_DIALECTS
 from bast.search.tables import entries
 
@@ -196,10 +197,14 @@ async def test_memory_backend_notes_changes_for_after_commit(searchshop: Bast) -
         await contract.save()
         await contract.delete()
         changes = list(ctx.search_changes)
-    assert [(op, model, record_id) for op, model, record_id, _ in changes] == [
-        ("write", "Contract", contract.id), ("delete", "Contract", contract.id),
-    ]  # fmt: skip
-    values = changes[0][3]
-    assert values is not None
-    assert (values["text_1"], values["text_2"], values["organization_id"]) == ("Lease renewal", "body", org)
+    assert changes == [
+        Entry(
+            model="Contract",
+            record_id=contract.id,
+            organization_id=org,
+            texts=("Lease renewal", "body", None, None),
+            values={"status": "open", "customer_id": customer.id},
+        ),
+        EntryKey("Contract", contract.id),
+    ]
     assert await rows(searchshop) == []  # nothing written to the database's table

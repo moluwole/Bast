@@ -1,8 +1,11 @@
-"""The `search` feature: full-text search over the models that declare what to search, on the app's own database.
+"""The `search` feature: full-text search over the models that declare what to search.
 
 Off, `bast.search` is never imported. Installing reads the backend (`SEARCH_BACKEND`, else `config/search.py`,
 else `database`) and the language from `config/search.py`, installs the runtime, and adds the listeners that
-index searchable records as they are written (`bast.search.indexing`). With the `database` backend, startup checks the database can search (SQL Server needs its Full-Text Search component)."""
+index searchable records as they are written (`bast.search.indexing`). An unknown backend is refused, naming the
+installed ones (`bast.search.drivers`); on an external backend, so is a model with both facets and a policy scope.
+With the `database` backend, startup checks the database can search (SQL Server needs its Full-Text Search
+component)."""
 
 from typing import TYPE_CHECKING, Final, override
 
@@ -18,7 +21,6 @@ class SearchModule(Module):
     @override
     def install(self, app: "Bast", hooks: Hooks) -> None:
         from bast.config import load_search_config
-        from bast.search.config import BACKENDS
         from bast.search._runtime import SearchRuntime
 
         settings = app.settings
@@ -26,21 +28,42 @@ class SearchModule(Module):
         config = load_search_config(package) if package is not None else None
         where = f"{(package or 'config').replace('.', '/')}/search.py"
         # The environment wins over the file, as for the other features' settings.
-        if "search_backend" in settings.model_fields_set or config is None or config.backend is None:
-            backend = settings.search_backend
-        else:
-            backend = config.backend
-            if backend not in BACKENDS:
-                raise ConfigurationError(f"{where}: backend {backend!r} is not one of {', '.join(BACKENDS)}")
+        from_file = None if "search_backend" in settings.model_fields_set or config is None else config.backend
+        backend = settings.search_backend if from_file is None else from_file
+        runtime = SearchRuntime(backend=backend, language=config.language if config is not None else "english")
+        try:
+            driver = runtime.driver  # an unknown backend is refused now, naming the installed ones
+        except ConfigurationError as error:
+            raise ConfigurationError(f"{where}: {error}" if from_file is not None else str(error)) from None
+        if driver.kind == "external":
+            _refuse_scoped_facets(app, backend)
         from bast.search.indexing import install_listeners
 
         install_listeners()  # process-wide; each listener does nothing while no search runtime is installed
-        hooks.search = SearchRuntime(backend=backend, language=config.language if config is not None else "english")
-        if backend == "database":
+        hooks.search = runtime
+        if driver.kind == "in_database":
             from bast.search.sql import startup_checks
 
             # Checked when the app starts serving (install is synchronous), on the app's own database.
             hooks.lifespans = (*hooks.lifespans, startup_checks(lambda: app.database.engine))
+
+
+def _refuse_scoped_facets(app: "Bast", backend: str) -> None:
+    """An external backend counts facets in its own index, which holds records the caller may not see: a model
+    with both facets and a registered policy scope is refused (design 0005, section 11)."""
+    from bast.models import registry
+    from bast.policies import has_scopes
+
+    for model in registry.models.values():
+        spec = model.__bast__.search
+        if spec is None or not spec.facets or not model.__bast__.enabled(app.features):
+            continue
+        if has_scopes(model):
+            raise ConfigurationError(
+                f"{model.__name__} declares facets in Meta.search and has a policy scope: the {backend!r} search "
+                "backend counts facets in its own index, which would reveal records the scope hides. Remove the "
+                "facets, or use the database backend"
+            )
 
 
 MODULE: Final = SearchModule(name="search", requires=("database",), imports=("bast.search",))

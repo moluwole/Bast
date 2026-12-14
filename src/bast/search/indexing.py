@@ -8,8 +8,13 @@ A listener on `BastSession`'s `after_flush` finds the searchable records the flu
 - deleted: its entries are deleted.
 
 With the `database` backend this runs as Core statements on the flush's own connection (`session.connection()`),
-so the entry commits with the change and a rollback takes it away with it. With the `memory` backend the changes
-are noted in `Context.search_changes`, applied once the context commits.
+so the entry commits with the change and a rollback takes it away with it. With an external backend (`memory`) the
+changes are noted in `Context.search_changes` (an `Entry` to write, an `EntryKey` to remove), and a change to a
+filter or facet field counts too, since the entry carries their values. They are handed to the driver once the
+context commits (`apply_committed`: at the context's end, and at each chunk a job's `chunks` loop commits), each
+exactly once. A rollback forgets the changes noted since its transaction began, a savepoint's included: each
+transaction notes how many changes there were when it began (`after_transaction_create`), and its rollback cuts the
+list back to that (`after_soft_rollback`).
 
 An ORM bulk `insert`/`update`/`delete` statement on a searchable model is not indexed (which records it touched is
 unknown): each logs a warning naming `panther search:reindex`. Raw SQL is not seen at all.
@@ -18,10 +23,12 @@ The listeners are added once per process, the first time an app with the `search
 nothing while no search runtime is installed."""
 
 import logging
+import weakref
+from itertools import groupby
 from typing import TYPE_CHECKING, Final, cast
 
 from sqlalchemy import column, delete, event, insert, table
-from sqlalchemy.orm import ORMExecuteState, Session, UOWTransaction, attributes
+from sqlalchemy.orm import ORMExecuteState, Session, SessionTransaction, UOWTransaction, attributes
 
 from bast._context import Context
 from bast._dialects import MYSQL_FAMILY
@@ -29,6 +36,7 @@ from bast._lazy import is_model_class
 from bast.database.dialect import dialect_name
 from bast.hooks import get_hooks
 from bast.search.declaration import SearchSpec
+from bast.search.drivers import Entry, EntryKey
 from bast.search.sql import TABLE, TEXT_COLUMNS
 from bast.search.tables import entries
 
@@ -48,6 +56,8 @@ _with_text_all: Final = table(
 """`search_entries` as MySQL, MariaDB and SQL Server have it (without the generated `id`): with `text_all`."""
 
 _installed = False
+_marks: "weakref.WeakKeyDictionary[SessionTransaction, int]" = weakref.WeakKeyDictionary()
+"""How many search changes the owning context had noted when each open transaction began."""
 
 
 def install_listeners() -> None:
@@ -59,6 +69,8 @@ def install_listeners() -> None:
 
     event.listen(BastSession, "after_flush", _after_flush)
     event.listen(BastSession, "do_orm_execute", _do_orm_execute)
+    event.listen(BastSession, "after_transaction_create", _after_transaction_create)
+    event.listen(BastSession, "after_soft_rollback", _after_soft_rollback)
     _installed = True
 
 
@@ -104,9 +116,72 @@ def entry_values(record: "Model", spec: SearchSpec, dialect: str) -> dict[str, o
     return values
 
 
-def _text_changed(obj: object, spec: SearchSpec) -> bool:
+def _entry(record: "Model", spec: SearchSpec) -> Entry | None:
+    """The `Entry` an external driver indexes for `record`'s own fields, with its filter and facet values; None
+    when every field `spec` searches is empty."""
+    values = entry_values(record, spec, "external")
+    if values is None:
+        return None
+    info = type(record).__bast__
+    return Entry(
+        model=info.name,
+        record_id=record.id,
+        organization_id=cast("int | None", values["organization_id"]),
+        texts=tuple(cast("str | None", values[name]) for name in TEXT_COLUMNS),
+        values={column: getattr(record, column) for column in (*spec.filters, *spec.facets)},
+    )
+
+
+def _changed(obj: object, spec: SearchSpec, external: bool) -> bool:
+    """A field the entry holds changed: a searched one, or (external backends) a filter or facet."""
     state = attributes.instance_state(obj)
-    return any(state.attrs[name].history.has_changes() for name, _ in spec.text)
+    names = [name for name, _ in spec.text]
+    if external:
+        names += [*spec.filters, *spec.facets]
+    return any(state.attrs[name].history.has_changes() for name in names)
+
+
+def _external(session: Session) -> Context | None:
+    """The context owning `session`, when the installed backend is an external one."""
+    ctx = _owning(session)
+    if ctx is None:
+        return None
+    runtime = get_hooks().search
+    return ctx if runtime is not None and runtime.driver.kind == "external" else None
+
+
+def _after_transaction_create(session: Session, transaction: SessionTransaction) -> None:
+    ctx = _external(session)
+    if ctx is not None:
+        _marks[transaction] = len(ctx.search_changes)
+
+
+def _after_soft_rollback(session: Session, previous_transaction: SessionTransaction) -> None:
+    ctx = _external(session)
+    mark = _marks.pop(previous_transaction, None)
+    if ctx is not None and mark is not None:
+        del ctx.search_changes[mark:]
+
+
+async def apply_committed(ctx: Context) -> None:
+    """Hand the changes `ctx` committed to the external driver, in order, and forget them: called once each commit
+    of `ctx` has happened. A driver that fails is logged; the commit stands."""
+    changes, ctx.search_changes = ctx.search_changes, []
+    runtime = get_hooks().search
+    if runtime is None or not changes:
+        return
+    driver = runtime.driver
+    if driver.kind != "external":
+        return
+    try:
+        for writing, run in groupby(changes, key=lambda change: isinstance(change, Entry)):  # in the order noted
+            batch = list(run)
+            if writing:
+                await driver.index([change for change in batch if isinstance(change, Entry)])
+            else:
+                await driver.remove([change for change in batch if isinstance(change, EntryKey)])
+    except Exception:
+        _logger.exception("Applying committed changes to the %r search backend failed; the commit stands", runtime.backend)
 
 
 def _after_flush(session: Session, flush_context: UOWTransaction) -> None:
@@ -115,23 +190,23 @@ def _after_flush(session: Session, flush_context: UOWTransaction) -> None:
         return
     runtime = get_hooks().search
     assert runtime is not None
+    external = runtime.driver.kind == "external"
     written: list[tuple[Model, SearchSpec]] = []
     for obj in session.new:
         if (found := _searched(obj)) is not None:
             written.append(found)
     for obj in session.dirty:
-        if (found := _searched(obj)) is not None and _text_changed(obj, found[1]):
+        if (found := _searched(obj)) is not None and _changed(obj, found[1], external):
             written.append(found)
     removed = [found[0] for found in map(_searched, session.deleted) if found is not None]
     if not (written or removed):
         return
-    if runtime.backend == "memory":
+    if external:
         for record, spec in written:
-            values = entry_values(record, spec, "memory")
-            op = "delete" if values is None else "write"
-            ctx.search_changes.append((op, type(record).__bast__.name, record.id, values))
+            entry = _entry(record, spec)
+            ctx.search_changes.append(EntryKey(type(record).__bast__.name, record.id) if entry is None else entry)
         for record in removed:
-            ctx.search_changes.append(("delete", type(record).__bast__.name, record.id, None))
+            ctx.search_changes.append(EntryKey(type(record).__bast__.name, record.id))
         return
     dialect = dialect_name(session)
     connection = session.connection()

@@ -40,6 +40,7 @@ from bast.settings import get_settings
 if TYPE_CHECKING:
     from bast.models.base import Model
     from bast.models.query import Query
+    from bast.search.drivers import Candidate, ExternalDriver
 
 MAX_FACET_VALUES: Final = 50
 """The most values counted per facet field, the most frequent first."""
@@ -59,7 +60,7 @@ class RankedEntry:
 
 class DatabaseDriver:
     """Search on the app's own database (the `database` backend): matching and ranking run inside the
-    database, joined to the model's scoped query."""
+    database, joined to the model's scoped query. An in-database driver (`bast.search.drivers.InDatabaseDriver`)."""
 
     kind: ClassVar[Literal["in_database"]] = "in_database"
 
@@ -233,15 +234,6 @@ def _page_size(first: int | None) -> int:
     return min(size, settings.max_page_size)
 
 
-def _driver() -> DatabaseDriver:
-    runtime = get_hooks().search
-    if runtime is None:
-        raise ConfigurationError("the search feature is off: add 'search' to features in config/app.py")
-    if runtime.backend != "database":
-        raise ConfigurationError(f"the {runtime.backend!r} search backend cannot run searches yet")
-    return DatabaseDriver(runtime.language)
-
-
 async def search_model[M: "Model"](
     model: type[M],
     q: str,
@@ -251,7 +243,8 @@ async def search_model[M: "Model"](
     facets: "bool | Sequence[str]",
     filters: Mapping[str, Any],
 ) -> SearchPage[M]:
-    """`Model.search`: see there."""
+    """`Model.search`: see there. Runs on the installed backend's driver: in the database, joined to the scoped
+    query, or on an external index whose candidates are re-loaded through it (`bast.search.reload`)."""
     spec = model.__bast__.search
     if spec is None:
         raise ConfigurationError(f"{model.__name__} is not searchable: declare what it searches in Meta.search")
@@ -264,8 +257,13 @@ async def search_model[M: "Model"](
     key = cursor_key(model.__bast__.name, terms, by_column, sorted(facet_columns))
     offset = decode_cursor(after, key) if after is not None else 0
     size = min(size, MAX_DEPTH - offset)
-    driver = _driver()
+    runtime = get_hooks().search
+    if runtime is None:
+        raise ConfigurationError("the search feature is off: add 'search' to features in config/app.py")
+    driver = runtime.driver
     ctx = current_context()
+    if driver.kind == "external":
+        return await _search_external(driver, model, query, ctx, terms, by_key, facet_columns, offset, size, key)
     ranked = await driver.search(query, ctx, terms, offset=offset, limit=size + 1)
     more = len(ranked) > size and offset + size < MAX_DEPTH
     ranked = ranked[:size]
@@ -280,6 +278,37 @@ async def search_model[M: "Model"](
         hits.append(SearchHit(record, entry.score, snippet, matches, entry.source, entry.passage))
     counts = await driver.facets(query, ctx, terms, facet_columns) if facet_columns else {}
     return SearchPage(hits=hits, facets=counts, next_cursor=encode_cursor(offset + size, key) if more else None)
+
+
+async def _search_external[M: "Model"](
+    driver: "ExternalDriver",
+    model: type[M],
+    query: "Query[M]",
+    ctx: Context,
+    terms: Terms,
+    by_key: Mapping[str, tuple[str, Any]],
+    facet_columns: Mapping[str, str],
+    offset: int,
+    size: int,
+    key: str,
+) -> SearchPage[M]:
+    """A search on an external driver: the organization and the filters run in the driver, and every candidate is
+    re-loaded through `query`, so the caller's policy scopes decide what becomes a hit. The driver counts the
+    facets (only for a model with no policy scope: startup refuses the other)."""
+    from bast.search.reload import reload_scoped
+
+    info = model.__bast__
+    name = info.name
+    organization = ctx.organization_id if info.tenant else None
+    values = {column: query.filter_value(column, value) for column, value in by_key.values()}
+
+    async def fetch(limit: int, at: int) -> "list[Candidate]":
+        return await driver.query(name, terms, organization, values, limit, at)
+
+    hits, next_offset = await reload_scoped(query, fetch, terms, offset=offset, size=size)
+    counts = await driver.facets(name, terms, organization, values, facet_columns) if facet_columns else {}
+    cursor = encode_cursor(next_offset, key) if next_offset is not None else None
+    return SearchPage(hits=hits, facets=counts, next_cursor=cursor)
 
 
 __all__ = ["DatabaseDriver", "RankedEntry", "search_model"]

@@ -58,7 +58,7 @@ from dataclasses import replace
 from itertools import islice
 from typing import Final
 
-from bast._context import Context, current_context, invalidate_committed, job_context, outside_context
+from bast._context import Context, apply_search_changes, current_context, invalidate_committed, job_context, outside_context
 from bast.errors import ConfigurationError, MissingContextError
 from bast.events import dispatch
 from bast.hooks import get_hooks
@@ -240,6 +240,7 @@ class _Loop[T]:
             await provider.commit(ctx)
         # Counted as soon as it is committed: a time limit while its events are dispatched still counts it.
         ctx.chunks_committed = (ctx.chunks_committed or 0) + 1
+        await apply_search_changes(ctx)  # never raises: the chunk is committed whatever the search backend does
         # Never raises: the chunk is committed whatever the cache does. A time limit or a shutdown arriving
         # meanwhile is held until the chunk's events and checkpoint are out, then raised (see the end).
         interrupted = await invalidate_committed(ctx)

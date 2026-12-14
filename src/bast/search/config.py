@@ -3,9 +3,6 @@
 from dataclasses import dataclass
 from typing import Final
 
-BACKENDS: Final = ("database", "memory")
-"""The backends the `SEARCH_BACKEND` setting and `config/search.py` accept (`opensearch` arrives later)."""
-
 LANGUAGES: Final = (
     "english", "simple", "danish", "dutch", "finnish", "french", "german", "hungarian", "italian", "norwegian",
     "portuguese", "romanian", "russian", "spanish", "swedish", "turkish",

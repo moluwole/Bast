@@ -271,6 +271,11 @@ class Query[M: "Model"]:
             return column < coerced
         return column <= coerced
 
+    def filter_value(self, name: str, value: Any) -> Any:
+        """For framework use (search): `value` as column `name` holds it, read as `where(name=value)` reads it
+        (text forms accepted); `InvalidInput` when it is not one."""
+        return self._coerce(name, value, _InvalidFilter(name))
+
     def _coerce(self, name: str, value: Any, invalid: Callable[[], InvalidInput]) -> Any:
         """`value` as the field's Python type (text forms accepted), or `invalid`."""
         column = self._model.__table__.c[name]

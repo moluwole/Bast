@@ -279,6 +279,30 @@ async def id_bounds(session: "AsyncSession", model: "type[Model]") -> tuple[int,
     return None if first is None else (int(first), int(last))
 
 
+def _ids_in(model: "type[Model]", organization_id: int | None, after: int | None, through: int) -> list[ColumnElement[bool]]:
+    table_ = model.__table__
+    conditions = [table_.c.id <= through] if after is None else [table_.c.id > after, table_.c.id <= through]
+    if organization_id is not None:
+        conditions.append(table_.c.organization_id == organization_id)
+    return conditions
+
+
+async def next_ids(
+    session: "AsyncSession", model: "type[Model]", organization_id: int | None, after: int, through: int, limit: int
+) -> list[int]:
+    """At most `limit` record ids of `model` past `after` and at most `through`, in id order (a keyset read: ids
+    only, in `organization_id` alone when one is given, else in every organization)."""
+    table_ = model.__table__
+    statement = select(table_.c.id).where(*_ids_in(model, organization_id, after, through)).order_by(table_.c.id)
+    return [int(record_id) for record_id in (await session.execute(statement.limit(limit))).scalars()]
+
+
+async def count_ids(session: "AsyncSession", model: "type[Model]", organization_id: int | None, through: int) -> int:
+    """How many record ids of `model` are at most `through` (in `organization_id` alone when one is given)."""
+    statement = select(func.count()).select_from(model.__table__).where(*_ids_in(model, organization_id, None, through))
+    return int((await session.execute(statement)).scalar_one())
+
+
 async def record_organizations(session: "AsyncSession", model: "type[Model]", ids: Sequence[int]) -> dict[int, int]:
     """The organization of each of `ids` that is a record of the tenant `model` (ids and organization ids only, in
     every organization: which organizations' scoped queries to read the records through)."""

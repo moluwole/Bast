@@ -288,6 +288,50 @@ async def test_a_retried_reindex_job_skips_nothing_when_records_go_between_attem
     assert "fingerprint:Contract" in await stored_state(jobshop)
 
 
+async def test_a_one_organization_reindex_costs_its_own_records_not_the_id_span(
+    jobshop: Bast, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """N2: another organization's 2,000 contracts, and one at an id far past the rest, cost a one-organization
+    reindex nothing: it reads its own records a keyset chunk at a time, so its statements grow with them alone."""
+    from datetime import UTC, datetime
+
+    from sqlalchemy import event
+
+    import bast.search.reindex as reindexing
+
+    acme, globex = await make_org("acme"), await make_org("globex")
+    ours = [await make_contract(acme, f"Late fee {n}") for n in range(5)]
+    theirs = await make_contract(globex, "Late fee theirs")
+    table = shop().Contract.__table__
+    async with context(actor=SYSTEM, org=globex):
+        customer = (await shop().Customer.query().get())[0].id
+    now = datetime.now(UTC)
+    row = {"status": "open", "customer_id": customer, "organization_id": globex, "created_at": now, "updated_at": now}
+    async with jobshop.database.engine.begin() as conn:
+        await conn.execute(insert(table), [{**row, "title": f"Other {n}"} for n in range(2_000)])
+        await conn.execute(insert(table).values(id=200_000 + theirs, title="Far away", **row))
+    await wipe_entries(jobshop)
+
+    statements: list[str] = []
+
+    def count(conn: Any, cursor: Any, statement: str, *args: Any) -> None:
+        statements.append(statement)
+
+    monkeypatch.setattr(reindexing, "CHUNK", 2)
+    job_id = await queue_reindex("Contract", acme)
+    event.listen(jobshop.database.engine.sync_engine, "before_cursor_execute", count)
+    try:
+        assert await run_pending(queues=("search",)) == 1
+    finally:
+        event.remove(jobshop.database.engine.sync_engine, "before_cursor_execute", count)
+
+    status = await jobs_runtime().driver.get_status(job_id)
+    assert status is not None
+    assert (status.state, status.done, status.total) == ("succeeded", 5, 5)
+    assert sorted(await found(acme, "late fee")) == sorted(ours)
+    assert len(statements) < 60, len(statements)  # 3 chunks of 2 records; a walk of the id span is thousands
+
+
 async def test_reindex_job_is_system_only(jobshop: Bast) -> None:
     job_id = await ReindexSearch.dispatch(actor=CLERK, model="Contract", bounds={})
     assert await run_pending(queues=("search",)) == 1

@@ -229,9 +229,10 @@ with progress lines. See [`search:reindex`](../cli/commands.md#searchreindex).
 It is safe to run on a live app. Each batch locks the records it reads until it commits, so an edit made meanwhile
 waits for it and then writes its own entry (on SQLite the batch holds the database's write lock instead). On
 `memory` with SQLite, an edit that commits between the read and the index can still lose to the older text until the
-record is saved again. A job that fails and is retried resumes after its last committed batch, over the record ids
-fixed when it was queued, so records deleted in between make it skip nothing. A record created after it was queued
-is indexed as it is saved. On `memory` (an index with no list of what it holds) the reindex first removes each
+record is saved again. Each batch is the next 500 records by id (in the one organization, with `--organization`), so a
+reindex costs what its records cost. A job that fails and is retried resumes after the last record its committed
+batches rebuilt, so records deleted in between make it skip nothing. It rebuilds the records up to the last id
+there was when it was queued; a record created after that is indexed as it is saved. On `memory` (an index with no list of what it holds) the reindex first removes each
 model's entries up to the last record id it read when it was queued, so the entry of a record your own SQL deleted
 goes too, and one of a record saved since stays; a retried job does not remove them again.
 

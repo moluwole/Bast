@@ -4,28 +4,29 @@ Needed after changing a model's `Meta.search`, and after writes Bast does not se
 runs as `system("search:reindex")`, model by model (every searchable model when none is named), organization by
 organization (every organization when none is named; a global model's records have none), reading the records
 through each organization's own context. On the database backend it first removes the entries of records that no
-longer exist. Then it rebuilds the entries 500 ids at a time: the ids from each model's first to its last record
-when the reindex was asked for (`id_bounds`), so a record deleted meanwhile shifts nothing. Each record of those ids
-has its own entry replaced with one from its current values, or removed when it has no searched text; the entry of
-an id with no record any more is removed. Records created after the bounds were read are indexed as they are saved.
-Each chunk can run again, so a retried job resumes after what earlier attempts committed and skips nothing. An
-external backend has no list of what it holds, so the reindex first clears each model's entries in the
-organizations it rebuilds, through the last id in the bounds (`clear_external`): the entry of a record deleted
-behind Bast's back goes, and one of a record saved since the bounds were read stays. It clears inline before the
-first chunk, and in the job only on an attempt that starts from the first id, never on a retry that resumes after
-a committed chunk. Until each chunk is rebuilt its records are not found there. On the database backend a reindex of every
-organization then saves each model's declaration fingerprint (`bast.search.state`), which quiets the startup
-warning.
+longer exist. Then it rebuilds the entries 500 records at a time, up to each model's last record id when the
+reindex was asked for (`id_bounds`): a keyset read of the next 500 ids past the last one rebuilt (in the one
+organization, when one is named), so it costs what the records it rebuilds cost, whatever the ids between them.
+Each record has its own entry replaced with one from its current values, or removed when it has no searched text.
+Records created after the bounds were read are indexed as they are saved. Each chunk can run again, and a retried
+job resumes after the last id an earlier attempt committed (`Keyset`, a `bast.jobs.chunks.Resumable`), so a
+record deleted in between shifts nothing and nothing is skipped. An external backend has no list of what it
+holds, so the reindex first clears each model's entries in the organizations it rebuilds, through the last id in
+the bounds (`clear_external`): the entry of a record deleted behind Bast's back goes, and one of a record saved
+since the bounds were read stays. It clears inline before the first chunk, and in the job only on an attempt that
+starts from the beginning, never on a retry that resumes after a committed chunk. Until each chunk is rebuilt its
+records are not found there. On the database backend a reindex of every organization then saves each model's
+declaration fingerprint (`bast.search.state`), which quiets the startup warning.
 
 With `jobs` (on a queue a worker can see) the command queues `ReindexSearch` (`queue_reindex`: the bounds travel in
-its inputs), a chunked job (`ctx.chunks`: each 500 ids commit together and count as progress); otherwise
+its inputs), a chunked job (`ctx.chunks`: each 500 records commit together and count as progress); otherwise
 `reindex_inline` runs it in the command, committing each 500 and printing progress. This module is imported only
 with `jobs` (the search module's `imports_with`), or by the command."""
 
-from collections.abc import Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass
 from itertools import groupby
-from typing import TYPE_CHECKING, Any, Final, overload
+from typing import TYPE_CHECKING, Any, Final
 
 from bast._context import Actor, Context, context, system
 from bast.errors import InvalidInput
@@ -33,11 +34,13 @@ from bast.jobs.job import Job
 from bast.policies import register_builtin
 from bast.search.drivers import EntryKey
 from bast.search.indexing import (
+    count_ids,
     delete_entries,
     entry_values,
     external_entry,
     id_bounds as model_id_bounds,
     locked_records,
+    next_ids,
     record_organizations,
     remove_orphans,
     replace_entries,
@@ -51,7 +54,7 @@ if TYPE_CHECKING:
     from bast.search.drivers import Entry
 
 CHUNK: Final = 500
-"""Ids rebuilt (and committed) together."""
+"""Records rebuilt (and committed) together."""
 ACTOR: Final = "search:reindex"
 
 
@@ -81,38 +84,50 @@ type Bounds = dict[str, tuple[int, int]]
 then has none."""
 
 
-class Rows(Sequence[tuple[Target, int]]):
-    """The ids to rebuild, as (target, id), target by target in id order: every id from each target model's first
-    to its last in the bounds, whether a record has it or not. The same on every attempt of a job, so a checkpoint
-    (an offset into them) always names the same ids."""
+type Span = tuple[Target, int, int]
+"""A target, and the first and last id it rebuilds."""
 
-    def __init__(self, spans: Sequence[tuple[Target, int, int]]) -> None:
+
+class Keyset:
+    """The records to rebuild, as (target, id), target by target in id order: each target's live ids up to its
+    last id in the bounds, read `CHUNK` at a time past the last one handed out (in the target's one organization,
+    when it has one), in `ctx`'s transaction. A `bast.jobs.chunks.Resumable`: its checkpoint (`position`) is the
+    place of the last id handed out among every id of the spans, which a record deleted in between cannot move,
+    so a retry resumes right after the last id committed."""
+
+    def __init__(self, ctx: Context, spans: Sequence[Span], total: int | None = None) -> None:
+        self._ctx = ctx
         self._spans = list(spans)
         self._starts: list[int] = []
-        total = 0
+        start = 0
         for _, first, last in self._spans:
-            self._starts.append(total)
-            total += last - first + 1
-        self._total = total
+            self._starts.append(start)
+            start += last - first + 1
+        self.total = total
+        """How many records there are to rebuild (the job's progress total)."""
+        self.position = 0
+        self.resumed_from: int | None = None
+        """The checkpoint the last `resume` started from (0: the beginning)."""
 
-    def __len__(self) -> int:
-        return self._total
+    def __aiter__(self) -> AsyncIterator[tuple[Target, int]]:
+        return self.resume(0)
 
-    @overload
-    def __getitem__(self, index: int) -> tuple[Target, int]: ...
-    @overload
-    def __getitem__(self, index: slice) -> list[tuple[Target, int]]: ...
-    def __getitem__(self, index: int | slice) -> tuple[Target, int] | list[tuple[Target, int]]:
-        if isinstance(index, slice):
-            return [self[i] for i in range(*index.indices(self._total))]
-        if index < 0:
-            index += self._total
-        if not 0 <= index < self._total:
-            raise IndexError(index)
-        for (target, first, _), start in zip(reversed(self._spans), reversed(self._starts), strict=True):
-            if index >= start:
-                return target, first + index - start
-        raise IndexError(index)  # pragma: no cover - the starts begin at 0
+    async def resume(self, checkpoint: int) -> AsyncIterator[tuple[Target, int]]:
+        """The records after `checkpoint` (a `position`; 0: from the first)."""
+        self.resumed_from = checkpoint
+        self.position = checkpoint
+        for (target, first, last), start in zip(self._spans, self._starts, strict=True):
+            if checkpoint >= start + last - first + 1:
+                continue  # every id of this span was handed out before
+            after = first - 1 + max(checkpoint - start, 0)
+            while True:
+                ids = await next_ids(self._ctx.session, target.model, target.organization_id, after, last, CHUNK)
+                for record_id in ids:
+                    self.position = start + record_id - first + 1
+                    yield target, record_id
+                if len(ids) < CHUNK:
+                    break
+                after = ids[-1]
 
 
 @dataclass(frozen=True)
@@ -121,8 +136,8 @@ class Plan:
     """The models rebuilt."""
     organizations: list[int]
     """The organizations a tenant model's records are rebuilt in (every one, or the one asked for)."""
-    rows: Rows
-    """Every id to rebuild."""
+    spans: list[Span]
+    """What each target rebuilds."""
 
 
 def _features() -> frozenset[str]:
@@ -177,7 +192,7 @@ async def plan_reindex(ctx: Context, model: str | None, organization_id: int | N
     models = resolve_models(model, organization_id)
     driver = runtime().driver
     organizations = await _organizations(ctx, organization_id) if any(m.__bast__.tenant for m in models) else []
-    spans: list[tuple[Target, int, int]] = []
+    spans: list[Span] = []
     for searched in models:
         info = searched.__bast__
         if driver.kind == "in_database":
@@ -186,7 +201,7 @@ async def plan_reindex(ctx: Context, model: str | None, organization_id: int | N
         if info.name in bounds:
             first, last = bounds[info.name]
             spans.append((Target(searched, organization_id if info.tenant else None), first, last))
-    return Plan(models, organizations, Rows(spans))
+    return Plan(models, organizations, spans)
 
 
 async def rebuild(ctx: Context, batch: Sequence[tuple[Target, int]]) -> int:
@@ -237,15 +252,14 @@ async def rebuild(ctx: Context, batch: Sequence[tuple[Target, int]]) -> int:
 
 
 async def _owners(ctx: Context, target: Target, ids: list[int]) -> tuple[list[int], Sequence[int | None]]:
-    """Of `ids`, those whose entry the rebuild replaces (all but another organization's records, when `target`
-    is one organization), and the organizations their records are read in."""
+    """Of `ids`, those whose entry the rebuild replaces (all of them), and the organizations their records are
+    read in."""
     if not target.model.__bast__.tenant:
         return ids, [None]
+    if target.organization_id is not None:  # the keyset read only this organization's ids
+        return ids, [target.organization_id]
     owner = await record_organizations(ctx.session, target.model, ids)
-    if target.organization_id is None:
-        return ids, sorted(set(owner.values()))
-    replaced = [record_id for record_id in ids if owner.get(record_id, target.organization_id) == target.organization_id]
-    return replaced, [target.organization_id] if target.organization_id in owner.values() else []
+    return ids, sorted(set(owner.values()))
 
 
 async def clear_external(plan: Plan, bounds: Bounds) -> None:
@@ -305,10 +319,18 @@ async def reindex_inline(model: str | None, organization_id: int | None, *, echo
         echo(f"{searched.__bast__.name}: {_records(count)}")
     await clear_external(plan, bounds)
     rebuilt = 0
-    for start in range(0, len(plan.rows), CHUNK):
-        async with context(actor=actor, org=None, label="search.reindex") as ctx:
-            rebuilt += await rebuild(ctx, plan.rows[start : start + CHUNK])
-        echo(f"{rebuilt}/{total}")
+    for target, first, last in plan.spans:
+        after = first - 1
+        while True:
+            async with context(actor=actor, org=None, label="search.reindex") as ctx:
+                ids = await next_ids(ctx.session, target.model, target.organization_id, after, last, CHUNK)
+                if not ids:
+                    break
+                rebuilt += await rebuild(ctx, [(target, record_id) for record_id in ids])
+            echo(f"{rebuilt}/{total}")
+            if len(ids) < CHUNK:
+                break
+            after = ids[-1]
     async with context(actor=actor, org=None, label="search.reindex") as ctx:
         await finish(ctx, plan.models, organization_id)
     echo(f"Reindexed {_records(rebuilt)}")
@@ -339,15 +361,18 @@ class ReindexSearch(Job):
         self, ctx: Context, bounds: Bounds, model: str | None = None, organization_id: int | None = None
     ) -> None:
         plan = await plan_reindex(ctx, model, organization_id, bounds)
-        rows = plan.rows
-        if not rows:
-            await clear_external(plan, bounds)
-        first = True
+        total = 0
+        for target, _, last in plan.spans:
+            total += await count_ids(ctx.session, target.model, target.organization_id, last)
+        rows = Keyset(ctx, plan.spans, total)
+        handled = False
         async for batch in ctx.chunks(rows, size=CHUNK):
-            # The external index is cleared only on an attempt that starts from the first id (no committed
+            # The external index is cleared only on an attempt that starts from the beginning (no committed
             # checkpoint): a retry resuming after a committed chunk would otherwise drop what that chunk rebuilt.
-            if first and batch[0] == rows[0]:
+            if not handled and rows.resumed_from == 0:
                 await clear_external(plan, bounds)
-            first = False
+            handled = True
             await rebuild(ctx, batch)
+        if not handled and rows.resumed_from == 0:
+            await clear_external(plan, bounds)
         await finish(ctx, plan.models, organization_id)

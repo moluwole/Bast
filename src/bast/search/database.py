@@ -20,7 +20,6 @@ The score is computed in the innermost `SELECT`, next to the match, since SQLite
 work only there. A hit is one record: its best entry wins (`nth = 1`)."""
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal
 
 from sqlalchemy import ColumnElement, Subquery, and_, func, select
@@ -30,6 +29,7 @@ from bast.database.dialect import dialect_name
 from bast.errors import ConfigurationError, InvalidInput
 from bast.hooks import get_hooks
 from bast.search.declaration import SearchSpec
+from bast.search.drivers import RankedEntry
 from bast.search.results import MAX_DEPTH, SearchHit, SearchPage, cursor_key, decode_cursor, encode_cursor
 from bast.search.snippets import make_snippet
 from bast.search.sql import TEXT_COLUMNS, language_settings, match_and_rank
@@ -44,18 +44,6 @@ if TYPE_CHECKING:
 
 MAX_FACET_VALUES: Final = 50
 """The most values counted per facet field, the most frequent first."""
-
-
-@dataclass(frozen=True)
-class RankedEntry:
-    """A record's best matching entry, as the database ranked it."""
-
-    record_id: int
-    score: float
-    source: str
-    passage: int
-    texts: tuple[str | None, ...]
-    """`text_1` to `text_4`."""
 
 
 class DatabaseDriver:

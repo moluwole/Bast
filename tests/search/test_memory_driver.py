@@ -206,3 +206,18 @@ def test_registered_driver_used(tmp_path: Path, fresh_process: None, monkeypatch
     register_driver("mine", lambda language: PackagedDriver())
     Bast(features=["database", "search"], settings=settings(tmp_path, search_backend="mine"))
     assert isinstance(runtime().driver, PackagedDriver)
+
+
+class BrokenEntryPoint:
+    name = "broken"
+
+    def load(self) -> Any:
+        raise ImportError("No module named 'broken_search_driver'")
+
+
+def test_entry_point_that_fails_to_load_names_the_backend(
+    tmp_path: Path, fresh_process: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(importlib.metadata, "entry_points", lambda **_: [BrokenEntryPoint()])
+    with pytest.raises(ConfigurationError, match=r"search backend 'broken'.*could not be loaded.*broken_search_driver"):
+        Bast(features=["database", "search"], settings=settings(tmp_path, search_backend="broken"))

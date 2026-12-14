@@ -29,8 +29,10 @@ def declare(search: Any, name: str = "Probe") -> type[Model]:
             "name": str,
             "payload": dict[str, Any],
             "customer": "Customer",
+            "tier": Literal["gold", "silver"],
         },
         "secret": field(hidden=True),
+        "tier": field(default="silver", hidden=True),
         "Meta": Meta,
         "__module__": __name__,
     }
@@ -102,8 +104,16 @@ def test_filter_must_be_list_filter() -> None:
 
 
 def test_hidden_filter_refused() -> None:
-    with pytest.raises(ConfigurationError, match="secret"):
+    with pytest.raises(ConfigurationError, match=r"filters.*'secret' is a hidden field"):
         declare({"text": ["title"], "filters": ["secret"]})
+
+
+def test_hidden_facet_refused() -> None:
+    """`tier` would be a facet (a Literal) but for being hidden: refused for that, as a filter too."""
+    with pytest.raises(ConfigurationError, match=r"facets.*'tier' is a hidden field"):
+        declare({"text": ["title"], "facets": ["tier"]})
+    with pytest.raises(ConfigurationError, match=r"filters.*'tier' is a hidden field"):
+        declare({"text": ["title"], "filters": ["tier"]})
 
 
 def test_belongs_to_filter_and_facet_by_relation_name() -> None:

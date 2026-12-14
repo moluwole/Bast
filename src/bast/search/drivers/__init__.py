@@ -25,7 +25,6 @@ from bast.search.terms import Terms
 if TYPE_CHECKING:
     from bast._context import Context
     from bast.models.query import Query
-    from bast.search.database import RankedEntry
 
 ENTRY_POINT_GROUP: Final = "bast.search.drivers"
 
@@ -62,6 +61,18 @@ class Entry:
 
 
 @dataclass(frozen=True)
+class RankedEntry:
+    """A record's best matching entry, as an in-database driver ranked it."""
+
+    record_id: int
+    score: float
+    source: str
+    passage: int
+    texts: tuple[str | None, ...]
+    """`text_1` to `text_4`."""
+
+
+@dataclass(frozen=True)
 class Candidate:
     """A record an external driver found: its best matching entry, with the entry's texts (for the snippet)."""
 
@@ -79,7 +90,7 @@ class InDatabaseDriver(Protocol):
 
     async def search(
         self, query: "Query[Any]", ctx: "Context", terms: Terms, *, offset: int, limit: int
-    ) -> "list[RankedEntry]":
+    ) -> list[RankedEntry]:
         """At most `limit` records' best entries that match `terms` among the records `query` allows in `ctx`,
         from the `offset`th on, best first (ties by record id)."""
         ...
@@ -101,7 +112,9 @@ class ExternalDriver(Protocol):
         ...
 
     async def remove(self, keys: Sequence[EntryKey]) -> None:
-        """Remove the entries of `keys` (a key with no entry is no error)."""
+        """Remove the entries of `keys` (a key with no entry is no error). A deleted record is removed by its own
+        fields' key (source `""`, passage 0): records have no other entries yet; once documents add passages, a
+        record's removal will need to take every entry of the record."""
         ...
 
     async def query(
@@ -126,7 +139,8 @@ class ExternalDriver(Protocol):
         filters: Mapping[str, object],
         fields: Mapping[str, str],
     ) -> dict[str, dict[str, int]]:
-        """For each facet (output name to column), how many of the records `query` would find have each value:
+        """For each facet (output name to column), how many of the records `query` finds for the same `model`, `terms`,
+        `organization_id` and `filters` have each value:
         at most 50 values, the most frequent first (ties by value), nulls not counted; `true`/`false` for a bool.
         Only called for a model with no policy scope."""
         ...
@@ -173,7 +187,13 @@ def driver_factory(name: str) -> DriverFactory:
     entry_points = importlib.metadata.entry_points(group=ENTRY_POINT_GROUP)
     for entry_point in entry_points:
         if entry_point.name == name:
-            return entry_point.load()
+            try:
+                return entry_point.load()
+            except Exception as error:
+                raise ConfigurationError(
+                    f"The search backend {name!r} could not be loaded from its {ENTRY_POINT_GROUP!r} entry point "
+                    f"({type(error).__name__}: {error})"
+                ) from error
     installed = sorted({*_registered, *_BUILT_IN, *(e.name for e in entry_points)})
     raise ConfigurationError(f"Unknown search backend {name!r} (installed: {', '.join(installed)})")
 
@@ -186,6 +206,7 @@ __all__ = [
     "EntryKey",
     "ExternalDriver",
     "InDatabaseDriver",
+    "RankedEntry",
     "driver_factory",
     "register_driver",
 ]

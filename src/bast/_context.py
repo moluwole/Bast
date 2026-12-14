@@ -321,7 +321,11 @@ async def open_context(
 async def apply_search_changes(ctx: Context) -> None:
     """Hand the search changes `ctx` committed to the external search backend and forget them (feature `search`):
     called once the context commits, and by a job's `chunks` loop as each chunk commits, so each is applied once
-    and one a later chunk rolls back never is. A backend that fails is logged; the commit stands."""
+    and one a later chunk rolls back never is. A backend that fails is logged; the commit stands.
+
+    Changes committed by app code calling `ctx.session.commit()` itself, mid-context, are applied only when the
+    context ends cleanly, as the cache invalidation of those writes is (`invalidate_committed`): if the context then
+    fails, they are never applied, and the index misses them until `panther search:reindex`."""
     from bast.hooks import get_hooks  # bast.hooks imports this module
 
     if get_hooks().search is None or not ctx.search_changes:

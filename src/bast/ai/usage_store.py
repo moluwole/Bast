@@ -2,12 +2,13 @@
 each call.
 
 The store follows the app's features (`bast.modules.ai`): with `database`, `DatabaseUsage` keeps the records in
-`bast_ai_usage` and the month's total is their sum; without it, with jobs on Redis, `RedisUsage` logs each record
-and keeps the total in Redis; with neither, `LogUsage` only logs (no limit can be enforced then, so startup refuses
+`bast_ai_usage` and each month's running total in `bast_ai_totals`, added to in the record's own transaction
+(owner, 2026-12-14: summing the rows was 27 ms p50 at 1M rows); without it, with jobs on Redis, `RedisUsage`
+logs each record and keeps the total in Redis; with neither, `LogUsage` only logs (no limit can be enforced then, so startup refuses
 `AI_USAGE_LIMIT`).
 
 The month is the UTC calendar month, `"YYYY-MM"`, decided when a record is written (`_now`). Money is a `Decimal`
-everywhere in the public API; the tables hold integer millionths (`to_micros`, `from_micros`), which `Sum` adds
+everywhere in the public API; the tables hold integer millionths (`to_micros`, `from_micros`), which add up
 exactly. A record holds counts, never content: no prompt, no answer, no key.
 """
 
@@ -16,6 +17,7 @@ import contextvars
 import itertools
 import logging
 import time
+import uuid
 from collections import deque
 from collections.abc import Callable
 from contextlib import nullcontext
@@ -25,7 +27,7 @@ from decimal import ROUND_CEILING, Decimal
 from typing import Any, Final, Literal, Protocol
 
 from bast._context import Actor, Context, current_context, open_context, system
-from bast.errors import AiLimitReached, AiUnavailable, ConfigurationError, MissingContextError
+from bast.errors import AiLimitReached, AiUnavailable, ConfigurationError, InvalidInput, MissingContextError
 
 logger = logging.getLogger(__name__)
 
@@ -60,6 +62,15 @@ RETRY_MAX_WAIT: Final = 30.0
 
 RETRY_BATCH: Final = 100
 """Queued records written in one transaction by one retry."""
+
+NO_ORGANIZATION: Final = 0
+"""The `bast_ai_totals` key of the calls made with no organization. Ids start at 1 on every database Bast
+supports, so 0 is no organization's; a NULL key would not do, since a unique key lets many NULL rows in on
+every database but SQL Server (and Bast's own nullable keys do so there too)."""
+
+TOTAL_ATTEMPTS: Final = 50
+"""Transactions one write may try when its total's increment conflicts with another's (each conflict means
+another writer's increment landed): past them, the write fails as any other and is queued for retry."""
 
 SHUTDOWN_DRAIN_TIMEOUT: Final = 5.0
 """Seconds shutdown gives its one last attempt at the queued records; what it cannot write is logged as lost."""
@@ -181,7 +192,7 @@ class UsageStore(Protocol):
     async def check(self, organization_id: int | None, *, priced: bool = True) -> Decimal | None:
         """The organization's limit for this call (None or 0: no limit); `AiLimitReached` when it is at it.
 
-        With `priced` False (the model has no price, so its calls add nothing) the month is not summed: the
+        With `priced` False (the model has no price, so its calls add nothing) the month's total is not read: the
         limit alone is answered, and the caller refuses a positive one."""
         ...
 
@@ -325,24 +336,26 @@ def _writing_context() -> Context | None:
 
 class DatabaseUsage:
     """With `database`: one `AiUsage` row per record, written in a context (and transaction) of its own, so a
-    rolled-back action's calls still count; the month's total is the sum of its rows; the limit is the
-    organization's `AiLimit`, else `AI_USAGE_LIMIT`.
+    rolled-back action's calls still count, and in the same transaction its cost added to the month's running
+    total (`AiTotal`: see there for how an increment stays atomic); the limit is the organization's `AiLimit`,
+    else `AI_USAGE_LIMIT`.
 
     `check` reads the limit first, in one query (the organization's `AiLimit` row: one may exist whatever
-    `AI_USAGE_LIMIT` says), and sums the month only when there is a limit, so an unlimited call costs that one
-    lookup. It reads in the caller's own transaction when the caller already holds a connection (R36), else in a
+    `AI_USAGE_LIMIT` says), and reads the month's total (a key lookup) only when there is a limit, so an
+    unlimited call costs that one lookup. It reads in the caller's own transaction when the caller already holds a connection (R36), else in a
     short context of its own. A database it cannot reach fails the check closed (`AiUnavailable`).
 
     A record has `RECORD_TIMEOUT` seconds (a wait for a pooled connection included). One that fails or runs out
     of time is kept in a queue in memory (at most `RETRY_QUEUE_SIZE`, the oldest dropped past it) and written by
     a background retry with backoff, so the answer is kept, the caller waits no longer, and a brief outage or a
-    starved pool loses no usage (R37). A write that timed out after its commit can be written twice: the total
-    then errs high, never low. `close` (at shutdown) makes one last attempt, within `SHUTDOWN_DRAIN_TIMEOUT`
+    starved pool loses no usage (R37). The row and its total are retried together. Each record carries a
+    `record_id` made before its first write, and a retry skips the records already written, so a write whose
+    commit landed though the caller saw it fail (a timeout) counts once. `close` (at shutdown) makes one last attempt, within `SHUTDOWN_DRAIN_TIMEOUT`
     seconds, and logs what it could not write.
 
     On SQLite (`single_writer`), a record made while the current context has written goes on that context's own
     session: a second connection could not write until the context's transaction ends. On SQLite, the usage of
-    an action that rolls back (after writing) is rolled back with it. Only the current context is looked at: a
+    an action that rolls back (after writing) is rolled back with it, its cost on the month's total too. Only the current context is looked at: a
     call inside a `bast.context` nested in an action that wrote can still wait on the action's lock. A job's
     `chunks` loop commits each chunk on the job's session, so after a chunk commits its rows go there too."""
 
@@ -357,14 +370,16 @@ class DatabaseUsage:
         self._retrier: asyncio.Task[None] | None = None
 
     async def record(self, row: UsageRow) -> None:
-        from bast.ai.models import AiUsage
-
         fields: dict[str, Any] = asdict(row)
         cost = fields.pop("cost")
-        fields.update(month=current_month(), cost_micros=None if cost is None else to_micros(cost))
+        fields.update(
+            month=current_month(), cost_micros=None if cost is None else to_micros(cost), record_id=uuid.uuid4().hex
+        )
         try:
             if self._single_writer and _writing_context() is not None:
-                await AiUsage(**fields).save()  # on the writing context's session, in its transaction
+                # On the writing context's session, in its transaction, which holds SQLite's one write lock: no
+                # other writer can increment the total meanwhile, so it cannot conflict.
+                await _save_records([fields], landed_check=False)
                 return
             await asyncio.wait_for(self._write([fields]), RECORD_TIMEOUT)
         except ConfigurationError:
@@ -372,16 +387,19 @@ class DatabaseUsage:
         except Exception as exc:  # the database's own errors are its driver's: Bast imports none of them here
             self._queue(fields, exc)
 
-    async def _write(self, batch: list[dict[str, Any]]) -> None:
-        """`batch` as `AiUsage` rows, in one context and transaction of its own."""
-        from bast.ai.models import AiUsage
-
-        async with open_context(
-            actor=USAGE_ACTOR, org=None, via="internal", label="ai.usage", defer_events=True, read_only=False,
-            audit_writes=False,
-        ):
-            for fields in batch:
-                await AiUsage(**fields).save()
+    async def _write(self, batch: list[dict[str, Any]], *, retrying: bool = False) -> None:
+        """`batch` as `AiUsage` rows and their costs added to the months' totals, in one context and transaction
+        of its own. A conflicting increment (another writer's landed first) rolls the whole transaction back and
+        tries again, up to `TOTAL_ATTEMPTS` times. A retry (`retrying`, or a second attempt) first skips the
+        records whose `record_id` is already written: a write that failed after its commit landed."""
+        for attempt in itertools.count(1):
+            try:
+                async with _writing():
+                    await _save_records(batch, landed_check=retrying or attempt > 1)
+                return
+            except InvalidInput:  # a unique key refused a row: an increment that lost, or a record that landed
+                if attempt >= TOTAL_ATTEMPTS:
+                    raise
 
     def _queue(self, fields: dict[str, Any], exc: BaseException) -> None:
         dropped = 0
@@ -403,7 +421,7 @@ class DatabaseUsage:
             await asyncio.sleep(wait)
             batch = list(itertools.islice(self._pending, RETRY_BATCH))
             try:
-                await asyncio.wait_for(self._write(batch), RECORD_TIMEOUT)
+                await asyncio.wait_for(self._write(batch, retrying=True), RECORD_TIMEOUT)
             except Exception as exc:
                 self._outages.queued("a retry", exc)
                 wait = min(wait * 2, RETRY_MAX_WAIT)
@@ -428,7 +446,7 @@ class DatabaseUsage:
                     await asyncio.gather(self._retrier, return_exceptions=True)
                     self._retrier = None
                 if self._pending:
-                    await self._write(list(self._pending))
+                    await self._write(list(self._pending), retrying=True)
                     self._pending.clear()
         except Exception as exc:
             logger.warning(
@@ -467,13 +485,8 @@ class DatabaseUsage:
             return await self._limit_for(organization_id)
 
     async def _total(self, organization_id: int | None, month: str) -> Decimal:
-        from bast.ai.models import AiUsage
-        from bast.models.aggregate import Sum
-
-        [row] = await AiUsage.where(organization_id=organization_id, month=month).aggregate(
-            total=Sum("cost_micros")
-        ).get()
-        return from_micros(int(row["total"] or 0))
+        total = await _current_total(total_key(organization_id), month)
+        return Decimal(0) if total is None else from_micros(total.total_micros)
 
     async def _limit_for(self, organization_id: int | None) -> Decimal | None:
         from bast.ai.models import AiLimit
@@ -482,6 +495,94 @@ class DatabaseUsage:
         if limit is None or limit.limit_micros is None:
             return self._default
         return from_micros(limit.limit_micros)
+
+
+def total_key(organization_id: int | None) -> int:
+    """The `bast_ai_totals` key of an organization: its id, or `NO_ORGANIZATION`."""
+    return NO_ORGANIZATION if organization_id is None else organization_id
+
+
+def _writing() -> Any:
+    return open_context(
+        actor=USAGE_ACTOR, org=None, via="internal", label="ai.usage", defer_events=True, read_only=False,
+        audit_writes=False,
+    )
+
+
+async def _current_total(key: int, month: str) -> Any:
+    """The month's `AiTotal` row of `key` (its newest version), or None: a lookup on the table's unique key."""
+    from bast.ai.models import AiTotal
+
+    return await AiTotal.where(organization_id=key, month=month).order_by("-version").first()
+
+
+async def _set_total(key: int, month: str, current: Any, total_micros: int) -> None:
+    """Replace `current` (the row read, or None) with the next version holding `total_micros`: the new row first,
+    so an increment that read the same version conflicts on the unique key (`InvalidInput`) and nothing is
+    lost; then the row read goes, leaving one row per organization and month."""
+    from bast.ai.models import AiTotal
+
+    version = 1 if current is None else current.version + 1
+    await AiTotal(organization_id=key, month=month, version=version, total_micros=total_micros).save()
+    if current is not None:
+        await current.delete()
+
+
+async def _save_records(batch: list[dict[str, Any]], *, landed_check: bool) -> None:
+    """In the current context's transaction: each record of `batch` as an `AiUsage` row, then each month's total
+    increased by the costs it adds (one increment per organization and month, in key order, so two batches never
+    wait on each other's rows in opposite orders). With `landed_check`, the records already written (by an
+    earlier attempt whose commit landed) are skipped."""
+    from bast.ai.models import AiUsage
+
+    if landed_check:
+        ids = [fields["record_id"] for fields in batch]
+        landed = {row.record_id for row in await AiUsage.where(record_id__in=ids).get()}
+        batch = [fields for fields in batch if fields["record_id"] not in landed]
+    added: dict[tuple[int, str], int] = {}
+    for fields in batch:
+        await AiUsage(**fields).save()
+        if fields["cost_micros"]:
+            bucket = (total_key(fields["organization_id"]), fields["month"])
+            added[bucket] = added.get(bucket, 0) + fields["cost_micros"]
+    for (key, month), micros in sorted(added.items()):
+        current = await _current_total(key, month)
+        await _set_total(key, month, current, micros + (0 if current is None else current.total_micros))
+
+
+async def reconcile_totals(month: str) -> int:
+    """Recompute every organization's running total for `month` (`"YYYY-MM"`) from its usage rows, and return how
+    many totals it changed: the repair after usage rows were deleted (retention) or the totals were lost.
+
+    Framework-internal, run from a script or a job with the `database` feature on. Each organization is redone
+    in a transaction of its own: its total is read first, then its rows summed, then the next version written,
+    so a record that lands meanwhile conflicts with the repair (one of the two tries again) and is not lost.
+    A total with no rows behind it becomes 0."""
+    from bast.ai.models import AiTotal, AiUsage
+    from bast.models.aggregate import Sum
+
+    async with _reading():
+        keys = {total_key(row["organization_id"]) for row in await AiUsage.where(month=month).aggregate(
+            organization_id="organization_id", total=Sum("cost_micros")
+        ).get()}
+        keys |= {row.organization_id for row in await AiTotal.where(month=month).get()}
+    changed = 0
+    for key in sorted(keys):
+        for attempt in itertools.count(1):
+            try:
+                async with _writing():
+                    current = await _current_total(key, month)
+                    rows = AiUsage.where(organization_id=None if key == NO_ORGANIZATION else key, month=month)
+                    [summed] = await rows.aggregate(total=Sum("cost_micros")).get()
+                    total = int(summed["total"] or 0)
+                    if (0 if current is None else current.total_micros) != total:
+                        await _set_total(key, month, current, total)
+                        changed += 1
+                break
+            except InvalidInput:
+                if attempt >= TOTAL_ATTEMPTS:
+                    raise
+    return changed
 
 
 async def summary(store: UsageStore, month: str | None = None) -> UsageSummary:

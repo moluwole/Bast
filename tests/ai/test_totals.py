@@ -1,0 +1,394 @@
+"""The month's running total (owner, 2026-12-14: "A: running total"): one `bast_ai_totals` row per organization
+and month, added to in the usage record's own transaction and read with a key lookup, never a sum.
+
+The usage rows stay the history; `reconcile_totals` recomputes a month's totals from them. A record carries a
+client-made `record_id`, so a retry of a write that in fact landed counts once."""
+
+import asyncio
+from collections.abc import AsyncIterator, Iterator
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+
+import pytest
+import sqlalchemy as sa
+
+import bast
+from bast import Bast
+from bast.actions import spec_for
+from bast.ai.drivers.fake import FakeDriver
+from bast.ai.usage_store import NO_ORGANIZATION, DatabaseUsage, UsageRow, current_month
+from bast.errors import AiLimitReached
+from bast.hooks import get_hooks
+from bast.pipeline import run_action
+from bast.testing.ai import fake_ai
+from tests.ai.usage_app import build, database_url, frozen, in_org, new_organization, reply, tables, usage_rows
+
+ON_SQLITE = database_url(Path(".")).startswith("sqlite")
+READER = bast.system("reader")
+
+
+@pytest.fixture
+def limit() -> Decimal | None:
+    return None
+
+
+@pytest.fixture
+async def app(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fresh_process: None, limit: Decimal | None
+) -> AsyncIterator[Bast]:
+    async with tables(build(tmp_path, monkeypatch, ai_usage_limit=limit)) as built:
+        yield built
+
+
+@pytest.fixture
+def fake(app: Bast) -> Iterator[FakeDriver]:
+    with fake_ai(app) as driver:
+        yield driver
+
+
+@pytest.fixture
+async def store(app: Bast) -> AsyncIterator[DatabaseUsage]:
+    ai = get_hooks().ai
+    assert ai is not None and isinstance(ai.usage, DatabaseUsage)
+    try:
+        yield ai.usage
+    finally:
+        await ai.usage.close()
+
+
+def _row(organization_id: int | None = None, cost: str | None = "0.000024", action: str = "test.call") -> UsageRow:
+    return UsageRow(
+        organization_id=organization_id, actor_type="system", actor_id="tester", action=action, via="internal",
+        purpose="generate", named_model="default", provider="main", provider_model="m-1", input_tokens=1,
+        output_tokens=1, cache_read_tokens=0, cache_write_tokens=0, duration_ms=1, outcome="succeeded",
+        cost=None if cost is None else Decimal(cost),
+    )
+
+
+async def _totals() -> list[tuple[int, str, int]]:
+    """Every `bast_ai_totals` row as (organization key, month, total in millionths)."""
+    from bast.ai.models import AiTotal
+
+    async with bast.context(actor=READER, org=None, label="test.read"):
+        rows = await AiTotal.query().order_by("organization_id", "month").get()
+    return [(row.organization_id, row.month, row.total_micros) for row in rows]
+
+
+# --- the table ---------------------------------------------------------------------------------------------
+
+
+def test_the_totals_table_is_keyed_by_organization_and_month(app: Bast) -> None:
+    from bast.ai.models import AiTotal
+
+    table = AiTotal.__table__
+    assert table.name == "bast_ai_totals"
+    assert not table.c.organization_id.nullable  # NULL would not be one key on every database: 0 is "none"
+    uniques = {
+        tuple(column.name for column in constraint.columns)
+        for constraint in table.constraints
+        if isinstance(constraint, sa.UniqueConstraint)
+    }
+    assert ("organization_id", "month", "version") in uniques
+    info = AiTotal.__bast__
+    assert info.global_model and info.requires == ("ai", "database")
+    assert not info.expose and not info.tools
+
+
+def test_no_organization_is_key_zero_which_no_id_uses() -> None:
+    assert NO_ORGANIZATION == 0
+
+
+def test_the_usage_rows_keep_a_history_index_and_no_covering_one(app: Bast) -> None:
+    """The total is no longer a sum, so the covering index on the cost goes; the history's index stays."""
+    from bast.ai.models import AiUsage
+
+    indexes = {tuple(column.name for column in index.columns) for index in AiUsage.__table__.indexes}
+    assert ("month", "organization_id") in indexes
+    assert not any("cost_micros" in columns for columns in indexes)
+    assert AiUsage.__table__.c.record_id.unique or ("record_id",) in {
+        tuple(c.name for c in index.columns) for index in AiUsage.__table__.indexes if index.unique
+    }
+
+
+# --- writing -----------------------------------------------------------------------------------------------
+
+
+async def test_a_record_adds_its_cost_to_the_months_total(store: DatabaseUsage) -> None:
+    org = await new_organization("Acme")
+    await store.record(_row(org))
+    await store.record(_row(org, "0.000010"))
+    assert await _totals() == [(org, current_month(), 34)]
+    assert len(await usage_rows()) == 2
+
+
+async def test_calls_with_no_organization_share_one_total(store: DatabaseUsage) -> None:
+    for _ in range(3):
+        await store.record(_row(None))
+    assert await _totals() == [(NO_ORGANIZATION, current_month(), 72)]
+    assert [row.organization_id for row in await usage_rows()] == [None, None, None]  # the history keeps NULL
+
+
+async def test_an_unpriced_record_adds_nothing(store: DatabaseUsage) -> None:
+    org = await new_organization("Acme")
+    await store.record(_row(org, None))
+    assert await _totals() == []
+    assert len(await usage_rows()) == 1
+
+
+async def test_each_organization_and_month_has_its_own_total(store: DatabaseUsage, monkeypatch: pytest.MonkeyPatch) -> None:
+    acme, bolt = await new_organization("Acme"), await new_organization("Bolt")
+    freeze = frozen(monkeypatch)
+    freeze("2027-01-31T23:59:59")
+    await store.record(_row(acme))
+    await store.record(_row(bolt))
+    freeze("2027-02-01T00:00:00")
+    await store.record(_row(acme))
+    assert await _totals() == sorted([(acme, "2027-01", 24), (acme, "2027-02", 24), (bolt, "2027-01", 24)])
+
+
+async def test_each_record_has_its_own_record_id(store: DatabaseUsage) -> None:
+    await store.record(_row())
+    await store.record(_row())
+    ids = [row.record_id for row in await usage_rows()]
+    assert len(set(ids)) == 2
+    assert all(len(i) == 32 and int(i, 16) >= 0 for i in ids)
+
+
+async def test_a_failed_total_leaves_no_usage_row_and_the_retry_writes_both_once(
+    store: DatabaseUsage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The usage row and the total are one transaction: a total that fails rolls the row back with it, and the
+    retry queue (R37) writes the two together."""
+    from bast.ai.models import AiTotal
+
+    real = AiTotal.save
+    failing = True
+
+    async def save(total: Any) -> None:
+        if failing:
+            raise OSError("connection reset")
+        await real(total)
+
+    monkeypatch.setattr(AiTotal, "save", save)
+    org = await new_organization("Acme")
+    await store.record(_row(org))
+    assert await usage_rows() == []
+    assert await _totals() == []
+    failing = False
+    await asyncio.wait_for(store.drained(), timeout=10)
+    assert len(await usage_rows()) == 1
+    assert await _totals() == [(org, current_month(), 24)]
+
+
+async def test_a_retry_of_a_write_that_landed_counts_once(store: DatabaseUsage, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A commit that lands and then raises (a timeout on the client after the server committed): the retry finds
+    the record's id already written and skips it."""
+    real = DatabaseUsage._write  # pyright: ignore[reportPrivateUsage]
+    calls = 0
+
+    async def lands_then_raises(self: DatabaseUsage, *args: Any, **kwargs: Any) -> None:
+        nonlocal calls
+        calls += 1
+        await real(self, *args, **kwargs)
+        if calls == 1:
+            raise TimeoutError("the commit's answer never came")
+
+    monkeypatch.setattr(DatabaseUsage, "_write", lands_then_raises)
+    org = await new_organization("Acme")
+    await store.record(_row(org))
+    await asyncio.wait_for(store.drained(), timeout=10)
+    assert calls >= 2  # it was retried
+    assert len(await usage_rows()) == 1
+    assert await _totals() == [(org, current_month(), 24)]
+
+
+async def test_shutdown_after_a_write_that_landed_counts_once(store: DatabaseUsage, monkeypatch: pytest.MonkeyPatch) -> None:
+    real = DatabaseUsage._write  # pyright: ignore[reportPrivateUsage]
+    calls = 0
+
+    async def lands_then_raises(self: DatabaseUsage, *args: Any, **kwargs: Any) -> None:
+        nonlocal calls
+        calls += 1
+        await real(self, *args, **kwargs)
+        if calls == 1:
+            raise TimeoutError("the commit's answer never came")
+
+    monkeypatch.setattr(DatabaseUsage, "_write", lands_then_raises)
+    monkeypatch.setattr("bast.ai.usage_store.RETRY_FIRST_WAIT", 60.0)  # the retry never runs: shutdown writes it
+    await store.record(_row())
+    await store.close()
+    assert len(await usage_rows()) == 1
+    assert await _totals() == [(NO_ORGANIZATION, current_month(), 24)]
+
+
+# --- reading -----------------------------------------------------------------------------------------------
+
+
+async def test_the_total_is_read_from_the_totals_row_not_summed(store: DatabaseUsage) -> None:
+    from bast.ai.models import AiTotal, AiUsage
+
+    org = await new_organization("Acme")
+    async with bast.context(actor=READER, org=None, label="test.seed"):
+        await AiTotal(organization_id=org, month="2027-05", version=1, total_micros=1_500_000).save()
+        await AiUsage(
+            organization_id=org, month="2027-05", record_id="f" * 32, actor_type="system", actor_id="x", action="a",
+            via="internal", purpose="generate", named_model="default", provider="main", provider_model="m-1",
+            input_tokens=0, output_tokens=0, cache_read_tokens=0, cache_write_tokens=0, duration_ms=0,
+            outcome="succeeded", cost_micros=7, agent_run_id=None,
+        ).save()
+    assert await store.total(org, "2027-05") == Decimal("1.5")
+    assert await store.total(org, "2027-06") == Decimal(0)  # no row: 0
+    async with in_org(org):
+        from bast import ai
+
+        assert (await ai.usage("2027-05")).total == Decimal("1.5")
+
+
+@pytest.mark.parametrize("limit", [Decimal("0.00003")])
+async def test_the_limit_check_reads_the_running_total(fake: FakeDriver, store: DatabaseUsage) -> None:
+    org = await new_organization("Acme")
+    fake.script(reply(), reply(), reply())
+    from bast import ai
+
+    async with in_org(org):
+        await ai.generate("hi")
+        await ai.generate("hi")  # starts under the limit, ends over it
+        with pytest.raises(AiLimitReached):
+            await ai.generate("hi")
+    assert await _totals() == [(org, current_month(), 48)]
+
+
+# --- the action's own session (R11, R36) -------------------------------------------------------------------
+
+
+def _write_then_ask() -> Any:
+    from bast.actions import Action
+    from bast.organizations import Organization
+
+    class WriteThenAskTotal(Action):
+        """Writes a record, then asks the model; fails afterwards when told to."""
+
+        policy = "public"
+
+        async def handle(self, ctx: bast.Context, fail: bool) -> None:
+            from bast import ai
+
+            await Organization(name="Written", slug="written").save()
+            await ai.generate("hi")
+            if fail:
+                raise RuntimeError("the action fails after the call")
+
+    return WriteThenAskTotal
+
+
+@pytest.mark.skipif(not ON_SQLITE, reason="SQLite only: the row and its total go on the action's session")
+async def test_on_sqlite_the_total_goes_on_the_actions_session_and_rolls_back_with_it(fake: FakeDriver) -> None:
+    org = await new_organization("Acme")
+    fake.script(reply(), reply())
+    action = spec_for(_write_then_ask())
+    await run_action(action, {"fail": False}, actor=bast.system("t"), organization_id=org, via="internal")
+    assert await _totals() == [(org, current_month(), 24)]
+    async with in_org(None):
+        from bast.organizations import Organization
+
+        await (await Organization.where(slug="written").first_or_fail()).delete()
+    with pytest.raises(RuntimeError):
+        await run_action(action, {"fail": True}, actor=bast.system("t"), organization_id=org, via="internal")
+    assert await _totals() == [(org, current_month(), 24)]  # the rolled-back call's cost went with its row
+    assert len(await usage_rows()) == 1
+
+
+# --- contention --------------------------------------------------------------------------------------------
+
+
+async def test_concurrent_records_for_one_month_lose_no_update(store: DatabaseUsage) -> None:
+    """N records at once for one organization and month, each in a context of its own: the total is their sum."""
+    org = await new_organization("Acme")
+    costs = [f"0.0000{n:02d}" for n in range(1, 21)]
+
+    async def one(cost: str) -> None:
+        async with in_org(org, "test.concurrent"):
+            await store.record(_row(org, cost))
+
+    await asyncio.gather(*(one(cost) for cost in costs))
+    await asyncio.wait_for(store.drained(), timeout=30)  # a write that waited too long was queued, then written
+    assert await _totals() == [(org, current_month(), sum(range(1, 21)))]
+    assert len(await usage_rows()) == 20
+
+
+async def test_concurrent_calls_with_no_organization_lose_no_update(fake: FakeDriver, store: DatabaseUsage) -> None:
+    from bast import ai
+
+    fake.script(*(reply() for _ in range(12)))
+
+    async def one() -> None:
+        async with in_org(None):
+            await ai.generate("hi")
+
+    await asyncio.gather(*(one() for _ in range(12)))
+    await asyncio.wait_for(store.drained(), timeout=30)
+    assert await _totals() == [(NO_ORGANIZATION, current_month(), 12 * 24)]
+
+
+# --- reconciliation ----------------------------------------------------------------------------------------
+
+
+async def test_reconcile_totals_recomputes_a_month_from_its_usage_rows(store: DatabaseUsage) -> None:
+    from bast.ai.models import AiTotal, AiUsage
+    from bast.ai.usage_store import reconcile_totals
+
+    acme, bolt = await new_organization("Acme"), await new_organization("Bolt")
+    month = current_month()
+    await store.record(_row(acme, action="kept"))
+    await store.record(_row(acme, action="deleted"))
+    await store.record(_row(None))
+    async with bast.context(actor=READER, org=None, label="test.retention"):
+        await (await AiUsage.where(action="deleted").first_or_fail()).delete()
+        await AiTotal(organization_id=bolt, month=month, version=1, total_micros=99).save()  # no rows behind it
+    assert await _totals() == sorted([(acme, month, 48), (bolt, month, 99), (NO_ORGANIZATION, month, 24)])
+
+    assert await reconcile_totals(month) == 2  # Acme's and Bolt's changed; no organization's was right
+    assert await _totals() == sorted([(acme, month, 24), (bolt, month, 0), (NO_ORGANIZATION, month, 24)])
+    assert await reconcile_totals(month) == 0
+    await store.record(_row(acme))  # a record after the repair adds to the repaired total
+    assert (acme, month, 48) in await _totals()
+
+
+# --- migration (R39) ---------------------------------------------------------------------------------------
+
+
+def test_the_apps_migration_creates_the_totals_table_and_its_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fresh_process: None
+) -> None:
+    """Bast ships no migration for its own tables (R8): the app's `migration:create` writes it."""
+    import sys
+
+    from click.testing import CliRunner
+
+    from bast import cli
+    from bast.database import engine as bast_db
+    from tests.ai.usage_app import SECRET, WITH_DATABASE, config_package
+
+    package = config_package(tmp_path, monkeypatch, WITH_DATABASE, free=False)
+    (tmp_path / "ai_totals_app.py").write_text(
+        "from bast import Bast, Settings\n"
+        f"app = Bast(features={list(WITH_DATABASE)!r}, settings=Settings(ai_model='default'), "
+        f"config_package={package!r})\n"
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("DATABASE_URL", f"sqlite+aiosqlite:///{tmp_path}/migrate.db")
+    monkeypatch.setenv("APP_KEY", SECRET.get_secret_value())
+    monkeypatch.setattr(sys, "path", [str(tmp_path), *sys.path])
+    try:
+        result = CliRunner().invoke(cli.main, ["--app", "ai_totals_app:app", "migration:create", "-m", "ai"])
+        assert result.exit_code == 0, result.output
+        [revision] = sorted((tmp_path / "migrations" / "versions").glob("*.py"))
+        source = revision.read_text()
+    finally:
+        sys.modules.pop("ai_totals_app", None)
+        bast_db.reset()
+    assert "op.create_table('bast_ai_totals'" in source, source
+    assert "sa.UniqueConstraint('organization_id', 'month', 'version'" in source, source
+    usage = source.split("op.create_table('bast_ai_usage'", 1)[1].split("op.create_table(", 1)[0]
+    assert "sa.Column('record_id'" in usage, usage

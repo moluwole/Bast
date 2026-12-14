@@ -37,7 +37,7 @@ models = {{
 FREE = """
     "free": {{"provider": "main", "model": "m-free", "retries": 0}},"""
 
-REGISTERED = (bast.ai.actions.SetAiLimit, bast.ai.models.AiUsage, bast.ai.models.AiLimit)
+REGISTERED = (bast.ai.actions.SetAiLimit, bast.ai.models.AiUsage, bast.ai.models.AiLimit, bast.ai.models.AiTotal)
 """Imported at collection, before any registry snapshot: a framework model or action first imported inside one is
 forgotten on exit, and the next app would find its module imported and nothing registered."""
 

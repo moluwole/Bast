@@ -1,4 +1,4 @@
-"""The monthly limit: checked before each call from the month's usage rows, `AI_USAGE_LIMIT` the default and
+"""The monthly limit: checked before each call from the month's running total, `AI_USAGE_LIMIT` the default and
 `set_ai_limit` the per-organization override, refused at startup when no store is shared between processes."""
 
 import asyncio
@@ -414,18 +414,6 @@ async def test_unlimited_check_reads_only_the_limit(fake: FakeDriver, monkeypatc
     org = await new_organization("Acme")
     await _ask(org)
     await _ask(None)
-
-
-def test_usage_index_is_organization_then_month_covering_the_cost(app: Bast) -> None:
-    """The limit check's sum reads the index alone: organization, month, then the cost it adds up."""
-    from bast.ai.models import AiUsage
-
-    indexes = {str(index.name): tuple(column.name for column in index.columns) for index in AiUsage.__table__.indexes}
-    assert indexes["ix_bast_ai_usage_organization_id_month_cost_micros"] == ("organization_id", "month", "cost_micros")
-    indexed = set(indexes.values())
-    assert ("organization_id", "month") not in indexed  # the covering index serves the same lookups
-    assert ("organization_id",) not in indexed
-    assert ("month",) not in indexed
 
 
 @pytest.mark.parametrize("limit", [None])

@@ -1,8 +1,9 @@
-"""The `ai` feature's tables, with `database` on: usage records and per-organization limits.
+"""The `ai` feature's tables, with `database` on: usage records, each month's running total, and per-organization
+limits.
 
-Neither is served on any door (no `Meta.expose`, no tools): `set_ai_limit` is the only way in, and the records
-are read through `ai.usage()`. Both are global (the usage store writes and reads them across organizations
-itself). Money is integer millionths (`bast.ai.usage_store.to_micros`): Bast's `Decimal` columns keep 2 places.
+None is served on any door (no `Meta.expose`, no tools): `set_ai_limit` is the only way in, and the totals are
+read through `ai.usage()`. All are global (the usage store writes and reads them across organizations itself).
+Money is integer millionths (`bast.ai.usage_store.to_micros`): Bast's `Decimal` columns keep 2 places.
 """
 
 from typing import ClassVar, Literal
@@ -16,6 +17,9 @@ class AiUsage(Model):
     organization_id: int | None
     month: str = field(max_length=7)
     """The UTC calendar month the record was written in, `"YYYY-MM"`."""
+    record_id: str = field(max_length=32, unique=True)
+    """Made by the usage store before the first write (a uuid4, in hex): a retry of a write that in fact landed
+    finds it and does not count the record twice."""
     actor_type: str
     actor_id: str | None
     action: str
@@ -40,8 +44,8 @@ class AiUsage(Model):
     """The provider's classification of a refusal, when it gave one: a category, never content."""
 
     _bast_indexes: ClassVar[tuple[tuple[tuple[str, ...], str | None], ...]] = (
-        # the limit check's sum of one organization's month, read from the index alone once Postgres has vacuumed
-        (("organization_id", "month", "cost_micros"), None),
+        # the history's reads: a month's rows (retention, `reconcile_totals`), and one organization's in it
+        (("month", "organization_id"), None),
     )
 
     class Meta:
@@ -59,5 +63,32 @@ class AiLimit(Model):
 
     class Meta:
         table = "bast_ai_limits"
+        global_model = True
+        requires = ("ai", "database")
+
+
+class AiTotal(Model):
+    """An organization's running total for one month, in millionths: what the limit check and `ai.usage()` read.
+
+    Added to in the transaction that writes each priced usage record (`bast.ai.usage_store.DatabaseUsage`), so
+    a record and its cost land together or not at all. One row per organization and month: an increment
+    writes the next `version` of the row and deletes the one it read, in that order, and the unique key over
+    (organization, month, version) makes two increments that read the same row conflict, so one retries
+    rather than losing the other's cost (optimistic concurrency, through the public model API). The usage rows
+    are the history: `bast.ai.usage_store.reconcile_totals` recomputes a month's totals from them."""
+
+    organization_id: int
+    """The organization's id; `NO_ORGANIZATION` (0, which no id is) for the calls made with no organization: a
+    NULL would not be one key on every database."""
+    month: str = field(max_length=7)
+    """The UTC calendar month, `"YYYY-MM"`."""
+    version: int
+    """1 for the month's first record, one more for each increment after it."""
+    total_micros: int
+
+    _bast_unique_together: ClassVar[tuple[tuple[str, ...], ...]] = (("organization_id", "month", "version"),)
+
+    class Meta:
+        table = "bast_ai_totals"
         global_model = True
         requires = ("ai", "database")

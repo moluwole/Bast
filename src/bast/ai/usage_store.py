@@ -14,6 +14,7 @@ exactly. A record holds counts, never content: no prompt, no answer, no key.
 import logging
 import time
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_CEILING, Decimal
@@ -238,6 +239,25 @@ def _reading() -> Any:
     )
 
 
+def _holding_context() -> Context | None:
+    """The current context when its session is in a transaction (it has queried or written), and so holds a
+    connection of the pool until its transaction ends."""
+    try:
+        ctx = current_context()
+    except MissingContextError:
+        return None
+    return ctx if ctx.has_session and ctx.session.in_transaction() else None
+
+
+def _check_reading() -> Any:
+    """Where a limit check reads (R36): in the current context's own transaction when it already holds a
+    connection, so a check never waits on the pool for a second one while the caller holds the first (a pool of
+    N, with N such callers, would otherwise deadlock until its timeout); else in a short context of its own, so
+    a caller that has not queried still holds no connection across the model call. Read in the caller's
+    transaction, the check sees the committed usage and the caller's own."""
+    return nullcontext() if _holding_context() is not None else _reading()
+
+
 def single_writer(database_url: str | None) -> bool:
     """Whether `DATABASE_URL` names SQLite, whose one writer at a time is whoever holds its write lock."""
     return database_url is not None and database_url.split(":", 1)[0].split("+", 1)[0] == "sqlite"
@@ -296,7 +316,7 @@ class DatabaseUsage:
     async def check(self, organization_id: int | None, *, priced: bool = True) -> Decimal | None:
         total, limit = Decimal(0), None
         try:
-            async with _reading():
+            async with _check_reading():
                 limit = await self._limit_for(organization_id)
                 if limit and priced:
                     total = await self._total(organization_id, current_month())

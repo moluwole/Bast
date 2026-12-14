@@ -18,7 +18,7 @@ from bast.hooks import get_hooks
 from bast.errors import AiLimitReached, AiUnavailable, ConfigurationError, InvalidInput, PolicyDenied
 from bast.pipeline import run_action
 from bast.testing.ai import fake_ai
-from tests.ai.usage_app import build, frozen, in_org, new_organization, reply, tables
+from tests.ai.usage_app import build, database_url, frozen, in_org, new_organization, reply, tables
 
 if TYPE_CHECKING:
     from bast.ai import AiRuntime
@@ -468,3 +468,75 @@ async def test_calls_that_always_time_out_still_reach_the_limit(fake: FakeDriver
         get_hooks().ai = runtime
     assert calls == 5  # each estimate is 1 × 4 + 16,000 × 20 per million = 0.320004: four reach 1.00
     assert len(slow.requests) == 4
+
+
+# --- R36: the check reads on the context's own session once it holds a connection ------------------
+
+
+async def test_a_check_after_a_query_reads_on_the_contexts_own_session(
+    fake: FakeDriver, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A context that has queried holds a connection: the check reads in its transaction instead of opening a
+    context (and taking a second connection) of its own."""
+    from bast import ai
+    from bast.organizations import Organization
+
+    def no_second_context() -> object:
+        raise AssertionError("the check opened a context of its own")
+
+    org = await new_organization("Acme")
+    monkeypatch.setattr("bast.ai.usage_store._reading", no_second_context)
+    fake.script(reply())
+    async with in_org(org):
+        assert await Organization.query().count() >= 1  # the context now holds its connection
+        assert await ai.generate("hi") == "ok"
+
+
+async def test_a_check_in_its_own_transaction_counts_the_actions_usage(fake: FakeDriver) -> None:
+    """Read in the action's transaction, the check sees the committed usage and the action's own (here, the
+    first call's row, which on SQLite is written on the action's session after a write)."""
+    from bast import ai
+    from bast.organizations import Organization
+
+    org = await new_organization("Acme")
+    fake.script(reply(input=5, output=1), reply())  # 5 × 4 + 1 × 20 = 40 millionths: past 0.00003
+    async with in_org(org):
+        await Organization(name="Written", slug="written").save()
+        await ai.generate("hi")
+        with pytest.raises(AiLimitReached):
+            await ai.generate("again")
+
+
+async def test_a_check_before_any_query_leaves_the_session_without_a_connection(fake: FakeDriver) -> None:
+    """A context that has not queried holds no connection across the model call: the check keeps out of it."""
+    from bast import ai
+
+    org = await new_organization("Acme")
+    fake.script(reply())
+    async with in_org(org) as ctx:
+        await ai.generate("hi")
+        assert not ctx.session.in_transaction()
+
+
+ON_SQLITE = database_url(Path(".")).startswith("sqlite")
+
+
+@pytest.mark.skipif(ON_SQLITE, reason="server databases: SQLite keeps its own pool")
+async def test_a_check_after_a_query_needs_no_second_connection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fresh_process: None
+) -> None:
+    """With a pool of one, an action that has queried holds the only connection: the check still passes."""
+    from bast import ai
+    from bast.organizations import Organization
+
+    built = build(
+        tmp_path, monkeypatch, ai_usage_limit=Decimal(5), database_pool_size=1, database_max_overflow=0,
+        database_pool_timeout=1,
+    )
+    async with tables(built):
+        org = await new_organization("Acme")
+        with fake_ai(built) as fake:
+            fake.script(reply())
+            async with in_org(org):
+                await Organization.query().count()
+                assert await ai.generate("hi") == "ok"

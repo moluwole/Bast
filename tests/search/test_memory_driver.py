@@ -310,3 +310,45 @@ async def test_an_external_cursor_is_sealed(notes: Bast) -> None:
     with pytest.raises(InvalidInput) as other:
         await reader_search(org, "mention", first=1, after=cursor)
     assert other.value.details == {"after": "This cursor belongs to a different search"}
+
+
+def memory_settings(tmp_path: Path, app_key: str | None) -> Settings:
+    url = os.environ.get("TEST_DATABASE_URL") or f"sqlite+aiosqlite:///{tmp_path}/memory.db"
+    return Settings(_env_file=None, database_url=url, app_key=app_key, search_backend="memory")  # pyright: ignore[reportCallIssue]
+
+
+@pytest.mark.parametrize("app_key", [None, "", "short"], ids=["unset", "empty", "too-short"])
+def test_an_external_backend_without_a_usable_app_key_stops_startup(
+    tmp_path: Path, fresh_process: None, app_key: str | None
+) -> None:
+    """An external backend seals its cursors with a key from APP_KEY: without a usable one the app does not start
+    (rather than fail the first search with a next page). The message names APP_KEY, never a value. (No `auth`
+    here: with it, auth's own check refuses first.)"""
+    with pytest.raises(ConfigurationError, match=r"search backend.*APP_KEY") as refused:
+        Bast(features=["database", "search"], settings=memory_settings(tmp_path, app_key))
+    assert "short" not in str(refused.value)
+
+
+def test_an_external_backend_without_cryptography_stops_startup(
+    tmp_path: Path, fresh_process: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(sys.modules, "cryptography.hazmat.primitives.ciphers.aead", None)  # as if not installed
+    with pytest.raises(ConfigurationError, match=r"pip install cryptography"):
+        Bast(features=["database", "search"], settings=memory_settings(tmp_path, SECRET))
+
+
+def test_an_external_backend_with_app_key_and_cryptography_starts(tmp_path: Path, fresh_process: None) -> None:
+    Bast(features=["database", "search"], settings=memory_settings(tmp_path, SECRET))
+    assert runtime().driver.kind == "external"
+
+
+async def test_a_cursor_without_cryptography_is_a_configuration_error_not_a_crash(
+    notes: Bast, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The query-time defence: opening a cursor with the package gone is the same ConfigurationError."""
+    from bast.search.results import open_cursor
+
+    monkeypatch.setitem(sys.modules, "cryptography.hazmat.primitives.ciphers.aead", None)
+    monkeypatch.setitem(sys.modules, "cryptography.exceptions", None)
+    with pytest.raises(ConfigurationError, match=r"pip install cryptography"):
+        open_cursor("0123456789abcdef.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "0123456789abcdef")

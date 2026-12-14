@@ -20,6 +20,7 @@ from bast.search.config import LANGUAGES
 from bast.search.sql import check_full_text, ddl, language_settings
 from bast.search.tables import entries, state
 from bast.testing.database import wait_for_full_text
+from tests.search.conftest import SECRET
 from tests.support.search_db import insert_entry
 
 DIALECTS = ("postgresql", "mysql", "mariadb", "mssql", "sqlite")
@@ -161,7 +162,8 @@ async def test_startup_runs_the_full_text_check(fresh_process: None, monkeypatch
 
 
 async def test_memory_backend_has_no_full_text_check(fresh_process: None) -> None:
-    Bast(features=["database", "search"], settings=Settings(database_url="sqlite+aiosqlite://", search_backend="memory"))
+    memory = Settings(database_url="sqlite+aiosqlite://", search_backend="memory", app_key=SECRET)
+    Bast(features=["database", "search"], settings=memory)
     assert get_hooks().lifespans == ()
 
 

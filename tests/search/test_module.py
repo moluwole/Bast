@@ -10,6 +10,7 @@ from bast import Bast, Settings
 from bast.errors import ConfigurationError
 from bast.hooks import get_hooks
 from bast.search import runtime
+from tests.search.conftest import SECRET
 
 
 def config_package(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, body: str | None) -> str:
@@ -87,7 +88,7 @@ def test_config_file_sets_backend_and_language(
     fresh_process: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     package = config_package(tmp_path, monkeypatch, "cfg_search", 'backend = "memory"\nlanguage = "french"\n')
-    build(package)
+    build(package, Settings(database_url="sqlite+aiosqlite://", app_key=SECRET))  # an external backend needs it
     installed = runtime()
     assert (installed.backend, installed.language) == ("memory", "french")
 

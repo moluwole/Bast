@@ -3,7 +3,8 @@
 Off, `bast.search` is never imported. Installing reads the backend (`SEARCH_BACKEND`, else `config/search.py`,
 else `database`) and the language from `config/search.py`, installs the runtime, and adds the listeners that
 index searchable records as they are written (`bast.search.indexing`). An unknown backend is refused, naming the
-installed ones (`bast.search.drivers`); on an external backend, so is a model with both facets and a policy scope.
+installed ones (`bast.search.drivers`); on an external backend, so is a model with both facets and a policy scope,
+and so are a missing or short APP_KEY and a missing `cryptography` (its cursors are sealed).
 With the `database` backend, startup checks the database can search (SQL Server needs its Full-Text Search
 component), refuses when the search tables are missing (`panther search:migration`), and warns about each model whose
 search declaration changed since its entries were built (`bast.search.state`). With `jobs`, `ReindexSearch` is
@@ -38,6 +39,7 @@ class SearchModule(Module):
         except ConfigurationError as error:
             raise ConfigurationError(f"{where}: {error}" if from_file is not None else str(error)) from None
         if driver.kind == "external":
+            _check_cursor_sealing(app, backend)
             _refuse_scoped_facets(app, backend)
         from bast.search.indexing import install_listeners
 
@@ -48,6 +50,23 @@ class SearchModule(Module):
 
             # Checked when the app starts serving (install is synchronous), on the app's own database.
             hooks.lifespans = (*hooks.lifespans, startup_checks(lambda: app.database.engine))
+
+
+def _check_cursor_sealing(app: "Bast", backend: str) -> None:
+    """An external backend's cursors are sealed (AES-GCM, `cryptography`) with a key from APP_KEY
+    (`bast.search.results.seal_cursor`): without either, the app would start and fail the first search with a next
+    page. The message names the setting or the package, never a key."""
+    from bast.modules.auth import MIN_APP_KEY_BYTES
+    from bast.search.results import aesgcm
+
+    key = app.settings.app_key
+    secret = "" if key is None else key.get_secret_value()
+    if len(secret.encode()) < MIN_APP_KEY_BYTES:
+        raise ConfigurationError(
+            f"The {backend!r} search backend needs APP_KEY (at least {MIN_APP_KEY_BYTES} bytes): its cursors are "
+            "sealed with a key derived from it (run `panther generate:key`, or set it in the environment or .env)"
+        )
+    aesgcm()  # ConfigurationError naming `pip install cryptography` when the package is missing
 
 
 def _refuse_scoped_facets(app: "Bast", backend: str) -> None:

@@ -123,7 +123,8 @@ _NONCE_BYTES: Final = 12
 _KEY_CHARS: Final = 16
 
 
-def _aesgcm() -> Any:
+def aesgcm() -> Any:
+    """`cryptography`'s AESGCM class, or ConfigurationError naming the package to install (checked at startup too)."""
     try:
         from cryptography.hazmat.primitives.ciphers.aead import AESGCM
     except ImportError:
@@ -142,12 +143,12 @@ def seal_cursor(offset: int, key: str) -> str:
     `ConfigurationError` without a usable APP_KEY."""
     from bast.keys import derived_key
 
-    aesgcm = _aesgcm()
+    cipher = aesgcm()
     secret = derived_key(CURSOR_KEY_LABEL)
     if secret is None:
         raise ConfigurationError("An external search backend seals its cursors with a key from APP_KEY: set APP_KEY")
     nonce = os.urandom(_NONCE_BYTES)
-    sealed = aesgcm(secret).encrypt(nonce, offset.to_bytes(4, "big"), key.encode())
+    sealed = cipher(secret).encrypt(nonce, offset.to_bytes(4, "big"), key.encode())
     return f"{key}.{base64.urlsafe_b64encode(nonce + sealed).decode().rstrip('=')}"
 
 
@@ -155,8 +156,6 @@ def open_cursor(cursor: str, key: str) -> int:
     """The offset a `seal_cursor` cursor carries, opened with APP_KEY, APP_KEY_NEXT or an APP_KEY_PREVIOUS; or
     `InvalidInput` (details key `after`), as `decode_cursor` refuses one: not a sealed cursor (changed, sealed with
     another key, or too long), another search's, or `MAX_DEPTH` or more deep."""
-    from cryptography.exceptions import InvalidTag
-
     from bast.keys import candidate_keys
 
     if not isinstance(cursor, str) or len(cursor) > MAX_CURSOR_CHARS:  # pyright: ignore[reportUnnecessaryIsInstance]
@@ -170,11 +169,13 @@ def open_cursor(cursor: str, key: str) -> int:
         raw = base64.urlsafe_b64decode(body + "=" * (-len(body) % 4))
     except (ValueError, binascii.Error):
         raise _refused("Not a search cursor") from None
-    aesgcm = _aesgcm()
+    cipher = aesgcm()
+    from cryptography.exceptions import InvalidTag  # installed: aesgcm() found the package
+
     nonce, sealed = raw[:_NONCE_BYTES], raw[_NONCE_BYTES:]
     for secret in candidate_keys(CURSOR_KEY_LABEL):
         try:
-            opened = aesgcm(secret).decrypt(nonce, sealed, key.encode())
+            opened = cipher(secret).decrypt(nonce, sealed, key.encode())
         except (InvalidTag, ValueError):
             continue
         offset = int.from_bytes(opened, "big")

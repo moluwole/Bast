@@ -219,7 +219,7 @@ the caller may see was found; past 10 batches of hidden candidates the page ends
 search of a word that many hidden records hold can come back short, or empty, though visible records hold it too.
 Such a backend's cursor counts the candidates the scopes hid as well as the hits, so it is **sealed** with a key
 derived from `APP_KEY` (AES-GCM, with the `cryptography` package): it reads as nothing, and a changed one is refused.
-Paging on such a backend needs `APP_KEY` set and `cryptography` installed. How long a search takes still grows with
+So such a backend needs `APP_KEY` (at least 32 bytes) and the `cryptography` package: the app does not start without them. How long a search takes still grows with
 the hidden candidates it reads. Such a backend counts facets in its own index, which holds every record, so a model
 that declares both `facets` and a policy scope stops startup on it, and a search asking for its facets is refused
 if a scope is registered after startup.

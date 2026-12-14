@@ -320,3 +320,22 @@ async def test_two_saves_of_one_record_both_commit_and_leave_the_last_text(
         title = (await shop().Contract.find_or_fail(contract_id)).title  # the second's, unless it changed nothing
     found = [(row["record_id"], row["text_1"]) for row in await rows(searchshop)]
     assert found == ([(contract_id, title)] if title else [])
+
+
+async def test_deleting_records_deletes_their_entries_by_primary_key_on_mysql(searchshop: Bast) -> None:
+    """A deleted record's entries go; on MySQL and MariaDB by their primary key (ids read first), so the delete
+    takes no gap lock where a record has no entry."""
+    from bast._dialects import MYSQL_FAMILY
+
+    org = await make_org("acme")
+    kept, gone, empty = await make_contract(org, "Kept"), await make_contract(org, "Gone"), await make_contract(org, "")
+    with search_statements(searchshop) as seen:
+        async with context(actor=SYSTEM, org=org):
+            for contract_id in (gone, empty):
+                await (await shop().Contract.find_or_fail(contract_id)).delete()
+    assert [row["record_id"] for row in await rows(searchshop)] == [kept]
+    async with engine_of(searchshop).connect() as conn:
+        mysql = dialect_name(conn) in MYSQL_FAMILY
+    deletes = [s for s in seen if s.lstrip().upper().startswith("DELETE")]
+    if mysql:
+        assert deletes and all("search_entries.id IN" in s for s in deletes), deletes

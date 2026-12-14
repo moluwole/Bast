@@ -6,18 +6,20 @@ records loaded for them and the facet counts, is built on it. The join to the mo
 an entry whose record is gone. An entry matches only its own organization's record (`organization_id` equal on
 both sides, or null for a global model), so a stray entry can never surface in another organization.
 
-    SELECT record_id, score, source, passage, text_1 .. text_4 FROM (
+    SELECT ranked.record_id, ranked.score, ranked.source, ranked.passage, search_entries.text_1 .. text_4 FROM (
         SELECT *, ROW_NUMBER() OVER (PARTITION BY record_id ORDER BY score DESC, source, passage) AS nth FROM (
-            SELECT contracts.id AS record_id, <score> AS score, search_entries.source, ...
+            SELECT search_entries.id AS entry_id, contracts.id AS record_id, <score> AS score, search_entries.source, ...
             FROM <match source> JOIN contracts ON search_entries.model = 'Contract'
                 AND search_entries.record_id = contracts.id AND search_entries.organization_id = contracts.organization_id
             WHERE <scoped conditions> AND <match>
         ) AS matched
-    ) AS ranked
+    ) AS ranked JOIN search_entries ON search_entries.id = ranked.entry_id
     WHERE nth = 1 ORDER BY score DESC, record_id LIMIT <size + 1> OFFSET <offset>
 
 The score is computed in the innermost `SELECT`, next to the match, since SQLite's `bm25` and MySQL's `MATCH`
-work only there. A hit is one record: its best entry wins (`nth = 1`)."""
+work only there. A hit is one record: its best entry wins (`nth = 1`). The window and the sort carry only narrow
+columns; the entry's text is joined back by its id for the page's rows alone, so a broad query over long bodies
+never sorts their text."""
 
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal
@@ -56,7 +58,8 @@ class DatabaseDriver:
         self.language = language
 
     def _matched(self, query: "Query[Any]", ctx: Context, terms: Terms) -> Subquery:
-        """Every entry that matches `terms` and whose record `query` allows in `ctx`, with its score."""
+        """Every entry that matches `terms` and whose record `query` allows in `ctx`, with its score (and its id,
+        not its text)."""
         model = query.model
         info = model.__bast__
         table = model.__table__
@@ -71,11 +74,11 @@ class DatabaseDriver:
         statement = (
             query.scoped_select(ctx)
             .with_only_columns(
+                entries.c.id.label("entry_id"),
                 table.c.id.label("record_id"),
                 match.score.label("score"),
                 entries.c.source,
                 entries.c.passage,
-                *(entries.c[name] for name in TEXT_COLUMNS),
             )
             .select_from(match.source.join(table, on))
             .where(match.where)
@@ -96,8 +99,9 @@ class DatabaseDriver:
                 ranked.c.score,
                 ranked.c.source,
                 ranked.c.passage,
-                *(ranked.c[name] for name in TEXT_COLUMNS),
+                *(entries.c[name] for name in TEXT_COLUMNS),
             )
+            .select_from(ranked.join(entries, entries.c.id == ranked.c.entry_id))
             .where(ranked.c.nth == 1)
             .order_by(ranked.c.score.desc(), ranked.c.record_id.asc())
             .offset(offset)

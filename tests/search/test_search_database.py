@@ -345,3 +345,38 @@ async def test_long_body_is_found(searchshop: Bast) -> None:
     hit = page.hits[0]
     assert len(hit.snippet.split()) <= 32
     assert [hit.snippet[start:end] for start, end in hit.matches] == ["zebra", "crossing"]
+
+
+async def test_ranking_reads_the_text_only_for_the_page(searchshop: Bast, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The window and the sort run over narrow columns (entry id, record id, score, source, passage): no subquery of
+    the ranking statement carries an entry's text, which is joined back only for the page's rows. A broad query
+    over long bodies then sorts small rows, not every matched entry's text."""
+    from sqlalchemy import Select
+    from sqlalchemy.ext.asyncio import AsyncSession
+    from sqlalchemy.sql import visitors
+    from sqlalchemy.sql.selectable import Subquery
+
+    from bast.search.sql import TEXT_COLUMNS
+
+    org = await make_org("acme")
+    found = await make_contract(org, "Late fee schedule", "payment terms")
+    statements: list[Select[Any]] = []
+    execute = AsyncSession.execute
+
+    async def recording(self: AsyncSession, statement: Any, *args: Any, **kwargs: Any) -> Any:
+        if isinstance(statement, Select):
+            statements.append(statement)
+        return await execute(self, statement, *args, **kwargs)
+
+    monkeypatch.setattr(AsyncSession, "execute", recording)
+    page = await search(CLERK, org, "late fee")
+    assert ids(page) == [found]
+    assert [hit.snippet for hit in page.hits] == ["Late fee schedule"]  # the text, joined back for the page
+
+    def subqueries(statement: Select[Any]) -> list[Subquery]:
+        return [element for element in visitors.iterate(statement) if isinstance(element, Subquery)]
+
+    [ranking] = [s for s in statements if any(sub.name == "ranked" for sub in subqueries(s))]
+    carried = {(sub.name, name) for sub in subqueries(ranking) for name in sub.c.keys() if name in TEXT_COLUMNS}
+    assert carried == set()
+    assert {column.name for column in ranking.selected_columns} >= set(TEXT_COLUMNS)

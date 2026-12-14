@@ -351,14 +351,21 @@ async def _check_reading() -> AsyncGenerator[None]:
         yield
 
 
+_SQLALCHEMY_OUTAGES: Final = frozenset({"DBAPIError", "TimeoutError", "DisconnectionError"})
+"""SQLAlchemy's errors that say the database could not be used: a driver's error (its `DBAPIError`), the pool
+giving up waiting for a connection (its own `TimeoutError`, not the built-in one) and a dropped connection."""
+
+
 def _outage(exc: BaseException) -> bool:
     """Whether `exc` says the database could not be used: a connection or timeout error (`OSError`), a driver's
-    error (which SQLAlchemy wraps in its `DBAPIError`, matched by name: `bast.ai` imports no SQLAlchemy), or an
-    increment that kept conflicting. Anything else (a misused session, a warning raised as an error) is a fault,
-    which is not logged as the store being down."""
+    error, the pool giving up or a dropped connection (SQLAlchemy's `_SQLALCHEMY_OUTAGES`, matched by name and
+    module: `bast.ai` imports no SQLAlchemy), or an increment that kept conflicting. Anything else (a misused
+    session, a warning raised as an error) is a fault, which is not logged as the store being down (R48, R51)."""
     if isinstance(exc, (OSError, InvalidInput, _Conflict)):
         return True
-    return any(cls.__name__ == "DBAPIError" and cls.__module__ == "sqlalchemy.exc" for cls in type(exc).__mro__)
+    return any(
+        cls.__name__ in _SQLALCHEMY_OUTAGES and cls.__module__ == "sqlalchemy.exc" for cls in type(exc).__mro__
+    )
 
 
 def _current_or_none() -> Context | None:

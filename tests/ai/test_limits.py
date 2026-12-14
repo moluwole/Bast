@@ -18,7 +18,17 @@ from bast.hooks import get_hooks
 from bast.errors import AiLimitReached, AiUnavailable, ConfigurationError, InvalidInput, PolicyDenied
 from bast.pipeline import run_action
 from bast.testing.ai import fake_ai
-from tests.ai.usage_app import build, database_url, frozen, in_org, new_organization, reply, tables
+from tests.ai.usage_app import (
+    STARVED_POOL,
+    build,
+    database_url,
+    frozen,
+    holding_the_only_connection,
+    in_org,
+    new_organization,
+    reply,
+    tables,
+)
 
 if TYPE_CHECKING:
     from bast.ai import AiRuntime
@@ -617,3 +627,39 @@ async def test_a_check_after_a_query_needs_no_second_connection(
             async with in_org(org):
                 await Organization.query().count()
                 assert await ai.generate("hi") == "ok"
+
+
+@pytest.mark.skipif(ON_SQLITE, reason="server databases: SQLite keeps its own pool")
+async def test_a_starved_pool_at_the_check_is_an_outage_not_a_bug(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fresh_process: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Quinn M1 (R51): a check that cannot get a pooled connection meets SQLAlchemy's pool `TimeoutError`, which
+    is not a driver error: it is still the database being unusable, so the call fails closed with
+    `AiUnavailable` (retry after `OUTAGE_RETRY_AFTER`), logged as the store being down, not as a bug in Bast."""
+    from bast.ai.usage_store import OUTAGE_RETRY_AFTER
+
+    class AskOnce(bast.Action):
+        """Asks the model once, without querying first: its limit check needs a connection of its own."""
+
+        policy = "public"
+        mutates = False
+
+        async def handle(self, ctx: bast.Context) -> str:
+            from bast import ai
+
+            return await ai.generate("hi")
+
+    built = build(tmp_path, monkeypatch, ai_usage_limit=Decimal(5), **STARVED_POOL)
+    async with tables(built):
+        org = await new_organization("Acme")
+        with fake_ai(built) as fake:
+            fake.script(reply())
+            async with holding_the_only_connection():
+                with pytest.raises(AiUnavailable) as raised:
+                    await run_action(spec_for(AskOnce), {}, actor=ADMIN, organization_id=org, via="internal")
+            assert raised.value.retry_after == OUTAGE_RETRY_AFTER
+            assert fake.requests == []
+    logged = [(r.levelname, r.getMessage()) for r in caplog.records if r.name == "bast.ai.usage_store"]
+    assert logged == [
+        ("WARNING", "AI usage store (database) unavailable during a limit check (TimeoutError): the call is refused")
+    ]

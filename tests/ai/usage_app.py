@@ -5,6 +5,7 @@ else a SQLite file in the test's directory), and its tables are dropped through 
 safe-to-empty guard.
 """
 
+import asyncio
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from decimal import Decimal
@@ -123,6 +124,33 @@ async def new_organization(name: str) -> int:
         org = Organization(name=name, slug=name.lower())
         await org.save()
         return org.id
+
+
+STARVED_POOL: dict[str, Any] = {"database_pool_size": 1, "database_max_overflow": 0, "database_pool_timeout": 0.3}
+"""A pool of one that gives up after 0.3 s: held by `holding_the_only_connection`, it is starved."""
+
+
+@asynccontextmanager
+async def holding_the_only_connection() -> AsyncGenerator[None]:
+    """Another context queries and keeps its connection until the block ends: with `STARVED_POOL`, anything else
+    that needs a connection waits on the pool, which gives up with SQLAlchemy's pool `TimeoutError`."""
+    from bast.ai.models import AiUsage
+
+    held, release = asyncio.Event(), asyncio.Event()
+
+    async def hold() -> None:
+        async with bast.context(actor=bast.system("holder"), org=None, label="test.hold"):
+            await AiUsage.query().count()
+            held.set()
+            await release.wait()
+
+    holder = asyncio.create_task(hold())
+    await asyncio.wait_for(held.wait(), timeout=5)
+    try:
+        yield
+    finally:
+        release.set()
+        await holder
 
 
 def frozen(monkeypatch: pytest.MonkeyPatch) -> Callable[[str], None]:

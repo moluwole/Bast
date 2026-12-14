@@ -354,7 +354,9 @@ attempt is recorded as `cancelled`, at an estimated cost (below).
 
 The deadline bounds the limit check and the attempts, not the usage write: a reply that arrived in time is
 never turned into `AiUnavailable` because recording it was slow. A limit check that has not answered by the
-deadline (a starved connection pool, a slow store) fails closed: `AiUnavailable`, and nothing is sent.
+deadline (a starved connection pool, a slow store) fails closed: `AiUnavailable`, and nothing is sent. So does
+one whose pool gave up waiting for a connection first (`DATABASE_POOL_TIMEOUT`) or lost its connection: that is
+the store being unavailable, logged as such, not a bug.
 
 **The connection pool.** With the database store, the limit check of an action that already holds a
 connection reads on that connection, so it never waits for a second one. Each usage record is written on a
@@ -844,7 +846,7 @@ cannot pass by skipping.
 | `the fake driver has no scripted reply left (request #n)` | a test made a call it did not script | script it with `fake.script(...)`, or find the unexpected call |
 | `AiUnavailable` with no provider outage | the usage store is down: the database store fails its check closed always, the Redis store only when `AI_USAGE_LIMIT` is set | check the database or Redis; see the warning in the log |
 | `AI model 'x' has no price, and this organization has a usage limit: give it a price` | an organization's own limit (a `bast_ai_limits` row) is positive, and the call's model has no price, so its calls would count nothing | add `price` to the model, or set that organization's limit to `0` |
-| `internal_error` (500) from a call, and an ERROR line `AI usage limit check failed (...), not an outage` | the check failed for a reason that is not the database being down (a bug in Bast or the app's use of the session): the line names the error's type | report it with the type and the traceback of a debug run |
+| `internal_error` (500) from a call, and an ERROR line `AI usage limit check failed (...), not an outage` | the check failed for a reason that is not the database being down (a bug in Bast or the app's use of the session; a full pool or a dropped connection is `AiUnavailable` instead): the line names the error's type | report it with the type and the traceback of a debug run |
 | `internal_error` (500) from a call, and an ERROR line `the driver failed (KeyError)` | a bug in the driver: the line has its type and traceback frames, not its message | fix the driver, or report it to its package |
 
 ## Related

@@ -13,6 +13,7 @@ from typing import Any
 
 import pytest
 import sqlalchemy as sa
+import sqlalchemy.exc as sa_exc
 
 import bast
 from bast import Bast
@@ -1104,3 +1105,32 @@ async def test_a_check_error_that_is_not_an_outage_is_not_logged_as_one(
     logged = [(r.levelname, r.getMessage()) for r in caplog.records if r.name == "bast.ai.usage_store"]
     assert logged == [("ERROR", "AI usage limit check failed (InvalidRequestError), not an outage: the call is refused")]
     assert fake.requests == []
+
+
+# --- what counts as an outage (R51, Quinn M1 and L1) -----------------------------------------------------------
+
+
+def _named(name: str, module: str, base: type[Exception] = Exception) -> type[Exception]:
+    return type(name, (base,), {"__module__": module})
+
+
+@pytest.mark.parametrize(
+    ("error", "outage"),
+    [
+        pytest.param(OSError("connection refused"), True, id="oserror"),
+        pytest.param(TimeoutError(), True, id="builtin-timeout"),
+        pytest.param(sa_exc.OperationalError("SELECT 1", {}, Exception("gone")), True, id="dbapi-error"),
+        pytest.param(sa_exc.TimeoutError("QueuePool limit reached"), True, id="pool-timeout"),
+        pytest.param(sa_exc.DisconnectionError("connection invalidated"), True, id="disconnection"),
+        pytest.param(sa_exc.InvalidRequestError("concurrent operations"), False, id="misused-session"),
+        pytest.param(_named("TimeoutError", "an_app.errors")(), False, id="timeout-of-another-module"),
+        pytest.param(_named("DisconnectionError", "an_app.errors")(), False, id="disconnection-of-another-module"),
+        pytest.param(RuntimeError("a bug"), False, id="anything-else"),
+    ],
+)
+def test_what_counts_as_an_outage(error: Exception, outage: bool) -> None:
+    """The database could not be used (a connection, a driver's error, SQLAlchemy's pool giving up or a dropped
+    connection, matched by name and module) is an outage; a misused session or any other error is a fault."""
+    from bast.ai.usage_store import _outage  # pyright: ignore[reportPrivateUsage]
+
+    assert _outage(error) is outage

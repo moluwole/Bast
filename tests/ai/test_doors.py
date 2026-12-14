@@ -19,7 +19,7 @@ from bast.ai.drivers.fake import FakeDriver
 from bast.testing import ALL_DOORS, Result, TestClient, Via
 from bast.testing.ai import fake_ai
 from bast.testing.database import create_tables, drop_tables, test_database_url
-from tests.ai.usage_app import SECRET, config_package, in_org, reply
+from tests.ai.usage_app import STARVED_POOL, SECRET, config_package, holding_the_only_connection, in_org, reply
 from bast.database import engine as bast_db
 
 import sys
@@ -37,8 +37,14 @@ def limit() -> Decimal | None:
 
 
 @pytest.fixture
+def pool() -> dict[str, Any]:
+    """Pool settings for the app: the defaults unless a test asks for others."""
+    return {}
+
+
+@pytest.fixture
 async def client(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fresh_process: None, limit: Decimal | None
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fresh_process: None, limit: Decimal | None, pool: dict[str, Any]
 ) -> AsyncIterator[TestClient]:
     sys.modules.pop(APP, None)
     package = config_package(tmp_path, monkeypatch, FEATURES, free=False)
@@ -54,6 +60,7 @@ async def client(
         ai_usage_limit=limit,
         database_url=test_database_url(tmp_path),
         realtime_broker="memory",
+        **pool,
     )
     app = Bast(modules=[APP], features=list(FEATURES), settings=settings, config_package=package)
     engine = app.database.engine
@@ -120,6 +127,31 @@ async def test_unavailable_on_every_door(
         [error] = result.raw.json()["errors"]
         assert error["extensions"]["retryAfter"] == 7
     assert "database was busy" not in caplog.text
+
+
+ON_SQLITE = test_database_url(Path(".")).startswith("sqlite")
+
+
+@pytest.mark.skipif(ON_SQLITE, reason="server databases: SQLite keeps its own pool")
+@pytest.mark.parametrize("pool", [STARVED_POOL])
+@pytest.mark.parametrize("limit", [Decimal(5)])
+async def test_a_starved_pool_at_the_check_is_a_503_over_rest(
+    client: TestClient, fake: FakeDriver, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Quinn M1 (R51): a limit check that cannot get a pooled connection is answered 503 `ai_unavailable` with
+    `Retry-After`, as an outage of the store, not a 500 logged as a bug in Bast."""
+    from bast.ai.usage_store import OUTAGE_RETRY_AFTER
+
+    fake.script(reply())
+    async with holding_the_only_connection():
+        result = await client.call("summarise", {"text": "x"}, via="rest")
+    assert (result.status, result.error) == (503, "ai_unavailable")
+    assert result.raw.headers["Retry-After"] == str(OUTAGE_RETRY_AFTER)  # pyright: ignore[reportOptionalMemberAccess]
+    assert fake.requests == []
+    assert [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR] == []
+    assert [r.getMessage() for r in caplog.records if r.name == "bast.ai.usage_store"] == [
+        "AI usage store (database) unavailable during a limit check (TimeoutError): the call is refused"
+    ]
 
 
 @DOORS

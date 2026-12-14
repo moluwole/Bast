@@ -19,7 +19,17 @@ from bast.ai.usage_store import RECORD_TIMEOUT, RETRY_QUEUE_SIZE, SHUTDOWN_DRAIN
 from bast.hooks import get_hooks
 from bast.pipeline import run_action
 from bast.testing.ai import fake_ai
-from tests.ai.usage_app import build, database_url, in_org, new_organization, reply, tables, usage_rows
+from tests.ai.usage_app import (
+    STARVED_POOL,
+    build,
+    database_url,
+    holding_the_only_connection,
+    in_org,
+    new_organization,
+    reply,
+    tables,
+    usage_rows,
+)
 
 ON_SQLITE = database_url(Path(".")).startswith("sqlite")
 
@@ -236,6 +246,33 @@ async def test_a_starved_pool_does_not_fail_the_group_and_every_row_lands(
             await asyncio.wait_for(ai_runtime.usage.drained(), timeout=10)
             assert [r.outcome for r in await usage_rows()] == ["succeeded"] * 3
             await ai_runtime.usage.close()
+
+
+@pytest.mark.skipif(ON_SQLITE, reason="server databases: SQLite keeps its own pool")
+async def test_a_record_that_cannot_get_a_pooled_connection_is_queued_as_an_outage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fresh_process: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Quinn M1 (R51), the record's side: SQLAlchemy's pool `TimeoutError` (here before the record's own timeout)
+    is an outage, so the record is queued and logged as the store being down, and lands once the pool frees."""
+    monkeypatch.setattr("bast.ai.usage_store.RECORD_TIMEOUT", 5.0)  # the pool gives up first, at 0.3 s
+    monkeypatch.setattr("bast.ai.usage_store.RETRY_FIRST_WAIT", 60.0)  # no retry while the pool is held
+    async with tables(build(tmp_path, monkeypatch, **STARVED_POOL)):
+        ai_runtime = get_hooks().ai
+        assert ai_runtime is not None and isinstance(ai_runtime.usage, DatabaseUsage)
+        store = ai_runtime.usage
+        try:
+            async with holding_the_only_connection():
+                await asyncio.wait_for(store.record(_row()), timeout=4)
+                assert len(store._pending) == 1  # pyright: ignore[reportPrivateUsage]
+            logged = [(r.levelname, r.getMessage()) for r in caplog.records if r.name == "bast.ai.usage_store"]
+            assert logged == [(
+                "WARNING",
+                "AI usage store (database) unavailable during a record (TimeoutError): the record is queued for retry"
+                " (1 queued, 0 dropped as the queue was full, since the last warning)",
+            )]
+        finally:
+            await store.close()  # the shutdown drain writes it, the pool free again
+        assert [r.action for r in await usage_rows()] == ["test.call"]
 
 
 # --- the shutdown drain (Cody L1, L2; Quinn L3) ------------------------------------------------------------

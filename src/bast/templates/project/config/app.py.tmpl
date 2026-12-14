@@ -40,6 +40,8 @@ you which when the app starts.
                      it needs REDIS_URL and `pip install 'Bast[cache]'`; CACHE_STORE=memory needs neither.
     "reports"        report classes (bast.reports.Report): counts, sums and date buckets as rows or chart
                      series, served like any action. Needs "database".
+    "ai"             named models from config/ai.py, each behind a provider's driver. Needs config/ai.py
+                     and, for a provider's own driver, `pip install 'Bast[anthropic]'` or `'Bast[openai]'`.
 """
 
 features: list[str] = []

@@ -18,7 +18,7 @@ start with a message naming the fix. It never waits for the first request:
 
 | Mistake | What Bast says (abridged) |
 |---|---|
-| A misspelled feature | `Unknown feature 'databse': the features are observability, database, auth, organizations, audit, jobs, mail, storage, notifications, mcp, realtime, views, rate_limits, cache, reports` |
+| A misspelled feature | `Unknown feature 'databse': the features are observability, database, auth, organizations, audit, jobs, mail, storage, notifications, mcp, realtime, views, rate_limits, cache, reports, ai` |
 | A missing dependency | `'auth' needs 'database': add it to features in config/app.py` |
 | A missing setting | `DATABASE_URL is not set: the 'database' feature needs it` |
 | A weak or missing key | `APP_KEY is not set: it signs access tokens`, `APP_KEY must be at least 32 bytes long` |
@@ -54,6 +54,7 @@ and a `.env` with a fresh `APP_KEY`. Every setting, with its default, is in the
 | `rate_limits` | nothing (`REDIS_URL` with the default Redis store: a single Redis or Valkey server, not Cluster) | `Bast[rate-limits]` with `RATE_LIMIT_STORE=redis` (the default); none with `memory` | `RATE_LIMIT_STORE`, `RATE_LIMIT_FAIL`, `REDIS_URL`, `TRUSTED_PROXIES` |
 | `cache` | nothing (`REDIS_URL` with the default Redis store) | `Bast[cache]` with `CACHE_STORE=redis` (the default); none with `memory` | `CACHE_STORE`, `CACHE_PREFIX`, `CACHE_MAX_VALUE_BYTES`, `CACHE_TIMEOUT`, `CACHE_LOCK_TIMEOUT`, `CACHE_MEMORY_MAX_ENTRIES`, `REDIS_URL` |
 | `reports` | `database` | none beyond `database` | none |
+| `ai` | nothing | a driver's extra for its provider (`Bast[anthropic]`, `Bast[openai]`) | `AI_MODEL`, `AI_USAGE_LIMIT` |
 
 The kernel's own settings (`APP_NAME`, `DEBUG`, `DEFAULT_PAGE_SIZE`, `MAX_PAGE_SIZE`,
 `GRAPHQL_MAX_DEPTH`, `GRAPHQL_MAX_ROOT_FIELDS`, `GRAPHQL_MAX_TOKENS`, `GRAPHQL_MAX_SELECTIONS`,
@@ -107,6 +108,7 @@ flowchart LR
   registration apply when `auth` is on.
 - `cache` starts alone. Its automatic invalidation of a model's tags needs `database`, and its keys are scoped
   to the organization when `organizations` is on.
+- `ai` starts alone: it needs `config/ai.py` and nothing else.
 - `reports` needs `database`: a report reads records. Its reports are actions, so with `auth` and
   `organizations` on they are policy-checked and scoped to the organization like any other.
 - The invitation action (`InviteMember`) needs `mail` too, because it mails the token.
@@ -217,6 +219,11 @@ Dashboard data as a declaration: a `Report` has parameters, a query and columns,
 series. It is an action, so the policy, organization scoping and rate limits apply, and REST and GraphQL
 serve it. `Query.aggregate()` gives grouped counts, sums and day, month and year buckets, and a report can
 keep its answer for a short time. [Read the full page](reports.md).
+
+## `ai`
+
+Named models from `config/ai.py`, each behind a provider's driver, so app code names a model and never a provider.
+[Read the full page](ai.md).
 
 ## The `panther` command
 

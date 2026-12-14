@@ -18,6 +18,7 @@ hook here:
 - `rate_limiter`: checks each action call against its limits (`rate_limits`);
 - `views`: the templates, static files and cookie sign-in sessions (`views`);
 - `cache`: the named cache stores, the action-result cache and tag invalidation (`cache`);
+- `ai`: the named models and their drivers (`ai`);
 - `routes`: extra routes the app serves outside the action pipeline (no caller steps, no session):
   `storage` mounts its signed-link routes here;
 - `lifespans`: async context managers the app's lifespan enters on startup, in order, and exits on
@@ -53,6 +54,7 @@ if TYPE_CHECKING:
     from bast._context import Context
     from bast.actions import ActionSpec
     from bast.actors import ActorRef
+    from bast.ai.state import AiRuntime
     from bast.cache.runtime import CacheRuntime
     from bast.mail.mailers import Mailers
     from bast.middleware import ActionMiddleware, Middleware
@@ -302,6 +304,7 @@ class Hooks:
     realtime: "Realtime | None" = None
     views: "ViewsRuntime | None" = None
     cache: "CacheRuntime | None" = None
+    ai: "AiRuntime | None" = None
     routes: tuple["BaseRoute", ...] = ()
     lifespans: tuple[Callable[[], AbstractAsyncContextManager[None]], ...] = ()
     shutdown: tuple[Callable[[], Awaitable[None]], ...] = ()

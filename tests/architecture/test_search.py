@@ -3,9 +3,10 @@
 - Search is not loaded at module level outside search itself (`bast.search`, its module `bast.modules.search`
   and its testing helpers): with the feature off, `import bast` and every app import none of it. Imports inside
   functions and under `if TYPE_CHECKING:` do not count, since they never run while a module loads.
-- The drivers and the two search paths (`bast.search.database`, `bast.search.reload`) import no door and
-  not the app or the CLI, by any import: a driver serves `Model.search`, which runs inside an action's
-  context, and never answers a call of its own.
+- The drivers, the two search paths (`bast.search.database`, `bast.search.reload`) and `search()` across
+  models (`bast.search.across`) import no door, nor the push side of subscriptions, the app or the CLI, by any
+  import: they serve `Model.search`, which runs inside an action's context, and never answer a call of their own.
+  The doors and the push side are the ones `test_doors.py` names (`DOORS`, `PUSH_SIDE`), read from there.
 - `bast.search.database` and `bast.search.reload` import `bast.models.query`, where `Query.scoped_select` and
   `Query.get` live: hits are matched inside, or re-loaded through, the model's scoped query. An import is only a
   tripwire; `tests/search/test_scoping_paths.py` checks the scoping itself.
@@ -21,6 +22,7 @@ import pytest
 
 from tests.architecture._bast import bast_imports, bast_modules, describe, is_under
 from tests.architecture._imports import ImportEdge, modules, scan
+from tests.architecture.test_doors import DOORS, PUSH_SIDE
 
 PLANTED_DIR = Path(__file__).resolve().parent / "fixtures" / "search_tree"
 
@@ -28,11 +30,12 @@ PLANTED_DIR = Path(__file__).resolve().parent / "fixtures" / "search_tree"
 # testing helpers for apps with search on (imported only by such apps' tests).
 SEARCH_LOADERS = ("bast.search", "bast.modules.search", "bast.testing.search", "bast.testing._search_suite")
 
-# Where calls come in, and what assembles them.
-DOOR_SIDE = ("bast.rest", "bast.graphql", "bast.mcp", "bast.doors", "bast.app", "bast.cli")
+# Where calls come in, and what assembles them: every door and the push side as test_doors.py names them, the
+# pipeline doors serve through (`bast.doors`), the MCP package, and the app and the CLI.
+DOOR_SIDE = (*sorted(DOORS), *sorted(PUSH_SIDE), "bast.mcp", "bast.doors", "bast.app", "bast.cli")
 
 # The code that reads search's index and turns it into records.
-SEARCH_RUNTIME = ("bast.search.drivers", "bast.search.database", "bast.search.reload")
+SEARCH_RUNTIME = ("bast.search.drivers", "bast.search.database", "bast.search.reload", "bast.search.across")
 
 # The search paths that must build on the scoped query, and where it lives.
 SCOPED_PATHS = ("bast.search.database", "bast.search.reload")
@@ -83,7 +86,24 @@ def test_search_drivers_import_no_door() -> None:
 
 def test_search_drivers_import_no_door_catches_a_planted_import() -> None:
     found = search_runtime_door_imports(_planted())
-    assert [(e.source, e.target, e.kind) for e in found] == [("bast.search.drivers.leaky", "bast.rest", "function")]
+    assert sorted((e.source, e.target, e.kind) for e in found) == [
+        ("bast.search.across", "bast.mcp.door", "function"),
+        ("bast.search.drivers.leaky", "bast.rest", "function"),
+        ("bast.search.drivers.pushy", "bast._graphql_subscriptions", "function"),
+        ("bast.search.drivers.pushy", "bast.realtime.connection", "function"),
+        ("bast.search.drivers.pushy", "bast.realtime.graphql_ws", "function"),
+        ("bast.search.drivers.pushy", "bast.realtime.runtime", "function"),
+        ("bast.search.drivers.pushy", "bast.views.pages", "function"),
+    ]
+
+
+@pytest.mark.parametrize("door", sorted({*DOORS, *PUSH_SIDE, "bast.doors", "bast.app", "bast.cli"}))
+def test_search_drivers_import_no_door_names_every_door(door: str) -> None:
+    """Each door, push-side module, the app and the CLI is one the rule forbids, and a real module (so dropping
+    one, or a renamed door, fails here)."""
+    assert door in bast_modules()
+    planted = ImportEdge("bast.search.drivers.planted", door, (), "type_checking", 1)
+    assert search_runtime_door_imports([planted]) == [planted]
 
 
 def test_search_paths_build_on_the_scoped_query() -> None:

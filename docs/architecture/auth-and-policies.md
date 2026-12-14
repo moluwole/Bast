@@ -41,7 +41,8 @@ policies: Bast ships the names `owner` and `admin` for its own built-in policies
 ## Who is calling: the auth boundary
 
 Bast's `auth` feature authenticates two kinds of credential and nothing else. There is no session
-cookie, and no OAuth or single sign-on. See
+cookie, and no federated login (Google, GitHub, SAML). (MCP clients can sign in with
+[OAuth](../features/mcp-oauth.md).) See
 [limitations](../limitations.md#auth).
 
 ### Access tokens
@@ -89,7 +90,7 @@ verification that cannot be completed (a malformed hash, say) is a plain mismatc
   client likes: turn it on, or put a rate limiter in front. Register reveals whether an email is already registered.
 - **No cookies or server sessions.** A client holds the tokens.
 - **Email verification is off by default.** Set `EMAIL_VERIFICATION` to turn it on; see [Auth](../features/auth.md#email-verification).
-- **No OAuth, SSO or multi-factor authentication.**
+- **No federated login, SSO or multi-factor authentication.**
 
 ### Organizations
 

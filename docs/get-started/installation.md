@@ -155,11 +155,12 @@ These are the extras `pyproject.toml` defines:
 | `s3` | `storage` and aiobotocore | The S3 storage disk (S3, Spaces, R2, MinIO) |
 | `otel` | opentelemetry-api | The `observability` feature. Your app picks the SDK and exporter |
 | `mcp` | mcp (the official MCP SDK) | The `mcp` feature: the MCP tool door for AI clients |
+| `oauth` | `auth`, `mcp` and httpx | The `oauth` feature: sign-in for MCP clients |
 | `cache` | redis | The `cache` feature with Redis (the default store) |
 | `rate-limits` | redis | The `rate_limits` feature with Redis (the default store) |
 | `realtime` | redis | The `realtime` feature with Redis (the default broker), across processes |
 | `views` | Jinja2 | The `views` feature: server-rendered pages, templates and cookie sign-in |
-| `all` | `postgres`, `sqlite`, `mysql`, `auth`, `jobs`, `rate-limits`, `realtime`, `cache`, `mailgun`, `resend`, `ses`, `storage`, `s3`, `otel`, `mcp`, `views` | Everything a deployment might need (not `mssql` or `oracle`) |
+| `all` | `postgres`, `sqlite`, `mysql`, `auth`, `jobs`, `rate-limits`, `realtime`, `cache`, `mailgun`, `resend`, `ses`, `storage`, `s3`, `otel`, `mcp`, `oauth`, `views` | Everything a deployment might need (not `mssql` or `oracle`) |
 | `testing` | httpx, pytest and pytest-asyncio | `bast.testing`: the test client, fakes and pytest plugin. See [Testing](../testing/index.md) |
 | `bench` | FastAPI, Celery, psycopg2 | The benchmark apps, for contributors |
 | `docs` | Zensical, mkdocstrings, sybil | Building this documentation site |

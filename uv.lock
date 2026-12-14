@@ -577,6 +577,14 @@ mysql = [
     { name = "cryptography" },
     { name = "sqlalchemy", extra = ["asyncio"] },
 ]
+oauth = [
+    { name = "alembic" },
+    { name = "argon2-cffi" },
+    { name = "httpx" },
+    { name = "mcp" },
+    { name = "pyjwt" },
+    { name = "sqlalchemy", extra = ["asyncio"] },
+]
 oracle = [
     { name = "alembic" },
     { name = "oracledb" },
@@ -645,6 +653,7 @@ requires-dist = [
     { name = "alembic", marker = "extra == 'dev'", specifier = ">=1.20" },
     { name = "alembic", marker = "extra == 'mssql'", specifier = ">=1.20" },
     { name = "alembic", marker = "extra == 'mysql'", specifier = ">=1.20" },
+    { name = "alembic", marker = "extra == 'oauth'", specifier = ">=1.20" },
     { name = "alembic", marker = "extra == 'oracle'", specifier = ">=1.20" },
     { name = "alembic", marker = "extra == 'postgres'", specifier = ">=1.20" },
     { name = "alembic", marker = "extra == 'sqlite'", specifier = ">=1.20" },
@@ -652,6 +661,7 @@ requires-dist = [
     { name = "argon2-cffi", marker = "extra == 'all'", specifier = ">=25.1" },
     { name = "argon2-cffi", marker = "extra == 'auth'", specifier = ">=25.1" },
     { name = "argon2-cffi", marker = "extra == 'dev'", specifier = ">=25.1" },
+    { name = "argon2-cffi", marker = "extra == 'oauth'", specifier = ">=25.1" },
     { name = "asyncmy", marker = "extra == 'all'", specifier = ">=0.2.10" },
     { name = "asyncmy", marker = "extra == 'dev'", specifier = ">=0.2.10" },
     { name = "asyncmy", marker = "extra == 'mysql'", specifier = ">=0.2.10" },
@@ -673,6 +683,7 @@ requires-dist = [
     { name = "httpx", marker = "extra == 'dev'", specifier = ">=0.28" },
     { name = "httpx", marker = "extra == 'dev'", specifier = ">=0.29" },
     { name = "httpx", marker = "extra == 'mailgun'", specifier = ">=0.28" },
+    { name = "httpx", marker = "extra == 'oauth'", specifier = ">=0.28" },
     { name = "httpx", marker = "extra == 'resend'", specifier = ">=0.28" },
     { name = "httpx", marker = "extra == 'ses'", specifier = ">=0.28" },
     { name = "httpx", marker = "extra == 'testing'", specifier = ">=0.28" },
@@ -682,6 +693,7 @@ requires-dist = [
     { name = "mcp", marker = "extra == 'all'", specifier = ">=2.3,<3" },
     { name = "mcp", marker = "extra == 'dev'", specifier = ">=2.3,<3" },
     { name = "mcp", marker = "extra == 'mcp'", specifier = ">=2.3,<3" },
+    { name = "mcp", marker = "extra == 'oauth'", specifier = ">=2.3,<3" },
     { name = "mkdocstrings", extras = ["python"], marker = "extra == 'dev'", specifier = ">=1.0" },
     { name = "mkdocstrings", extras = ["python"], marker = "extra == 'docs'", specifier = ">=1.0" },
     { name = "opentelemetry-api", marker = "extra == 'all'", specifier = ">=1.46,<2" },
@@ -697,6 +709,7 @@ requires-dist = [
     { name = "pyjwt", marker = "extra == 'all'", specifier = ">=2.15" },
     { name = "pyjwt", marker = "extra == 'auth'", specifier = ">=2.15" },
     { name = "pyjwt", marker = "extra == 'dev'", specifier = ">=2.15" },
+    { name = "pyjwt", marker = "extra == 'oauth'", specifier = ">=2.15" },
     { name = "pyright", marker = "extra == 'dev'", specifier = ">=1.1.414" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=9.2" },
@@ -723,6 +736,7 @@ requires-dist = [
     { name = "sqlalchemy", extras = ["asyncio"], marker = "extra == 'dev'", specifier = ">=2.1,<2.2" },
     { name = "sqlalchemy", extras = ["asyncio"], marker = "extra == 'mssql'", specifier = ">=2.1,<2.2" },
     { name = "sqlalchemy", extras = ["asyncio"], marker = "extra == 'mysql'", specifier = ">=2.1,<2.2" },
+    { name = "sqlalchemy", extras = ["asyncio"], marker = "extra == 'oauth'", specifier = ">=2.1,<2.2" },
     { name = "sqlalchemy", extras = ["asyncio"], marker = "extra == 'oracle'", specifier = ">=2.1,<2.2" },
     { name = "sqlalchemy", extras = ["asyncio"], marker = "extra == 'postgres'", specifier = ">=2.1,<2.2" },
     { name = "sqlalchemy", extras = ["asyncio"], marker = "extra == 'sqlite'", specifier = ">=2.1,<2.2" },
@@ -735,7 +749,7 @@ requires-dist = [
     { name = "zensical", marker = "extra == 'dev'", specifier = ">=0.1.5" },
     { name = "zensical", marker = "extra == 'docs'", specifier = ">=0.1.5" },
 ]
-provides-extras = ["all", "auth", "bench", "cache", "database", "dev", "docs", "jobs", "mailgun", "mcp", "mssql", "mysql", "oracle", "otel", "postgres", "rate-limits", "realtime", "resend", "s3", "ses", "sqlite", "storage", "testing", "views"]
+provides-extras = ["all", "auth", "bench", "cache", "database", "dev", "docs", "jobs", "mailgun", "mcp", "mssql", "mysql", "oauth", "oracle", "otel", "postgres", "rate-limits", "realtime", "resend", "s3", "ses", "sqlite", "storage", "testing", "views"]
 
 [package.metadata.requires-dev]
 release = [{ name = "twine", specifier = ">=6.1" }]

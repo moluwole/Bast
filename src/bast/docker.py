@@ -52,6 +52,7 @@ _FEATURE_EXTRAS = {
     "storage": "s3",
     "observability": "otel",
     "mcp": "mcp",
+    "oauth": "oauth",
     "rate_limits": "rate-limits",
     "cache": "cache",
     "realtime": "realtime",
@@ -62,12 +63,13 @@ _FEATURE_EXTRAS = {
 _INCLUDED_EXTRAS = {
     "dev": {
         "all", "bench", "docs", "testing", "postgres", "sqlite", "mysql", "auth", "jobs", "rate-limits", "cache",
-        "mailgun", "resend", "ses", "storage", "s3", "otel", "mcp", "realtime", "views", "database",
+        "mailgun", "resend", "ses", "storage", "s3", "otel", "mcp", "oauth", "realtime", "views", "database",
     },
     "all": {
         "postgres", "sqlite", "mysql", "auth", "jobs", "rate-limits", "cache", "mailgun", "resend", "ses", "storage",
-        "s3", "otel", "mcp", "realtime", "views", "database",
+        "s3", "otel", "mcp", "oauth", "realtime", "views", "database",
     },
+    "oauth": {"auth", "mcp", "database"},
     "s3": {"storage"},
     "auth": {"database"},
     "postgres": {"database"},

@@ -35,7 +35,7 @@ Install it pinned, `pip install "Bast[sqlite,auth]==2.0.0a1"`. A plain `pip inst
   door, and an MCP tool door for AI clients. Every door runs the same validation, authorization,
   tenancy, audit and events.
 - **A small kernel with opt-in features:** `database`, `auth`, `organizations`, `audit`, `jobs`, `mail`,
-  `storage`, `notifications`, `mcp`, `realtime`, `views`, `rate_limits`, `cache`, `reports` and
+  `storage`, `notifications`, `mcp`, `oauth`, `realtime`, `views`, `rate_limits`, `cache`, `reports` and
   `observability`, each listed in `config/app.py` and each with its own extra (`Bast[auth]`, ...).
 - **Database:** async SQLAlchemy models, queries and Alembic migrations with a transaction per action,
   tested on PostgreSQL 16, MySQL 8.4, MariaDB 11.4, SQL Server 2022 and SQLite (oldest supported
@@ -43,7 +43,7 @@ Install it pinned, `pip install "Bast[sqlite,auth]==2.0.0a1"`. A plain `pip inst
   PostgreSQL).
 - **Accounts and access:** users, sign-in with rotating refresh tokens, API keys (list, revoke, rotate),
   email verification, password reset, roles, invitations, organizations as tenants, personal MCP
-  tokens, and `APP_KEY` rotation without signing everyone out.
+  tokens, OAuth sign-in for MCP clients such as ChatGPT and Claude workspaces, and `APP_KEY` rotation without signing everyone out.
 - **Work outside the request:** background jobs on Redis with retries, sealed secret inputs and chunked
   commits; recurring jobs; mail through named mailers (SMTP, Mailgun, Resend, SES, failover);
   notifications by mail and in-app; file storage on local or S3-compatible disks with signed links.

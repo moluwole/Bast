@@ -81,5 +81,6 @@ A few habits help, none of them enforced by Bast:
 
 ## Not built
 
-Human approval for chosen actions, MCP resources and prompts, and OAuth sign-in for MCP clients (personal
-tokens are the sign-in until then) are not built. Until they exist, the guarantee above and your choice of what to mark are your protection.
+Human approval for chosen actions, and MCP resources and prompts, are not built. (MCP clients can sign in
+with [OAuth](features/mcp-oauth.md); that connection has the person's full rights, so mark tools as you would
+for any credential.) Until they exist, the guarantee above and your choice of what to mark are your protection.

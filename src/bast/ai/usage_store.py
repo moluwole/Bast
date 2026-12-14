@@ -418,7 +418,8 @@ class DatabaseUsage:
     a background retry with backoff, so the answer is kept, the caller waits no longer, and a brief outage or a
     starved pool loses no usage (R37). The row and its total are retried together. Each record carries a
     `record_id` made before its first write, and a retry skips the records already written, so a write whose
-    commit landed though the caller saw it fail (a timeout) counts once. `close` (at shutdown) makes one last
+    commit landed though the caller saw it fail (a timeout) counts once; it still reads and remembers their
+    months' totals, as a fresh write would (R50). `close` (at shutdown) makes one last
     attempt, within `SHUTDOWN_DRAIN_TIMEOUT` seconds, a record at a time (one that fails loses only itself, and
     one queued meanwhile is written too), and logs what it could not write.
 
@@ -739,14 +740,19 @@ async def _save_records(batch: list[dict[str, Any]], *, landed_check: bool) -> d
     """In the current context's transaction: each record of `batch` as an `AiUsage` row, then each month's total
     increased by the costs it adds (one increment per organization and month, in key order, so two batches never
     wait on each other's rows in opposite orders). With `landed_check`, the records already written (by an
-    earlier attempt whose commit landed) are skipped. Returns the totals written, by (organization key, month)."""
+    earlier attempt whose commit landed) are skipped, and their months' totals are read in this transaction all
+    the same (R50): what the skipped commit left is then remembered as a fresh write's total would be. Returns
+    the totals written or so read, by (organization key, month)."""
     from bast.ai.models import AiUsage
 
+    added: dict[tuple[int, str], int] = {}
     if landed_check:
         ids = [fields["record_id"] for fields in batch]
         landed = {row.record_id for row in await AiUsage.where(record_id__in=ids).get()}
+        for fields in batch:
+            if fields["record_id"] in landed and fields["cost_micros"]:
+                added.setdefault((total_key(fields["organization_id"]), fields["month"]), 0)  # read, add nothing
         batch = [fields for fields in batch if fields["record_id"] not in landed]
-    added: dict[tuple[int, str], int] = {}
     for fields in batch:
         await AiUsage(**fields).save()
         if fields["cost_micros"]:
@@ -756,7 +762,8 @@ async def _save_records(batch: list[dict[str, Any]], *, landed_check: bool) -> d
     for (key, month), micros in sorted(added.items()):
         current = await _current_total(key, month)
         written[key, month] = micros + (0 if current is None else current.total_micros)
-        await _set_total(key, month, current, written[key, month])
+        if micros:
+            await _set_total(key, month, current, written[key, month])
     return written
 
 

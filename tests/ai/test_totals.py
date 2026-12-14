@@ -538,8 +538,10 @@ async def test_an_action_calling_in_a_loop_with_calls_minutes_apart_reaches_its_
 async def test_a_context_remembers_the_totals_its_calls_wrote_past_the_ttl(
     fake: FakeDriver, store: DatabaseUsage, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The same rule on every database: a read that stays as old as the context's snapshot (stubbed here)
-    still answers at least what the context's own calls committed, however long ago."""
+    """The same rule on every database: a check whose read stays as old as the context's snapshot (stubbed here,
+    for the check alone: the increments read the true total, so nothing conflicts or waits in the queue) still
+    answers at least what the context's own calls committed, however long ago. Only the context's memory can
+    refuse the third call (Quinn L1): the process memory has expired and nothing is queued."""
     import bast.ai.usage_store as usage_store
     from bast import ai
 
@@ -547,25 +549,217 @@ async def test_a_context_remembers_the_totals_its_calls_wrote_past_the_ttl(
     store._clock = lambda: now[0]  # pyright: ignore[reportPrivateUsage]
     org = await new_organization("Acme")
     fake.script(reply(), reply(), reply())
-    real = usage_store._current_total  # pyright: ignore[reportPrivateUsage]
-    stale = [False]
+    real_total, real_check = usage_store._current_total, DatabaseUsage.check  # pyright: ignore[reportPrivateUsage]
+    checking = [False]
 
     async def snapshot(key: int, month: str) -> Any:
-        return None if stale[0] else await real(key, month)  # the snapshot: taken before any call
+        return None if checking[0] else await real_total(key, month)  # the snapshot: taken before any call
+
+    async def check(self: DatabaseUsage, *args: Any, **kwargs: Any) -> Any:
+        checking[0] = True
+        try:
+            return await real_check(self, *args, **kwargs)
+        finally:
+            checking[0] = False
 
     monkeypatch.setattr(usage_store, "_current_total", snapshot)
+    monkeypatch.setattr(DatabaseUsage, "check", check)
     async with in_org(org):
-        stale[0] = True
         await ai.generate("hi")
         now[0] += 3600.0
         await ai.generate("hi")
         now[0] += 3600.0
+        assert store._pending == deque()  # pyright: ignore[reportPrivateUsage]
+        assert store._remembered(org, current_month()) is None  # pyright: ignore[reportPrivateUsage]
         with pytest.raises(AiLimitReached):
             await ai.generate("hi")
-    async with in_org(org):  # a new context remembers nothing of the last one's: its own read decides
-        stale[0] = False
-        with pytest.raises(AiLimitReached):
-            await ai.generate("hi")
+    assert await _totals() == [(org, current_month(), 48)]
+
+
+# --- the context's memory on the retry and drain paths (Quinn L2, M1, R50) ---------------------------------
+
+
+def _late_confirmations(monkeypatch: pytest.MonkeyPatch, late: list[bool]) -> None:
+    """A write made from a caller (not the retrier, which runs in nobody's context) commits, then its
+    confirmation comes after `RECORD_TIMEOUT` while `late[0]`: the record is queued though it landed."""
+    import contextlib
+
+    import bast.ai.usage_store as usage_store
+
+    real = usage_store._writing  # pyright: ignore[reportPrivateUsage]
+
+    @contextlib.asynccontextmanager
+    async def slow_ack() -> Any:
+        from_caller = usage_store._current_or_none() is not None  # pyright: ignore[reportPrivateUsage]
+        async with real() as ctx:
+            yield ctx
+        if from_caller and late[0]:
+            await asyncio.sleep(0.3)  # committed; the caller hears of it late
+
+    monkeypatch.setattr(usage_store, "_writing", slow_ack)
+    monkeypatch.setattr(usage_store, "RECORD_TIMEOUT", 0.1)
+
+
+async def test_a_retry_that_finds_its_record_written_remembers_the_months_total(
+    store: DatabaseUsage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Quinn M1 (R50): a write that commits but confirms after the record timeout is queued, and its retry finds
+    it written. The retry reads the month's total in its transaction and keeps it, in the process's memory and
+    in the caller's context, as a fresh write would."""
+    from bast._context import current_context
+
+    _late_confirmations(monkeypatch, [True])
+    org = await new_organization("Acme")
+    async with in_org(org):
+        await store.record(_row(org))
+        assert len(store._pending) == 1  # pyright: ignore[reportPrivateUsage]
+        await asyncio.wait_for(store.drained(), timeout=10)
+        assert current_context().ai_totals == {(org, current_month()): 24}
+    assert store._remembered(org, current_month()) == 24  # pyright: ignore[reportPrivateUsage]
+    assert len(await usage_rows()) == 1
+    assert await _totals() == [(org, current_month(), 24)]
+
+
+async def test_shutdown_that_finds_a_record_written_remembers_the_months_total(
+    store: DatabaseUsage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The same on the shutdown drain's path."""
+    from bast._context import current_context
+
+    _late_confirmations(monkeypatch, [True])
+    monkeypatch.setattr("bast.ai.usage_store.RETRY_FIRST_WAIT", 60.0)  # the retry never runs: shutdown writes it
+    org = await new_organization("Acme")
+    async with in_org(org):
+        await store.record(_row(org))
+        assert len(store._pending) == 1  # pyright: ignore[reportPrivateUsage]
+        await store.close()
+        assert current_context().ai_totals == {(org, current_month()): 24}
+    assert store._remembered(org, current_month()) == 24  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_a_record_written_by_the_retry_is_kept_on_its_context(
+    store: DatabaseUsage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Quinn L2: a record that failed (queued) and then landed through the retrier updates its context's memory."""
+    from bast._context import current_context
+    from bast.ai.models import AiUsage
+
+    real = AiUsage.save
+    fails = [1]
+
+    async def save(record: Any) -> None:
+        if fails[0]:
+            fails[0] -= 1
+            raise OSError("connection refused")
+        await real(record)
+
+    monkeypatch.setattr(AiUsage, "save", save)
+    org = await new_organization("Acme")
+    async with in_org(org):
+        await store.record(_row(org))
+        assert len(store._pending) == 1  # pyright: ignore[reportPrivateUsage]
+        await asyncio.wait_for(store.drained(), timeout=10)
+        assert current_context().ai_totals == {(org, current_month()): 24}
+
+
+async def test_a_record_written_by_the_shutdown_drain_is_kept_on_its_context(
+    store: DatabaseUsage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Quinn L2: the same, written by `close`'s drain."""
+    from bast._context import current_context
+    from bast.ai.models import AiUsage
+
+    real = AiUsage.save
+    fails = [1]
+
+    async def save(record: Any) -> None:
+        if fails[0]:
+            fails[0] -= 1
+            raise OSError("connection refused")
+        await real(record)
+
+    monkeypatch.setattr(AiUsage, "save", save)
+    monkeypatch.setattr("bast.ai.usage_store.RETRY_FIRST_WAIT", 60.0)  # the retry never runs: shutdown writes it
+    org = await new_organization("Acme")
+    async with in_org(org):
+        await store.record(_row(org))
+        await store.close()
+        assert current_context().ai_totals == {(org, current_month()): 24}
+
+
+@pytest.mark.parametrize("limit", [Decimal("0.00003")])
+async def test_an_action_whose_writes_confirm_late_still_reaches_its_limit(
+    fake: FakeDriver, store: DatabaseUsage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Quinn M1, end to end: an action that has queried calls the model in a loop, and every one of its usage
+    writes commits but confirms after the record timeout. Each retry finds its record written; it must still
+    keep the month's total, or on MySQL and MariaDB (whose check reads the action's old snapshot) nothing would
+    stop the loop. It can fail only on a repeatable-read database; the two tests above pin the rule everywhere."""
+    from bast.actions import Action
+    from bast.organizations import Organization
+
+    _late_confirmations(monkeypatch, [True])
+
+    class AskWhileWritesAreSlow(Action):
+        """Queries, then asks the model, each time waiting for the queue, until the limit stops it."""
+
+        policy = "public"
+
+        async def handle(self, ctx: bast.Context) -> int:
+            from bast import ai
+
+            await Organization.query().count()  # the action now holds its connection and, on MySQL, its snapshot
+            for calls in range(10):
+                try:
+                    await ai.generate("hi")
+                except AiLimitReached:
+                    return calls
+                await asyncio.wait_for(store.drained(), timeout=10)
+            return 10
+
+    org = await new_organization("Acme")
+    fake.script(*(reply() for _ in range(10)))
+    calls = await run_action(
+        spec_for(AskWhileWritesAreSlow), {}, actor=bast.system("t"), organization_id=org, via="internal"
+    )
+    assert calls == 2  # 24, then 48, then refused
+
+
+# --- the shutdown drain starts no retrier (Quinn L3) --------------------------------------------------------
+
+
+async def test_a_record_queued_while_shutdown_drains_starts_no_retry_of_its_own(
+    store: DatabaseUsage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The drain writes a record queued while it runs; no background retry is started for it, which would
+    outlive `close`."""
+    from bast.ai.models import AiUsage
+
+    real = AiUsage.save
+    failing = [True]
+    late_one = asyncio.Event()
+
+    async def save(record: Any) -> None:
+        if failing[0]:
+            raise OSError("connection refused")
+        await real(record)
+
+    monkeypatch.setattr(AiUsage, "save", save)
+    monkeypatch.setattr("bast.ai.usage_store.RETRY_FIRST_WAIT", 60.0)
+    await store.record(_row())  # queued: a retrier waits its 60 s
+    real_write = DatabaseUsage._write  # pyright: ignore[reportPrivateUsage]
+
+    async def write(self: DatabaseUsage, *args: Any, **kwargs: Any) -> Any:
+        if not late_one.is_set():
+            late_one.set()
+            await self.record(_row(action="late"))  # queued during the drain (it fails: the database is down)
+            failing[0] = False
+        return await real_write(self, *args, **kwargs)
+
+    monkeypatch.setattr(DatabaseUsage, "_write", write)
+    await store.close()
+    assert store._retrier is None or store._retrier.done()  # pyright: ignore[reportPrivateUsage]
+    assert sorted(row.action for row in await usage_rows()) == ["late", "test.call"]
 
 
 # --- the records still queued count (R44) ------------------------------------------------------------------

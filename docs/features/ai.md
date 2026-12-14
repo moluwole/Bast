@@ -457,7 +457,8 @@ the history, for your own reports and billing disputes.
   [If the usage store is down](#if-the-usage-store-is-down)).
 - **A record has an id of its own (`record_id`)**, made before its first write. A retry skips the records
   already written, so a write whose commit landed though Bast saw it fail (a timeout just after the commit)
-  counts once.
+  counts once. The retry still reads the month's total that commit left, and the check counts it as it would
+  a fresh write's (below).
 - **A check in an action that has queried reads in that action's transaction** (so it needs no second
   connection), inside a savepoint: a statement of the check that fails is rolled back to it, so the action's
   transaction stays usable (Postgres would otherwise refuse every later statement), and an action that falls

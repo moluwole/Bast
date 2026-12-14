@@ -583,11 +583,11 @@ What 2.0 needs:
 | A Tornado server | An ASGI app, served by Granian with `panther run` |
 | Controllers and routes | Actions, served for you as REST endpoints and GraphQL fields; see [Concepts](../concepts.md#define-once) |
 | Checks written inside controllers | Policies and scopes, applied the same way through every door |
-| Route middleware (`panther create:middleware`) | [Middleware](../features/middleware.md) for what runs around requests (headers, logging); CORS is built in ([settings](../how-to/cors.md)); who may call an action is a policy. There is no `create:middleware` command |
+| Route middleware (`panther create:middleware`) | [Middleware](../features/middleware.md) for what runs around requests (headers, logging); CORS is built in ([settings](../how-to/cors.md)); rate limits are the `rate_limits` feature ([Rate limiting](../features/rate-limiting.md)); who may call an action is a policy. There is no `create:middleware` command |
 | Orator models and migrations | `bast.Model` and the `database` feature, with `panther migration:create` and `panther migration:run`; see [Database](../features/database.md) |
 | The validator module | Typed action inputs and model fields, validated before your action runs |
-| Sessions | The `auth` feature: login with access and rotating refresh tokens, and API keys; see [Auth](../features/auth.md) |
-| Jinja2 views and static files | None: Bast 2 serves APIs. Put a frontend or a template server in front of it |
+| Sessions | The `auth` feature: login with access and rotating refresh tokens, and API keys; see [Auth](../features/auth.md). With `views` on, people sign in to your pages with a [cookie](../features/sign-in.md) |
+| Jinja2 views and static files | The `views` feature: pages that run your actions and render Jinja2 templates, with static files; see [Pages and templates](../features/views.md). Or put a frontend of your own in front of the API |
 
 Bast 2 also adds what 1.x did not have: tenancy, audit, background jobs, mail and file storage, each
 switched on in `config/app.py` (see [opt-in features](../concepts.md#features-are-opt-in)).
@@ -602,7 +602,8 @@ switched on in `config/app.py` (see [opt-in features](../concepts.md#features-ar
    Moving existing data is yours to plan; Bast 2 does not read Orator's migration history.
 4. Port each controller as an action, and write the policy that guards it.
 5. Move permission checks from middleware into policies; port the rest to [middleware](../features/middleware.md), or to your proxy ([Reverse proxy and HTTPS](../deployment/reverse-proxy.md)).
-6. Replace views and static files with a frontend served elsewhere.
+6. Port views and static files to the `views` feature ([Pages and templates](../features/views.md)), or
+   replace them with a frontend served elsewhere.
 7. Test over HTTP ([Testing](../testing/index.md)) and deploy following the
    [production checklist](../deployment/checklist.md).
 

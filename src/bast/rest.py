@@ -64,8 +64,8 @@ from bast.errors import (
 from bast.hooks import get_hooks
 from bast.serialization import dumps
 from bast.settings import Settings
-from bast.uploads.multipart import INCOMPLETE_BODY, close_spools, media_type, parse_multipart
-from bast.uploads.upload import SpooledPart
+from bast.uploads.multipart import INCOMPLETE_BODY, close_spools, parse_multipart
+from bast.uploads.upload import SpooledPart, media_type
 
 logger = logging.getLogger("bast.rest")
 

@@ -26,7 +26,6 @@ SQLALCHEMY = (
     "auth.verification",
     "cache.invalidation",
     "cli",  # migrations and the database commands, inside the commands
-    "graphql",  # only `DBAPIError`, to tell a statement timeout from other errors (see test_doors.py)
     "jobs.scheduler",
     "mcp.tokens",
     "modules.observability",

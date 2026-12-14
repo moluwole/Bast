@@ -33,7 +33,16 @@ from bast.errors import ConfigurationError, InvalidInput
 from bast.hooks import get_hooks
 from bast.search.declaration import SearchSpec
 from bast.search.drivers import RankedEntry
-from bast.search.results import MAX_DEPTH, SearchHit, SearchPage, cursor_key, decode_cursor, encode_cursor
+from bast.search.results import (
+    MAX_DEPTH,
+    SearchHit,
+    SearchPage,
+    cursor_key,
+    decode_cursor,
+    encode_cursor,
+    open_cursor,
+    seal_cursor,
+)
 from bast.search.snippets import SNIPPET_SCAN_CHARS, make_snippet
 from bast.search.sql import TEXT_COLUMNS, language_settings, match_and_rank, text_prefix
 from bast.search.tables import entries
@@ -289,12 +298,15 @@ async def rank_model[M: "Model"](
     query = _filtered(model, by_key)
     by_column = {column: str(value) for column, value in by_key.values()}
     key = cursor_key(model.__bast__.name, terms, by_column, sorted(facet_columns))
-    offset = decode_cursor(after, key) if after is not None else 0
-    size = min(size, MAX_DEPTH - offset)
     runtime = get_hooks().search
     if runtime is None:
         raise ConfigurationError("the search feature is off: add 'search' to features in config/app.py")
     driver = runtime.driver
+    if after is None:
+        offset = 0
+    else:  # an external backend's cursor is sealed: its offset counts the candidates the caller's scopes hid
+        offset = open_cursor(after, key) if driver.kind == "external" else decode_cursor(after, key)
+    size = min(size, MAX_DEPTH - offset)
     ctx = current_context()
     if driver.kind == "external":
         return await _rank_external(driver, model, query, ctx, terms, by_key, facet_columns, offset, size, key)
@@ -354,7 +366,7 @@ async def _rank_external[M: "Model"](
 
     hits, next_offset = await reload_scoped(query, fetch, offset=offset, size=size)
     counts = await driver.facets(name, terms, organization, values, facet_columns) if facet_columns else {}
-    cursor = encode_cursor(next_offset, key) if next_offset is not None else None
+    cursor = seal_cursor(next_offset, key) if next_offset is not None else None
     return RankedPage(query=query, terms=terms, hits=hits, facets=counts, next_cursor=cursor)
 
 

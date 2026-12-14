@@ -2,17 +2,24 @@
 
 A cursor is an offset into the ranked hits plus a key naming the search it belongs to (the model, the terms,
 the filters and the facets asked for), so a cursor reused with another search is refused rather than read as a
-position in it. Offsets stop at `MAX_DEPTH`: a search shows at most the first 1,000 hits."""
+position in it. Offsets stop at `MAX_DEPTH`: a search shows at most the first 1,000 hits.
+
+On the database backend the offset counts visible hits, and the cursor is readable (`encode_cursor`). On an
+external backend it counts the driver's candidates, the ones the caller's policy scopes hid included, so it is
+sealed (`seal_cursor`): AES-256-GCM (`cryptography`) with a key derived from APP_KEY under the label
+"bast.search.cursor", a random nonce per cursor, and the search's key as associated data. It reads as nothing, and a
+changed one, or one moved to another search, does not open."""
 
 import base64
 import binascii
 import hashlib
 import json
+import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, cast
 
-from bast.errors import InvalidInput
+from bast.errors import ConfigurationError, InvalidInput
 from bast.search.terms import Terms
 
 if TYPE_CHECKING:
@@ -108,3 +115,70 @@ def decode_cursor(cursor: str, key: str) -> int:
     if offset >= MAX_DEPTH:
         raise _refused(f"A search shows at most the first {MAX_DEPTH} hits")
     return offset
+
+
+CURSOR_KEY_LABEL: Final = b"bast.search.cursor"
+"""The label the sealing key of an external backend's cursors is derived from APP_KEY under (`bast.keys`)."""
+_NONCE_BYTES: Final = 12
+_KEY_CHARS: Final = 16
+
+
+def _aesgcm() -> Any:
+    try:
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    except ImportError:
+        pass
+    else:
+        return AESGCM
+    # raised outside the `except`, so the exception has no __context__
+    raise ConfigurationError(
+        "An external search backend seals its cursors with 'cryptography': pip install cryptography (or 'Bast[jobs]')"
+    )
+
+
+def seal_cursor(offset: int, key: str) -> str:
+    """A sealed cursor for the candidates from `offset` on, in the search `key` names: `<key>.<sealed offset>`
+    (url-safe base64 of the nonce, the encrypted offset and the tag), always with the current APP_KEY.
+    `ConfigurationError` without a usable APP_KEY."""
+    from bast.keys import derived_key
+
+    aesgcm = _aesgcm()
+    secret = derived_key(CURSOR_KEY_LABEL)
+    if secret is None:
+        raise ConfigurationError("An external search backend seals its cursors with a key from APP_KEY: set APP_KEY")
+    nonce = os.urandom(_NONCE_BYTES)
+    sealed = aesgcm(secret).encrypt(nonce, offset.to_bytes(4, "big"), key.encode())
+    return f"{key}.{base64.urlsafe_b64encode(nonce + sealed).decode().rstrip('=')}"
+
+
+def open_cursor(cursor: str, key: str) -> int:
+    """The offset a `seal_cursor` cursor carries, opened with APP_KEY, APP_KEY_NEXT or an APP_KEY_PREVIOUS; or
+    `InvalidInput` (details key `after`), as `decode_cursor` refuses one: not a sealed cursor (changed, sealed with
+    another key, or too long), another search's, or `MAX_DEPTH` or more deep."""
+    from cryptography.exceptions import InvalidTag
+
+    from bast.keys import candidate_keys
+
+    if not isinstance(cursor, str) or len(cursor) > MAX_CURSOR_CHARS:  # pyright: ignore[reportUnnecessaryIsInstance]
+        raise _refused("Not a search cursor")
+    found, _, body = cursor.partition(".")
+    if len(found) != _KEY_CHARS or not body:
+        raise _refused("Not a search cursor")
+    if found != key:
+        raise _refused("This cursor belongs to a different search")
+    try:
+        raw = base64.urlsafe_b64decode(body + "=" * (-len(body) % 4))
+    except (ValueError, binascii.Error):
+        raise _refused("Not a search cursor") from None
+    aesgcm = _aesgcm()
+    nonce, sealed = raw[:_NONCE_BYTES], raw[_NONCE_BYTES:]
+    for secret in candidate_keys(CURSOR_KEY_LABEL):
+        try:
+            opened = aesgcm(secret).decrypt(nonce, sealed, key.encode())
+        except (InvalidTag, ValueError):
+            continue
+        offset = int.from_bytes(opened, "big")
+        if offset >= MAX_DEPTH:
+            raise _refused(f"A search shows at most the first {MAX_DEPTH} hits")
+        return offset
+    raise _refused("Not a search cursor")

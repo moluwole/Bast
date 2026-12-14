@@ -245,3 +245,68 @@ def test_entry_point_that_fails_to_load_names_the_backend(
     monkeypatch.setattr(importlib.metadata, "entry_points", lambda **_: [BrokenEntryPoint()])
     with pytest.raises(ConfigurationError, match=r"search backend 'broken'.*could not be loaded.*broken_search_driver"):
         Bast(features=["database", "search"], settings=settings(tmp_path, search_backend="broken"))
+
+
+async def reader_search(org: int, q: str, first: int, after: str | None = None) -> SearchPage[Any]:
+    async with context(actor=READER, org=org):
+        return await app_module().Note.search(q, first=first, after=after)
+
+
+@pytest.mark.parametrize(("hidden", "shown"), [(0, ["public"]), (7, ["public"]), (25, [])])
+async def test_the_cursor_says_nothing_of_the_matches_a_scope_hides(notes: Bast, hidden: int, shown: list[str]) -> None:
+    """Shadow M1: on an external backend a page carries a cursor only when a further *visible* hit exists, so a
+    reader gets no cursor whether 0, 7 or 25 private notes the reader cannot see also match. (Past `MAX_BATCHES`
+    batches of hidden candidates the page ends short, here empty: the documented limit of a scoped model on an
+    external backend.)"""
+    org = await make_org()
+    async with context(actor=SYSTEM, org=org):
+        for n in range(hidden):
+            await app_module().Note(title=f"layoff plan {n}", private=True).save()  # ranked above the public one
+        await app_module().Note(title="public", body="layoff mention").save()
+    page = await reader_search(org, "layoff", first=1)
+    assert ([hit.record.title for hit in page.hits], page.next_cursor) == (shown, None)
+
+
+async def test_a_word_only_hidden_records_hold_gives_an_empty_page_with_no_cursor(notes: Bast) -> None:
+    """"Empty, with a cursor" would tell the reader that records hidden from them hold the word."""
+    org = await make_org()
+    async with context(actor=SYSTEM, org=org):
+        for n in range(25):
+            await app_module().Note(title=f"redundancy {n}", private=True).save()
+    for q in ("redundancy", "zzzunseen"):
+        page = await reader_search(org, q, first=1)
+        assert (page.hits, page.next_cursor) == ([], None)
+
+
+async def test_an_external_cursor_is_sealed(notes: Bast) -> None:
+    """The cursor's candidate offset counts hidden candidates too, so it is sealed (AES-GCM, a key derived from
+    APP_KEY, bound to the search): it reads as nothing, a changed one is refused, and it still pages."""
+    import base64
+    import json
+
+    from bast.errors import InvalidInput
+
+    org = await make_org()
+    async with context(actor=SYSTEM, org=org):
+        for n in range(7):
+            await app_module().Note(title=f"layoff plan {n}", private=True).save()
+        await app_module().Note(title="public one", body="layoff mention").save()
+        await app_module().Note(title="public two", body="layoff mention").save()
+    first = await reader_search(org, "layoff", first=1)
+    cursor = first.next_cursor
+    assert cursor is not None
+    _, _, sealed = cursor.partition(".")
+    raw = base64.urlsafe_b64decode(sealed + "=" * (-len(sealed) % 4))
+    with pytest.raises(ValueError):
+        json.loads(raw)
+    assert len(raw) == 12 + 4 + 16  # a nonce, the encrypted offset and the tag: no readable offset
+    second = await reader_search(org, "layoff", first=1, after=cursor)
+    assert [hit.record.title for hit in (*first.hits, *second.hits)] == ["public one", "public two"]
+    assert second.next_cursor is None
+    changed = cursor[:-2] + ("A" if cursor[-2] != "A" else "B") + cursor[-1]
+    with pytest.raises(InvalidInput) as refused:
+        await reader_search(org, "layoff", first=1, after=changed)
+    assert refused.value.details == {"after": "Not a search cursor"}
+    with pytest.raises(InvalidInput) as other:
+        await reader_search(org, "mention", first=1, after=cursor)
+    assert other.value.details == {"after": "This cursor belongs to a different search"}

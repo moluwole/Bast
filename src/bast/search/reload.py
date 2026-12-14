@@ -5,11 +5,16 @@ finds is only a candidate. Each batch of candidates is loaded with the model's q
 (organization first, then the actor's policy scopes, then the search's filters: `Query.get`); a candidate that query
 does not return is dropped. Batches of `size + 1` candidates are read until the page is full and one more visible
 candidate shows there is more, the candidates run out, `MAX_DEPTH` candidates have been passed, or `MAX_BATCHES`
-batches have been read. Pages are therefore approximate on a model with policy scopes: a page can come back short
-with a cursor when many candidates in a row are hidden.
+batches have been read.
+
+A page carries a cursor only when that one more *visible* candidate was found: a page cut short by `MAX_BATCHES`
+ends the search there, so neither an empty page with a cursor nor a cursor's presence says that records the caller
+cannot see match. Pages are therefore approximate on a model with policy scopes: where many candidates in a row are
+hidden, a page can come back short, and the visible hits past them are not reached.
 
 The cursor's offset counts candidates, not hits, so the next page resumes in the driver's ranking exactly where this
-one stopped."""
+one stopped; that count includes the hidden candidates, so the cursor is sealed (`bast.search.results.seal_cursor`).
+How long a search takes still grows with the hidden candidates read (up to `MAX_BATCHES` batches)."""
 
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any, Final
@@ -58,4 +63,4 @@ async def reload_scoped[M: "Model"](
         position += len(candidates)
         if len(candidates) < want:
             return hits, None  # the candidates ran out
-    return hits, position if position < MAX_DEPTH else None
+    return hits, None  # no further visible hit found within MAX_BATCHES batches: no cursor

@@ -115,6 +115,10 @@ async def test_unavailable_on_every_door(
         assert result.raw.headers["Retry-After"] == "7"  # pyright: ignore[reportOptionalMemberAccess]
     if door in REST_SHAPED[1:]:
         assert result.details == {"retry_after": 7}
+    if door == "graphql":
+        assert result.raw is not None
+        [error] = result.raw.json()["errors"]
+        assert error["extensions"]["retryAfter"] == 7
     assert "database was busy" not in caplog.text
 
 
@@ -128,13 +132,20 @@ async def test_unavailable_without_a_wait_has_no_retry_after(client: TestClient,
     assert "retry_after" not in _details(result)
 
 
+REFUSED_TEXT = "the-providers-refusal-text"
+REFUSAL_CATEGORY = "the-refusal-category"
+
+
 @DOORS
 async def test_refused_on_every_door(client: TestClient, fake: FakeDriver, door: Via) -> None:
-    fake.script(RefusedError("no", category="policy"))
+    fake.script(RefusedError(REFUSED_TEXT, category=REFUSAL_CATEGORY))
     result = await client.call("summarise", {"text": "x"}, via=door)
     assert result.error == "ai_refused"
     if door == "rest":
         assert result.status == 422
+    body = repr((result.message, result.details, result.raw.text if result.raw is not None else ""))
+    assert REFUSED_TEXT not in body  # the provider's reason is never shown
+    assert REFUSAL_CATEGORY not in body  # nor its category, which only the usage row and the log keep
 
 
 @pytest.mark.parametrize("door", [via for via in ALL_DOORS if via != "internal"])  # internal callers get the error itself

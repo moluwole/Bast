@@ -553,9 +553,10 @@ def _usage(**fields: int) -> Any:
 
 
 @contextmanager
-def fake_ai(app: Bast) -> Generator[FakeDriver]:
+def fake_ai(app: Bast, *, no_backoff: bool = False) -> Generator[FakeDriver]:
     """Swap every provider's driver for one `FakeDriver` while the block runs; script it, read its `requests`.
-    Its embeddings are each embeddings model's `dimensions` long."""
+    Its embeddings are each embeddings model's `dimensions` long. With `no_backoff`, a failed attempt is retried
+    at once instead of after the real backoff (a second or more); a scripted `retry_after` is still waited."""
     from dataclasses import replace
 
     from bast.ai.drivers.fake import FakeDriver
@@ -568,7 +569,10 @@ def fake_ai(app: Bast) -> Generator[FakeDriver]:
         raise ConfigurationError("This app has no ai: add 'ai' to features in config/app.py")
     sizes = {m.model: m.dimensions for m in runtime.config.models.values() if m.dimensions is not None}
     fake = FakeDriver("fake", model_dimensions=sizes)
-    hooks.ai = replace(runtime, drivers={name: fake for name in runtime.drivers}, model_capabilities={})
+    hooks.ai = replace(
+        runtime, drivers={name: fake for name in runtime.drivers}, model_capabilities={},
+        backoff=runtime.backoff and not no_backoff,
+    )
     try:
         yield fake
     finally:

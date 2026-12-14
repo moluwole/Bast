@@ -20,6 +20,9 @@ class AiRuntime:
     model_capabilities: Mapping[str, Capabilities | None] = field(default_factory=lambda: dict[str, Capabilities | None]())
     """Each named model's capabilities, as its driver's `check_model` answered at startup (None or absent: the
     driver's own), keyed by model name."""
+    backoff: bool = True
+    """Wait the backoff between a failed attempt and its retry; False (`fake_ai(app, no_backoff=True)`, for tests)
+    retries at once. A provider's own `retry_after` is waited either way."""
 
     def capabilities(self, named: NamedModel) -> Capabilities:
         """What `named`'s driver can do for it: the model's own capabilities, else the driver's."""

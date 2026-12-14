@@ -545,16 +545,17 @@ def answer(text: str, tokens: int) -> ModelReply:
 
 
 async def scripted() -> None:
-    with fake_ai(app) as fake:
+    with fake_ai(app, no_backoff=True) as fake:  # no_backoff: a failed attempt is retried at once
         fake.script(
             "first answer",                    # a string: a reply with that text and no usage
             TemporaryError("hiccup"),          # an error is raised from the driver (and retried)
             answer("second answer", 10),       # a ModelReply, to give it usage
         )
         async with bast.context(actor=bast.system("docs"), org=None):
-            print(await ai.generate("one"))
-            print(await ai.generate("two"))
-        print([request.messages[0].content for request in fake.requests])   # what the driver was sent
+            assert await ai.generate("one") == "first answer"
+            assert await ai.generate("two") == "second answer"   # after the hiccup's retry
+        # what the driver was sent: "two" twice, once for the hiccup and once for its retry
+        assert [request.messages[0].content for request in fake.requests] == ["one", "two", "two"]
 
 
 asyncio.run(scripted())
@@ -568,8 +569,9 @@ asyncio.run(scripted())
 - A call with nothing left scripted raises `ConfigurationError("the fake driver has no scripted reply left
   (request #n): script one with fake.script(...)")`, so a test that makes an unexpected call fails and says
   which request it was.
-- `fake.embed` needs no script: it returns a stable vector of 8 numbers for any text (`dimensions` is a fake
-  driver option; under `fake_ai`, each embeddings model's `dimensions`). Its usage is the texts' word count.
+- `fake.embed` needs no script: it returns a stable vector for any text, as long as the embeddings model's
+  `dimensions` under `fake_ai` (8 for the `embed` model above). As a provider in `config/ai.py`, the fake's
+  own `dimensions` option sets the length (default 8). Its usage is the texts' word count.
   `fake.embed_requests` lists every embed call (`model`, `texts`, `timeout`, `purpose`).
 - `fake.script_stream(pieces, usage, *, error=None, stop="end", refusal_category=None)` queues one streamed
   reply; with `error`, the stream raises it after the pieces.
@@ -577,8 +579,9 @@ asyncio.run(scripted())
   `cache_tokens`), `known_options` (the model options its `check_model` accepts; unset accepts any),
   `model_capabilities` (flags per provider model id) and `dimensions`.
 - The fake is still behind the real limit, retries and usage code, so a test can check a limit or a usage
-  row. A failed attempt that is retried waits the real backoff (a second or more): set `"retries": 0` on a
-  model that a test makes fail, or patch `bast.ai.calling.backoff` to return `0.0`.
+  row. A failed attempt that is retried waits the real backoff (a second or more), unless you pass
+  `fake_ai(app, no_backoff=True)`: then it is retried at once. A scripted `RateLimitedError(retry_after=...)`
+  is waited either way, so script `retry_after=0` for none.
 
 ### Testing a limit
 

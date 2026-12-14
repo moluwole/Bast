@@ -1342,3 +1342,38 @@ async def test_a_driver_changing_the_schema_does_not_change_the_next_call(fake: 
 
     assert "additionalProperties" not in _schema(Weather)  # the cached schema is unchanged
     assert strict.requests[1].output_schema is not strict.requests[0].output_schema
+
+
+# --- fake_ai(no_backoff=True): Quinn L3 ----------------------------------------------------------------
+
+
+async def test_fake_ai_without_backoff_retries_at_once(app: Bast) -> None:
+    """The backoff after a failed attempt is a second or more (here 1 s, jitter fixed): `no_backoff` retries at
+    once, so an app's tests of a retry do not sleep."""
+    from bast import ai
+
+    with fake_ai(app, no_backoff=True) as fake:
+        fake.script(TemporaryError(), TemporaryError(), reply("third time"))
+        started = time.monotonic()
+        async with in_context():
+            assert await ai.generate("hi") == "third time"
+        assert time.monotonic() - started < 0.5
+        assert len(fake.requests) == 3
+
+
+async def test_fake_ai_keeps_the_real_backoff_by_default(app: Bast, monkeypatch: pytest.MonkeyPatch) -> None:
+    from bast import ai
+
+    waits: list[float] = []
+    real_sleep = asyncio.sleep
+
+    async def sleep(delay: float, result: object = None) -> object:
+        waits.append(delay)
+        return await real_sleep(0, result)
+
+    monkeypatch.setattr("bast.ai.calling.asyncio.sleep", sleep)
+    with fake_ai(app) as fake:
+        fake.script(TemporaryError(), reply("again"))
+        async with in_context():
+            assert await ai.generate("hi") == "again"
+    assert waits == [1.0]  # 2**0 × (0.5 + 0.5)

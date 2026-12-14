@@ -258,7 +258,10 @@ async def _attempts[R](
                     await call.record("failed", usage, started, estimated=estimated)
                     last = exc
                     retry_after = None if exc.retry_after is None else math.ceil(exc.retry_after)  # this failure's
-                    wait = exc.retry_after if exc.retry_after is not None else backoff(attempt)
+                    if exc.retry_after is not None:
+                        wait = exc.retry_after
+                    else:
+                        wait = backoff(attempt) if ai.backoff else 0.0
                 except RefusedError as exc:
                     usage, estimated = known(exc)
                     logger.info(

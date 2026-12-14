@@ -128,7 +128,9 @@ A relation field loads the related records in a new, ordinary context for the sa
 organization as the field that produced the parent. The organization filter and the target model's
 scopes apply as they do to a top-level query, and the target's own `get` (or `list`) policy is
 checked too. A record hidden by either resolves to `null`. A relation does not leak what a direct
-query would refuse.
+query would refuse. A load the database refuses as busy (a lock wait that timed out, or a statement
+stopped at its bound) resolves each of its rows to `null` with a `busy` error, retryable, as the same
+refusal is for an action; any other failure is `internal_error`.
 
 Relation fields load in batches. Within one root field, the parents of a relation at one level
 are collected and the relation is read with one query for all of them, not one query per parent. A

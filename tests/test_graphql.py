@@ -545,6 +545,35 @@ async def test_failed_batch_fails_each_row_and_logs_once(
     assert [r.getMessage() for r in caplog.records] == ["Unhandled error in relation customer"]
 
 
+async def test_a_relation_load_the_database_refused_as_busy_is_busy_per_row(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The session provider tells a lock wait or a stopped statement from other errors (`translate_error`, as for an
+    action): the door answers each row `busy`, retryable, and logs the refusal's names, never its bound values."""
+    org, auth = await make_member("owner@shop.io")
+    for name in ("Ada", "Bob"):
+        await make_order(org, name=name)
+    from sqlalchemy.exc import OperationalError
+
+    from bast.models import persistence
+
+    class Locked(Exception):
+        """A driver error saying the database is locked (SQLite's busy timeout)."""
+
+    async def locked(records: Any, name: str) -> Any:
+        raise OperationalError("SELECT * FROM customers WHERE id IN (?)", ("secret-person@example.com",), Locked("database is locked"))
+
+    monkeypatch.setattr(persistence, "load_related", locked)
+    with caplog.at_level(logging.WARNING, logger="bast.graphql"):
+        body = await gql(client, "{ orders { items { id customer { name } } } }", auth)
+    assert [item["customer"] for item in body["data"]["orders"]["items"]] == [None, None]
+    assert codes(body) == ["busy", "busy"]
+    [record] = caplog.records
+    assert record.levelno == logging.WARNING and "relation customer" in record.getMessage()
+    assert "OperationalError" in record.getMessage()
+    assert "secret-person" not in f"{body} {record.getMessage()}"
+
+
 async def test_failing_list_policy_logs_once_per_batch(
     client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:

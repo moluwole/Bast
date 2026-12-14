@@ -12,6 +12,13 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ## [Unreleased]
 
+### Changed
+
+- A GraphQL relation load the database refuses as busy (a lock wait that timed out, or a statement stopped at
+  its bound) is answered `busy` for each of its rows, retryable, as the same refusal is for an action: the
+  door now asks the session provider (`translate_error`), as the pipeline does. A lock wait on a query's
+  relation load was `internal_error` before; a subscription's stopped load was already `busy`.
+
 ### Security
 
 - A GraphQL document with a syntax error is parsed once, not twice, on `POST /graphql` and on a WebSocket

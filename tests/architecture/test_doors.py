@@ -43,12 +43,6 @@ EXCEPTIONS = {
         "and organization as the parent field, scoped like Target.query() (organization filter, then "
         "the actor's policy scopes), and each loaded value is then checked against the get/list policy"
     ),
-    ("bast.graphql", "bast.database.session", "is_statement_timeout"): (
-        "tells a statement the database stopped at its bound from other errors, to answer it as one"
-    ),
-    ("bast.graphql", "sqlalchemy.exc", "DBAPIError"): (
-        "the exception type is_statement_timeout inspects, caught around a relation load"
-    ),
     ("bast.realtime.runtime", "sqlalchemy", "select"): (
         "the existence check behind a lost subscription: read as the system, read-only; it only tells the "
         "record's own subscribers whether it was deleted or they lost sight of it"
@@ -65,7 +59,6 @@ DATABASE_IMPORTERS = (
     "bast.auth.actions",
     "bast.cache.invalidation",
     "bast.cli",
-    "bast.graphql",  # the named EXCEPTIONS above, and nothing else
     "bast.modules.database",
     "bast.notifications.sending",
     "bast.organizations.actions",

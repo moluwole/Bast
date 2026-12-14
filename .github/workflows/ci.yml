@@ -59,6 +59,8 @@ jobs:
       - run: uv sync --locked --extra dev  # the examples import every feature
       - name: Build the docs site (fails on any warning, such as a broken link)
         run: uv run zensical build --strict
+      - name: Check the docs site's upgrade page still matches UPGRADE.md's release sections
+        run: uv run python scripts/check_upgrade_copy.py
       - name: Run the docs' complete Python examples (partial ones are skipped, with the reason)
         run: uv run pytest docs -n auto -rs -q
       - name: Remind about feature pages a PR's code changes did not touch (warns, never fails)

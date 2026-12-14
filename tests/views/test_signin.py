@@ -15,6 +15,7 @@ from bast.auth import User
 from bast.auth.models import PasswordReset
 from bast.auth.tokens import hash_token
 from bast.organizations import Membership
+from bast.views import pages as pages_module
 from bast.views import sessions as sessions_module
 from bast.views.cookies import hash_id
 from bast.views.models import BrowserSession
@@ -28,6 +29,7 @@ from tests.views.support import (
     browser,
     built_app,
     csrf_from,
+    listed_customers,
     make_world,
     post_form,
     session_cookie,
@@ -371,7 +373,7 @@ async def test_disabled_user_is_signed_out_at_once(app: Bast, world: World) -> N
     assert response.headers["location"].startswith("/sign-in")
 
 
-async def test_user_of_many_organizations_picks_one(app: Bast, world: World) -> None:
+async def test_user_of_many_organizations_picks_one(app: Bast, world: World, monkeypatch: pytest.MonkeyPatch) -> None:
     async with browser(app) as client:
         await sign_in(client, "owner@x.io")
         before = session_cookie(client)
@@ -379,8 +381,10 @@ async def test_user_of_many_organizations_picks_one(app: Bast, world: World) -> 
         response = await post_form(client, "/organization", {"organization": str(world.other_org), "next": "/customers"})
         assert response.status_code == 303
         assert session_cookie(client) != before
+        monkeypatch.setattr(pages_module, "mask", lambda secret: "pgAda26zEuokDJQ")  # a token that spells a name
         shown = await client.get("/customers")
-    assert "Grace" in shown.text and "Ada" not in shown.text
+    assert csrf_from(shown.text) == "pgAda26zEuokDJQ"
+    assert listed_customers(shown.text) == ["Grace"]
 
 
 async def test_cannot_switch_to_an_organization_you_are_not_in(app: Bast, world: World) -> None:

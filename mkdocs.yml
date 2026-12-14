@@ -48,6 +48,7 @@ nav:
       - Pages and templates: features/views.md
       - Cookie sign-in: features/sign-in.md
       - Reports: features/reports.md
+      - Search: features/search.md
       - Middleware: features/middleware.md
       - MCP (AI tools): features/mcp.md
       - Personal MCP tokens: features/mcp-tokens.md

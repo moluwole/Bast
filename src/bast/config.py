@@ -21,6 +21,7 @@ from bast.errors import ConfigurationError
 if TYPE_CHECKING:
     from bast.jobs.schedule import Schedule
     from bast.rate_limits import RateLimit
+    from bast.search.config import SearchConfig
 
 
 def load_features(config_package: str = "config") -> tuple[str, ...]:
@@ -199,3 +200,24 @@ def load_cache_config(config_package: str = "config") -> dict[str, dict[str, Any
         if not isinstance(name, str) or not isinstance(options, dict):
             raise ConfigurationError(f"{where}: stores must map each store name to a dict of options (at {name!r})")
     return cast("dict[str, dict[str, Any]]", stores)
+
+
+def load_search_config(config_package: str = "config") -> "SearchConfig | None":
+    """The `backend` and `language` of `<config_package>.search` (`config/search.py`), found like `config/app.py`;
+    `None` when there is no such file. Either may be left out: no backend means `SEARCH_BACKEND` (else `database`),
+    no language means `english`."""
+    from bast.search.config import LANGUAGES, SearchConfig
+
+    importlib.invalidate_caches()
+    with _working_directory_importable():
+        if not _exists(config_package) or not _exists(f"{config_package}.search"):
+            return None
+        search_config = importlib.import_module(f"{config_package}.search")
+    where = f"{config_package.replace('.', '/')}/search.py"
+    backend: object = getattr(search_config, "backend", None)
+    language: object = getattr(search_config, "language", "english")
+    if backend is not None and not isinstance(backend, str):
+        raise ConfigurationError(f"{where}: backend must be a string (at {backend!r})")
+    if not isinstance(language, str) or language not in LANGUAGES:
+        raise ConfigurationError(f"{where}: language {language!r} is not one of {', '.join(LANGUAGES)}")
+    return SearchConfig(backend=backend, language=language)

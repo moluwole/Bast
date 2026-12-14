@@ -1,0 +1,37 @@
+"""The `search` feature: full-text search over the models that declare what to search, on the app's own database.
+
+Off, `bast.search` is never imported. Installing reads the backend (`SEARCH_BACKEND`, else `config/search.py`,
+else `database`) and the language from `config/search.py`, and installs the runtime."""
+
+from typing import TYPE_CHECKING, Final, override
+
+from bast.errors import ConfigurationError
+from bast.hooks import Hooks
+from bast.modules import Module
+
+if TYPE_CHECKING:
+    from bast.app import Bast
+
+
+class SearchModule(Module):
+    @override
+    def install(self, app: "Bast", hooks: Hooks) -> None:
+        from bast.config import load_search_config
+        from bast.search.config import BACKENDS
+        from bast.search.runtime import SearchRuntime
+
+        settings = app.settings
+        package = app.config_package
+        config = load_search_config(package) if package is not None else None
+        where = f"{(package or 'config').replace('.', '/')}/search.py"
+        # The environment wins over the file, as for the other features' settings.
+        if "search_backend" in settings.model_fields_set or config is None or config.backend is None:
+            backend = settings.search_backend
+        else:
+            backend = config.backend
+            if backend not in BACKENDS:
+                raise ConfigurationError(f"{where}: backend {backend!r} is not one of {', '.join(BACKENDS)}")
+        hooks.search = SearchRuntime(backend=backend, language=config.language if config is not None else "english")
+
+
+MODULE: Final = SearchModule(name="search", requires=("database",), imports=("bast.search",))

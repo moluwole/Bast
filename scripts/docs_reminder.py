@@ -26,6 +26,7 @@ _STORAGE = "docs/features/storage.md"
 _MCP = "docs/features/mcp.md"
 _MCP_TOKENS = "docs/features/mcp-tokens.md"
 _RATE_LIMITS = "docs/features/rate-limiting.md"
+_SEARCH = "docs/features/search.md"
 _OBSERVABILITY = "docs/deployment/observability.md"
 
 # A prefix ending in "/" is a directory and matches by startswith; any other prefix is a file
@@ -56,6 +57,8 @@ FEATURE_PAGES: dict[str, str] = {
     "src/bast/mcp/tokens.py": _MCP_TOKENS,
     "src/bast/rate_limits/": _RATE_LIMITS,
     "src/bast/modules/rate_limits.py": _RATE_LIMITS,
+    "src/bast/search/": _SEARCH,
+    "src/bast/modules/search.py": _SEARCH,
     "src/bast/events.py": "docs/features/events.md",
     "src/bast/middleware.py": "docs/features/middleware.md",
     "src/bast/observability/": _OBSERVABILITY,

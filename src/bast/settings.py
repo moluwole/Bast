@@ -311,6 +311,9 @@ class Settings(BaseSettings):
     cache_store: str = "redis"
     """The default cache store (`CACHE_STORE`, the `cache` feature): a store named in `config/cache.py`, or (without
     that file) `redis` (`REDIS_URL`), shared by every process, or `memory`, one process's own (tests, development)."""
+    search_backend: Literal["database", "memory"] = "database"
+    """Where the `search` feature finds records (`SEARCH_BACKEND`): the app's database's own full-text search, or
+    memory (one process's own: tests, development). Wins over `backend` in `config/search.py`."""
     cache_prefix: str = "bast:cache:"
     """The prefix of every key the Redis cache store writes (`CACHE_PREFIX`); a store in `config/cache.py` gets
     this plus its name unless it sets its own `prefix`."""

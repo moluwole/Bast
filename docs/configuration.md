@@ -43,6 +43,7 @@ imported. With no features, Bast is a plain action server, with no database and 
 | `realtime` | a WebSocket door at `/realtime`: calls through the same pipeline, and pushes to channels ([details](features/realtime.md)) | `REDIS_URL` and `Bast[realtime]`, or `REALTIME_BROKER=memory` (one process only) |
 | `cache` | a cache scoped to the organization, tag invalidation, cached read actions and `ETag`/`304` on REST reads ([details](features/cache.md)) | `REDIS_URL` and `Bast[cache]`, or `CACHE_STORE=memory` |
 | `reports` | report classes: policy-checked, organization-scoped dashboard data as rows or series, with an optional short cache ([details](features/reports.md)) | `database` |
+| `search` | full-text search of the models that declare what to search, on the app's own database | `database` |
 | `mcp` | actions marked `tool = True` served to AI agents as tools at `/mcp` ([details](features/mcp.md)); with `auth`, people can create personal tokens for their AI clients ([details](features/mcp-tokens.md)) | `Bast[mcp]`, and an ASGI server that runs the app's lifespan |
 
 Order in the list does not matter. Bast always loads features in dependency order. Each feature's
@@ -204,6 +205,7 @@ On by default. See [Refuse cross-site requests (CSRF)](how-to/csrf.md).
 | `REDIS_URL` | none | The Redis server for `QUEUE_DRIVER=redis`, `RATE_LIMIT_STORE=redis`, `REALTIME_BROKER=redis` and `CACHE_STORE=redis` |
 | `RATE_LIMIT_STORE` | `redis` | With `rate_limits`: `redis` (uses `REDIS_URL`, shared by every process) or `memory` (counts per process) |
 | `REALTIME_BROKER` | `redis` | With `realtime`: `redis` (uses `REDIS_URL`, reaches every process) or `memory` (one process only). The other `REALTIME_*` settings are in the [settings reference](reference/settings.md#realtime) |
+| `SEARCH_BACKEND` | `database` | With `search`: `database` (the app's database's own full-text search) or `memory` (this process only); wins over `backend` in `config/search.py` |
 | `CACHE_STORE` | `redis` | With `cache`: `redis` (uses `REDIS_URL`) or `memory` (this process only), or a store named in `config/cache.py` |
 | `CACHE_PREFIX` | `bast:cache:` | With `cache`: the start of every key the Redis store writes |
 | `CACHE_MAX_VALUE_BYTES` | `1048576` | With `cache`: the largest value stored |

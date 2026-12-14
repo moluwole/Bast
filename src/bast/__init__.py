@@ -34,6 +34,7 @@ if TYPE_CHECKING:
     from bast.pipeline import run_action
     from bast.policies import policy, scope
     from bast.rate_limits import RateLimit
+    from bast.search.across import search
     from bast.settings import Settings
     from bast.uploads import Accept, Upload
 
@@ -84,6 +85,7 @@ _EXPORTS: Final[dict[str, str]] = {
     "policy": "bast.policies",
     "run_action": "bast.pipeline",
     "scope": "bast.policies",
+    "search": "bast.search",
     "system": "bast._context",
     "weekly": "bast.jobs",
 }
@@ -161,6 +163,7 @@ __all__ = [
     "policy",
     "run_action",
     "scope",
+    "search",
     "system",
     "weekly",
 ]

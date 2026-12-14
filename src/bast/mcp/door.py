@@ -54,6 +54,7 @@ from bast.cors import url_origin
 from bast.doors import audit_refused_caller, error_details, resolve_caller, retry_after, run_served
 from bast.errors import AiUnavailable, BastError, Busy, RateLimitUnavailable, TooLarge
 from bast.hooks import get_hooks
+from bast.json_depth import too_deep
 from bast.mcp.tools import tool_definitions
 from bast.rest import error_body, json_response
 from bast.serialization import dumps
@@ -136,22 +137,22 @@ class McpDoor:
         # The envelope check, then the SDK with the same bytes. The body is read under the app's body cap
         # (`bast.body_limit`, REQUEST_MAX_BYTES): past it, a 413 JSON-RPC error before the SDK sees anything.
         try:
-            await _checked(endpoint, scope, receive, send)
+            await _checked(endpoint, scope, receive, send, self._settings.request_max_json_depth)
         except TooLarge as exc:
             await json_response(_too_large(exc), 413)(scope, receive, send)
 
 
-async def _checked(endpoint: ASGIApp, scope: Scope, receive: Receive, send: Send) -> None:
-    """Read the whole body; answer a body that is not one JSON-RPC request or notification object with a
-    fixed error (the SDK's legacy path would echo the input, and its validator's version, back); hand
-    anything else to `endpoint` as it came."""
+async def _checked(endpoint: ASGIApp, scope: Scope, receive: Receive, send: Send, max_depth: int) -> None:
+    """Read the whole body; answer a body that is not one JSON-RPC request or notification object, or one
+    nested more than `max_depth` deep (`REQUEST_MAX_JSON_DEPTH`), with a fixed error (the SDK's legacy path
+    would echo the input, and its validator's version, back); hand anything else to `endpoint` as it came."""
     messages: list[Message] = []
     while True:
         message = await receive()
         messages.append(message)
         if message["type"] != "http.request" or not message.get("more_body", False):
             break
-    rejection = _envelope_rejection(b"".join(m.get("body", b"") for m in messages if m["type"] == "http.request"))
+    rejection = _envelope_rejection(b"".join(m.get("body", b"") for m in messages if m["type"] == "http.request"), max_depth)
     if rejection is not None:
         await json_response(rejection, 400)(scope, receive, send)
         return
@@ -172,10 +173,22 @@ def _too_large(exc: TooLarge) -> dict[str, Any]:
     }
 
 
-def _envelope_rejection(body: bytes) -> dict[str, Any] | None:
+def _too_deep(max_depth: int) -> dict[str, Any]:
+    """The JSON-RPC error for a body nested past the cap: Parse error, its data naming `bad_request` and the cap."""
+    return {
+        "jsonrpc": "2.0",
+        "id": None,
+        "error": {"code": -32700, "message": "Parse error", "data": {"code": "bad_request", "max_depth": max_depth}},
+    }
+
+
+def _envelope_rejection(body: bytes, max_depth: int) -> dict[str, Any] | None:
     """The fixed JSON-RPC error for a body that is not JSON (-32700) or not one well-formed request or
     notification object (-32600: a batch, a response, a method that is not a string, an id that is
-    neither a string nor an integer, params that are not an object); None for a body to serve."""
+    neither a string nor an integer, params that are not an object); None for a body to serve. A body nested
+    past `max_depth` is refused before it is decoded (-32700, `_too_deep`)."""
+    if too_deep(body, max_depth):
+        return _too_deep(max_depth)
     try:
         decoded: object = orjson.loads(body)
     except orjson.JSONDecodeError:

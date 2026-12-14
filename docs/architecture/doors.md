@@ -151,6 +151,7 @@ a request, each taking one of the request's `GRAPHQL_MAX_CONNECTIONS` turns (see
 |---|---|---|---|
 | Selection depth | `GRAPHQL_MAX_DEPTH` | 10 | Refused before anything runs, `bad_request` |
 | Root fields (aliases and root fragments included) | `GRAPHQL_MAX_ROOT_FIELDS` | 20 | Refused before anything runs, `bad_request` |
+| JSON nesting of an HTTP body or a WebSocket message (arrays and objects from its root; `variables` included) | `REQUEST_MAX_JSON_DEPTH` | 64 | Refused before the JSON is decoded: `400 bad_request` on `POST /graphql`, closed `4400` on the WebSocket. An HTTP body must be UTF-8 |
 | Document size of an HTTP request (the `query` string, UTF-8 bytes; variables not counted) | `GRAPHQL_MAX_DOCUMENT_BYTES` | 65536 | Refused before parsing, `bad_request` |
 | Tokens in a document (names, punctuation, values and comments; a string or a comment is one token, commas and whitespace are none) | `GRAPHQL_MAX_TOKENS` | 1000 | Parsing stops at the first token over: refused before validation, `bad_request` |
 | Selections once fragments are expanded (fields, fragment spreads, inline fragments) | `GRAPHQL_MAX_SELECTIONS` | 600 | Refused before validation, `bad_request` |
@@ -195,6 +196,10 @@ keep it below, since a value equal to the pool lets one request hold every conne
 ### What the GraphQL door does not do
 
 - **No batching.** One operation per request.
+- **No guessing which operation.** A document may define several operations, but then `operationName` must
+  name the one to run, as GraphQL over HTTP asks. Without it the request is answered 400 `bad_request` (a
+  WebSocket `subscribe` is answered `error`, `bad_request`) before an operation is picked: nothing is
+  validated, no policy is checked, no action runs. A document of one operation needs no name.
 - **No `GET` queries.** The door is `POST` with a JSON body only.
 - **No multipart uploads.** Files go through [storage](../limitations.md#storage) links.
 - **Subscriptions only over a WebSocket, and only with `realtime`.** No server-sent events, no live
@@ -245,6 +250,10 @@ GraphQL answers `200` even when a field fails. The errors are in the body:
   refuses) is code `bad_request`.
 - Anything else is logged on the `bast.graphql` logger and shown as `Internal server error` with code
   `internal_error`.
+
+A request with no operation to run is answered `400` with the REST error body
+(`{"error": {"code": "bad_request", ...}}`): no `query`, an `operationName` the document does not define, or
+a document of several operations without `operationName`.
 
 See the [errors reference](../reference/errors.md) for the full shape.
 

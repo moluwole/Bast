@@ -524,7 +524,7 @@ class Connection(BaseConnection):
     async def _authenticate_once(self) -> None:
         text = await self._next(self._settings.realtime_auth_timeout, "No auth message in time")
         try:
-            first = parse(text)
+            first = parse(text, max_depth=self._settings.request_max_json_depth)
         except ProtocolError as exc:
             self._refuse(CloseCode.BAD_MESSAGE, "bad_request", exc.message)
         if not isinstance(first, Auth):
@@ -612,7 +612,7 @@ class Connection(BaseConnection):
 
     async def _handle(self, text: str) -> None:
         try:
-            received = parse(text)
+            received = parse(text, max_depth=self._settings.request_max_json_depth)
         except ProtocolError as exc:
             self.send(error(exc.id, "bad_request", exc.message, None))
             return

@@ -63,6 +63,7 @@ from bast.errors import (
     UnsupportedMediaType,
 )
 from bast.hooks import get_hooks
+from bast.json_depth import too_deep, too_deep_message
 from bast.serialization import dumps
 from bast.settings import Settings
 from bast.uploads.multipart import INCOMPLETE_BODY, close_spools, parse_multipart
@@ -245,6 +246,7 @@ async def _read_body(route: RestRoute, request: Request, settings: Settings) -> 
             raw, spools = await parse_multipart(
                 request,
                 max_bytes=settings.request_upload_max_bytes,
+                max_json_depth=settings.request_max_json_depth,
                 file_fields=frozenset(params),
                 many=frozenset(name for name, param in params.items() if param.many),
                 text_fields=_text_fields(route.spec),
@@ -318,7 +320,7 @@ async def _handle(route: RestRoute, request: Request, settings: Settings, receiv
             await audit_refused_caller(route.spec, headers, settings, exc, "rest")
             raise
         method: str = request.scope["method"]
-        raw = _read_input(route, request, method, record_id, received)
+        raw = _read_input(route, request, method, record_id, received, settings.request_max_json_depth)
         client = request.client
         # The JSON is written inside the action's context, before its commit is awaited: the
         # records it was made from are not kept alive across that round trip.
@@ -350,12 +352,14 @@ def _record_id(route: RestRoute, request: Request) -> int | None:
     return int(value)
 
 
-def _read_input(route: RestRoute, request: Request, method: str, record_id: int | None, received: _Body) -> dict[str, Any]:
+def _read_input(  # noqa: PLR0917
+    route: RestRoute, request: Request, method: str, record_id: int | None, received: _Body, max_json_depth: int
+) -> dict[str, Any]:
     raw: dict[str, Any]
     if method in _BODY_METHODS:
         if received.refused is not None:
             raise received.refused
-        raw = received.raw if received.raw is not None else _json_object(received.data)
+        raw = received.raw if received.raw is not None else _json_object(received.data, max_json_depth)
     else:
         raw = {}
         for key, value in request.query_params.multi_items():
@@ -372,9 +376,11 @@ def _read_input(route: RestRoute, request: Request, method: str, record_id: int 
     return raw
 
 
-def _json_object(body: bytes) -> dict[str, Any]:
+def _json_object(body: bytes, max_depth: int) -> dict[str, Any]:
     if not body.strip():
         return {}
+    if too_deep(body, max_depth):  # before the decode, and before anything after it recurses on the value
+        raise InvalidInput(too_deep_message(max_depth))
     parsed: object = None
     invalid = False
     try:

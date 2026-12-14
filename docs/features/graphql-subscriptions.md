@@ -271,7 +271,8 @@ and receives:
 {"type": "pong"}
 ```
 
-- `id` is a string of 1 to 64 characters you choose. `operationName` may name the operation to run.
+- `id` is a string of 1 to 64 characters you choose. `operationName` names the operation to run: a document
+  of one operation needs none, and one of several without it is answered `error` (`bad_request`), nothing run.
 - `complete` from the client ends a subscription; the server answers nothing. A `complete` for an id that is
   not running is ignored. The server sends `complete` when a subscription ends on its own (after a refused
   subscribe check, below, once `orderDeleted` has sent its id, or when the order an `orderUpdated(id:)` watches
@@ -458,6 +459,7 @@ and TLS: see [Security](../project/security.md#what-bast-leaves-to-you).
 | Events waiting to be run, per subscription | `REALTIME_SEND_QUEUE` (256); a waiting `updated` of the same record is replaced, not added | the connection is closed `1013`, as a slow reader is |
 | Messages waiting to be written | `REALTIME_SEND_QUEUE` (256) | closed `1013` |
 | Connections per caller | `REALTIME_MAX_CONNECTIONS_PER_USER` (10), counted with `/realtime` connections, per process | the new connection is closed `4429` |
+| JSON nesting (arrays and objects from the message's root; a variable's value sits three levels down) | `REQUEST_MAX_JSON_DEPTH` (64) | closed `4400`, before the message is decoded |
 | Message size, silence, time to `connection_init`, connections waiting for it | `REALTIME_MAX_MESSAGE_BYTES`, `REALTIME_IDLE_TIMEOUT`, `REALTIME_AUTH_TIMEOUT`, `REALTIME_MAX_PENDING_PER_ADDRESS`, `REALTIME_MAX_PENDING` | as on [`/realtime`](realtime.md#limits) |
 
 `GRAPHQL_MAX_SUBSCRIPTIONS` and `GRAPHQL_MAX_SUBSCRIPTION_DOCUMENT_BYTES` are the two settings of their own (each at

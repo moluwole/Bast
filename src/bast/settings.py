@@ -234,6 +234,12 @@ class Settings(BaseSettings):
     """The largest request body on any route but an upload route (1 MiB): over it is 413 `too_large`,
     refused on its `Content-Length` before a byte is read, or the moment a streamed body passes it.
     Checked at startup to be above zero (see `bast.body_limit`)."""
+    request_max_json_depth: int = Field(default=64, ge=1, le=200)
+    """The deepest JSON any door accepts (64 levels of arrays and objects, counted from the body's or
+    message's root; 1 to 200): a REST JSON body or multipart field, a GraphQL HTTP body, a `/realtime` or
+    `/graphql` WebSocket message, an `/mcp` body. The cap is on the whole text, not on a field: a GraphQL
+    variable's value has two levels fewer over HTTP (`{"variables": {"v": …}}`). Deeper is refused as
+    malformed input before it is decoded (see `bast.json_depth`)."""
     request_upload_max_bytes: int = 10 * 1024 * 1024
     """The largest multipart request body on a REST route whose action takes an `Upload` (a JSON body there keeps `REQUEST_MAX_BYTES`),
     and the largest multipart GraphQL request (10 MB); checked at startup to be above zero and at least

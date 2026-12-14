@@ -123,6 +123,31 @@ async def test_a_failed_record_is_retried_until_it_lands(store: DatabaseUsage, m
     assert [(r.action, r.organization_id) for r in await usage_rows()] == [("first", org), ("second", None)]
 
 
+async def test_a_retry_that_fails_for_another_reason_is_not_logged_as_an_outage(
+    store: DatabaseUsage, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Quinn L1: the retry logs a failure that is not the database being down by its type, at error level, and
+    tries again; only an outage is logged as one."""
+    flaky = FlakySave(monkeypatch)
+    await store.record(_row())  # an outage: queued
+    real = flaky.real
+
+    async def broken_once(self: Any) -> None:
+        flaky.real = real
+        raise RuntimeError("a bug")
+
+    flaky.mode = None
+    flaky.real = broken_once  # the retry's first write fails with a fault, the next one lands
+    await asyncio.wait_for(store.drained(), timeout=10)
+    assert len(await usage_rows()) == 1
+    logged = [(r.levelname, r.getMessage()) for r in caplog.records if r.name == "bast.ai.usage_store"]
+    assert logged == [
+        ("WARNING", "AI usage store (database) unavailable during a record (OSError): the record is queued for retry"
+                    " (1 queued, 0 dropped as the queue was full, since the last warning)"),
+        ("ERROR", "AI usage retry failed (RuntimeError), not an outage: it is tried again"),
+    ]
+
+
 async def test_a_full_queue_drops_the_oldest_and_says_how_many(
     store: DatabaseUsage, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:

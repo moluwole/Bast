@@ -20,7 +20,7 @@ from bast import Bast
 from bast.actions import spec_for
 from bast.ai.drivers.fake import FakeDriver
 from bast.ai.usage_store import NO_ORGANIZATION, DatabaseUsage, UsageRow, current_month
-from bast.errors import AiLimitReached
+from bast.errors import AiLimitReached, InvalidInput
 from bast.hooks import get_hooks
 from bast.pipeline import run_action
 from bast.testing.ai import fake_ai
@@ -940,16 +940,36 @@ async def test_the_stale_delete_raised_as_an_error_is_a_conflict_tried_again_at_
     assert await _totals() == [(org, current_month(), 72)]
 
 
+def _another_warning(kind: str) -> Warning:
+    """A warning that is not the stale delete: by its class, its message, or its module (Quinn L2)."""
+    from bast.ai.usage_store import STALE_DELETE
+
+    if kind == "deprecation":
+        return DeprecationWarning("this delete is deprecated")
+    if kind == "another-sawarning":
+        return sa_exc.SAWarning("another SQLAlchemy warning")
+    stale_message = STALE_DELETE.replace("\\(", "(").replace("\\)", ")")
+    return type("SAWarning", (UserWarning,), {"__module__": "an_app.warnings"})(stale_message)
+
+
+@pytest.mark.parametrize("kind", ["deprecation", "another-sawarning", "sawarning-of-another-module"])
 async def test_another_warning_raised_during_the_increment_surfaces_at_once_and_is_not_retried(
-    store: DatabaseUsage, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    store: DatabaseUsage, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, kind: str
 ) -> None:
     """Cody L1: only the stale delete is a conflict. Any other warning raised as an error in the increment (a
     deprecation after an upgrade, under a suite's `filterwarnings = error`) ends the write at its first attempt,
-    and the log names its type, not an outage."""
+    and the log names its type, not an outage. Quinn L2: so does an `SAWarning` with another message, and a
+    warning with the stale delete's name and message from another module."""
+    import re
     import warnings
 
     import bast.ai.usage_store as usage_store
     from bast.ai.models import AiTotal
+    from bast.ai.usage_store import STALE_DELETE
+
+    raised = _another_warning(kind)
+    if kind == "sawarning-of-another-module":
+        assert re.match(STALE_DELETE, str(raised)) is not None  # only its module tells it apart
 
     org = await new_organization("Acme")
     await store.record(_row(org))
@@ -961,18 +981,20 @@ async def test_another_warning_raised_during_the_increment_surfaces_at_once_and_
         nonlocal attempts
         attempts += 1
         if deprecated[0]:
-            warnings.warn("this delete is deprecated", DeprecationWarning, stacklevel=1)
+            warnings.warn(raised, stacklevel=1)
         await real_delete(total)
 
     monkeypatch.setattr(AiTotal, "delete", delete)
     monkeypatch.setattr(usage_store, "RETRY_FIRST_WAIT", 60.0)  # the queue stays queued for the test
     with warnings.catch_warnings():
-        warnings.simplefilter("error")
+        usage_store._ignore_stale_deletes()  # pyright: ignore[reportPrivateUsage]
+        warnings.simplefilter("error")  # ahead of the store's filter: each kind arrives as an exception
         await store.record(_row(org))
     assert attempts == 1  # not retried as a conflict (TOTAL_ATTEMPTS times)
     assert len(store._pending) == 1  # pyright: ignore[reportPrivateUsage]
     logged = [(r.levelname, r.getMessage()) for r in caplog.records if r.name == "bast.ai.usage_store"]
-    assert logged == [("ERROR", "AI usage record failed (DeprecationWarning), not an outage: it is queued for retry")]
+    name = type(raised).__name__
+    assert logged == [("ERROR", f"AI usage record failed ({name}), not an outage: it is queued for retry")]
     deprecated[0] = False  # the teardown's drain writes it
 
 
@@ -1110,6 +1132,12 @@ async def test_a_check_error_that_is_not_an_outage_is_not_logged_as_one(
 # --- what counts as an outage (R51, Quinn M1 and L1) -----------------------------------------------------------
 
 
+def _conflict() -> Exception:
+    from bast.ai.usage_store import _Conflict  # pyright: ignore[reportPrivateUsage]
+
+    return _Conflict()
+
+
 def _named(name: str, module: str, base: type[Exception] = Exception) -> type[Exception]:
     return type(name, (base,), {"__module__": module})
 
@@ -1125,6 +1153,8 @@ def _named(name: str, module: str, base: type[Exception] = Exception) -> type[Ex
         pytest.param(sa_exc.InvalidRequestError("concurrent operations"), False, id="misused-session"),
         pytest.param(_named("TimeoutError", "an_app.errors")(), False, id="timeout-of-another-module"),
         pytest.param(_named("DisconnectionError", "an_app.errors")(), False, id="disconnection-of-another-module"),
+        pytest.param(InvalidInput("a unique key refused the row"), True, id="kept-conflicting-insert"),
+        pytest.param(_conflict(), True, id="kept-conflicting-delete"),
         pytest.param(RuntimeError("a bug"), False, id="anything-else"),
     ],
 )
@@ -1134,3 +1164,37 @@ def test_what_counts_as_an_outage(error: Exception, outage: bool) -> None:
     from bast.ai.usage_store import _outage  # pyright: ignore[reportPrivateUsage]
 
     assert _outage(error) is outage
+
+
+async def test_an_increment_that_keeps_conflicting_is_queued_as_an_outage(
+    store: DatabaseUsage, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Quinn L1: an increment that still conflicts after `TOTAL_ATTEMPTS` tries is contention on the database, not
+    a fault: the record is queued, and the log says the store was unavailable, not that Bast has a bug."""
+    import bast.ai.usage_store as usage_store
+
+    real = usage_store._set_total  # pyright: ignore[reportPrivateUsage]
+    conflicting = [True]
+    tries = 0
+
+    async def always_conflicting(key: int, month: str, current: Any, total_micros: int) -> None:
+        nonlocal tries
+        if conflicting[0]:
+            tries += 1
+            raise _conflict()
+        await real(key, month, current, total_micros)
+
+    monkeypatch.setattr(usage_store, "_set_total", always_conflicting)
+    monkeypatch.setattr(usage_store, "TOTAL_ATTEMPTS", 3)
+    monkeypatch.setattr(usage_store, "RETRY_FIRST_WAIT", 60.0)  # stays queued for the test
+    org = await new_organization("Acme")
+    await store.record(_row(org))
+    assert tries == 3
+    assert len(store._pending) == 1  # pyright: ignore[reportPrivateUsage]
+    logged = [(r.levelname, r.getMessage()) for r in caplog.records if r.name == "bast.ai.usage_store"]
+    assert logged == [(
+        "WARNING",
+        "AI usage store (database) unavailable during a record (_Conflict): the record is queued for retry"
+        " (1 queued, 0 dropped as the queue was full, since the last warning)",
+    )]
+    conflicting[0] = False  # the teardown's drain writes it

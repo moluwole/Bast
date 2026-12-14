@@ -338,3 +338,32 @@ def test_reindex_command_refuses_an_unknown_model(project: Path) -> None:
     result = invoke("search:reindex", "Nope")
     assert result.exit_code == 2
     assert "Nope is not a searchable model; searchable models: Note" in result.output
+
+
+def test_reindex_command_queues_the_job_with_jobs_on_redis(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """With `jobs` on Redis the command queues `search.reindex` (as the system actor, on the `search` queue) and
+    names it; a worker runs it. The Redis driver is stubbed: nothing connects."""
+    from bast.jobs.drivers.redis import RedisDriver
+    from bast.jobs.envelope import Envelope
+
+    _migrated(project)
+    (project / "config" / "app.py").write_text("features = ['database', 'jobs', 'search']\n")
+    monkeypatch.setenv("QUEUE_DRIVER", "redis")
+    monkeypatch.setenv("REDIS_URL", "redis://127.0.0.1:1/0")
+    pushed: list[Envelope] = []
+
+    async def push(self: RedisDriver, envelope: Envelope, *, status: object = None) -> bool:
+        pushed.append(envelope)
+        return True
+
+    async def reachable() -> None:
+        pass
+
+    monkeypatch.setattr(RedisDriver, "push", push)
+    monkeypatch.setattr(cli, "_check_queue", reachable)
+    result = ok("search:reindex", "Note")
+    [envelope] = pushed
+    assert (envelope.name, envelope.queue, envelope.inputs) == ("search.reindex", "search", {"model": "Note", "organization_id": None})
+    assert (envelope.actor.type, envelope.actor.id) == ("system", "search:reindex")
+    assert f"Queued search.reindex {envelope.job_id}" in result.output
+    assert "panther worker --queue search" in result.output

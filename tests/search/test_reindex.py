@@ -25,6 +25,7 @@ from bast.models import registry
 from bast.organizations import Organization
 from bast.search import runtime
 from bast.search.reindex import ReindexRefused, ReindexSearch, reindex_inline  # registers the job before an app is built
+from bast.search.terms import parse_terms
 from bast.search.tables import create_search_tables, drop_search_tables, entries, state
 from bast.testing.search import wait_for_full_text
 from tests.conftest import ALL_FEATURES
@@ -128,7 +129,21 @@ async def test_reindex_one_org(searchshop: Bast) -> None:
     assert await found(globex, "late fee") == []
     assert await entry_count(searchshop, model="Article") == 0
     assert lines[-1] == "Reindexed 1 record"
-    assert set(await stored_state(searchshop)) == {"fingerprint:Contract"}
+    assert await stored_state(searchshop) == {}  # the other organizations' entries were not rebuilt
+
+
+async def test_a_one_organization_reindex_leaves_the_warning_on(
+    searchshop: Bast, caplog: pytest.LogCaptureFixture
+) -> None:
+    acme = await make_org("acme")
+    await reindex()
+    async with searchshop.database.engine.begin() as conn:
+        await conn.execute(state.update().where(state.c.key == "fingerprint:Contract").values(value="0123456789abcdef"))
+    await reindex("Contract", acme)
+    caplog.set_level(logging.WARNING)
+    await start(searchshop)
+    warnings = [r.getMessage() for r in caplog.records if "search:reindex" in r.getMessage()]
+    assert warnings == ["Contract's search declaration changed: run 'panther search:reindex Contract'"]
 
 
 async def test_reindex_refuses_an_unknown_model(searchshop: Bast) -> None:
@@ -253,7 +268,7 @@ async def test_changed_declaration_warns_at_startup(searchshop: Bast, caplog: py
     await reindex()  # stores every searchable model's fingerprint
     caplog.set_level(logging.WARNING)
     await start(searchshop)
-    assert not [r for r in caplog.records if "search declaration changed" in r.getMessage()]
+    assert not [r for r in caplog.records if "search:reindex" in r.getMessage()]
 
     async with searchshop.database.engine.begin() as conn:
         await conn.execute(state.update().where(state.c.key == "fingerprint:Contract").values(value="0123456789abcdef"))
@@ -264,16 +279,16 @@ async def test_changed_declaration_warns_at_startup(searchshop: Bast, caplog: py
     caplog.clear()
     await reindex("Contract")
     await start(searchshop)
-    assert not [r for r in caplog.records if "search declaration changed" in r.getMessage()]
+    assert not [r for r in caplog.records if "search:reindex" in r.getMessage()]
 
 
 async def test_a_model_never_indexed_warns_at_startup(searchshop: Bast, caplog: pytest.LogCaptureFixture) -> None:
     caplog.set_level(logging.WARNING)
     await start(searchshop)
-    warnings = sorted(r.getMessage() for r in caplog.records if "search declaration changed" in r.getMessage())
+    warnings = sorted(r.getMessage() for r in caplog.records if "search:reindex" in r.getMessage())
     assert warnings == [
-        "Article's search declaration changed: run 'panther search:reindex Article'",
-        "Contract's search declaration changed: run 'panther search:reindex Contract'",
+        "Article has never been indexed: run 'panther search:reindex Article'",
+        "Contract has never been indexed: run 'panther search:reindex Contract'",
     ]
 
 
@@ -306,3 +321,80 @@ async def test_an_unreachable_database_does_not_stop_startup(
     finally:
         await app.database.engine.dispose()
         bast_db.reset()
+
+
+@pytest.fixture
+async def memory_jobs(tmp_path: Path, fresh_process: None) -> AsyncIterator[Bast]:
+    """The searchmemory app on the `memory` search backend, with `jobs` on the memory queue."""
+    sys.modules.pop("tests.apps.searchmemory", None)
+    url = os.environ.get("TEST_DATABASE_URL") or f"sqlite+aiosqlite:///{tmp_path}/memoryjobs.db"
+    settings = Settings(_env_file=None, database_url=url, app_key=SECRET, search_backend="memory", queue_driver="memory")  # pyright: ignore[reportCallIssue]
+    app = Bast(modules=["tests.apps.searchmemory"], features=(*ALL_FEATURES, "jobs", "search"), settings=settings)
+    try:
+        async with app.database.engine.begin() as conn:
+            await conn.run_sync(registry.metadata.create_all)
+        yield app
+    finally:
+        async with app.database.engine.begin() as conn:
+            await conn.run_sync(registry.metadata.drop_all)
+        await app.database.engine.dispose()
+        bast_db.reset()
+
+
+async def memory_titles(org: int, q: str) -> list[str]:
+    import tests.apps.searchmemory as notes
+
+    async with context(actor=SYSTEM, org=org):
+        return sorted(hit.record.title for hit in (await notes.Note.search(q)).hits)
+
+
+async def test_a_retried_reindex_job_on_an_external_backend_loses_nothing(
+    memory_jobs: Bast, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The second chunk fails once; the retry resumes after the first, committed one, which stays indexed."""
+    import bast.search.reindex as reindexing
+    import tests.apps.searchmemory as notes
+
+    org = await make_org("acme")
+    async with context(actor=SYSTEM, org=org):
+        for n in range(3):
+            await notes.Note(title=f"late fee {n}").save()
+    assert len(await memory_titles(org, "late fee")) == 3
+
+    calls = 0
+    rebuild = reindexing.rebuild
+
+    async def failing_once(ctx: Any, batch: Any) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("the index went away")
+        await rebuild(ctx, batch)
+
+    monkeypatch.setattr(reindexing, "CHUNK", 1)
+    monkeypatch.setattr(reindexing, "rebuild", failing_once)
+    monkeypatch.setattr(ReindexSearch, "backoff", 0.0)
+    job_id = await ReindexSearch.dispatch(actor=system("search:reindex"), model="Note")
+    assert await run_pending(queues=("search",)) == 2
+
+    status = await jobs_runtime().driver.get_status(job_id)
+    assert status is not None
+    assert (status.state, status.attempts, status.done, status.total) == ("succeeded", 2, 3, 3)
+    assert await memory_titles(org, "late fee") == ["late fee 0", "late fee 1", "late fee 2"]
+
+
+async def test_reindex_on_an_external_backend_removes_an_emptied_record(memory_jobs: Bast) -> None:
+    import tests.apps.searchmemory as notes
+
+    org = await make_org("acme")
+    async with context(actor=SYSTEM, org=org):
+        kept, emptied = notes.Note(title="late fee kept"), notes.Note(title="late fee emptied")
+        await kept.save()
+        await emptied.save()
+    async with memory_jobs.database.engine.begin() as conn:  # raw SQL the indexer never saw
+        table = notes.Note.__table__
+        await conn.execute(table.update().where(table.c.id == emptied.id).values(title=" "))
+    await reindex("Note")
+    assert await memory_titles(org, "late fee") == ["late fee kept"]
+    driver: Any = runtime().driver
+    assert await driver.query("Note", parse_terms("emptied"), org, {}, 10, 0) == []

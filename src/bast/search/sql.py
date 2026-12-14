@@ -22,6 +22,7 @@ from collections.abc import AsyncGenerator, Callable, Mapping
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, field
 from functools import reduce
+from itertools import product
 from typing import Final
 
 from sqlalchemy import (
@@ -30,6 +31,7 @@ from sqlalchemy import (
     FromClause,
     Integer,
     Table,
+    case,
     cast,
     column,
     delete,
@@ -299,8 +301,21 @@ def _mysql_match(entries: Table, terms: Terms, weights: tuple[float, ...]) -> Se
         found = mysql.match(literal_column(f"{TABLE}.{name}"), against=against).in_boolean_mode()
         return type_coerce(found, Float)
 
-    score = _weighted_sum(weights, [relevance(name) for name in TEXT_COLUMNS])
+    relevances = [relevance(name) for name in TEXT_COLUMNS]
+    # InnoDB scores each FULLTEXT index with its own inverse document frequency (over every model's entries), so a
+    # word rarer in bodies than in titles weighs more in `text_2` than in `text_1`, whatever the class weights. The
+    # classes that match decide first: the sum of their weights; the weighted relevance only orders entries that
+    # match in the same classes, scaled below the smallest step between two such sums.
+    matched = _weighted_sum(weights, [case((found > 0, 1.0), else_=0.0) for found in relevances])
+    weighted = _weighted_sum(weights, relevances)
+    score = matched + literal(_tie_scale(weights)) * (weighted / (weighted + 1.0))
     return SearchMatch(source=entries, where=relevance("text_all") > 0, score=score)
+
+
+def _tie_scale(weights: tuple[float, ...]) -> float:
+    """Nine tenths of the smallest difference between two sums of `weights` (one per set of matching classes)."""
+    sums = sorted({sum(weight for weight, on in zip(weights, mask, strict=True) if on) for mask in product((0, 1), repeat=len(weights))})
+    return 0.9 * min(b - a for a, b in zip(sums, sums[1:]) if b - a > 1e-12)
 
 
 def _mssql_match(entries: Table, terms: Terms, weights: tuple[float, ...]) -> SearchMatch:
@@ -339,8 +354,8 @@ def match_and_rank(
 
     - PostgreSQL: `document @@ plainto_tsquery(words) && phraseto_tsquery(phrase) && ...`, ranked by
       `ts_rank_cd` with the class weights.
-    - MySQL and MariaDB: `MATCH(text_all) AGAINST('+w1 +w2 +"p1 p2"' IN BOOLEAN MODE)`, ranked by the weighted
-      sum of each class's `MATCH ... AGAINST` relevance. A stopword or a word under 3 characters, which InnoDB
+    - MySQL and MariaDB: `MATCH(text_all) AGAINST('+w1 +w2 +"p1 p2"' IN BOOLEAN MODE)`, ranked by the summed
+      weights of the classes that match, then by the weighted sum of each class's `MATCH ... AGAINST` relevance. A stopword or a word under 3 characters, which InnoDB
       never indexes, is left optional (no `+`), so it never stops a match.
     - SQL Server: `entries` joined to `CONTAINSTABLE(search_entries, text_all, '"w1" AND "p1 p2"')`, ranked by
       the weighted sum of each class's `CONTAINSTABLE` rank for any of the terms (0 for a class without one).

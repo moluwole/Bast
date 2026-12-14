@@ -3,10 +3,12 @@
 Needed after changing a model's `Meta.search`, and after writes Bast does not see (raw SQL, bulk statements). It
 runs as `system("search:reindex")`, model by model (every searchable model when none is named), organization by
 organization (every organization when none is named; a global model's records have none), reading the records
-through each organization's own context. For each, it first removes what must go (on the database backend, the
-entries of records that no longer exist; on an external one, every entry of the model in the organization), then
-rebuilds the records' entries 500 at a time: each record's own entry is deleted and written again from its current
-values, or left deleted when it has no searched text. On the database backend it then saves each model's
+through each organization's own context. On the database backend it first removes the entries of records that no
+longer exist. Then it rebuilds the records' entries 500 at a time: each record's own entry is replaced with one from
+its current values, or removed when it has no searched text (or was deleted since). Each chunk can run again, so a
+retried job resumes without losing what earlier attempts committed. An external backend has no list of what it
+holds: an entry of a record deleted before the reindex (raw SQL) stays there, never a hit (every hit is re-loaded
+through the scoped query). On the database backend a reindex of every organization then saves each model's
 declaration fingerprint (`bast.search.state`), which quiets the startup warning.
 
 With `jobs` (on a queue a worker can see) the command queues `ReindexSearch`, a chunked job (`ctx.chunks`: each
@@ -23,6 +25,7 @@ from bast._context import Actor, Context, context, system
 from bast.errors import InvalidInput
 from bast.jobs.job import Job
 from bast.policies import register_builtin
+from bast.search.drivers import EntryKey
 from bast.search.indexing import entry_values, external_entry, remove_orphans, replace_entries, scoped_ids, session_dialect
 from bast.search.state import save_fingerprints, searchable_models
 
@@ -98,7 +101,8 @@ async def _organizations(ctx: Context, organization_id: int | None) -> list[int]
 
 
 async def plan_reindex(ctx: Context, model: str | None, organization_id: int | None) -> Plan:
-    """What to rebuild, with what must go already removed (in `ctx`'s transaction, or from the external index)."""
+    """What to rebuild; on the database backend, the entries of records that no longer exist are removed first
+    (in `ctx`'s transaction)."""
     from bast.search import runtime
 
     models = resolve_models(model, organization_id)
@@ -110,9 +114,7 @@ async def plan_reindex(ctx: Context, model: str | None, organization_id: int | N
             target = Target(searched, org)
             async with context(actor=ctx.actor, org=org, label="search.reindex.read") as reading:
                 ids = await scoped_ids(reading, searched)
-            if driver.kind == "external":
-                await driver.clear(searched.__bast__.name, org)
-            else:
+            if driver.kind == "in_database":
                 await remove_orphans(ctx.session, searched, org)
             rows.extend((target, record_id) for record_id in ids)
     return Plan(models, rows)
@@ -142,16 +144,22 @@ async def rebuild(ctx: Context, batch: Sequence[tuple[Target, int]]) -> None:
                 elif (values := entry_values(record, spec, dialect)) is not None:
                     rows.append(values)
         if driver.kind == "external":
+            # Idempotent, as a chunk is run again on a retry: each record's entry is replaced (`index`), and the
+            # entry of one with no text now, or deleted since the plan, removed.
             await driver.index(indexed)
+            kept = {entry.record_id for entry in indexed}
+            await driver.remove([EntryKey(info.name, record_id) for record_id in ids if record_id not in kept])
         else:
             await replace_entries(ctx.session, info.name, ids, rows)
 
 
-async def finish(ctx: Context, models: "Sequence[type[Model]]") -> None:
-    """Save the rebuilt models' fingerprints (database backend: an external one keeps no `search_state`)."""
+async def finish(ctx: Context, models: "Sequence[type[Model]]", organization_id: int | None) -> None:
+    """Save the rebuilt models' fingerprints, once every organization's entries were rebuilt (`organization_id`
+    None): a one-organization reindex leaves the others' entries, and so the startup warning, as they were. The
+    database backend only: an external one keeps no `search_state`."""
     from bast.search import runtime
 
-    if runtime().driver.kind == "in_database":
+    if organization_id is None and runtime().driver.kind == "in_database":
         await save_fingerprints(ctx.session, models)
 
 
@@ -174,7 +182,7 @@ async def reindex_inline(model: str | None, organization_id: int | None, *, echo
             await rebuild(ctx, plan.rows[start : start + CHUNK])
         echo(f"{min(start + CHUNK, total)}/{total}")
     async with context(actor=actor, org=None, label="search.reindex") as ctx:
-        await finish(ctx, plan.models)
+        await finish(ctx, plan.models, organization_id)
     echo(f"Reindexed {_records(total)}")
     return total
 
@@ -191,4 +199,4 @@ class ReindexSearch(Job):
         plan = await plan_reindex(ctx, model, organization_id)
         async for batch in ctx.chunks(plan.rows, size=CHUNK):
             await rebuild(ctx, batch)
-        await finish(ctx, plan.models)
+        await finish(ctx, plan.models, organization_id)

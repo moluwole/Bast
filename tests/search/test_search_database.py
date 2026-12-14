@@ -77,6 +77,18 @@ async def test_finds_and_ranks_by_weight(searchshop: Bast) -> None:
     assert page.next_cursor is None
 
 
+async def test_a_title_match_outranks_a_body_match_however_common_the_word_in_titles(searchshop: Bast) -> None:
+    """The weight classes decide, not how rare a word is in each class: on MySQL and MariaDB each class's relevance
+    has its own inverse document frequency (InnoDB, per FULLTEXT index), so a word in many titles and one body made
+    the body match outrank the title matches until the ranking counted which classes matched first."""
+    org = await make_org("acme")
+    titled = [await make_contract(org, f"Late fee {name}", "terms") for name in ("schedule", "waiver", "notice")]
+    in_body = await make_contract(org, "Terms", "a late fee applies")
+    page = await search(CLERK, org, "late fee")
+    assert set(ids(page)[:3]) == set(titled)
+    assert ids(page)[3] == in_body
+
+
 async def test_all_terms_must_match(searchshop: Bast) -> None:
     org = await make_org("acme")
     both = await make_contract(org, "Late fee", "waived")

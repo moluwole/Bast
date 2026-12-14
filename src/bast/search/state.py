@@ -2,7 +2,8 @@
 
 `panther search:reindex` saves the fingerprint of each model it rebuilds (`save_fingerprints`). When the app starts
 (database backend), a model whose stored fingerprint differs from its code, or that has none (its entries were
-never built), is logged as a warning naming the command (`warn_changed`): it warns, never refuses. The values live
+never built by a reindex of every organization), is logged as a warning naming the command (`warn_changed`): it
+warns, never refuses. The values live
 in `search_state` under `fingerprint:<model>`; the statements are `bast.search.sql`'s."""
 
 import logging
@@ -48,7 +49,7 @@ def searchable_models(features: frozenset[str]) -> "list[type[Model]]":
 
 
 async def warn_changed(session: Session) -> None:
-    """Log one warning for each searchable model whose stored fingerprint differs from its code (or is missing)."""
+    """Log one warning for each searchable model whose stored fingerprint differs from its code, or is missing."""
     from bast.hooks import get_hooks
 
     stored = await stored_fingerprints(session)
@@ -56,5 +57,8 @@ async def warn_changed(session: Session) -> None:
         name = model.__bast__.name
         spec = model.__bast__.search
         assert spec is not None
-        if stored.get(name) != spec.fingerprint:
+        fingerprint = stored.get(name)
+        if fingerprint is None:
+            _logger.warning("%s has never been indexed: run 'panther search:reindex %s'", name, name)
+        elif fingerprint != spec.fingerprint:
             _logger.warning("%s's search declaration changed: run 'panther search:reindex %s'", name, name)

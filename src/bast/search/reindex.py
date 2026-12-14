@@ -15,7 +15,8 @@ holds, so the reindex first clears each model's entries in the organizations it 
 through a bound read with the id bounds (`read_bounds`): the larger of the model's last record id and the highest
 id the index holds for it, read first, so a record saved between the two reads is rebuilt. The entry of a record
 deleted behind Bast's back goes, even past the last record left or with none left, and one of a record saved
-since stays (ids are never reused: SQLite tables are AUTOINCREMENT).
+since stays (ids are never reused: SQLite tables are AUTOINCREMENT), but for one narrow race on the databases that
+hand out ids at insert (`read_bounds`).
 It clears inline before the first chunk, and in the job only on an attempt that starts from the beginning, never
 on a retry that resumes after a committed chunk. Until each chunk is rebuilt its
 records are not found there. On the database backend a reindex of every organization then saves each model's
@@ -83,10 +84,10 @@ class Target:
 
 
 type Bounds = dict[str, tuple[int, int]]
-type Through = dict[str, int]
-"""Each model's clear bound on an external backend: the entries of ids up to it are cleared (`clear_bounds`)."""
 """Each model's first and last record id (by model name) when the reindex was asked for: a model with no record
 then has none."""
+type Through = dict[str, int]
+"""Each model's clear bound on an external backend: the entries of ids up to it are cleared (`clear_bounds`)."""
 
 
 type Span = tuple[Target, int, int]
@@ -247,10 +248,14 @@ async def rebuild(ctx: Context, batch: Sequence[tuple[Target, int]]) -> int:
                     rows.append(values)
         if driver.kind == "external":
             # Idempotent, as a chunk is run again on a retry: each record's entry is replaced (`index`), and the
-            # entry of one with no text now, or with no record, removed.
-            await driver.index(indexed)
+            # entry of one with no text now, or with no record, removed. Called under the chunk's row locks, not
+            # after its commit: an edit waiting on a lock then hands its own entry to the driver after this one, so
+            # the older text never lands last. No call is made with nothing in it.
+            if indexed:
+                await driver.index(indexed)
             kept = {entry.record_id for entry in indexed}
-            await driver.remove([EntryKey(info.name, record_id) for record_id in replaced if record_id not in kept])
+            if gone := [EntryKey(info.name, record_id) for record_id in replaced if record_id not in kept]:
+                await driver.remove(gone)
         else:
             await replace_entries(ctx.session, info.name, replaced, rows)
     return rebuilt
@@ -311,7 +316,13 @@ async def read_bounds(
     """The id bounds and the clear bounds of a reindex, read now: what the index holds first, then (in a new
     transaction, so a snapshot taken earlier cannot hide a later commit) the last record ids. A record saved in
     between is indexed after it commits, so it is at most the last record id (rebuilt); one saved after both
-    reads has an id above both (left as indexed). None is cleared and lost."""
+    reads has an id above both (left as indexed).
+
+    One narrow case can still lose an entry until the record is next saved: PostgreSQL, MySQL, MariaDB and SQL
+    Server hand out an id when a record is inserted, not when it commits, so a transaction that holds an id open
+    while a later record is created, deleted behind Bast's back (its id read as the index's highest) and the
+    bounds are read, then commits before the clear, has its entry cleared above the last record id, and is not
+    rebuilt. SQLite gives ids in commit order, so there it cannot happen."""
     async with context(actor=actor, org=None, label="search.reindex") as ctx:
         held = await held_ids(ctx, models, organization_id)
     async with context(actor=actor, org=None, label="search.reindex") as ctx:

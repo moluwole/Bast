@@ -762,3 +762,33 @@ async def test_removing_orphans_takes_exactly_the_entries_without_a_record_in_th
     deletes = [s.upper() for s in statements if s.lstrip().upper().startswith("DELETE")]
     assert len(deletes) == 2
     assert all(re.search(r"NOT \(?EXISTS", s) and " IN (" not in s for s in deletes)
+
+
+async def test_an_external_reindex_never_calls_the_driver_with_nothing_to_do(
+    memory_jobs: Bast, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each chunk's driver calls are made while its records are locked: a chunk with nothing to remove (or to
+    index) makes no call for it, rather than a round trip under the locks."""
+    import tests.apps.searchmemory as notes
+
+    org = await make_org("acme")
+    async with context(actor=SYSTEM, org=org):
+        for n in range(3):
+            await notes.Note(title=f"late fee {n}").save()
+    driver: Any = runtime().driver
+    calls: list[tuple[str, int]] = []
+    index, remove = driver.index, driver.remove
+
+    async def counted_index(batch: Any) -> None:
+        calls.append(("index", len(batch)))
+        await index(batch)
+
+    async def counted_remove(keys: Any) -> None:
+        calls.append(("remove", len(keys)))
+        await remove(keys)
+
+    monkeypatch.setattr(driver, "index", counted_index)
+    monkeypatch.setattr(driver, "remove", counted_remove)
+    await reindex("Note")
+    assert calls == [("index", 3)]
+    assert await memory_titles(org, "late fee") == ["late fee 0", "late fee 1", "late fee 2"]

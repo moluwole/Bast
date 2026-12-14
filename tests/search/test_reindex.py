@@ -792,3 +792,30 @@ async def test_an_external_reindex_never_calls_the_driver_with_nothing_to_do(
     await reindex("Note")
     assert calls == [("index", 3)]
     assert await memory_titles(org, "late fee") == ["late fee 0", "late fee 1", "late fee 2"]
+
+
+async def test_a_reindex_writes_a_chunk_in_a_few_statements_not_one_per_record(searchshop: Bast) -> None:
+    """A chunk's entries are replaced with a constant number of statements on every database: on MySQL and
+    MariaDB the entry ids are read, deleted by primary key and the chunk inserted in one batch (an update per
+    record cost 1,517 statements for 1,500 records)."""
+    from sqlalchemy import event
+
+    org = await make_org("acme")
+    for n in range(30):
+        await make_contract(org, f"Lease {n}")
+    async with searchshop.database.engine.begin() as conn:  # a few records with no entry yet
+        await conn.execute(delete(entries).where(entries.c.record_id.in_([3, 7])))
+    statements: list[str] = []
+
+    def seen(conn: Any, cursor: Any, statement: str, *args: Any) -> None:
+        if "search_entries" in statement:
+            statements.append(statement)
+
+    sync = searchshop.database.engine.sync_engine
+    event.listen(sync, "before_cursor_execute", seen)
+    try:
+        await reindex("Contract")
+    finally:
+        event.remove(sync, "before_cursor_execute", seen)
+    assert await found(org, "lease") and await entry_count(searchshop, model="Contract") == 30
+    assert len(statements) <= 12, statements

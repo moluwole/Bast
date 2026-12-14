@@ -28,11 +28,13 @@ nothing while no search runtime is installed."""
 
 import logging
 import weakref
+from dataclasses import dataclass
 from collections.abc import Generator, Iterable, Sequence
 from itertools import groupby
 from typing import TYPE_CHECKING, Any, Final, cast
 
-from sqlalchemy import ColumnElement, CursorResult, Executable, Result, column, delete, event, func, insert, select, table, update
+from sqlalchemy import ColumnElement, CursorResult, Executable, Result, column, delete, event, func, insert, select, table
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import ORMExecuteState, Session, SessionTransaction, UOWTransaction, attributes
 
 from bast._context import Context
@@ -218,8 +220,7 @@ def _after_flush(session: Session, flush_context: UOWTransaction) -> None:
         return
     dialect = dialect_name(session)
     connection = session.connection()
-    for name, ids in _by_model((type(record).__bast__.name, record.id) for record in removed).items():
-        connection.execute(delete(entries).where(entries.c.model == name, entries.c.record_id.in_(ids)))
+    run_writes(connection, removal_writes(dialect, [(type(record).__bast__.name, record.id) for record in removed]))
     created = {id(obj) for obj in session.new}
     replaced = [(type(record).__bast__.name, record.id) for record, _ in written if id(record) not in created]
     rows = [values for record, spec in written if (values := entry_values(record, spec, dialect)) is not None]
@@ -234,10 +235,47 @@ def _by_model(keys: "Iterable[tuple[str, int]]") -> dict[str, list[int]]:
     return grouped
 
 
-type Write = tuple[Executable, list[dict[str, object]] | None]
-"""A statement and its parameter list (one `executemany`), or None."""
-type Writes = Generator[Write, Result[Any], None]
+@dataclass(frozen=True, slots=True)
+class Guarded:
+    """A statement run in a savepoint: if it fails on a unique key (MySQL's 1062), the savepoint is rolled back and
+    the runner sends back None instead of a result."""
+
+    statement: Executable
+    parameters: list[dict[str, object]] | None = None
+
+
+type Write = tuple[Executable, list[dict[str, object]] | None] | Guarded
+"""A statement and its parameter list (one `executemany`), or None; or a `Guarded` one."""
+type Writes = Generator[Write, Result[Any] | None, None]
 """Statements to run in order, each sent the result of the one before (`run_writes`, `run_writes_async`)."""
+
+DUPLICATE_KEY: Final = 1062
+"""MySQL's and MariaDB's error for a row that repeats a unique key."""
+
+
+def _own(name: str, ids: Sequence[int]) -> tuple[ColumnElement[bool], ...]:
+    """A record's own-field entry (source `""`, passage 0) of the records `ids` of model `name`."""
+    return (entries.c.model == name, entries.c.record_id.in_(ids), entries.c.source == "", entries.c.passage == 0)
+
+
+def removal_writes(dialect: str, removed: "Sequence[tuple[str, int]]") -> Writes:
+    """The statements that delete every entry of the records `removed` (model name, record id). On MySQL and
+    MariaDB by primary key, the ids read first (a plain read), so no delete takes a gap lock; when fewer go than
+    were read (a writer of the same record replaced its entry after this transaction's snapshot), by the record
+    again, a current read. (One that writer created after the snapshot, of a record that had none, is not seen: it
+    joins no record, so no search finds it, and a reindex removes it.)"""
+    for name, ids in _by_model(removed).items():
+        by_record = delete(entries).where(entries.c.model == name, entries.c.record_id.in_(ids))
+        if dialect not in MYSQL_FAMILY:
+            yield by_record, None
+            continue
+        found = yield select(entries.c.id).where(entries.c.model == name, entries.c.record_id.in_(ids)), None
+        entry_ids = sorted(int(entry_id) for entry_id in cast("Result[Any]", found).scalars())
+        if not entry_ids:
+            continue
+        gone = yield delete(entries).where(entries.c.id.in_(entry_ids)), None
+        if cast("CursorResult[Any]", gone).rowcount < len(entry_ids):
+            yield by_record, None
 
 
 def entry_writes(dialect: str, replaced: "Sequence[tuple[str, int]]", rows: Sequence[dict[str, object]]) -> Writes:
@@ -248,11 +286,15 @@ def entry_writes(dialect: str, replaced: "Sequence[tuple[str, int]]", rows: Sequ
     One delete per model and one insert (an `executemany`) for every row. MySQL and MariaDB never run a write
     that can find no row, since under REPEATABLE READ one that finds none takes a gap lock, and two writers'
     inserts into the same gap deadlock (1213): the replaced records' entry ids are read first (a plain read, no
-    lock), each found one is updated or deleted by its id, and only the others are inserted. (MariaDB's FULLTEXT
-    relevance goes wrong after `INSERT ... ON DUPLICATE KEY UPDATE` updates a row, so no upsert.) Only the
-    record's own writer writes its entry, under the record's row lock, so the read sees what is there, unless
-    another writer of the same record committed after this transaction's snapshot: then the insert fails on the
-    entry's key, as the record's own update lost that writer's change."""
+    lock), those are deleted by primary key, and the rows are inserted. (MariaDB's FULLTEXT relevance goes wrong
+    after `INSERT ... ON DUPLICATE KEY UPDATE` updates a row, so no upsert.)
+
+    The record's own writer writes its entry, under the record's row lock, but the plain read sees this
+    transaction's snapshot, which may predate the commit of another writer of the same record (two requests that
+    both loaded it). That shows as fewer entries deleted than read, or, for a record the snapshot shows with no
+    entry, as the insert failing on the entry's key (run in a savepoint, so only it is undone). Either way the
+    replaced records' entries are then read again with a locking read, which sees what is there now, deleted by
+    primary key, and the rows inserted: the save stands, with this writer's text."""
     target = _with_text_all if dialect in TEXT_ALL_DIALECTS else entries
     if dialect not in MYSQL_FAMILY:
         for name, ids in _by_model(replaced).items():
@@ -261,47 +303,87 @@ def entry_writes(dialect: str, replaced: "Sequence[tuple[str, int]]", rows: Sequ
         if rows:
             yield insert(target), list(rows)
         return
-    existing: dict[tuple[str, int], int] = {}
-    for name, ids in _by_model(replaced).items():
-        own = (entries.c.model == name, entries.c.record_id.in_(ids), entries.c.source == "", entries.c.passage == 0)
-        found = yield select(entries.c.record_id, entries.c.id).where(*own), None
-        pairs = cast("Result[int, int]", found)
-        existing.update({(name, int(record_id)): int(entry_id) for record_id, entry_id in pairs})
-    inserted: list[dict[str, object]] = []
-    for row in rows:
-        entry_id = existing.pop((cast(str, row["model"]), cast(int, row["record_id"])), None)
-        if entry_id is not None:
-            texts = {name: row[name] for name in (*TEXT_COLUMNS, "text_all")}
-            updated = yield update(target).where(column("id") == entry_id).values(texts), None
-            if cast("CursorResult[Any]", updated).rowcount:
-                continue  # 0: the entry went since the read (that writer's change was lost): insert it again
-        inserted.append(row)
-    if existing:
-        yield delete(entries).where(entries.c.id.in_(sorted(existing.values()))), None
-    if inserted:
-        yield insert(target), inserted
+    by_model = _by_model(replaced)
+    existing: set[tuple[str, int]] = set()
+    entry_ids: list[int] = []
+    for name, ids in by_model.items():
+        found = yield select(entries.c.record_id, entries.c.id).where(*_own(name, ids)), None
+        for record_id, entry_id in cast("Result[int, int]", found):
+            existing.add((name, int(record_id)))
+            entry_ids.append(int(entry_id))
+    current = True
+    if entry_ids:
+        gone = yield delete(entries).where(entries.c.id.in_(sorted(entry_ids))), None
+        current = cast("CursorResult[Any]", gone).rowcount == len(entry_ids)
+    if current and rows:
+        unseen = set(replaced) - existing  # replaced records the snapshot shows with no entry
+        if not any((cast(str, row["model"]), cast(int, row["record_id"])) in unseen for row in rows):  # every row is a new record's or replaces an entry just deleted: none can repeat a key
+            yield insert(target), list(rows)
+            return
+        if (yield Guarded(insert(target), list(rows))) is not None:
+            return
+    for name, ids in by_model.items():  # the snapshot was stale: what is there now, locked
+        found = yield for_update(select(entries.c.id).where(*_own(name, ids)), entries), None
+        if stale := sorted(int(entry_id) for entry_id in cast("Result[Any]", found).scalars()):
+            yield delete(entries).where(entries.c.id.in_(stale)), None
+    if rows:
+        yield insert(target), list(rows)
+
+
+def _duplicate_key(error: IntegrityError) -> bool:
+    args = getattr(error.orig, "args", ())
+    return bool(args) and args[0] == DUPLICATE_KEY
 
 
 def run_writes(connection: "Connection", writes: Writes) -> None:
     """Run `writes` on a flush's connection."""
     result: Result[Any] | None = None
+    started = False
     while True:
         try:
-            statement, parameters = writes.send(result) if result is not None else next(writes)
+            write = writes.send(result) if started else next(writes)
         except StopIteration:
             return
-        result = connection.execute(statement, parameters)
+        started = True
+        if not isinstance(write, Guarded):
+            result = connection.execute(*write)
+            continue
+        savepoint = connection.begin_nested()
+        try:
+            result = connection.execute(write.statement, write.parameters)
+        except IntegrityError as error:
+            savepoint.rollback()
+            if not _duplicate_key(error):
+                raise
+            result = None
+        else:
+            savepoint.commit()
 
 
 async def run_writes_async(session: "AsyncSession", writes: Writes) -> None:
     """Run `writes` in `session`."""
     result: Result[Any] | None = None
+    started = False
     while True:
         try:
-            statement, parameters = writes.send(result) if result is not None else next(writes)
+            write = writes.send(result) if started else next(writes)
         except StopIteration:
             return
-        result = await session.execute(statement, parameters)
+        started = True
+        if not isinstance(write, Guarded):
+            result = await session.execute(*write)
+            continue
+        connection = await session.connection()
+        savepoint = await connection.begin_nested()
+        try:
+            result = await connection.execute(write.statement, write.parameters)
+        except IntegrityError as error:
+            await savepoint.rollback()
+            if not _duplicate_key(error):
+                raise
+            result = None
+        else:
+            await savepoint.commit()
 
 
 def _do_orm_execute(state: ORMExecuteState) -> None:

@@ -280,3 +280,43 @@ async def test_overlapping_updates_never_deadlock(searchshop: Bast, before: str)
         await asyncio.wait_for(asyncio.gather(rename(ids[0], "First lease"), rename(ids[1], "Second lease")), timeout=60)
     titles = {row["record_id"]: row["text_1"] for row in await rows(searchshop)}
     assert (titles[ids[0]], titles[ids[1]]) == ("First lease", "Second lease")
+
+
+@pytest.mark.parametrize(
+    ("before", "first", "second"),
+    [("", "First lease", "Second lease"), ("Old title", "First lease", "Second lease"), ("Old title", "", "Second lease"), ("Old title", "First lease", "")],
+    ids=["both-give-text", "both-change-text", "first-empties", "second-empties"],
+)
+async def test_two_saves_of_one_record_both_commit_and_leave_the_last_text(
+    searchshop: Bast, before: str, first: str, second: str
+) -> None:
+    """Two requests that both loaded one record save it at about the same time: the second's save waits on the
+    first's row lock, and its snapshot (from its load) predates the first's commit. Both commit, and the entry
+    holds the record's final text (none when it is empty). On MySQL and MariaDB the second's read of the entry ids saw the
+    snapshot: it inserted an entry the first had just written (1062, a failed save), or left the first's entry
+    standing for a record whose text it emptied."""
+    import asyncio
+
+    org = await make_org("acme")
+    contract_id = await make_contract(org, before)
+    loaded = [asyncio.Event(), asyncio.Event()]
+    first_saved = asyncio.Event()
+
+    async def save(me: int, title: str) -> None:
+        async with context(actor=SYSTEM, org=org):
+            contract = await shop().Contract.find_or_fail(contract_id)  # the snapshot starts here
+            loaded[me].set()
+            await loaded[1 - me].wait()
+            if me == 1:
+                await first_saved.wait()
+            contract.title = title
+            await contract.save()
+            if me == 0:
+                first_saved.set()
+                await asyncio.sleep(0.3)  # the second's save is now waiting on this one's row lock
+
+    await asyncio.wait_for(asyncio.gather(save(0, first), save(1, second)), timeout=60)
+    async with context(actor=SYSTEM, org=org):
+        title = (await shop().Contract.find_or_fail(contract_id)).title  # the second's, unless it changed nothing
+    found = [(row["record_id"], row["text_1"]) for row in await rows(searchshop)]
+    assert found == ([(contract_id, title)] if title else [])

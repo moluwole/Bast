@@ -28,7 +28,7 @@ from bast._context import Context
 from bast.errors import ConfigurationError
 from bast._naming import snake_case
 from bast.models.base import Model
-from bast.models.fields import FieldSpec, is_json_dict
+from bast.models.fields import FieldSpec, is_filterable
 from bast.models.schema import input_type
 from bast.models.query import Page
 
@@ -122,7 +122,7 @@ def _filter_fields(model: type[Model]) -> list[FieldSpec]:
     return [
         spec
         for spec in model.__bast__.fields.values()
-        if not spec.hidden and not is_json_dict(spec.python_type)  # a hidden field cannot be probed
+        if is_filterable(spec)
     ]
 
 

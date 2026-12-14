@@ -57,12 +57,13 @@ from bast.models.fields import (
 
 if TYPE_CHECKING:
     from bast.cache.declare import Cached
+    from bast.search.declaration import SearchSpec
     from bast.models.query import Query
 
 Operation = Literal["list", "get", "create", "update", "delete"]
 OPERATIONS: Final[frozenset[str]] = frozenset({"list", "get", "create", "update", "delete"})
 META_OPTIONS: Final[frozenset[str]] = frozenset(
-    {"table", "global_model", "expose", "tools", "plural", "requires", "excluded_by", "cached", "subscriptions"}
+    {"table", "global_model", "expose", "tools", "plural", "requires", "excluded_by", "cached", "subscriptions", "search"}
 )
 
 
@@ -103,6 +104,8 @@ class ModelInfo:
     """`Meta.cached`: the cache of the generated `list` and `get`, by operation."""
     subscriptions: tuple[Literal["created", "updated", "deleted"], ...] = ()
     """`Meta.subscriptions`: the changes a client may subscribe to over GraphQL."""
+    search: "SearchSpec | None" = None
+    """`Meta.search`: what is searched, filtered and faceted, checked at declaration."""
     fields: dict[str, FieldSpec] = dataclass_field(default_factory=lambda: {})
     relations: dict[str, Relation] = dataclass_field(default_factory=lambda: {})
     tenant: bool = False
@@ -328,6 +331,7 @@ class _Meta:
     tools: tuple[Operation, ...] = ()
     cached: "dict[str, Cached]" = dataclass_field(default_factory=lambda: {})
     subscriptions: tuple[Literal["created", "updated", "deleted"], ...] = ()
+    search: Any = None  # the raw `Meta.search`, parsed once the fields are known
 
 
 def _subscription_events(
@@ -425,7 +429,10 @@ def _parse_meta(cls: type) -> _Meta:
     subscriptions = _subscription_events(
         f"{cls.__name__}.Meta.subscriptions", options.get("subscriptions"), expose
     )
-    return _Meta(table, plural, global_model, expose, requires, excluded_by, tools, cached, subscriptions)
+    return _Meta(
+        table, plural, global_model, expose, requires, excluded_by, tools, cached, subscriptions,
+        options.get("search"),
+    )
 
 
 def _declare(cls: type[Model]) -> None:
@@ -568,6 +575,12 @@ def _declare(cls: type[Model]) -> None:
                     nullable=relation.nullable,
                 )
 
+    search = None
+    if meta.search is not None:
+        from bast.search.declaration import parse_search  # lazy: the module stays cheap with search off
+
+        search = parse_search(f"{name}.Meta.search", meta.search, fields, relations)
+
     # Everything is validated: record the declaration (`registry.configure()` builds the table).
     for attr in raw_annotations:
         if attr in cls.__dict__ and (attr in fields or attr in relations):
@@ -585,6 +598,7 @@ def _declare(cls: type[Model]) -> None:
         tools=meta.tools,
         cached=meta.cached,
         subscriptions=meta.subscriptions,
+        search=search,
     )
     registry.register(cls)
 

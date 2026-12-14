@@ -95,7 +95,7 @@ async def test_unsearchable_model_refused(searchshop: Bast) -> None:
 
 @pytest.mark.parametrize(
     "options",
-    [{"in_": []}, {"limit": 0}, {"limit": -1}, {"per": "passage"}, {"per": "nonsense"}],
+    [{"in_": []}, {"limit": 0}, {"limit": -1}, {"limit": 10_000}, {"per": "passage"}, {"per": "nonsense"}],
 )
 async def test_bad_arguments_refused_before_any_query(searchshop: Bast, options: dict[str, Any]) -> None:
     org = await make_org("acme")
@@ -116,14 +116,15 @@ async def test_query_errors_surface_as_they_are(searchshop: Bast) -> None:
         await across(CLERK, org, "!!!", in_=[shop().Contract, shop().Article])
 
 
-@pytest.mark.parametrize("first", ["import bast.search.tables", "pass"])
-async def test_search_is_exported_from_bast_and_callable(first: str) -> None:
-    """`bast.search` is the function, or the package callable as it, whichever import came first."""
+@pytest.mark.parametrize("first", ["import bast.search.tables\nimport bast", "import bast\nimport bast.search.tables", "import bast"])
+async def test_search_is_imported_from_bast_search(first: str) -> None:
+    """`from bast.search import search` is the coroutine function and `bast.search` stays the package, in any import order."""
     code = (
-        f"{first}\nimport asyncio, bast\nfrom bast import search\n"
-        "assert callable(search) and callable(bast.search)\n"
-        "assert 'search' in bast.__all__\n"
-        "call = bast.search('q', in_=[])\nassert asyncio.iscoroutine(call)\ncall.close()"
+        f"{first}\nimport inspect, types, bast\nfrom bast.search import search\nimport bast.search as package\n"
+        "assert inspect.iscoroutinefunction(search)\n"
+        "assert isinstance(package, types.ModuleType) and package is bast.search\n"
+        "assert callable(bast.search.runtime)\n"
+        "assert 'search' not in bast.__all__"
     )
     done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
     assert done.returncode == 0, done.stderr

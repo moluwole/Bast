@@ -2,9 +2,7 @@
 
 Importing this package imports neither the model layer nor a database driver."""
 
-import sys
-from types import ModuleType
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from bast.errors import ConfigurationError
 
@@ -33,16 +31,3 @@ def runtime() -> "SearchRuntime":
         raise ConfigurationError("the search feature is off: add 'search' to features in config/app.py")
     return installed
 
-
-class _CallableModule(ModuleType):
-    """`bast.search` is both this package and the `search()` function that `bast` exports under the same name.
-    Importing any `bast.search.*` module makes Python set the package as `bast.search`, replacing the function, so
-    the package is callable: `await bast.search("late fee", in_=[...])` works whichever of the two `bast.search` is."""
-
-    def __call__(self, *args: Any, **kwargs: Any) -> Any:
-        from bast.search.across import search
-
-        return search(*args, **kwargs)
-
-
-sys.modules[__name__].__class__ = _CallableModule

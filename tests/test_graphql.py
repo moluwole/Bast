@@ -561,7 +561,8 @@ async def test_a_relation_load_the_database_refused_as_busy_is_busy_per_row(
         """A driver error saying the database is locked (SQLite's busy timeout)."""
 
     async def locked(records: Any, name: str) -> Any:
-        raise OperationalError("SELECT * FROM customers WHERE id IN (?)", ("secret-person@example.com",), Locked("database is locked"))
+        statement = "SELECT * FROM customers WHERE id IN (?)"
+        raise OperationalError(statement, ("secret-person@example.com",), Locked("database is locked"))
 
     monkeypatch.setattr(persistence, "load_related", locked)
     with caplog.at_level(logging.WARNING, logger="bast.graphql"):
@@ -572,6 +573,26 @@ async def test_a_relation_load_the_database_refused_as_busy_is_busy_per_row(
     assert record.levelno == logging.WARNING and "relation customer" in record.getMessage()
     assert "OperationalError" in record.getMessage()
     assert "secret-person" not in f"{body} {record.getMessage()}"
+
+
+async def test_a_relation_load_error_translated_as_anything_but_busy_stays_internal(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only `Busy` is taken from the session provider: a constraint violation (`InvalidInput` for an action) on a
+    read-only relation load is the server's fault, `internal_error`."""
+    org, auth = await make_member("owner@shop.io")
+    await make_order(org, name="Ada")
+    from sqlalchemy.exc import IntegrityError
+
+    from bast.models import persistence
+
+    async def conflicting(records: Any, name: str) -> Any:
+        raise IntegrityError("SELECT 1", ("secret-person@example.com",), Exception("UNIQUE constraint failed: x.y"))
+
+    monkeypatch.setattr(persistence, "load_related", conflicting)
+    body = await gql(client, "{ orders { items { customer { name } } } }", auth)
+    assert codes(body) == ["internal_error"]
+    assert "secret-person" not in str(body)
 
 
 async def test_failing_list_policy_logs_once_per_batch(

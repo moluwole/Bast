@@ -679,10 +679,15 @@ def _as_graphql_error(exc: Exception, where: str) -> GraphQLError:
 def _database_busy(exc: Exception) -> Busy | None:
     """The retryable `Busy` that `exc` stands for, if the session provider says it is one (`translate_error`, as the
     pipeline asks it of an action's error): a statement the database stopped at its context's bound
-    (`open_context(statement_timeout=...)`) or a lock wait that timed out. Else None. The door never inspects a
-    database exception itself."""
+    (`open_context(statement_timeout=...)`) or a lock wait that timed out. Else None: any other translation (an
+    `InvalidInput` for a constraint violation, which a read-only load cannot cause) stays `internal_error`, and so
+    does `exc` if the provider fails to translate it. The door never inspects a database exception itself."""
     provider = get_hooks().session
-    translated = None if provider is None else provider.translate_error(exc)
+    try:
+        translated = None if provider is None else provider.translate_error(exc)
+    except Exception:
+        logger.exception("The session provider could not translate an error in a relation load")
+        return None
     return translated if isinstance(translated, Busy) else None
 
 
@@ -1564,12 +1569,7 @@ class _Builder:
                 if busy is not None:
                     # The database stopped it (a subscription's shared load, past its event bound) or a lock
                     # wait timed out: retryable. `busy.database` names the refusal, never a value.
-                    logger.warning(
-                        "A relation load in %s was refused by the database as busy (%s; statement bound %ss)",
-                        where,
-                        busy.database,
-                        request.statement_timeout,
-                    )
+                    logger.warning("A relation load in %s was refused by the database as busy (%s)", where, busy.database)
                     exc = busy
                 error = _as_graphql_error(exc, where)  # logged once for the whole batch
                 return [_copy_error(error) for _ in rows]

@@ -90,7 +90,7 @@ class Context:
     invalidates: set[tuple[str | None, str]] = field(default_factory=lambda: set[tuple[str | None, str]](), repr=False)
     """Cache tags to invalidate once the context commits, as (organization segment, tag); segment None: across
     organizations. Filled by the `cache` feature's write listeners; cleared by each commit that invalidates them."""
-    search_changes: "list[Entry | EntryKey]" = field(default_factory=lambda: list["Entry | EntryKey"](), repr=False)
+    search_changes: "list[Entry | EntryKey]" = field(default_factory=list["Entry | EntryKey"], repr=False)
     """The search entries the context's flushes wrote (an `Entry`) or removed (an `EntryKey`), with an external
     search backend (`memory`): handed to it once they commit (`apply_search_changes`), forgotten by a rollback."""
     published_changes: set[tuple[str, int, str]] = field(default_factory=lambda: set[tuple[str, int, str]](), repr=False)

@@ -223,7 +223,10 @@ class SessionProvider(Protocol):
         """The client error `exc` (escaping an action's context) stands for, if it is a database
         error the caller caused (a constraint violation, a rejected value); else None. The
         pipeline raises the result outside its `except` block, chained to nothing: `exc` can hold
-        the statement's bound values. Put what operators need on the result instead (`database`)."""
+        the statement's bound values. Put what operators need on the result instead (`database`).
+        The GraphQL door asks it too, of a relation load's error, and keeps only a `Busy`. A result's
+        message reaches the client and its `database` the log, so neither may carry a value. It
+        should not raise; a door that asks it treats a raise as no translation."""
         ...
 
 

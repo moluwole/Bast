@@ -52,6 +52,7 @@ from bast.actions import ActionSpec
 from bast.body_limit import allow_body
 from bast.doors import audit_refused_caller, error_details, resolve_caller, retry_after, run_served, served
 from bast.errors import (
+    AiUnavailable,
     BastError,
     Busy,
     ConfigurationError,
@@ -406,7 +407,8 @@ def error_response(exc: BastError, *, action: str | None = None) -> Response:
     wait = retry_after(exc)
     headers = {"Retry-After": str(wait)} if wait is not None else None
     if isinstance(exc, Busy):
-        if not isinstance(exc, RateLimitUnavailable):  # the limiter logs a store outage itself, once a minute
+        # The limiter logs a store outage itself, once a minute; `bast.ai` logs a model outage itself.
+        if not isinstance(exc, RateLimitUnavailable | AiUnavailable):
             logger.warning("Action %s: the database was busy (a lock wait or a statement timed out); answered 503", action)
         return json_response(error_body(exc.code, exc.message), exc.status, headers)
     if exc.status >= 500:

@@ -208,3 +208,75 @@ async def test_memory_backend_notes_changes_for_after_commit(searchshop: Bast) -
         EntryKey("Contract", contract.id),
     ]
     assert await rows(searchshop) == []  # nothing written to the database's table
+
+
+@contextmanager
+def overlapping_index_writes(app: Bast, writers: int) -> Generator[None]:
+    """Each connection of the app's engine, after its first statement naming `search_entries`, waits (at most 2 s)
+    until `writers` connections have run theirs: their index writes overlap, as two requests' would."""
+    import asyncio
+
+    from sqlalchemy.util import await_only
+
+    arrived: set[int] = set()
+    everyone = asyncio.Event()
+
+    async def wait() -> None:
+        try:
+            await asyncio.wait_for(everyone.wait(), timeout=2)
+        except TimeoutError:
+            pass
+
+    def after(conn: Any, cursor: Any, statement: str, *args: Any) -> None:
+        if "search_entries" not in statement or id(conn) in arrived:
+            return
+        arrived.add(id(conn))
+        if len(arrived) >= writers:
+            everyone.set()
+        await_only(wait())
+
+    sync = engine_of(app).sync_engine
+    event.listen(sync, "after_cursor_execute", after)
+    try:
+        yield
+    finally:
+        event.remove(sync, "after_cursor_execute", after)
+
+
+async def test_overlapping_creates_never_deadlock(searchshop: Bast) -> None:
+    """Two requests creating records of one searchable model at once both commit. On MySQL and MariaDB a delete
+    of the new record's (absent) entry before its insert took a gap lock, and the two inserts deadlocked (1213)."""
+    import asyncio
+
+    org = await make_org("acme")
+    await make_contract(org, "Existing")  # an entry below the gap the new ones go into
+
+    async def create(title: str) -> int:
+        async with context(actor=SYSTEM, org=org):
+            customer = await shop().Customer.query().first()
+            contract = shop().Contract(title=title, customer=customer)
+            await contract.save()
+            return contract.id
+
+    with overlapping_index_writes(searchshop, writers=2):
+        created = await asyncio.wait_for(asyncio.gather(create("First lease"), create("Second lease")), timeout=60)
+    assert sorted(row["record_id"] for row in await rows(searchshop))[1:] == sorted(created)
+
+
+@pytest.mark.parametrize("before", ["", "Old title"], ids=["first-text", "changed-text"])
+async def test_overlapping_updates_never_deadlock(searchshop: Bast, before: str) -> None:
+    """Two requests updating the searched text of two records at once both commit, whether the records had an
+    entry (`changed-text`) or none (`first-text`: no searched text until now)."""
+    import asyncio
+
+    org = await make_org("acme")
+    await make_contract(org, "Existing")
+    ids = [await make_contract(org, before), await make_contract(org, before)]
+
+    async def rename(contract_id: int, title: str) -> None:
+        await update_contract(org, contract_id, title=title)
+
+    with overlapping_index_writes(searchshop, writers=2):
+        await asyncio.wait_for(asyncio.gather(rename(ids[0], "First lease"), rename(ids[1], "Second lease")), timeout=60)
+    titles = {row["record_id"]: row["text_1"] for row in await rows(searchshop)}
+    assert (titles[ids[0]], titles[ids[1]]) == ("First lease", "Second lease")

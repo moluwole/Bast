@@ -3,9 +3,13 @@
 A listener on `BastSession`'s `after_flush` finds the searchable records the flush wrote (a model with
 `Meta.search`):
 
-- created, or updated with a change to a searched (`Meta.search` text) field: the record's entry is deleted and
-  written again from its current values (`entry_values`); none is written when every searched field is empty;
+- created: its entry is inserted from its current values (`entry_values`), with no delete before it; none is
+  written when every searched field is empty;
+- updated with a change to a searched (`Meta.search` text) field: its entry is replaced from its current values,
+  or removed when every searched field is now empty (`entry_writes`);
 - deleted: its entries are deleted.
+
+Each flush writes one statement per model for the deletes and one insert (an `executemany`) for every row.
 
 With the `database` backend this runs as Core statements on the flush's own connection (`session.connection()`),
 so the entry commits with the change and a rollback takes it away with it. With an external backend (`memory`) the
@@ -24,11 +28,11 @@ nothing while no search runtime is installed."""
 
 import logging
 import weakref
-from collections.abc import Sequence
+from collections.abc import Generator, Iterable, Sequence
 from itertools import groupby
-from typing import TYPE_CHECKING, Final, cast
+from typing import TYPE_CHECKING, Any, Final, cast
 
-from sqlalchemy import ColumnElement, column, delete, event, func, insert, select, table
+from sqlalchemy import ColumnElement, CursorResult, Executable, Result, column, delete, event, func, insert, select, table, update
 from sqlalchemy.orm import ORMExecuteState, Session, SessionTransaction, UOWTransaction, attributes
 
 from bast._context import Context
@@ -42,6 +46,7 @@ from bast.search.sql import TABLE, TEXT_COLUMNS
 from bast.search.tables import entries
 
 if TYPE_CHECKING:
+    from sqlalchemy import Connection
     from sqlalchemy.ext.asyncio import AsyncSession
 
     from bast.models.base import Model
@@ -213,16 +218,90 @@ def _after_flush(session: Session, flush_context: UOWTransaction) -> None:
         return
     dialect = dialect_name(session)
     connection = session.connection()
-    for record in removed:
-        name = type(record).__bast__.name
-        connection.execute(delete(entries).where(entries.c.model == name, entries.c.record_id == record.id))
-    for record, spec in written:
-        name = type(record).__bast__.name
-        own = (entries.c.model == name, entries.c.record_id == record.id, entries.c.source == "")
-        connection.execute(delete(entries).where(*own))
-        values = entry_values(record, spec, dialect)
-        if values is not None:
-            connection.execute(insert(_with_text_all if dialect in TEXT_ALL_DIALECTS else entries).values(values))
+    for name, ids in _by_model((type(record).__bast__.name, record.id) for record in removed).items():
+        connection.execute(delete(entries).where(entries.c.model == name, entries.c.record_id.in_(ids)))
+    created = {id(obj) for obj in session.new}
+    replaced = [(type(record).__bast__.name, record.id) for record, _ in written if id(record) not in created]
+    rows = [values for record, spec in written if (values := entry_values(record, spec, dialect)) is not None]
+    run_writes(connection, entry_writes(dialect, replaced, rows))
+
+
+def _by_model(keys: "Iterable[tuple[str, int]]") -> dict[str, list[int]]:
+    """Record ids by model name, in the order given."""
+    grouped: dict[str, list[int]] = {}
+    for name, record_id in keys:
+        grouped.setdefault(name, []).append(record_id)
+    return grouped
+
+
+type Write = tuple[Executable, list[dict[str, object]] | None]
+"""A statement and its parameter list (one `executemany`), or None."""
+type Writes = Generator[Write, Result[Any], None]
+"""Statements to run in order, each sent the result of the one before (`run_writes`, `run_writes_async`)."""
+
+
+def entry_writes(dialect: str, replaced: "Sequence[tuple[str, int]]", rows: Sequence[dict[str, object]]) -> Writes:
+    """The statements that write `rows` (from `entry_values`) and leave each record of `replaced` (model name,
+    record id: a record that may already have an entry) with only its row in `rows`, or with no own-field entry
+    when it has none there. A record not in `replaced` is new: its row is inserted, with no delete before it.
+
+    One delete per model and one insert (an `executemany`) for every row. MySQL and MariaDB never run a write
+    that can find no row, since under REPEATABLE READ one that finds none takes a gap lock, and two writers'
+    inserts into the same gap deadlock (1213): the replaced records' entry ids are read first (a plain read, no
+    lock), each found one is updated or deleted by its id, and only the others are inserted. (MariaDB's FULLTEXT
+    relevance goes wrong after `INSERT ... ON DUPLICATE KEY UPDATE` updates a row, so no upsert.) Only the
+    record's own writer writes its entry, under the record's row lock, so the read sees what is there, unless
+    another writer of the same record committed after this transaction's snapshot: then the insert fails on the
+    entry's key, as the record's own update lost that writer's change."""
+    target = _with_text_all if dialect in TEXT_ALL_DIALECTS else entries
+    if dialect not in MYSQL_FAMILY:
+        for name, ids in _by_model(replaced).items():
+            own = (entries.c.model == name, entries.c.record_id.in_(ids), entries.c.source == "")
+            yield delete(entries).where(*own), None
+        if rows:
+            yield insert(target), list(rows)
+        return
+    existing: dict[tuple[str, int], int] = {}
+    for name, ids in _by_model(replaced).items():
+        own = (entries.c.model == name, entries.c.record_id.in_(ids), entries.c.source == "", entries.c.passage == 0)
+        found = yield select(entries.c.record_id, entries.c.id).where(*own), None
+        pairs = cast("Result[int, int]", found)
+        existing.update({(name, int(record_id)): int(entry_id) for record_id, entry_id in pairs})
+    inserted: list[dict[str, object]] = []
+    for row in rows:
+        entry_id = existing.pop((cast(str, row["model"]), cast(int, row["record_id"])), None)
+        if entry_id is not None:
+            texts = {name: row[name] for name in (*TEXT_COLUMNS, "text_all")}
+            updated = yield update(target).where(column("id") == entry_id).values(texts), None
+            if cast("CursorResult[Any]", updated).rowcount:
+                continue  # 0: the entry went since the read (that writer's change was lost): insert it again
+        inserted.append(row)
+    if existing:
+        yield delete(entries).where(entries.c.id.in_(sorted(existing.values()))), None
+    if inserted:
+        yield insert(target), inserted
+
+
+def run_writes(connection: "Connection", writes: Writes) -> None:
+    """Run `writes` on a flush's connection."""
+    result: Result[Any] | None = None
+    while True:
+        try:
+            statement, parameters = writes.send(result) if result is not None else next(writes)
+        except StopIteration:
+            return
+        result = connection.execute(statement, parameters)
+
+
+async def run_writes_async(session: "AsyncSession", writes: Writes) -> None:
+    """Run `writes` in `session`."""
+    result: Result[Any] | None = None
+    while True:
+        try:
+            statement, parameters = writes.send(result) if result is not None else next(writes)
+        except StopIteration:
+            return
+        result = await session.execute(statement, parameters)
 
 
 def _do_orm_execute(state: ORMExecuteState) -> None:
@@ -331,10 +410,7 @@ async def replace_entries(
     session: "AsyncSession", model: str, record_ids: Sequence[int], rows: Sequence[dict[str, object]]
 ) -> None:
     """Replace the own-field entries of `model`'s `record_ids` with `rows` (from `entry_values`; a record with no
-    row is left with no entry)."""
+    row is left with no entry), as the flush listener writes them (`entry_writes`)."""
     if not record_ids:
         return
-    await delete_entries(session, model, record_ids)
-    if rows:
-        target = _with_text_all if session_dialect(session) in TEXT_ALL_DIALECTS else entries
-        await session.execute(insert(target), list(rows))
+    await run_writes_async(session, entry_writes(session_dialect(session), [(model, i) for i in record_ids], rows))

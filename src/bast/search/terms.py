@@ -1,11 +1,13 @@
 """Reading the caller's query: words and quoted phrases, never a database's search syntax.
 
-Only runs of word characters (`\\w`) survive: everything else, engine operators included (`AND`, `-`, `*`,
+Only runs of word characters (`\\w`, and the combining marks Python's `\\w` leaves out, so `हिन्दी` and a
+decomposed `café` stay whole) survive: everything else, engine operators included (`AND`, `-`, `*`,
 `NEAR(...)`), is a separator, so `late AND -fee*` is the three words `late`, `and` and `fee`. Text in double
 quotes is a phrase (its words must appear next to each other, in order); an unclosed quote is ignored, its
-text read as plain words. Words are casefolded, and a repeated word or phrase counts once."""
+text read as plain words. Words are casefolded and NFC-normalised, and a repeated word or phrase counts once."""
 
 import re
+import unicodedata
 from dataclasses import dataclass
 from typing import Final
 
@@ -16,7 +18,7 @@ MAX_TERMS: Final = 32
 """The most words and phrases, together, a query may have."""
 
 _PHRASE: Final = re.compile(r'"([^"]*)"')
-_SEPARATOR: Final = re.compile(r"\W+")
+_WORD_CHAR: Final = re.compile(r"\w")
 
 
 @dataclass(frozen=True)
@@ -28,8 +30,15 @@ class Terms:
     """Each phrase's words, two or more (a quoted single word is a word)."""
 
 
+def _is_word_char(char: str) -> bool:
+    return _WORD_CHAR.match(char) is not None or unicodedata.category(char).startswith("M")
+
+
 def _words(text: str) -> list[str]:
-    return [word for word in _SEPARATOR.split(text.casefold()) if word]
+    """The words in `text`: NFC-normalised (before and after casefolding), each with at least one `\\w`."""
+    folded = unicodedata.normalize("NFC", unicodedata.normalize("NFC", text).casefold())
+    spaced = "".join(char if _is_word_char(char) else " " for char in folded)
+    return [word for word in spaced.split() if _WORD_CHAR.search(word)]
 
 
 def _refuse(reason: str) -> InvalidInput:

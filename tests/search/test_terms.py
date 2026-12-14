@@ -75,17 +75,33 @@ def test_unicode_words() -> None:
     assert parse_terms("Café Zürich") == Terms(words=("café", "zürich"), phrases=())
 
 
+def test_combining_marks_stay_in_their_word() -> None:
+    """Python's `\\w` leaves out combining marks; they belong to the word (and are never engine operators)."""
+    assert parse_terms("İstanbul") == Terms(words=("i\u0307stanbul",), phrases=())
+    assert parse_terms("cafe\u0301 Cafe\u0301") == Terms(words=("caf\u00e9",), phrases=())  # NFD -> NFC
+    assert parse_terms("हिन्दी भाषा") == Terms(words=("हिन्दी", "भाषा"), phrases=())
+    assert parse_terms('"हिन्दी भाषा"') == Terms(words=(), phrases=(("हिन्दी", "भाषा"),))
+    refused("\u0301 \u0307")  # marks alone are not a word
+
+
+def test_mysql_counts_characters_after_nfc() -> None:
+    terms = parse_terms("ca\u0301 fee")  # "cá": 2 characters after NFC, never indexed by InnoDB
+    match = match_and_rank("mysql", terms, language_settings("english", "mysql"))
+    statement = select(entries.c.id).select_from(match.source).where(match.where)
+    assert "c\u00e1 +fee" in statement.compile(dialect=COMPILERS["mysql"]).params.values()
+
+
 def test_rendered_sql_has_no_caller_text() -> None:
-    terms = parse_terms('zebra NEAR "quokka wombat"')
+    terms = parse_terms('zebra NEAR "quokka wombat" हिन्दी')
     for dialect, compiler in COMPILERS.items():
         match = match_and_rank(dialect, terms, language_settings("english", dialect))
         statement = select(entries.c.id, match.score.label("score")).select_from(match.source).where(match.where)
         compiled = statement.compile(dialect=compiler, compile_kwargs={"literal_binds": False})
         sql = str(compiled)
-        for word in ("zebra", "near", "quokka", "wombat"):
+        for word in ("zebra", "near", "quokka", "wombat", "हिन्दी"):
             assert word not in sql.lower(), (dialect, sql)
         values = " ".join(str(value) for value in compiled.params.values())
-        for word in ("zebra", "quokka wombat"):
+        for word in ("zebra", "quokka wombat", "हिन्दी"):
             assert word in values, (dialect, compiled.params)
 
 

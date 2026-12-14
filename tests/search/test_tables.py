@@ -170,6 +170,8 @@ def test_ddl_plan_names_language() -> None:
     assert "utf8mb4_unicode_520_ci" in " ".join(ddl("mariadb", "english").transactional)
     assert ddl("mssql", "english").transactional  # text_all is added in the transaction
     assert any("CATALOG" in s for s in ddl("mssql", "english").outside_transaction)
+    # No stoplist: with one, a noise word in an AND condition makes SQL Server return no rows.
+    assert any("STOPLIST = OFF" in s for s in ddl("mssql", "english").outside_transaction)
     assert all(not ddl(d, "english").outside_transaction for d in DIALECTS if d != "mssql")
 
 

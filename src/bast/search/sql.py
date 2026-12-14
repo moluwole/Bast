@@ -9,7 +9,8 @@ What each database gets, on top of the portable `bast.search.tables`:
   InnoDB `FULLTEXT` index on it and on each class. The text columns use a case- and accent-insensitive
   collation, unlike Bast's other strings, so search is case-insensitive there as everywhere else.
 - SQL Server: a `text_all` NVARCHAR(MAX) column, a full-text catalog `bast_search` and a full-text index on
-  `text_all` and each class in the language's word breaker, with change tracking auto. The catalog and
+  `text_all` and each class in the language's word breaker, with change tracking auto and no stoplist (with
+  one, a noise word in a query's `AND` makes it return no rows). The catalog and
   index cannot be created in a transaction (`DdlPlan.outside_transaction`), and need the server's Full-Text
   Search component (`check_full_text`).
 - SQLite: an FTS5 external-content table, `search_entries_fts`, kept in step by triggers, with the `porter`
@@ -144,7 +145,8 @@ def _mssql(settings: LanguageSettings) -> DdlPlan:
         transactional=[f"ALTER TABLE {TABLE} ADD text_all NVARCHAR(MAX) NULL"],
         outside_transaction=[
             f"CREATE FULLTEXT CATALOG {CATALOG}",
-            f"CREATE FULLTEXT INDEX ON {TABLE} ({columns}) KEY INDEX {PRIMARY_KEY} ON {CATALOG} WITH CHANGE_TRACKING AUTO",
+            f"CREATE FULLTEXT INDEX ON {TABLE} ({columns}) KEY INDEX {PRIMARY_KEY} ON {CATALOG} "
+            "WITH (CHANGE_TRACKING = AUTO, STOPLIST = OFF)",
         ],
         drop=[
             f"IF EXISTS (SELECT 1 FROM sys.fulltext_indexes WHERE object_id = OBJECT_ID('{TABLE}')) DROP FULLTEXT INDEX ON {TABLE}",

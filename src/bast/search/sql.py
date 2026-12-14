@@ -4,7 +4,7 @@ its startup check. (The match and rank SQL arrives alongside, in the same place.
 What each database gets, on top of the portable `bast.search.tables`:
 
 - PostgreSQL: a generated `document` tsvector (the four text classes weighted A to D, in the language's
-  text-search configuration) and a GIN index on it.
+  text-search configuration, each up to `PG_INDEXED_CHARS`) and a GIN index on it.
 - MySQL and MariaDB: a `text_all` LONGTEXT column (the four classes joined, written by the indexer), and an
   InnoDB `FULLTEXT` index on it and on each class. The text columns use a case- and accent-insensitive
   collation, unlike Bast's other strings, so search is case-insensitive there as everywhere else.
@@ -40,6 +40,15 @@ TEXT_COLLATIONS: Final[dict[str, str]] = {"mysql": "utf8mb4_0900_ai_ci", "mariad
 """The case- and accent-insensitive collation of the search text columns on MySQL and MariaDB."""
 
 _PG_WEIGHTS: Final = ("A", "B", "C", "D")
+
+PG_INDEXED_CHARS: Final = 20_000
+"""How much of each text class PostgreSQL indexes: the first 20,000 characters (the column keeps all of it).
+
+A tsvector holds at most 1 MB, and `document` is a generated column, so a longer one would make the whole
+write fail. Measured on PostgreSQL 16, the costliest text is distinct one-character words of 4-byte letters
+joined in hyphenated pairs (`𠀀-𠀁 𠀂-𠀃 ...`, each pair giving three lexemes): 10.5 bytes of tsvector per
+character. Four classes of 20,000 such characters make 840,000 bytes, leaving a fifth of the limit spare;
+ordinary text costs 1.5 to 3.5 bytes a character."""
 
 _MSSQL_LCIDS: Final[dict[str, int]] = {
     "english": 1033, "simple": 0, "danish": 1030, "dutch": 1043, "finnish": 0, "french": 1036, "german": 1031,
@@ -91,7 +100,7 @@ def language_settings(language: str, dialect: str) -> LanguageSettings:
 
 def _postgres(settings: LanguageSettings) -> DdlPlan:
     weighted = " || ".join(
-        f"setweight(to_tsvector('{settings.pg_config}'::regconfig, coalesce({column}, '')), '{weight}')"
+        f"setweight(to_tsvector('{settings.pg_config}'::regconfig, left(coalesce({column}, ''), {PG_INDEXED_CHARS})), '{weight}')"
         for column, weight in zip(TEXT_COLUMNS, _PG_WEIGHTS, strict=True)
     )
     return DdlPlan(

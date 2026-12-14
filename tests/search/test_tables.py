@@ -117,12 +117,34 @@ async def test_mysql_text_is_case_insensitive(engine: AsyncEngine) -> None:
     assert await matches(engine, "fee") == [entry_id]
 
 
+def distinct_words(prefix: str) -> str:
+    """1 MiB of characters, every word different (as in logs, IDs or code), some outside the BMP."""
+    return "".join(f"{prefix}{i:07d} Ü😀 " for i in range(1 << 17))[: 1 << 20]
+
+
+def costliest_text() -> str:
+    """1 MiB of the text that makes PostgreSQL's tsvector largest (`sql.PG_INDEXED_CHARS`): distinct
+    one-character words of 4-byte letters, in hyphenated pairs."""
+    letters = [chr(0x20000 + i) for i in range(1 << 19)]
+    return "".join(f"{letters[i]}-{letters[i + 1]} " for i in range(0, len(letters), 2))[: 1 << 20]
+
+
 async def test_long_text_is_stored_whole(engine: AsyncEngine) -> None:
-    body = ("Ünïcode 😀 text, " * 70_000)[: 1 << 20]  # 1 MiB of characters, some outside the BMP
+    body = distinct_words("w")
     entry_id = await insert_entry(engine, text_2=body)
     async with engine.connect() as conn:
         stored = await conn.scalar(select(entries.c.text_2).where(entries.c.id == entry_id))
     assert stored == body
+    assert await matches(engine, "w0000001") == [entry_id]
+
+
+async def test_long_text_in_every_class_never_fails_the_write(engine: AsyncEngine) -> None:
+    texts = {"text_1": costliest_text(), **{f"text_{n}": distinct_words(f"c{n}x") for n in (2, 3, 4)}}
+    entry_id = await insert_entry(engine, 1, **texts)
+    async with engine.begin() as conn:  # rewriting it re-indexes it (SQLite's trigger, PostgreSQL's column)
+        await conn.execute(entries.update().where(entries.c.id == entry_id).values(text_4=costliest_text()))
+        stored = (await conn.execute(select(*(entries.c[name] for name in texts)).where(entries.c.id == entry_id))).one()
+    assert list(stored) == [texts["text_1"], texts["text_2"], texts["text_3"], costliest_text()]
 
 
 def on(dialect: str) -> Callable[[object], str]:

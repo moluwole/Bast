@@ -109,7 +109,7 @@ page = await Contract.search("late fee", status="signed", facets=True)
 for hit in page.hits:
     print(hit.record.title, hit.snippet, hit.matches)
 
-page.facets        # {"status": {"signed": 12, "draft": 3}, "customer": {"1": 9, "4": 6}}
+page.facets        # {"status": {"signed": 15}, "customer": {"1": 9, "4": 6}}
 page.next_cursor   # pass it as after= for the next page; None on the last
 ```
 
@@ -155,9 +155,10 @@ The caller's text is never a database's search syntax. Bast reads only words (ru
   where text was cut. Bast cuts it the same way on every database, from the record's own text. It holds no markup:
   `matches` are the `(start, end)` character offsets of the matched words in it, for you to highlight. `source` is
   `""` and `passage` is `0`: they name the record's own fields.
-- `facets`: for each facet asked for, how many matched records have each value. The values are text: `"true"` or
-  `"false"` for a bool, the record's id for a belongs-to, under the relation's name (`customer`). Each facet has at
-  most **50 values**, the most frequent first; records with no value are not counted.
+- `facets`: for each facet asked for, how many matched records have each value. They count the results after the
+  filters, the same set the hits come from: with `status="signed"`, the `status` facet has only `"signed"`. The
+  values are text: `"true"` or `"false"` for a bool, the record's id for a belongs-to, under the relation's name
+  (`customer`). Each facet has at most **50 values**, the most frequent first; records with no value are not counted.
 - `next_cursor`: the cursor of the next page, or `None` on the last.
 
 **There is no total.** An exact count would cost a second full-text query on every search, so a page tells you

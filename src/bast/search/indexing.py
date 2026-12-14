@@ -33,8 +33,7 @@ from collections.abc import Generator, Iterable, Sequence
 from itertools import groupby
 from typing import TYPE_CHECKING, Any, Final, cast
 
-from sqlalchemy import ColumnElement, CursorResult, Executable, Result, column, delete, event, func, insert, select, table
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import ColumnElement, CursorResult, Executable, Result, column, delete, event, exc, func, insert, select, table
 from sqlalchemy.orm import ORMExecuteState, Session, SessionTransaction, UOWTransaction, attributes
 
 from bast._context import Context
@@ -330,7 +329,7 @@ def entry_writes(dialect: str, replaced: "Sequence[tuple[str, int]]", rows: Sequ
         yield insert(target), list(rows)
 
 
-def _duplicate_key(error: IntegrityError) -> bool:
+def _duplicate_key(error: exc.IntegrityError) -> bool:
     args = getattr(error.orig, "args", ())
     return bool(args) and args[0] == DUPLICATE_KEY
 
@@ -351,7 +350,7 @@ def run_writes(connection: "Connection", writes: Writes) -> None:
         savepoint = connection.begin_nested()
         try:
             result = connection.execute(write.statement, write.parameters)
-        except IntegrityError as error:
+        except exc.IntegrityError as error:
             savepoint.rollback()
             if not _duplicate_key(error):
                 raise
@@ -377,7 +376,7 @@ async def run_writes_async(session: "AsyncSession", writes: Writes) -> None:
         savepoint = await connection.begin_nested()
         try:
             result = await connection.execute(write.statement, write.parameters)
-        except IntegrityError as error:
+        except exc.IntegrityError as error:
             await savepoint.rollback()
             if not _duplicate_key(error):
                 raise

@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 from bast.errors import ConfigurationError
 
 if TYPE_CHECKING:
-    from bast.search.runtime import SearchRuntime
+    from bast.search._runtime import SearchRuntime
 
 __all__ = ["runtime"]
 

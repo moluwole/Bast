@@ -59,7 +59,7 @@ if TYPE_CHECKING:
     from bast.middleware import ActionMiddleware, Middleware
     from bast.rate_limits.limiter import Limiter
     from bast.realtime.runtime import Realtime
-    from bast.search.runtime import SearchRuntime
+    from bast.search._runtime import SearchRuntime
     from bast.storage.disks import Disks
     from bast.views.runtime import ViewsRuntime
 

@@ -19,7 +19,7 @@ class SearchModule(Module):
     def install(self, app: "Bast", hooks: Hooks) -> None:
         from bast.config import load_search_config
         from bast.search.config import BACKENDS
-        from bast.search.runtime import SearchRuntime
+        from bast.search._runtime import SearchRuntime
 
         settings = app.settings
         package = app.config_package

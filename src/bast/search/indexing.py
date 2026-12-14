@@ -116,9 +116,11 @@ def _after_flush(session: Session, flush_context: UOWTransaction) -> None:
     runtime = get_hooks().search
     assert runtime is not None
     written: list[tuple[Model, SearchSpec]] = []
-    for obj in [*session.new, *session.dirty]:
-        found = _searched(obj)
-        if found is not None and (obj in session.new or _text_changed(obj, found[1])):
+    for obj in session.new:
+        if (found := _searched(obj)) is not None:
+            written.append(found)
+    for obj in session.dirty:
+        if (found := _searched(obj)) is not None and _text_changed(obj, found[1]):
             written.append(found)
     removed = [found[0] for found in map(_searched, session.deleted) if found is not None]
     if not (written or removed):

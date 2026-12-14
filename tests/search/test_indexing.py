@@ -15,6 +15,7 @@ from bast._context import context, system
 from bast.database.dialect import dialect_name
 from bast.hooks import get_hooks
 from bast.organizations import Organization
+from bast.search._runtime import SearchRuntime
 from bast.search.indexing import TEXT_ALL_DIALECTS
 from bast.search.tables import entries
 
@@ -186,10 +187,6 @@ async def test_hidden_values_never_stored(searchshop: Bast) -> None:
 
 
 async def test_memory_backend_notes_changes_for_after_commit(searchshop: Bast) -> None:
-    # Imported here: `bast.search.runtime` the submodule, imported at collection, would shadow `bast.search.runtime`
-    # the function for test modules collected after this one.
-    from bast.search.runtime import SearchRuntime
-
     get_hooks().search = SearchRuntime(backend="memory", language="english")
     org = await make_org("acme")
     async with context(actor=SYSTEM, org=org) as ctx:

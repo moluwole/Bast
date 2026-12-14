@@ -55,6 +55,21 @@ def test_off_has_no_hook_and_the_runtime_refuses(fresh_process: None) -> None:
         runtime()
 
 
+def test_runtime_stays_the_function_once_search_is_installed(fresh_process: None) -> None:
+    import importlib
+
+    import bast.search
+
+    build()
+    importlib.import_module("bast.search._runtime")
+    from bast.search import runtime as imported
+
+    for found in (bast.search.runtime, imported):
+        assert callable(found)
+        assert found is runtime
+    assert runtime().backend == "database"
+
+
 def test_config_without_file_defaults(fresh_process: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     package = config_package(tmp_path, monkeypatch, "cfg_nosearch", None)
     build(package)

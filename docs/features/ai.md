@@ -306,9 +306,18 @@ A driver is a factory `(provider_name, options) -> Driver` that checks the provi
   `content`. Replayed history is only ever appended to.
 - **Send tools in a stable order, sorted by name**, then the system prompt, then the messages, so the
   provider's prompt cache can reuse the prefix.
-- **`check_model(model, kind, options)`** is called at startup for each named model on the driver. Raise
-  `ConfigurationError` for an option you do not know, and return the model's own `Capabilities` (when they
-  differ from the driver's, as tools and JSON output do between models on one local server), or `None`.
+- **`check_model(model, kind, options)` is required.** Bast calls it at startup for each named model on the
+  driver, so a misconfigured model stops the app at boot rather than failing its first call. Raise
+  `ConfigurationError` for a model id the provider does not serve (when the driver can know without a
+  call, from the SDK's model list or a list in its options) and for an option you do not know. Return the
+  model's own `Capabilities` (when they differ from the driver's, as tools and JSON output do between
+  models on one local server), or `None`. A driver without its own `check_model` stops startup ("provider
+  'main': its driver 'mine' has no check_model"); so does a class that subclasses `Driver` without defining
+  it (the protocol's empty body does not count), a `check_model` that answers anything but
+  `Capabilities` or `None` (an `async def check_model` among them: it is synchronous), and one that raises
+  anything but `ConfigurationError` (named by its type only, its text dropped, as a driver error's is).
+  Startup checks that `check_model` is there and what it answers; `DriverSuite` checks that it refuses
+  what it should.
 - **`stream(request)`** returns a `DriverStream`: an async iterator of `TextDelta` pieces ending in
   `Finished`, whose `usage` is the tokens seen so far (the input once the stream starts, the whole reply's at
   the end) and stays readable after `aclose()`.
@@ -764,6 +773,7 @@ asyncio.run(scripted())
   reply; with `error`, the stream raises it after the pieces.
 - As a provider in `config/ai.py`, the fake takes `capabilities` (a dict of flags: all on except
   `cache_tokens`), `known_options` (the model options its `check_model` accepts; unset accepts any),
+  `known_models` (the provider model ids its `check_model` accepts; unset accepts any),
   `model_capabilities` (flags per provider model id) and `dimensions`.
 - The fake is still behind the real limit, retries and usage code, so a test can check a limit or a usage
   row. A failed attempt that is retried waits the real backoff (a second or more), unless you pass
@@ -819,7 +829,9 @@ If you write a driver, subclass `bast.testing.ai.DriverSuite` and supply the `dr
   piece; a streamed tool-call reply; a refusal after text has streamed; usage readable after closing early;
 - embeddings: the right size, in order (each batch vector nearest, by cosine similarity, to its own text's
   vector embedded alone, since a provider's embeddings are not bit-stable), and an empty list;
-- `check_model` refusing an unknown model option (override `unknown_model_option` to name one).
+- `check_model` refusing an unknown model option (override `unknown_model_option` to name one) and an
+  unknown model id (override `unknown_model` to name one, or return `None` from it if the driver cannot
+  check ids without a call: that case then skips, or fails with `strict = True`).
 
 A driver that cannot be scripted overrides the `script`, `scripted_tool_call`, `scripted_parallel_tool_calls`,
 `scripted_error`, `scripted_stream` and `received_requests` fixtures with recorded exchanges; cases that need

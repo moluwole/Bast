@@ -44,6 +44,18 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Changed
 
+- **`check_model` is a required member of the AI driver protocol** (`bast.ai.driver.Driver`). Startup now
+  refuses, with a `ConfigurationError` naming the provider, a driver that has no `check_model` of its own,
+  including a class that subclasses `Driver` and inherits the protocol's empty body (which checked nothing);
+  and a `check_model` that answers anything but `Capabilities` or `None`. Its contract now includes refusing a
+  model id the provider does not serve, so a misconfigured model stops the app at boot instead of failing its
+  first call. `bast.testing.ai.DriverSuite` has a new case, `test_unknown_model_refused`, and the fake driver
+  takes `known_models`. **This breaks a third-party driver written against the earlier protocol** that left
+  out `check_model` (it failed with a bare `AttributeError` before, and its `Driver` subclass started
+  silently), or whose `check_model` accepts any model id: that driver now fails the new suite case. Add a
+  `check_model` that refuses unknown ids, or override the suite's `unknown_model` fixture to return `None` if
+  the driver cannot check ids without a call.
+
 - `search` is now a reserved field name on every model, whether the `search` feature is on or not: `Model.search`
   is the search method, so a model with a field called `search` fails at class definition ("'search' is reserved
   by Bast"). Rename the field (and its column, with a migration).

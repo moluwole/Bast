@@ -17,7 +17,7 @@ class TestFake(DriverSuite):
     @pytest.fixture
     def driver(self) -> Driver:
         caching = Capabilities(True, True, True, True, cache_tokens=True)
-        return FakeDriver("main", dimensions=8, capabilities=caching, known_options=set())
+        return FakeDriver("main", dimensions=8, capabilities=caching, known_options=set(), known_models={"m-1", "e-1"})
 
     @pytest.fixture
     def chat_model(self) -> str:
@@ -97,3 +97,20 @@ def test_a_strict_suite_fails_where_it_would_skip() -> None:
     with pytest.raises(pytest.fail.Exception, match="cannot be scripted"):
         Strict().cannot("this driver cannot be scripted")
     assert DriverSuite.strict is False
+
+
+def test_the_suite_asks_every_driver_to_refuse_an_unknown_model() -> None:
+    class Lenient(DriverSuite):
+        pass
+
+    class Strict(DriverSuite):
+        strict = True
+
+    fake = FakeDriver("main", known_models={"m-1"})
+    Lenient().test_unknown_model_refused(fake, "m-1", "bast-suite-surely-unknown-model")
+    with pytest.raises(pytest.fail.Exception):  # a driver that accepts any id fails the case
+        Lenient().test_unknown_model_refused(FakeDriver("main"), "m-1", "bast-suite-surely-unknown-model")
+    with pytest.raises(pytest.skip.Exception, match="cannot check model ids"):
+        Lenient().test_unknown_model_refused(fake, "m-1", None)
+    with pytest.raises(pytest.fail.Exception, match="cannot check model ids"):
+        Strict().test_unknown_model_refused(fake, "m-1", None)

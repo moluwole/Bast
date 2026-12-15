@@ -124,6 +124,13 @@ async def settled() -> None:
         await asyncio.wait_for(asyncio.wait(late), timeout=10)
 
 
+def waiting_for_every_write(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The caller waits for its record's write however long it takes (no `RECORD_TIMEOUT`), so a test of what
+    that write does (its conflicts, its errors, its log) sees its outcome on any machine, however loaded: a write
+    that outlasts the caller's wait is a separate path, logged as a timeout (17tnw2btr75)."""
+    monkeypatch.setattr("bast.ai.usage_store.RECORD_TIMEOUT", None)
+
+
 async def usage_rows(*, settle: bool = True) -> list[Any]:
     """Every `AiUsage` row, once the records' first writes have finished (`settled`, unless `settle` is False:
     a test that holds one hanging)."""

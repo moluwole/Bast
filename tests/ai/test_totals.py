@@ -35,6 +35,7 @@ from tests.ai.usage_app import (
     settled,
     tables,
     usage_rows,
+    waiting_for_every_write,
 )
 
 ON_SQLITE = database_url(Path(".")).startswith("sqlite")
@@ -1235,6 +1236,7 @@ async def test_another_warning_raised_during_the_increment_surfaces_at_once_and_
     from bast.ai.models import AiTotal
     from bast.ai.usage_store import STALE_DELETE
 
+    waiting_for_every_write(monkeypatch)  # the write's own error is what the caller and the log see
     raised = _another_warning(kind)
     if kind == "sawarning-of-another-module":
         assert re.match(STALE_DELETE, str(raised)) is not None  # only its module tells it apart
@@ -1376,11 +1378,17 @@ def _gather_in_one_action(write_first: bool) -> Any:
 @pytest.mark.parametrize("write_first", [False, True], ids=["queried", "wrote"])
 @pytest.mark.parametrize("limit", [None, Decimal(1)], ids=["no-limit", "limit"])
 async def test_calls_gathered_in_an_action_that_holds_its_connection_all_answer(
-    fake: FakeDriver, store: DatabaseUsage, write_first: bool, caplog: pytest.LogCaptureFixture
+    fake: FakeDriver,
+    store: DatabaseUsage,
+    write_first: bool,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Cody H1: the checks (and on SQLite the records) of calls gathered in one action use the action's one
     session; they take turns on it (a lock kept on the context), so none is refused, and nothing is logged as an
-    outage of the usage store."""
+    outage of the usage store. Each caller waits for its record however long it takes, so a slow machine's
+    timeout is not taken for an outage."""
+    waiting_for_every_write(monkeypatch)
     org = await new_organization("Acme")
     fake.script(reply("a"), reply("b"), reply("c"))
     answers = await run_action(
@@ -1476,6 +1484,7 @@ async def test_an_increment_that_keeps_conflicting_is_queued_as_an_outage(
 
     monkeypatch.setattr(usage_store, "_set_total", always_conflicting)
     monkeypatch.setattr(usage_store, "TOTAL_ATTEMPTS", 3)
+    waiting_for_every_write(monkeypatch)  # the log names the write's own error, never the caller's timeout
     monkeypatch.setattr(usage_store, "RETRY_FIRST_WAIT", 60.0)  # stays queued for the test
     org = await new_organization("Acme")
     await store.record(_row(org))

@@ -447,7 +447,9 @@ app = Bast(membership_check=membership_check)
 - It is not asked about a non-member or a suspended member, and never about an API key: keys belong to the
   organization, not to a membership.
 - Anything but `True` refuses (`1` and `"yes"` too). An exception it raises is a `500`, never a pass.
-- It runs in the caller lookup's read-only session: it may read models, never write. That session holds a
+- It runs in the caller lookup's read-only session: it may read models, never write. (At page sign-in and
+  when a page switches organization it runs in that action's own transaction instead; it must not write there
+  either.) That session holds a
   pooled database connection for as long as the check runs, and Bast puts no time limit on it, so a check
   that waits on something slow (an HTTP call, a cold cache) holds a connection on every request and can run
   the pool dry under load. Keep it to one indexed query, or an in-process cache, and give any network call
@@ -459,6 +461,10 @@ app = Bast(membership_check=membership_check)
 - An open WebSocket learns of a change in your check's answer at its next re-check. Emit `member.suspended`
   (`{"organization_id", "user_id", "role"}`) when it changes, to close the person's connections at once.
 - It needs the `organizations` feature, and must be `async` (`ConfigurationError` otherwise).
+- It refuses the member, not what they handed out. Accepting an invitation does not ask the check about the
+  person who sent it, so when your check starts refusing someone, delete the unaccepted invitations they sent
+  (`Invitation` rows with their `invited_by_id`) as [suspending](#suspending-members) does, or they can bring in
+  another account of theirs.
 
 ## Security considerations
 

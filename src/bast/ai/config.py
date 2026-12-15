@@ -1,5 +1,6 @@
 """Reading `config/ai.py`: providers, named models, prices and the default model."""
 
+import inspect
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -233,9 +234,20 @@ def build_drivers(
     for model in config.models.values():
         driver = drivers[model.provider]
         try:
-            answer = cast(object, driver.check_model(model.model, model.kind, model.options))  # a package driver may answer anything
+            answer = cast(object, driver.check_model(model.model, model.kind, model.options))  # may be anything
         except ConfigurationError as exc:
             raise ConfigurationError(f"model {model.name!r}: {exc}") from exc
+        except Exception as exc:  # a package driver's bug: named by type only, as the driver contract asks
+            raise ConfigurationError(
+                f"model {model.name!r}: provider {model.provider!r}'s driver check_model failed "
+                f"({type(exc).__name__}): it raises ConfigurationError for a model it refuses"
+            ) from exc
+        if inspect.iscoroutine(answer):
+            answer.close()
+            raise ConfigurationError(
+                f"model {model.name!r}: provider {model.provider!r}'s driver defines check_model with async def: "
+                "check_model is synchronous, and answers Capabilities or None"
+            )
         if answer is not None and not isinstance(answer, Capabilities):
             raise ConfigurationError(
                 f"model {model.name!r}: provider {model.provider!r}'s driver answered check_model with "
@@ -258,4 +270,4 @@ def _has_check_model(driver: Driver) -> bool:
     method = getattr(driver, "check_model", None)
     if not callable(method):
         return False
-    return getattr(type(driver), "check_model", None) is not Driver.check_model
+    return getattr(method, "__func__", method) is not Driver.check_model

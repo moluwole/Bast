@@ -313,8 +313,10 @@ A driver is a factory `(provider_name, options) -> Driver` that checks the provi
   model's own `Capabilities` (when they differ from the driver's, as tools and JSON output do between
   models on one local server), or `None`. A driver without its own `check_model` stops startup ("provider
   'main': its driver 'mine' has no check_model"); so does a class that subclasses `Driver` without defining
-  it (the protocol's empty body does not count), and a `check_model` that answers anything but
-  `Capabilities` or `None`.
+  it (the protocol's empty body does not count), a `check_model` that answers anything but
+  `Capabilities` or `None` (an `async def check_model` among them: it is synchronous), and one that raises
+  anything but `ConfigurationError` (named by its type only). Startup checks that `check_model` is there and
+  what it answers; `DriverSuite` checks that it refuses what it should.
 - **`stream(request)`** returns a `DriverStream`: an async iterator of `TextDelta` pieces ending in
   `Finished`, whose `usage` is the tokens seen so far (the input once the stream starts, the whole reply's at
   the end) and stays readable after `aclose()`.

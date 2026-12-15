@@ -66,6 +66,32 @@ class AttributeNotCallable(_Base):
     check_model = None
 
 
+class ForwardsToAnInnerDriver:
+    """A wrapper that forwards every member, `check_model` included, to the driver it wraps."""
+
+    def __init__(self, name: str) -> None:
+        self._inner = FakeDriver(name, known_models={"m-1"})
+
+    def __getattr__(self, member: str) -> Any:
+        return getattr(self._inner, member)
+
+
+class SetsItOnTheInstance(_Base, Driver):  # pyright: ignore[reportUnsafeMultipleInheritance]
+    def __init__(self, name: str) -> None:
+        _Base.__init__(self, name)
+        self.check_model = lambda model, kind, options: None  # pyright: ignore[reportAttributeAccessIssue,reportUnknownLambdaType]
+
+
+class AsyncCheckModel(_Base):
+    async def check_model(self, model: str, kind: str, options: Mapping[str, Any]) -> Capabilities | None:
+        return None
+
+
+class FailsInsideCheckModel(_Base):
+    def check_model(self, model: str, kind: str, options: Mapping[str, Any]) -> Capabilities | None:
+        raise ValueError("provider said: secret-ish detail")
+
+
 def _boot_with(
     driver_class: Callable[[str], object], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, body: str = CONFIG
 ) -> Bast:
@@ -73,10 +99,11 @@ def _boot_with(
 
     original = bast.ai.config.driver_for
 
+    def factory(provider: str, options: Mapping[str, Any]) -> object:
+        return driver_class(provider)
+
     def driver_for(name: str) -> Any:
-        if name == "plugin":
-            return lambda provider, options: driver_class(provider)
-        return original(name)
+        return factory if name == "plugin" else original(name)
 
     monkeypatch.setattr(bast.ai.config, "driver_for", driver_for)
     name = f"check_model_config_{abs(hash(str(tmp_path)))}"  # one per test: a config module is imported once
@@ -130,7 +157,33 @@ providers = {"main": {"driver": "fake", "known_models": ["m-1", "e-1"]}}
 models = {"default": {"provider": "main", "model": "m-9"}}
 """
     with pytest.raises(ConfigurationError, match=r"model 'default': unknown model 'm-9' \(known: e-1, m-1\)"):
-        _boot_with(NoCheckModel, tmp_path, monkeypatch, body)
+        _boot_with(FakeDriver, tmp_path, monkeypatch, body)
+
+
+@pytest.mark.parametrize("driver_class", [ForwardsToAnInnerDriver, SetsItOnTheInstance])
+def test_a_check_model_found_on_the_instance_counts(
+    driver_class: Callable[[str], object], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fresh_process: None
+) -> None:
+    _boot_with(driver_class, tmp_path, monkeypatch)
+
+
+def test_an_async_check_model_is_refused_by_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fresh_process: None, recwarn: pytest.WarningsRecorder
+) -> None:
+    with pytest.raises(ConfigurationError, match=r"model 'default': provider 'main'.*check_model is synchronous"):
+        _boot_with(AsyncCheckModel, tmp_path, monkeypatch)
+    import gc
+
+    gc.collect()
+    assert not [w for w in recwarn if "never awaited" in str(w.message)]
+
+
+def test_another_error_from_check_model_stops_startup_naming_the_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fresh_process: None
+) -> None:
+    with pytest.raises(ConfigurationError, match=r"model 'default': provider 'main'.*check_model failed \(ValueError\)") as raised:
+        _boot_with(FailsInsideCheckModel, tmp_path, monkeypatch)
+    assert "secret-ish" not in str(raised.value)
 
 
 def test_the_fake_accepts_the_model_ids_it_knows() -> None:
@@ -147,4 +200,6 @@ def test_the_fake_factory_checks_known_models() -> None:
 
     with pytest.raises(ConfigurationError, match="known_models"):
         fake_factory("main", {"known_models": "m-1"})
+    with pytest.raises(ConfigurationError, match="known_models"):
+        fake_factory("main", {"known_models": [1]})
     assert fake_factory("main", {"known_models": ["m-1"]}).known_models == frozenset({"m-1"})

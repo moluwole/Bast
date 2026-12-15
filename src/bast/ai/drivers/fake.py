@@ -231,13 +231,16 @@ def fake_factory(name: str, options: Mapping[str, Any]) -> FakeDriver:
     }
     known = options.get("known_options")
     models = options.get("known_models")
-    if models is not None and (isinstance(models, str) or not isinstance(models, (list, tuple, set, frozenset))):
-        raise ConfigurationError(f"known_models must be a list of model ids, got {type(models).__name__}")
+    if models is not None and not (
+        isinstance(models, (list, tuple, set, frozenset))
+        and all(isinstance(m, str) for m in cast("Sequence[Any]", models))
+    ):
+        raise ConfigurationError("known_models must be a list of model ids (strings)")
     return FakeDriver(
         name,
         dimensions=dimensions,
         capabilities=capabilities,
         known_options=None if known is None else frozenset(str(k) for k in cast("Sequence[Any]", known)),
         model_capabilities=per_model,
-        known_models=None if models is None else frozenset(str(m) for m in cast("Sequence[Any]", models)),
+        known_models=None if models is None else frozenset(cast("Sequence[str]", models)),
     )

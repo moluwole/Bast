@@ -154,8 +154,9 @@ class Action:
     `"organization_id"`, a required `int` parameter of `handle`; needs the `organizations` feature, and a policy
     other than "public"). The doors resolve it as they resolve the header, membership and role included,
     before the policy runs; a header naming another organization is refused, and an organization the caller
-    is not a member of, or that does not exist, is the same `NotFound`. Inherited: set it on an abstract base
-    class to make every tenant action of an app take it."""
+    is not a member of, or that does not exist, is the same `NotFound`. With public ids (`public_ids`) a client
+    names the organization by its public id (an integer is refused), and `handle` still gets its primary key.
+    Inherited: set it on an abstract base class to make every tenant action of an app take it."""
     name: ClassVar[str | None] = None
     crud_op: ClassVar[CrudOp | None] = None
     resource: ClassVar[type[Model] | None] = None
@@ -264,6 +265,12 @@ def _build_spec(cls: type[Action]) -> ActionSpec:
 
     tool, tool_description = _tool_marking(cls, label)
     organization_argument = _organization_argument(cls, label, policy, input_model, set(record_params), set(upload_params))
+    if organization_argument is not None:
+        from bast.models.ids import organization_ref  # an organization argument needs the model layer
+
+        # The organization's primary key, or its public id with one; the action still gets the key (pipeline).
+        fields[organization_argument] = (organization_ref(), ...)
+        input_model = create_model(f"{label}Input", __config__=_INPUT_CONFIG, **fields)
     requires = _feature_names(cls, "requires")
     if organization_argument is not None and "organizations" not in requires:
         requires = (*requires, "organizations")

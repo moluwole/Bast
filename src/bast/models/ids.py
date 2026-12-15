@@ -87,15 +87,21 @@ class RecordRef:
     """Marks the type for doors that do not import the model layer (GraphQL types it with `takes_public_id`)."""
 
     @classmethod
+    def target(cls) -> "type[Model]":
+        """The model whose records the field names."""
+        return cls.model
+
+    @classmethod
     def takes_public_id(cls) -> bool:
         """Whether the model currently has a public id (GraphQL types the field `ID`, else `Int`)."""
-        return public_id_of(cls.model) is not None
+        return public_id_of(cls.target()) is not None
 
     @classmethod
     def validate(cls, value: object) -> Any:
-        if public_id_of(cls.model) is None:
+        model = cls.target()
+        if public_id_of(model) is None:
             return _primary_key(value)
-        return _public_value(cls.model, value)
+        return _public_value(model, value)
 
     @classmethod
     def __get_pydantic_core_schema__(cls, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
@@ -105,7 +111,7 @@ class RecordRef:
 
     @classmethod
     def __get_pydantic_json_schema__(cls, schema: core_schema.CoreSchema, handler: GetJsonSchemaHandler) -> JsonSchemaValue:
-        info = cls.model.__bast__
+        info = cls.target().__bast__
         if info.public_id is None:
             return {"type": "integer"}
         spec = info.fields[info.public_id]
@@ -130,6 +136,24 @@ def record_ref(model: "type[Model]") -> "type[RecordRef]":
     return ref
 
 
+class OrganizationRef(RecordRef):
+    """The type of an action's organization argument (`Action.organization_argument`): the organization's
+    primary key, or its public id when it has one (an int is then refused). The organization model is read
+    when a value is validated, so an action can be declared before `bast.organizations` is loaded; the
+    pipeline then hands the action the primary key it declared (`int`)."""
+
+    @classmethod
+    def target(cls) -> "type[Model]":
+        from bast.models import registry
+
+        return registry.models["Organization"]
+
+
+def organization_ref() -> "type[RecordRef]":
+    """The input type of an organization argument (see `OrganizationRef`)."""
+    return OrganizationRef
+
+
 def is_record_ref(annotation: object) -> bool:
     """Whether `annotation` is a `record_ref(...)` type."""
     return isinstance(annotation, type) and issubclass(annotation, RecordRef) and annotation is not RecordRef
@@ -137,7 +161,7 @@ def is_record_ref(annotation: object) -> bool:
 
 def takes_public_id(annotation: object) -> bool:
     """Whether a `record_ref(...)` annotation currently takes a public id (GraphQL then types it `ID`)."""
-    return is_record_ref(annotation) and public_id_of(cast("type[RecordRef]", annotation).model) is not None
+    return is_record_ref(annotation) and cast("type[RecordRef]", annotation).takes_public_id()
 
 
 def parse_path_id(model: "type[Model]", text: str) -> Any:

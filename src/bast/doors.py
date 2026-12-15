@@ -123,27 +123,26 @@ async def refuse_after_credentials(
     raise refusal
 
 
-_ORGANIZATION_ID_LIMIT: Final = 10**18
-"""Organization ids are non-negative and at most 18 digits, as the organization header takes them."""
-
-
-def argument_organization(spec: ActionSpec, raw_input: Mapping[str, Any] | None) -> int | None:
-    """The organization id `spec`'s organization argument holds in `raw_input`: an int, or a string of 1-18
-    digits (a query parameter, a form value). None when it is missing or holds anything else (a bool too)."""
+def argument_organization(spec: ActionSpec, raw_input: Mapping[str, Any] | None) -> Any:
+    """The organization `spec`'s organization argument names in `raw_input`: its id (an int, or a string of
+    1-18 digits: a query parameter, a form value), or with public ids its public id (an int is then refused;
+    `bast.models.ids.organization_claim_value`). None when it is missing or holds anything else (a bool too)."""
     field = spec.organization_argument
     value: object = None if field is None or raw_input is None else raw_input.get(field)
-    if isinstance(value, str) and 1 <= len(value) <= 18 and value.isascii() and value.isdigit():
-        return int(value)
-    if isinstance(value, int) and not isinstance(value, bool) and 0 <= value < _ORGANIZATION_ID_LIMIT:
-        return value
-    return None
+    if value is None:
+        return None
+    from bast.models.ids import organization_claim_value  # an organization argument needs the model layer
+
+    return organization_claim_value(value)
 
 
 def organization_claim(
     spec: ActionSpec, headers: Headers, settings: Settings, raw_input: Mapping[str, Any] | None
-) -> int:
+) -> Any:
     """The organization an action with an organization argument names, refusing (InvalidInput) a value that
     is not an organization id, and an organization header sent with it that is not exactly that id (once)."""
+    from bast.models.ids import parse_organization_claim
+
     field = spec.organization_argument
     assert field is not None
     claimed = argument_organization(spec, raw_input)
@@ -151,7 +150,9 @@ def organization_claim(
         raise InvalidInput(f"{field} must be an organization id", details={field: "Must be an organization id"})
     header = settings.organization_header
     sent = headers.getlist(header)
-    if sent and sent != [str(claimed)]:
+    # An id must be sent exactly as the argument has it; a public id in any form naming the same one.
+    same = sent == [str(claimed)] if isinstance(claimed, int) else len(sent) == 1 and _claim(parse_organization_claim, sent[0]) == claimed
+    if sent and not same:
         raise InvalidInput(
             f"{header} and {field} name different organizations",
             details={field: f"Must be the organization {header} names"},
@@ -159,8 +160,15 @@ def organization_claim(
     return claimed
 
 
-def with_organization(headers: Headers, settings: Settings, organization_id: int) -> Headers:
-    """`headers` with the organization header naming `organization_id`, once."""
+def _claim(parse: Any, text: str) -> Any:
+    try:
+        return parse(text)
+    except ValueError:
+        return None
+
+
+def with_organization(headers: Headers, settings: Settings, organization_id: Any) -> Headers:
+    """`headers` with the organization header naming `organization_id` (its id, or its public id), once."""
     name = settings.organization_header.lower().encode("latin-1")
     raw = [(key, value) for key, value in headers.raw if key.lower() != name]
     return Headers(raw=[*raw, (name, str(organization_id).encode("latin-1"))])

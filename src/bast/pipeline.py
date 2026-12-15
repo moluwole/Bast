@@ -275,6 +275,11 @@ async def _check_organization_argument(
     claimed = getattr(validated, spec.organization_argument)
     if claimed == organization_id:
         return
+    if not isinstance(claimed, int) and organization_id is not None:  # a public id: the action gets the key
+        claims = get_hooks().organization_claims
+        if claims is not None and await claims.primary_key(claimed) == organization_id:
+            validated.__dict__[spec.organization_argument] = organization_id  # as declared: `int`
+            return
     # As the doors record a refused caller: no organization was entered, and only the claimed one is recorded.
     inputs = {"claimed_organization": str(claimed)}
     await record_audit(spec, actor, None, via, None, inputs, "denied", "PolicyDenied", credential=credential)

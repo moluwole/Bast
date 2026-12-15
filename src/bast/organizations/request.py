@@ -28,6 +28,7 @@ from bast.models.ids import (
     OrganizationClaim,
     organization_condition,
     organization_public_id,
+    organization_pk_statement,
     organization_public_statement,
     parse_organization_claim,
 )
@@ -122,6 +123,20 @@ async def claim_names(claim: OrganizationClaim, organization_id: int) -> bool:
     async with lookup("organizations.resolve"):
         rows = await lookup_rows(statement)
     return bool(rows) and rows[0][0] == claim
+
+
+class OrganizationArgumentClaims:
+    """`Hooks.organization_claims`: the primary key of the organization an organization argument names."""
+
+    async def primary_key(self, claim: Any) -> int | None:
+        if isinstance(claim, int):
+            return claim
+        statement = organization_pk_statement(claim)
+        if statement is None:
+            return None
+        async with lookup("organizations.argument"):
+            rows = await lookup_rows(statement)
+        return int(rows[0][0]) if rows else None
 
 
 class OrganizationRulesStep:

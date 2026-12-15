@@ -1,15 +1,16 @@
-"""The shop app (`tests.apps.minishop`) built with `public_ids="uid"`: every model, Bast's own included,
-then has a generated `uid` as its public id."""
+"""Helpers for tests/public_ids: the shop app (`tests.apps.minishop`) built with `public_ids="uid"`, so every
+model, Bast's own included, has a generated `uid` as its public id; members, orders, and the checks that no
+primary key reaches a client."""
 
 import os
 import sys
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
+from contextlib import asynccontextmanager
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
 import httpx
-import pytest
 from pydantic import SecretStr
 
 from bast import Bast, Settings
@@ -32,10 +33,12 @@ def settings_for(tmp_path: Path, **overrides: Any) -> Settings:
     return Settings(database_url=url, app_key=overrides.pop("app_key", SECRET), **overrides)
 
 
-@pytest.fixture
-async def app(tmp_path: Path) -> AsyncIterator[Bast]:
+@asynccontextmanager
+async def public_shop(tmp_path: Path, features: Sequence[str] = ALL_FEATURES) -> AsyncIterator[Bast]:
+    """The shop with public ids, its tables created; dropped, and the models configured without public
+    ids again, after."""
     sys.modules.pop(APP_MODULE, None)
-    built = Bast(modules=[APP_MODULE], features=ALL_FEATURES, settings=settings_for(tmp_path), public_ids="uid")
+    built = Bast(modules=[APP_MODULE], features=tuple(features), settings=settings_for(tmp_path), public_ids="uid")
     engine = built.database.engine
     try:
         async with engine.begin() as conn:
@@ -49,8 +52,8 @@ async def app(tmp_path: Path) -> AsyncIterator[Bast]:
         registry.configure(features=frozenset(ALL_FEATURES))  # the next test's models without public ids
 
 
-@pytest.fixture
-async def client(app: Bast) -> AsyncIterator[httpx.AsyncClient]:
+@asynccontextmanager
+async def http_client(app: Bast) -> AsyncIterator[httpx.AsyncClient]:
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as c:
         yield c
 

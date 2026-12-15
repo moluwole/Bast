@@ -1,14 +1,30 @@
 """GraphQL with public ids: `id` is an `ID` holding the UUID, every argument naming a record takes it, and
 no primary key is ever answered."""
 
+from collections.abc import AsyncIterator
 from decimal import Decimal
+from pathlib import Path
 from typing import Any
 
 import httpx
+import pytest
 
+from bast import Bast
 from bast._context import context
-from tests.public_ids.conftest import SYSTEM, every_pk, ints_in, make_member, make_order, uid
+from tests.support.public_ids import SYSTEM, every_pk, http_client, ints_in, make_member, make_order, public_shop, uid
 from tests.support.shop_models import OrderItem
+
+
+@pytest.fixture
+async def app(tmp_path: Path) -> AsyncIterator[Bast]:
+    async with public_shop(tmp_path) as built:
+        yield built
+
+
+@pytest.fixture
+async def client(app: Bast) -> AsyncIterator[httpx.AsyncClient]:
+    async with http_client(app) as c:
+        yield c
 
 
 async def gql(client: httpx.AsyncClient, query: str, headers: dict[str, str], **variables: Any) -> dict[str, Any]:

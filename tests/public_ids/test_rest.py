@@ -1,10 +1,27 @@
 """REST with public ids: every record is named by its UUID, and no primary key is ever answered."""
 
 import base64
+from collections.abc import AsyncIterator
+from pathlib import Path
 
 import httpx
+import pytest
 
-from tests.public_ids.conftest import every_pk, ints_in, make_member, make_order, uid
+from bast import Bast
+from tests.support.public_ids import every_pk, http_client, ints_in, make_member, make_order, public_shop, uid
+
+
+@pytest.fixture
+async def app(tmp_path: Path) -> AsyncIterator[Bast]:
+    async with public_shop(tmp_path) as built:
+        yield built
+
+
+@pytest.fixture
+async def client(app: Bast) -> AsyncIterator[httpx.AsyncClient]:
+    async with http_client(app) as c:
+        yield c
+
 
 NOT_FOUND = {"error": {"code": "not_found", "message": "Not found", "details": None}}
 

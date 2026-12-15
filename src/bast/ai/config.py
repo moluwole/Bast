@@ -219,16 +219,29 @@ def build_drivers(
     drivers: dict[str, Driver] = {}
     for name, provider in config.providers.items():
         try:
-            drivers[name] = driver_for(provider.driver)(name, provider.options)
+            driver = driver_for(provider.driver)(name, provider.options)
         except ConfigurationError as exc:
             raise ConfigurationError(f"provider '{name}': {exc}") from exc
+        if not _has_check_model(driver):
+            raise ConfigurationError(
+                f"provider '{name}': its driver {provider.driver!r} has no check_model: every driver implements "
+                "check_model(model, kind, options), which refuses at startup a model or option the provider does not "
+                "know (see Writing a driver in the AI docs)"
+            )
+        drivers[name] = driver
     capabilities: dict[str, Capabilities | None] = {}
     for model in config.models.values():
         driver = drivers[model.provider]
         try:
-            capabilities[model.name] = driver.check_model(model.model, model.kind, model.options)
+            answer = cast(object, driver.check_model(model.model, model.kind, model.options))  # a package driver may answer anything
         except ConfigurationError as exc:
             raise ConfigurationError(f"model {model.name!r}: {exc}") from exc
+        if answer is not None and not isinstance(answer, Capabilities):
+            raise ConfigurationError(
+                f"model {model.name!r}: provider {model.provider!r}'s driver answered check_model with "
+                f"{type(answer).__name__}: it answers Capabilities or None"
+            )
+        capabilities[model.name] = answer
         if model.kind == "embeddings" and not (capabilities[model.name] or driver.capabilities).embeddings:
             raise ConfigurationError(
                 f"model {model.name!r}: provider {model.provider!r}'s driver does not do embeddings"
@@ -237,3 +250,12 @@ def build_drivers(
         if reason is not None:
             raise ConfigurationError(f"model {model.name!r} {reason}: AI_USAGE_LIMIT is set, so give it those prices")
     return drivers, capabilities
+
+
+def _has_check_model(driver: Driver) -> bool:
+    """Whether `driver` has a `check_model` of its own: present, callable, and not the protocol's `...` body that a
+    class subclassing `Driver` inherits (which would check nothing and answer None)."""
+    method = getattr(driver, "check_model", None)
+    if not callable(method):
+        return False
+    return getattr(type(driver), "check_model", None) is not Driver.check_model

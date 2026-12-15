@@ -21,7 +21,7 @@ from bast.ai.driver import (
 )
 from bast.errors import ConfigurationError
 
-_OPTIONS = ("api_key", "api_key_required", "dimensions", "capabilities", "known_options", "model_capabilities")
+_OPTIONS = ("api_key", "api_key_required", "dimensions", "capabilities", "known_options", "known_models", "model_capabilities")
 
 
 @dataclass(frozen=True)
@@ -106,6 +106,7 @@ class FakeDriver:
         model_dimensions: Mapping[str, int] | None = None,
         known_options: Sequence[str] | set[str] | frozenset[str] | None = None,
         model_capabilities: Mapping[str, Capabilities] | None = None,
+        known_models: Sequence[str] | set[str] | frozenset[str] | None = None,
     ) -> None:
         self.name = name
         self.dimensions = dimensions
@@ -115,6 +116,8 @@ class FakeDriver:
         self.capabilities = capabilities or Capabilities(True, True, True, True)
         self.known_options: frozenset[str] | None = None if known_options is None else frozenset(known_options)
         """The model options `check_model` accepts; None accepts any."""
+        self.known_models: frozenset[str] | None = None if known_models is None else frozenset(known_models)
+        """The provider model ids `check_model` accepts; None accepts any."""
         self.model_capabilities: Mapping[str, Capabilities] = dict(model_capabilities or {})
         """What `check_model` answers for a provider model id; the driver's own for any other."""
         self.requests: list[ModelRequest] = []
@@ -143,6 +146,9 @@ class FakeDriver:
         self._script.append(_Streamed(list(pieces), reply, error))
 
     def check_model(self, model: str, kind: str, options: Mapping[str, Any]) -> Capabilities | None:
+        if self.known_models is not None and model not in self.known_models:
+            known = ", ".join(sorted(self.known_models)) or "none"
+            raise ConfigurationError(f"unknown model {model!r} (known: {known})")
         if self.known_options is not None:
             unknown = sorted(set(options) - self.known_options)
             if unknown:
@@ -224,10 +230,14 @@ def fake_factory(name: str, options: Mapping[str, Any]) -> FakeDriver:
         for model, flags in dict(cast("Mapping[str, Any]", options.get("model_capabilities") or {})).items()
     }
     known = options.get("known_options")
+    models = options.get("known_models")
+    if models is not None and (isinstance(models, str) or not isinstance(models, (list, tuple, set, frozenset))):
+        raise ConfigurationError(f"known_models must be a list of model ids, got {type(models).__name__}")
     return FakeDriver(
         name,
         dimensions=dimensions,
         capabilities=capabilities,
         known_options=None if known is None else frozenset(str(k) for k in cast("Sequence[Any]", known)),
         model_capabilities=per_model,
+        known_models=None if models is None else frozenset(str(m) for m in cast("Sequence[Any]", models)),
     )

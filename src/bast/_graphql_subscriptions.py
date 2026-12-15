@@ -508,19 +508,52 @@ async def _check_in_turn(
         raise _as_graphql_error(CheckTimedOut(), f"subscription {field.name}") from None
 
 
+async def _primary_key(field: SubscriptionField, named: str, caller: _Caller) -> int:
+    """The primary key of the record of `field`'s model whose public id is `named`, read as `caller` in their
+    organization and scopes: the subscription holds it, as the broker's messages name records by it. The
+    GraphQL `not_found` error when there is none, the same for another organization's record and for an id
+    of the wrong form (an integer names nothing). The `get` policy is checked after, by `check_subscribe`."""
+    from bast.models.ids import load_record, parse_path_id
+
+    assert field.model is not None  # only model fields take `id`
+    try:
+        async with open_context(
+            actor=caller.actor,
+            org=caller.organization_id,
+            via="websocket",
+            label=f"graphql.subscribe {field.name}",
+            defer_events=True,
+            read_only=True,
+            audit_writes=False,
+        ):
+            try:
+                record = await load_record(field.model, parse_path_id(field.model, named))
+            except NotFound:
+                raise NotFound() from None
+            return cast(int, record.id)
+    except Exception as exc:
+        raise _as_graphql_error(exc, f"subscription {field.name}") from None
+
+
 def _root_field(builder: _Builder, field: SubscriptionField) -> StrawberryField:
-    """The `Subscription` field for `field`: its type, its `id` argument and its root resolver."""
+    """The `Subscription` field for `field`: its type, its `id` argument and its root resolver. With a public
+    id the model's records are named by it: `id` is an `ID`, and `deleted` answers it."""
+    from bast.models.ids import public_id_of
+
+    public = field.model is not None and public_id_of(field.model) is not None
     returns: Any
     if field.model is None:
         returns = Optional[JSON]  # noqa: UP045
     elif field.by_id == "required":  # deleted: the id, since the row cannot be re-read
-        returns = Optional[int]  # noqa: UP045
+        returns = Optional[strawberry.ID if public else int]  # noqa: UP045
     else:
         returns = Optional[builder.object_class(field.model)]  # noqa: UP045
 
     async def resolve(info: strawberry.Info, **kwargs: Any) -> AsyncGenerator[Any]:
         context = cast(SubscriptionContext, info.context)
         record_id = kwargs.get("record_id")
+        if public and isinstance(record_id, str):  # named by its public id: held by its primary key
+            record_id = await _primary_key(field, record_id, context.caller)
         arguments: dict[str, Any] = {"id": record_id} if isinstance(record_id, int) else {}
         while True:  # again if a re-check replaced the caller meanwhile: it only checks subscriptions ready
             caller = context.caller
@@ -537,12 +570,13 @@ def _root_field(builder: _Builder, field: SubscriptionField) -> StrawberryField:
     params = [inspect.Parameter("info", inspect.Parameter.KEYWORD_ONLY, annotation=strawberry.Info)]
     if field.by_id != "none":
         required = field.by_id == "required"
+        kind: Any = strawberry.ID if public else int
         params.append(
             inspect.Parameter(
                 "record_id",
                 inspect.Parameter.KEYWORD_ONLY,
                 default=inspect.Parameter.empty if required else strawberry.UNSET,
-                annotation=Annotated[int if required else Optional[int], strawberry.argument(name="id")],  # noqa: UP045
+                annotation=Annotated[kind if required else Optional[kind], strawberry.argument(name="id")],  # noqa: UP045
             )
         )
     generator = AsyncGenerator[returns, None]

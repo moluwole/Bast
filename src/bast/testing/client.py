@@ -393,8 +393,8 @@ class TestClient:
         if "x-api-key" in headers:
             credential["api_key"] = headers["x-api-key"]
         organization = headers.get(self.app.settings.organization_header.lower())
-        if organization is not None and organization.isdigit():
-            credential["organization"] = int(organization)
+        if organization is not None:  # its id, else (with public ids) its public id, as the header carried it
+            credential["organization"] = int(organization) if organization.isdigit() else organization
         return credential
 
     def browser(self) -> "Browser":

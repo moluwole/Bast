@@ -349,6 +349,37 @@ def organization_public_statement(organization_id: int) -> Any:
     return select(table.c[public]).where(table.c.id == organization_id)
 
 
+async def told_caller(actor_type: str, actor_id: str | None, organization_id: int | None) -> tuple[Any, Any]:
+    """What a client is told its caller is (a WebSocket's `ready`, `connection_ack`): the actor's id and the
+    organization, each the public id when its model (User, Organization) has one, else as they are. One
+    read-only query, as the system, only when a public id is to be read."""
+    from sqlalchemy import select
+
+    from bast._context import open_context, system
+    from bast.models import registry
+
+    reads: list[tuple[int, Any]] = []
+    user = registry.models.get("User")
+    user_public = None if user is None else user.__bast__.public_id
+    if user is not None and user_public is not None and actor_type == "user" and actor_id is not None and _PK_TEXT.fullmatch(actor_id):
+        table = user.__table__
+        reads.append((0, select(table.c[user_public]).where(table.c.id == int(actor_id)).scalar_subquery()))
+    organization = organization_public_statement(organization_id) if organization_id is not None else None
+    if organization is not None:
+        reads.append((1, organization.scalar_subquery()))
+    told: list[Any] = [actor_id, organization_id]
+    if not reads:
+        return told[0], told[1]
+    async with open_context(
+        actor=system("bast.caller"), org=None, via="websocket", label="realtime.caller",
+        defer_events=True, read_only=True, audit_writes=False,
+    ) as ctx:
+        row = (await ctx.session.execute(select(*(read for _, read in reads)))).one()
+    for (slot, _), value in zip(reads, row, strict=True):
+        told[slot] = None if value is None else str(value)
+    return told[0], told[1]
+
+
 # --- references a client sends: relation inputs and list filters -------------------------------------------
 
 

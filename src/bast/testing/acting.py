@@ -106,8 +106,26 @@ async def caller_headers(app: "Bast", acting: Acting) -> dict[str, str]:
         headers[API_KEY_HEADER] = acting.key.secret
     organization = await organization_of(app, acting)
     if organization is not None:
-        headers[app.settings.organization_header] = str(organization)
+        headers[app.settings.organization_header] = await organization_header(organization)
     return headers
+
+
+async def organization_header(organization: int) -> str:
+    """The organization header's value naming organization `organization`: its public id when the app has
+    public ids (`public_ids`), as a client would send it, else its id."""
+    from bast.models.ids import organization_public_id
+
+    public = organization_public_id()
+    if public is None:
+        return str(organization)
+    from bast.auth.request import lookup
+    from bast.organizations.models import Organization
+
+    async with lookup("testing.organization"):
+        found = await Organization.where(id=organization).first()
+    if found is None:
+        raise ValueError(f"No organization {organization}")
+    return str(getattr(found, public))
 
 
 async def organization_of(app: "Bast", acting: Acting) -> int | None:

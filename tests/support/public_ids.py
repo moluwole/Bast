@@ -34,11 +34,14 @@ def settings_for(tmp_path: Path, **overrides: Any) -> Settings:
 
 
 @asynccontextmanager
-async def public_shop(tmp_path: Path, features: Sequence[str] = ALL_FEATURES) -> AsyncIterator[Bast]:
-    """The shop with public ids, its tables created; dropped, and the models configured without public
-    ids again, after."""
-    sys.modules.pop(APP_MODULE, None)
-    built = Bast(modules=[APP_MODULE], features=tuple(features), settings=settings_for(tmp_path), public_ids="uid")
+async def public_shop(
+    tmp_path: Path, features: Sequence[str] = ALL_FEATURES, *, module: str = APP_MODULE, **settings: Any
+) -> AsyncIterator[Bast]:
+    """The shop (or the app `module`) with public ids, its tables created; dropped, and the models
+    configured without public ids again, after. `settings`: overrides."""
+    sys.modules.pop(module, None)
+    configured = settings_for(tmp_path, **settings)
+    built = Bast(modules=[module], features=tuple(features), settings=configured, public_ids="uid")
     engine = built.database.engine
     try:
         async with engine.begin() as conn:

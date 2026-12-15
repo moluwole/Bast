@@ -55,7 +55,7 @@ from starlette.websockets import WebSocket
 from bast.json_depth import too_deep, too_deep_message
 from bast.realtime import CloseCode
 from bast.realtime.connection import BaseConnection, TurnTimedOut, turn
-from bast.realtime.protocol import MAX_ID_LENGTH, Auth, ProtocolError
+from bast.realtime.protocol import MAX_ID_LENGTH, MAX_ORGANIZATION_TEXT, Auth, ProtocolError, public_organizations
 
 if TYPE_CHECKING:  # strawberry is imported only once a subscription runs
     from bast._graphql_subscriptions import SubscriptionContext, SubscriptionField, SubscriptionStream
@@ -177,7 +177,7 @@ def parse_init(payload: object, organization_header: str) -> Auth:
     return Auth(
         token=cast(str | None, found.get("token")),
         api_key=cast(str | None, found.get("api_key")),
-        organization=cast(int | None, found.get("organization")),
+        organization=cast(int | str | None, found.get("organization")),
     )
 
 
@@ -185,6 +185,10 @@ def _body_value(name: str, value: object) -> object:
     if value is None:
         return None
     if name == "organization":
+        if public_organizations():  # its public id: the organization header resolver checks its form
+            if not isinstance(value, str) or not 0 < len(value) <= MAX_ORGANIZATION_TEXT:
+                raise ProtocolError("connection_init: organization must be an organization id (its public id)")
+            return value
         if isinstance(value, bool) or not isinstance(value, int) or value < 1:
             raise ProtocolError("connection_init: organization must be an organization id (a positive integer)")
         return value
@@ -204,6 +208,10 @@ def _header_value(name: str, key: str, value: object) -> object:
             raise ProtocolError("connection_init: Authorization must be 'Bearer <access token>'")
         return token.strip()
     if name == "organization":
+        if public_organizations():  # as the header would carry it: the organization header resolver reads it
+            if len(value) > MAX_ORGANIZATION_TEXT:
+                raise ProtocolError(f"connection_init: {key} must be an organization id")
+            return value
         if not value.isascii() or not value.isdigit() or int(value) < 1:
             raise ProtocolError(f"connection_init: {key} must be an organization id (digits)")
         return int(value)
@@ -261,7 +269,8 @@ class GraphQLConnection(BaseConnection):
             self._refuse(CloseCode.BAD_MESSAGE, "bad_request", exc.message)
         caller = await self._establish(auth)
         actor = caller.actor
-        payload = {"actor": {"type": actor.type, "id": actor.id}, "organization": caller.organization_id}
+        actor_id, organization = await self._told(caller)
+        payload = {"actor": {"type": actor.type, "id": actor_id}, "organization": organization}
         self.send(orjson.dumps({"type": "connection_ack", "payload": payload}))
 
     def _parse(self, text: str) -> _Message:

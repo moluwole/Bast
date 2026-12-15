@@ -44,7 +44,8 @@ class ProtocolError(Exception):
 class Auth:
     token: str | None
     api_key: str | None
-    organization: int | None
+    organization: int | str | None
+    """A positive integer, or text (a public id): the organization header resolver decides what it names."""
 
 
 @dataclass(frozen=True)
@@ -146,6 +147,34 @@ def _required_id(data: dict[str, object]) -> str:
     return value
 
 
+def _organization_form() -> str:
+    return "its public id" if public_organizations() else "a positive integer"
+
+
+MAX_ORGANIZATION_TEXT: Final = 64
+"""The longest organization public id an auth message may carry (the header resolver then checks its form)."""
+
+
+def public_organizations() -> bool:
+    """Whether the app names organizations by a public id (`public_ids`): an organization a client sends is
+    then that text, and an integer names none."""
+    from bast.hooks import get_hooks
+
+    if "database" not in get_hooks().features:
+        return False
+    from bast.models.ids import organization_public_id
+
+    return organization_public_id() is not None
+
+
+def _organization_id(value: object) -> bool:
+    """Whether `value` may name an organization: a positive integer, or with public ids non-empty text (the
+    organization header resolver then checks its form)."""
+    if public_organizations():
+        return isinstance(value, str) and 0 < len(value) <= MAX_ORGANIZATION_TEXT
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 1
+
+
 def _auth(data: dict[str, object]) -> Auth:
     token, api_key, organization = data.get("token"), data.get("api_key"), data.get("organization")
     for name, value in (("token", token), ("api_key", api_key)):
@@ -153,10 +182,12 @@ def _auth(data: dict[str, object]) -> Auth:
             raise ProtocolError(f"auth: {name} must be a non-empty string")
     if token is not None and api_key is not None:
         raise ProtocolError("auth: send either a token or an api_key, not both")
-    if organization is not None and (isinstance(organization, bool) or not isinstance(organization, int) or organization < 1):
-        raise ProtocolError("auth: organization must be an organization id (a positive integer)")
+    if organization is not None and not _organization_id(organization):
+        raise ProtocolError(f"auth: organization must be an organization id ({_organization_form()})")
     return Auth(
-        token=cast(str | None, token), api_key=cast(str | None, api_key), organization=organization
+        token=cast(str | None, token),
+        api_key=cast(str | None, api_key),
+        organization=cast(int | str | None, organization),
     )
 
 

@@ -111,3 +111,54 @@ def test_dynamic_imports_finds_every_form(source: str, literal: str | None) -> N
 
 def test_dynamic_imports_ignores_other_calls() -> None:
     assert dynamic_imports('import json\njson.loads("{}")\nimport_module = print\n') == []
+
+
+# --- test_public_ids.py: a door parsing an id, looking a record up or building an output itself ------------
+
+PLANTED_DOOR = """
+from bast.models.schema import build_output_model
+
+
+async def handle(request):
+    order = await Order.find_or_fail(int(request.path_params["id"]))
+    others = await Order.where(id=request.query_params["id"]).get()
+    named = UUID(request.headers["x-order"])
+    return build_output_model(Order).model_validate(order)
+"""
+
+
+def test_public_id_rule_reports_planted_id_parsing_lookups_and_builders() -> None:
+    from tests.architecture.test_public_ids import id_findings, violations
+
+    found = id_findings("bast.rest", PLANTED_DOOR)
+    assert sorted((f.function, f.call) for f in found) == [
+        ("handle", "UUID"),
+        ("handle", "build_output_model"),
+        ("handle", "find_or_fail"),
+        ("handle", "int"),
+        ("handle", "where(id=)"),
+    ]
+    assert len(violations(found, {})) == 5
+    allowed = {("bast.rest", "handle", call): (1, "planted") for call in ("UUID", "build_output_model", "find_or_fail", "int")}
+    assert [v.split(" calls ")[1] for v in violations(found, allowed)] == ["where(id=)"]
+    twice = id_findings("bast.rest", "def f(a, b):\n    return int(a) + int(b)\n")
+    assert len(violations(twice, {("bast.rest", "f", "int"): (1, "planted: one allowed")})) == 1
+
+
+def test_public_id_rule_ignores_the_resolver_and_other_calls() -> None:
+    from tests.architecture.test_public_ids import id_findings
+
+    through_the_resolver = (
+        "from bast.models.ids import load_record, parse_path_id\n"
+        "async def handle(model, text):\n"
+        "    record = await load_record(model, parse_path_id(model, text))\n"
+        "    return await model.where(name=text).first(), str(record.id)\n"
+    )
+    assert id_findings("bast.rest", through_the_resolver) == []
+
+
+def test_public_id_rule_reports_a_door_without_a_walk() -> None:
+    from tests.architecture.test_public_ids import unwalked
+
+    assert unwalked({"bast.rest", "bast.new_door"}, {"bast.rest"}) == ["bast.new_door"]
+    assert unwalked({"bast.rest"}, {"bast.rest", "bast.old_door"}) == []

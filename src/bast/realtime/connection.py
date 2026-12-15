@@ -42,7 +42,7 @@ from starlette.websockets import WebSocket
 
 from bast.actions import Action, ActionSpec
 from bast.doors import API_KEY_HEADER, audit_refused_caller, error_details, resolve_caller, retry_after, run_served
-from bast.errors import BastError, Busy, PolicyDenied, RateLimitUnavailable, Unauthenticated
+from bast.errors import AiUnavailable, BastError, Busy, PolicyDenied, RateLimitUnavailable, Unauthenticated
 from bast.hooks import Caller, get_hooks
 from bast.realtime import CloseCode
 from bast._client import address_bucket
@@ -705,9 +705,10 @@ class Connection(BaseConnection):
         """REST's error body for `exc` (`bast.rest.error_response`'s rules): a server error never shows its
         message; Busy is answered as it is and logged without a traceback; `retry_after` is in the details."""
         if isinstance(exc, Busy):
-            if not isinstance(exc, RateLimitUnavailable | CheckTimedOut):  # those are logged where they happen
+            if not isinstance(exc, RateLimitUnavailable | CheckTimedOut | AiUnavailable):  # logged where they happen
                 logger.warning("Action %s: the database was busy (a lock wait or a statement timed out)", action)
-            self.send(error(id, exc.code, exc.message, {"retry_after": exc.retry_after}))
+            wait = retry_after(exc)  # none when a model outage did not say when
+            self.send(error(id, exc.code, exc.message, {"retry_after": wait} if wait is not None else None))
             return
         if exc.status >= 500:
             logger.error("Server error in action %s", action, exc_info=exc)

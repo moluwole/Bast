@@ -4,8 +4,11 @@ Real environment variables override `.env`. Every setting is optional: each modu
 
 import json
 import math
+import os
+from decimal import Decimal
 from typing import Annotated, Final, Literal, Self, cast
 
+from dotenv import dotenv_values
 from pydantic import AfterValidator, BeforeValidator, Field, SecretStr, ValidationInfo, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
@@ -42,6 +45,12 @@ def _verification_url(value: str | None) -> str | None:
         raise ValueError(
             "EMAIL_VERIFICATION_URL must be an absolute https URL (plain http only to localhost, 127.0.0.1 or ::1)"
         )
+    return value
+
+
+def _usage_limit(value: Decimal | None) -> Decimal | None:
+    if value is not None and not (value.is_finite() and value >= 0):
+        raise ValueError("must be zero or more")
     return value
 
 
@@ -329,6 +338,12 @@ class Settings(BaseSettings):
     (`CACHE_LOCK_TIMEOUT`)."""
     cache_memory_max_entries: int = Field(default=10_000, ge=1)
     """The most entries the memory cache store keeps (`CACHE_MEMORY_MAX_ENTRIES`); past it the least recently used go."""
+    ai_model: Annotated[str | None, BeforeValidator(_empty_is_unset)] = None
+    """The default named model (`AI_MODEL`, the `ai` feature): a model named in `config/ai.py`; unset, the one named
+    `default`."""
+    ai_usage_limit: Annotated[Decimal | None, BeforeValidator(_empty_is_unset), AfterValidator(_usage_limit)] = None
+    """The most an organization may spend on AI in a calendar month (`AI_USAGE_LIMIT`, in the app's own currency);
+    `0` or unset means no limit."""
 
     @field_validator("storage_allow_http_endpoint")
     @classmethod
@@ -357,6 +372,16 @@ class Settings(BaseSettings):
     def graphql_ide_enabled(self) -> bool:
         """Whether GraphiQL is served at GET /graphql: `graphql_ide` when set, otherwise `debug`."""
         return self.debug if self.graphql_ide is None else self.graphql_ide
+
+
+def env(name: str) -> SecretStr | None:
+    """The variable `name` from the environment, else from the app's `.env` (the working directory's), as a
+    `SecretStr`; `None` when it is unset or empty. For `config/ai.py` keys: Bast's settings ignore names they do
+    not declare, and `os.environ` alone misses `.env`."""
+    value = os.environ.get(name)
+    if value is None:
+        value = dotenv_values(".env", encoding="utf-8").get(name)
+    return SecretStr(value) if value else None
 
 
 _settings: Settings | None = None

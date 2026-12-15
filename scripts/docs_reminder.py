@@ -27,6 +27,7 @@ _MCP = "docs/features/mcp.md"
 _MCP_TOKENS = "docs/features/mcp-tokens.md"
 _RATE_LIMITS = "docs/features/rate-limiting.md"
 _OBSERVABILITY = "docs/deployment/observability.md"
+_AI = "docs/features/ai.md"
 
 # A prefix ending in "/" is a directory and matches by startswith; any other prefix is a file
 # and matches exactly. The longest matching prefix wins.
@@ -58,6 +59,8 @@ FEATURE_PAGES: dict[str, str] = {
     "src/bast/modules/rate_limits.py": _RATE_LIMITS,
     "src/bast/events.py": "docs/features/events.md",
     "src/bast/middleware.py": "docs/features/middleware.md",
+    "src/bast/ai/": _AI,
+    "src/bast/modules/ai.py": _AI,
     "src/bast/observability/": _OBSERVABILITY,
     "src/bast/modules/observability.py": _OBSERVABILITY,
 }

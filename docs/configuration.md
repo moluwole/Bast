@@ -42,6 +42,7 @@ imported. With no features, Bast is a plain action server, with no database and 
 | `rate_limits` | limits on how often an action may be called, with built-in limits on login, registration and password reset ([details](features/rate-limiting.md)) | `REDIS_URL` and `Bast[rate-limits]`, or `RATE_LIMIT_STORE=memory` |
 | `realtime` | a WebSocket door at `/realtime`: calls through the same pipeline, and pushes to channels ([details](features/realtime.md)) | `REDIS_URL` and `Bast[realtime]`, or `REALTIME_BROKER=memory` (one process only) |
 | `cache` | a cache scoped to the organization, tag invalidation, cached read actions and `ETag`/`304` on REST reads ([details](features/cache.md)) | `REDIS_URL` and `Bast[cache]`, or `CACHE_STORE=memory` |
+| `ai` | named models from `config/ai.py`, each behind a provider's driver ([details](features/ai.md)) | `config/ai.py` and a driver (none is built in yet; drivers come from packages) |
 | `reports` | report classes: policy-checked, organization-scoped dashboard data as rows or series, with an optional short cache ([details](features/reports.md)) | `database` |
 | `mcp` | actions marked `tool = True` served to AI agents as tools at `/mcp` ([details](features/mcp.md)); with `auth`, people can create personal tokens for their AI clients ([details](features/mcp-tokens.md)) | `Bast[mcp]`, and an ASGI server that runs the app's lifespan |
 
@@ -218,6 +219,8 @@ On by default. See [Refuse cross-site requests (CSRF)](how-to/csrf.md).
 | `MAIL_MAILER` | `console` | The default mailer; see [Mail](features/mail.md) for the `MAIL_*`, `MAILGUN_*`, `RESEND_KEY` and `SES_*` settings |
 | `MAIL_FROM_ADDRESS` | none | The default from address |
 | `MAIL_JOB_MAX_AGE` | `86400` | With `mail` and `jobs`: seconds after it was queued that a mail may still be sent; an older one is parked as `MailExpired` (at least 3600) |
+| `AI_MODEL` | none | With `ai`: the default named model, a name defined in `config/ai.py`; unset, the model named `default`. See [AI](features/ai.md#configuring-configaipy) |
+| `AI_USAGE_LIMIT` | none | With `ai`: the most an organization may spend on AI in a calendar month, in your own currency; `0` or unset means no limit. Every model then needs a `price`, and a store shared across processes (`database`, or `jobs` on Redis) |
 | `APP_URL` | `http://127.0.0.1:8000` | Where the app is reached; local storage links point here. Its origin is the only one `/mcp` accepts, and one the cross-site guard trusts |
 | `STORAGE_DISK` | `local` | The default disk; see [Storage](features/storage.md) for `STORAGE_ROOT` and the `SPACES_*` settings |
 | `STORAGE_ALLOW_HTTP_ENDPOINT` | `false` | Development only: allow a plain-http S3 endpoint to a host other than this machine, such as `http://s3:8333` in Docker Compose. Needs `DEBUG=true`; with `DEBUG` off the app refuses to start. See [a server in a Compose network](features/storage.md#a-server-in-a-compose-network) |
@@ -338,6 +341,7 @@ defines one name. Read settings in them with `get_settings()`, never `os.environ
 |---|---|---|---|
 | `config/mail.py` | `mailers`: named mailers (SMTP, Mailgun, Resend, SES, failover, your own) | `mail` | [Mailers](features/mail.md#mailers) |
 | `config/storage.py` | `disks`: named disks (local, S3-compatible) | `storage` | [Disks](features/storage.md#disks-and-configstoragepy) |
+| `config/ai.py` | `providers` and `models`: the named models, their drivers and prices; optional `timeout`, `deadline` and `retries`. Read keys with `bast.settings.env("NAME")` | `ai` | [Configuring](features/ai.md#configuring-configaipy) |
 | `config/schedule.py` | `schedule`: jobs that run on a timetable | `jobs` | [Recurring jobs](features/scheduling.md#recurring-jobs) |
 
 For example, two disks:

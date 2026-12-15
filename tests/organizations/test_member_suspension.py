@@ -218,3 +218,49 @@ async def test_removing_a_suspended_member_works(database: Database) -> None:
     await run(RemoveMember, {"user_id": member_id}, actor=actor, org=org_id)
 
     assert await _status(org_id, member_id) is None
+
+
+async def test_suspending_cancels_the_invitations_the_member_sent_so_they_cannot_rejoin_as_someone_else(
+    database: Database,
+) -> None:
+    from bast.organizations import Invitation
+
+    owner_id, org_id = await _owner_org()
+    admin_id = await _member(org_id, "admin@example.com", "admin")
+    admin = user_actor(admin_id, "admin")
+    await run(InviteMember, {"email": "alt@example.com", "role": "admin"}, actor=admin, org=org_id)
+    alt_token = token_in(outbox()[-1].text or "")
+    await run(InviteMember, {"email": "friend@example.com", "role": "member"}, actor=user_actor(owner_id, "owner"), org=org_id)
+    friend_token = token_in(outbox()[-1].text or "")
+
+    await run(SuspendMember, {"user_id": admin_id}, actor=user_actor(owner_id, "owner"), org=org_id)
+
+    with pytest.raises(InvalidInput, match="Invalid or expired invitation"):
+        await run(AcceptInvitation, {"token": alt_token, "password": PASSWORD, "name": "Alt"})
+    joined = await run(AcceptInvitation, {"token": friend_token, "password": PASSWORD, "name": "Friend"})
+    assert joined["organization_id"] == org_id  # another member's invitation is untouched
+    async with context(actor=SYSTEM, org=None):
+        assert [i.email for i in await Invitation.where(organization_id=org_id).get()] == ["friend@example.com"]
+
+
+async def test_a_suspended_owner_does_not_count_as_the_owner_that_must_remain(database: Database) -> None:
+    """`users:grant --organization` changes a role in place, so a suspended member can become a suspended owner:
+    the last active owner must still not be removable on the strength of that row."""
+    from bast.organizations import RemoveMember
+
+    owner_id, org_id = await _owner_org()
+    second = await _member(org_id, "second@example.com", "member")
+    await run(SuspendMember, {"user_id": second}, actor=user_actor(owner_id, "owner"), org=org_id)
+    async with context(actor=SYSTEM, org=None):
+        membership = await Membership.where(user_id=second, organization_id=org_id).first()
+        assert membership is not None
+        membership.role = "owner"  # as users:grant --organization does
+        await membership.save()
+    key = _key_actor("owner")
+
+    with pytest.raises(InvalidInput, match="An organization must keep at least one owner"):
+        await run(RemoveMember, {"user_id": owner_id}, actor=key, org=org_id)
+    await run(RemoveMember, {"user_id": second}, actor=key, org=org_id)  # the suspended owner goes; one is left
+
+    assert await _status(org_id, owner_id) == "active"
+    assert await _status(org_id, second) is None

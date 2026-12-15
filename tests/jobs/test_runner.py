@@ -396,6 +396,31 @@ async def test_a_member_removed_before_the_job_runs_is_denied_and_not_retried(bu
 
 
 @both_drivers
+async def test_a_member_suspended_before_the_job_runs_is_denied_as_a_removed_one_is(build: Build) -> None:
+    await build(["database", "auth", "organizations", "audit", "jobs"])
+    async with context(actor=SYSTEM, org=None):
+        org = Organization(name="Acme", slug="acme")
+        await org.save()
+        from bast.auth import hash_password
+
+        user = User(email="ada@x.io", password_hash=hash_password("correct horse"), name="Ada", is_active=True)
+        await user.save()
+        membership = Membership(user_id=user.id, organization_id=org.id, role="editor")
+        await membership.save()
+    ada = Actor(type="user", id=str(user.id), roles=frozenset({"editor"}))
+    job_id = await queue_as(ada, org.id)
+    async with context(actor=SYSTEM, org=None):
+        suspended = await Membership.find_or_fail(membership.id)
+        suspended.status = "suspended"
+        await suspended.save()
+
+    assert await run_pending() == 1
+    await assert_denied_once(job_id, "CallerDenied")
+    entries = await audit_entries(via="job")
+    assert [(e.actor_id, e.organization_id, e.outcome) for e in entries] == [(ada.id, org.id, "denied")]
+
+
+@both_drivers
 async def test_a_member_still_in_the_organization_runs_there(build: Build) -> None:
     await build(["database", "auth", "organizations", "audit", "jobs"])
     async with context(actor=SYSTEM, org=None):

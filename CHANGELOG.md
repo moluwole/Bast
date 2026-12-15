@@ -42,8 +42,9 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   with access or personal tokens, the WebSockets, pages, a queued job's next attempt), through the header and
   an organization argument alike, from the same single query, so the status cannot be probed.
   `POST /api/auth/members/suspend` and `POST /api/auth/members/reinstate` (owners and admins; an owner cannot
-  be suspended) raise `member.suspended` and `member.reinstated`, and suspending closes the member's open
-  connections in the organization at once (`4442`). `list_members` returns each member's `status`. **Needs a
+  be suspended) raise `member.suspended` and `member.reinstated`. Suspending cancels the unaccepted
+  invitations the member sent there and closes their open connections in the organization at once (`4442`).
+  The last-owner rule counts only active owners. `list_members` returns each member's `status`. **Needs a
   migration**: see the [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).
 - **Your own membership check**, `Bast(membership_check=...)`: an `async def check(user_id,
   organization_id, role) -> bool` asked about every active membership a caller acts through, wherever

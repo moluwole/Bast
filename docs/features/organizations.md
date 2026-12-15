@@ -352,14 +352,21 @@ curl -s -X POST localhost:8000/api/auth/members/reinstate -H "Authorization: Bea
 ```
 
 - Both use the `members.manage` policy, as removal does: an owner or admin, or an API key with either role.
+  Nothing records who suspended someone, so any admin can reinstate a member another admin, or an owner,
+  suspended.
 - **An owner cannot be suspended**, by anyone. Bast has no action to demote an owner, and this keeps an
   organization from losing its last active owner. No user can suspend themselves.
 - Suspending a suspended member, or reinstating an active one, succeeds and changes nothing.
 - The person's open [realtime](realtime.md#how-a-connection-learns-it-must-end) connections in the
   organization close at once (`4442`), in every process, as on removal. A request or job attempt already
   running finishes with the old role.
-- A suspended member who accepts a new invitation to the same organization stays suspended: accepting
-  never changes an existing membership.
+- The invitations the person sent in this organization that were never accepted are cancelled, to any
+  address, so they cannot come back in as another account of theirs. Reinstating them does not restore those.
+  Invitations to their own address stay: a suspended member who accepts a new invitation to the same
+  organization stays suspended, because accepting never changes an existing membership.
+- API keys stay, as on removal: they belong to the organization and record no creator. Revoke any a
+  suspended admin knew ([manage API keys](../how-to/api-keys-and-roles.md#revoke-or-rotate-an-api-key)), or
+  their suspension does not stop them.
 - The events `member.suspended` and `member.reinstated` are raised after the change commits, with the
   payload `{"organization_id": 1, "user_id": 2, "role": "member"}`. Suspending a suspended member raises
   nothing. Both are built-in event names, at most once, like `member.removed`.
@@ -440,9 +447,15 @@ app = Bast(membership_check=membership_check)
 - It is not asked about a non-member or a suspended member, and never about an API key: keys belong to the
   organization, not to a membership.
 - Anything but `True` refuses (`1` and `"yes"` too). An exception it raises is a `500`, never a pass.
-- It runs in the caller lookup's read-only session: it may read models, never write. It runs on every
-  request, so keep it to one indexed query. It runs only for members, so a slow check makes a refused
-  member's answer slower than a non-member's: cache what you can.
+- It runs in the caller lookup's read-only session: it may read models, never write. That session holds a
+  pooled database connection for as long as the check runs, and Bast puts no time limit on it, so a check
+  that waits on something slow (an HTTP call, a cold cache) holds a connection on every request and can run
+  the pool dry under load. Keep it to one indexed query, or an in-process cache, and give any network call
+  a timeout of its own.
+- Every active member pays the check's cost on every request; a non-member and a suspended member never
+  run it. So a refused member's answer is the same as a non-member's in every byte, but not in time: a
+  check slow enough to measure tells a member from a non-member by timing alone (on pages too). Keep it
+  fast and steady if that matters to you.
 - An open WebSocket learns of a change in your check's answer at its next re-check. Emit `member.suspended`
   (`{"organization_id", "user_id", "role"}`) when it changes, to close the person's connections at once.
 - It needs the `organizations` feature, and must be `async` (`ConfigurationError` otherwise).
@@ -479,7 +492,11 @@ app = Bast(membership_check=membership_check)
   ([suspending them](#suspending-members)). An app that "removes" a member by changing their role or
   soft-deleting the row leaves those tokens working: set the status instead.
 - An owner cannot be suspended, and a membership has one status: a member is suspended in the whole
-  organization, not in part of it (use [your own check](#your-own-membership-check) for that). After a deleted membership, the old tokens stay refused even if the user rejoins.
+  organization, not in part of it (use [your own check](#your-own-membership-check) for that). Only active
+  owners count as the owner an organization must keep: `users:grant --organization` changes a role in place
+  and keeps the status, so it can make a suspended member a suspended owner, who cannot act until reinstated.
+- An [in-app notification](notifications.md) sent in an organization may still go to a suspended member,
+  who can read it once reinstated. After a deleted membership, the old tokens stay refused even if the user rejoins.
 - Turning the feature on for an existing app needs the backfill; turning it off again is a manual
   migration.
 - No per-organization database or schema: all organizations share tables, separated by the column.

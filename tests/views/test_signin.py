@@ -444,6 +444,17 @@ async def test_a_member_the_apps_check_refuses_is_signed_in_in_no_organization(a
     assert "Ada" not in response.text
 
 
+async def test_signing_in_treats_a_membership_the_apps_check_refuses_as_a_removed_one(app: Bast, world: World) -> None:
+    async def check(user_id: int, organization_id: int, role: str) -> bool:
+        return organization_id != world.org
+
+    app._hooks.membership_check = check  # pyright: ignore[reportPrivateUsage]  # as Bast(membership_check=check) sets it
+    async with browser(app) as client:
+        await sign_in(client, "owner@x.io")  # in both; the check refuses org, so other_org is their only one
+        response = await client.get("/customers")
+    assert listed_customers(response.text) == ["Grace"]
+
+
 async def test_disabled_user_is_signed_out_at_once(app: Bast, world: World) -> None:
     async with browser(app) as client:
         await sign_in(client, "solo@x.io")

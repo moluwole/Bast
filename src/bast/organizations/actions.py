@@ -238,9 +238,15 @@ async def _locked_membership(ctx: Context, organization_id: int, user_id: int, m
 
 
 def _owners_of(organization_id: int) -> tuple[ColumnElement[bool], ...]:
-    """The conditions that select this organization's owner memberships."""
+    """The conditions that select this organization's active owner memberships: a suspended owner (one the
+    `users:grant --organization` command made by changing a suspended member's role in place) cannot act, so it
+    is not the owner an organization must keep."""
     table = Membership.__table__
-    return (table.c.organization_id == organization_id, table.c.role == "owner")
+    return (
+        table.c.organization_id == organization_id,
+        table.c.role == "owner",
+        table.c.status == MembershipStatus.ACTIVE,
+    )
 
 
 async def _lock_owners(ctx: Context, organization_id: int) -> list[int]:
@@ -343,6 +349,19 @@ async def _cancel_invitations(ctx: Context, organization_id: int, email: str, us
     await _delete_by_id(ctx, table, list(found.scalars().all()), table.c.accepted_at.is_(None))
 
 
+async def _cancel_sent_invitations(ctx: Context, organization_id: int, user_id: int) -> None:
+    """Delete the unaccepted invitations in this organization that `user_id` sent (by id, as `_cancel_invitations`
+    does): suspending someone takes away the ways back in they handed out, to another mailbox of theirs, say.
+    Those to their own address stay: accepting one never changes an existing membership's status."""
+    table = Invitation.__table__
+    found = await ctx.session.execute(
+        select(table.c.id)
+        .where(table.c.organization_id == organization_id, table.c.invited_by_id == user_id, table.c.accepted_at.is_(None))
+        .order_by(table.c.id)
+    )
+    await _delete_by_id(ctx, table, list(found.scalars().all()), table.c.accepted_at.is_(None))
+
+
 async def _delete_mcp_tokens(ctx: Context, organization_id: int, user_id: int) -> None:
     """Delete the user's personal MCP tokens in this organization (by id, as `_cancel_invitations` does).
 
@@ -417,7 +436,7 @@ class RemoveMember(Action):
             _check_may_remove_owner(ctx)
             if owners is None:  # made an owner since the first read; see "Lock order" above
                 raise Busy("The member changed while being removed; try again")
-            if len(owners) <= 1:
+            if len(owners) <= 1 and membership.status == MembershipStatus.ACTIVE:  # a suspended owner is not counted
                 raise _refuse_last_owner()
         await _delete_membership(ctx, membership)
         if membership.role == "owner" and await _owners_left(ctx, organization_id) < 1:
@@ -446,6 +465,8 @@ async def _change_status(ctx: Context, user_id: int, status: str, event: str, *,
         raise NotFound("Member not found")
     if suspending and membership.role == "owner":
         raise InvalidInput("An owner cannot be suspended", details={"user_id": "An owner cannot be suspended"})
+    if suspending:  # every time, so a suspension made another way first is closed off too
+        await _cancel_sent_invitations(ctx, organization_id, user_id)
     if membership.status != status:
         membership.status = status
         await membership.save()
@@ -463,6 +484,10 @@ class SuspendMember(Action):
     demotion action, and it keeps an organization from losing its last active owner), and no user can suspend
     themselves. An API key with the owner or admin role may too. Someone who is not a member here is "Member not
     found". Suspending a suspended member succeeds and changes nothing.
+
+    The unaccepted invitations they sent in this organization, to any address, are cancelled
+    (`_cancel_sent_invitations`), so they cannot come back in as another account; reinstating them does not
+    restore those. API keys stay: they record no creator (revoke any the person knew).
 
     Emits "member.suspended" (`organization_id`, `user_id`, `role`): with the `realtime` feature, every process
     re-checks that member's open connections in the organization at once, which closes them (4442). A request or

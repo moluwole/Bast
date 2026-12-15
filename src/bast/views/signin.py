@@ -84,14 +84,25 @@ async def _start(ctx: Context, user_id: int, organization_id: int | None, replac
 
 
 async def _only_organization(user_id: int) -> int | None:
-    """The user's organization when they have exactly one active membership (pages act in it from sign-in); else
-    None."""
+    """The user's organization when they have exactly one active membership the app's membership check allows
+    (pages act in it from sign-in); else None."""
     if "organizations" not in get_hooks().features:
         return None
     from bast.organizations.models import Membership, MembershipStatus
+    from bast.organizations.request import allowed_role
 
-    memberships = await Membership.where(user_id=user_id, status=MembershipStatus.ACTIVE).limit(2).get()
-    return memberships[0].organization_id if len(memberships) == 1 else None
+    active = Membership.where(user_id=user_id, status=MembershipStatus.ACTIVE)
+    if get_hooks().membership_check is None:
+        memberships = await active.limit(2).get()
+        return memberships[0].organization_id if len(memberships) == 1 else None
+    # A membership the app's check refuses counts as none, as on every door: ask about each until two pass.
+    allowed: list[int] = []
+    for membership in await active.order_by("id").get():
+        if await allowed_role(user_id, membership.organization_id, membership.role) is not None:
+            allowed.append(membership.organization_id)
+            if len(allowed) == 2:
+                break
+    return allowed[0] if len(allowed) == 1 else None
 
 
 class SignIn(Action):

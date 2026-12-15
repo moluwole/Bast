@@ -546,3 +546,73 @@ def test_the_check_must_be_async(settings: Settings) -> None:
 
     with pytest.raises(ConfigurationError, match="membership_check must be an async function"):
         Bast(features=("database", "auth", "organizations"), settings=settings, membership_check=check)  # type: ignore[arg-type]
+
+
+async def test_a_member_the_check_refuses_is_audited_and_costs_queries_as_a_non_member(
+    checked: TestClient, recorder: Recorder
+) -> None:
+    world = await _world(checked)
+    recorder.refused.add(world.bo.id)
+    bo = bearer(checked, world.bo)
+    engine = checked.app.database.engine
+    with count_caller_queries(engine) as refused:
+        await bo.call("add_note", {"organization_id": world.a, "text": "x"})
+    with count_caller_queries(engine) as not_member:
+        await bo.call("add_note", {"organization_id": world.c, "text": "x"})
+
+    first, second = await _entries("add_note")
+    assert _audited(first) == _audited(second) == ("denied", "PolicyDenied", None, str(world.bo.id), "rest")
+    assert refused.caller_statements == not_member.caller_statements == 1  # the check adds no round trip of Bast's
+
+
+async def test_a_check_that_starts_refusing_closes_an_open_connection_at_the_next_re_check(
+    tmp_path: Path, settings: Settings, fresh_process: None
+) -> None:
+    from bast.realtime import CloseCode
+
+    recorder = Recorder()
+    rechecking = settings.model_copy(update={"realtime_recheck_interval": 0.2})
+    async with _built(tmp_path, rechecking, membership_check=recorder) as client:
+        world = await _world(client)
+        async with client.as_user(world.bo, world.a).websocket() as ws:
+            recorder.refused.add(world.bo.id)
+            assert await ws.closed(timeout=3) == CloseCode.REMOVED
+
+
+async def test_emitting_member_suspended_closes_a_connection_the_check_now_refuses_at_once(
+    tmp_path: Path, settings: Settings, fresh_process: None
+) -> None:
+    from bast import Action, Context
+    from bast.realtime import CloseCode
+
+    recorder = Recorder()
+    quiet = settings.model_copy(update={"realtime_recheck_interval": 3600})
+    async with _built(tmp_path, quiet, membership_check=recorder) as client:
+        world = await _world(client)
+
+        class LockMember(Action):
+            """Lock a member by the app's own rule, and say so."""
+
+            policy = "authenticated"
+
+            async def handle(self, ctx: Context, user_id: int) -> None:
+                recorder.refused.add(user_id)
+                ctx.emit("member.suspended", {"organization_id": ctx.organization_id, "user_id": user_id, "role": "member"})
+
+        from bast.actions import registry
+        from bast.pipeline import run_action
+
+        async with client.as_user(world.bo, world.a).websocket() as ws:
+            await run_action(registry["lock_member"], {"user_id": world.bo.id}, actor=system("t"), organization_id=world.a, via="internal")
+            assert await ws.closed(timeout=3) == CloseCode.REMOVED
+
+
+async def test_with_a_check_a_personal_token_still_costs_one_query(checked: TestClient) -> None:
+    world = await _world(checked)
+    token = await _token(checked, world.bo, world.a)
+    view = checked.with_headers({"Authorization": f"Bearer {token}"})
+    with count_caller_queries(checked.app.database.engine) as counted:
+        result = await view.call("list_notes", {"organization_id": world.a}, via="tool")
+
+    assert result.ok()["organization_id"] == world.a
+    assert counted.caller_statements == 1

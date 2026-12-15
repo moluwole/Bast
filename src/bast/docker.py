@@ -336,14 +336,16 @@ def bast_specifier(pyproject_text: str) -> str | None:
     return None
 
 
-_GIT_REFERENCE = re.compile(r"@\s*git\+")
+_GIT_REFERENCE = re.compile(r"@\s*git\+", re.IGNORECASE)
 
 
 def needs_git(pyproject_text: str, lock_text: str | None) -> bool:
     """Whether building the project needs git: a `[tool.uv.sources]` entry with `git` (Bast from a
     development build, or any other package), a requirement `name @ git+...`, or a git source in uv.lock
-    (`lock_text`, None when there is none). A uv.lock that is not TOML is taken as needing it, so the
-    build fails on the lock, not on a missing git. Raises `tomllib.TOMLDecodeError` for the pyproject."""
+    (`lock_text`, None when there is none). The pyproject's `[project]` requirements are read; other lists
+    (`[dependency-groups]`, uv's overrides) are seen through uv.lock, which the build requires. A uv.lock
+    that is not TOML is taken as needing it, so the build fails on the lock, not on a missing git. Raises
+    `tomllib.TOMLDecodeError` for the pyproject."""
     data = tomllib.loads(pyproject_text)
     for source in _uv_sources(data).values():
         entries = cast("list[object]", source) if isinstance(source, list) else [source]

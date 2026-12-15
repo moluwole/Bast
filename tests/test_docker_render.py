@@ -2,6 +2,7 @@
 
 import os
 import re
+import shlex
 import sys
 from collections.abc import Iterator
 from pathlib import Path
@@ -493,6 +494,7 @@ def test_the_dockerfile_installs_git_only_when_asked() -> None:
         ('"Bast[sqlite]"', '\n[tool.uv.sources]\nbast = { url = "https://example.com/bast.whl" }\n', None, False),
         ('"Bast[sqlite]"', '\n[tool.uv.sources]\nbast = { path = "../Bast" }\n', None, False),
         ('"Bast[jobs] @ git+https://github.com/moluwole/Bast"', "", None, True),  # a direct git reference
+        ('"Bast[jobs] @ GIT+https://github.com/moluwole/Bast"', "", None, True),
         ('"Bast[sqlite]==2.0.0a1", "lib @ git+https://example.com/lib"', "", None, True),  # another git dependency
         ('"Bast[sqlite]==2.0.0a1"', '\n[project.optional-dependencies]\nx = ["lib @ git+https://example.com/lib"]\n', None, True),
         ('"Bast[sqlite]==2.0.0a1"', '\n[tool.uv.sources]\nlib = { git = "https://example.com/lib" }\n', None, True),
@@ -812,7 +814,28 @@ def test_docker_gives_the_git_source_when_pyproject_has_none(tmp_path: Path, mon
     result = runner.invoke(main, ["docker"])
     assert result.exit_code == 0, result.output
     assert "PyPI" in result.output
-    assert "uv add 'Bast[jobs]' --git https://github.com/moluwole/Bast --" in result.output
+    (line,) = [line.strip() for line in result.output.splitlines() if line.strip().startswith("uv add")]
+    assert shlex.split(line) == ["uv", "add", "Bast[jobs] @ git+https://github.com/moluwole/Bast", "--branch", "main"]
+
+
+@pytest.mark.parametrize(
+    "dependency",
+    [
+        "Bast[sqlite]==2.0.0a1'$(id)'",
+        "Bast[sqlite] @ https://example.com/b'$(id)'.whl",
+        "Bast[sqlite,x'$(id)']==2.0.0a1",
+    ],
+)
+def test_docker_advice_is_one_shell_word_whatever_pyproject_says(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dependency: str
+) -> None:
+    _project(tmp_path, monkeypatch, ["jobs"], dependency=dependency, sources=False)
+    result = runner.invoke(main, ["docker"])
+    assert result.exit_code == 0, result.output
+    (line,) = [line.strip() for line in result.output.splitlines() if line.strip().startswith("uv add")]
+    words = shlex.split(line)
+    assert words[:2] == ["uv", "add"] and len(words) == 3
+    assert "$(id)" in words[2]  # the project's text, kept inside the one argument
 
 
 def _installed_release(monkeypatch: pytest.MonkeyPatch, version: str | None) -> None:

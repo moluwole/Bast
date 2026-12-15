@@ -974,8 +974,9 @@ It never edits `pyproject.toml`. When the features need Bast extras the project 
 it prints the `uv add` line that adds them, keeping the requirement's version (`==2.0.0a1`) or reference.
 When there is no `uv.lock` it says to run `uv lock`. A Bast requirement with no version and no
 `[tool.uv.sources]` entry would get the old 1.x from PyPI, so for that it prints a `uv add` line that
-pins the running release (`'Bast[jobs]==2.0.0a1'`), or with `--git` when the running Bast is a
-development build, as `panther new` would have set it up.
+pins the running release (`'Bast[jobs]==2.0.0a1'`), or, when the running Bast is a development build,
+names Bast's git repository with `--rev` or `--branch main`, which uv turns into the
+`[tool.uv.sources]` entry `panther new` would have written. The line is quoted for a shell.
 
 The `Dockerfile` installs git in its build stage only when a dependency comes from git: a `git` entry in
 `[tool.uv.sources]`, a `name @ git+...` requirement, or a git source in `uv.lock`. A project that takes

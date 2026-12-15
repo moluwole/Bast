@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import tomllib
@@ -41,10 +42,22 @@ def _version(monkeypatch: pytest.MonkeyPatch, version: str, *, module: str | Non
     monkeypatch.setattr(bast, "__version__", version if module is None else module)
 
 
+def _installed_here(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pretend the installed distribution's `bast` package is the running module's directory."""
+    real = PathDistribution.locate_file
+
+    def locate_file(self: PathDistribution, path: Any) -> Any:
+        return Path(bast.__file__).parent if str(path) == "bast" else real(self, path)
+
+    monkeypatch.setattr(PathDistribution, "locate_file", locate_file)
+
+
 def _release(monkeypatch: pytest.MonkeyPatch, version: str = "2.0.0a1") -> None:
-    """Pretend Bast `version` was installed from a package index: no `direct_url.json`."""
+    """Pretend Bast `version` was installed from a package index: no `direct_url.json`, and the running
+    `bast` is the installed one."""
     _direct_url(monkeypatch, None)
     _version(monkeypatch, version)
+    _installed_here(monkeypatch)
 
 
 def _new(
@@ -221,8 +234,7 @@ def test_new_from_a_release_keeps_the_pin_with_pages(
 def test_new_from_a_development_version_keeps_the_git_source(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version: str
 ) -> None:
-    _direct_url(monkeypatch, None)
-    _version(monkeypatch, version)
+    _release(monkeypatch, version)
     _, data = _new(tmp_path, monkeypatch)
     assert data["project"]["dependencies"] == ["Bast[sqlite]"]
     assert data["tool"]["uv"]["sources"]["bast"] == {"git": "https://github.com/moluwole/Bast", "branch": "main"}
@@ -231,8 +243,8 @@ def test_new_from_a_development_version_keeps_the_git_source(
 def test_new_from_an_editable_checkout_of_a_release_version_keeps_the_git_source(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    _release(monkeypatch, "2.0.0a1")
     _direct_url(monkeypatch, EDITABLE)
-    _version(monkeypatch, "2.0.0a1")
     _, data = _new(tmp_path, monkeypatch)
     assert data["project"]["dependencies"] == ["Bast[sqlite]"]
     assert data["tool"]["uv"]["sources"]["bast"]["branch"] == "main"
@@ -242,8 +254,8 @@ def test_new_from_a_git_install_of_a_release_version_pins_its_commit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A commit after a release still says the release's version: only an index install is that release."""
+    _release(monkeypatch, "2.0.0a1")
     _direct_url(monkeypatch, json.dumps({"url": "https://github.com/moluwole/Bast", "vcs_info": {"vcs": "git", "commit_id": COMMIT}}))
-    _version(monkeypatch, "2.0.0a1")
     _, data = _new(tmp_path, monkeypatch)
     assert data["project"]["dependencies"] == ["Bast[sqlite]"]
     assert data["tool"]["uv"]["sources"]["bast"]["rev"] == COMMIT
@@ -253,21 +265,47 @@ def test_new_keeps_the_git_source_when_the_running_bast_is_not_the_installed_one
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A checkout on PYTHONPATH in front of an installed release runs other code than the release's."""
-    _direct_url(monkeypatch, None)
+    _release(monkeypatch, "2.0.0a1")
     _version(monkeypatch, "2.0.0a1", module="2.0.0a2")
     _, data = _new(tmp_path, monkeypatch)
     assert data["project"]["dependencies"] == ["Bast[sqlite]"]
     assert data["tool"]["uv"]["sources"]["bast"]["branch"] == "main"
 
 
-def test_new_from_a_development_build_says_to_install_bast_without_a_pin(
+def test_new_keeps_the_git_source_for_a_checkout_in_front_of_the_same_release(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _direct_url(monkeypatch, EDITABLE)
+    """`main` after a release still says the release's version: the running files must be the installed ones."""
+    _direct_url(monkeypatch, None)
+    _version(monkeypatch, "2.0.0a1")  # the same version, but the running `bast` is not the distribution's own
+    real = PathDistribution.locate_file
+    monkeypatch.setattr(
+        PathDistribution,
+        "locate_file",
+        lambda self, path: tmp_path / "site-packages" / "bast" if str(path) == "bast" else real(self, path),
+    )
+    _, data = _new(tmp_path, monkeypatch)
+    assert data["project"]["dependencies"] == ["Bast[sqlite]"]
+    assert data["tool"]["uv"]["sources"]["bast"]["branch"] == "main"
+
+
+@pytest.mark.parametrize(
+    ("content", "reference"),
+    [
+        (EDITABLE, "git+https://github.com/moluwole/Bast@main"),
+        (json.dumps({"url": "https://github.com/moluwole/Bast", "vcs_info": {"vcs": "git", "commit_id": COMMIT}}), f"git+https://github.com/moluwole/Bast@{COMMIT}"),
+    ],
+)
+def test_new_from_a_development_build_says_to_install_bast_from_git(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, content: str, reference: str
+) -> None:
+    """A bare `pip install 'Bast[views]'` would get the old 1.x from PyPI."""
+    _direct_url(monkeypatch, content)
     monkeypatch.chdir(tmp_path)
     result = runner.invoke(main, ["new", "shop", "--pages"])
     assert result.exit_code == 0, result.output
-    assert "It needs: pip install 'Bast[views]'\n" in result.output
+    (line,) = [line for line in result.output.splitlines() if line.startswith("It needs: ")]
+    assert shlex.split(line.removeprefix("It needs: ")) == ["pip", "install", f"Bast[views] @ {reference}"]
 
 
 @pytest.mark.skipif(shutil.which("uv") is None, reason="needs uv to lock the project")

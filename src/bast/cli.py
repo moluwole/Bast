@@ -83,6 +83,7 @@ import keyword
 import os
 import re
 import secrets
+import shlex
 import signal
 import stat
 import sys
@@ -905,9 +906,10 @@ def _bast_release() -> str | None:
     from PyPI; None for a development build, which it takes from git (`_bast_source`).
 
     It is a release when all of these hold: the installed distribution has no `direct_url.json` (it was
-    installed from an index, not from git, a local path or an editable checkout, any of which can carry a
-    release's version on other code); its version is a public release in normal form, with no dev or local
-    segment; and the `bast` module running is that version (not a checkout on `sys.path` in front of it)."""
+    installed from an index, not from git, a local path, a wheel file or an editable checkout, any of which
+    can carry a release's version on other code); its version is a public release in normal form, with no
+    dev or local segment; and the `bast` module running is that distribution's own files, at that version
+    (not a checkout on `sys.path` in front of it, which may say the same version)."""
     import bast
 
     try:
@@ -915,25 +917,31 @@ def _bast_release() -> str | None:
         if distribution.read_text("direct_url.json") is not None:
             return None
         version = distribution.version or ""  # None when the metadata has no Version
-    except (importlib.metadata.PackageNotFoundError, ValueError, OSError):
+        installed = Path(str(distribution.locate_file("bast"))).resolve()
+        running = Path(bast.__file__).resolve().parent
+    except (importlib.metadata.PackageNotFoundError, ValueError, OSError, TypeError):
         return None
-    if not _RELEASE_VERSION.fullmatch(version) or version != bast.__version__:
+    if running != installed or not _RELEASE_VERSION.fullmatch(version) or version != bast.__version__:
         return None
     return version
 
 
-def _bast_requirement(extras: str) -> str:
-    """The Bast requirement for these extras: pinned to the running release (an exact pin, as uv and pip
-    take a pre-release only when the requirement names one), or bare for a development build."""
-    release = _bast_release()
+def _bast_requirement(extras: str, release: str | None) -> str:
+    """The Bast requirement for these extras: pinned to `release` (an exact pin, as uv and pip take a
+    pre-release only when the requirement names one), or bare for a development build."""
     return f"Bast[{extras}]=={release}" if release else f"Bast[{extras}]"
 
 
-def _bast_source() -> str:
+def _bast_git_reference() -> str:
+    """Bast's git URL as a requirement's direct reference, at `_bast_commit()` or else `main`."""
+    return f"git+{_BAST_REPOSITORY}@{_bast_commit() or 'main'}"
+
+
+def _bast_source(release: str | None) -> str:
     """The `[tool.uv.sources]` table for Bast in a new project's pyproject.toml, as lines to append: empty
-    for a release (`_bast_release`), whose Bast comes from PyPI; for a development build, git, at
+    for a `release` (`_bast_release`), whose Bast comes from PyPI; for a development build, git, at
     `_bast_commit()` when it was installed from a commit of the Bast repository, else following `main`."""
-    if _bast_release():
+    if release:
         return ""
     if commit := _bast_commit():
         source = f'{{ git = "{_BAST_REPOSITORY}", rev = "{commit}" }}'
@@ -1016,6 +1024,13 @@ def _replace_once(path: Path, old: str, new: str) -> None:
     path.write_text(text.replace(old, new), encoding="utf-8")
 
 
+def _pip_line(extras: str, release: str | None) -> str:
+    """The quoted requirement `pip install` needs for these extras: the release from PyPI, or for a
+    development build Bast from git (a bare `Bast[...]` would get the old 1.x from PyPI)."""
+    requirement = _bast_requirement(extras, release)
+    return shlex.quote(requirement if release else f"{requirement} @ {_bast_git_reference()}")
+
+
 def _distribution_name(name: str) -> str:
     """NAME as a normalised (PEP 503) project name, which `uv` requires of `[project] name`."""
     return re.sub(r"[-_.]+", "-", name).strip("-").lower()
@@ -1041,13 +1056,16 @@ def new(name: str, pages: bool, sign_in: bool) -> None:
     if root.exists() and (not root.is_dir() or any(root.iterdir())):
         raise click.ClickException(f"{name} already exists and is not an empty directory.")
     root.mkdir(parents=True, exist_ok=True)
+    release = _bast_release()
     for source, target in _PROJECT_FILES:
         destination = root / target
         destination.parent.mkdir(parents=True, exist_ok=True)
         text = _template("project", *source.split("/"))
         if target == "pyproject.toml":
             text = Template(text).substitute(
-                name=_distribution_name(name), bast_requirement=_bast_requirement("sqlite"), bast_source=_bast_source()
+                name=_distribution_name(name),
+                bast_requirement=_bast_requirement("sqlite", release),
+                bast_source=_bast_source(release),
             )
         destination.write_text(text, encoding="utf-8")
     env = root / ".env"
@@ -1058,13 +1076,13 @@ def new(name: str, pages: bool, sign_in: bool) -> None:
         _with_pages(root, sign_in=sign_in)
     click.echo(f"Created {name}/ with a new APP_KEY in {name}/.env")
     if sign_in:
-        click.echo(f"It needs: pip install '{_bast_requirement('views,auth,sqlite')}'")
+        click.echo(f"It needs: pip install {_pip_line('views,auth,sqlite', release)}")
         click.echo(
             f"Next: cd {name} && panther migration:create -m init && panther migration:run && panther run   "
             "(register a user with POST /api/auth/register, then sign in at /sign-in)"
         )
     elif pages:
-        click.echo(f"It needs: pip install '{_bast_requirement('views')}'")
+        click.echo(f"It needs: pip install {_pip_line('views', release)}")
         click.echo(f"Next: cd {name} && panther run   (the home page is views/home.py)")
     else:
         click.echo(f"Next: cd {name} && panther run   (features are chosen in config/app.py)")
@@ -1131,7 +1149,7 @@ def _extras_advice(features: tuple[str, ...], database: "Database") -> None:
     """Say which Bast extras pyproject.toml lacks for the features, as the `uv add` line that adds them. The
     line keeps the requirement's own version or reference; when it has none and there is no
     `[tool.uv.sources]` entry (PyPI would give the old 1.x), it pins the running release
-    (`_bast_release`), or for a development build gives the git source."""
+    (`_bast_release`), or for a development build gives the git reference. It is quoted for a shell."""
     from bast.docker import bast_extras, bast_specifier, has_bast_source, missing_extras, required_extras
 
     path = Path("pyproject.toml")
@@ -1155,16 +1173,18 @@ def _extras_advice(features: tuple[str, ...], database: "Database") -> None:
         return
     extras = ",".join(sorted(missing | (asked or set())))
     requirement = f"Bast[{extras}]" if extras else "Bast"
-    suffix = ""
+    arguments: list[str] = []
     if specifier is not None:
         requirement += f" {specifier}" if specifier.startswith("@") else specifier
     elif not sourced:
         if release := _bast_release():
             requirement += f"=={release}"
-        else:
+        else:  # uv turns a git reference with --rev/--branch into the [tool.uv.sources] entry `panther new` writes
             commit = _bast_commit()
-            suffix = f" --git {_BAST_REPOSITORY} " + (f"--rev {commit}" if commit else "--branch main")
-    line = f"uv add '{requirement}'{suffix}"
+            requirement += f" @ git+{_BAST_REPOSITORY}"
+            arguments = ["--rev", commit] if commit else ["--branch", "main"]
+    # Quoted for a shell: the extras and the specifier are the project's own text.
+    line = shlex.join(["uv", "add", requirement, *arguments])
     reasons = [
         *(["its Bast lacks extras these features need"] if missing else []),
         *(

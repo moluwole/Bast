@@ -62,6 +62,10 @@ DATABASE_IMPORTERS = (
     "bast.modules.database",
     "bast.notifications.sending",
     "bast.organizations.actions",
+    "bast.search.database",  # runs the scoped query: the dialect picks the full-text match
+    "bast.search.indexing",  # writes entries in the flush, on the app's own database session
+    "bast.search.sql",  # builds the full-text SQL for the app's database dialect
+    "bast.search.tables",  # the search table lives on the app's database, typed for its dialect
     "bast.testing.database",
     "bast.testing.pytest",
 )

@@ -118,6 +118,39 @@ def test_the_changelog_has_an_entry_for_this_version() -> None:
     assert "keepachangelog.com" in changelog
 
 
+def _changelog_sections() -> dict[str, str]:
+    """Each `## [NAME]` section of CHANGELOG.md, keyed by NAME (`Unreleased`, `2.0.0a1`, ...), without its heading."""
+    changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    unbracketed = re.findall(r"^## (?!\[).*$", changelog, re.MULTILINE)
+    assert unbracketed == [], f"a version heading is written `## [NAME]`: {unbracketed}"
+    parts = re.split(r"^## \[([^\]]+)\].*$", changelog, flags=re.MULTILINE)
+    return dict(zip(parts[1::2], parts[2::2], strict=True))
+
+
+def test_each_changelog_section_has_each_kind_of_change_once() -> None:
+    """A section lists its changes under one `### Added`, one `### Changed`, ...: never a second set stacked below."""
+    for name, body in _changelog_sections().items():
+        kinds = re.findall(r"^### (.+)$", body, re.MULTILINE)
+        assert len(kinds) == len(set(kinds)), f"[{name}] repeats a heading: {kinds}"
+
+
+def test_every_changelog_section_has_a_link() -> None:
+    """Keep a Changelog's headings are links: each `## [NAME]` has a `[NAME]: https://...` line at the bottom."""
+    changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    links = dict(re.findall(r"^\[([^\]]+)\]: (https://\S+)$", changelog, re.MULTILINE))
+    assert set(_changelog_sections()) <= set(links)
+    assert links["Unreleased"].endswith(f"/compare/v{bast.__version__}...HEAD")
+
+
+def test_the_2_0_0a1_entry_records_search_and_ai() -> None:
+    """Search and the `ai` feature landed before 2.0.0a1 was tagged, so its entry, not a later one, introduces them."""
+    entry = _changelog_sections()["2.0.0a1"]
+    added = entry.split("### Added", 1)[1].split("\n### ", 1)[0]
+    assert "**Search**" in added
+    assert "The `ai` feature" in added
+    assert "`bast.jobs.Resumable`" in added
+
+
 def test_the_releases_page_names_this_version() -> None:
     page = (ROOT / "docs/project/releases.md").read_text(encoding="utf-8")
     assert f"`{bast.__version__}`" in page

@@ -85,7 +85,7 @@ async def resolve_caller(
         return Caller()  # no caller step installed: an anonymous caller in no organization
     if is_public(spec):
         caller = await run_caller_steps(spec, without_organization(headers, settings), steps)
-        return Caller(caller.actor, None, credential=caller.credential)
+        return Caller(caller.actor, None, credential=caller.credential, credential_id=caller.credential_id)
     return await run_caller_steps(spec, headers, steps)
 
 
@@ -218,7 +218,7 @@ async def run_served(
     if not entries:
         return await run_action(
             spec, raw, actor=caller.actor, organization_id=caller.organization_id, via=via, render=render,
-            credential=caller.credential,
+            credential=caller.credential, credential_id=caller.credential_id,
         )
     call = ActionCall(
         action=spec.name,
@@ -233,7 +233,7 @@ async def run_served(
     def action() -> Any:
         return run_action(
             spec, raw, actor=caller.actor, organization_id=caller.organization_id, via=via, render=render,
-            credential=caller.credential,
+            credential=caller.credential, credential_id=caller.credential_id,
         )
 
     return await run_chain(entries, call, action, mutates=spec.mutates)

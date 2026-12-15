@@ -899,6 +899,11 @@ class _RequestContext(_LoadContext):
             raise outcome
         return _Caller(outcome.actor, outcome.organization_id)
 
+    def credential_id(self, spec: ActionSpec) -> str | None:
+        """The app's credential id (`Caller.credential_id`) of the caller `caller(spec)` resolved."""
+        outcome = self._resolved.get(is_public(spec))
+        return outcome.credential_id if isinstance(outcome, Caller) else None
+
 
 _OVER_HTTP: Final = "Subscriptions are served over WebSocket at /graphql."
 
@@ -1726,7 +1731,8 @@ class _Builder:
                         raw = _upload_input(spec, raw)
                     http = request.request
                     result = await run_served(
-                        spec, raw, Caller(caller.actor, caller.organization_id), via="graphql", headers=http.headers,
+                        spec, raw, Caller(caller.actor, caller.organization_id, credential_id=request.credential_id(spec)),
+                        via="graphql", headers=http.headers,
                         client=http.client.host if http.client else None,
                     )
                 return output.present(result, caller)

@@ -12,6 +12,19 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ## [Unreleased]
 
+### Added
+
+- **Your own credentials** (`Bast(credential_steps=[...])`, 17tnw2btzf0). An app with sign-in tokens of its
+  own (opaque session tokens in its own table, an expiry per sign-in, a sign-out that ends one session)
+  gives Bast `bast.auth.CredentialStep`s. Each answers a `bast.auth.Credential` (a user id and the
+  credential's id), None, or refuses with `Unauthenticated` or an error subclass with the app's own code
+  (`SESSION_EXPIRED`, say). Bast still checks the account and, with `organizations`, the membership and its
+  role, so a step cannot skip a policy or tenancy. REST, GraphQL, the MCP tool door and the realtime
+  WebSocket run the same steps; jobs queued by the user run as that user. Actions read the credential's id
+  as `ctx.credential_id` (`Context.credential_id`). Bast's own access tokens and API keys stay the default,
+  and run beside the app's steps only where the list has `BUILTIN_CREDENTIALS`. See
+  [your own credentials](https://bast.readthedocs.io/en/latest/features/auth/#your-own-credentials).
+
 ## [2.0.0a1] - 2026-12-15
 
 The first pre-release of Bast 2 on PyPI. Bast 2 is a rewrite: it shares the name, the `panther` command

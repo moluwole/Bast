@@ -340,6 +340,89 @@ Registering an address that exists is refused (`An account with this email alrea
 tells a caller the account exists. With the [`rate_limits`](rate-limiting.md) feature on, registration is limited per address; without it, put a limiter
 in front of the app ([reverse proxy](../deployment/reverse-proxy.md)).
 
+### Your own credentials
+
+An app that signs callers in with tokens of its own (opaque session tokens kept in its own table, with an
+expiry chosen at each sign-in and a sign-out that ends exactly one session) gives Bast its own **credential
+steps**: `Bast(credential_steps=[...])`. A step decides which user a request's credential stands for; Bast
+does the rest, as it does for its own access tokens. It checks that the account exists and is active. With
+`organizations` it checks that the user is a member of the organization the request names, and gives them
+that membership's role. Without it, it gives them their app-wide roles. Then the action runs through the same
+pipeline: policies, tenancy, audit and events.
+
+```python title="app.py"
+import hashlib
+from collections.abc import Mapping
+from datetime import UTC, datetime
+
+from bast import Action, Bast, Context
+from bast.auth import Credential
+from bast.errors import Unauthenticated
+
+from myapp.models import Session  # your own table: token_hash, uid, user_id, expires_at (a global model)
+
+
+class SessionExpired(Unauthenticated):
+    code = "SESSION_EXPIRED"  # its own code, on every door
+    default_message = "Your session has expired"
+
+
+class Sessions:  # a bast.auth.CredentialStep
+    async def authenticate(self, headers: Mapping[str, str]) -> Credential | None:
+        scheme, _, token = headers.get("authorization", "").partition(" ")
+        if scheme.lower() != "bearer" or not token.startswith("sess_"):
+            return None  # not one of ours: the next step is asked
+        digest = hashlib.sha256(token.encode()).hexdigest()
+        session = await Session.where(token_hash=digest).first()
+        if session is None:
+            raise Unauthenticated("Invalid session")
+        if session.expires_at <= datetime.now(UTC):
+            raise SessionExpired()
+        return Credential(user_id=session.user_id, id=session.uid)
+
+
+class EndSession(Action):
+    """Sign out of this session only."""
+
+    policy = "authenticated"
+
+    async def handle(self, ctx: Context) -> dict[str, bool]:
+        session = await Session.where(uid=ctx.credential_id).first()
+        if session is not None:
+            await session.delete()
+        return {"ok": True}
+
+
+app = Bast(modules=["myapp"], credential_steps=[Sessions()])
+```
+
+- **A step answers a `Credential` or None.** `Credential(user_id=..., id=...)` names a `User` row and,
+  optionally, the credential itself. None means "not mine": the next step is asked. A step raises
+  `Unauthenticated` for a credential it recognises and refuses, or a subclass with a code of the app's
+  (`SESSION_EXPIRED` above), which every door answers with that code and a 401.
+- **A step never gives roles or an organization.** They come from Bast's own tables, checked on every
+  request. So a step cannot let a caller past a policy or into an organization they are not a member of.
+- **`ctx.credential_id`** is the `Credential.id` the call came with, so a sign-out can end exactly that
+  session. It is None for Bast's own tokens, API keys, jobs and `bast.context()` blocks. It is not
+  recorded in the audit log. Give an id that names the credential, never its secret.
+- **Every door runs the steps**: REST, GraphQL, the [MCP](mcp.md) tool door (after its
+  [personal MCP tokens](mcp-tokens.md)), the [realtime](realtime.md) WebSocket (at `auth`, on each call
+  and at each re-check, so an expired session closes the connection within `REALTIME_RECHECK_INTERVAL`)
+  and the test client. The [page door](sign-in.md) keeps its own cookie sign-in.
+- **Steps run in order, in the doors' one read-only caller lookup.** A step may query the database (keep
+  the token table a global model, `Meta.global_model = True`) but never write to it, so expiry does not
+  slide on use. Bast's own lookup of the account and membership follows in the same transaction.
+- **Bast's own access tokens and API keys are off** unless the list has `BUILTIN_CREDENTIALS`:
+  `credential_steps=[Sessions(), BUILTIN_CREDENTIALS]` asks your step first, then Bast's. Put it last: it
+  answers any `Authorization` or `X-API-Key` header and refuses a bearer token that is not its own. With
+  it left out, a request whose `Authorization` or `X-API-Key` header no step recognised is
+  `401 unauthenticated` (`Invalid credentials`), never anonymous. Bast's own auth actions (`login`,
+  `refresh`, ...) are still served; their access tokens are then refused at every door.
+- **Jobs** queued by such a user run as that user, looked up again when the job starts, as for any user.
+- **Tests:** `client.as_user(user)` sends a Bast access token, which your steps refuse unless the list has
+  `BUILTIN_CREDENTIALS`. Send your own: `client.with_headers({"Authorization": f"Bearer {token}"})`.
+- `bast.auth.resolve_request(headers, settings)` always resolves with Bast's own step, never an app's.
+
 ## Security considerations
 
 - **Keep `APP_KEY` secret and at least 32 bytes.** It signs access tokens and queued jobs, signs
@@ -379,7 +462,8 @@ in front of the app ([reverse proxy](../deployment/reverse-proxy.md)).
   [Refuse cross-site requests (CSRF)](../how-to/csrf.md). Bast does not do OAuth or single sign-on.
 - **Registering reveals whether an address exists** (the duplicate-address refusal above).
 - **Access tokens cannot be revoked one by one**; they die when they expire or when the user's
-  session generation moves on.
+  session generation moves on. For sessions that can be, sign callers in with
+  [your own credentials](#your-own-credentials).
 
 ## Limitations
 
@@ -404,6 +488,8 @@ in front of the app ([reverse proxy](../deployment/reverse-proxy.md)).
 | `'auth' needs: pip install 'Bast[auth]'` | start-up | install the extra |
 | `401 unauthenticated`: `Invalid email or password` | login | wrong address or password (or an inactive account) |
 | `401 unauthenticated`: `Invalid or expired refresh token` | refresh | the token was used, logged out, expired, or from before a sign-out; sign in again |
+| `credential_steps needs the 'auth' feature: ...`, `... needs at least one step ...`, `... needs an async def authenticate(self, headers) method`, `BUILTIN_CREDENTIALS may appear only once ...` | start-up | fix `Bast(credential_steps=...)` ([your own credentials](#your-own-credentials)) |
+| `401 unauthenticated`: `Invalid credentials` | any door | with `credential_steps`, no step recognised the `Authorization` or `X-API-Key` header (Bast's own tokens are off unless `BUILTIN_CREDENTIALS` is listed) |
 | `422 validation_error` with `String should have at least 12 characters` under `password` | register, reset | the password is too short |
 | `An account with this email already exists` | register | the address is registered |
 | `Only an owner can grant the owner role` | assign role, invite, API key | an admin tried to grant `owner` |

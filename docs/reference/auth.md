@@ -8,6 +8,8 @@ Import these from `bast.auth` (the `auth` feature).
 
 ::: bast.auth.request.AuthStep
 
+::: bast.auth.credentials.BUILTIN_CREDENTIALS
+
 ::: bast.auth.verification.ChangeEmail
 
 ::: bast.auth.verification.ConfirmEmail
@@ -17,6 +19,10 @@ Import these from `bast.auth` (the `auth` feature).
 ::: bast.auth.policies.is_verified
 
 ::: bast.auth.actions.CreateApiKey
+
+::: bast.auth.credentials.Credential
+
+::: bast.auth.credentials.CredentialStep
 
 ::: bast.auth.actions.ListApiKeys
 

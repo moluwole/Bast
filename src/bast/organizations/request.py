@@ -148,14 +148,14 @@ class OrganizationRulesStep:
         if org_id is None:
             if user_id is not None:
                 await _check_account(user_id, generation)
-            return Caller(actor, None, credential=caller.credential)
+            return Caller(actor, None, credential=caller.credential, credential_id=caller.credential_id)
         role = None if user_id is None else await _account_and_membership(user_id, org_id, generation)
         if claimed is not None and claimed != org_id:
             raise CallerDenied("This caller belongs to another organization", actor)
         if role is None:
             raise CallerDenied("You are not a member of this organization", actor)
         member = Actor(type="user", id=actor.id, roles=frozenset({role}))
-        return Caller(member, org_id, credential=caller.credential)
+        return Caller(member, org_id, credential=caller.credential, credential_id=caller.credential_id)
 
 
 async def _check_account(user_id: int, generation: int | None) -> None:

@@ -9,7 +9,10 @@ Organizations, memberships and invitations are the `organizations` feature's (`b
 
 `AuthStep` is the caller step resolving a request's credentials; `resolve_request(headers,
 settings)` runs it (and the organization step, with `organizations`) to give the `Actor` and the
-organization id an action runs with.
+organization id an action runs with. An app with credentials of its own (its own session tokens) gives
+`Bast(credential_steps=[...])` its `CredentialStep`s, each answering a `Credential` (see
+`bast.auth.credentials`); `BUILTIN_CREDENTIALS` in that list keeps Bast's own step. `resolve_request`
+always runs Bast's own step, never an app's.
 
 Extending the user: the built-in `User` cannot be subclassed or redeclared. Keep extra,
 app-specific user data on your own model that belongs to `User` (the profile pattern)::
@@ -43,6 +46,7 @@ from bast.auth.actions import (
 from bast.auth.models import ApiKey, EmailVerification, PasswordReset, RefreshToken, User, UserRole
 from bast.auth.policies import MANAGER_ROLES, is_verified  # importing it registers the built-in policies
 from bast.auth.passwords import hash_password, verify_password
+from bast.auth.credentials import BUILTIN_CREDENTIALS, Credential, CredentialStep
 from bast.auth.request import AuthStep, Headers, resolve_request
 from bast.auth.verification import (  # importing it registers the verification actions
     ChangeEmail,
@@ -60,6 +64,7 @@ from bast.auth.tokens import (
 )
 
 __all__ = [
+    "BUILTIN_CREDENTIALS",
     "MANAGER_ROLES",
     "ApiKey",
     "AssignRole",
@@ -68,6 +73,8 @@ __all__ = [
     "ChangePassword",
     "ConfirmEmail",
     "CreateApiKey",
+    "Credential",
+    "CredentialStep",
     "EmailVerification",
     "Headers",
     "ListApiKeys",

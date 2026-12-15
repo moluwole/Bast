@@ -909,7 +909,8 @@ class DatabaseUsage:
                 return
 
     async def close(self) -> None:
-        """At shutdown, within `SHUTDOWN_DRAIN_TIMEOUT` seconds in all: stop the retry (letting the write it is
+        """At shutdown, within `SHUTDOWN_DRAIN_TIMEOUT` seconds plus `SHUTDOWN_CANCEL_GRACE` for the writes it
+        cancels (6 s by default, Vera r5 L1): stop the retry (letting the write it is
         in finish, within `SHUTDOWN_RETRY_GRACE`), and write the queue alongside the writes still running, never
         waiting for all of them, so a write that hangs costs only its own record (Cody M1, Vera M1); once the
         rest is written, a record whose first write still runs is written again alongside it, as that write

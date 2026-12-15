@@ -169,6 +169,8 @@ If any is missing, fix it before you push a tag.
 
 6. **Write the GitHub release** for the tag, from the changelog section, marked as a pre-release for an
    `a`, `b` or `rc` version.
+7. **Record it in the docs.** In a pull request, update the **Released** row in [Releases](releases.md)
+   with the date and the PyPI and GitHub release links.
 
 ## Pre-releases and the 1.x series
 

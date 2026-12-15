@@ -203,6 +203,26 @@ def load_cache_config(config_package: str = "config") -> dict[str, dict[str, Any
     return cast("dict[str, dict[str, Any]]", stores)
 
 
+def load_ai_config(config_package: str = "config") -> dict[str, Any] | None:
+    """The `providers`, `models` and the file-level `timeout`, `deadline` and `retries` of `<config_package>.ai`
+    (`config/ai.py`), found like `config/app.py`; `None` when there is no such file. What each means is checked
+    when the config is built (`bast.ai.config.build_config`)."""
+    ai_config = load_config_module("ai", config_package)
+    if ai_config is None:
+        return None
+    where = f"{config_package.replace('.', '/')}/ai.py"
+    raw: dict[str, Any] = {}
+    for name in ("providers", "models"):
+        value: object = getattr(ai_config, name, None)
+        if not isinstance(value, dict):
+            raise ConfigurationError(f"{where}: define {name}, a dict of name to its options")
+        raw[name] = value
+    for name in ("timeout", "deadline", "retries"):
+        if hasattr(ai_config, name):
+            raw[name] = getattr(ai_config, name)
+    return raw
+
+
 def load_search_config(config_package: str = "config") -> "SearchConfig | None":
     """The `backend` and `language` of `<config_package>.search` (`config/search.py`), found like `config/app.py`;
     `None` when there is no such file. Either may be left out: no backend means `SEARCH_BACKEND` (else `database`),

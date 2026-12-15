@@ -48,6 +48,7 @@ nav:
       - Pages and templates: features/views.md
       - Cookie sign-in: features/sign-in.md
       - Reports: features/reports.md
+      - AI: features/ai.md
       - Search: features/search.md
       - Middleware: features/middleware.md
       - MCP (AI tools): features/mcp.md
@@ -116,6 +117,7 @@ nav:
       - Database: reference/database.md
       - Jobs: reference/jobs.md
       - Mail: reference/mail.md
+      - AI: reference/ai.md
       - Notifications: reference/notifications.md
       - Storage: reference/storage.md
       - Reports: reference/reports.md

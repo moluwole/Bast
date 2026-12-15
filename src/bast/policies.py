@@ -42,6 +42,24 @@ def register_builtin(name: str, fn: PolicyFn) -> None:
     _policies[name] = fn
 
 
+_DEFAULTS: dict[str, PolicyFn] = {}
+"""Framework-internal policies an app may replace with its own (`register_default`)."""
+
+
+def register_default(name: str, fn: PolicyFn) -> None:
+    """Framework-internal: register `fn` as the default of policy `name`, which an app replaces by registering its
+    own (`@bast.policy(name)`). Like a built-in it survives test snapshots: a built-in action whose policy the
+    app is meant to write (`ai_limits.set`) gets a default that denies, so the app starts without one and the
+    action is refused until the app says who may run it."""
+    existing = _DEFAULTS.get(name)
+    if existing is not None and existing is not fn:
+        raise ConfigurationError(f"Default policy {name!r} is already registered")
+    if name in _BUILTINS:
+        raise ConfigurationError(f"Policy {name!r} is already registered")
+    _DEFAULTS[name] = fn
+    _policies.setdefault(name, fn)  # an app's own policy, registered first, stays
+
+
 @contextmanager
 def _registry_snapshot() -> Generator[None]:
     """Restore the policy and scope registries on exit (test isolation); built-ins always survive."""
@@ -53,15 +71,17 @@ def _registry_snapshot() -> Generator[None]:
         _policies.clear()
         _policies.update(saved_policies)
         _policies.update(_BUILTINS)
+        for name, fn in _DEFAULTS.items():
+            _policies.setdefault(name, fn)
         _scopes.clear()
         _scopes.update(saved_scopes)
 
 
 def policy[F: PolicyFn](name: str) -> Callable[[F], F]:
-    """Register `fn(actor, record) -> bool` (sync or async) under `name`."""
+    """Register `fn(actor, record) -> bool` (sync or async) under `name`; it replaces a framework default."""
 
     def decorator(fn: F) -> F:
-        if name in _policies:
+        if name in _policies and _policies[name] is not _DEFAULTS.get(name):
             raise ConfigurationError(f"Policy {name!r} is already registered")
         _policies[name] = fn
         return fn

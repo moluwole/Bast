@@ -12,6 +12,7 @@ Anything else is internal and may change without notice.
 - [Database](database.md): `bast.database`
 - [Jobs](jobs.md): `bast.jobs`
 - [Mail](mail.md): `bast.mail`
+- [AI](ai.md): `bast.ai`
 - [Storage](storage.md): `bast.storage`
 - [Notifications](notifications.md): `bast.notifications`
 - [Reports](reports.md): `bast.reports`

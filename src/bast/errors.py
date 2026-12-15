@@ -191,6 +191,49 @@ class RateLimited(BastError):
         self.details: dict[str, int] = {"retry_after": self.retry_after}
 
 
+class AiLimitReached(BastError):
+    """The organization has reached its monthly AI usage limit (429, `ai_limit_reached`, no `Retry-After`):
+    nothing was sent to a model; the rest of the app keeps working."""
+
+    code = "ai_limit_reached"
+    status = 429
+    default_message = "This organization has reached its AI usage limit for the month"
+
+
+class AiUnavailable(Busy):
+    """The AI model could not answer within its retries and deadline (503, `ai_unavailable`): answered as it is,
+    like `Busy`, with `Retry-After` when the provider said how long to wait. Its own class, so the doors do not
+    log it as a database lock wait; `bast.ai` logs the outage itself."""
+
+    code = "ai_unavailable"
+    default_message = "The AI model is unavailable; try again in a moment"
+
+    def __init__(self, message: str = "", *, retry_after: int | None = None) -> None:
+        super().__init__(message)
+        self.retry_after: int | None = (  # pyright: ignore[reportIncompatibleVariableOverride]
+            None if retry_after is None else max(1, retry_after)
+        )
+        """Whole seconds the provider asked for, never below 1; None when it did not say (no `Retry-After`)."""
+
+
+class AiRefused(BastError):
+    """The model declined to answer (422, `ai_refused`). The message never carries the provider's reason."""
+
+    code = "ai_refused"
+    status = 422
+    default_message = "The AI model declined to answer"
+
+
+class AiInvalidAnswer(BastError):
+    """A typed answer (`ai.extract`) that did not validate, even after one corrective retry (502,
+    `ai_invalid_answer`). A server error: every door answers it as its internal error and never shows the
+    message (REST answers each status of 500 or more that is not `Busy` so)."""
+
+    code = "ai_invalid_answer"
+    status = 502
+    default_message = "The AI model's answer did not match the expected type"
+
+
 class MissingContextError(BastError):
     """Database code ran outside a Bast context; wrap it in `async with bast.context(...)` (500)."""
 

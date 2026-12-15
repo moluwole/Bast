@@ -584,24 +584,29 @@ class HeldSaves:
         monkeypatch.setattr(usage_store, "RECORD_TIMEOUT", 0)  # no caller waits: every write outlasts its caller
 
 
-async def test_late_writes_are_capped_and_the_rest_wait_in_the_queue(
+async def test_writes_are_capped_and_the_rest_wait_their_turn(
     store: DatabaseUsage, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Vera H1 and H2, Cody M1: with the database slow, at most `WRITES_MAX` writes run at once, those of
     callers still waiting and those past them alike, however many callers arrive together; the other records
-    start no write of their own, wait in the queue, are counted, and all land once it is fast again."""
+    wait their turn (or, past their callers' wait, the queue), are counted, and all land once it is fast
+    again. (Past the wait, the queue: the hung-write tests.)"""
     import bast.ai.usage_store as usage_store
 
     monkeypatch.setattr(usage_store, "WRITES_MAX", 2)
     held = HeldSaves(monkeypatch)
-    monkeypatch.setattr(usage_store, "RECORD_TIMEOUT", 0.05)  # every caller waits, all at the same time
+    monkeypatch.setattr(usage_store, "RECORD_TIMEOUT", None)  # every caller waits, all at once, with no clock
     org = await new_organization("Acme")
-    await asyncio.gather(*(store.record(_row(org)) for _ in range(10)))
-    assert len(store._late) == 2  # pyright: ignore[reportPrivateUsage]
-    assert len(store._pending) == 10  # pyright: ignore[reportPrivateUsage]
-    assert held.peak_first_writes == 2
+    records = [asyncio.ensure_future(store.record(_row(org))) for _ in range(10)]
+    async def eight_waiting() -> None:
+        while store._waiting_turn < 8:  # pyright: ignore[reportPrivateUsage]
+            await store.changed()
+
+    await asyncio.wait_for(eight_waiting(), timeout=5)
+    assert len(store._first_writes) == 2  # pyright: ignore[reportPrivateUsage]
     assert await store.total(org, usage_store.current_month()) == Decimal("0.000240")  # all ten counted
     held.release.set()
+    await asyncio.wait_for(asyncio.gather(*records), timeout=10)
     await asyncio.wait_for(store.drained(), timeout=10)
     assert held.peak_first_writes == 2
     assert len(await usage_rows()) == 10
@@ -630,12 +635,13 @@ async def test_shutdown_lets_running_writes_finish_then_writes_the_queue_and_los
 
     monkeypatch.setattr(DatabaseUsage, "_write", write)
     closing = asyncio.ensure_future(store.close())
-    await asyncio.sleep(0)  # the drain has begun: it waits on the running writes
+    await asyncio.sleep(0)  # the drain has begun (its first step is synchronous): it waits on the running writes
+    assert store._draining  # pyright: ignore[reportPrivateUsage]
     assert not closing.done()
     held.release.set()
     await asyncio.wait_for(closing, timeout=SHUTDOWN_DRAIN_TIMEOUT + 1)
-    assert drained == untried  # it wrote the queued records, and none whose write was still running
-    assert len(await usage_rows()) == 6
+    assert untried <= drained  # it wrote the queued records (and, alongside, those whose write still ran)
+    assert len(await usage_rows()) == 6  # each once
     assert not any("are lost" in message for message in _warnings(caplog))
 
 
@@ -770,3 +776,196 @@ async def test_the_retry_ends_cleanly_when_its_queue_empties_while_it_sleeps(
     assert store._pending == deque()  # pyright: ignore[reportPrivateUsage]
     await asyncio.wait_for(retrier, timeout=5)  # ends without an error
     assert len(await usage_rows()) == 1
+
+
+# --- round 3: one hung write holds up only itself; the drain waits for records at the cap (17tnw2btr75) ----
+
+
+class OneHungSave:
+    """`AiUsage.save` hangs, until `release`, for the record whose action is "hung" (its first save only, if
+    `once`); the others save at once."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, *, once: bool = False) -> None:
+        from bast.ai.models import AiUsage
+
+        self.release = asyncio.Event()
+        real = AiUsage.save
+        hung = self
+        hangs = [0]
+
+        async def save(record: Any) -> None:
+            if record.action == "hung" and not (once and hangs[0]):
+                hangs[0] += 1
+                await hung.release.wait()
+            await real(record)
+
+        monkeypatch.setattr(AiUsage, "save", save)
+
+
+async def _rows_until(count: int, store: DatabaseUsage) -> None:
+    """Wait, on the store's own events, until `count` usage rows are in the table."""
+    while len(await usage_rows(settle=False)) < count:
+        await store.changed()
+
+
+async def test_one_hung_write_does_not_hold_up_the_retry_of_the_queue(
+    store: DatabaseUsage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cody M1, Vera M1: the retry finds every queued record's first write running (one of them hung) and
+    waits; records queued after it, behind the cap, are still written while the hung write runs on."""
+    import bast.ai.usage_store as usage_store
+
+    monkeypatch.setattr(usage_store, "WRITES_MAX", 1)
+    monkeypatch.setattr(usage_store, "RECORD_TIMEOUT", 0)
+    monkeypatch.setattr(usage_store, "RETRY_FIRST_WAIT", 0)
+    hung = OneHungSave(monkeypatch)
+    try:
+        await store.record(_row(action="hung"))  # takes the one slot, and keeps it
+        for _ in range(10):
+            await asyncio.sleep(0)  # the retry wakes and finds only the hung record, its write running
+        for _ in range(3):
+            await store.record(_row())  # at the cap: queued, with no write of their own
+        await asyncio.wait_for(_rows_until(3, store), timeout=10)
+        assert len(store._first_writes) == 1  # pyright: ignore[reportPrivateUsage]  # still hung
+    finally:
+        hung.release.set()
+    await asyncio.wait_for(store.drained(), timeout=10)
+    assert len(await usage_rows()) == 4
+
+
+async def test_shutdown_writes_the_queue_alongside_a_hung_write_and_loses_nothing(
+    store: DatabaseUsage, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Vera M1 (round 2): one first write hangs through the whole drain; the queued records are written anyway
+    (and then the hung one, alongside its write): nothing is lost."""
+    import bast.ai.usage_store as usage_store
+
+    monkeypatch.setattr(usage_store, "WRITES_MAX", 1)
+    monkeypatch.setattr(usage_store, "RECORD_TIMEOUT", 0)
+    monkeypatch.setattr(usage_store, "RETRY_FIRST_WAIT", 60.0)  # the retry never runs: shutdown writes them
+    OneHungSave(monkeypatch, once=True)  # never released
+    await store.record(_row(action="hung"))
+    for _ in range(5):
+        await store.record(_row())
+    await asyncio.wait_for(store.close(), timeout=SHUTDOWN_DRAIN_TIMEOUT + 2)
+    assert len(await usage_rows(settle=False)) == 6
+    assert not any("are lost" in message for message in _warnings(caplog))
+
+
+async def test_shutdown_writes_the_records_still_waiting_their_turn(
+    store: DatabaseUsage, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Cody L1 (round 2): at `WRITES_MAX` 4, two of six records wait their turn when shutdown begins; they are
+    written, and nothing is logged lost."""
+    import bast.ai.usage_store as usage_store
+
+    held = HeldSaves(monkeypatch)
+    monkeypatch.setattr(usage_store, "RECORD_TIMEOUT", None)  # the callers wait as long as it takes
+    records = [asyncio.ensure_future(store.record(_row())) for _ in range(6)]
+    async def two_waiting() -> None:
+        while store._waiting_turn < 2:  # pyright: ignore[reportPrivateUsage]
+            await store.changed()
+
+    await asyncio.wait_for(two_waiting(), timeout=5)
+    assert len(store._first_writes) == 4  # pyright: ignore[reportPrivateUsage]
+    closing = asyncio.ensure_future(store.close())
+
+    async def queued_for_the_drain() -> None:
+        while store._waiting_turn:  # pyright: ignore[reportPrivateUsage]
+            await store.changed()
+
+    await asyncio.wait_for(queued_for_the_drain(), timeout=5)  # they queue themselves, writes still held
+    held.release.set()
+    await asyncio.wait_for(closing, timeout=SHUTDOWN_DRAIN_TIMEOUT + 1)
+    await asyncio.wait_for(asyncio.gather(*records), timeout=5)
+    assert len(await usage_rows(settle=False)) == 6
+    assert not any("are lost" in message for message in _warnings(caplog))
+
+
+async def test_a_dropped_record_whose_write_is_cancelled_stops_counting(
+    store: DatabaseUsage, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Cody L2 (round 2): a record dropped from the full queue while its write ran, then that write cancelled
+    (a loop's end, say): it is lost, counted as dropped, and no longer in the checks."""
+    import bast.ai.usage_store as usage_store
+
+    monkeypatch.setattr(usage_store, "RETRY_QUEUE_SIZE", 1)
+    monkeypatch.setattr(usage_store, "RETRY_FIRST_WAIT", 60.0)
+    held = HeldSaves(monkeypatch)
+    org = await new_organization("Acme")
+    await store.record(_row(org))
+    [write] = store._late  # pyright: ignore[reportPrivateUsage]
+    await store.record(_row(org))  # the queue is full: the first record leaves it, its write still running
+    write.cancel()
+    await asyncio.gather(write, return_exceptions=True)
+    assert await store.total(org, usage_store.current_month()) == Decimal("0.000024")  # the second only
+    assert store._dropped == 1  # pyright: ignore[reportPrivateUsage]
+    held.release.set()  # the second record's write lands
+    await settled()
+    assert [r.cost_micros for r in await usage_rows()] == [24]
+
+
+async def test_shutdown_cancels_a_retry_hung_in_its_write_after_its_grace_so_the_rest_land(
+    store: DatabaseUsage, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Vera M1 (round 2), SQLite's one write lock: the retry hangs inside its transaction, holding the lock
+    every other write needs. Shutdown gives it `SHUTDOWN_RETRY_GRACE`, then cancels it (as 38bd2301 did), so
+    the writes behind it land, and the drain then writes the hung record too: nothing is lost."""
+    import bast.ai.usage_store as usage_store
+    from bast.ai.models import AiUsage
+
+    monkeypatch.setattr(usage_store, "RECORD_TIMEOUT", 0)
+    monkeypatch.setattr(usage_store, "RETRY_FIRST_WAIT", 0)
+    monkeypatch.setattr(usage_store, "SHUTDOWN_RETRY_GRACE", 0.05)
+    real = AiUsage.save
+    lock, in_retry, never = asyncio.Lock(), asyncio.Event(), asyncio.Event()
+    hung_saves = 0
+
+    async def save(record: Any) -> None:
+        nonlocal hung_saves
+        async with lock:  # the database's one write lock
+            if record.action == "hung":
+                hung_saves += 1
+                if hung_saves == 1:
+                    raise OSError("connection reset")  # its first write fails: the retry has it
+                if hung_saves == 2:
+                    in_retry.set()
+                    await never.wait()  # the retry hangs, holding the lock
+            await real(record)
+
+    monkeypatch.setattr(AiUsage, "save", save)
+    await store.record(_row(action="hung"))
+    await asyncio.wait_for(in_retry.wait(), timeout=5)
+    for _ in range(3):
+        await store.record(_row())  # their writes wait for the lock
+    await asyncio.wait_for(store.close(), timeout=SHUTDOWN_DRAIN_TIMEOUT + 2)
+    assert len(await usage_rows(settle=False)) == 4
+    assert not any("are lost" in message for message in _warnings(caplog))
+
+
+async def test_shutdown_writes_a_record_whose_first_write_hangs_alongside_it(
+    store: DatabaseUsage, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Vera M1 (round 2): a first write hangs and never ends; once the queue is written, the drain writes that
+    record again alongside it (as 38bd2301's drain wrote every queued record), so it is not lost, and it is
+    in the table once."""
+    import bast.ai.usage_store as usage_store
+    from bast.ai.models import AiUsage
+
+    monkeypatch.setattr(usage_store, "RECORD_TIMEOUT", 0)
+    monkeypatch.setattr(usage_store, "RETRY_FIRST_WAIT", 60.0)  # the retry never runs: shutdown writes it
+    real, never, saves = AiUsage.save, asyncio.Event(), [0]
+
+    async def save(record: Any) -> None:
+        saves[0] += 1
+        if saves[0] == 1:
+            await never.wait()  # the first write hangs, forever
+        await real(record)
+
+    monkeypatch.setattr(AiUsage, "save", save)
+    await store.record(_row())
+    [hung] = store._first_writes  # pyright: ignore[reportPrivateUsage]
+    await asyncio.wait_for(store.close(), timeout=5)
+    assert hung.cancelled()  # the redundant write, cancelled once its record was written
+    assert len(await usage_rows(settle=False)) == 1
+    assert not any("are lost" in message for message in _warnings(caplog))

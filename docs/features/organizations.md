@@ -148,9 +148,11 @@ curl -s localhost:8000/api/list-customers -H "Authorization: Bearer $TOKEN" \
   it, and a page passing another is refused with the same `404`. So is `bast.run_action(...)` given a
   different `organization_id`. A job must name the organization it is queued in: `dispatch` refuses
   another with `OrganizationNotFound` and queues nothing (and one that reaches the queue anyway is parked
-  `denied` when it runs).
-- **Custom caller steps.** A `CallerDenied` that one of your own steps (`mcp_caller_steps`) raises for such
-  an action is answered with the same `404`. For header callers under `ORGANIZATION_REFUSAL=not_found`,
+  `denied` when it runs). An action that dispatches such a job into the wrong organization is a coding
+  error in that action, but its own caller sees the `404` "Organization not found".
+- **Custom caller steps.** Any `CallerDenied` that one of your own steps (`mcp_caller_steps`) raises for
+  such an action is answered with the same `404`, whatever its reason (an IP block or a suspended account
+  too): your step's own message does not reach the caller of an argument action. For header callers under `ORGANIZATION_REFUSAL=not_found`,
   raise `bast.hooks.organization_refused(message, actor, hidden=True)` from your step to give the same
   answer.
 - **Declaring it.** The field must be a required `int` parameter of `handle` (not a record or upload

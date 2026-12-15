@@ -19,6 +19,7 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   instead of the `X-Organization` header, on every door. The caller steps check it as they check the
   header (membership, role, an API key's own organization), a header that disagrees is refused, and an
   unknown organization and a non-member get the same `404 not_found` "Organization not found".
+  GraphQL types the argument `Int`, so through GraphQL it holds ids up to 2,147,483,647 only.
 - **`ORGANIZATION_REFUSAL=not_found`** gives header callers that same `404` instead of `403` "You are not
   a member of this organization". The default, `forbidden`, keeps the header's `403`; only an
   organization argument always answers not-found.

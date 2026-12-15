@@ -502,6 +502,21 @@ the history, for your own reports and billing disputes.
 write to them: read totals through `ai.usage()`. Bast ships no migration for them: your app's
 `migration:create` writes their tables, as for every built-in table.
 
+!!! note "A `bast_ai_limits` table made before the app-wide key was 0"
+    Early builds of the `ai` feature keyed the limit of the calls made with no organization by a NULL
+    `organization_id`, and a unique key lets many NULL rows in. If your database has `bast_ai_limits` from such
+    a build, the next `migration:create` writes the change: it keeps one app-wide row (one keyed `0` already,
+    else the lowest-id NULL row, which is the limit that was in force), keys it `0`, then makes the column
+    NOT NULL. Between the new code and that revision, whichever comes first, calls made with no organization
+    find no app-wide row they can read and use `AI_USAGE_LIMIT`: the new code looks for key `0` before the
+    revision has run, the old code for a NULL key after it (and its `set_ai_limit` with no organization is
+    refused). **Only a migration run with the app stopped leaves no such window**, so stop the app, run
+    `migration:run`, then start the new code; with a rolling deploy instead, keep the two close together and
+    accept that window. Stopping also avoids lock waits: the column change locks `bast_ai_limits`, which every
+    limit check reads, and on PostgreSQL or SQL Server it waits behind any open transaction that has read it,
+    holding up every check queued after it. If you cannot stop the app, set a lock timeout for the migration's
+    session (`SET lock_timeout` on PostgreSQL, `SET LOCK_TIMEOUT` on SQL Server).
+
 ### Keeping and deleting usage rows
 
 **How long usage rows are kept is your app's job.** Each row names who called (`actor_type`, `actor_id`), for
@@ -678,7 +693,10 @@ the whole app.
 With `database` on, `set_ai_limit` is an action served on the doors the app has, so an operator can set the
 current organization's limit: a number, `0` for no limit, or `null` to go back to `AI_USAGE_LIMIT`. A limit
 may have at most six decimal places and at most 9,000,000,000,000. Run with no organization, it sets the
-limit of the calls made with no organization.
+limit of the calls made with no organization: the `bast_ai_limits` row of organization `0`, as in
+`bast_ai_totals`. Each organization has one limit row, kept by a unique key. If two first limits for one
+organization are set at the same moment, one is kept and the other call is refused with "try again"; trying again
+updates the kept row.
 
 !!! warning "`0` lifts the cap: it does not block"
     A limit of `0` means **no limit** for that organization, even when `AI_USAGE_LIMIT` is set, so setting `0`

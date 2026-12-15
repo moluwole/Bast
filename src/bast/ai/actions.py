@@ -9,7 +9,7 @@ from typing import Any, Final
 
 from bast._context import Actor, Context
 from bast.actions import Action
-from bast.ai.usage_store import MICROS, from_micros, to_micros
+from bast.ai.usage_store import MICROS, from_micros, to_micros, total_key
 from bast.errors import InvalidInput
 from bast.policies import register_default
 
@@ -68,10 +68,23 @@ class SetAiLimit(Action):
                     "AI limits need cache_read and cache_write prices on every model whose driver reports cache tokens",
                     details={"limit": "Every model whose driver reports cache tokens needs cache prices first"},
                 )
-        row = await AiLimit.where(organization_id=ctx.organization_id).first()
-        if row is None:
-            row = AiLimit(organization_id=ctx.organization_id, limit_micros=micros)
-        else:
+        key = total_key(ctx.organization_id)  # `NO_ORGANIZATION` with none: one row, kept by the unique key
+        row = await AiLimit.where(organization_id=key).first()
+        if row is not None:
             row.limit_micros = micros
-        await row.save()
+            await row.save()
+        else:
+            try:
+                await AiLimit(organization_id=key, limit_micros=micros).save()
+            except InvalidInput as refused:
+                if refused.database is None:
+                    raise  # not the database's refusal
+                # The table's only key that can refuse this row is the unique one: another first limit for this
+                # organization committed since the read. It is not retried here, since on MySQL and MariaDB this
+                # transaction's reads would still not see that row; the action fails (rolled back) and a second
+                # try updates the row.
+                raise InvalidInput(
+                    "Another limit was set for this organization at the same time: try again",
+                    details={"limit": "Set at the same time as another: try again"},
+                ) from None
         return {"limit": None if micros is None else format(from_micros(micros).normalize(), "f")}

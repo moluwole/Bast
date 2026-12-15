@@ -162,9 +162,120 @@ def drop_tables_whole(script: Any) -> None:
     Dropping the table drops its indexes on every database, and MySQL and MariaDB refuse to drop an
     index a foreign key still needs (error 1553), so an initial migration could not be rolled back there.
     `script` is the `MigrationScript` Alembic hands `process_revision_directives`; it is changed in place.
+
+    It also runs `key_app_wide_ai_limits`, Bast's other rewrite of a revision: every project's `env.py` calls this
+    function (it is written once, from the template, and never overwritten), so a step added here reaches the
+    projects that exist already.
     """
     for container in (*script.upgrade_ops_list, *script.downgrade_ops_list):
         container.ops = _without_index_drops_of_dropped_tables(container.ops)
+    key_app_wide_ai_limits(script)
+
+
+_AI_LIMITS = "bast_ai_limits"
+_AI_LIMITS_KEY = "organization_id"
+_AI_LIMITS_UNIQUE = f"uq_{_AI_LIMITS}_{_AI_LIMITS_KEY}"
+"""The key's name, before and after: a unique index while the column was nullable (`_unique_key`), a unique
+constraint now."""
+
+_MERGE_APP_WIDE_AI_LIMITS = (
+    # MySQL and MariaDB refuse a subquery on the table a DELETE deletes from (error 1093) unless it is wrapped in
+    # a derived table, which every database reads. 0 is `bast.ai.usage_store.NO_ORGANIZATION`, written as a
+    # literal: a revision imports nothing from Bast.
+    #
+    # A row keyed 0 already (written by this Bast before the revision ran) is the limit in force: the NULL rows go.
+    f"DELETE FROM {_AI_LIMITS} WHERE {_AI_LIMITS_KEY} IS NULL AND EXISTS "
+    f"(SELECT 1 FROM (SELECT id FROM {_AI_LIMITS} WHERE {_AI_LIMITS_KEY} = 0) keyed)",
+    # Otherwise the lowest-id NULL row is: the one the old code read and updated (`first()` orders by id), the
+    # others being the extra inserts of a race, never read again.
+    f"DELETE FROM {_AI_LIMITS} WHERE {_AI_LIMITS_KEY} IS NULL AND id <> "
+    f"(SELECT oldest FROM (SELECT MIN(id) AS oldest FROM {_AI_LIMITS} WHERE {_AI_LIMITS_KEY} IS NULL) app_wide)",
+    f"UPDATE {_AI_LIMITS} SET {_AI_LIMITS_KEY} = 0 WHERE {_AI_LIMITS_KEY} IS NULL",
+)
+_UNKEY_APP_WIDE_AI_LIMIT = f"UPDATE {_AI_LIMITS} SET {_AI_LIMITS_KEY} = NULL WHERE {_AI_LIMITS_KEY} = 0"
+
+
+def key_app_wide_ai_limits(script: Any) -> None:
+    """Merge the app-wide `bast_ai_limits` rows into one keyed 0, in a revision that makes the key NOT NULL.
+
+    The `ai` feature's limits table keyed its app-wide row (the calls made with no organization) by a NULL
+    `organization_id` at first, and a unique key lets any number of NULL rows in, so concurrent first limits
+    could each insert one (ticket 17tnw2btr1c). The key is now `NO_ORGANIZATION`, 0, NOT NULL, and a unique
+    constraint instead of a unique index. Autogenerate writes the column's change for a database that has the
+    old table, but not its data, and not the key's on every database (SQL Server's reflection does not report
+    it, and then refuses to alter a column the old index is on: error 5074). So in that revision's operations on
+    the table, this writes the key's change itself, around the column's:
+
+    - upgrade: the statements that keep one app-wide row and key it 0 (the row keyed 0 if one is there already,
+      else the lowest-id NULL row: the limit in force), then the old index dropped, the column made NOT NULL,
+      the unique constraint created;
+    - downgrade: the constraint dropped, the column made nullable, the old index created again (filtered on SQL
+      Server to the rows with a key, as `_unique_key` made it), then the row given its NULL key back.
+
+    Any other revision is left alone. It is not idempotent (a second run writes the data step twice), so it has
+    one caller, `drop_tables_whole`. `script` is the `MigrationScript` Alembic hands
+    `process_revision_directives`; it is changed in place.
+    """
+    for container in script.upgrade_ops_list:
+        container.ops = _around_key_change(container.ops, nullable=False)
+    for container in script.downgrade_ops_list:
+        container.ops = _around_key_change(container.ops, nullable=True)
+
+
+def _around_key_change(operations: list[Any], *, nullable: bool) -> list[Any]:
+    kept: list[Any] = []
+    for op in operations:
+        if not _changes_ai_limits_key(op, nullable=nullable):
+            kept.append(op)
+            continue
+        rest = [inner for inner in op.ops if not _is_ai_limits_unique(inner)]
+        if nullable:
+            op.ops = [
+                alembic_ops.DropConstraintOp(_AI_LIMITS_UNIQUE, _AI_LIMITS, type_="unique"),
+                *rest,
+                alembic_ops.CreateIndexOp(
+                    _AI_LIMITS_UNIQUE,
+                    _AI_LIMITS,
+                    [_AI_LIMITS_KEY],
+                    unique=True,
+                    mssql_where=text(f"[{_AI_LIMITS_KEY}] IS NOT NULL"),
+                ),
+            ]
+            kept.extend([op, alembic_ops.ExecuteSQLOp(_UNKEY_APP_WIDE_AI_LIMIT)])
+        else:
+            op.ops = [
+                alembic_ops.DropIndexOp(_AI_LIMITS_UNIQUE, _AI_LIMITS),
+                *rest,
+                alembic_ops.CreateUniqueConstraintOp(_AI_LIMITS_UNIQUE, _AI_LIMITS, [_AI_LIMITS_KEY]),
+            ]
+            kept.extend([*(alembic_ops.ExecuteSQLOp(sql) for sql in _MERGE_APP_WIDE_AI_LIMITS), op])
+    return kept
+
+
+def _is_ai_limits_unique(op: Any) -> bool:
+    """Whether `op` creates or drops the key, as autogenerate writes it on some databases (written again here)."""
+    kinds = (
+        alembic_ops.DropIndexOp,
+        alembic_ops.CreateIndexOp,
+        alembic_ops.DropConstraintOp,
+        alembic_ops.AddConstraintOp,
+    )
+    return isinstance(op, kinds) and str(getattr(op, "index_name", None) or getattr(op, "constraint_name", None)) == (
+        _AI_LIMITS_UNIQUE
+    )
+
+
+def _changes_ai_limits_key(op: Any, *, nullable: bool) -> bool:
+    return (
+        isinstance(op, alembic_ops.ModifyTableOps)
+        and op.table_name == _AI_LIMITS
+        and any(
+            isinstance(inner, alembic_ops.AlterColumnOp)
+            and inner.column_name == _AI_LIMITS_KEY
+            and inner.modify_nullable is nullable
+            for inner in op.ops
+        )
+    )
 
 
 def _without_index_drops_of_dropped_tables(operations: list[Any]) -> list[Any]:

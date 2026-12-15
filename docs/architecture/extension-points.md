@@ -21,12 +21,13 @@ Each one plugs into the [pipeline](action-pipeline.md) and gets REST and GraphQL
 ### Your own credential steps
 
 With the `auth` feature, `Bast(credential_steps=[...])` takes the app's own `bast.auth.CredentialStep`s:
-each turns a request's headers into a `Credential` (a user id and, optionally, the credential's own id, read
-by actions as `ctx.credential_id`), passes with None, or refuses with `Unauthenticated` or a `BastError`
-subclass of the app's. Bast still checks the account and, with `organizations`, the membership and its
-role, so a step cannot skip a policy or tenancy. The same steps run on every door that resolves a caller
+each turns a request's headers into a `Credential`, passes with None, or refuses with `Unauthenticated` or a
+`BastError` subclass of the app's. A `Credential` is a user id, the user's session generation when it was
+issued, and optionally the credential's own id, which actions read as `ctx.credential_id`. Bast still checks
+the account and its session generation and, with `organizations`, the membership and its role, so a step
+cannot skip a policy or tenancy. The same steps run on every door that resolves a caller
 from headers: REST, GraphQL, the MCP tool door (after personal MCP tokens) and the realtime WebSocket.
-Bast's own step (access tokens, API keys) runs only where the list has `BUILTIN_CREDENTIALS`. Checked when
+Bast's own step (access tokens, API keys) runs only when the list ends with `BUILTIN_CREDENTIALS`. Checked when
 the app is built. See [your own credentials](../features/auth.md#your-own-credentials); the test proving
 every door is `tests/auth/test_credential_steps.py`.
 
@@ -157,8 +158,8 @@ stability promise, and a minor release may change or remove them.
   transaction mid-way (a job's [chunked commits](../features/jobs.md#chunked-commits) call it).
 - **`CallerStep`.** The protocol of a caller step, such as the `auth` and `organizations` ones. For a
   credential scheme of your own, use the supported [credential steps](#your-own-credential-steps) instead.
-  Writing a raw caller step means installing it into the hooks yourself, after the features, and match the order and error rules the doors assume. The
-  [cross-site guard](../how-to/csrf.md#what-the-guard-checks) decides once, while `Bast(...)` builds the
+  A raw caller step has to be installed into the hooks yourself, after the features, and has to match the
+  order and error rules the doors assume. The [cross-site guard](../how-to/csrf.md#what-the-guard-checks) decides once, while `Bast(...)` builds the
   app, whether a bearer token or an API key exempts a request: only when caller steps are installed by
   then. `Bast(...)` installs fresh hooks, so a step of your own can only be added after it. In an app with
   no other caller steps (no `auth` feature), bearer and API-key callers from browser pages on other

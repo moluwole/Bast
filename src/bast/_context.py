@@ -83,7 +83,7 @@ class Context:
     label: str = "context"
     features: frozenset[str] = frozenset()
     """The features (modules) the running app has on."""
-    credential_id: str | None = None
+    credential_id: str | None = field(default=None, repr=False)
     """The id of the credential the call came with, as the app's own credential step gave it
     (`bast.auth.Credential.id`, `Bast(credential_steps=...)`): end exactly this session in a `logout`, say.
     None for every other call (Bast's own access tokens and API keys, jobs, `bast.context()` blocks)."""

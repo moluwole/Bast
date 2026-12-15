@@ -24,7 +24,7 @@ from bast._context import context, system
 from bast.actors import ActorRef
 from bast.auth import BUILTIN_CREDENTIALS, Credential, User
 from bast.database import engine as bast_db
-from bast.errors import ConfigurationError, Unauthenticated
+from bast.errors import ConfigurationError, InvalidInput, Unauthenticated
 from bast.hooks import get_hooks
 from bast.mcp import tokens as _mcp_tokens  # noqa: F401  # pyright: ignore[reportUnusedImport]  # registers once, outside any snapshot
 from bast.testing import TestClient
@@ -67,7 +67,7 @@ class AppSessions:
             raise Unauthenticated("Invalid session")
         if row.expires_at <= datetime.now(UTC):
             raise SessionExpired()
-        return Credential(user_id=row.user_id, id=row.uid)
+        return Credential(user_id=row.user_id, generation=row.generation, id=row.uid)
 
 
 type ShopFactory = Callable[..., AbstractAsyncContextManager[TestClient]]
@@ -79,7 +79,7 @@ def shop(tmp_path: Path, settings: Settings, fresh_process: None) -> ShopFactory
 
     @asynccontextmanager
     async def build(
-        *, steps: Sequence[Any] | None = None, features: Sequence[str] = FEATURES
+        *, steps: Sequence[Any] | None = None, features: Sequence[str] = FEATURES, **overrides: Any
     ) -> AsyncIterator[TestClient]:
         sys.modules.pop(SHOP, None)
         configured = settings.model_copy(
@@ -88,6 +88,7 @@ def shop(tmp_path: Path, settings: Settings, fresh_process: None) -> ShopFactory
                 "realtime_broker": "memory",
                 "rate_limit_store": "memory",
                 "queue_driver": "memory",
+                **overrides,
             }
         )
         app = Bast(
@@ -124,10 +125,23 @@ async def sign_in(user: User, *, expires_in: timedelta = timedelta(hours=12)) ->
     token = f"app_{secrets.token_urlsafe(24)}"
     uid = secrets.token_hex(8)
     async with context(actor=SEED, org=None):
+        current = await User.find_or_fail(user.id)
         await AppSession(
-            token_hash=_hash(token), uid=uid, user_id=user.id, expires_at=datetime.now(UTC) + expires_in
+            token_hash=_hash(token),
+            uid=uid,
+            user_id=user.id,
+            generation=current.session_generation or 0,
+            expires_at=datetime.now(UTC) + expires_in,
         ).save()
     return token, uid
+
+
+async def end(uid: str) -> None:
+    """End the app's session `uid`, as its own sign-out would."""
+    from tests.apps.sessionshop import AppSession
+
+    async with context(actor=SEED, org=None):
+        await (await AppSession.where(uid=uid).first_or_fail()).delete()
 
 
 def bearer(token: str, org: int | None = None) -> dict[str, str]:
@@ -183,6 +197,26 @@ async def test_an_inactive_account_is_refused_on_every_door(client: TestClient, 
         user = await User.find_or_fail(ada.id)
         user.is_active = False
         await user.save()
+    for headers in (bearer(token), bearer(token, acme.id)):
+        result = await client.with_headers(headers).call("who_am_i", via=via)  # type: ignore[arg-type]
+        assert result.failed_with("unauthenticated"), headers
+
+
+@pytest.mark.parametrize("via", DOORS)
+async def test_a_session_whose_user_is_gone_is_refused_on_every_door(client: TestClient, via: str) -> None:
+    """The app's session outlived its user: a step that answers for an id with no account signs nobody in."""
+    from tests.apps.sessionshop import AppSession
+
+    acme = await client.orgs.create("Acme")
+    token = f"app_{secrets.token_urlsafe(24)}"
+    async with context(actor=SEED, org=None):
+        await AppSession(
+            token_hash=_hash(token),
+            uid=secrets.token_hex(8),
+            user_id=987_654,
+            generation=0,
+            expires_at=datetime.now(UTC) + timedelta(hours=1),
+        ).save()
     for headers in (bearer(token), bearer(token, acme.id)):
         result = await client.with_headers(headers).call("who_am_i", via=via)  # type: ignore[arg-type]
         assert result.failed_with("unauthenticated"), headers
@@ -286,7 +320,8 @@ async def test_a_job_queued_by_the_steps_user_runs_as_that_member(client: TestCl
     token, _ = await sign_in(ada)
     assert (await client.with_headers(bearer(token, acme.id)).call("queue_who")).ok() == {"queued": True}
     assert await JobsFake.for_app(client.app).run_all() == 1
-    assert sessionshop.runs == [(Actor(type="user", id=str(ada.id), roles=frozenset({"owner"})), acme.id)]
+    # A job has no credential: it runs as the user, looked up again, with no credential id.
+    assert sessionshop.runs == [(Actor(type="user", id=str(ada.id), roles=frozenset({"owner"})), acme.id, None)]
     resolver = get_hooks().actors
     assert resolver is not None
     actor = await resolver.resolve(ActorRef(type="user", id=str(ada.id), organization_id=acme.id))
@@ -296,17 +331,21 @@ async def test_a_job_queued_by_the_steps_user_runs_as_that_member(client: TestCl
 # --- without organizations: the user's app-wide roles ----------------------------------------------------
 
 
-async def test_without_organizations_the_user_gets_their_app_wide_roles(shop: ShopFactory) -> None:
-    async with shop(features=("database", "auth", "audit")) as client:
+@pytest.mark.parametrize("via", DOORS)
+async def test_without_organizations_the_user_gets_their_app_wide_roles(shop: ShopFactory, via: str) -> None:
+    async with shop(features=("database", "auth", "audit", "mcp", "realtime")) as client:
         ada = await client.users.create(roles=["owner"])
         token, uid = await sign_in(ada)
-        answer = (await client.with_headers(bearer(token)).call("who_am_i")).ok()
+        view = client.with_headers(bearer(token))
+        answer = (await view.call("who_am_i", via=via)).ok()  # type: ignore[arg-type]
         assert answer == {"type": "user", "id": str(ada.id), "roles": ["owner"], "organization_id": None, "credential_id": uid}
+        refused = await client.with_headers(bearer(token, 1)).call("who_am_i", via=via)  # type: ignore[arg-type]
+        assert refused.failed_with("validation_error")  # no organizations: the header is refused, as for Bast's tokens
         async with context(actor=SEED, org=None):
             user = await User.find_or_fail(ada.id)
             user.is_active = False
             await user.save()
-        assert (await client.with_headers(bearer(token)).call("who_am_i")).failed_with("unauthenticated")
+        assert (await view.call("who_am_i", via=via)).failed_with("unauthenticated")  # type: ignore[arg-type]
 
 
 # --- what the app gives is checked when the app is built ---------------------------------------------
@@ -329,6 +368,7 @@ def _build(settings: Settings, tmp_path: Path, **options: Any) -> Bast:
         ({"credential_steps": []}, "at least one"),
         ({"credential_steps": [object()]}, "authenticate"),
         ({"credential_steps": [BUILTIN_CREDENTIALS, BUILTIN_CREDENTIALS]}, "once"),
+        ({"credential_steps": [BUILTIN_CREDENTIALS, AppSessions()]}, "last"),
     ],
 )
 def test_bad_credential_steps_stop_the_build(
@@ -342,13 +382,27 @@ def test_bad_credential_steps_stop_the_build(
 @pytest.mark.parametrize("user_id", [0, -3, True, "1", 1.0, None])
 def test_a_credential_needs_a_positive_integer_user_id(user_id: Any) -> None:
     with pytest.raises(ConfigurationError, match="user_id"):
-        Credential(user_id=user_id)
+        Credential(user_id=user_id, generation=0)
+
+
+@pytest.mark.parametrize("generation", [-1, True, "0", 0.0, None])
+def test_a_credential_needs_the_users_session_generation(generation: Any) -> None:
+    with pytest.raises(ConfigurationError, match="generation"):
+        Credential(user_id=1, generation=generation)
 
 
 def test_a_credential_id_is_text() -> None:
     with pytest.raises(ConfigurationError, match="id"):
-        Credential(user_id=1, id=5)  # type: ignore[arg-type]
-    assert Credential(user_id=1).id is None
+        Credential(user_id=1, generation=0, id=5)  # type: ignore[arg-type]
+    assert Credential(user_id=1, generation=0).id is None
+
+
+def test_the_credential_id_is_left_out_of_reprs() -> None:
+    from bast._context import Context
+    from bast.hooks import Caller
+
+    assert "sess-7" not in repr(Caller(credential_id="sess-7"))
+    assert "sess-7" not in repr(Context(actor=SEED, organization_id=None, credential_id="sess-7"))
 
 
 async def test_headers_reach_the_step_as_a_mapping(shop: ShopFactory) -> None:
@@ -383,3 +437,173 @@ async def test_a_personal_mcp_token_still_works_beside_the_apps_step(client: Tes
     assert (answer["id"], answer["roles"], answer["organization_id"]) == (str(ada.id), ["owner"], acme.id)
     # REST never takes a personal token: the app's step does not know it, and Bast's own step is left out.
     assert (await client.with_headers(bearer(token)).call("who_am_i")).failed_with("unauthenticated")
+
+
+# --- signing out everywhere ends the app's sessions too ---------------------------------------------
+
+
+@pytest.mark.parametrize("via", DOORS)
+async def test_signing_out_everywhere_ends_the_apps_sessions_on_every_door(client: TestClient, via: str) -> None:
+    acme = await client.orgs.create("Acme")
+    ada = await client.users.create(org=acme, role="owner")
+    token, _ = await sign_in(ada)
+    view = client.with_headers(bearer(token, acme.id))
+    assert (await view.call("sign_out_everywhere")).ok()
+    for headers in (bearer(token), bearer(token, acme.id)):
+        refused = await client.with_headers(headers).call("who_am_i", via=via)  # type: ignore[arg-type]
+        assert refused.failed_with("unauthenticated"), headers
+    fresh, _ = await sign_in(ada)  # a session made after it carries the new generation
+    assert (await client.with_headers(bearer(fresh, acme.id)).call("who_am_i", via=via)).ok()["id"] == str(ada.id)  # type: ignore[arg-type]
+
+
+async def test_signing_out_everywhere_ends_the_apps_sessions_without_organizations(shop: ShopFactory) -> None:
+    async with shop(features=("database", "auth", "audit")) as client:
+        ada = await client.users.create(roles=["owner"])
+        token, _ = await sign_in(ada)
+        view = client.with_headers(bearer(token))
+        assert (await view.call("sign_out_everywhere")).ok()
+        assert (await view.call("who_am_i")).failed_with("unauthenticated")
+
+
+# --- ambiguous credentials are refused, as Bast's own step refuses them --------------------------------
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        [(b"authorization", b"Bearer app_one"), (b"authorization", b"Bearer app_two")],
+        [(b"authorization", b"Bearer app_one"), (b"Authorization", b"Bearer app_two")],
+        [(b"x-api-key", b"one"), (b"x-api-key", b"two")],
+        [(b"authorization", b"Bearer app_one"), (b"x-api-key", b"bast_x_y")],
+    ],
+)
+async def test_ambiguous_credentials_are_refused_before_any_step_runs(shop: ShopFactory, raw: list[tuple[bytes, bytes]]) -> None:
+    from bast.doors import resolve_caller
+
+    step = AppSessions()
+    async with shop(steps=[step]) as client:
+        spec = client.app.specs[[s.name for s in client.app.specs].index("who_am_i")]
+        with pytest.raises(InvalidInput):
+            await resolve_caller(spec, Headers(raw=raw), client.app.settings)
+    assert step.seen == []
+
+
+async def test_both_credential_headers_at_once_are_a_validation_error_over_rest(client: TestClient) -> None:
+    acme = await client.orgs.create("Acme")
+    ada = await client.users.create(org=acme, role="owner")
+    token, _ = await sign_in(ada)
+    key = await client.api_keys.create(org=acme, role="owner")
+    result = await client.with_headers(bearer(token, acme.id) | {"X-API-Key": key.secret}).call("who_am_i")
+    assert result.failed_with("validation_error")
+
+
+# --- public actions, organizations without credentials, a step that fails --------------------------------
+
+
+@pytest.mark.parametrize("via", DOORS)
+async def test_a_public_action_still_resolves_and_refuses_app_credentials(client: TestClient, via: str) -> None:
+    acme = await client.orgs.create("Acme")
+    ada = await client.users.create(org=acme, role="owner")
+    token, uid = await sign_in(ada)
+    expired, _ = await sign_in(ada, expires_in=timedelta(seconds=-1))
+    answer = (await client.with_headers(bearer(token, acme.id)).call("public_who", via=via)).ok()  # type: ignore[arg-type]
+    # Ruling R14: a public action runs in no organization, as the caller the credential stands for.
+    assert answer == {"type": "user", "id": str(ada.id), "organization_id": None, "credential_id": uid}
+    assert (await client.with_headers(bearer(expired)).call("public_who", via=via)).failed_with("SESSION_EXPIRED")  # type: ignore[arg-type]
+    assert (await client.anonymous().call("public_who", via=via)).ok()["type"] == "anonymous"  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("via", DOORS)
+async def test_an_organization_without_credentials_is_unauthenticated(client: TestClient, via: str) -> None:
+    acme = await client.orgs.create("Acme")
+    result = await client.with_headers({"X-Organization": str(acme.id)}).call("who_am_i", via=via)  # type: ignore[arg-type]
+    assert result.failed_with("unauthenticated")
+
+
+class Broken:
+    async def authenticate(self, headers: Mapping[str, str]) -> Credential | None:
+        raise RuntimeError("the session store's password is hunter2")
+
+
+@pytest.mark.parametrize("via", ["rest", "graphql", "tool"])
+async def test_a_step_that_fails_is_an_internal_error_that_shows_nothing(shop: ShopFactory, via: str) -> None:
+    async with shop(steps=[Broken()]) as client:
+        result = await client.with_headers(bearer("app_x")).call("who_am_i", via=via)  # type: ignore[arg-type]
+    assert result.failed_with("internal_error")
+    assert "hunter2" not in repr(result)
+
+
+async def test_no_credential_costs_no_caller_query(client: TestClient) -> None:
+    from tests.support.caller_counts import count_caller_queries
+
+    with count_caller_queries(client.app.database.engine) as counts:
+        assert (await client.anonymous().call("public_who")).ok()["type"] == "anonymous"
+    # The step runs in the caller lookup, which takes the REST request's own connection (the action uses it next),
+    # but a step that answers None without reading costs no transaction and no statement.
+    assert (counts.caller_checkouts, counts.caller_transactions, counts.caller_statements) == (1, 0, 0), counts
+
+
+# --- an open connection learns its session ended ----------------------------------------------------
+
+
+async def test_a_realtime_connection_closes_once_its_app_session_is_ended(shop: ShopFactory) -> None:
+    async with shop(realtime_recheck_interval=1) as client:
+        acme = await client.orgs.create("Acme")
+        ada = await client.users.create(org=acme, role="owner")
+        token, uid = await sign_in(ada)
+        async with client.with_headers(bearer(token, acme.id)).websocket() as ws:
+            await end(uid)
+            assert await ws.closed(timeout=6) == 4441
+
+
+async def test_a_graphql_subscription_ends_once_its_app_session_is_ended(shop: ShopFactory) -> None:
+    async with shop(realtime_recheck_interval=1) as client:
+        acme = await client.orgs.create("Acme")
+        ada = await client.users.create(org=acme, role="owner")
+        token, uid = await sign_in(ada)
+        view = client.with_headers(bearer(token, acme.id))
+        async with view.graphql_socket() as socket:
+            subscribed = await socket.subscribe("subscription { alertsRaised }")
+            assert (await view.call("raise_alert", {"text": "hi"})).ok()
+            assert await subscribed.next()
+            await end(uid)
+            assert await socket.closed(timeout=6) == 4441
+
+
+# --- the MCP door's own caller steps replace the credential steps there ---------------------------------
+
+
+async def test_mcp_caller_steps_replace_the_credential_steps_on_the_mcp_door(
+    settings: Settings, tmp_path: Path, fresh_process: None
+) -> None:
+    from bast.hooks import Caller
+
+    class ToolsAsAda:
+        async def resolve(self, spec: Any, headers: Any, caller: Caller) -> Caller:
+            return caller  # anonymous: the app's credential steps are not asked
+
+    app = _build(
+        settings, tmp_path, features=("database", "auth", "mcp"), credential_steps=[AppSessions()],
+        mcp_caller_steps=[ToolsAsAda()],
+    )
+    assert get_hooks().tool_callers is not None and len(get_hooks().tool_callers or ()) == 1
+    assert any(type(step).__name__ == "AppCredentialSteps" for step in get_hooks().callers)
+    await app.database.engine.dispose()
+    bast_db.reset()
+
+
+# --- resolve_request, which runs Bast's own step only ---------------------------------------------------
+
+
+async def test_resolve_request_is_refused_when_bast_tokens_are_turned_off(client: TestClient) -> None:
+    from bast.auth import resolve_request
+
+    with pytest.raises(ConfigurationError, match="credential_steps"):
+        await resolve_request({}, client.app.settings)
+
+
+async def test_resolve_request_still_works_beside_the_built_in_step(shop: ShopFactory) -> None:
+    from bast.auth import resolve_request
+
+    async with shop(steps=[AppSessions(), BUILTIN_CREDENTIALS]) as client:
+        assert await resolve_request({}, client.app.settings) == (Actor(type="anonymous", id=None), None)

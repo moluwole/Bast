@@ -92,6 +92,7 @@ from bast.rest import build_routes, http_exception_handler, json_response, too_l
 from bast.settings import Settings, configure_settings, get_settings
 
 if TYPE_CHECKING:
+    from bast.auth.credentials import BuiltinCredentials, CredentialStep
     from bast.database.engine import Database
     from bast.models.base import Model
 
@@ -126,11 +127,11 @@ class Bast:
     """The GraphQL schema built from `specs`, served at `POST /graphql` (read it; never replace it:
     the route keeps the one built here)."""
     mcp_caller_steps: tuple[CallerStep, ...] | None
-    credential_steps: tuple[object, ...] | None
-    """The app's own credential steps (`bast.auth.CredentialStep`, and `BUILTIN_CREDENTIALS` where Bast's own
-    step runs), as given and checked; None: Bast's own step alone."""
     """The caller steps the MCP door runs instead of its own (the personal token step, then the REST steps);
     None: its own. With `organizations`, REST's organization rules still run after them."""
+    credential_steps: "tuple[CredentialStep | BuiltinCredentials, ...] | None"
+    """The app's own credential steps (`bast.auth.CredentialStep`, and `BUILTIN_CREDENTIALS` where Bast's own
+    step runs), as given and checked; None: Bast's own step alone."""
     csrf_config: CsrfConfig | None
     """The cross-site guard's rules (`bast.csrf`); None with `CSRF_PROTECTION=false`. The page door (`views`)
     applies them to page posts too."""
@@ -155,7 +156,7 @@ class Bast:
         middleware: Iterable[object] | None = None,
         action_middleware: Iterable[object] | None = None,
         mcp_caller_steps: Sequence[CallerStep] | None = None,
-        credential_steps: Sequence[object] | None = None,
+        credential_steps: "Sequence[CredentialStep | BuiltinCredentials] | None" = None,
     ) -> None:
         self.settings = settings if settings is not None else get_settings()
         self.modules = tuple(modules)

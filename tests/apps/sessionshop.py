@@ -5,7 +5,12 @@ step (`Bast(credential_steps=...)`), on every door.
 - `who_am_i` (signed in, read-only, also an MCP tool) answers the caller, its organization and the credential id;
 - `owner_only` needs the organization role "owner";
 - `end_session` ends exactly the session the call came with (`ctx.credential_id`);
-- `queue_who` queues `RecordWho`, which records who it ran as (in `runs`), and needs the role "owner".
+- `queue_who` queues `RecordWho`, which records who it ran as and its credential id (in `runs`), and needs
+  the role "owner";
+- `public_who` (public) answers who is calling, and `raise_alert` raises the GraphQL subscription
+  `alerts.raised`.
+
+A session stores the user's `session_generation` at sign-in, so signing out everywhere ends it.
 
 It declares its model itself, so it is built with the `fresh_process` fixture.
 """
@@ -15,14 +20,18 @@ from typing import Any
 
 from bast import Action, Context, Job, Model, field, policy
 from bast._context import Actor
+from bast.subscriptions import subscription
 
-runs: list[tuple[Actor, int | None]] = []
+runs: list[tuple[Actor, int | None, str | None]] = []
+
+subscription("alerts.raised", policy="authenticated")
 
 
 class AppSession(Model):
     token_hash: str = field(max_length=64, unique=True)
     uid: str = field(max_length=40, unique=True)
     user_id: int
+    generation: int
     expires_at: datetime
 
     class Meta:
@@ -84,7 +93,7 @@ class RecordWho(Job):
     policy = "sessions.owner"
 
     async def handle(self, ctx: Context) -> None:
-        runs.append((ctx.actor, ctx.organization_id))
+        runs.append((ctx.actor, ctx.organization_id, ctx.credential_id))
 
 
 class QueueWho(Action):
@@ -95,3 +104,24 @@ class QueueWho(Action):
     async def handle(self, ctx: Context) -> dict[str, bool]:
         await RecordWho.dispatch()
         return {"queued": True}
+
+
+class PublicWho(Action):
+    """Who is calling, for anyone."""
+
+    policy = "public"
+    mutates = False
+    tool = True
+
+    async def handle(self, ctx: Context) -> dict[str, Any]:
+        return {"type": ctx.actor.type, "id": ctx.actor.id, "organization_id": ctx.organization_id, "credential_id": ctx.credential_id}
+
+
+class RaiseAlert(Action):
+    """Raise the `alerts.raised` subscription."""
+
+    policy = "authenticated"
+
+    async def handle(self, ctx: Context, text: str) -> dict[str, bool]:
+        ctx.emit("alerts.raised", {"text": text})
+        return {"ok": True}

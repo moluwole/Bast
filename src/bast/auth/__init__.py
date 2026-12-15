@@ -46,7 +46,7 @@ from bast.auth.actions import (
 from bast.auth.models import ApiKey, EmailVerification, PasswordReset, RefreshToken, User, UserRole
 from bast.auth.policies import MANAGER_ROLES, is_verified  # importing it registers the built-in policies
 from bast.auth.passwords import hash_password, verify_password
-from bast.auth.credentials import BUILTIN_CREDENTIALS, Credential, CredentialStep
+from bast.auth.credentials import BUILTIN_CREDENTIALS, BuiltinCredentials, Credential, CredentialStep
 from bast.auth.request import AuthStep, Headers, resolve_request
 from bast.auth.verification import (  # importing it registers the verification actions
     ChangeEmail,
@@ -69,6 +69,7 @@ __all__ = [
     "ApiKey",
     "AssignRole",
     "AuthStep",
+    "BuiltinCredentials",
     "ChangeEmail",
     "ChangePassword",
     "ConfirmEmail",

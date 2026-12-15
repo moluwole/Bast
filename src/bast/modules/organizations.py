@@ -17,15 +17,11 @@ if TYPE_CHECKING:
 class OrganizationsModule(Module):
     @override
     def install(self, app: "Bast", hooks: Hooks) -> None:
-        from bast.organizations.request import OrganizationActorResolver, OrganizationRulesStep, OrganizationStep
+        from bast.organizations.request import OrganizationActorResolver, OrganizationStep
 
         if hooks.actors is None:
             raise ConfigurationError("'organizations' needs the 'auth' feature's actor resolver installed first")
-        # With the app's own credential steps, the rules that trust no earlier check: the app's step answers a
-        # user id only, whose account and membership are checked here (in one query, as for Bast's tokens).
-        own_steps = getattr(app, "credential_steps", None) is not None
-        step = OrganizationRulesStep(app.settings) if own_steps else OrganizationStep(app.settings)
-        hooks.callers = (*hooks.callers, step)
+        hooks.callers = (*hooks.callers, OrganizationStep(app.settings))
         hooks.actors = OrganizationActorResolver(hooks.actors)
 
 

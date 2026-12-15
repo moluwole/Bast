@@ -292,7 +292,11 @@ async def rank_model[M: "Model"](
     if spec is None:
         raise ConfigurationError(f"{model.__name__} is not searchable: declare what it searches in Meta.search")
     terms = parse_terms(q)
-    by_key = await _resolved(model, _filters(model, spec, filters or {}))
+    given = _filters(model, spec, filters or {})
+    # The cursor's key is built from the values as the caller gave them: a primary key resolved from a public id
+    # would be recoverable from it (a database cursor is not sealed, and its key is a short hash).
+    by_column = {column: str(value) for column, value in given.values()}
+    by_key = await _resolved(model, given)
     facet_columns = _facets(model, spec, facets)
     if by_key is None:  # a belongs-to filter names no record the caller can see: nothing matches
         return RankedPage(
@@ -300,7 +304,6 @@ async def rank_model[M: "Model"](
         )
     size = _page_size(first)
     query = _filtered(model, by_key)
-    by_column = {column: str(value) for column, value in by_key.values()}
     key = cursor_key(model.__bast__.name, terms, by_column, sorted(facet_columns))
     runtime = get_hooks().search
     if runtime is None:

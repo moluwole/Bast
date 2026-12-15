@@ -105,3 +105,24 @@ async def test_a_belongs_to_facet_is_counted_by_public_id(app: Bast) -> None:
     assert page.facets["customer"] == {uid(ada): 2, uid(bob): 1}
     assert page.facets["status"] == {"open": 3}
     assert not ints_in(list(page.facets["customer"])) & await every_pk()  # the keys: no primary key
+
+
+async def test_a_cursor_does_not_hold_the_filtered_targets_primary_key(app: Bast) -> None:
+    import base64
+    import json
+
+    from bast.search.results import cursor_key
+    from bast.search.terms import parse_terms
+
+    org, ada, bob, _ = await _world()
+    page = await _search(org, customer=uid(ada), first=1)
+    assert page.next_cursor is not None
+    cursor = page.next_cursor
+    key = json.loads(base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)))["k"]
+    terms = parse_terms("late fee")
+    guesses = {n for n in range(1, 1000) if cursor_key("Deal", terms, {"customer_id": str(n)}, []) == key}
+    assert guesses == set()  # no primary key reproduces it
+    rest = await _search(org, customer=uid(ada), first=1, after=cursor)
+    assert len(rest.hits) == 1
+    with pytest.raises(InvalidInput):  # the cursor still belongs to its own filters
+        await _search(org, customer=uid(bob), first=1, after=cursor)

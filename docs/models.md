@@ -365,11 +365,19 @@ another caller only sets where that caller's own list starts, inside their own o
 **Bast's own actions follow.** With public ids on, the API key, role, invitation, member, notification and
 personal MCP token actions answer and take their rows' public ids (a user's, an organization's, a key's), and
 the notifications' `before` cursor is sealed. [Search](features/search.md) filters on a belongs-to take the
-target's public id, and its facets are counted by it; an integer there is refused.
+target's public id, and its facets are counted by it; an integer there is refused. A facet names each
+target as a record's `<name>_id` does, whether or not your list scopes would show that target.
 
-**What still shows integers.** The access token's subject, and what the audit log and the job queue record:
-none of them is an answer a door builds. Your own actions decide what they return: return the model
-(`-> Order`), not `{"id": order.id}`.
+**What still shows integers.** None of these is an answer a door builds:
+
+- the access token's subject (a JWT's `sub` can be decoded, so it is not a public-id surface);
+- what the audit log and the job queue record;
+- the payloads of the events Bast's own actions emit (`member.removed`, `notifications.read`, ...), which
+  reach your event handlers, not clients: a handler that forwards one (a webhook) maps its ids first.
+
+A notification's own `data` is yours: Bast returns it as you stored it. A cursor is bound to its model and
+its filters, not to the caller: another caller who replays it reads their own records from that position.
+Your own actions decide what they return: return the model (`-> Order`), not `{"id": order.id}`.
 
 **Adding a public id to a table that has rows** needs a value for each existing row before the column can be
 `NOT NULL` and unique: see [the upgrade guide](project/upgrading.md#public-ids-for-an-existing-table).

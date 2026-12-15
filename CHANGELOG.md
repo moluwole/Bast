@@ -12,6 +12,20 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ## [Unreleased]
 
+### Added
+
+- **The organization from an action argument.** `organization_argument = "organization_id"` on an action
+  (or an abstract base, for every tenant action of an app) takes the organization from that input field
+  instead of the `X-Organization` header, on every door. The caller steps check it as they check the
+  header (membership, role, an API key's own organization), a header that disagrees is refused, and an
+  unknown organization and a non-member get the same `404 not_found` "Organization not found".
+  GraphQL types the argument `Int`, so through GraphQL it holds ids up to 2,147,483,647 only.
+- **`ORGANIZATION_REFUSAL=not_found`** gives header callers that same `404` instead of `403` "You are not
+  a member of this organization". The default, `forbidden`, keeps the header's `403`; only an
+  organization argument always answers not-found.
+- A job that takes its organization from an argument must name the organization it is queued in
+  (`OrganizationNotFound` at `dispatch` otherwise).
+
 ## [2.0.0a1] - 2026-12-15
 
 The first pre-release of Bast 2 on PyPI. Bast 2 is a rewrite: it shares the name, the `panther` command

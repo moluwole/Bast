@@ -46,7 +46,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from bast._context import ANONYMOUS, Actor, RequestJoin
-from bast.errors import BastError, ConfigurationError, PolicyDenied, Unauthenticated
+from bast.errors import BastError, ConfigurationError, NotFound, PolicyDenied, Unauthenticated
 
 if TYPE_CHECKING:
     from starlette.datastructures import Headers
@@ -150,6 +150,46 @@ class CallerDenied(PolicyDenied):
         super().__init__(message)
         self.actor = actor
         self.credential = credential
+
+
+class OrganizationNotFound(NotFound):
+    """The organization a caller named is not theirs: it does not exist, they are not a member, or it is not
+    their API key's. One answer for all three (404 `not_found`, "Organization not found"), so a client cannot
+    learn which organizations exist or who belongs to them. Raised for an organization named by an action
+    argument (`Action.organization_argument`), and for the organization header with `ORGANIZATION_REFUSAL=not_found`.
+
+    `actor` and `credential` are `CallerDenied`'s, for the refusal's audit entry (recorded "denied", as a
+    `CallerDenied` is); neither reaches the client."""
+
+    default_message = "Organization not found"
+
+    def __init__(self, actor: Actor, *, credential: str | None = None) -> None:
+        super().__init__()
+        self.actor = actor
+        self.credential = credential
+
+
+_organization_from_argument: ContextVar[bool] = ContextVar("bast_organization_from_argument", default=False)
+
+
+@contextmanager
+def organization_from_argument() -> Generator[None]:
+    """Framework-internal (`bast.doors.resolve_caller`): while open, the organization the caller steps read
+    from the organization header came from an action argument, so a refusal is `OrganizationNotFound`."""
+    token = _organization_from_argument.set(True)
+    try:
+        yield
+    finally:
+        _organization_from_argument.reset(token)
+
+
+def organization_refused(message: str, actor: Actor, hidden: bool, *, credential: str | None = None) -> PolicyDenied | NotFound:
+    """The refusal of a caller acting in an organization that is not theirs: `CallerDenied(message)`, or
+    `OrganizationNotFound` when `hidden` (`ORGANIZATION_REFUSAL=not_found`) or while the organization came from
+    an action argument (`organization_from_argument`). For the caller steps."""
+    if hidden or _organization_from_argument.get():
+        return OrganizationNotFound(actor, credential=credential)
+    return CallerDenied(message, actor, credential=credential)
 
 
 class CredentialRefused(Unauthenticated):

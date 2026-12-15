@@ -100,6 +100,9 @@ class ActionSpec:
     """Cache tags the action invalidates in its organization once it commits (see `bast.cache`)."""
     cached: Cached | None = None
     """How the action's result is cached (see `bast.cache.Cached`), its tags resolved; None: not cached."""
+    organization_argument: str | None = None
+    """The input field that names the organization the action runs in (see `Action.organization_argument`);
+    None: the organization header does."""
 
 
 class Action:
@@ -146,6 +149,13 @@ class Action:
     graphql_name: ClassVar[str | None] = None
     """The GraphQL field name, when it must differ from the camel-cased action name: two actions that
     are never served together (by `requires` / `excluded_by`) may share one field name and REST `path`."""
+    organization_argument: ClassVar[str | None] = None
+    """The input field naming the organization the action runs in, instead of the organization header (e.g.
+    `"organization_id"`, a required `int` parameter of `handle`; needs the `organizations` feature, and a policy
+    other than "public"). The doors resolve it as they resolve the header, membership and role included,
+    before the policy runs; a header naming another organization is refused, and an organization the caller
+    is not a member of, or that does not exist, is the same `NotFound`. Inherited: set it on an abstract base
+    class to make every tenant action of an app take it."""
     name: ClassVar[str | None] = None
     crud_op: ClassVar[CrudOp | None] = None
     resource: ClassVar[type[Model] | None] = None
@@ -250,6 +260,10 @@ def _build_spec(cls: type[Action]) -> ActionSpec:
         raise ConfigurationError(f"{label}.handle has a parameter that cannot be validated: {exc}") from exc
 
     tool, tool_description = _tool_marking(cls, label)
+    organization_argument = _organization_argument(cls, label, policy, input_model, set(record_params), set(upload_params))
+    requires = _feature_names(cls, "requires")
+    if organization_argument is not None and "organizations" not in requires:
+        requires = (*requires, "organizations")
 
     resource = next(iter(record_params.values()), None) or cls.__dict__.get("resource")
     explicit_name = cls.__dict__.get("name")
@@ -268,7 +282,7 @@ def _build_spec(cls: type[Action]) -> ActionSpec:
         path=cls.path,
         crud_op=cls.__dict__.get("crud_op"),
         internal=bool(cls.internal),
-        requires=_feature_names(cls, "requires"),
+        requires=requires,
         excluded_by=_feature_names(cls, "excluded_by"),
         graphql_name=cls.__dict__.get("graphql_name"),
         tool=tool,
@@ -277,7 +291,31 @@ def _build_spec(cls: type[Action]) -> ActionSpec:
         upload_params=upload_params,
         invalidates=_invalidates(cls, label),
         cached=_cached(cls, label, policy, resource, record_params, bool(cls.mutates), upload_params),
+        organization_argument=organization_argument,
     )
+
+
+def _organization_argument(
+    cls: type[Action], label: str, policy: str, input_model: type[BaseModel], records: set[str], uploads: set[str]
+) -> str | None:
+    """`organization_argument` checked: a required `int` input field of the action's own (not a record or
+    upload parameter), on an action that is not public."""
+    declared: object = getattr(cls, "organization_argument", None)
+    if declared is None:
+        return None
+    where = f"Action {label}: organization_argument"
+    if not isinstance(declared, str):
+        raise ConfigurationError(f"{where} must be the name of an input field (or None), got {declared!r}")
+    info = input_model.model_fields.get(declared)
+    if info is None or declared in uploads or declared.removesuffix("_id") in records:
+        raise ConfigurationError(f"{where}: {label}.handle has no input field {declared!r} of its own")
+    if info.annotation is not int:
+        raise ConfigurationError(f"{where}: the input field {declared!r} must be typed int")
+    if not info.is_required():
+        raise ConfigurationError(f"{where}: the input field {declared!r} must be required (no default)")
+    if policy == "public":
+        raise ConfigurationError(f"{where}: a public action runs in no organization, so it cannot take one")
+    return declared
 
 
 def _cached(

@@ -551,6 +551,8 @@ class DatabaseUsage:
         """Those whose callers stopped waiting (`RECORD_TIMEOUT`): some of `_first_writes`."""
         self._first_of: dict[asyncio.Task[dict[tuple[int, str], int]], _Queued] = {}
         """Each running first write's record."""
+        self._deadline: float | None = None
+        """While `close` runs: its bound (event-loop time). No write's statement waits on a lock past it."""
         self._turns: dict[_Queued, asyncio.AbstractEventLoop] = {}
         """Records waiting, at `WRITES_MAX`, for a write to end so theirs can start, and their loops: in neither
         the writes nor the queue, so `drained` and `close` wait for them too (Cody r2 L1)."""
@@ -765,7 +767,10 @@ class DatabaseUsage:
             try:
                 # Never cancelled inside the driver: a cancel (shutdown's, past its bound) stops it at a safe
                 # point, its connection invalidated and its transaction rolled back (17tnw2btr75).
-                written = await (transaction() if session is None else session.cancel_safely(transaction))
+                written = await (
+                    transaction() if session is None
+                    else session.cancel_safely(transaction, deadline=self._deadline)
+                )
                 self._landed(batch, written)  # committed: the context closed without an error
                 return written
             except (InvalidInput, _Conflict):  # a unique key refused a row: an increment that lost, or a landed record
@@ -912,8 +917,13 @@ class DatabaseUsage:
         that fails is written a record at a time, so a record the database refuses loses only itself. A record
         queued while the drain runs, or waiting its turn at `WRITES_MAX`, is written too. Past the bound, the
         writes still running are cancelled (the only place one is, with the retry past its grace) and given
-        `SHUTDOWN_CANCEL_GRACE` seconds to end. Every record still unwritten then is logged as lost."""
+        `SHUTDOWN_CANCEL_GRACE` seconds to end. Every record still unwritten then is logged as lost. A write
+        begun here waits on a lock no longer than the time left before the bound (`cancel_safely`'s deadline), so
+        a lock another connection never lets go cannot hold shutdown past it (Cody r4 M1)."""
         self._draining = True
+        # Every write from here on gives up its lock wait by the bound, in the database itself (Cody r4 M1): a
+        # cancel at the bound then never waits on a statement, and none is left running to take a lock later.
+        self._deadline = asyncio.get_running_loop().time() + SHUTDOWN_DRAIN_TIMEOUT
         self._notify()  # records waiting their turn queue themselves for the drain
         stop_retry: asyncio.TimerHandle | None = None
         error = ""
@@ -975,6 +985,7 @@ class DatabaseUsage:
             if stop_retry is not None:
                 stop_retry.cancel()
             self._draining = False
+            self._deadline = None
             self._retrier = None
         lost = len(self._unwritten)
         self._unwritten.clear()

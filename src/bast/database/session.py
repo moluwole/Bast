@@ -263,9 +263,9 @@ class DatabaseSessions:
         """Commit `ctx`'s transaction now; see `SessionProvider.commit`."""
         await ctx.session.commit()
 
-    async def cancel_safely[T](self, work: Callable[[], Awaitable[T]]) -> T:
+    async def cancel_safely[T](self, work: Callable[[], Awaitable[T]], *, deadline: float | None = None) -> T:
         """`work()`, never cancelled inside the driver; see `SessionProvider.cancel_safely`."""
-        return await cancel_safely(work)
+        return await cancel_safely(work, deadline=deadline)
 
     def translate_error(self, exc: BaseException) -> BastError | None:
         """InvalidInput for a constraint violation or a value the database rejects; Busy for a lock wait or a

@@ -629,7 +629,10 @@ asyncio.run(retention())
   the database refuses is written a row at a time, so one row it refuses loses only itself. A row queued
   while it runs, or still waiting its turn behind the 4 writes, is written too. The background retry, too,
   writes queued rows as soon as one is ready, whatever the other writes are doing. Only past the 5 seconds
-  are the writes still running cancelled. It logs how many rows it
+  are the writes still running cancelled. A write shutdown starts waits on a database lock no longer than
+  the time left (it sets the connection's lock wait, or SQLite's busy timeout, to that before each
+  statement), so a lock another connection holds and never lets go cannot keep shutdown past its 5 seconds:
+  that row is logged as lost. On MySQL and MariaDB the wait is whole seconds, rounded down. It logs how many rows it
   could not write, every one of them. A process that dies without shutting down (a crash, an out-of-memory kill) loses
   its queue, and the queued rows' cost is then missing from the month's total. A driver whose `close()`
   fails at shutdown is logged (its name and the error's type), and the queue is still written. The row and its cost on the month's total are retried

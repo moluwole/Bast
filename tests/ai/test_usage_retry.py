@@ -1158,3 +1158,84 @@ async def test_a_record_joins_the_untried_queue_rather_than_race_it_with_a_write
     assert firsts == ["writing"]
     assert [q.fields["action"] for q in store._pending] == ["behind", "after"]  # pyright: ignore[reportPrivateUsage]
     await asyncio.wait_for(store.close(), timeout=5)
+
+
+@pytest.mark.skipif(not ON_SQLITE, reason="SQLite: one write lock for the whole file")
+async def test_a_lock_held_forever_still_lets_shutdown_end_by_its_bound_counting_the_record_lost(
+    store: DatabaseUsage, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Cody r4 M1: another connection holds SQLite's write lock and never lets go. The drain's write waits on
+    it in the driver; a cancel at the bound waits for that statement, which (SQLite's busy timeout) took shutdown
+    past its bound. The drain's statements now wait no longer than the time left: `close` ends by its bound, the
+    record is counted and logged as lost, and none of the store's connections is left holding anything."""
+    import sqlite3
+    import time
+
+    import bast.ai.usage_store as usage_store
+
+    monkeypatch.setattr(usage_store, "SHUTDOWN_DRAIN_TIMEOUT", 1.0)
+    monkeypatch.setattr(usage_store, "RECORD_TIMEOUT", None)  # its caller waits for the first write to fail
+    monkeypatch.setattr(usage_store, "RETRY_FIRST_WAIT", 60.0)  # the retry sleeps: only the drain writes it
+    path = database_url(tmp_path).split("///", 1)[1]
+    real, failed = usage_store._save_records, [False]  # pyright: ignore[reportPrivateUsage]
+
+    async def save_records(batch: list[dict[str, Any]], *, landed_check: bool) -> Any:
+        if not failed[0]:
+            failed[0] = True
+            raise OSError("connection reset")  # before any SQL: queued
+        return await real(batch, landed_check=landed_check)
+
+    monkeypatch.setattr(usage_store, "_save_records", save_records)
+    org = await new_organization("Acme")
+    await store.record(_row(org))
+    holder = sqlite3.connect(path, timeout=0, isolation_level=None)
+    holder.execute("BEGIN IMMEDIATE")  # held for the whole shutdown
+    try:
+        started = time.monotonic()
+        await asyncio.wait_for(store.close(), timeout=30)
+        took = time.monotonic() - started
+    finally:
+        holder.rollback()
+        holder.close()
+    assert took < 1.0 + 0.5  # the bound, not the bound plus SQLite's busy timeout (5 s)
+    assert _lock_is_free(path)
+    assert any("1 usage records could not be written before shutdown" in m for m in _warnings(caplog))
+    assert await usage_rows() == []
+
+
+async def test_shutdown_cancels_a_retry_hung_in_its_write_after_its_grace_so_the_rest_land(
+    store: DatabaseUsage, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Vera M1 (round 2), restored for Cody r4 L1 (the hang in Python, beside the driver-hang tests): the
+    retry hangs inside its transaction, in the app's code, holding a lock every other write needs. Shutdown gives it `SHUTDOWN_RETRY_GRACE`, then cancels it (as 38bd2301 did), so
+    the writes behind it land, and the drain then writes the hung record too: nothing is lost."""
+    import bast.ai.usage_store as usage_store
+    from bast.ai.models import AiUsage
+
+    monkeypatch.setattr(usage_store, "RECORD_TIMEOUT", 0)
+    monkeypatch.setattr(usage_store, "RETRY_FIRST_WAIT", 0)
+    monkeypatch.setattr(usage_store, "SHUTDOWN_RETRY_GRACE", 0.05)
+    real = AiUsage.save
+    lock, in_retry, never = asyncio.Lock(), asyncio.Event(), asyncio.Event()
+    hung_saves = 0
+
+    async def save(record: Any) -> None:
+        nonlocal hung_saves
+        async with lock:  # the database's one write lock
+            if record.action == "hung":
+                hung_saves += 1
+                if hung_saves == 1:
+                    raise OSError("connection reset")  # its first write fails: the retry has it
+                if hung_saves == 2:
+                    in_retry.set()
+                    await never.wait()  # the retry hangs, holding the lock
+            await real(record)
+
+    monkeypatch.setattr(AiUsage, "save", save)
+    await store.record(_row(action="hung"))
+    await asyncio.wait_for(in_retry.wait(), timeout=5)
+    for _ in range(3):
+        await store.record(_row())  # their writes wait for the lock
+    await asyncio.wait_for(store.close(), timeout=SHUTDOWN_DRAIN_TIMEOUT + 2)
+    assert len(await usage_rows(settle=False)) == 4
+    assert not any("are lost" in message for message in _warnings(caplog))

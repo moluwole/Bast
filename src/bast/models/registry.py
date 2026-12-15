@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, Any, Final, NoReturn
 
 from sqlalchemy import ForeignKeyConstraint, MetaData
 from sqlalchemy.orm import registry as _OrmRegistry
-from sqlalchemy.orm import relationship, strategies
+from sqlalchemy.orm import column_property, relationship, strategies
 from sqlalchemy.orm.relationships import RelationshipProperty
 
 from bast.errors import ConfigurationError, RelationNotLoaded
@@ -43,8 +43,8 @@ models: dict[str, type["Model"]] = {}
 
 _orm = _OrmRegistry(metadata=metadata)
 
-_configured: frozenset[str] | None = None
-"""The features of the last successful `configure()`; None: start over at the next one."""
+_configured: tuple[frozenset[str], str | None] | None = None
+"""The features and public ids of the last successful `configure()`; None: start over at the next one."""
 _built: list[type["Model"]] = []
 """Every model given a table and mapped since the last start-over (registered or not)."""
 _generation = 0
@@ -139,18 +139,30 @@ def resolve(name: str) -> type["Model"]:
 def has_tenants() -> bool:
     """Could any mapped model be scoped to an organization? Only with the `organizations` feature
     (`ModelInfo.tenant`); before `configure`, assume so."""
-    return _configured is None or "organizations" in _configured
+    return _configured is None or "organizations" in _configured[0]
 
 
-def configure(*, features: frozenset[str]) -> None:
+def configured_public_ids() -> str | None:
+    """The app-wide public id field name of the last `configure()` (None: none, or not configured)."""
+    return None if _configured is None else _configured[1]
+
+
+def configure(*, features: frozenset[str], public_ids: str | None = None) -> None:
     """Build the tables of the models enabled by `features`, resolve their relations and map them.
 
+    `public_ids` is the app's public id field name (`config/app.py`'s `public_ids`): every model without its
+    own `Meta.public_id` has that field as its public id, generated when it declares none. See
+    `bast.models.ids`. Another value than the last call's starts over, as other features do.
+
     See the module docstring. A ConfigurationError (an unknown relation target, one that needs a
-    feature that is off, a has-many with no single back reference) leaves nothing half-built.
+    feature that is off, a has-many with no single back reference, a public id model whose belongs-to
+    target has none) leaves nothing half-built.
     """
     global _configured
     features = frozenset(features)
-    if features != _configured:
+    if public_ids is not None and (not isinstance(public_ids, str) or not public_ids.isidentifier()):  # pyright: ignore[reportUnnecessaryIsInstance]
+        raise ConfigurationError(f"public_ids must be the name of a field, got {public_ids!r}")
+    if (features, public_ids) != _configured:
         _start_over()
     pending = [model for model in models.values() if not model.__bast__.mapped and model.__bast__.enabled(features)]
     if "organizations" in features and any(not model.__bast__.global_model for model in pending):
@@ -160,8 +172,10 @@ def configure(*, features: frozenset[str]) -> None:
                 "The 'organizations' feature is on but its models are not loaded: import bast.organizations"
             )
     for model in pending:
-        model.__bast__.apply_features(features)
+        model.__bast__.apply_features(features, public_ids)
     resolved = [(model, _resolve_relations(model, features)) for model in pending]  # validates; no side effects
+    for model, relations in resolved:
+        _check_public_references(model, relations)
 
     from bast.models.base import build_table
 
@@ -183,7 +197,7 @@ def configure(*, features: frozenset[str]) -> None:
     for model, _ in resolved:
         _map(model)
     _orm.configure()
-    _configured = features
+    _configured = (features, public_ids)
 
 
 def _start_over() -> None:
@@ -236,10 +250,50 @@ def _resolve_relations(
     return out
 
 
+def _check_public_references(model: type["Model"], relations: list[tuple["Relation", type["Model"], str | None]]) -> None:
+    """A public id model's belongs-to targets have public ids too: its output shows each `<name>_id` as the
+    target's public id, never the target's primary key."""
+    if model.__bast__.public_id is None:
+        return
+    for relation, target, _ in relations:
+        if relation.kind == "belongs_to" and target.__bast__.public_id is None:
+            raise ConfigurationError(
+                f"{model.__name__}.{relation.name}: {model.__name__} has a public id but {target.__name__} has no public id, "
+                f"so its output would show {target.__name__}'s primary key: give {target.__name__} one "
+                "(Meta.public_id), or set public_ids for the whole app in config/app.py"
+            )
+
+
+def _public_reference(table: Any, column: str, target_table: Any, public_column: str) -> Any:
+    """The target's public id for `table.<column>`, read with the row (a correlated scalar subquery on the
+    target's primary key: one index lookup per row, no extra round trip)."""
+    from sqlalchemy import select
+
+    target = target_table.alias()
+    return column_property(
+        select(target.c[public_column]).where(target.c.id == table.c[column]).correlate_except(target).scalar_subquery()
+    )
+
+
 def _map(model: type["Model"]) -> None:
+    from bast.models.ids import reference_attribute
+
     info = model.__bast__
     table = model.__table__
     properties: dict[str, Any] = {}
+    if info.public_id is not None:
+        references: dict[str, tuple[Any, str]] = {}
+        for relation in info.relations.values():
+            if relation.kind == "belongs_to" and relation.target is not None:
+                assert relation.column is not None and relation.target.__bast__.public_id is not None
+                references[relation.column] = (relation.target.__table__, relation.target.__bast__.public_id)
+        organization = models.get("Organization")
+        if info.tenant and organization is not None and organization.__bast__.public_id is not None:
+            references["organization_id"] = (organization.__table__, organization.__bast__.public_id)
+        for column, (target_table, public_column) in references.items():
+            attribute = reference_attribute(column)
+            properties[attribute] = _public_reference(table, column, target_table, public_column)
+            info.public_references[column] = attribute
     for relation in info.relations.values():
         target = relation.target
         assert target is not None

@@ -49,6 +49,19 @@ def find_features(config_package: str = "config") -> tuple[str, ...] | None:
     return tuple(cast("list[str] | tuple[str, ...]", features))
 
 
+def find_public_ids(config_package: str = "config") -> str | None:
+    """`public_ids` of `<config_package>.app`: the name of the field that is every model's public id
+    (`bast.models.ids`); None when it is absent, or there is no such module."""
+    app_config = load_config_module("app", config_package)
+    if app_config is None:
+        return None
+    value: object = getattr(app_config, "public_ids", None)
+    if value is not None and (not isinstance(value, str) or not value.isidentifier()):
+        where = f"{config_package.replace('.', '/')}/app.py"
+        raise ConfigurationError(f"{where}: public_ids must be the name of a field (such as \"uid\"), got {value!r}")
+    return value
+
+
 def find_middleware(config_package: str = "config") -> tuple[tuple[object, ...] | None, tuple[object, ...] | None]:
     """`(middleware, action_middleware)` of `<config_package>.app`, found as `find_features` finds it;
     each `None` when the name is absent (or there is no such module). Each must be a list or tuple;

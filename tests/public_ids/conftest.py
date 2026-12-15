@@ -1,0 +1,118 @@
+"""The shop app (`tests.apps.minishop`) built with `public_ids="uid"`: every model, Bast's own included,
+then has a generated `uid` as its public id."""
+
+import os
+import sys
+from collections.abc import AsyncIterator
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from pydantic import SecretStr
+
+from bast import Bast, Settings
+from bast._context import context, system
+from bast.auth import User, hash_password, issue_access_token
+from bast.database import engine as bast_db
+from bast.models import registry
+from bast.organizations import Membership, Organization
+from tests.conftest import ALL_FEATURES
+from tests.support import shop_actions as _shop_actions  # noqa: F401  # registers once, outside any snapshot
+from tests.support.shop_models import Customer, Order
+
+SYSTEM = system("test")
+SECRET = SecretStr("public-ids-tests-secret-key-at-least-32-bytes")
+APP_MODULE = "tests.apps.minishop"
+
+
+def settings_for(tmp_path: Path, **overrides: Any) -> Settings:
+    url = os.environ.get("TEST_DATABASE_URL") or f"sqlite+aiosqlite:///{tmp_path}/public-ids.db"
+    return Settings(database_url=url, app_key=overrides.pop("app_key", SECRET), **overrides)
+
+
+@pytest.fixture
+async def app(tmp_path: Path) -> AsyncIterator[Bast]:
+    sys.modules.pop(APP_MODULE, None)
+    built = Bast(modules=[APP_MODULE], features=ALL_FEATURES, settings=settings_for(tmp_path), public_ids="uid")
+    engine = built.database.engine
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(registry.metadata.create_all)
+        yield built
+    finally:
+        async with engine.begin() as conn:
+            await conn.run_sync(registry.metadata.drop_all)
+        await engine.dispose()
+        bast_db.reset()
+        registry.configure(features=frozenset(ALL_FEATURES))  # the next test's models without public ids
+
+
+@pytest.fixture
+async def client(app: Bast) -> AsyncIterator[httpx.AsyncClient]:
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as c:
+        yield c
+
+
+class Member:
+    """A user who owns an organization: its pk and public id, and the headers that act in it."""
+
+    def __init__(self, org: Organization, user: User, headers: dict[str, str]) -> None:
+        self.org = org
+        self.user = user
+        self.headers = headers
+
+    @property
+    def org_uid(self) -> str:
+        return str(self.org.uid)  # pyright: ignore[reportAttributeAccessIssue]
+
+
+async def make_member(email: str, role: str = "owner") -> Member:
+    async with context(actor=SYSTEM, org=None):
+        org = Organization(name=email, slug=email.split("@")[0])
+        await org.save()
+        user = User(email=email, password_hash=hash_password("correct horse battery"), name="Member")
+        await user.save()
+        await Membership(user_id=user.id, organization_id=org.id, role=role).save()
+    token = issue_access_token(user.id)
+    return Member(org, user, {"Authorization": f"Bearer {token}", "X-Organization": str(org.uid)})  # pyright: ignore[reportAttributeAccessIssue]
+
+
+async def make_order(member: Member, total: str = "12.50") -> tuple[Customer, Order]:
+    async with context(actor=SYSTEM, org=member.org.id):
+        customer = Customer(name="Ada", email="ada@x.io")
+        await customer.save()
+        order = Order(customer_id=customer.id, total=Decimal(total))
+        await order.save()
+        return customer, order
+
+
+def uid(record: Any) -> str:
+    return str(record.uid)
+
+
+async def every_pk() -> set[int]:
+    """Every primary key in the shop's and Bast's tables: none may appear in a response."""
+    found: set[int] = set()
+    async with context(actor=SYSTEM, org=None) as ctx:
+        for table in registry.metadata.sorted_tables:
+            if "id" in table.c:
+                rows = await ctx.session.execute(table.select().with_only_columns(table.c.id))
+                found.update(int(row[0]) for row in rows)
+    return found
+
+
+def ints_in(value: Any) -> set[int]:
+    """Every int (not bool) anywhere in a decoded JSON value, and every all-digit string."""
+    if isinstance(value, bool):
+        return set()
+    if isinstance(value, int):
+        return {value}
+    if isinstance(value, str):
+        return {int(value)} if value.isdigit() and len(value) <= 18 else set()
+    if isinstance(value, dict):
+        return set().union(*(ints_in(v) for v in value.values())) if value else set()
+    if isinstance(value, list):
+        return set().union(*(ints_in(v) for v in value)) if value else set()
+    return set()

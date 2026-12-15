@@ -161,11 +161,11 @@ class PersonalTokenStep:
         if not organizations:
             roles = frozenset(r.role for r in rows if r.role is not None)
             return Caller(Actor(type="user", id=actor.id, roles=roles), None, credential=row.name)
-        from bast.organizations.request import claimed_organization
+        from bast.organizations.request import claim_names, claimed_organization
 
         org_id: int = row.organization_id
         claimed = claimed_organization(headers, self._settings)
-        if claimed is not None and claimed != org_id:
+        if claimed is not None and not await claim_names(claimed, org_id):
             raise organization_refused("This token belongs to another organization", actor, self._hidden, credential=row.name)
         if row.role is None:
             raise organization_refused("You are not a member of this organization", actor, self._hidden, credential=row.name)

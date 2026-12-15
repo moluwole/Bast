@@ -80,7 +80,6 @@ from bast.uploads.upload import SpooledPart, media_type
 logger = logging.getLogger("bast.rest")
 
 PREFIX: Final = "/api"
-_ID_RE: Final = re.compile(r"[0-9]{1,18}")
 _BODY_METHODS: Final = frozenset({"POST", "PATCH"})
 _INTERNAL_MESSAGE: Final = "Internal server error"
 
@@ -360,17 +359,19 @@ async def _handle(route: RestRoute, request: Request, settings: Settings, receiv
         return internal_error_response()
 
 
-def _record_id(route: RestRoute, request: Request) -> int | None:
+def _record_id(route: RestRoute, request: Request) -> Any:
+    """The URL's `{id}` as the record parameter's model names its records (`bast.models.ids.parse_path_id`:
+    its public id, or a primary key of 1-18 digits); `NotFound` for anything else."""
     if route.id_field is None:
         return None
-    value = cast(str, request.path_params.get("id", ""))
-    if not _ID_RE.fullmatch(value):
-        raise NotFound()
-    return int(value)
+    from bast.models.ids import parse_path_id  # a route with an id has a record parameter: models are loaded
+
+    first = next(iter(route.spec.record_params))
+    return parse_path_id(route.spec.record_params[first], cast(str, request.path_params.get("id", "")))
 
 
 def _read_input(  # noqa: PLR0917
-    route: RestRoute, request: Request, method: str, record_id: int | None, received: _Body, max_json_depth: int
+    route: RestRoute, request: Request, method: str, record_id: Any, received: _Body, max_json_depth: int
 ) -> dict[str, Any]:
     raw: dict[str, Any]
     if method in _BODY_METHODS:

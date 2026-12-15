@@ -2,7 +2,7 @@
 
 import re
 from dataclasses import replace
-from typing import Final
+from typing import Any, Final
 
 from sqlalchemy import and_, select
 from starlette.datastructures import Headers as RequestHeaders
@@ -24,10 +24,18 @@ from bast.auth.request import (
 )
 from bast.errors import InvalidInput, Unauthenticated
 from bast.hooks import ActorResolver, Caller, CallerDenied, organization_refused, user_confirmed
+from bast.models.ids import (
+    OrganizationClaim,
+    organization_condition,
+    organization_public_id,
+    organization_public_statement,
+    parse_organization_claim,
+)
 from bast.organizations.models import Membership
 from bast.settings import Settings
 
-_ORG_ID_RE: Final = re.compile(r"[0-9]{1,18}")
+_USER_ID_RE: Final = re.compile(r"[0-9]{1,18}")
+"""A local user's actor id: its primary key as text (an identity provider's subject is anything else)."""
 
 
 class OrganizationStep:
@@ -63,43 +71,57 @@ class OrganizationStep:
     async def resolve_headers(self, headers: Headers, caller: Caller) -> Caller:
         """`resolve` for any headers: a mapping or an iterable of `(name, value)` pairs."""
         try:
-            org_id = claimed_organization(headers, self._settings)
+            claim = claimed_organization(headers, self._settings)
         except InvalidInput:
             await confirm_user(caller)  # an unusable account is Unauthenticated first
             raise
-        if org_id is None:
+        if claim is None:
             return await confirm_user(caller)
         actor = caller.actor
+        names = organization_condition(claim, Membership.__table__.c.organization_id)
         if actor.type == "user":
             assert actor.id is not None
             if caller.pending_user_id is not None:
-                role = await _account_and_membership(caller.pending_user_id, org_id, caller.pending_generation)
+                role, org_id = await _account_and_membership(caller.pending_user_id, names, caller.pending_generation)
             else:
-                async with lookup("organizations.resolve"):
-                    membership = await Membership.where(user_id=int(actor.id), organization_id=org_id).first()
-                role = None if membership is None else membership.role
-            if role is None:
+                role, org_id = await _member_role(int(actor.id), names)
+            if role is None or org_id is None:
                 raise organization_refused("You are not a member of this organization", actor, self._hidden)
             member = Actor(type="user", id=actor.id, roles=frozenset({role}))
             return Caller(member, org_id, credential_id=caller.credential_id)
         if actor.type == "api_key":
-            if org_id != caller.organization_id:
+            if caller.organization_id is None or not await claim_names(claim, caller.organization_id):
                 raise organization_refused("This API key belongs to another organization", actor, self._hidden)
             return caller
         raise Unauthenticated("Authentication is required to act in an organization")
 
 
-def claimed_organization(headers: Headers, settings: Settings) -> int | None:
-    """The organization id the organization header names (None: no header); `InvalidInput` if it is not an
-    organization id, or is sent twice (in any letter case)."""
+def claimed_organization(headers: Headers, settings: Settings) -> OrganizationClaim | None:
+    """The organization the organization header names (None: no header): its primary key, or its public id
+    when the organization has one (`bast.models.ids.parse_organization_claim`; an integer is then refused);
+    `InvalidInput` if it is not an organization id, or is sent twice (in any letter case)."""
     name = settings.organization_header.lower()
     value = single_valued(headers, {name}).get(name)
     if value is None:
         return None
-    if not _ORG_ID_RE.fullmatch(value):
-        header = settings.organization_header
-        raise InvalidInput(f"{header} must be an organization id", details={header: "Must be an integer"})
-    return int(value)
+    try:
+        return parse_organization_claim(value)
+    except ValueError:
+        pass
+    header = settings.organization_header  # raised outside the `except`: no __context__
+    detail = "Must be an integer" if organization_public_id() is None else "Must be an organization id"
+    raise InvalidInput(f"{header} must be an organization id", details={header: detail})
+
+
+async def claim_names(claim: OrganizationClaim, organization_id: int) -> bool:
+    """Whether `claim` names organization `organization_id`: equal primary keys, or (a public id) the
+    organization's own public id, read in the current caller lookup."""
+    statement = organization_public_statement(organization_id)
+    if statement is None:
+        return claim == organization_id
+    async with lookup("organizations.resolve"):
+        rows = await lookup_rows(statement)
+    return bool(rows) and rows[0][0] == claim
 
 
 class OrganizationRulesStep:
@@ -137,7 +159,7 @@ class OrganizationRulesStep:
             return replace(checked, credential=caller.credential)
         claimed = claimed_organization(headers, self._settings)
         if actor.type == "api_key":
-            if claimed is not None and claimed != caller.organization_id:
+            if claimed is not None and not await claim_names(claimed, caller.organization_id):
                 raise organization_refused("This API key belongs to another organization", actor, self._hidden)
             return caller
         raise Unauthenticated("Authentication is required to act in an organization")
@@ -145,7 +167,7 @@ class OrganizationRulesStep:
     async def _user(self, headers: Headers, caller: Caller) -> Caller:
         actor, generation = caller.actor, caller.pending_generation
         user_id = caller.pending_user_id
-        if user_id is None and actor.id is not None and _ORG_ID_RE.fullmatch(actor.id):
+        if user_id is None and actor.id is not None and _USER_ID_RE.fullmatch(actor.id):
             user_id = int(actor.id)
         try:
             claimed = claimed_organization(headers, self._settings)
@@ -153,15 +175,17 @@ class OrganizationRulesStep:
             if user_id is not None:
                 await _check_account(user_id, generation)  # an unusable account is Unauthenticated first
             raise
-        org_id = caller.organization_id if caller.organization_id is not None else claimed
-        if org_id is None:
+        named = caller.organization_id
+        if named is None and claimed is None:
             if user_id is not None:
                 await _check_account(user_id, generation)
             return Caller(actor, None, credential=caller.credential, credential_id=caller.credential_id)
-        role = None if user_id is None else await _account_and_membership(user_id, org_id, generation)
-        if claimed is not None and claimed != org_id:
+        organizations = Membership.__table__.c.organization_id
+        names = organizations == named if named is not None else organization_condition(claimed, organizations)
+        role, org_id = (None, named) if user_id is None else await _account_and_membership(user_id, names, generation)
+        if named is not None and claimed is not None and not await claim_names(claimed, named):
             raise organization_refused("This caller belongs to another organization", actor, self._hidden)
-        if role is None:
+        if role is None or org_id is None:
             raise organization_refused("You are not a member of this organization", actor, self._hidden)
         member = Actor(type="user", id=actor.id, roles=frozenset({role}))
         return Caller(member, org_id, credential=caller.credential, credential_id=caller.credential_id)
@@ -178,19 +202,30 @@ async def _check_account(user_id: int, generation: int | None) -> None:
     user_confirmed(user_id, generation)
 
 
-async def _account_and_membership(user_id: int, org_id: int, generation: int | None) -> str | None:
-    """The user's role in organization `org_id` (None: not a member), with the account checked in
-    the same query: `Unauthenticated` if it is gone or inactive."""
+async def _account_and_membership(user_id: int, names: Any, generation: int | None) -> tuple[str | None, int | None]:
+    """The user's role in the organization the condition `names` matches (`Membership.organization_id`
+    against a primary key or a public id claim) and that organization's id ((None, None): not a member),
+    with the account checked in the same query: `Unauthenticated` if it is gone or inactive."""
     async with lookup("organizations.resolve"):
-        return await _membership_role(user_id, org_id, generation)
+        return await _membership_role(user_id, names, generation)
 
 
-async def _membership_role(user_id: int, org_id: int, generation: int | None) -> str | None:
+async def _member_role(user_id: int, names: Any) -> tuple[str | None, int | None]:
+    """The user's role in the organization `names` matches, and its id ((None, None): not a member): one
+    query, for a caller whose account the `auth` step has checked."""
+    memberships = Membership.__table__
+    statement = select(memberships.c.role, memberships.c.organization_id).where(memberships.c.user_id == user_id, names)
+    async with lookup("organizations.resolve"):
+        rows = await lookup_rows(statement)
+    return (rows[0].role, rows[0].organization_id) if rows else (None, None)
+
+
+async def _membership_role(user_id: int, names: Any, generation: int | None) -> tuple[str | None, int | None]:
     """`_account_and_membership`'s one query, in the current lookup."""
     users, memberships = User.__table__, Membership.__table__
-    on = and_(memberships.c.user_id == users.c.id, memberships.c.organization_id == org_id)
+    on = and_(memberships.c.user_id == users.c.id, names)
     statement = (
-        select(users.c.is_active, users.c.session_generation, memberships.c.role)
+        select(users.c.is_active, users.c.session_generation, memberships.c.role, memberships.c.organization_id)
         .select_from(users.outerjoin(memberships, on))
         .where(users.c.id == user_id)
     )
@@ -198,8 +233,8 @@ async def _membership_role(user_id: int, org_id: int, generation: int | None) ->
     if not rows or not account_usable(rows[0], generation):
         raise invalid_access_token()
     user_confirmed(user_id, generation)
-    role: str | None = rows[0].role  # one membership per user and organization: at most one row
-    return role
+    row = rows[0]  # one membership per user and organization: at most one row
+    return row.role, row.organization_id
 
 
 async def resolve_stored_member(user_id: int, org_id: int) -> Actor:
@@ -207,7 +242,7 @@ async def resolve_stored_member(user_id: int, org_id: int) -> Actor:
     `Unauthenticated` if the account is gone or inactive, `CallerDenied` if they are no longer a
     member. One query, in a read-only lookup of its own (`bast.auth.request.stored_actor_lookup`)."""
     async with stored_actor_lookup():
-        role = await _membership_role(user_id, org_id, None)  # a stored actor: no token generation
+        role, _ = await _membership_role(user_id, Membership.__table__.c.organization_id == org_id, None)  # no token generation
     if role is None:
         raise CallerDenied("You are not a member of this organization", Actor(type="user", id=str(user_id)))
     return Actor(type="user", id=str(user_id), roles=frozenset({role}))

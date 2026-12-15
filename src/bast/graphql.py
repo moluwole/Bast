@@ -101,6 +101,7 @@ from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
+from uuid import UUID
 from tempfile import SpooledTemporaryFile
 from typing import (
     TYPE_CHECKING,
@@ -310,6 +311,10 @@ def _value_type(tp: Any) -> Any:
     """The GraphQL type (as a Strawberry annotation) of a non-model value; JSON when nothing fits."""
     if tp is bool or tp is int or tp is float or tp is str:
         return tp
+    if getattr(tp, "__bast_record_ref__", False):  # an id naming a record (`bast.models.ids.record_ref`)
+        return strawberry.ID if tp.takes_public_id() else int
+    if tp is UUID:
+        return str
     if tp is Decimal:
         return str
     if tp is datetime:

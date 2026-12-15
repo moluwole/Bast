@@ -286,9 +286,9 @@ class SessionProvider(Protocol):
 
 
 class RecordLoader(Protocol):
-    async def load(self, spec: "ActionSpec", ids: Mapping[str, int]) -> dict[str, Any]:
-        """The record of each record parameter in `ids` (parameter name -> id), loaded in the
-        current context; one that is not there is NotFound."""
+    async def load(self, spec: "ActionSpec", ids: Mapping[str, Any]) -> dict[str, Any]:
+        """The record of each record parameter in `ids` (parameter name -> id: the primary key, or the
+        model's public id when it has one), loaded in the current context; one that is not there is NotFound."""
         ...
 
 

@@ -17,7 +17,7 @@ from sqlalchemy.dialects import mssql, mysql, oracle, postgresql, sqlite
 from sqlalchemy.engine import Connection, Dialect
 
 from bast.database.dialect import _ddl_warning as ddl_warning  # pyright: ignore[reportPrivateUsage]
-from bast.models.fields import UTCDateTime, server_utc_now
+from bast.models.fields import MSSQL_EXACT_COLLATION, MYSQL_COLLATION, UUID_TEXT_LENGTH, PortableUUID, UTCDateTime, server_utc_now
 
 _UTC_DATETIME_CODE = (
     'sa.DateTime(timezone=True).with_variant(mysql.DATETIME(fsp=6), "mysql", "mariadb")'
@@ -28,6 +28,16 @@ _UTC_DATETIME_IMPORTS = (
     "from sqlalchemy.dialects import mssql",
     "from sqlalchemy.dialects import mysql",
     "from sqlalchemy.dialects import oracle",
+)
+_UUID_CODE = (
+    f"sa.String({UUID_TEXT_LENGTH}).with_variant(postgresql.UUID(as_uuid=True), 'postgresql')"
+    f".with_variant(mysql.VARCHAR({UUID_TEXT_LENGTH}, charset='utf8mb4', collation={MYSQL_COLLATION!r}), 'mysql', 'mariadb')"
+    f".with_variant(mssql.NVARCHAR({UUID_TEXT_LENGTH}, collation={MSSQL_EXACT_COLLATION!r}), 'mssql')"
+)
+_UUID_IMPORTS = (
+    "from sqlalchemy.dialects import mssql",
+    "from sqlalchemy.dialects import mysql",
+    "from sqlalchemy.dialects import postgresql",
 )
 
 
@@ -60,11 +70,15 @@ def is_utc_now_default(obj: Any) -> bool:
 
 
 def render_item(type_: str, obj: Any, autogen_context: Any) -> str | Literal[False]:
-    """`UTCDateTime` as `DateTime(timezone=True)` plus its MySQL/MariaDB, SQL Server and Oracle variants;
+    """`UTCDateTime` as `DateTime(timezone=True)` plus its MySQL/MariaDB, SQL Server and Oracle variants; `PortableUUID`
+    as a 36-character string with its PostgreSQL `uuid` and exact-collation variants;
     the UTC timestamp server default as `render_utc_now()`."""
     if type_ == "type" and isinstance(obj, UTCDateTime):
         autogen_context.imports.update(_UTC_DATETIME_IMPORTS)
         return _UTC_DATETIME_CODE
+    if type_ == "type" and isinstance(obj, PortableUUID):
+        autogen_context.imports.update(_UUID_IMPORTS)
+        return _UUID_CODE
     if type_ == "server_default" and is_utc_now_default(obj):
         return render_utc_now()
     return False
@@ -85,7 +99,19 @@ def compare_type(
         return False
     if isinstance(metadata_type, UTCDateTime):
         return _datetime_verdict(inspected_type, _dialect_name(context))
+    if isinstance(metadata_type, PortableUUID):
+        return _uuid_verdict(inspected_type)
     return None
+
+
+def _uuid_verdict(reflected: Any) -> bool | None:
+    """`PortableUUID` against a reflected column: `False` for a native `uuid` or a 36-character string (how it
+    is stored), `None` for SQL Server's UNIQUEIDENTIFIER (Alembic decides), `True` for anything else."""
+    if isinstance(reflected, types.Uuid | postgresql.UUID):
+        return None if isinstance(reflected, mssql.UNIQUEIDENTIFIER) else False
+    if isinstance(reflected, types.String) and not isinstance(reflected, Text):
+        return reflected.length != UUID_TEXT_LENGTH
+    return True
 
 
 def _dialect_name(context: Any) -> str | None:

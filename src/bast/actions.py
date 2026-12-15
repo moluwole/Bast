@@ -245,7 +245,10 @@ def _build_spec(cls: type[Action]) -> ActionSpec:
                 raise ConfigurationError(f"{where}: a record parameter may only default to None")
             record_params[param.name] = model
             field_name = f"{param.name}_id"
-            fields[field_name] = (int | None, None) if optional else (int, ...)
+            from bast.models.ids import record_ref  # a Model exists, so the model layer is loaded
+
+            ref = record_ref(model)  # the primary key, or the model's public id (`bast.models.ids`)
+            fields[field_name] = (ref | None, None) if optional else (ref, ...)
         else:
             field_name = param.name
             fields[field_name] = (annotation, ... if param.default is param.empty else param.default)

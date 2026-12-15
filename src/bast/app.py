@@ -22,8 +22,10 @@ the app for migrations):
    submodules. Importing registers models, actions, policies and event handlers.
 4. With `database`: the model registry is configured for the features (each enabled model's
    table built, with an organization column only with `organizations`; relations mapped) and CRUD
-   actions are generated for every model with `Meta.expose`. Without it no model may be declared
-   (`ConfigurationError` naming the feature) and nothing touches a database.
+   actions are generated for every model with `Meta.expose`. With `public_ids` (given, else in
+   `config/app.py`) every model has that field as its public id (`bast.models.ids`), and the app needs a
+   usable APP_KEY and `cryptography` to seal their list cursors. Without `database` no model may be
+   declared (`ConfigurationError` naming the feature) and nothing touches a database.
 5. `specs` is what the app exposes: **every imported action that is not `internal`** (ruling R15)
    and whose `requires` features are all on, each guarded by its registered policy (one
    `ConfigurationError` lists every policy missing).
@@ -77,7 +79,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from bast import actions, policies
 from bast.actions import ActionSpec, ensure_input_complete, runs_with
 from bast.body_limit import RequestBodyLimit, body_limits
-from bast.config import find_features, find_middleware
+from bast.config import find_features, find_middleware, find_public_ids
 from bast.cors import CorsLayer, cors_config
 from bast.csrf import CrossSiteGuard, CsrfConfig, csrf_config
 from bast.doors import served
@@ -129,6 +131,9 @@ class Bast:
     mcp_caller_steps: tuple[CallerStep, ...] | None
     """The caller steps the MCP door runs instead of its own (the personal token step, then the REST steps);
     None: its own. With `organizations`, REST's organization rules still run after them."""
+    public_ids: str | None
+    """The field every model has as its public id (`config/app.py`'s `public_ids`, or `Bast(public_ids=...)`):
+    clients see it as `id` and never a primary key (`bast.models.ids`). None: each model's own `Meta.public_id`."""
     credential_steps: "tuple[CredentialStep | BuiltinCredentials, ...] | None"
     """The app's own credential steps (`bast.auth.CredentialStep`, and `BUILTIN_CREDENTIALS` where Bast's own
     step runs), as given and checked; None: Bast's own step alone."""
@@ -157,6 +162,7 @@ class Bast:
         action_middleware: Iterable[object] | None = None,
         mcp_caller_steps: Sequence[CallerStep] | None = None,
         credential_steps: "Sequence[CredentialStep | BuiltinCredentials] | None" = None,
+        public_ids: str | None = None,
     ) -> None:
         self.settings = settings if settings is not None else get_settings()
         self.modules = tuple(modules)
@@ -194,8 +200,13 @@ class Bast:
         import_packages(self.features)
         for name in modules:
             _import_tree(name)
+        if public_ids is None and self.config_package is not None:
+            public_ids = find_public_ids(self.config_package)
+        self.public_ids = public_ids
         if "database" in self.features:
-            _configure_models(self.features)
+            _configure_models(self.features, public_ids)
+        elif public_ids is not None:
+            raise ConfigurationError("public_ids names a field of every model: it needs the 'database' feature")
         else:
             _refuse_models()
 
@@ -348,11 +359,15 @@ def _import_tree(name: str) -> None:
         importlib.import_module(info.name)
 
 
-def _configure_models(features: frozenset[str]) -> None:
+def _configure_models(features: frozenset[str], public_ids: str | None = None) -> None:
     from bast.crud import generate_crud
     from bast.models import registry
 
-    registry.configure(features=features)
+    registry.configure(features=features, public_ids=public_ids)
+    if any(model.__bast__.public_id is not None for model in registry.models.values() if model.__bast__.enabled(features)):
+        from bast.models.ids import check_cursor_sealing
+
+        check_cursor_sealing()  # their list cursors are sealed: refused now, not at the first page
     for model in list(registry.models.values()):
         if model.__bast__.expose and model.__bast__.enabled(features):
             generate_crud(model)

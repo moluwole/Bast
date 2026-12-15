@@ -71,6 +71,12 @@ Copy the type and the constraint's name from your generated migration rather tha
 now a public id, so ship the server and the clients' change together, or give clients a way to look the new
 ids up first.
 
+The built-in actions change with it: `revoke_api_key`, `rotate_api_key`, `revoke_mcp_token`, `assign_role`,
+`remove_member` and `mark_notification_read` take the public id (GraphQL `ID`), their answers carry public
+ids, `notifications`' `next_before` is a sealed cursor, and a search filter on a belongs-to takes the
+target's public id, with its facets counted by it. A client that sent or stored an integer for any of them
+sends the public id instead.
+
 ## 2.0.0a1
 
 These changes are between the development snapshots of `main` and 2.0.0a1. A project started on 2.0.0a1

@@ -537,7 +537,10 @@ def bare_integer_ids(specs: Iterable[Any], allowed: Iterable[str] = ()) -> list[
 async def test_no_builtin_action_takes_or_answers_a_bare_integer_id(builtins: "Builtins") -> None:
     from bast import actions
 
-    builtin = [spec for spec in actions.registry.values() if spec.action_cls.__module__.startswith("bast.")]
+    # An internal action (a job such as `search.reindex`) is served by no door: no client sends or reads its ids.
+    builtin = [
+        spec for spec in actions.registry.values() if spec.action_cls.__module__.startswith("bast.") and not spec.internal
+    ]
     declared = {spec.action_cls.__module__ for spec in builtin}
     assert set(BUILTIN_WALKS) - QUERY_SURFACES <= declared, "a walked module's actions are not registered here"
     assert bare_integer_ids(builtin) == []

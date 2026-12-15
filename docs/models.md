@@ -362,12 +362,14 @@ is missing. Rotating `APP_KEY` keeps cursors working
 while the old key is in `APP_KEY_PREVIOUS`. A cursor is bound to its model, not to its caller: one passed to
 another caller only sets where that caller's own list starts, inside their own organization and scopes.
 
-**What still shows integers.** Bast's own built-in actions that answer a hand-built dictionary or take an
-id argument (the API key, role, invitation, member, notification and personal MCP token actions) still name
-their rows, and a notification its `organization_id`, by integer, as does the access token's subject and
-what the audit log and the job queue record. [Search](features/search.md) filters and facets on a
-belongs-to take and count the target's primary key: an action that passes them to a client should map them. Your own actions decide what they return:
-return the model (`-> Order`), not `{"id": order.id}`.
+**Bast's own actions follow.** With public ids on, the API key, role, invitation, member, notification and
+personal MCP token actions answer and take their rows' public ids (a user's, an organization's, a key's), and
+the notifications' `before` cursor is sealed. [Search](features/search.md) filters on a belongs-to take the
+target's public id, and its facets are counted by it; an integer there is refused.
+
+**What still shows integers.** The access token's subject, and what the audit log and the job queue record:
+none of them is an answer a door builds. Your own actions decide what they return: return the model
+(`-> Order`), not `{"id": order.id}`.
 
 **Adding a public id to a table that has rows** needs a value for each existing row before the column can be
 `NOT NULL` and unique: see [the upgrade guide](project/upgrading.md#public-ids-for-an-existing-table).

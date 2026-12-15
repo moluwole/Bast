@@ -44,8 +44,12 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   organization argument and the WebSocket handshakes take the organization's public id. Ids are resolved in
   the caller's organization, so an unknown id and another tenant's get the same `404`. List cursors are
   sealed (AES-GCM, from `APP_KEY`) so they hold no primary key. `Model.find_by_public_id(_or_fail)` look a
-  record up in code. A new architecture rule (`tests/architecture/test_public_ids.py`) keeps id parsing,
-  record lookups and output building in one module each, and walks every door with public ids on. See
+  record up in code. Bast's own actions (API keys, roles, invitations, members, notifications, personal MCP
+  tokens) answer and take public ids too, and search filters and facets on a belongs-to use the target's.
+  A new architecture rule (`tests/architecture/test_public_ids.py`) keeps id parsing,
+  record lookups and output building in one module each, finds a primary key put into a built-in action's
+  answer or typed as its input or output, and walks every door, built-in action and search with public ids
+  on. See
   [public ids](https://bast.readthedocs.io/en/latest/models/#public-ids).
 - **`UUID` fields** (`uuid.UUID`): native `uuid` on PostgreSQL, a 36-character string elsewhere. A callable
   `default=` (`default=uuid4`) is called for each row.

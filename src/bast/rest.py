@@ -37,7 +37,6 @@ and status; anything else is logged on the `bast.rest` logger and answered with 
 """
 
 import logging
-import re
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
 from types import NoneType, UnionType
@@ -66,7 +65,6 @@ from bast.errors import (
     Busy,
     ConfigurationError,
     InvalidInput,
-    NotFound,
     RateLimitUnavailable,
     TooLarge,
     UnsupportedMediaType,

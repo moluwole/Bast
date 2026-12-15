@@ -543,7 +543,7 @@ async def _primary_key(field: SubscriptionField, named: str, caller: _Caller) ->
                 record = await load_record(field.model, parse_path_id(field.model, named))
             except NotFound:
                 raise NotFound() from None
-            return cast(int, record.id)
+            return record.id
     except Exception as exc:
         raise _as_graphql_error(exc, f"subscription {field.name}") from None
 

@@ -280,7 +280,8 @@ async def _check_organization_argument(
     if not isinstance(claimed, int) and organization_id is not None:  # a public id: the action gets the key
         claims = get_hooks().organization_claims
         if claims is not None and await claims.primary_key(claimed) == organization_id:
-            validated.__dict__[spec.organization_argument] = organization_id  # as declared: `int`
+            # As declared (`int`): set without validating again, which takes the public id only.
+            object.__setattr__(validated, spec.organization_argument, organization_id)
             return
     # As the doors record a refused caller: no organization was entered, and only the claimed one is recorded.
     inputs = {"claimed_organization": str(claimed)}

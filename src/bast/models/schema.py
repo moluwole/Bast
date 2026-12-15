@@ -2,7 +2,7 @@
 
 from datetime import datetime
 from decimal import Decimal
-from typing import TYPE_CHECKING, Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any, Optional
 
 from pydantic import AwareDatetime, BaseModel, BeforeValidator, ConfigDict, Field, PlainSerializer, create_model
 
@@ -100,7 +100,8 @@ def build_output_model(model: type["Model"]) -> type[BaseModel]:
         if spec.hidden or spec.name == public:  # secrets never leave through a door; the public id is `id`
             continue
         if spec.name in references:
-            fields[spec.name] = (_PublicId | None if spec.nullable else _PublicId, Field(validation_alias=references[spec.name]))
+            reference: Any = Optional[_PublicId] if spec.nullable else _PublicId  # noqa: UP045  # Annotated has no `|`
+            fields[spec.name] = (reference, Field(validation_alias=references[spec.name]))
             continue
         fields[spec.name] = (_output_type(spec), ...)
     if info.tenant and "organization_id" in references:

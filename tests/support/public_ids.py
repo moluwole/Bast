@@ -4,11 +4,11 @@ primary key reaches a client."""
 
 import os
 import sys
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import httpx
 from pydantic import SecretStr
@@ -20,7 +20,7 @@ from bast.database import engine as bast_db
 from bast.models import registry
 from bast.organizations import Membership, Organization
 from tests.conftest import ALL_FEATURES
-from tests.support import shop_actions as _shop_actions  # noqa: F401  # registers once, outside any snapshot
+from tests.support import shop_actions as _shop_actions  # noqa: F401  # pyright: ignore[reportUnusedImport]  # registers once, outside any snapshot
 from tests.support.shop_models import Customer, Order
 
 SYSTEM = system("test")
@@ -36,7 +36,7 @@ def settings_for(tmp_path: Path, **overrides: Any) -> Settings:
 @asynccontextmanager
 async def public_shop(
     tmp_path: Path, features: Sequence[str] = ALL_FEATURES, *, module: str = APP_MODULE, **settings: Any
-) -> AsyncIterator[Bast]:
+) -> AsyncGenerator[Bast]:
     """The shop (or the app `module`) with public ids, its tables created; dropped, and the models
     configured without public ids again, after. `settings`: overrides."""
     sys.modules.pop(module, None)
@@ -56,7 +56,7 @@ async def public_shop(
 
 
 @asynccontextmanager
-async def http_client(app: Bast) -> AsyncIterator[httpx.AsyncClient]:
+async def http_client(app: Bast) -> AsyncGenerator[httpx.AsyncClient]:
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as c:
         yield c
 
@@ -71,7 +71,7 @@ class Member:
 
     @property
     def org_uid(self) -> str:
-        return str(self.org.uid)  # pyright: ignore[reportAttributeAccessIssue]
+        return uid(self.org)
 
 
 async def make_member(email: str, role: str = "owner") -> Member:
@@ -82,7 +82,7 @@ async def make_member(email: str, role: str = "owner") -> Member:
         await user.save()
         await Membership(user_id=user.id, organization_id=org.id, role=role).save()
     token = issue_access_token(user.id)
-    return Member(org, user, {"Authorization": f"Bearer {token}", "X-Organization": str(org.uid)})  # pyright: ignore[reportAttributeAccessIssue]
+    return Member(org, user, {"Authorization": f"Bearer {token}", "X-Organization": uid(org)})
 
 
 async def make_order(member: Member, total: str = "12.50") -> tuple[Customer, Order]:
@@ -95,7 +95,9 @@ async def make_order(member: Member, total: str = "12.50") -> tuple[Customer, Or
 
 
 def uid(record: Any) -> str:
-    return str(record.uid)
+    """The public id the app-wide setting generated on `record`, as text."""
+    value: object = getattr(record, "uid")
+    return str(value)
 
 
 async def every_pk() -> set[int]:
@@ -117,8 +119,11 @@ def ints_in(value: Any) -> set[int]:
         return {value}
     if isinstance(value, str):
         return {int(value)} if value.isdigit() and len(value) <= 18 else set()
+    found: set[int] = set()
     if isinstance(value, dict):
-        return set().union(*(ints_in(v) for v in value.values())) if value else set()
-    if isinstance(value, list):
-        return set().union(*(ints_in(v) for v in value)) if value else set()
-    return set()
+        for item in cast(dict[str, Any], value).values():
+            found |= ints_in(item)
+    elif isinstance(value, list):
+        for item in cast(list[Any], value):
+            found |= ints_in(item)
+    return found

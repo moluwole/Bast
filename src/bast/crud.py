@@ -154,7 +154,7 @@ def _make_handle(model: type[Model], op: CrudOp, singular: str) -> Callable[...,
             page_args = {key: kwargs.pop(key) for key in ("first", "after")}
             exact = await resolve_filters(model, {key: value for key, value in kwargs.items() if value is not None})
             if exact is None:  # a belongs-to filter names no record this caller can see
-                return Page(items=[], next_cursor=None)
+                return Page[Any](items=[], next_cursor=None)
             return await model.where(**exact).paginate(**page_args)
 
         handle = list_handle

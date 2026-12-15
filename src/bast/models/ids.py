@@ -18,7 +18,7 @@ import base64
 import binascii
 import os
 import re
-from typing import TYPE_CHECKING, Any, ClassVar, Final, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Final, LiteralString, cast
 
 from pydantic import GetCoreSchemaHandler, GetJsonSchemaHandler, TypeAdapter, ValidationError
 from pydantic.json_schema import JsonSchemaValue
@@ -61,11 +61,13 @@ def _public_value(model: "type[Model]", value: object) -> Any:
     if spec.python_type is str:
         if isinstance(value, str) and value and (spec.max_length is None or len(value) <= spec.max_length):
             return value
-        raise PydanticCustomError("public_id", f"Input should be a valid {model.__name__} id")
+        raise PydanticCustomError("public_id", "Input should be a valid {model} id", {"model": model.__name__})
     try:
         return as_uuid(value)
     except (TypeError, ValueError):
-        raise PydanticCustomError("uuid_parsing", f"Input should be a valid {model.__name__} id (a UUID)") from None
+        raise PydanticCustomError(
+            "uuid_parsing", "Input should be a valid {model} id (a UUID)", {"model": model.__name__}
+        ) from None
 
 
 def _primary_key(value: object) -> int:
@@ -73,7 +75,8 @@ def _primary_key(value: object) -> int:
         return _INT.validate_python(value)
     except ValidationError as exc:
         error = exc.errors()[0]
-        raise PydanticCustomError(error["type"], error["msg"]) from None
+        # pydantic's own wording, kept: the type and message an int field gives.
+        raise PydanticCustomError(cast(LiteralString, error["type"]), cast(LiteralString, error["msg"])) from None
 
 
 class RecordRef:

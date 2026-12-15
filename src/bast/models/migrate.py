@@ -212,7 +212,8 @@ def key_app_wide_ai_limits(script: Any) -> None:
     - downgrade: the constraint dropped, the column made nullable, the old index created again (filtered on SQL
       Server to the rows with a key, as `_unique_key` made it), then the row given its NULL key back.
 
-    Any other revision is left alone. `script` is the `MigrationScript` Alembic hands
+    Any other revision is left alone. It is not idempotent (a second run writes the data step twice), so it has
+    one caller, `drop_tables_whole`. `script` is the `MigrationScript` Alembic hands
     `process_revision_directives`; it is changed in place.
     """
     for container in script.upgrade_ops_list:

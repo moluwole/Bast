@@ -93,6 +93,14 @@ def _template(name: str) -> str:
     return (resources.files("bast") / "templates" / "docker" / name).read_text(encoding="utf-8")
 
 
+# The build stage's git, written only when a dependency comes from git (`needs_git`): uv clones it.
+_GIT = """# git: a dependency comes from git (pyproject.toml or uv.lock), and uv clones it.
+RUN apt-get update \\
+    && apt-get install -y --no-install-recommends git \\
+    && rm -rf /var/lib/apt/lists/*
+"""
+
+
 def _fill(text: str, **blocks: str) -> str:
     """Replace each `{{name}}` line with the block `name` (a block is whole lines, or empty)."""
 
@@ -216,15 +224,17 @@ def render(
     has_storage_config: bool,
     has_cache_config: bool = False,
     project: str = "app",
+    git: bool = True,
 ) -> dict[str, str]:
     """Each file's text by its path in the project: `Dockerfile`, `.dockerignore` and `compose.yaml`.
 
     `database` picks the Compose database server (used only with the `database` feature);
     `has_schedule` adds a `scheduler` (with `jobs`); `has_storage_config` (a `config/storage.py`) leaves
     the storage settings to that file's disks; `has_cache_config` (a `config/cache.py`) leaves `CACHE_STORE`
-    to that file's stores; `project` names the image Compose builds (`<project>:dev`)."""
+    to that file's stores; `project` names the image Compose builds (`<project>:dev`); `git` installs git in
+    the build stage, which a dependency from git needs (`needs_git`) and Bast from PyPI does not."""
     return {
-        "Dockerfile": _template("Dockerfile.tmpl"),
+        "Dockerfile": _fill(_template("Dockerfile.tmpl"), git=_GIT if git else ""),
         ".dockerignore": _template("dockerignore.tmpl"),
         "compose.yaml": _compose(
             features,
@@ -272,12 +282,88 @@ def bast_extras(pyproject_text: str) -> set[str] | None:
     return found
 
 
-def has_bast_source(pyproject_text: str) -> bool:
-    """Whether a pyproject.toml has a `[tool.uv.sources]` entry for Bast. Raises `tomllib.TOMLDecodeError`."""
-    tool: object = tomllib.loads(pyproject_text).get("tool")
+def _requirements(data: dict[str, Any]) -> list[str]:
+    """The requirement strings of `[project] dependencies` and `optional-dependencies` (what the image installs)."""
+    project: object = data.get("project")
+    if not isinstance(project, dict):
+        return []
+    found: list[object] = []
+    dependencies: object = cast("dict[str, Any]", project).get("dependencies")
+    if isinstance(dependencies, list):
+        found += cast("list[object]", dependencies)
+    optional: object = cast("dict[str, Any]", project).get("optional-dependencies")
+    if isinstance(optional, dict):
+        for group in cast("dict[str, Any]", optional).values():
+            if isinstance(group, list):
+                found += cast("list[object]", group)
+    return [requirement for requirement in found if isinstance(requirement, str)]
+
+
+def _uv_sources(data: dict[str, Any]) -> dict[str, Any]:
+    """`[tool.uv.sources]`, or an empty table."""
+    tool: object = data.get("tool")
     uv: object = cast("dict[str, Any]", tool).get("uv") if isinstance(tool, dict) else None
     sources: object = cast("dict[str, Any]", uv).get("sources") if isinstance(uv, dict) else None
-    return isinstance(sources, dict) and any(_normalised(str(name)) == "bast" for name in cast("dict[str, Any]", sources))
+    return cast("dict[str, Any]", sources) if isinstance(sources, dict) else {}
+
+
+def has_bast_source(pyproject_text: str) -> bool:
+    """Whether a pyproject.toml has a `[tool.uv.sources]` entry for Bast, of any kind (git, a URL, a path).
+    A project from `panther new` on a release has none: its Bast comes from PyPI, pinned in the requirement
+    (`bast_specifier`). Raises `tomllib.TOMLDecodeError`."""
+    return any(_normalised(str(name)) == "bast" for name in _uv_sources(tomllib.loads(pyproject_text)))
+
+
+def bast_specifier(pyproject_text: str) -> str | None:
+    """What the `[project] dependencies` Bast requirement asks for after its extras: a version specifier
+    (`==2.0.0a1`, spaces removed) or a direct reference (`@ git+https://...`); None when it asks for no
+    version (`Bast[sqlite]`, which PyPI answers with the old 1.x) or there is no Bast requirement. The first
+    Bast requirement with one wins. Raises `tomllib.TOMLDecodeError`."""
+    project: object = tomllib.loads(pyproject_text).get("project")
+    dependencies: object = cast("dict[str, Any]", project).get("dependencies") if isinstance(project, dict) else None
+    if not isinstance(dependencies, list):
+        return None
+    for dependency in cast("list[object]", dependencies):
+        if not isinstance(dependency, str) or not (match := _REQUIREMENT.match(dependency)):
+            continue
+        if _normalised(match.group(1)) != "bast":
+            continue
+        rest = dependency[match.end() :].split(";", 1)[0].strip()
+        if rest.startswith("@"):
+            return "@ " + rest[1:].strip()
+        if rest:
+            return re.sub(r"\s+", "", rest)
+    return None
+
+
+_GIT_REFERENCE = re.compile(r"@\s*git\+")
+
+
+def needs_git(pyproject_text: str, lock_text: str | None) -> bool:
+    """Whether building the project needs git: a `[tool.uv.sources]` entry with `git` (Bast from a
+    development build, or any other package), a requirement `name @ git+...`, or a git source in uv.lock
+    (`lock_text`, None when there is none). A uv.lock that is not TOML is taken as needing it, so the
+    build fails on the lock, not on a missing git. Raises `tomllib.TOMLDecodeError` for the pyproject."""
+    data = tomllib.loads(pyproject_text)
+    for source in _uv_sources(data).values():
+        entries = cast("list[object]", source) if isinstance(source, list) else [source]
+        if any(isinstance(entry, dict) and "git" in entry for entry in entries):
+            return True
+    if any(_GIT_REFERENCE.search(requirement) for requirement in _requirements(data)):
+        return True
+    if lock_text is None:
+        return False
+    try:
+        packages: object = tomllib.loads(lock_text).get("package")
+    except tomllib.TOMLDecodeError:
+        return True
+    if not isinstance(packages, list):
+        return False
+    for package in cast("list[object]", packages):
+        source: object = cast("dict[str, Any]", package).get("source") if isinstance(package, dict) else None
+        if isinstance(source, dict) and "git" in source:
+            return True
+    return False
 
 
 def missing_extras(pyproject_text: str, needed: set[str]) -> set[str]:

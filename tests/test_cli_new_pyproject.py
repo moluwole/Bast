@@ -1,7 +1,10 @@
 """`panther new` writes a `pyproject.toml` so the project can be built with uv (and into a Docker image)."""
 
 import json
+import os
 import re
+import shutil
+import subprocess
 import tomllib
 from importlib.metadata import PathDistribution
 from pathlib import Path
@@ -11,10 +14,12 @@ import pytest
 from click.testing import CliRunner
 from packaging.requirements import Requirement
 
+import bast
 from bast.cli import main
 
 runner = CliRunner()
 COMMIT = "a" * 40
+EDITABLE = json.dumps({"url": "file:///src/Bast", "dir_info": {"editable": True}})
 
 
 def _direct_url(monkeypatch: pytest.MonkeyPatch, content: str | None) -> None:
@@ -29,15 +34,31 @@ def _direct_url(monkeypatch: pytest.MonkeyPatch, content: str | None) -> None:
     monkeypatch.setattr(PathDistribution, "read_text", read_text)
 
 
-def _new(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str = "shop") -> tuple[str, dict[str, Any]]:
+def _version(monkeypatch: pytest.MonkeyPatch, version: str, *, module: str | None = None) -> None:
+    """Pretend the installed Bast's metadata says `version`, and the running `bast` module `module` (the same
+    by default)."""
+    monkeypatch.setattr(PathDistribution, "version", property(lambda self: version))
+    monkeypatch.setattr(bast, "__version__", version if module is None else module)
+
+
+def _release(monkeypatch: pytest.MonkeyPatch, version: str = "2.0.0a1") -> None:
+    """Pretend Bast `version` was installed from a package index: no `direct_url.json`."""
+    _direct_url(monkeypatch, None)
+    _version(monkeypatch, version)
+
+
+def _new(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str = "shop", *options: str
+) -> tuple[str, dict[str, Any]]:
     monkeypatch.chdir(tmp_path)
-    result = runner.invoke(main, ["new", name])
+    result = runner.invoke(main, ["new", name, *options])
     assert result.exit_code == 0, result.output
     text = (tmp_path / name / "pyproject.toml").read_text(encoding="utf-8")
     return text, tomllib.loads(text)
 
 
 def test_new_writes_a_pyproject(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _direct_url(monkeypatch, EDITABLE)
     _, data = _new(tmp_path, monkeypatch)
     assert data["project"]["requires-python"] == ">=3.12"
     (dependency,) = data["project"]["dependencies"]
@@ -59,7 +80,7 @@ def test_new_pins_the_installed_commit(tmp_path: Path, monkeypatch: pytest.Monke
 
 @pytest.mark.parametrize(
     "content",
-    [None, json.dumps({"url": "file:///src/Bast", "dir_info": {"editable": True}}), "not json", "[]"],
+    [EDITABLE, "not json", "[]", ""],  # any direct_url.json: not installed from an index
 )
 def test_new_without_a_vcs_commit_follows_main(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, content: str | None
@@ -119,6 +140,7 @@ def test_new_follows_main_when_bast_is_not_installed(tmp_path: Path, monkeypatch
         raise importlib.metadata.PackageNotFoundError(name)
 
     monkeypatch.setattr(importlib.metadata, "distribution", missing)
+    monkeypatch.setattr(importlib.metadata, "version", missing)
     _, data = _new(tmp_path, monkeypatch)
     assert data["tool"]["uv"]["sources"]["bast"]["branch"] == "main"
 
@@ -153,3 +175,118 @@ def test_new_refuses_a_project_named_bast(tmp_path: Path, monkeypatch: pytest.Mo
     assert result.exit_code == 2
     assert "depend on itself" in result.output
     assert not (tmp_path / name).exists()
+
+
+# A release from PyPI, or a development build
+
+
+@pytest.mark.parametrize("version", ["2.0.0a1", "2.0.0b2", "2.0.0rc1", "2.0.0", "2.1.3", "2.0.0.post1"])
+def test_new_from_a_release_pins_bast_on_pypi(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version: str) -> None:
+    _release(monkeypatch, version)
+    text, data = _new(tmp_path, monkeypatch)
+    (dependency,) = data["project"]["dependencies"]
+    assert dependency == f"Bast[sqlite]=={version}"  # exact: uv and pip skip a pre-release otherwise
+    assert "sources" not in data["tool"]["uv"]
+    assert "git" not in text
+    assert data["tool"]["uv"]["package"] is False
+
+
+@pytest.mark.parametrize(
+    ("option", "extras", "needs"),
+    [("--pages", "sqlite,views", "views"), ("--sign-in", "sqlite,auth,views", "views,auth,sqlite")],
+)
+def test_new_from_a_release_keeps_the_pin_with_pages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, option: str, extras: str, needs: str
+) -> None:
+    _release(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    result = runner.invoke(main, ["new", "shop", option])
+    assert result.exit_code == 0, result.output
+    data = tomllib.loads((tmp_path / "shop" / "pyproject.toml").read_text(encoding="utf-8"))
+    assert data["project"]["dependencies"] == [f"Bast[{extras}]==2.0.0a1"]
+    assert "sources" not in data["tool"]["uv"]
+    assert f"It needs: pip install 'Bast[{needs}]==2.0.0a1'\n" in result.output
+
+
+@pytest.mark.parametrize(
+    "version",
+    [
+        "2.0.0a2.dev0",  # a dev segment: built between releases
+        "2.0.0a1+g0123abc",  # a local segment: never on PyPI
+        "2.1.0.dev3+dirty",
+        "2.0.0-alpha1",  # not in normal form: not how a release is published
+        "not a version",
+    ],
+)
+def test_new_from_a_development_version_keeps_the_git_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version: str
+) -> None:
+    _direct_url(monkeypatch, None)
+    _version(monkeypatch, version)
+    _, data = _new(tmp_path, monkeypatch)
+    assert data["project"]["dependencies"] == ["Bast[sqlite]"]
+    assert data["tool"]["uv"]["sources"]["bast"] == {"git": "https://github.com/moluwole/Bast", "branch": "main"}
+
+
+def test_new_from_an_editable_checkout_of_a_release_version_keeps_the_git_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _direct_url(monkeypatch, EDITABLE)
+    _version(monkeypatch, "2.0.0a1")
+    _, data = _new(tmp_path, monkeypatch)
+    assert data["project"]["dependencies"] == ["Bast[sqlite]"]
+    assert data["tool"]["uv"]["sources"]["bast"]["branch"] == "main"
+
+
+def test_new_from_a_git_install_of_a_release_version_pins_its_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A commit after a release still says the release's version: only an index install is that release."""
+    _direct_url(monkeypatch, json.dumps({"url": "https://github.com/moluwole/Bast", "vcs_info": {"vcs": "git", "commit_id": COMMIT}}))
+    _version(monkeypatch, "2.0.0a1")
+    _, data = _new(tmp_path, monkeypatch)
+    assert data["project"]["dependencies"] == ["Bast[sqlite]"]
+    assert data["tool"]["uv"]["sources"]["bast"]["rev"] == COMMIT
+
+
+def test_new_keeps_the_git_source_when_the_running_bast_is_not_the_installed_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A checkout on PYTHONPATH in front of an installed release runs other code than the release's."""
+    _direct_url(monkeypatch, None)
+    _version(monkeypatch, "2.0.0a1", module="2.0.0a2")
+    _, data = _new(tmp_path, monkeypatch)
+    assert data["project"]["dependencies"] == ["Bast[sqlite]"]
+    assert data["tool"]["uv"]["sources"]["bast"]["branch"] == "main"
+
+
+def test_new_from_a_development_build_says_to_install_bast_without_a_pin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _direct_url(monkeypatch, EDITABLE)
+    monkeypatch.chdir(tmp_path)
+    result = runner.invoke(main, ["new", "shop", "--pages"])
+    assert result.exit_code == 0, result.output
+    assert "It needs: pip install 'Bast[views]'\n" in result.output
+
+
+@pytest.mark.skipif(shutil.which("uv") is None, reason="needs uv to lock the project")
+def test_a_new_project_from_a_release_resolves_bast_2_on_pypi(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """End to end: `uv lock` resolves the generated project to Bast 2.0.0a1 on PyPI, not 1.x. Needs the
+    network (PyPI), like tests/release; 2.0.0a1 is the first Bast 2 there, so it stays resolvable."""
+    _release(monkeypatch, "2.0.0a1")
+    _new(tmp_path, monkeypatch)
+    project = tmp_path / "shop"
+    environment = {
+        key: value for key, value in os.environ.items() if not key.startswith(("UV_", "VIRTUAL_ENV"))
+    }
+    locked = subprocess.run(
+        ["uv", "lock", "--no-config", "--default-index", "https://pypi.org/simple"],
+        cwd=project, capture_output=True, text=True, timeout=300, check=False, env=environment,
+    )  # fmt: skip
+    assert locked.returncode == 0, locked.stderr
+    lock = tomllib.loads((project / "uv.lock").read_text(encoding="utf-8"))
+    (bast_package,) = [package for package in lock["package"] if package["name"] == "bast"]
+    assert bast_package["version"] == "2.0.0a1"
+    assert bast_package["source"] == {"registry": "https://pypi.org/simple"}
+    assert {package["name"] for package in lock["package"]} >= {"aiosqlite", "sqlalchemy", "starlette"}

@@ -19,12 +19,13 @@ For production you build the image and run it on your own platform; see
   older project needs one; see [Troubleshooting](#troubleshooting).
 - With the `database` feature, a committed migration (`panther migration:create`). The stack's
   `migrate` step runs `panther migration:run` from the image.
-- Network access to GitHub while the image builds. The `pyproject.toml` that `panther new` writes takes
-  Bast from its GitHub repository, and the commit `uv.lock` pins must be there (see
-  [Official image: not yet](#official-image-not-yet)).
+- Network access to PyPI while the image builds, where the `pyproject.toml` that `panther new` writes
+  takes Bast from (`Bast[sqlite]==2.0.0a1`). A project made by a development build of Bast takes it from
+  GitHub instead, with a `[tool.uv.sources]` entry: then the build needs GitHub, and the commit `uv.lock`
+  pins must be there (see [Official image: not yet](#official-image-not-yet)).
 - A `uv.lock` that pins a Bast with `panther docker` in it. The files call `python -m bast.health` and
-  `--heartbeat`, which an older Bast lacks. A project locked before this release must run
-  `uv lock --upgrade-package bast` (or move the `rev` in `[tool.uv.sources]`) before it builds.
+  `--heartbeat`, which an older Bast lacks. A project locked to an older Bast must move its pin (or the
+  `rev` in `[tool.uv.sources]`) and run `uv lock --upgrade-package bast` before it builds.
 
 ## Steps
 
@@ -397,11 +398,12 @@ Bast does not publish a Docker image, and `panther docker` does not assume one. 
 `Dockerfile` builds on the official `python` image, pinned by digest, and installs your app and its
 locked dependencies, Bast included.
 
-**Why.** Bast 2 is a pre-release (`2.0.0a1`), and the `pyproject.toml` that `panther new` writes takes it
-from GitHub rather than PyPI. An image of Bast alone would not run an app anyway, because what an app needs is its own
-code and its locked dependencies. So today Bast comes from its GitHub repository, as the
-`[tool.uv.sources]` entry in your `pyproject.toml` says, and `uv.lock` pins the exact commit. Nothing is
-published, signed or pushed to a registry for Bast, and no registry account exists for it.
+**Why.** An image of Bast alone would not run an app, because what an app needs is its own code and
+its locked dependencies. So Bast comes into your image the way your `pyproject.toml` asks for it: from
+PyPI at the pinned release (`Bast[sqlite]==2.0.0a1`, as `panther new` writes it), or, for a project made
+by a development build, from its GitHub repository at the commit `uv.lock` pins. The `Dockerfile` installs
+git only in that second case. Nothing is published, signed or pushed to a registry for Bast, and no
+registry account exists for it.
 
 **The later path.** If an official image is published, once there is a release to put in it, the
 decisions still to make are:
@@ -462,8 +464,9 @@ project stay out of the image, and that `PORT` moves the server and its health c
 | `Error: Dockerfile, .dockerignore, compose.yaml already exist; nothing was written. Pass --force to replace them.` | The files are there, and `panther docker` will not overwrite yours. Review them, then pass `--force`. `compose.override.yaml` is never touched |
 | There is no `config/app.py` here | Run `panther docker` in the folder that holds `config/app.py` |
 | The build stops at the dependencies step, or `uv sync --locked` says the lock needs updating | There is no `uv.lock`, or it is older than `pyproject.toml`. Run `uv lock` and commit it |
-| `panther docker` printed a `uv add` line | The Bast requirement in `pyproject.toml` lacks extras the features need. Run the line, then `uv lock` |
-| The build cannot clone Bast | The build fetches Bast from GitHub at the locked commit. It needs network access, and the commit must be on GitHub. Pin `rev` in `[tool.uv.sources]` |
+| `panther docker` printed a `uv add` line | The Bast requirement in `pyproject.toml` lacks extras the features need, or asks for no version and has no source (PyPI would give the old 1.x). Run the line, then `uv lock` |
+| `uv lock` or the build picks Bast 1.x | The requirement is a bare `Bast[...]`. Pin the release: `Bast[sqlite]==2.0.0a1` |
+| The build cannot clone Bast | The project takes Bast from GitHub (a `[tool.uv.sources]` entry from a development build) at the locked commit. It needs network access, and the commit must be on GitHub. Pin `rev` in `[tool.uv.sources]`, or depend on a release from PyPI instead |
 | `required variable APP_KEY is missing a value` | Compose has no `APP_KEY`. Export it, or put it in a `.env` next to `compose.yaml` (`panther generate:key`) |
 | `429 Too Many Requests` or `toomanyrequests` while pulling an image | Docker Hub limits anonymous pulls. Wait, or log in to Docker Hub yourself and run again |
 | `Could not reach the database` in the app's log | The URL is wrong, often a `DB_PASSWORD` with a character outside letters, digits and `- . _ ~`. Use only those |
@@ -471,7 +474,7 @@ project stay out of the image, and that `PORT` moves the server and its health c
 | `worker` or `scheduler` is `unhealthy` | The heartbeat file is missing or older than 60 seconds: read `docker compose logs worker`. A worker that cannot reach Redis exits at start-up instead |
 | `Unhealthy: the heartbeat ... is stale` or `is missing` | What `panther health --heartbeat` prints when the process stopped or never started, or `--heartbeat` was not given to it |
 | `The heartbeat directory ... does not exist` | `--heartbeat` names a directory that is not there. Use a path in `/tmp` or create the directory |
-| `No module named bast.health`, or `No such option: --heartbeat` | `uv.lock` pins a Bast older than `panther docker`. Run `uv lock --upgrade-package bast` (or move the `rev` in `[tool.uv.sources]`), then build again |
+| `No module named bast.health`, or `No such option: --heartbeat` | `uv.lock` pins a Bast older than `panther docker`. Move the pin in `pyproject.toml` (or the `rev` in `[tool.uv.sources]`), run `uv lock --upgrade-package bast`, then build again |
 | A worker run with `docker run` is `unhealthy` | It kept the image's web `HEALTHCHECK`. Pass `--health-cmd "python -m bast.health --heartbeat ..."` or `--no-healthcheck`; see [Build and run the image](#build-and-run-the-image) |
 | `config/schedule.py has no entries, so compose.yaml has no scheduler` | The schedule is empty, and a scheduler would exit at start. Add entries, then run `panther docker --force` |
 | `compose.yaml is a directory; remove it first. Nothing was written.` | Something other than a file is in the way, or the file or folder is not writable. Fix it and run again: nothing was changed |
@@ -481,7 +484,7 @@ project stay out of the image, and that `PORT` moves the server and its health c
 | `port is already allocated` on 8000 or 8333 | Another process uses it. Stop it, or change the port in `compose.override.yaml` with `ports: !override` (Compose 2.24 or later) |
 | `docker compose` says the app is `unhealthy` | The `/health` call failed. Read `docker compose logs app`. Compose does not restart it for that |
 | A migration is "not found" in the container | `migrations/` is not in the image, or `.dockerignore` excludes it |
-| An older project has no `pyproject.toml` | `panther new` now writes one. Add one by hand with a `Bast` requirement and the `[tool.uv.sources]` entry shown in a new project, then `uv lock` |
+| An older project has no `pyproject.toml` | `panther new` now writes one. Add one by hand with the pinned `Bast` requirement shown in a new project (`Bast[sqlite]==2.0.0a1`), then `uv lock` |
 
 ## Related
 

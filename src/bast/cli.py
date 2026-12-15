@@ -896,12 +896,50 @@ def _bast_commit() -> str | None:
     return commit if isinstance(commit, str) and re.fullmatch(r"[0-9a-f]{40}", commit) else None
 
 
+# A public release version in the normal form PyPI publishes: no dev segment (`.dev3`), no local one (`+g1a2b`).
+_RELEASE_VERSION = re.compile(r"[0-9]+(?:\.[0-9]+)*(?:(?:a|b|rc)[0-9]+)?(?:\.post[0-9]+)?")
+
+
+def _bast_release() -> str | None:
+    """The running Bast's version when it is a release from a package index, which a new project can take
+    from PyPI; None for a development build, which it takes from git (`_bast_source`).
+
+    It is a release when all of these hold: the installed distribution has no `direct_url.json` (it was
+    installed from an index, not from git, a local path or an editable checkout, any of which can carry a
+    release's version on other code); its version is a public release in normal form, with no dev or local
+    segment; and the `bast` module running is that version (not a checkout on `sys.path` in front of it)."""
+    import bast
+
+    try:
+        distribution = importlib.metadata.distribution("Bast")
+        if distribution.read_text("direct_url.json") is not None:
+            return None
+        version = distribution.version or ""  # None when the metadata has no Version
+    except (importlib.metadata.PackageNotFoundError, ValueError, OSError):
+        return None
+    if not _RELEASE_VERSION.fullmatch(version) or version != bast.__version__:
+        return None
+    return version
+
+
+def _bast_requirement(extras: str) -> str:
+    """The Bast requirement for these extras: pinned to the running release (an exact pin, as uv and pip
+    take a pre-release only when the requirement names one), or bare for a development build."""
+    release = _bast_release()
+    return f"Bast[{extras}]=={release}" if release else f"Bast[{extras}]"
+
+
 def _bast_source() -> str:
-    """The uv source for Bast in a new project's pyproject.toml. Bast is not on PyPI (the name there
-    is the old 1.x), so it comes from git: `_bast_commit()`, else `main`."""
+    """The `[tool.uv.sources]` table for Bast in a new project's pyproject.toml, as lines to append: empty
+    for a release (`_bast_release`), whose Bast comes from PyPI; for a development build, git, at
+    `_bast_commit()` when it was installed from a commit of the Bast repository, else following `main`."""
+    if _bast_release():
+        return ""
     if commit := _bast_commit():
-        return f'{{ git = "{_BAST_REPOSITORY}", rev = "{commit}" }}'
-    return f'{{ git = "{_BAST_REPOSITORY}", branch = "main" }}  # follows main: pin a commit with rev = "<sha>"'
+        source = f'{{ git = "{_BAST_REPOSITORY}", rev = "{commit}" }}'
+    else:
+        source = f'{{ git = "{_BAST_REPOSITORY}", branch = "main" }}  # follows main: pin a commit with rev = "<sha>"'
+    return f"\n[tool.uv.sources]\nbast = {source}\n"
 
 
 _PROJECT_NAME = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9_-])?")
@@ -966,7 +1004,7 @@ def _with_pages(root: Path, *, sign_in: bool) -> None:
     _replace_once(root / "config" / "app.py", "features: list[str] = []", f"features: list[str] = {features}")
     _replace_once(root / "app.py", '"actions", "notifications"]', '"actions", "notifications", "views"]')
     extras = "sqlite,auth,views" if sign_in else "sqlite,views"
-    _replace_once(root / "pyproject.toml", '"Bast[sqlite]"', f'"Bast[{extras}]"')
+    _replace_once(root / "pyproject.toml", '"Bast[sqlite]', f'"Bast[{extras}]')  # keeps a release's pin
     if sign_in:
         _replace_once(root / ".env", "# DATABASE_URL=", f"DATABASE_URL={_DEVELOPMENT_DATABASE}")
 
@@ -1008,7 +1046,9 @@ def new(name: str, pages: bool, sign_in: bool) -> None:
         destination.parent.mkdir(parents=True, exist_ok=True)
         text = _template("project", *source.split("/"))
         if target == "pyproject.toml":
-            text = Template(text).substitute(name=_distribution_name(name), bast_source=_bast_source())
+            text = Template(text).substitute(
+                name=_distribution_name(name), bast_requirement=_bast_requirement("sqlite"), bast_source=_bast_source()
+            )
         destination.write_text(text, encoding="utf-8")
     env = root / ".env"
     env.touch(mode=0o600)
@@ -1018,13 +1058,13 @@ def new(name: str, pages: bool, sign_in: bool) -> None:
         _with_pages(root, sign_in=sign_in)
     click.echo(f"Created {name}/ with a new APP_KEY in {name}/.env")
     if sign_in:
-        click.echo("It needs: pip install 'Bast[views,auth,sqlite]'")
+        click.echo(f"It needs: pip install '{_bast_requirement('views,auth,sqlite')}'")
         click.echo(
             f"Next: cd {name} && panther migration:create -m init && panther migration:run && panther run   "
             "(register a user with POST /api/auth/register, then sign in at /sign-in)"
         )
     elif pages:
-        click.echo("It needs: pip install 'Bast[views]'")
+        click.echo(f"It needs: pip install '{_bast_requirement('views')}'")
         click.echo(f"Next: cd {name} && panther run   (the home page is views/home.py)")
     else:
         click.echo(f"Next: cd {name} && panther run   (features are chosen in config/app.py)")
@@ -1088,9 +1128,11 @@ def _check_writable(files: dict[str, str], *, force: bool) -> None:
 
 
 def _extras_advice(features: tuple[str, ...], database: "Database") -> None:
-    """Say which Bast extras pyproject.toml lacks for the features, as the `uv add` line that adds them; the
-    line also gives the git source when pyproject.toml has none (Bast on PyPI is the old 1.x)."""
-    from bast.docker import bast_extras, has_bast_source, missing_extras, required_extras
+    """Say which Bast extras pyproject.toml lacks for the features, as the `uv add` line that adds them. The
+    line keeps the requirement's own version or reference; when it has none and there is no
+    `[tool.uv.sources]` entry (PyPI would give the old 1.x), it pins the running release
+    (`_bast_release`), or for a development build gives the git source."""
+    from bast.docker import bast_extras, bast_specifier, has_bast_source, missing_extras, required_extras
 
     path = Path("pyproject.toml")
     if not path.is_file():
@@ -1107,19 +1149,51 @@ def _extras_advice(features: tuple[str, ...], database: "Database") -> None:
         click.echo(f"WARNING: pyproject.toml could not be read ({exc}), so its Bast extras were not checked.", err=True)
         return
     missing = missing_extras(text, required_extras(features, database))
-    sourced = has_bast_source(text)
+    specifier = bast_specifier(text)
+    sourced = specifier is not None or has_bast_source(text)
     if not missing and sourced:
         return
     extras = ",".join(sorted(missing | (asked or set())))
-    line = f"uv add 'Bast[{extras}]'" if extras else "uv add Bast"
-    if not sourced:
-        commit = _bast_commit()
-        line += f" --git {_BAST_REPOSITORY} " + (f"--rev {commit}" if commit else "--branch main")
+    requirement = f"Bast[{extras}]" if extras else "Bast"
+    suffix = ""
+    if specifier is not None:
+        requirement += f" {specifier}" if specifier.startswith("@") else specifier
+    elif not sourced:
+        if release := _bast_release():
+            requirement += f"=={release}"
+        else:
+            commit = _bast_commit()
+            suffix = f" --git {_BAST_REPOSITORY} " + (f"--rev {commit}" if commit else "--branch main")
+    line = f"uv add '{requirement}'{suffix}"
     reasons = [
         *(["its Bast lacks extras these features need"] if missing else []),
-        *([] if sourced else ["it has no [tool.uv.sources] entry for Bast, which would come from PyPI (the old 1.x)"]),
+        *(
+            []
+            if sourced
+            else ["its Bast asks for no version and has no [tool.uv.sources] entry, so PyPI would give the old 1.x"]
+        ),
     ]
     click.echo(f"pyproject.toml: {'; '.join(reasons)}. Fix it with:\n  {line}")
+
+
+def _docker_needs_git() -> bool:
+    """Whether the image's build stage needs git (`bast.docker.needs_git`): yes when pyproject.toml is
+    missing or unreadable, so the Dockerfile still builds a project whose Bast comes from git."""
+    from bast.docker import needs_git
+
+    try:
+        pyproject = Path("pyproject.toml").read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return True
+    lock = Path("uv.lock")
+    try:
+        lock_text = lock.read_text(encoding="utf-8") if lock.is_file() else None
+    except (OSError, UnicodeDecodeError):
+        return True
+    try:
+        return needs_git(pyproject, lock_text)
+    except tomllib.TOMLDecodeError:
+        return True
 
 
 @main.command("docker")
@@ -1165,6 +1239,7 @@ def docker(database: str | None, force: bool) -> None:
         has_storage_config=has_storage_config,
         has_cache_config=has_cache_config,
         project=_project_name(),
+        git=_docker_needs_git(),
     )
     _check_writable(files, force=force)
     for name, text in files.items():

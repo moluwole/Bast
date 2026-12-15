@@ -46,7 +46,10 @@ that has files in it, a file, or a symbolic link is refused. The project has no 
 `.env` that holds a fresh `APP_KEY` (mode `0600`) and `DEBUG=true` (the local `.env` is for development;
 `DEBUG=true` turns on the GraphiQL playground, see [`run`](#run)), a `.env.example` (with `DEBUG`
 off), a `.gitignore`, a `pyproject.toml` for [uv](https://docs.astral.sh/uv/) (the project's name, Python 3.12 or
-newer, a dependency on `Bast[sqlite]` and the `[tool.uv.sources]` entry that fetches Bast from GitHub: pinned to the
+newer and a dependency on Bast. From a release of Bast installed from PyPI, that is the same release from PyPI with an
+exact pin, such as `Bast[sqlite]==2.0.0a1`, and no `[tool.uv.sources]` entry. From a development build (an editable
+checkout, a git install, any install that did not come from a package index, or a version with a dev or local
+segment), it is `Bast[sqlite]` and a `[tool.uv.sources]` entry that fetches Bast from GitHub: pinned to the
 commit you installed from when that is a GitHub install, otherwise to the `main` branch, with a comment to pin it),
 `app.py` (with a `create_app(settings)` factory),
 `config/app.py`, empty `models/`, `actions/`, `policies/` and `notifications/` packages (`app.py` lists all four in `modules`), and a test setup: `pytest.ini`
@@ -968,9 +971,15 @@ Then: docker compose up --build
 ```
 
 It never edits `pyproject.toml`. When the features need Bast extras the project does not ask for,
-it prints the `uv add` line that adds them, and when there is no `uv.lock` it says to run `uv lock`.
-Without a `[tool.uv.sources]` entry for Bast, it prints a `uv add` line with `--git` as well, so the
-project takes Bast from GitHub as `panther new` sets it up.
+it prints the `uv add` line that adds them, keeping the requirement's version (`==2.0.0a1`) or reference.
+When there is no `uv.lock` it says to run `uv lock`. A Bast requirement with no version and no
+`[tool.uv.sources]` entry would get the old 1.x from PyPI, so for that it prints a `uv add` line that
+pins the running release (`'Bast[jobs]==2.0.0a1'`), or with `--git` when the running Bast is a
+development build, as `panther new` would have set it up.
+
+The `Dockerfile` installs git in its build stage only when a dependency comes from git: a `git` entry in
+`[tool.uv.sources]`, a `name @ git+...` requirement, or a git source in `uv.lock`. A project that takes
+Bast from PyPI builds without git.
 
 With `storage` and a `config/storage.py`, `compose.yaml` sets no `STORAGE_DISK` or `SPACES_*`.
 It passes the server's address as `DEV_S3_*` variables, and `panther docker` prints a snippet to add

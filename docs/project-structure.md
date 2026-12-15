@@ -178,10 +178,21 @@ A first test and the setup that gives every test a fresh app with a throwaway da
 ### `pyproject.toml`
 
 `pyproject.toml` is for [uv](https://docs.astral.sh/uv/) and for `panther docker`. It names the project,
-asks for Python 3.12 or newer, and depends on `Bast[sqlite]`. It also has a
-`[tool.uv.sources]` entry that fetches Bast from its GitHub repository: pinned to the commit you installed
+asks for Python 3.12 or newer, and depends on Bast from PyPI, pinned to the release that made it:
+
+```toml
+dependencies = ["Bast[sqlite]==2.0.0a1"]
+```
+
+The pin is exact because Bast 2 is a pre-release, and uv and pip skip a pre-release unless the
+requirement names one. A plain `Bast[sqlite]` would resolve to the old 1.x. Move to a newer release by
+changing the version, then run `uv lock`.
+
+A `panther new` from a development build of Bast (a checkout, a git install, or a version with a dev or
+local segment such as `2.0.0a2.dev0`) cannot pin a release. Its project depends on `Bast[sqlite]` and has a
+`[tool.uv.sources]` entry that fetches Bast from its GitHub repository instead. That entry is pinned to the commit you installed
 from when that is a GitHub install, otherwise to the `main` branch, with a comment to pin a commit.
-Nothing reads it until you build an image: see [Deploy with Docker](how-to/docker.md).
+Nothing reads `pyproject.toml` until you build an image: see [Deploy with Docker](how-to/docker.md).
 
 ### `.env`, `.env.example` and `.gitignore`
 

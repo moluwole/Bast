@@ -399,8 +399,9 @@ def _check_references(session: Session, ctx: Context | None, obj: Model, state: 
 def _check_reference(
     session: Session, ctx: Context | None, obj: Model, column: str, target: type[Model], target_id: Any
 ) -> None:
+    named = "" if target.__bast__.public_id is not None else f" {target_id}"  # a client never sees a public model's key
     missing = InvalidInput(
-        f"{column}: no {target.__name__} with id {target_id}",
+        f"{column}: no {target.__name__} with id{named}",
         details={column: f"No {target.__name__} with this id"},
     )
     if isinstance(target_id, bool) or not isinstance(target_id, int) or not -(2**63) <= target_id < 2**63:

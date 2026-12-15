@@ -12,8 +12,9 @@ Routing (everything under `/api`; `{id}` is the record id):
     any other action                 POST /api/{name}
 
 `{plural}` and `{name}` are kebab-cased (`order_items` -> `order-items`). `{id}` fills the first
-record parameter (`<param>_id`); it must be a non-negative integer of at most 18 digits, anything
-else is `not_found` (a route never reveals what an id looks like). POST and PATCH take a JSON
+record parameter (`<param>_id`); it must be a non-negative integer of at most 18 digits, or for a model
+with a public id (`bast.models.ids`) that public id (an integer then names nothing); anything else is
+`not_found` (a route never reveals what an id looks like). POST and PATCH take a JSON
 object body (an empty body is `{}`); GET and DELETE take query parameters, each at most once. The
 URL's id may not also be sent as input.
 

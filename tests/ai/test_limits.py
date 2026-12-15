@@ -270,6 +270,76 @@ async def test_concurrent_first_limits_with_no_organization_make_one_row(app: Ba
         assert [(r.organization_id, r.limit_micros) for r in await AiLimit.query().get()] == [(NO_ORGANIZATION, 13_000_000)]
 
 
+async def test_first_limits_that_all_read_no_row_still_make_one(app: Bast, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The race forced (Cody L3, Quinn L5): every call reads no row before any inserts, so all but one insert is
+    refused by the key, on every database."""
+    from bast.ai.models import AiLimit
+    from bast.ai.usage_store import NO_ORGANIZATION
+
+    _allow_setting_limits()
+    callers = 4
+    all_read = asyncio.Barrier(callers)
+    save = AiLimit.save
+
+    async def after_every_read(self: AiLimit) -> None:
+        if self.id is None:  # an insert: every caller has read by now
+            await asyncio.wait_for(all_read.wait(), timeout=10)
+        await save(self)
+
+    monkeypatch.setattr(AiLimit, "save", after_every_read)
+    results = await asyncio.gather(*(_set_limit(None, str(n)) for n in range(1, callers + 1)), return_exceptions=True)
+    refused = [result for result in results if isinstance(result, BaseException)]
+    assert len(refused) == callers - 1, results
+    assert all(isinstance(error, InvalidInput) and "try again" in str(error) for error in refused), refused
+    monkeypatch.undo()
+    async with in_org(None, "test.read"):
+        [row] = await AiLimit.query().get()
+    assert row.organization_id == NO_ORGANIZATION
+
+
+async def test_a_refusal_that_is_not_the_databases_is_not_called_a_race(app: Bast, monkeypatch: pytest.MonkeyPatch) -> None:
+    from bast.ai.models import AiLimit
+
+    _allow_setting_limits()
+
+    async def refuse(self: AiLimit) -> None:
+        raise InvalidInput("Some other reason")
+
+    monkeypatch.setattr(AiLimit, "save", refuse)
+    with pytest.raises(InvalidInput, match="Some other reason"):
+        await _set_limit(None, "1")
+
+
+async def test_an_organizations_limit_and_the_app_wide_one_are_apart(fake: FakeDriver) -> None:
+    """With `organizations` on: each call reads its own row, the app-wide row (key 0) only for calls with none."""
+    _allow_setting_limits()
+    acme = await new_organization("Acme")
+    await _set_limit(None, "0.00001")  # under one call's 24 millionths
+    await _set_limit(acme, "0")  # no limit for Acme
+    usage = _runtime().usage
+    assert await usage.limit_for(None) == Decimal("0.00001")
+    assert await usage.limit_for(acme) == Decimal(0)
+    fake.script(*(reply() for _ in range(3)))
+    await _ask(None)  # starts under the app-wide limit, ends over it
+    with pytest.raises(AiLimitReached):
+        await _ask(None)
+    await _ask(acme)
+    await _ask(acme)  # Acme is not capped by the app-wide row
+    assert len(fake.requests) == 3
+
+
+async def test_the_app_wide_row_overrides_the_default_for_calls_with_no_organization(fake: FakeDriver) -> None:
+    _allow_setting_limits()
+    fake.script(*(reply() for _ in range(3)))
+    await _ask(None)
+    await _ask(None)
+    with pytest.raises(AiLimitReached):  # the default, 0.00003, is reached
+        await _ask(None)
+    await _set_limit(None, "0")  # the app-wide row lifts it
+    await _ask(None)
+    assert len(fake.requests) == 3
+
+
 def test_the_app_wide_limit_row_is_keyed_no_organization(app: Bast) -> None:
     """The key is NOT NULL and unique: a NULL key would let many app-wide rows in (NULL never equals NULL)."""
     from bast.ai.models import AiLimit

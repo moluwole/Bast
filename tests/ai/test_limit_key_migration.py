@@ -1,9 +1,10 @@
 """Ticket 17tnw2btr1c: `bast_ai_limits` keyed its app-wide row by a NULL `organization_id`, and a unique key lets
 many NULL rows in, so concurrent first `set_ai_limit` calls with no organization could each insert one. The key is
 now `NO_ORGANIZATION` (0) and NOT NULL. An app whose database has the table from before gets the change from
-`panther migration:create`, and `key_app_wide_ai_limits` puts a data step into that revision before the column is
-made NOT NULL: the app-wide rows are merged into one (the newest, the last limit set), keyed 0. Its downgrade
-gives that row its NULL key back once the column allows it.
+`panther migration:create`, and `key_app_wide_ai_limits` (run by `drop_tables_whole`, which every project's
+`env.py` calls) puts a data step into that revision before the column is made NOT NULL: the app-wide rows are
+merged into one keyed 0, the one in force (a row keyed 0 already, else the lowest-id NULL row, which the old code
+read and updated). Its downgrade gives that row its NULL key back once the column allows it.
 
 On the test database (SQLite file, or `TEST_DATABASE_URL`): PostgreSQL, MySQL, MariaDB and SQL Server too."""
 
@@ -23,7 +24,7 @@ from bast import cli
 from bast.database import engine as bast_db
 from bast.models import registry
 from bast.models.base import SqlServerPresent
-from bast.models.migrate import key_app_wide_ai_limits
+from bast.models.migrate import drop_tables_whole, key_app_wide_ai_limits
 from tests.ai.usage_app import SECRET, WITH_DATABASE, config_package, database_url
 
 APP = "ai_limit_key_app"
@@ -126,7 +127,7 @@ def _key_is_not_null(conn: Connection) -> bool:
     return not column["nullable"]
 
 
-def test_the_revision_merges_the_app_wide_rows_into_one_keyed_zero(project: Path) -> None:
+def test_the_revision_merges_the_app_wide_rows_into_the_one_in_force_keyed_zero(project: Path) -> None:
     url = database_url(project)
     _seed_old_schema(url, [(None, 1_000_000), (7, 5_000_000), (None, 2_000_000), (None, 3_000_000)])
     assert _in_database(url, _limits) == [(None, 1_000_000), (7, 5_000_000), (None, 2_000_000), (None, 3_000_000)]
@@ -138,13 +139,43 @@ def test_the_revision_merges_the_app_wide_rows_into_one_keyed_zero(project: Path
     assert "from bast" not in source and "import bast" not in source  # a revision imports nothing from Bast
     _invoke("migration:run")
 
-    assert _in_database(url, _limits) == [(7, 5_000_000), (0, 3_000_000)]  # the newest app-wide row, keyed 0
+    # The lowest-id app-wide row is the one the old code read (`first()` orders by id) and updated: it is kept.
+    assert _in_database(url, _limits) == [(0, 1_000_000), (7, 5_000_000)]
     assert _in_database(url, _key_is_not_null)
     assert "No changes detected" in _invoke("migration:create", "-m", "nothing").output
 
     _invoke("migration:rollback")
-    assert _in_database(url, _limits) == [(7, 5_000_000), (None, 3_000_000)]
+    assert _in_database(url, _limits) == [(None, 1_000_000), (7, 5_000_000)]
     assert not _in_database(url, _key_is_not_null)
+    _invoke("migration:run")  # and forward again, from the downgrade's schema
+    assert _in_database(url, _limits) == [(0, 1_000_000), (7, 5_000_000)]
+    assert _in_database(url, _key_is_not_null)
+
+
+def test_a_limit_the_old_code_updated_survives_the_merge(project: Path) -> None:
+    """Shadow M1: after a race, every later `set_ai_limit` updated the lowest-id row, so it holds the limit set last."""
+    url = database_url(project)
+    _seed_old_schema(url, [(None, 1_000_000), (None, 0)])
+
+    def lower_the_limit(conn: Connection) -> None:
+        table = Table(TABLE, MetaData(), autoload_with=conn)
+        oldest = conn.execute(select(table.c.id).order_by(table.c.id).limit(1)).scalar_one()
+        conn.execute(table.update().where(table.c.id == oldest).values(limit_micros=50))
+
+    _in_database(url, lower_the_limit)
+    _invoke("migration:create", "-m", "ai limit key")
+    _invoke("migration:run")
+    assert _in_database(url, _limits) == [(0, 50)]  # not the stray row's 0, which would lift the cap
+
+
+def test_a_row_keyed_zero_already_is_kept_over_the_null_rows(project: Path) -> None:
+    """Vera M2: this Bast, deployed before the revision ran, writes the app-wide limit keyed 0: that is the one in
+    force, and the NULL rows (no longer read) go, rather than collide with it on the key."""
+    url = database_url(project)
+    _seed_old_schema(url, [(None, 1_000_000), (0, 9_000_000), (None, 2_000_000), (7, 5_000_000)])
+    _invoke("migration:create", "-m", "ai limit key")
+    _invoke("migration:run")
+    assert _in_database(url, _limits) == [(0, 9_000_000), (7, 5_000_000)]
 
 
 def test_a_database_with_no_app_wide_row_migrates_too(project: Path) -> None:
@@ -167,8 +198,9 @@ def _script(upgrade: list[Any], downgrade: list[Any]) -> ops.MigrationScript:
 def test_the_data_step_goes_before_the_key_becomes_not_null_and_after_it_allows_null_again() -> None:
     script = _script([_alter_key(False)], [_alter_key(True)])
     key_app_wide_ai_limits(script)
-    [delete, rekey, altered] = script.upgrade_ops_list[0].ops
-    assert isinstance(delete, ops.ExecuteSQLOp) and str(delete.sqltext).startswith("DELETE FROM bast_ai_limits")
+    [keyed_wins, oldest_wins, rekey, altered] = script.upgrade_ops_list[0].ops
+    for delete in (keyed_wins, oldest_wins):
+        assert isinstance(delete, ops.ExecuteSQLOp) and str(delete.sqltext).startswith("DELETE FROM bast_ai_limits")
     assert isinstance(rekey, ops.ExecuteSQLOp) and str(rekey.sqltext).startswith("UPDATE bast_ai_limits")
     assert isinstance(altered, ops.ModifyTableOps)
     [restored, unkey] = script.downgrade_ops_list[0].ops
@@ -194,6 +226,23 @@ def test_the_key_is_dropped_before_the_column_changes_and_created_after() -> Non
     index = restored.ops[-1]
     assert isinstance(index, ops.CreateIndexOp) and index.unique
     assert str(index.kw["mssql_where"]) == "[organization_id] IS NOT NULL"
+
+
+def test_drop_tables_whole_writes_the_data_step_so_existing_env_files_get_it() -> None:
+    """Cody M1: a project's `env.py` is written once and never overwritten, and every one calls `drop_tables_whole`."""
+    script = _script([_alter_key(False)], [_alter_key(True)])
+    drop_tables_whole(script)
+    assert [type(op).__name__ for op in script.upgrade_ops_list[0].ops] == [
+        "ExecuteSQLOp", "ExecuteSQLOp", "ExecuteSQLOp", "ModifyTableOps"
+    ]
+    assert [type(op).__name__ for op in script.downgrade_ops_list[0].ops] == ["ModifyTableOps", "ExecuteSQLOp"]
+
+
+def test_the_template_env_file_is_unchanged_by_this_fix() -> None:
+    """The step must not run twice (once from `drop_tables_whole`, once from the template)."""
+    from importlib.resources import files
+
+    assert "key_app_wide_ai_limits" not in (files("bast.migrations") / "env.py.tmpl").read_text()
 
 
 @pytest.mark.parametrize(

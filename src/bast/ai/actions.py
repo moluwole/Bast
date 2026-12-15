@@ -76,10 +76,13 @@ class SetAiLimit(Action):
         else:
             try:
                 await AiLimit(organization_id=key, limit_micros=micros).save()
-            except InvalidInput:
-                # Another first limit for this organization committed since the read: the unique key refused this
-                # one. It is not retried here, since on MySQL and MariaDB this transaction's reads would still not
-                # see that row; the action fails (rolled back) and a second try updates the row.
+            except InvalidInput as refused:
+                if refused.database is None:
+                    raise  # not the database's refusal
+                # The table's only key that can refuse this row is the unique one: another first limit for this
+                # organization committed since the read. It is not retried here, since on MySQL and MariaDB this
+                # transaction's reads would still not see that row; the action fails (rolled back) and a second
+                # try updates the row.
                 raise InvalidInput(
                     "Another limit was set for this organization at the same time: try again",
                     details={"limit": "Set at the same time as another: try again"},

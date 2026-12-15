@@ -493,6 +493,18 @@ the history, for your own reports and billing disputes.
 write to them: read totals through `ai.usage()`. Bast ships no migration for them: your app's
 `migration:create` writes their tables, as for every built-in table.
 
+!!! note "A `bast_ai_limits` table made before the app-wide key was 0"
+    Early builds of the `ai` feature keyed the limit of the calls made with no organization by a NULL
+    `organization_id`, and a unique key lets many NULL rows in. If your database has `bast_ai_limits` from such
+    a build, the next `migration:create` writes the change: it keeps one app-wide row (one keyed `0` already,
+    else the lowest-id NULL row, which is the limit that was in force), keys it `0`, then makes the column
+    NOT NULL. Until that revision has run, a call made with no organization finds no app-wide row and uses
+    `AI_USAGE_LIMIT`. So **run the migration before you deploy the new code**, while nothing else holds the
+    table: the column change locks `bast_ai_limits`, which every limit check reads, and on PostgreSQL or SQL
+    Server it waits behind any open transaction that has read it, holding up every check queued after it. Set a
+    lock timeout for the migration's session (`SET lock_timeout` on PostgreSQL, `SET LOCK_TIMEOUT` on SQL
+    Server) or run it with the app stopped.
+
 ### Keeping and deleting usage rows
 
 **How long usage rows are kept is your app's job.** Each row names who called (`actor_type`, `actor_id`), for

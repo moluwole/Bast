@@ -162,9 +162,14 @@ def drop_tables_whole(script: Any) -> None:
     Dropping the table drops its indexes on every database, and MySQL and MariaDB refuse to drop an
     index a foreign key still needs (error 1553), so an initial migration could not be rolled back there.
     `script` is the `MigrationScript` Alembic hands `process_revision_directives`; it is changed in place.
+
+    It also runs `key_app_wide_ai_limits`, Bast's other rewrite of a revision: every project's `env.py` calls this
+    function (it is written once, from the template, and never overwritten), so a step added here reaches the
+    projects that exist already.
     """
     for container in (*script.upgrade_ops_list, *script.downgrade_ops_list):
         container.ops = _without_index_drops_of_dropped_tables(container.ops)
+    key_app_wide_ai_limits(script)
 
 
 _AI_LIMITS = "bast_ai_limits"
@@ -174,11 +179,17 @@ _AI_LIMITS_UNIQUE = f"uq_{_AI_LIMITS}_{_AI_LIMITS_KEY}"
 constraint now."""
 
 _MERGE_APP_WIDE_AI_LIMITS = (
-    # The newest app-wide row is kept (the last limit set); MySQL and MariaDB refuse a subquery on the table a
-    # DELETE deletes from (error 1093) unless it is wrapped in a derived table, which every database reads.
+    # MySQL and MariaDB refuse a subquery on the table a DELETE deletes from (error 1093) unless it is wrapped in
+    # a derived table, which every database reads. 0 is `bast.ai.usage_store.NO_ORGANIZATION`, written as a
+    # literal: a revision imports nothing from Bast.
+    #
+    # A row keyed 0 already (written by this Bast before the revision ran) is the limit in force: the NULL rows go.
+    f"DELETE FROM {_AI_LIMITS} WHERE {_AI_LIMITS_KEY} IS NULL AND EXISTS "
+    f"(SELECT 1 FROM (SELECT id FROM {_AI_LIMITS} WHERE {_AI_LIMITS_KEY} = 0) keyed)",
+    # Otherwise the lowest-id NULL row is: the one the old code read and updated (`first()` orders by id), the
+    # others being the extra inserts of a race, never read again.
     f"DELETE FROM {_AI_LIMITS} WHERE {_AI_LIMITS_KEY} IS NULL AND id <> "
-    f"(SELECT newest FROM (SELECT MAX(id) AS newest FROM {_AI_LIMITS} WHERE {_AI_LIMITS_KEY} IS NULL) app_wide)",
-    # 0 is `bast.ai.usage_store.NO_ORGANIZATION`, written as a literal: a revision imports nothing from Bast.
+    f"(SELECT oldest FROM (SELECT MIN(id) AS oldest FROM {_AI_LIMITS} WHERE {_AI_LIMITS_KEY} IS NULL) app_wide)",
     f"UPDATE {_AI_LIMITS} SET {_AI_LIMITS_KEY} = 0 WHERE {_AI_LIMITS_KEY} IS NULL",
 )
 _UNKEY_APP_WIDE_AI_LIMIT = f"UPDATE {_AI_LIMITS} SET {_AI_LIMITS_KEY} = NULL WHERE {_AI_LIMITS_KEY} = 0"
@@ -195,8 +206,9 @@ def key_app_wide_ai_limits(script: Any) -> None:
     it, and then refuses to alter a column the old index is on: error 5074). So in that revision's operations on
     the table, this writes the key's change itself, around the column's:
 
-    - upgrade: the statements that keep the newest app-wide row and key it 0, then the old index dropped, the
-      column made NOT NULL, the unique constraint created;
+    - upgrade: the statements that keep one app-wide row and key it 0 (the row keyed 0 if one is there already,
+      else the lowest-id NULL row: the limit in force), then the old index dropped, the column made NOT NULL,
+      the unique constraint created;
     - downgrade: the constraint dropped, the column made nullable, the old index created again (filtered on SQL
       Server to the rows with a key, as `_unique_key` made it), then the row given its NULL key back.
 

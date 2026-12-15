@@ -78,7 +78,7 @@ async def test_rest_owner_lists_the_members(client: httpx.AsyncClient, world: Wo
         (world.admin, "admin"),
         (world.member, "member"),
     ]
-    assert set(rows[0]) == {"user_id", "name", "email", "role", "joined_at"}
+    assert set(rows[0]) == {"user_id", "name", "email", "role", "status", "joined_at"}
     assert rows[0]["joined_at"].endswith("Z")  # the shape the docs show
 
 

@@ -27,6 +27,28 @@ for where the notes are.
     version, `Bast==2.0.0a1` (with your extras: `Bast[sqlite,auth]==2.0.0a1`), and move to the next one
     deliberately.
 
+## Unreleased
+
+These changes are on `main` after 2.0.0a1.
+
+### Memberships have a status: run a migration
+
+**Likelihood of impact: high** for an app with the `organizations` feature. The `memberships` table has a new
+column, `status`, `NOT NULL` with a database default of `'active'`. Only an active membership lets a member
+act: every read of a membership now selects or filters on it.
+
+- Run `panther migration:create` and `panther migration:run` **before** you deploy the new code. The
+  migration adds the column with its default, so every existing membership becomes active, on a table with
+  rows too. Until it has run, every request in an organization fails.
+- Nothing else changes for an existing member. `POST /api/auth/members/list` now returns each member's
+  `status` as well.
+- New: `POST /api/auth/members/suspend` and `POST /api/auth/members/reinstate`, and
+  `Bast(membership_check=...)` for a check of your own. A suspended member, or one your check refuses, gets a
+  non-member's answer on every door. If your app kept a status of its own in a side table and checked it in
+  its policies, you can move it to `Membership.status` (or to your check) and drop those checks.
+
+See [Suspending members](../features/organizations.md#suspending-members).
+
 ## 2.0.0a1
 
 These changes are between the development snapshots of `main` and 2.0.0a1. A project started on 2.0.0a1

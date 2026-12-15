@@ -142,6 +142,45 @@ def test_the_status_column_has_a_database_default_so_a_migration_can_add_it_to_r
     assert str(column.server_default.arg) == "active"
 
 
+def test_a_migration_adds_the_status_to_existing_memberships_as_active() -> None:
+    """Autogenerate against a database from before the column writes it with its default, and running that on a
+    table with rows makes every membership active (a NOT NULL column without a default would fail there)."""
+    import sqlalchemy as sa
+    from alembic.autogenerate import produce_migrations, render_python_code
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations, ops
+
+    from bast.models import registry
+    from bast.models.migrate import compare_type, render_item
+    from tests.conftest import ALL_FEATURES
+
+    registry.configure(features=frozenset(ALL_FEATURES))
+    memberships = registry.metadata.tables["memberships"]
+    engine = sa.create_engine("sqlite://")
+    with engine.begin() as conn:
+        registry.metadata.create_all(conn)
+        conn.execute(sa.text("ALTER TABLE memberships DROP COLUMN status"))  # the table as it was before
+        tables = registry.metadata.tables
+        conn.execute(tables["organizations"].insert().values(name="A", slug="a"))
+        conn.execute(tables["users"].insert().values(email="a@x.io", password_hash="x", name="A"))
+        conn.execute(sa.text("INSERT INTO memberships (user_id, organization_id, role) VALUES (1, 1, 'member')"))
+        context = MigrationContext.configure(
+            conn, opts={"render_item": render_item, "compare_type": compare_type, "target_metadata": registry.metadata}
+        )
+        upgrade = produce_migrations(context, registry.metadata).upgrade_ops
+        assert upgrade is not None
+        [added] = [
+            op for op in upgrade.ops
+            if isinstance(op, ops.ModifyTableOps) and op.table_name == "memberships"
+            for op in op.ops if isinstance(op, ops.AddColumnOp)
+        ]
+        code = render_python_code(ops.UpgradeOps(ops=[added]), render_item=render_item, migration_context=context)
+        assert "server_default='active'" in code and "nullable=False" in code
+        Operations(context).add_column("memberships", added.column)
+        rows = conn.execute(sa.select(memberships.c.status)).scalars().all()
+    assert rows == ["active"]
+
+
 async def test_an_active_member_still_acts(client: TestClient, world: World) -> None:
     result = await bearer(client, world.bo).call("list_notes", {"organization_id": world.a})
 
@@ -258,6 +297,22 @@ async def test_a_reinstated_member_acts_again(client: TestClient, world: World) 
     result = await bearer(client, world.bo).call("list_notes", {"organization_id": world.a})
 
     assert result.ok()["organization_id"] == world.a
+
+
+@pytest.mark.parametrize("via", ["rest", "graphql", "websocket"])  # not a tool, as removing a member is not
+async def test_suspending_and_reinstating_through_each_door(client: TestClient, world: World, via: Via) -> None:
+    owner = client.as_user(world.ada, world.a)
+    bo = bearer(client, world.bo)
+
+    suspended = await owner.call("suspend_member", {"user_id": world.bo.id}, via=via)
+    refused = await bo.call("list_notes", {"organization_id": world.a}, via=via)
+    reinstated = await owner.call("reinstate_member", {"user_id": world.bo.id}, via=via)
+    back = await bo.call("list_notes", {"organization_id": world.a}, via=via)
+
+    assert suspended.ok() == {"ok": True, "user_id": world.bo.id, "status": "suspended"}
+    assert refusal(refused) == NOT_FOUND
+    assert reinstated.ok()["status"] == "active"
+    assert back.ok()["organization_id"] == world.a
 
 
 @pytest.mark.parametrize("status", ["invited", "Active", ""])

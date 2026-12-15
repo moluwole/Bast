@@ -14,6 +14,22 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Added
 
+- **Search** (the `search` feature): full-text search of the models that declare what to search in
+  `Meta.search` (weighted text fields, filters, facets), on PostgreSQL, MySQL, MariaDB, SQL Server and SQLite, each
+  with its own full-text index, or on the `memory` backend. `Model.search()` returns one hit per record, every word
+  and phrase matching, with a snippet and match offsets, facet counts (at most 50 values each) and a cursor (at most
+  1,000 hits deep, no total). `bast.search.search()` searches several models and merges them by reciprocal rank
+  fusion. Every search is scoped as `list` is, organization first and then the policy scopes; the index is written
+  in the record's own transaction. `panther search:migration` writes the search tables' migration, and
+  `panther search:reindex` rebuilds the entries after a declaration change or raw SQL writes. Backends are
+  pluggable (`bast.search.drivers`) and proved by `bast.testing.search.DriverSuite`. See
+  [Search](https://bast.readthedocs.io/en/latest/features/search/).
+
+- **`bast.jobs.Resumable`**: rows for `ctx.chunks` that keep a checkpoint of their own (`position`, `total`,
+  `resume(checkpoint)`), such as a keyset over ids. The loop stores their position as each chunk commits, and a
+  retry resumes from it, so rows deleted between attempts shift nothing. The search reindex reads its records
+  this way.
+
 - **The `ai` feature.** Named models from `config/ai.py`, each behind a provider's driver, called with
   `ai.generate`, `ai.extract` (a Pydantic type, with one corrective retry) and `ai.embed`. Each call checks a
   monthly spending limit first, retries temporary errors and rate limits inside a deadline, and records one
@@ -27,6 +43,10 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   [AI](https://bast.readthedocs.io/en/latest/features/ai/).
 
 ### Changed
+
+- `search` is now a reserved field name on every model, whether the `search` feature is on or not: `Model.search`
+  is the search method, so a model with a field called `search` fails at class definition ("'search' is reserved
+  by Bast"). Rename the field (and its column, with a migration).
 
 - A GraphQL relation load the database refuses as busy (a lock wait that timed out, or a statement stopped at
   its bound) is answered `busy` for each of its rows, retryable, as the same refusal is for an action: the

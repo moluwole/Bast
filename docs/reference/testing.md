@@ -109,6 +109,8 @@ The functions the plugin uses, for when you do it yourself. Import them from `ba
 
 ::: bast.testing.database.worker_database_url
 
+::: bast.testing.database.wait_for_full_text
+
 ## The pytest plugin
 
 Import nothing: name it in `conftest.py`.

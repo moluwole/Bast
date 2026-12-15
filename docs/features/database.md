@@ -303,6 +303,10 @@ MySQL's `only_full_group_by` mode satisfied on every database.
   that the client is expected to retry. Bast does not retry it for you: the request fails, so retry it
   from the client. Jobs go through the usual job retries.
 - **Oracle (best-effort)** has no row-lock or lock-timeout settings from Bast and no transactional DDL.
+- **Full-text search** (the [`search`](search.md) feature, a model's `Meta.search` and `Model.search()`) runs on
+  PostgreSQL, MySQL, MariaDB, SQL Server and SQLite, each with its own full-text index. SQL Server needs its
+  Full-Text Search component for it. What each database stems, skips and when it sees a change is on the
+  [search page](search.md#per-database).
 
 ## Refusals that leave work behind
 

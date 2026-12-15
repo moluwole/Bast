@@ -184,6 +184,11 @@ def is_json_dict(annotation: Any) -> bool:
     return get_origin(annotation) is dict and get_args(annotation) == (str, Any)
 
 
+def is_filterable(spec: FieldSpec) -> bool:
+    """Whether a field may be a list filter: not hidden (a hidden field cannot be probed), not a JSON object."""
+    return not spec.hidden and not is_json_dict(spec.python_type)
+
+
 def literal_values(annotation: Any) -> tuple[str, ...] | None:
     if get_origin(annotation) is not Literal:
         return None

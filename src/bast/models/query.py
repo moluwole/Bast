@@ -218,6 +218,13 @@ class Query[M: "Model"]:
     def _select(self, ctx: Context) -> Select[Any]:  # Select's parameters differ in SQLAlchemy 2.0/2.1
         return select(self._model).where(*self._scoped_conditions(ctx))
 
+    def scoped_select(self, ctx: Context) -> Select[Any]:
+        """For framework use (search): the `SELECT` of this query's records in `ctx`, scoped as `get()` is
+        (organization first, then the actor's policy scopes, then the query's filters), with no ordering.
+
+        Build on it (narrow its columns, join to it), never around it: it is the only scope there is."""
+        return self._select(ctx)
+
     # --- filters --------------------------------------------------------------------------------
 
     def _column(self, name: str, message: str) -> Column[Any]:
@@ -266,6 +273,11 @@ class Query[M: "Model"]:
         if lookup == "lt":
             return column < coerced
         return column <= coerced
+
+    def filter_value(self, name: str, value: Any) -> Any:
+        """For framework use (search): `value` as column `name` holds it, read as `where(name=value)` reads it
+        (text forms accepted); `InvalidInput` when it is not one."""
+        return self._coerce(name, value, _InvalidFilter(name))
 
     def _coerce(self, name: str, value: Any, invalid: Callable[[], InvalidInput]) -> Any:
         """`value` as the field's Python type (text forms accepted), or `invalid`."""

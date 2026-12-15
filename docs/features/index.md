@@ -1,6 +1,6 @@
 # Features
 
-Bast is a small kernel plus fifteen features. The **kernel** is always there: settings, actions,
+Bast is a small kernel plus sixteen features. The **kernel** is always there: settings, actions,
 policies, the pipeline, the REST and GraphQL doors, validation, errors, in-process
 [events](events.md), [middleware](middleware.md) and the `panther` command. Everything else is **off until you list it** in your
 project's `config/app.py`:
@@ -18,7 +18,7 @@ start with a message naming the fix. It never waits for the first request:
 
 | Mistake | What Bast says (abridged) |
 |---|---|
-| A misspelled feature | `Unknown feature 'databse': the features are observability, database, auth, organizations, audit, jobs, mail, storage, notifications, mcp, realtime, views, rate_limits, cache, reports, ai` |
+| A misspelled feature | `Unknown feature 'databse': the features are observability, database, auth, organizations, audit, jobs, mail, storage, notifications, mcp, realtime, views, rate_limits, cache, reports, ai, search` |
 | A missing dependency | `'auth' needs 'database': add it to features in config/app.py` |
 | A missing setting | `DATABASE_URL is not set: the 'database' feature needs it` |
 | A weak or missing key | `APP_KEY is not set: it signs access tokens`, `APP_KEY must be at least 32 bytes long` |
@@ -55,6 +55,7 @@ and a `.env` with a fresh `APP_KEY`. Every setting, with its default, is in the
 | `cache` | nothing (`REDIS_URL` with the default Redis store) | `Bast[cache]` with `CACHE_STORE=redis` (the default); none with `memory` | `CACHE_STORE`, `CACHE_PREFIX`, `CACHE_MAX_VALUE_BYTES`, `CACHE_TIMEOUT`, `CACHE_LOCK_TIMEOUT`, `CACHE_MEMORY_MAX_ENTRIES`, `REDIS_URL` |
 | `reports` | `database` | none beyond `database` | none |
 | `ai` | `config/ai.py` | none in this delivery: no provider driver is built in yet, drivers come from packages | `AI_MODEL`, `AI_USAGE_LIMIT` |
+| `search` | `database` | none beyond `database` | `SEARCH_BACKEND` |
 
 The kernel's own settings (`APP_NAME`, `DEBUG`, `DEFAULT_PAGE_SIZE`, `MAX_PAGE_SIZE`,
 `GRAPHQL_MAX_DEPTH`, `GRAPHQL_MAX_ROOT_FIELDS`, `GRAPHQL_MAX_TOKENS`, `GRAPHQL_MAX_SELECTIONS`,
@@ -85,6 +86,7 @@ flowchart LR
     views -.->|cookie sign-in with| auth
     mail -.->|renders templates with| views
     reports --> database
+    search --> database
 ```
 
 - `organizations` needs `auth`, and `auth` needs `database`. So `organizations` also needs `database`.
@@ -111,6 +113,8 @@ flowchart LR
 - `ai` starts alone: it needs `config/ai.py` and nothing else.
 - `reports` needs `database`: a report reads records. Its reports are actions, so with `auth` and
   `organizations` on they are policy-checked and scoped to the organization like any other.
+- `search` needs `database`: it finds records of models that declare what to search. `config/search.py` may set
+  its `backend` and `language`.
 - The invitation action (`InviteMember`) needs `mail` too, because it mails the token.
 
 [Events](events.md) are part of the kernel, not a feature: they need nothing and cost nothing when
@@ -225,6 +229,13 @@ keep its answer for a short time. [Read the full page](reports.md).
 Named models from `config/ai.py`, each behind a provider's driver, so app code names a model and never a provider.
 [Read the full page](ai.md).
 
+## `search`
+
+Full-text search of the models that declare what to search (`Meta.search`), on the app's own database: weighted
+fields, all words must match, quoted phrases, filters, facet counts and snippets, one hit per record. A search is
+scoped as `list` is, organization first and then the policy scopes, and the index is written in the same
+transaction as the record. `search()` searches several models at once. [Read the full page](search.md).
+
 ## The `panther` command
 
 `panther` creates projects, writes code stubs, runs migrations, serves the app, and runs workers
@@ -233,7 +244,7 @@ and the scheduler. Every command, its flags and what it needs are in the
 
 ## Not here yet
 
-Only the fifteen features above exist. What is planned but not built is listed on
+Only the sixteen features above exist. What is planned but not built is listed on
 [Not in Bast yet](../project/not-yet.md).
 
 <script>

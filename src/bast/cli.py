@@ -17,6 +17,12 @@ zero-argument factory returning one. The current directory is importable, as wit
 - `panther organizations:backfill --name NAME [--slug SLUG]`: writes the migration that moves every
   existing row and user into one organization, for a project turning `organizations` on with data
   (`migration:create` refuses to add `organization_id` to existing tables and points here).
+- `panther search:migration [--language NAME]`: writes the migration that creates the search tables and each
+  database's full-text DDL (`bast.search.migration`); written again it is refused, unless `--language` names another
+  language, when it writes one that moves the full-text index to it.
+- `panther search:reindex [MODEL] [--organization ID]`: rebuilds search entries from the records (`bast.search.reindex`):
+  queued as the `search.reindex` job with `jobs` on a queue a worker sees (`QUEUE_DRIVER=redis`; the job waits in the
+  `search` queue), otherwise run in the command with progress lines.
 - `panther worker [--queue NAME ...] [--concurrency N]`: runs queued jobs (the `jobs` feature, on
   `QUEUE_DRIVER=redis`) from the `default` and `mail` queues (`--queue` replaces both) until SIGTERM or SIGINT, then lets the running ones finish and exits 0; prints
   one line per job finished (`<name> <id> <state> attempts=<n>`), never its inputs.
@@ -60,7 +66,7 @@ zero-argument factory returning one. The current directory is importable, as wit
   did): the startup check that refuses a mail notification while `mail` is off only sees the app's own modules.
 
 Commands that need a feature the app has off (`migration:*` need `database`, `users:grant`
-needs `auth`, `organizations:backfill` needs `organizations`, `worker`, `scheduler`, `jobs:*`, `key:status` and `key:reseal` need `jobs`, `views:check` needs `views`, `sessions:purge` needs `views` and `auth`) exit with code 2 and say which
+needs `auth`, `organizations:backfill` needs `organizations`, `search:migration` and `search:reindex` need `search`, `worker`, `scheduler`, `jobs:*`, `key:status` and `key:reseal` need `jobs`, `views:check` needs `views`, `sessions:purge` needs `views` and `auth`) exit with code 2 and say which
 feature to add to `config/app.py`.
 
 Alembic's configuration is built in memory; no `alembic.ini` is written.
@@ -490,6 +496,70 @@ def organizations_backfill(ctx: click.Context, name: str, slug: str | None) -> N
     if warning:
         click.echo(warning, err=True)
     click.echo("Review it, then run `panther migration:run`.")
+
+
+@main.command("search:migration")
+@click.option("--language", default=None, help="The text-search language (default: the one in config/search.py).")
+@click.pass_context
+def search_migration(ctx: click.Context, language: str | None) -> None:
+    """Write the migration that creates the search tables (or moves them to another language)."""
+    spec, app = _database_app(ctx)
+    _require_feature(app, "search")
+    from alembic.util.exc import CommandError
+
+    from bast.search import runtime
+    from bast.search.migration import write_search_migration
+
+    _scaffold(Path.cwd() / MIGRATIONS_DIR)
+    try:
+        path = write_search_migration(_alembic_config(spec), language or runtime().language)
+    except CommandError as exc:
+        raise _command_error(exc) from exc
+    except ConfigurationError as exc:  # an unknown language
+        raise click.UsageError(str(exc)) from exc
+    click.echo(f"Created {path.relative_to(Path.cwd())}")
+    warning = _ddl_warning(app.settings.database_url)
+    if warning:
+        click.echo(warning, err=True)
+    if "_search_language_" in path.name:  # every entry is kept: nothing to reindex
+        click.echo("Review it, then run `panther migration:run`.")
+    else:
+        click.echo("Review it, then run `panther migration:run`, then `panther search:reindex` for records saved before.")
+
+
+@main.command("search:reindex")
+@click.argument("model", required=False)
+@click.option("--organization", "organization", type=int, default=None, metavar="ID", help="Only this organization's records.")
+@click.pass_context
+def search_reindex(ctx: click.Context, model: str | None, organization: int | None) -> None:
+    """Rebuild the search entries of MODEL (default: every searchable model), from the records."""
+    spec, app = _database_app(ctx)
+    _require_feature(app, "search")
+    from bast.search.reindex import ReindexRefused, resolve_models
+
+    try:
+        resolve_models(model, organization)
+    except ReindexRefused as exc:
+        raise click.UsageError(exc.message) from None
+    if "jobs" in app.features and app.settings.queue_driver != "memory":
+        spec, app = _queue_app(ctx, what=_MEMORY_COMMAND)
+        job_id = _run_queue_command(app, spec, _queue_reindex(model, organization), "Could not queue the reindex")
+        click.echo(f"Queued search.reindex {job_id}: a worker serving the 'search' queue runs it (panther worker --queue search)")
+        return
+    _run_queue_command(app, spec, _reindex_inline(model, organization), "The reindex failed")
+
+
+async def _queue_reindex(model: str | None, organization: int | None) -> str:
+    from bast.search.reindex import queue_reindex
+
+    await _check_queue()
+    return await queue_reindex(model, organization)
+
+
+async def _reindex_inline(model: str | None, organization: int | None) -> int:
+    from bast.search.reindex import reindex_inline
+
+    return await reindex_inline(model, organization, echo=click.echo)
 
 
 def _ddl_warning(database_url: str | None) -> str | None:
@@ -1166,6 +1236,7 @@ _BUILT_IN_POLICIES = frozenset(
         "events.handle",
         "mcp_tokens.manage",
         "notifications.own",
+        "search.reindex",
     }
 )
 _CRUD_OPERATIONS = ("list", "get", "create", "update", "delete")

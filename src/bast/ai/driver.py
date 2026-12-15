@@ -33,7 +33,9 @@ The contract every driver meets (`bast.testing.ai.DriverSuite` checks what it ca
 - **`Message.provider_content`** is used only when the driver recognises it as its own (tag what it stores,
   for example with the driver name); otherwise the driver rebuilds the message from `content`.
 - **Tools are sent in a stable order, sorted by name**, so a provider's prompt cache can reuse the prefix.
-- **`check_model`** refuses, at startup, a named model's option the driver does not know.
+- **`check_model` is required.** Bast calls it at startup for each named model and refuses to start without it:
+  it raises `ConfigurationError` for a model id the provider does not serve and for an option the driver does
+  not know, and answers `Capabilities` or None. A misconfigured model fails at boot, not on its first call.
 """
 
 import math
@@ -264,9 +266,11 @@ class Driver(Protocol):
     """The driver's own; `check_model` can answer a named model's instead."""
 
     def check_model(self, model: str, kind: str, options: Mapping[str, Any]) -> Capabilities | None:
-        """Called at startup for each named model on this driver (`model` the provider's id, `kind` "chat" or
-        "embeddings", `options` the model's): raise `ConfigurationError` for an option the driver does not know,
-        and answer the model's capabilities, or None for the driver's own."""
+        """Required: called at startup for each named model on this driver (`model` the provider's id, `kind`
+        "chat" or "embeddings", `options` the model's). Raise `ConfigurationError` for a model id the provider does
+        not serve (when the driver can know it without a call) and for an option the driver does not know, and
+        answer the model's capabilities, or None for the driver's own. Startup refuses a driver without its own
+        `check_model` (this `...` body, inherited by subclassing the protocol, does not count)."""
         ...
 
     async def generate(self, request: ModelRequest) -> ModelReply: ...

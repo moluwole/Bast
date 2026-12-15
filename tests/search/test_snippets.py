@@ -86,33 +86,43 @@ def test_no_markup() -> None:
     assert [snippet[s:e] for s, e in offsets] == ["bold"]
 
 
-PAGE_SNIPPETS_SECONDS = 2.0
-"""The pinned bound: building the snippets of a full page (100 hits, `max_page_size`) of 1 MB bodies, on the event
-loop. Before the scan was bounded it took about 26 s (260 ms a hit); bounded, about 0.4 s."""
+PAGE_SNIPPETS_RATIO = 3.0
+"""The bound, relative to the runner it runs on: a full page (100 hits, `max_page_size`) of 1 MB bodies builds its
+snippets in under three times what a page of short bodies takes, short being no longer than the scan reads. Before
+the scan was bounded the 1 MB page cost about 50 times the short one (26 s against 0.5 s); bounded, about the same."""
 
 
-def test_a_full_page_of_megabyte_bodies_builds_its_snippets_within_the_bound() -> None:
+def test_a_full_page_of_megabyte_bodies_costs_what_a_page_of_short_ones_does() -> None:
     """Vera H1: a snippet scans at most `SNIPPET_SCAN_CHARS` characters of each text, and stops once the best
-    possible window is found, so a page of 1 MB bodies costs what a page of short ones does."""
+    possible window is found, so a page of 1 MB bodies costs what a page of short ones does. Both pages are timed on
+    the same runner, so a slow one slows both alike."""
     words = "lorem ipsum dolor sit amet consectetur adipiscing elit "
     half = words * (500_000 // len(words))
-    matched = ("Title", f"{half} payment due {half}", None, None)  # the match only in the body, half way in
-    unmatched = ("Title", half * 2, None, None)  # no match Bast sees (the database matched a stem): a full scan
+    short = words * (SNIPPET_SCAN_CHARS // len(words))  # read whole: the most a snippet ever scans
     terms = parse_terms("payment")
 
-    def page() -> float:
+    def bodies(body: str) -> tuple[tuple[str | None, ...], tuple[str | None, ...]]:
+        matched = ("Title", f"{body} payment due {body}", None, None)  # the match only in the body, half way in
+        unmatched = ("Title", body * 2, None, None)  # no match Bast sees (the database matched a stem): a full scan
+        return matched, unmatched
+
+    def page(matched: tuple[str | None, ...], unmatched: tuple[str | None, ...]) -> float:
         started = time.perf_counter()
         for n in range(100):
             make_snippet(matched if n % 2 else unmatched, terms)
         return time.perf_counter() - started
 
-    # The fastest of three runs, with the collector off: what the page costs, not what a busy CI runner adds.
+    long_page, short_page = bodies(half), bodies(short[: len(short) // 2])
+    # The fastest of three runs of each, interleaved, with the collector off: what each page costs, not what a busy
+    # CI runner adds to one of them.
     gc.disable()
     try:
-        fastest = min(page() for _ in range(3))
+        runs = [(page(*long_page), page(*short_page)) for _ in range(3)]
     finally:
         gc.enable()
-    assert fastest < PAGE_SNIPPETS_SECONDS
+    fastest_long = min(long for long, _ in runs)
+    fastest_short = min(short for _, short in runs)
+    assert fastest_long < PAGE_SNIPPETS_RATIO * fastest_short
 
 
 def test_a_snippet_never_reads_past_its_bound(monkeypatch: pytest.MonkeyPatch) -> None:

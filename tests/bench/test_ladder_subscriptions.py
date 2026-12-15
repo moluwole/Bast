@@ -446,8 +446,9 @@ def test_a_shortfall_is_explained_only_by_whole_misses_the_server_reported() -> 
 
 
 async def test_the_bench_app_counts_the_pushes_the_server_reports_missed(
-    caplog: pytest.LogCaptureFixture, request: pytest.FixtureRequest
+    caplog: pytest.LogCaptureFixture, request: pytest.FixtureRequest, fresh_process: None
 ) -> None:
+    """`fresh_process`: importing the bench app registers its boards and ticks, which must not outlive this test."""
     from types import SimpleNamespace
 
     from bast.realtime import runtime

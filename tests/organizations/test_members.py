@@ -53,7 +53,7 @@ async def test_list_members_returns_the_organizations_members_oldest_first(datab
     assert [row["role"] for row in rows] == ["owner", "admin", "member"]
     assert [row["email"] for row in rows] == ["owner@example.com", "admin@example.com", "member@example.com"]
     assert rows[1]["name"] == "Admin"
-    assert all(set(row) == {"user_id", "name", "email", "role", "joined_at"} for row in rows)
+    assert all(set(row) == {"user_id", "name", "email", "role", "status", "joined_at"} for row in rows)
 
 
 async def test_list_members_requires_owner_or_admin(database: Database) -> None:

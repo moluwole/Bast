@@ -156,7 +156,7 @@ class AppCredentialSteps:
         """The caller (see the class docstring)."""
         from bast.auth.request import lookup, single_valued
 
-        lowered = single_valued(headers, set(_GUARDED))
+        lowered = single_valued(headers, _GUARDED)
         if "authorization" in lowered and API_KEY_HEADER in lowered:
             raise InvalidInput("Send either an Authorization header or an X-API-Key header, not both")
         for step in self._steps:

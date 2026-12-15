@@ -2,7 +2,7 @@
 
 import hmac
 import re
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence, Set
 from contextlib import AbstractAsyncContextManager
 from typing import Any, Final, cast
 
@@ -137,7 +137,7 @@ def _pairs(headers: Headers) -> list[tuple[str, str]]:
     return list(headers)
 
 
-def single_valued(headers: Headers, guarded: set[str]) -> dict[str, str]:
+def single_valued(headers: Headers, guarded: Set[str]) -> dict[str, str]:
     """`headers` by lower-cased name; InvalidInput if a `guarded` (lower-case) name appears twice."""
     lowered: dict[str, str] = {}
     for name, value in _pairs(headers):

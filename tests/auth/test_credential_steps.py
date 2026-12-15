@@ -33,6 +33,7 @@ from bast.testing.fakes import JobsFake
 from tests.support.mcp_tokens import make_token
 
 SHOP = "tests.apps.sessionshop"
+SHOP_ORGS = "tests.apps.sessionshop_orgs"  # served only with organizations: an organization argument needs them
 FEATURES = ("database", "auth", "organizations", "audit", "mcp", "realtime", "jobs")
 DOORS = ("rest", "graphql", "tool", "websocket", "internal")
 SEED = system("seed")
@@ -86,6 +87,7 @@ def shop(tmp_path: Path, settings: Settings, fresh_process: None) -> ShopFactory
         **overrides: Any,
     ) -> AsyncIterator[TestClient]:
         sys.modules.pop(SHOP, None)
+        sys.modules.pop(SHOP_ORGS, None)
         configured = settings.model_copy(
             update={
                 "database_url": test_database_url(tmp_path),
@@ -96,7 +98,7 @@ def shop(tmp_path: Path, settings: Settings, fresh_process: None) -> ShopFactory
             }
         )
         app = Bast(
-            modules=[SHOP],
+            modules=[SHOP, SHOP_ORGS] if "organizations" in features else [SHOP],
             features=tuple(features),
             settings=configured,
             credential_steps=[AppSessions()] if steps is None else steps,
@@ -172,6 +174,21 @@ async def test_every_door_acts_as_the_steps_user_with_the_membership_role(client
         "organization_id": acme.id,
         "credential_id": uid,
     }
+
+
+@pytest.mark.parametrize("via", DOORS)
+async def test_an_organization_argument_checks_the_steps_user_on_every_door(client: TestClient, via: str) -> None:
+    """The organization an action takes from its argument (#172) gets the same membership check, and the
+    call keeps its credential id; a non-member gets the one not-found answer."""
+    acme = await client.orgs.create("Acme")
+    other = await client.orgs.create("Other")
+    ada = await client.users.create(org=acme, role="owner")
+    token, uid = await sign_in(ada)
+    view = client.with_headers(bearer(token))
+    answer = (await view.call("who_am_i_in", {"organization_id": acme.id}, via=via)).ok()  # type: ignore[arg-type]
+    assert (answer["roles"], answer["organization_id"], answer["credential_id"]) == (["owner"], acme.id, uid)
+    refused = await view.call("who_am_i_in", {"organization_id": other.id}, via=via)  # type: ignore[arg-type]
+    assert refused.failed_with("not_found")
 
 
 @pytest.mark.parametrize("via", DOORS)

@@ -121,6 +121,8 @@ def test_the_changelog_has_an_entry_for_this_version() -> None:
 def _changelog_sections() -> dict[str, str]:
     """Each `## [NAME]` section of CHANGELOG.md, keyed by NAME (`Unreleased`, `2.0.0a1`, ...), without its heading."""
     changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    unbracketed = re.findall(r"^## (?!\[).*$", changelog, re.MULTILINE)
+    assert unbracketed == [], f"a version heading is written `## [NAME]`: {unbracketed}"
     parts = re.split(r"^## \[([^\]]+)\].*$", changelog, flags=re.MULTILINE)
     return dict(zip(parts[1::2], parts[2::2], strict=True))
 

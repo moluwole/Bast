@@ -14,8 +14,8 @@ promise or a date. If a page elsewhere in these docs describes something as work
 | **A per-address flood guard** on the middleware API, and **limiting of failed credentials** (a bad bearer token or API key is refused with `401` before the limiter runs and is not counted) | The [`rate_limits` feature](../features/rate-limiting.md) limits actions. Limit floods and repeated bad credentials at the proxy. |
 | **Counting only failed sign-ins** for the per-email limits on `login` and `request_password_reset`, so a stranger who knows an email cannot lock its owner out | The built-in limits count every attempt. Override them to count the email per address ([the built-in auth limits](../features/rate-limiting.md#the-built-in-auth-limits)). |
 
-Only sixteen features exist: `observability`, `database`, `auth`, `organizations`, `audit`, `jobs`, `mail`,
-`storage`, `notifications`, `mcp`, `realtime`, `views`, `rate_limits`, `cache`, `reports` and `search`.
+Only seventeen features exist: `observability`, `database`, `auth`, `organizations`, `audit`, `jobs`, `mail`,
+`storage`, `notifications`, `mcp`, `realtime`, `views`, `rate_limits`, `cache`, `reports`, `ai` and `search`.
 
 ## Not part of Bast
 

@@ -1,6 +1,6 @@
 # Features
 
-Bast is a small kernel plus sixteen features. The **kernel** is always there: settings, actions,
+Bast is a small kernel plus seventeen features. The **kernel** is always there: settings, actions,
 policies, the pipeline, the REST and GraphQL doors, validation, errors, in-process
 [events](events.md), [middleware](middleware.md) and the `panther` command. Everything else is **off until you list it** in your
 project's `config/app.py`:
@@ -244,7 +244,7 @@ and the scheduler. Every command, its flags and what it needs are in the
 
 ## Not here yet
 
-Only the sixteen features above exist. What is planned but not built is listed on
+Only the seventeen features above exist. What is planned but not built is listed on
 [Not in Bast yet](../project/not-yet.md).
 
 <script>

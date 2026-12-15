@@ -28,7 +28,7 @@ Install it pinned, `pip install "Bast[sqlite,auth]==2.0.0a1"`. A plain `pip inst
   door, and an MCP tool door for AI clients. Every door runs the same validation, authorization,
   tenancy, audit and events.
 - **A small kernel with opt-in features:** `database`, `auth`, `organizations`, `audit`, `jobs`, `mail`,
-  `storage`, `notifications`, `mcp`, `realtime`, `views`, `rate_limits`, `cache`, `reports` and
+  `storage`, `notifications`, `mcp`, `realtime`, `views`, `rate_limits`, `cache`, `reports`,
   `observability`, `ai` and `search`, each listed in `config/app.py`, with an extra (`Bast[auth]`, ...)
   for a feature that needs packages beyond the kernel.
 - **Database:** async SQLAlchemy models, queries and Alembic migrations with a transaction per action,

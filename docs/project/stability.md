@@ -62,11 +62,12 @@ to them exactly as to the rest of Bast:
 - **Their driver interfaces are public too, and the most likely to change.** That is a search backend (the
   `bast.search.drivers` entry-point group and `bast.testing.search.DriverSuite`) and an AI driver (the
   `bast.ai.driver.Driver` protocol, the `bast.ai.drivers` entry-point group and `bast.testing.ai.DriverSuite`).
-  An alpha may add a required member to a protocol or a case to a driver suite, as `check_model` was added
-  before 2.0.0a1. A driver package should pin the exact Bast version it was tested with, and run the
-  driver suite against each new pre-release before it widens the pin.
-- **Their tables are Bast's own tables.** A change to the search tables or the AI usage and limit tables
-  ships with a migration you generate, listed in the upgrade guide, as for any other Bast table.
+  An alpha may add a required member to a protocol or a case to a driver suite. A driver package should pin
+  the exact Bast version it was tested with, and run the driver suite against each new pre-release before it
+  widens the pin.
+- **Their tables are Bast's own tables.** A change to them ships with a migration you generate, listed in
+  the upgrade guide: for the search tables with `panther search:migration`, for the AI usage and limit tables
+  with `panther migration:create`, as for any other Bast table.
 - **What is not shipped yet has no promise at all.** No provider driver is built in (the names `anthropic`
   and `openai` are reserved for them), and AI streaming, retrieval and agents have no API yet. When they
   arrive they add to the API, and the changelog says so.

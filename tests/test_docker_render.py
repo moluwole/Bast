@@ -2,6 +2,7 @@
 
 import os
 import re
+import shlex
 import sys
 from collections.abc import Iterator
 from pathlib import Path
@@ -12,7 +13,16 @@ import yaml
 from click.testing import CliRunner
 
 from bast.cli import main
-from bast.docker import _INCLUDED_EXTRAS, missing_extras, render, required_extras, schedule_is_empty, storage_disk_snippet  # pyright: ignore[reportPrivateUsage]
+from bast.docker import (  # pyright: ignore[reportPrivateUsage]
+    _INCLUDED_EXTRAS,
+    bast_specifier,
+    missing_extras,
+    needs_git,
+    render,
+    required_extras,
+    schedule_is_empty,
+    storage_disk_snippet,
+)
 from bast.errors import ConfigurationError
 from bast.settings import Settings
 from bast.storage.disks import build_disks
@@ -32,6 +42,7 @@ def _files(
     has_storage_config: bool = False,
     has_cache_config: bool = False,
     project: str = "app",
+    git: bool = True,
 ) -> dict[str, str]:
     return render(
         features,
@@ -40,6 +51,7 @@ def _files(
         has_storage_config=has_storage_config,
         has_cache_config=has_cache_config,
         project=project,
+        git=git,
     )
 
 
@@ -458,6 +470,60 @@ def test_missing_extras(dependency: str, needed: set[str], missing: set[str]) ->
     assert missing_extras(PYPROJECT.format(dependency=dependency), needed) == missing
 
 
+GIT_INSTALL = "apt-get install -y --no-install-recommends git"
+
+
+def test_the_dockerfile_installs_git_only_when_asked() -> None:
+    with_git = _files(git=True)["Dockerfile"]
+    without = _files(git=False)["Dockerfile"]
+    assert GIT_INSTALL in with_git
+    assert "apt-get" not in without and "git" not in without.split("# Run:")[0].replace(".gitignore", "")
+    assert without.replace("\n\n\n", "\n\n") == without  # no blank hole where the block was
+    for text in (with_git, without):  # the rest is the same
+        assert "uv sync --locked --no-dev --no-install-project" in text
+        assert 'CMD ["panther", "run", "--host", "0.0.0.0"]' in text
+
+
+@pytest.mark.parametrize(
+    ("dependency", "sources", "lock", "git"),
+    [
+        ('"Bast[sqlite]==2.0.0a1"', "", None, False),  # from PyPI
+        ('"Bast[sqlite]==2.0.0a1"', "", 'version = 1\n[[package]]\nname = "bast"\nsource = { registry = "https://pypi.org/simple" }\n', False),
+        ('"Bast[sqlite]"', SOURCES, None, True),  # a git source
+        ('"Bast[sqlite]"', '\n[tool.uv.sources]\nbast = [{ git = "https://github.com/moluwole/Bast", marker = "sys_platform == \'linux\'" }]\n', None, True),
+        ('"Bast[sqlite]"', '\n[tool.uv.sources]\nbast = { url = "https://example.com/bast.whl" }\n', None, False),
+        ('"Bast[sqlite]"', '\n[tool.uv.sources]\nbast = { path = "../Bast" }\n', None, False),
+        ('"Bast[jobs] @ git+https://github.com/moluwole/Bast"', "", None, True),  # a direct git reference
+        ('"Bast[jobs] @ GIT+https://github.com/moluwole/Bast"', "", None, True),
+        ('"Bast[sqlite]==2.0.0a1", "lib @ git+https://example.com/lib"', "", None, True),  # another git dependency
+        ('"Bast[sqlite]==2.0.0a1"', '\n[project.optional-dependencies]\nx = ["lib @ git+https://example.com/lib"]\n', None, True),
+        ('"Bast[sqlite]==2.0.0a1"', '\n[tool.uv.sources]\nlib = { git = "https://example.com/lib" }\n', None, True),
+        ('"Bast[sqlite]==2.0.0a1"', "", 'version = 1\n[[package]]\nname = "lib"\nsource = { git = "https://example.com/lib?rev=x#abc" }\n', True),
+        ('"Bast[sqlite]==2.0.0a1"', "", "not = [toml", True),  # an unreadable lock: keep git
+    ],
+)
+def test_needs_git(dependency: str, sources: str, lock: str | None, git: bool) -> None:
+    assert needs_git(PYPROJECT.format(dependency=dependency) + sources, lock) is git
+
+
+@pytest.mark.parametrize(
+    ("dependency", "specifier"),
+    [
+        ('"Bast[sqlite]==2.0.0a1"', "==2.0.0a1"),
+        ('"bast [sqlite, jobs] == 2.0.0a1"', "==2.0.0a1"),
+        ('"Bast>=2.0.0a1,<3; python_version >= \\"3.12\\""', ">=2.0.0a1,<3"),
+        ('"Bast[jobs] @ git+https://github.com/moluwole/Bast"', "@ git+https://github.com/moluwole/Bast"),
+        ('"Bast[sqlite]"', None),
+        ('"Bast"', None),
+        ('"Bast; python_version >= \\"3.12\\""', None),
+        ('"httpx==1.0"', None),
+        ("", None),
+    ],
+)
+def test_bast_specifier(dependency: str, specifier: str | None) -> None:
+    assert bast_specifier(PYPROJECT.format(dependency=dependency)) == specifier
+
+
 SCHEDULE = """from bast import Schedule, every_minutes
 
 from actions.ping import Ping
@@ -515,7 +581,7 @@ def _project(
     features: list[str],
     *,
     dependency: str = "Bast[sqlite]",
-    lock: bool = True,
+    lock: bool | str = True,
     sources: bool = True,
 ) -> Path:
     (tmp_path / "config").mkdir()
@@ -523,7 +589,7 @@ def _project(
     (tmp_path / "config" / "app.py").write_text(f"features = {features!r}\n")
     (tmp_path / "pyproject.toml").write_text(PYPROJECT.format(dependency=f'"{dependency}"') + (SOURCES if sources else ""))
     if lock:
-        (tmp_path / "uv.lock").write_text("version = 1\n")
+        (tmp_path / "uv.lock").write_text(lock if isinstance(lock, str) else "version = 1\n")
     monkeypatch.chdir(tmp_path)
     return tmp_path
 
@@ -743,11 +809,96 @@ def test_the_storage_snippet_has_no_credential() -> None:
 
 
 def test_docker_gives_the_git_source_when_pyproject_has_none(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _installed_release(monkeypatch, None)  # a development build: Bast from git, as `panther new` writes it
     _project(tmp_path, monkeypatch, ["jobs"], dependency="Bast[jobs]", sources=False)
     result = runner.invoke(main, ["docker"])
     assert result.exit_code == 0, result.output
     assert "PyPI" in result.output
-    assert "uv add 'Bast[jobs]' --git https://github.com/moluwole/Bast --" in result.output
+    (line,) = [line.strip() for line in result.output.splitlines() if line.strip().startswith("uv add")]
+    assert shlex.split(line) == ["uv", "add", "Bast[jobs] @ git+https://github.com/moluwole/Bast", "--branch", "main"]
+
+
+@pytest.mark.parametrize(
+    "dependency",
+    [
+        "Bast[sqlite]==2.0.0a1'$(id)'",
+        "Bast[sqlite] @ https://example.com/b'$(id)'.whl",
+        "Bast[sqlite,x'$(id)']==2.0.0a1",
+    ],
+)
+def test_docker_advice_is_one_shell_word_whatever_pyproject_says(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dependency: str
+) -> None:
+    _project(tmp_path, monkeypatch, ["jobs"], dependency=dependency, sources=False)
+    result = runner.invoke(main, ["docker"])
+    assert result.exit_code == 0, result.output
+    (line,) = [line.strip() for line in result.output.splitlines() if line.strip().startswith("uv add")]
+    words = shlex.split(line)
+    assert words[:2] == ["uv", "add"] and len(words) == 3
+    assert "$(id)" in words[2]  # the project's text, kept inside the one argument
+
+
+def _installed_release(monkeypatch: pytest.MonkeyPatch, version: str | None) -> None:
+    """Pretend the running Bast is release `version` from PyPI (None: a development build)."""
+    import bast.cli
+
+    monkeypatch.setattr(bast.cli, "_bast_release", lambda: version)
+
+
+def test_docker_for_a_pypi_pin_writes_no_git_and_no_advice(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = _project(tmp_path, monkeypatch, ["jobs"], dependency="Bast[jobs]==2.0.0a1", sources=False)
+    result = runner.invoke(main, ["docker"])
+    assert result.exit_code == 0, result.output
+    assert "uv add" not in result.output and "pyproject.toml" not in result.output
+    assert "apt-get" not in (root / "Dockerfile").read_text()
+
+
+def test_docker_for_a_git_source_installs_git(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = _project(tmp_path, monkeypatch, ["jobs"], dependency="Bast[jobs]")
+    result = runner.invoke(main, ["docker"])
+    assert result.exit_code == 0, result.output
+    assert GIT_INSTALL in (root / "Dockerfile").read_text()
+
+
+def test_docker_installs_git_for_a_git_package_in_the_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    lock = 'version = 1\n[[package]]\nname = "lib"\nsource = { git = "https://example.com/lib?rev=x#abc" }\n'
+    root = _project(tmp_path, monkeypatch, [], dependency="Bast[sqlite]==2.0.0a1", sources=False, lock=lock)
+    assert runner.invoke(main, ["docker"]).exit_code == 0
+    assert GIT_INSTALL in (root / "Dockerfile").read_text()
+
+
+def test_docker_installs_git_when_there_is_no_pyproject(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = _project(tmp_path, monkeypatch, [])
+    (root / "pyproject.toml").unlink()
+    assert runner.invoke(main, ["docker"]).exit_code == 0
+    assert GIT_INSTALL in (root / "Dockerfile").read_text()
+
+
+def test_docker_keeps_the_pypi_pin_in_its_advice(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _installed_release(monkeypatch, "2.0.0a9")  # the project's own pin wins over the running version
+    _project(tmp_path, monkeypatch, ["jobs"], dependency="Bast[sqlite]==2.0.0a1", sources=False)
+    result = runner.invoke(main, ["docker"])
+    assert result.exit_code == 0, result.output
+    assert "Fix it with:\n  uv add 'Bast[jobs,sqlite]==2.0.0a1'\n" in result.output
+    assert "--git" not in result.output and "PyPI" not in result.output
+
+
+def test_docker_pins_the_running_release_for_a_bare_requirement(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _installed_release(monkeypatch, "2.0.0a1")
+    _project(tmp_path, monkeypatch, ["jobs"], dependency="Bast[jobs]", sources=False)
+    result = runner.invoke(main, ["docker"])
+    assert result.exit_code == 0, result.output
+    assert "Fix it with:\n  uv add 'Bast[jobs]==2.0.0a1'\n" in result.output
+    assert "the old 1.x" in result.output
+    assert "--git" not in result.output
+
+
+def test_docker_keeps_a_direct_reference_in_its_advice(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _project(tmp_path, monkeypatch, ["jobs", "cache"], dependency="Bast[jobs] @ git+https://github.com/moluwole/Bast", sources=False)
+    result = runner.invoke(main, ["docker"])
+    assert result.exit_code == 0, result.output
+    assert "uv add 'Bast[cache,jobs] @ git+https://github.com/moluwole/Bast'\n" in result.output
+    assert "1.x" not in result.output
 
 
 def test_docker_says_nothing_about_pyproject_when_it_is_complete(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

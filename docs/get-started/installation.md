@@ -125,6 +125,11 @@ checkout of the repository instead. Get the code and make a virtual environment,
 
 `-e` means editable: the installed `bast` is the code in your checkout, so a `git pull` updates it.
 
+Where Bast came from decides where a project from `panther new` takes it. Installed from a package index
+such as PyPI, the project depends on that same release, `Bast[sqlite]==2.0.0a1`. Installed from a checkout
+(or from git, or a wheel file), the project takes Bast from the GitHub repository instead, with a
+`[tool.uv.sources]` entry: such a Bast may hold code that no release has. See [`panther new`](../cli/commands.md#new).
+
 !!! note "How these steps were checked"
     The checkout steps with `venv` and `uv` were run on macOS. The PyPI steps were run against the
     2.0.0a1 wheel the release workflow builds, installed from the file; every release also installs its

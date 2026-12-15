@@ -131,9 +131,11 @@ async def run_action(
     # The policy and the audit concern the first record parameter only (the spec's resource), even
     # when it is optional and absent. Further record parameters are org-scoped but not policy-checked.
     first_param = next(iter(spec.record_params), None)
-    named: Any = None if first_param is None else getattr(validated, f"{first_param}_id")
     # The audit log keeps the primary key: a public id (`bast.models.ids`) is recorded once its record is loaded.
-    record_id: int | None = named if isinstance(named, int) else None
+    record_id: int | None = None
+    if first_param is not None:
+        named: Any = getattr(validated, f"{first_param}_id")
+        record_id = named if type(named) is int else None
     phase: _Phase = "load"
     result: Any = None
     events: list[tuple[str, Any]] = []

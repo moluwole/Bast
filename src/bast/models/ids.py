@@ -191,6 +191,13 @@ async def load_record(model: "type[Model]", value: Any) -> "Model":
     return record
 
 
+async def find_by_key(model: "type[Model]", key: int) -> "Model | None":
+    """The record of `model` with the primary key `key`, in the current context's organization and the
+    actor's scopes, or None. Only for a key Bast holds itself (a broker message, a subscription that resolved
+    the client's id when it subscribed): never a value a client sent, which `load_record` reads."""
+    return await model.where(id=key).first()
+
+
 async def find_by_public_id(model: "type[Model]", value: Any) -> "Model | None":
     """`Model.find_by_public_id`: the record with this public id in the current scope, or None."""
     public = public_id_of(model)

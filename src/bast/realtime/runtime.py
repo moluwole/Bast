@@ -529,7 +529,9 @@ class Realtime:
             defer_events=True, read_only=True, audit_writes=False,
             statement_timeout=self.statement_timeout,
         ):
-            record = await spec.resource.where(id=record_id).first()
+            from bast.models.ids import find_by_key
+
+            record = await find_by_key(spec.resource, record_id)  # the key the publication carried
             if record is None:
                 return None
             try:

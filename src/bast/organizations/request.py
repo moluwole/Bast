@@ -136,7 +136,8 @@ class OrganizationArgumentClaims:
             return None
         async with lookup("organizations.argument"):
             rows = await lookup_rows(statement)
-        return int(rows[0][0]) if rows else None
+        found: int | None = rows[0][0] if rows else None  # the organizations table's own key
+        return found
 
 
 class OrganizationRulesStep:

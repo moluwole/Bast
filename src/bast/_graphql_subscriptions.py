@@ -172,7 +172,13 @@ async def check_subscribe(field: SubscriptionField, arguments: dict[str, Any], c
             record_id = arguments.get("id")
             if record_id is not None:
                 assert field.model is not None and field.get_spec is not None  # only model fields take `id`
-                record = await field.model.find_or_fail(record_id)
+                from bast.models.ids import find_by_key, load_record
+
+                # Held as its primary key once a public id was resolved (`_primary_key`); else the id the client sent.
+                held = _has_public_id(field.model)
+                record = await (find_by_key(field.model, record_id) if held else load_record(field.model, record_id))
+                if record is None:
+                    raise NotFound(f"{field.model.__name__} not found")
                 await policies.check(field.get_spec.policy, caller.actor, record)
                 return
             policy = field.policy
@@ -506,6 +512,13 @@ async def _check_in_turn(
     except TurnTimedOut:
         logger.warning("Checking a GraphQL subscription ran past %ss", seconds)
         raise _as_graphql_error(CheckTimedOut(), f"subscription {field.name}") from None
+
+
+def _has_public_id(model: "type[Model]") -> bool:
+    """Whether `model`'s records are named by a public id (a subscription then holds the primary key)."""
+    from bast.models.ids import public_id_of
+
+    return public_id_of(model) is not None
 
 
 async def _primary_key(field: SubscriptionField, named: str, caller: _Caller) -> int:

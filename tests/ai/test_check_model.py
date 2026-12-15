@@ -184,6 +184,7 @@ def test_another_error_from_check_model_stops_startup_naming_the_model(
     with pytest.raises(ConfigurationError, match=r"model 'default': provider 'main'.*check_model failed \(ValueError\)") as raised:
         _boot_with(FailsInsideCheckModel, tmp_path, monkeypatch)
     assert "secret-ish" not in str(raised.value)
+    assert raised.value.__cause__ is None and raised.value.__suppress_context__  # nor in the traceback's chain
 
 
 def test_the_fake_accepts_the_model_ids_it_knows() -> None:

@@ -241,7 +241,7 @@ def build_drivers(
             raise ConfigurationError(
                 f"model {model.name!r}: provider {model.provider!r}'s driver check_model failed "
                 f"({type(exc).__name__}): it raises ConfigurationError for a model it refuses"
-            ) from exc
+            ) from None  # its text may carry the provider's, so not even in the traceback's chain
         if inspect.iscoroutine(answer):
             answer.close()
             raise ConfigurationError(

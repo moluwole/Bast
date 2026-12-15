@@ -228,8 +228,8 @@ async def test_handle_refuses_a_query_result_that_is_not_rows() -> None:
 # --- the feature -----------------------------------------------------------------------------------
 
 
-def test_reports_is_the_last_feature_before_search() -> None:
-    assert FEATURES[-2:] == ("reports", "search")
+def test_reports_comes_just_before_ai_and_search() -> None:
+    assert FEATURES[-3:] == ("reports", "ai", "search")
 
 
 def test_reports_needs_the_database_feature() -> None:

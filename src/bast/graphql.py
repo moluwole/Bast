@@ -1559,11 +1559,14 @@ class _Builder:
                 )
             names[graphql_name] = python_name
 
+        # With a public id (`bast.models.ids`) the output's `id` and its references' `<name>_id` are public ids: `ID`.
+        public_ids = {"id", *model.__bast__.public_references} if model.__bast__.public_id is not None else set[str]()
         for name, info in model.output_model().model_fields.items():
             tp, nullable = _unwrap_optional(info.annotation)
             graphql_name = camel(name)
             claim(graphql_name, name)
-            annotations[name] = _nullable(_value_type(tp) if not is_json_dict(tp) else JSON, nullable)
+            value_type = strawberry.ID if name in public_ids else _value_type(tp) if not is_json_dict(tp) else JSON
+            annotations[name] = _nullable(value_type, nullable)
             setattr(cls, name, strawberry.field(name=graphql_name))
         for relation in model.__bast__.relations.values():
             target = relation.target

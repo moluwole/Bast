@@ -61,11 +61,11 @@ def _public_value(model: "type[Model]", value: object) -> Any:
     if spec.python_type is str:
         if isinstance(value, str) and value and (spec.max_length is None or len(value) <= spec.max_length):
             return value
-        raise PydanticCustomError("public_id", f"Input should be a {model.__name__} id")
+        raise PydanticCustomError("public_id", f"Input should be a valid {model.__name__} id")
     try:
         return as_uuid(value)
     except (TypeError, ValueError):
-        raise PydanticCustomError("uuid_parsing", f"Input should be a {model.__name__} id (a UUID)") from None
+        raise PydanticCustomError("uuid_parsing", f"Input should be a valid {model.__name__} id (a UUID)") from None
 
 
 def _primary_key(value: object) -> int:

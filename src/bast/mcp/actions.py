@@ -5,7 +5,7 @@ Everyone manages only their own tokens. Revoking deletes the row. No `mcp` SDK c
 """
 
 from datetime import timedelta
-from typing import Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any
 
 from pydantic import Field
 
@@ -15,6 +15,7 @@ from bast.auth.actions import Name, require_organization, utcnow
 from bast.errors import InvalidInput, NotFound
 from bast.hooks import get_hooks
 from bast.mcp.tokens import McpToken, new_mcp_token
+from bast.models.ids import key_of, model_ref, shown_id, shown_key
 from bast.policies import register_builtin
 from bast.settings import get_settings
 
@@ -25,6 +26,12 @@ def _is_user(actor: Actor, record: Any | None = None) -> bool:
 
 
 register_builtin("mcp_tokens.manage", _is_user)
+
+if TYPE_CHECKING:
+    McpTokenId = Any
+else:
+    McpTokenId = model_ref("McpToken")
+"""A personal token's id as a client sends it: its primary key, or its public id with public ids on."""
 
 
 def _own(ctx: Context) -> dict[str, Any]:
@@ -75,9 +82,12 @@ class CreateMcpToken(Action):
         )
         result: dict[str, Any] = {}
         if "organizations" in get_hooks().features:
-            token.organization_id = result["organization_id"] = require_organization(ctx)  # pyright: ignore[reportAttributeAccessIssue]
+            from bast.models import registry
+
+            token.organization_id = organization_id = require_organization(ctx)  # pyright: ignore[reportAttributeAccessIssue]
+            result["organization_id"] = await shown_key(registry.models["Organization"], organization_id)
         await token.save()
-        return {"id": token.id, "name": name, "prefix": prefix, "expires_at": expires_at, **result, "token": plaintext}
+        return {"id": shown_id(token), "name": name, "prefix": prefix, "expires_at": expires_at, **result, "token": plaintext}
 
 
 class ListMcpTokens(Action):
@@ -91,7 +101,7 @@ class ListMcpTokens(Action):
     async def handle(self, ctx: Context) -> list[dict[str, Any]]:
         tokens = await McpToken.where(**_own(ctx)).order_by("id").get()
         return [
-            {"id": t.id, "name": t.name, "prefix": t.prefix, "created_at": t.created_at, "expires_at": t.expires_at}
+            {"id": shown_id(t), "name": t.name, "prefix": t.prefix, "created_at": t.created_at, "expires_at": t.expires_at}
             for t in tokens
         ]
 
@@ -103,8 +113,9 @@ class RevokeMcpToken(Action):
     requires = ("auth", "mcp")
     path = "/auth/mcp-tokens/revoke"
 
-    async def handle(self, ctx: Context, id: int) -> dict[str, Any]:  # `id`, not `token_id`: audit redacts keys containing "token"
-        token = await McpToken.where(id=id, **_own(ctx)).first()
+    async def handle(self, ctx: Context, id: McpTokenId) -> dict[str, Any]:  # `id`, not `token_id`: audit redacts keys containing "token"
+        key = await key_of(McpToken, id)
+        token = None if key is None else await McpToken.where(id=key, **_own(ctx)).first()
         if token is None:
             raise NotFound("Token not found")
         await token.delete()

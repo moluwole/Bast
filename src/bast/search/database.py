@@ -22,7 +22,7 @@ columns; the entry's text is joined back by its id for the page's rows alone, so
 never sorts their text, and only the first `SNIPPET_SCAN_CHARS` characters of each text, what the snippet reads."""
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, cast
 
 from sqlalchemy import ColumnElement, Subquery, and_, func, select
@@ -292,8 +292,12 @@ async def rank_model[M: "Model"](
     if spec is None:
         raise ConfigurationError(f"{model.__name__} is not searchable: declare what it searches in Meta.search")
     terms = parse_terms(q)
-    by_key = _filters(model, spec, filters or {})
+    by_key = await _resolved(model, _filters(model, spec, filters or {}))
     facet_columns = _facets(model, spec, facets)
+    if by_key is None:  # a belongs-to filter names no record the caller can see: nothing matches
+        return RankedPage(
+            query=model.query(), terms=terms, hits=[], facets={output: {} for output in facet_columns}, next_cursor=None
+        )
     size = _page_size(first)
     query = _filtered(model, by_key)
     by_column = {column: str(value) for column, value in by_key.values()}
@@ -309,13 +313,55 @@ async def rank_model[M: "Model"](
     size = min(size, MAX_DEPTH - offset)
     ctx = current_context()
     if driver.kind == "external":
-        return await _rank_external(driver, model, query, ctx, terms, by_key, facet_columns, offset, size, key)
+        page = await _rank_external(driver, model, query, ctx, terms, by_key, facet_columns, offset, size, key)
+        return replace(page, facets=await _shown_facets(model, facet_columns, page.facets))
     ranked = await driver.search(query, ctx, terms, offset=offset, limit=size + 1)
     more = len(ranked) > size and offset + size < MAX_DEPTH
     hits = [Ranked(entry.record_id, entry.score, entry.source, entry.passage, entry.texts) for entry in ranked[:size]]
     counts = await driver.facets(query, ctx, terms, facet_columns) if facet_columns else {}
     cursor = encode_cursor(offset + size, key) if more else None
-    return RankedPage(query=query, terms=terms, hits=hits, facets=counts, next_cursor=cursor)
+    return RankedPage(query=query, terms=terms, hits=hits, facets=await _shown_facets(model, facet_columns, counts), next_cursor=cursor)
+
+
+async def _resolved(model: "type[Model]", by_key: dict[str, tuple[str, Any]]) -> dict[str, tuple[str, Any]] | None:
+    """`by_key` with each belongs-to filter on a model with a public id given as that public id and turned into
+    the primary key the column holds (`bast.models.ids`), read in the caller's scope; None when one names no
+    record the caller can see. An integer there is `InvalidInput`, as any value that is not the target's id."""
+    from bast.models.ids import public_filter_value, public_references_of, resolve_filters
+
+    targets = public_references_of(model)
+    named: dict[str, Any] = {}
+    for key, (column, value) in by_key.items():
+        if column in targets:
+            try:
+                named[column] = public_filter_value(targets[column], value)
+            except ValueError:
+                raise InvalidInput(f"Invalid filter value for {key!r}", details={key: "Invalid value"}) from None
+    if not named:
+        return by_key
+    resolved = await resolve_filters(model, named)
+    if resolved is None:
+        return None
+    return {key: (column, resolved[column] if column in resolved else value) for key, (column, value) in by_key.items()}
+
+
+async def _shown_facets(
+    model: "type[Model]", facet_columns: Mapping[str, str], counts: dict[str, dict[str, int]]
+) -> dict[str, dict[str, int]]:
+    """`counts` with each belongs-to facet on a model with a public id keyed by that public id, not the primary
+    key the column holds: a facet shows no primary key."""
+    from bast.models.ids import public_references_of, shown_keys
+
+    targets = public_references_of(model)
+    shown = dict(counts)
+    for output, column in facet_columns.items():
+        target = targets.get(column)
+        if target is None or output not in counts:
+            continue
+        keys = [int(value) for value in counts[output] if value.isdigit()]
+        names = await shown_keys(target, keys)
+        shown[output] = {str(names[int(value)]): n for value, n in counts[output].items() if value.isdigit() and int(value) in names}
+    return shown
 
 
 async def finish[M: "Model"](page: RankedPage[M], hits: Sequence[Ranked]) -> list[SearchHit[M]]:

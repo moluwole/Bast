@@ -162,3 +162,62 @@ def test_public_id_rule_reports_a_door_without_a_walk() -> None:
 
     assert unwalked({"bast.rest", "bast.new_door"}, {"bast.rest"}) == ["bast.new_door"]
     assert unwalked({"bast.rest"}, {"bast.rest", "bast.old_door"}) == []
+
+
+PLANTED_ACTION = """
+async def handle(self, ctx, key):
+    shown = shown_id(key)
+    leaked = key.id
+    row = {"id": key.id, "name": key.name, "organization_id": await shown_key(Organization, key.organization_id)}
+    row["user_id"] = leaked
+    row["owner_id"] = shown
+    ctx.emit("key.made", {"id": key.id})
+    if key is None:
+        raise InvalidInput("no", details={"user_id": "Not found"})
+    return [{"id": k.id} for k in keys], {"id": shown_id(key), "creator_id": None}
+"""
+
+
+def test_public_id_rule_reports_a_primary_key_put_into_an_answer() -> None:
+    from tests.architecture.test_public_ids import shown_id_findings, violations
+
+    found = shown_id_findings("bast.auth.actions", PLANTED_ACTION)
+    assert sorted((f.function, f.call) for f in found) == [("handle", '"id"'), ("handle", '"id"'), ("handle", '"user_id"')]
+    assert len(violations(found, {})) == 3
+
+
+def test_public_id_rule_reports_a_bare_integer_id_in_an_actions_input_or_output() -> None:
+    from typing import Annotated
+
+    from pydantic import BaseModel, Field, create_model
+
+    from bast.models.ids import model_ref, shown_ref
+    from tests.architecture.test_public_ids import Declared, bare_integer_ids
+
+    class Out(BaseModel):
+        id: int
+        organization_id: int | None
+        shown_id: shown_ref("User")  # pyright: ignore[reportInvalidTypeForm]
+        count: int
+
+    class Page(BaseModel):
+        items: list[Out]
+
+    bare = create_model("In", user_id=(Annotated[int, Field(ge=1)], ...), limit=(int, 20))
+    typed = create_model("In", user_id=(model_ref("User"), ...), organization_id=(int, ...))
+    specs = [
+        Declared("planted", bare, Page),
+        Declared("typed", typed, None, organization_argument="organization_id"),
+    ]
+    assert bare_integer_ids(specs) == [
+        "planted takes user_id: int",
+        "planted answers Out.id: int",
+        "planted answers Out.organization_id: int",
+    ]
+    assert bare_integer_ids(specs, allowed=["planted.user_id", "planted.id", "planted.organization_id"]) == []
+
+
+def test_public_id_rule_reports_a_builtin_module_without_a_walk() -> None:
+    from tests.architecture.test_public_ids import NO_IDS, BUILTIN_WALKS, unwalked
+
+    assert unwalked({"bast.auth.actions", "bast.new.actions"} - set(NO_IDS), BUILTIN_WALKS) == ["bast.new.actions"]

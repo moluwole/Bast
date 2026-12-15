@@ -70,9 +70,9 @@ def _public_value(model: "type[Model]", value: object) -> Any:
         ) from None
 
 
-def _primary_key(value: object) -> int:
+def _primary_key(value: object, adapter: TypeAdapter[int] = _INT) -> int:
     try:
-        return _INT.validate_python(value)
+        return adapter.validate_python(value)
     except ValidationError as exc:
         error = exc.errors()[0]
         # pydantic's own wording, kept: the type and message an int field gives.
@@ -95,15 +95,25 @@ class RecordRef:
         return cls.model
 
     @classmethod
+    def public_model(cls) -> "type[Model] | None":
+        """The model, when it has a public id now; None when its ids are primary keys (or, for `model_ref`, when
+        the app has no such model)."""
+        model = cls.target()
+        return model if public_id_of(model) is not None else None
+
+    @classmethod
     def takes_public_id(cls) -> bool:
         """Whether the model currently has a public id (GraphQL types the field `ID`, else `Int`)."""
-        return public_id_of(cls.target()) is not None
+        return cls.public_model() is not None
+
+    key_adapter: ClassVar[TypeAdapter[int]] = _INT
+    """How a primary key is validated when the model has no public id (`record_ref(model, key=...)`)."""
 
     @classmethod
     def validate(cls, value: object) -> Any:
-        model = cls.target()
-        if public_id_of(model) is None:
-            return _primary_key(value)
+        model = cls.public_model()
+        if model is None:
+            return _primary_key(value, cls.key_adapter)
         return _public_value(model, value)
 
     @classmethod
@@ -114,9 +124,11 @@ class RecordRef:
 
     @classmethod
     def __get_pydantic_json_schema__(cls, schema: core_schema.CoreSchema, handler: GetJsonSchemaHandler) -> JsonSchemaValue:
-        info = cls.target().__bast__
-        if info.public_id is None:
-            return {"type": "integer"}
+        model = cls.public_model()
+        if model is None:
+            return cls.key_adapter.json_schema()
+        info = model.__bast__
+        assert info.public_id is not None
         spec = info.fields[info.public_id]
         if spec.python_type is str:
             return {"type": "string", "minLength": 1, **({} if spec.max_length is None else {"maxLength": spec.max_length})}
@@ -130,13 +142,162 @@ def _dumped(value: Any) -> Any:
 _REFS: dict[str, "type[RecordRef]"] = {}
 
 
-def record_ref(model: "type[Model]") -> "type[RecordRef]":
-    """The input type naming a record of `model` (see `RecordRef`): one class per model, made once."""
-    key = f"{model.__module__}.{model.__qualname__}:{id(model)}"
-    ref = _REFS.get(key)
+def record_ref(model: "type[Model]", *, key: Any = None) -> "type[RecordRef]":
+    """The input type naming a record of `model` (see `RecordRef`): one class per model, made once. `key` is
+    the type a primary key is validated as when the model has no public id (`int` by default; a bounded
+    `Annotated[int, Field(...)]` for Bast's own actions, which answer an out-of-range key as invalid input)."""
+    name = f"{model.__module__}.{model.__qualname__}:{id(model)}:{id(key)}"
+    ref = _REFS.get(name)
     if ref is None or ref.model is not model:
-        ref = _REFS[key] = cast("type[RecordRef]", type(f"{model.__name__}Id", (RecordRef,), {"model": model}))
+        attributes: dict[str, Any] = {"model": model}
+        if key is not None:
+            attributes["key_adapter"] = TypeAdapter(key)
+        ref = _REFS[name] = cast("type[RecordRef]", type(f"{model.__name__}Id", (RecordRef,), attributes))
     return ref
+
+
+class ModelRef(RecordRef):
+    """A `RecordRef` whose model is found by name when a value is validated (`model_ref("User")`): for an
+    action declared before the model's module is imported, as Bast's own built-in actions are."""
+
+    model_name: ClassVar[str]
+
+    @classmethod
+    def target(cls) -> "type[Model]":
+        from bast.models import registry
+
+        return registry.models[cls.model_name]
+
+    @classmethod
+    def public_model(cls) -> "type[Model] | None":
+        from bast.models import registry
+
+        model = registry.models.get(cls.model_name)
+        return model if model is not None and public_id_of(model) is not None else None
+
+
+def model_ref(model_name: str, *, key: Any = None) -> "type[RecordRef]":
+    """The input type naming a record of the model called `model_name` (see `ModelRef` and `record_ref`)."""
+    return _named_ref(ModelRef, model_name, key)
+
+
+class ShownRef(ModelRef):
+    """The type of an output field holding the id a client sees of a record of `model_name` (`shown_ref`): the
+    public id text (`shown_id`, `shown_key`) or a sealed cursor (`sealed_key`) with public ids, else the
+    primary key. Taken as given (it is Bast's own answer, never a client's): an int is refused only once the
+    model has a public id, so no primary key can be answered by mistake."""
+
+    @classmethod
+    def validate(cls, value: object) -> Any:
+        if cls.public_model() is None:
+            return _primary_key(value, cls.key_adapter)
+        if not isinstance(value, str):
+            raise PydanticCustomError("public_id", "A {model} id shown to a client is its public id", {"model": cls.model_name})
+        return value
+
+    @classmethod
+    def __get_pydantic_json_schema__(cls, schema: core_schema.CoreSchema, handler: GetJsonSchemaHandler) -> JsonSchemaValue:
+        return cls.key_adapter.json_schema() if cls.public_model() is None else {"type": "string"}
+
+
+class CursorRef(ModelRef):
+    """The type of an input naming a position in a list of `model_name`'s rows by primary key (`cursor_ref`):
+    that key without public ids; with them, a cursor `sealed_key` gave (an int is refused). Validated to the
+    primary key either way."""
+
+    @classmethod
+    def validate(cls, value: object) -> Any:
+        model = cls.public_model()
+        if model is None:
+            return _primary_key(value, cls.key_adapter)
+        payload = open_cursor(model, value) if isinstance(value, str) else None
+        if payload is None or not payload.isdigit() or len(payload) > 18:
+            raise PydanticCustomError("cursor", "Invalid cursor")
+        return int(payload)
+
+    @classmethod
+    def __get_pydantic_json_schema__(cls, schema: core_schema.CoreSchema, handler: GetJsonSchemaHandler) -> JsonSchemaValue:
+        return cls.key_adapter.json_schema() if cls.public_model() is None else {"type": "string"}
+
+
+def _named_ref(base: "type[ModelRef]", model_name: str, key: Any) -> "type[RecordRef]":
+    name = f"{base.__name__}:{model_name}:{id(key)}"
+    ref = _REFS.get(name)
+    if ref is None:
+        attributes: dict[str, Any] = {"model_name": model_name}
+        if key is not None:
+            attributes["key_adapter"] = TypeAdapter(key)
+        ref = _REFS[name] = cast("type[RecordRef]", type(f"{model_name}{base.__name__}", (base,), attributes))
+    return ref
+
+
+def shown_ref(model_name: str) -> "type[RecordRef]":
+    """The output type of an id of `model_name` a client sees (see `ShownRef`)."""
+    return _named_ref(ShownRef, model_name, None)
+
+
+def cursor_ref(model_name: str, *, key: Any = None) -> "type[RecordRef]":
+    """The input type of a position in a list of `model_name`'s rows (see `CursorRef`)."""
+    return _named_ref(CursorRef, model_name, key)
+
+
+def sealed_key(model: "type[Model]", key: int | None) -> Any:
+    """`key`, the primary key a list continues after, as a client may hold it: sealed (`seal_cursor`) when
+    `model` has a public id, so it shows no primary key; the key itself otherwise. `cursor_ref` reads it back."""
+    if key is None or public_id_of(model) is None:
+        return key
+    return seal_cursor(model, str(key).encode())
+
+
+# --- Bast's own actions: the id a client sees, and the key a client's id names ---------------------------
+
+
+def shown_id(record: "Model") -> Any:
+    """The id a client sees for `record`: its public id as text when its model has one, else its primary
+    key. Every id Bast's own actions answer goes through here (or `shown_key`, `shown_column`)."""
+    public = public_id_of(type(record))
+    return record.id if public is None else _dumped(getattr(record, public))
+
+
+def shown_column(model: "type[Model]") -> Any:
+    """The column to select for the id a client sees of `model`'s rows (its public id, or `id`); turn each
+    value with `shown_value`."""
+    return model.__table__.c[public_id_of(model) or "id"]
+
+
+def shown_value(model: "type[Model]", value: Any) -> Any:
+    """A value read from `shown_column(model)` as a client sees it."""
+    return value if value is None or public_id_of(model) is None else _dumped(value)
+
+
+async def shown_key(model: "type[Model]", key: int | None) -> Any:
+    """The id a client sees for the `model` row whose primary key is `key` (a key Bast holds, never one a
+    client sent): read in the current context's session, unscoped, since the caller already holds the key."""
+    if key is None or public_id_of(model) is None:
+        return key
+    from sqlalchemy import select
+
+    from bast._context import current_context
+
+    table = model.__table__
+    found = await current_context().session.execute(select(shown_column(model)).where(table.c.id == key))
+    return shown_value(model, found.scalar_one_or_none())
+
+
+async def key_of(model: "type[Model]", value: Any) -> int | None:
+    """The primary key of the `model` record that a validated `record_ref` value names (the value itself when
+    the model has no public id), or None when no record has that public id. Read unscoped: the action then
+    looks the key up in its own scope, so an unknown id and one out of scope get its one answer."""
+    public = public_id_of(model)
+    if public is None:
+        return value
+    from sqlalchemy import select
+
+    from bast._context import current_context
+
+    table = model.__table__
+    found = await current_context().session.execute(select(table.c.id).where(table.c[public] == value).limit(1))
+    return found.scalar_one_or_none()
 
 
 class OrganizationRef(RecordRef):
@@ -474,6 +635,31 @@ async def resolve_filters(model: "type[Model]", filters: dict[str, Any]) -> dict
             return None
         resolved[column] = pk
     return resolved
+
+
+async def shown_keys(model: "type[Model]", keys: "list[int]") -> dict[int, Any]:
+    """The id a client sees for each of `model`'s primary keys `keys` (Bast's own, never a client's), one
+    query; a key with no row is left out. Without a public id, each key itself."""
+    if public_id_of(model) is None:
+        return {key: key for key in keys}
+    if not keys:
+        return {}
+    from sqlalchemy import select
+
+    from bast._context import current_context
+
+    table = model.__table__
+    rows = await current_context().session.execute(select(table.c.id, shown_column(model)).where(table.c.id.in_(keys)))
+    return {int(key): shown_value(model, value) for key, value in rows.all()}
+
+
+def public_filter_value(target: "type[Model]", value: object) -> Any:
+    """A filter value naming a record of `target` as its public id holds it; `ValueError` for anything else
+    (an int above all: with a public id, a primary key names nothing)."""
+    try:
+        return _public_value(target, value)
+    except PydanticCustomError:
+        raise ValueError("not a public id") from None
 
 
 def _is_public_value(value: object) -> bool:

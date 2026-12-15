@@ -16,11 +16,11 @@ from bast.auth.actions import (
     MIN_PASSWORD_LENGTH,
     REVOKE_BATCH,
     Email,
-    KeyId,
     Name,
     Password,
     Role,
     Token,
+    UserId,
     check_grantable,
     hash_new_password,
     locked_by_hash,
@@ -35,6 +35,7 @@ from bast.auth.tokens import hash_token, new_opaque_token
 from bast.database.dialect import for_update
 from bast.errors import Busy, InvalidInput, NotFound, PolicyDenied
 from bast.hooks import get_hooks
+from bast.models.ids import key_of, shown_column, shown_id, shown_key, shown_value
 from bast.organizations.models import Invitation, Membership, Organization
 
 INVITATION_TTL: Final = timedelta(days=7)
@@ -70,7 +71,7 @@ class InviteMember(Action):
 
         await send(email, f"You are invited to join {organization.name}", body)
         return {
-            "id": invitation.id,
+            "id": shown_id(invitation),
             "email": email,
             "role": role,
             "expires_at": invitation.expires_at.isoformat(),
@@ -173,7 +174,7 @@ class AcceptInvitation(Action):
         organization_id = invitation.organization_id
         if await Membership.where(user_id=user.id, organization_id=organization_id).first() is None:
             await Membership(user_id=user.id, organization_id=organization_id, role=invitation.role).save()
-        return {"ok": True, "organization_id": organization_id}
+        return {"ok": True, "organization_id": await shown_key(Organization, organization_id)}
 
 
 class ListMembers(Action):
@@ -193,14 +194,14 @@ class ListMembers(Action):
         organization_id = require_organization(ctx)
         memberships, users = Membership.__table__, User.__table__
         statement = (
-            select(users.c.id, users.c.name, users.c.email, memberships.c.role, memberships.c.created_at)
+            select(shown_column(User), users.c.name, users.c.email, memberships.c.role, memberships.c.created_at)
             .join(memberships, memberships.c.user_id == users.c.id)
             .where(memberships.c.organization_id == organization_id)
             .order_by(memberships.c.id)
         )
         found = await ctx.session.execute(statement)
         return [
-            {"user_id": user_id, "name": name, "email": email, "role": role, "joined_at": joined_at}
+            {"user_id": shown_value(User, user_id), "name": name, "email": email, "role": role, "joined_at": joined_at}
             for user_id, name, email, role, joined_at in found.all()
         ]
 
@@ -391,8 +392,12 @@ class RemoveMember(Action):
     requires = ("auth", "organizations")
     path = "/auth/members/remove"
 
-    async def handle(self, ctx: Context, user_id: KeyId) -> dict[str, Any]:
+    async def handle(self, ctx: Context, user_id: UserId) -> dict[str, Any]:
         organization_id = require_organization(ctx)
+        found = await key_of(User, user_id)
+        if found is None:  # no such user: the answer of a user who is not a member
+            raise NotFound("Member not found")
+        user_id = found
         if user_id_of(ctx.actor) == user_id:
             raise InvalidInput(
                 "You cannot remove yourself from the organization",
@@ -425,7 +430,7 @@ class RemoveMember(Action):
             await _delete_mcp_tokens(ctx, organization_id, user_id)
         # The membership is gone and the audit entry records only `user_id`: the event keeps the role removed.
         ctx.emit("member.removed", {"organization_id": organization_id, "user_id": user_id, "role": membership.role})
-        return {"ok": True, "user_id": user_id}
+        return {"ok": True, "user_id": await shown_key(User, user_id)}
 
 
 __all__ = ["INVITATION_TTL", "AcceptInvitation", "InviteMember", "ListMembers", "RemoveMember"]

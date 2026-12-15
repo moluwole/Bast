@@ -14,7 +14,9 @@ A driver that can be scripted (it has a `script(*replies)` method, as the fake d
 more. A driver that cannot (a real provider, replayed from recorded exchanges) overrides `script`,
 `scripted_tool_call`, `scripted_parallel_tool_calls`, `scripted_error`, `scripted_stream` and
 `received_requests` to prime and read its recording, or the cases that need them skip (fail, with
-`strict = True`). `unknown_model_option` names options its `check_model` must refuse.
+`strict = True`). `unknown_model_option` names options its `check_model` must refuse, and `unknown_model` a
+model id it must refuse (None for a driver that cannot check ids at startup: that case skips, or fails with
+`strict = True`).
 
 `cancel_mid_stream_reports_usage` reads the stream's own `usage` (`DriverStream.usage`) after closing it early.
 
@@ -167,6 +169,12 @@ class DriverSuite:
     def unknown_model_option(self) -> dict[str, Any]:
         """Model options the driver does not know, which `check_model` must refuse."""
         return {"bast_suite_surely_unknown_option": 1}
+
+    @pytest.fixture
+    def unknown_model(self) -> str | None:
+        """A provider model id the driver's `check_model` must refuse, or None for a driver that cannot check model
+        ids at startup (that case then skips, or fails on a `strict` suite)."""
+        return "bast-suite-surely-unknown-model"
 
     @pytest.fixture
     def script(self, driver: Driver) -> Callable[..., None]:
@@ -564,6 +572,18 @@ class DriverSuite:
         driver.check_model(chat_model, "chat", {})  # no options: accepted
         with pytest.raises(ConfigurationError):
             driver.check_model(chat_model, "chat", unknown_model_option)
+
+    def test_unknown_model_refused(self, driver: Driver, chat_model: str, unknown_model: str | None) -> None:
+        from bast.errors import ConfigurationError
+
+        if unknown_model is None:
+            self.cannot("this driver cannot check model ids at startup (its unknown_model fixture is None)")
+        driver.check_model(chat_model, "chat", {})  # the suite's own model: accepted
+        try:
+            driver.check_model(unknown_model, "chat", {})
+        except ConfigurationError:
+            return
+        pytest.fail(f"check_model accepted the unknown model id {unknown_model!r}: refuse it at startup")
 
 
 def _cosine(a: Sequence[float], b: Sequence[float]) -> float:

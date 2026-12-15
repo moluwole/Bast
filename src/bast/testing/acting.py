@@ -112,7 +112,8 @@ async def caller_headers(app: "Bast", acting: Acting) -> dict[str, str]:
 
 async def organization_of(app: "Bast", acting: Acting) -> int | None:
     """The organization `acting` acts in: the one given, else a user's only membership (with
-    `organizations`); ValueError for a user with none, or several, naming them."""
+    `organizations`, whatever its status: a suspended member's calls are then refused, as the app would
+    refuse them); ValueError for a user with none, or several, naming them."""
     if acting.org_given or acting.user is None or "organizations" not in app.features:
         return acting.org
     from bast.auth.request import lookup

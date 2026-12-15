@@ -365,7 +365,7 @@ The server ends a connection with a close code. A client should read it to decid
 | HTTP `429` | too many waiting | the handshake is refused: the client address holds `REALTIME_MAX_PENDING_PER_ADDRESS` connections that have not sent `auth` yet, or the process holds `REALTIME_MAX_PENDING` | yes, with backoff |
 | `4440` | expired | the access token expired | refresh the token, then reconnect |
 | `4441` | revoked | the credential no longer authenticates: a key revoked or rotated, signed out everywhere, an account deactivated or deleted | sign in again |
-| `4442` | removed | the caller may no longer act in the organization (a member removed; see below) | no |
+| `4442` | removed | the caller may no longer act in the organization (a member removed or suspended; see below) | no |
 
 **Treat `1001` and `1006` alike: reconnect with backoff.** Under Granian (`panther run`), stopping the server
 drops open WebSocket connections without a close frame, before the app's lifespan can close them, so clients
@@ -390,6 +390,10 @@ codes](graphql-subscriptions.md#close-codes).)
   deletes a `Membership` another way should emit the same event in the same action
   (`ctx.emit("member.removed", {"organization_id": org_id, "user_id": user_id, "role": role})`); without it,
   the periodic re-check closes them.
+- **Suspending a member is immediate too.** Bast's `suspend_member` action emits `member.suspended`, handled
+  the same way. Code of yours that sets a `Membership`'s status itself, or whose
+  [membership check](organizations.md#your-own-membership-check) starts refusing someone, emits
+  `member.suspended` with the same payload for the same effect.
 - **Everything else is caught by the periodic re-check**, every `REALTIME_RECHECK_INTERVAL` (30 seconds, each
   connection's first at a random point in the second half of the first interval, so connections opened together do not
   re-check together): an account your code deactivates, a membership row deleted by hand, **a role change**.

@@ -108,6 +108,18 @@ async def test_a_removed_member_closes_4442_mid_subscription(shop: AppFactory) -
             await _ended(socket, CloseCode.REMOVED)
 
 
+async def test_a_suspended_member_closes_4442_mid_subscription(shop: AppFactory) -> None:
+    async with shop(realtime_recheck_interval=3600) as client:
+        owner, buyer, _ = await team(client)
+        async with graphql(client, buyer) as socket:
+            id = await socket.subscribed("subscription { orderCreated { id } }")
+            order = await place(client, buyer)
+            assert await socket.data(id) == {"orderCreated": {"id": order}}
+            org = socket.connection.caller.organization_id
+            (await client.as_user(owner).in_org(org).call("suspend_member", {"user_id": buyer.id})).ok()
+            await _ended(socket, CloseCode.REMOVED)
+
+
 async def test_shutdown_closes_1001(client: TestClient) -> None:
     owner, _, _ = await team(client)
     async with graphql(client, owner) as socket:

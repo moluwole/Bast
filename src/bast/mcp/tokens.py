@@ -116,8 +116,9 @@ class PersonalTokenStep:
     `Unauthenticated`, "Invalid MCP token" (`CredentialRefused` once the secret matched). Every refusal after
     the secret matched carries the token's name, so its audit entry names the token. Then the organization header: if sent, it must name the token's
     organization (`CallerDenied`, "This token belongs to another organization"; not an organization id, or
-    sent twice: `InvalidInput`). Then the membership (`CallerDenied`, "You are not a member of this
-    organization"). Both refusals are `OrganizationNotFound` with `ORGANIZATION_REFUSAL=not_found` or an
+    sent twice: `InvalidInput`). Then the membership: it must be active, and pass the app's membership check
+    (`Bast(membership_check=...)`), else `CallerDenied`, "You are not a member of this organization", as for no
+    membership. Both refusals are `OrganizationNotFound` with `ORGANIZATION_REFUSAL=not_found` or an
     organization from an action argument (`bast.hooks.organization_refused`). A personal token with an `X-API-Key` header, or either header sent twice, is
     `InvalidInput`.
 
@@ -167,9 +168,15 @@ class PersonalTokenStep:
         claimed = claimed_organization(headers, self._settings)
         if claimed is not None and claimed != org_id:
             raise organization_refused("This token belongs to another organization", actor, self._hidden, credential=row.name)
-        if row.role is None:
+        role: str | None = row.role
+        if role is not None and get_hooks().membership_check is not None:  # checked once the secret matched
+            from bast.organizations.request import allowed_role
+
+            async with lookup(LOOKUP_LABEL):
+                role = await allowed_role(row.user_id, org_id, role)
+        if role is None:
             raise organization_refused("You are not a member of this organization", actor, self._hidden, credential=row.name)
-        return Caller(Actor(type="user", id=actor.id, roles=frozenset({row.role})), org_id, credential=row.name)
+        return Caller(Actor(type="user", id=actor.id, roles=frozenset({role})), org_id, credential=row.name)
 
 
 def _personal_token(authorization: str | None) -> str | None:
@@ -190,14 +197,16 @@ async def _token_rows(prefix: str, *, organizations: bool) -> Sequence[Any]:
     joined = tokens.join(users, users.c.id == tokens.c.user_id)
     columns = [tokens.c.user_id, tokens.c.name, tokens.c.secret_hash, tokens.c.expires_at, users.c.is_active]
     if organizations:
-        from bast.organizations.models import Membership
+        from bast.organizations.models import Membership, MembershipStatus
 
         memberships = Membership.__table__
         # A membership newer than the token is not the one it was minted under: leaving cuts a token off for good.
+        # One that is not active is not joined: a suspended member's token is refused as a non-member's is.
         on = and_(
             memberships.c.user_id == tokens.c.user_id,
             memberships.c.organization_id == tokens.c.organization_id,
             memberships.c.created_at <= tokens.c.created_at,
+            memberships.c.status == MembershipStatus.ACTIVE,
         )
         statement = select(*columns, tokens.c.organization_id, memberships.c.role).select_from(
             joined.outerjoin(memberships, on)

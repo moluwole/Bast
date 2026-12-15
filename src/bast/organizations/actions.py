@@ -1,4 +1,5 @@
-"""The `organizations` feature's built-in actions: inviting, accepting invitations, listing and removing members.
+"""The `organizations` feature's built-in actions: inviting, accepting invitations, listing, suspending, reinstating
+and removing members.
 
 Like the account flows of `bast.auth.actions` they are ordinary actions (validation, policy, audit
 with secrets redacted, events). Invitation tokens appear only in mail; the database stores their
@@ -35,7 +36,7 @@ from bast.auth.tokens import hash_token, new_opaque_token
 from bast.database.dialect import for_update
 from bast.errors import Busy, InvalidInput, NotFound, PolicyDenied
 from bast.hooks import get_hooks
-from bast.organizations.models import Invitation, Membership, Organization
+from bast.organizations.models import Invitation, Membership, MembershipStatus, Organization
 
 INVITATION_TTL: Final = timedelta(days=7)
 
@@ -178,7 +179,8 @@ class AcceptInvitation(Action):
 
 class ListMembers(Action):
     """List the members of the current organization, oldest membership first: each user's id, name, email,
-    role and when they joined. Nothing else of the account is returned.
+    role, membership status (`active` or `suspended`, or an app's own) and when they joined. Nothing else of the
+    account is returned.
 
     Audited although it only reads: it returns every member's email, so a read by a leaked admin API key,
     say, leaves a trace."""
@@ -193,15 +195,17 @@ class ListMembers(Action):
         organization_id = require_organization(ctx)
         memberships, users = Membership.__table__, User.__table__
         statement = (
-            select(users.c.id, users.c.name, users.c.email, memberships.c.role, memberships.c.created_at)
+            select(
+                users.c.id, users.c.name, users.c.email, memberships.c.role, memberships.c.status, memberships.c.created_at
+            )
             .join(memberships, memberships.c.user_id == users.c.id)
             .where(memberships.c.organization_id == organization_id)
             .order_by(memberships.c.id)
         )
         found = await ctx.session.execute(statement)
         return [
-            {"user_id": user_id, "name": name, "email": email, "role": role, "joined_at": joined_at}
-            for user_id, name, email, role, joined_at in found.all()
+            {"user_id": user_id, "name": name, "email": email, "role": role, "status": status, "joined_at": joined_at}
+            for user_id, name, email, role, status, joined_at in found.all()
         ]
 
 
@@ -234,9 +238,15 @@ async def _locked_membership(ctx: Context, organization_id: int, user_id: int, m
 
 
 def _owners_of(organization_id: int) -> tuple[ColumnElement[bool], ...]:
-    """The conditions that select this organization's owner memberships."""
+    """The conditions that select this organization's active owner memberships: a suspended owner (one the
+    `users:grant --organization` command made by changing a suspended member's role in place) cannot act, so it
+    is not the owner an organization must keep."""
     table = Membership.__table__
-    return (table.c.organization_id == organization_id, table.c.role == "owner")
+    return (
+        table.c.organization_id == organization_id,
+        table.c.role == "owner",
+        table.c.status == MembershipStatus.ACTIVE,
+    )
 
 
 async def _lock_owners(ctx: Context, organization_id: int) -> list[int]:
@@ -339,6 +349,19 @@ async def _cancel_invitations(ctx: Context, organization_id: int, email: str, us
     await _delete_by_id(ctx, table, list(found.scalars().all()), table.c.accepted_at.is_(None))
 
 
+async def _cancel_sent_invitations(ctx: Context, organization_id: int, user_id: int) -> None:
+    """Delete the unaccepted invitations in this organization that `user_id` sent (by id, as `_cancel_invitations`
+    does): suspending someone takes away the ways back in they handed out, to another mailbox of theirs, say.
+    Those to their own address stay: accepting one never changes an existing membership's status."""
+    table = Invitation.__table__
+    found = await ctx.session.execute(
+        select(table.c.id)
+        .where(table.c.organization_id == organization_id, table.c.invited_by_id == user_id, table.c.accepted_at.is_(None))
+        .order_by(table.c.id)
+    )
+    await _delete_by_id(ctx, table, list(found.scalars().all()), table.c.accepted_at.is_(None))
+
+
 async def _delete_mcp_tokens(ctx: Context, organization_id: int, user_id: int) -> None:
     """Delete the user's personal MCP tokens in this organization (by id, as `_cancel_invitations` does).
 
@@ -413,7 +436,7 @@ class RemoveMember(Action):
             _check_may_remove_owner(ctx)
             if owners is None:  # made an owner since the first read; see "Lock order" above
                 raise Busy("The member changed while being removed; try again")
-            if len(owners) <= 1:
+            if len(owners) <= 1 and membership.status == MembershipStatus.ACTIVE:  # a suspended owner is not counted
                 raise _refuse_last_owner()
         await _delete_membership(ctx, membership)
         if membership.role == "owner" and await _owners_left(ctx, organization_id) < 1:
@@ -428,4 +451,78 @@ class RemoveMember(Action):
         return {"ok": True, "user_id": user_id}
 
 
-__all__ = ["INVITATION_TTL", "AcceptInvitation", "InviteMember", "ListMembers", "RemoveMember"]
+async def _change_status(ctx: Context, user_id: int, status: str, event: str, *, suspending: bool) -> dict[str, Any]:
+    """Set `user_id`'s membership in this organization to `status`, emitting `event` if it changed.
+
+    Found as `RemoveMember` finds it (`_scoped_membership`: someone who is not a member here is "Member not found"),
+    then locked by primary key (`_locked_membership`), so the owner rule is checked on the row as it is now: an
+    owner made one since the first read is still refused. Owners are never suspended, so the owner rows are
+    never locked here and the last-owner rule of `RemoveMember` cannot be broken."""
+    organization_id = require_organization(ctx)
+    scoped = await _scoped_membership(ctx, organization_id, user_id)
+    membership = None if scoped is None else await _locked_membership(ctx, organization_id, user_id, scoped[0])
+    if membership is None:
+        raise NotFound("Member not found")
+    if suspending and membership.role == "owner":
+        raise InvalidInput("An owner cannot be suspended", details={"user_id": "An owner cannot be suspended"})
+    if suspending:  # every time, so a suspension made another way first is closed off too
+        await _cancel_sent_invitations(ctx, organization_id, user_id)
+    if membership.status != status:
+        membership.status = status
+        await membership.save()
+        ctx.emit(event, {"organization_id": organization_id, "user_id": user_id, "role": membership.role})
+    return {"ok": True, "user_id": user_id, "status": status}
+
+
+class SuspendMember(Action):
+    """Suspend a member of the current organization: they keep their membership, role, personal MCP tokens and
+    account, but cannot act in this organization until reinstated. Every door refuses them exactly as it refuses
+    someone who is not a member (see `bast.organizations.request`), so the suspension cannot be told apart from
+    no membership.
+
+    Owners and admins may suspend anyone but an owner (an owner cannot be suspended, by anyone: there is no
+    demotion action, and it keeps an organization from losing its last active owner), and no user can suspend
+    themselves. An API key with the owner or admin role may too. Someone who is not a member here is "Member not
+    found". Suspending a suspended member succeeds and changes nothing.
+
+    The unaccepted invitations they sent in this organization, to any address, are cancelled
+    (`_cancel_sent_invitations`), so they cannot come back in as another account; reinstating them does not
+    restore those. API keys stay: they record no creator (revoke any the person knew).
+
+    Emits "member.suspended" (`organization_id`, `user_id`, `role`): with the `realtime` feature, every process
+    re-checks that member's open connections in the organization at once, which closes them (4442). A request or
+    job already running finishes as it started."""
+
+    policy = "members.manage"
+    requires = ("auth", "organizations")
+    path = "/auth/members/suspend"
+
+    async def handle(self, ctx: Context, user_id: KeyId) -> dict[str, Any]:
+        if user_id_of(ctx.actor) == user_id:
+            raise InvalidInput("You cannot suspend yourself", details={"user_id": "You cannot suspend yourself"})
+        return await _change_status(ctx, user_id, MembershipStatus.SUSPENDED, "member.suspended", suspending=True)
+
+
+class ReinstateMember(Action):
+    """Reinstate a member of the current organization (any status but active becomes `active`): they act there
+    again from their next request, with their role. Owners and admins may, as for `SuspendMember`; someone who is
+    not a member here is "Member not found". Reinstating an active member succeeds and changes nothing. Emits
+    "member.reinstated" (`organization_id`, `user_id`, `role`)."""
+
+    policy = "members.manage"
+    requires = ("auth", "organizations")
+    path = "/auth/members/reinstate"
+
+    async def handle(self, ctx: Context, user_id: KeyId) -> dict[str, Any]:
+        return await _change_status(ctx, user_id, MembershipStatus.ACTIVE, "member.reinstated", suspending=False)
+
+
+__all__ = [
+    "INVITATION_TTL",
+    "AcceptInvitation",
+    "InviteMember",
+    "ListMembers",
+    "ReinstateMember",
+    "RemoveMember",
+    "SuspendMember",
+]

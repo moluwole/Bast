@@ -7,7 +7,7 @@ them is exposed through CRUD; an invitation's token hash is `hidden`.
 """
 
 from datetime import datetime
-from typing import ClassVar
+from typing import ClassVar, Final
 
 from bast.auth.models import User
 from bast.models.base import Model
@@ -25,16 +25,30 @@ class Organization(Model):
         requires = ("organizations",)
 
 
+class MembershipStatus:
+    """The statuses Bast gives a membership (`Membership.status`). Only `ACTIVE` lets a member act: any other
+    value, an app's own included, is refused as no membership is."""
+
+    ACTIVE: Final = "active"
+    SUSPENDED: Final = "suspended"
+
+
 class Membership(Model):
-    """A user's role in one organization (one membership per user and organization)."""
+    """A user's role in one organization (one membership per user and organization), and its status.
+
+    Only an `active` membership lets the user act in the organization (`MembershipStatus`): a suspended one,
+    or one with any other status, is refused exactly as no membership is, on every door. The column's
+    database default is `'active'` too, so a migration adding it to a table with rows makes them active."""
 
     user: User
     user_id: int
     organization: Organization
     organization_id: int
     role: str = field(max_length=64)
+    status: str = field(default=MembershipStatus.ACTIVE, max_length=32, read_only=True)
 
     _bast_unique_together: ClassVar[tuple[tuple[str, ...], ...]] = (("user_id", "organization_id"),)
+    _bast_server_defaults: ClassVar[dict[str, str]] = {"status": MembershipStatus.ACTIVE}
 
     class Meta:
         global_model = True

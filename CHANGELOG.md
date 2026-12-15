@@ -36,6 +36,21 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   organization argument always answers not-found.
 - A job that takes its organization from an argument must name the organization it is queued in
   (`OrganizationNotFound` at `dispatch` otherwise).
+- **Membership status** (17tnw2btzun). `Membership.status` is `active` or `suspended`
+  (`bast.organizations.MembershipStatus`; any other value is refused too), and only an active membership
+  lets a member act. A suspended member gets exactly a non-member's answer on every door (REST, GraphQL, MCP
+  with access or personal tokens, the WebSockets, pages, a queued job's next attempt), through the header and
+  an organization argument alike, from the same single query, so the status cannot be probed.
+  `POST /api/auth/members/suspend` and `POST /api/auth/members/reinstate` (owners and admins; an owner cannot
+  be suspended) raise `member.suspended` and `member.reinstated`. Suspending cancels the unaccepted
+  invitations the member sent there and closes their open connections in the organization at once (`4442`).
+  The last-owner rule counts only active owners. `list_members` returns each member's `status`. **Needs a
+  migration**: see the [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).
+- **Your own membership check**, `Bast(membership_check=...)`: an `async def check(user_id,
+  organization_id, role) -> bool` asked about every active membership a caller acts through, wherever
+  Bast resolves one. Only `True` lets the member act; a refusal is a non-member's answer, and an exception is
+  a `500`, never a pass. See
+  [your own membership check](https://bast.readthedocs.io/en/latest/features/organizations/#your-own-membership-check).
 
 ### Security
 

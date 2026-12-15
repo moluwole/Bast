@@ -20,7 +20,8 @@ the organization header. In one read-only lookup:
    change, reuse detection, a confirmed address change), or unverified under `EMAIL_VERIFICATION=required`:
    the same;
 4. otherwise the user, with their app-wide roles (without `organizations`) or the role of their membership in
-   the session's organization (with it). A membership that is gone leaves the user signed in in no organization.
+   the session's organization (with it). A membership that is gone, is not active (suspended), or that the app's
+   membership check (`Bast(membership_check=...)`) refuses leaves the user signed in in no organization.
 
 The result is the `Caller` a bearer token for the same user and organization gives, so policies and tenancy see
 no difference.
@@ -115,16 +116,21 @@ def _account_columns() -> list[Any]:
 
 def _roles_join(statement: Any, base: Any, organization: Any, organizations: bool) -> Any:
     """`statement` selecting from `base` (the users table, or a join that includes it) left-joined to the user's
-    roles: app-wide ones without `organizations`, the membership in `organization` (a column or a value) with it."""
+    roles: app-wide ones without `organizations`, the active membership in `organization` (a column or a value)
+    with it."""
     users = User.__table__
     if organizations:
-        from bast.organizations.models import Membership
+        from bast.organizations.models import Membership, MembershipStatus
 
         memberships = Membership.__table__
         return statement.add_columns(memberships.c.role).select_from(
             base.outerjoin(
                 memberships,
-                and_(memberships.c.user_id == users.c.id, memberships.c.organization_id == organization),
+                and_(
+                    memberships.c.user_id == users.c.id,
+                    memberships.c.organization_id == organization,
+                    memberships.c.status == MembershipStatus.ACTIVE,  # a suspended one is as good as gone
+                ),
             )
         )
     user_roles = UserRole.__table__
@@ -384,6 +390,12 @@ async def resolve(cookie: str | None, settings: Settings) -> Resolved:
         or (settings.email_verification == "required" and account.email_verified is False)
     ):
         return Resolved(Caller(), ended=token_hash, clear_cookie=True)
+    if organizations and record.organization_id is not None and roles and get_hooks().membership_check is not None:
+        from bast.organizations.request import allowed_role
+
+        async with lookup("views.session"):
+            role = await allowed_role(record.user_id, record.organization_id, roles[0])
+        roles = [] if role is None else [role]
     actor = Actor(type="user", id=str(record.user_id), roles=frozenset(roles))
     organization_id = record.organization_id if organizations and roles else None
     user = SignedInUser(id=record.user_id, email=account.email, name=account.name)

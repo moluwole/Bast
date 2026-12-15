@@ -165,6 +165,12 @@ These are the extras `pyproject.toml` defines:
 | `docs` | Zensical, mkdocstrings, sybil | Building this documentation site |
 | `dev` | `all`, `bench`, `docs`, pytest, httpx, pyright and more | Working on Bast itself |
 
+Some features have no extra of their own (the [features table](../features/index.md) lists what each needs).
+`organizations`, `audit`, `notifications`, `reports` and `search` need only what `database` or `auth`
+installs. `ai` needs nothing more: it keeps its usage in the database with `database` on, or in Redis
+through the `jobs` extra. Its provider drivers come from packages, which bring their own dependencies. A
+search backend from a package seals its cursors with `cryptography` (in `jobs` and `mysql`).
+
 For this documentation's tutorial you need `sqlite` and `auth` first. The tutorial tells you when to
 add `jobs` (chapter 8). Choosing a database driver is covered in
 [Configuration](../configuration.md#databases) and the how-to guides

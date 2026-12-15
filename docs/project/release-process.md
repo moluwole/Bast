@@ -24,9 +24,9 @@ else.
 - **`smoke`** installs the built wheel with the `sqlite` and `testing` extras into a clean virtual
   environment, on Python 3.12 and 3.13, outside the checkout, and runs
   [`scripts/smoke_wheel.py`](https://github.com/moluwole/Bast/blob/main/scripts/smoke_wheel.py): it
-  imports Bast at the expected version, runs `bast --help` and `panther --help`, makes a project with
-  `panther new`, runs that project's own test, then serves it with `panther run` and checks
-  `GET /health`.
+  imports Bast at the expected version, then `bast.search` and `bast.ai` from the same install, runs
+  `bast --help` and `panther --help`, makes a project with `panther new`, runs that project's own
+  test, then serves it with `panther run` and checks `GET /health`.
 - **`publish-testpypi`** and **`publish-pypi`** upload exactly the files `build` made and `smoke`
   tested. They check nothing out and run no repository code. They are the only jobs with
   `id-token: write`; every other job has a read-only token. The upload carries

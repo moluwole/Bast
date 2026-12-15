@@ -12,67 +12,7 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ## [Unreleased]
 
-### Added
-
-- **Search** (the `search` feature): full-text search of the models that declare what to search in
-  `Meta.search` (weighted text fields, filters, facets), on PostgreSQL, MySQL, MariaDB, SQL Server and SQLite, each
-  with its own full-text index, or on the `memory` backend. `Model.search()` returns one hit per record, every word
-  and phrase matching, with a snippet and match offsets, facet counts (at most 50 values each) and a cursor (at most
-  1,000 hits deep, no total). `bast.search.search()` searches several models and merges them by reciprocal rank
-  fusion. Every search is scoped as `list` is, organization first and then the policy scopes; the index is written
-  in the record's own transaction. `panther search:migration` writes the search tables' migration, and
-  `panther search:reindex` rebuilds the entries after a declaration change or raw SQL writes. Backends are
-  pluggable (`bast.search.drivers`) and proved by `bast.testing.search.DriverSuite`. See
-  [Search](https://bast.readthedocs.io/en/latest/features/search/).
-
-- **`bast.jobs.Resumable`**: rows for `ctx.chunks` that keep a checkpoint of their own (`position`, `total`,
-  `resume(checkpoint)`), such as a keyset over ids. The loop stores their position as each chunk commits, and a
-  retry resumes from it, so rows deleted between attempts shift nothing. The search reindex reads its records
-  this way.
-
-- **The `ai` feature.** Named models from `config/ai.py`, each behind a provider's driver, called with
-  `ai.generate`, `ai.extract` (a Pydantic type, with one corrective retry) and `ai.embed`. Each call checks a
-  monthly spending limit first, retries temporary errors and rate limits inside a deadline, and records one
-  usage row per attempt (counts, never content). `AI_MODEL` picks the default model and `AI_USAGE_LIMIT` is
-  every organization's monthly limit; with `database`, `set_ai_limit` overrides it per organization, and is
-  denied until the app registers the `ai_limits.set` policy. `ai.usage()` reads an organization's spending.
-  Four errors, `AiLimitReached` (429), `AiUnavailable` (503), `AiRefused` (422) and `AiInvalidAnswer` (answered
-  as an internal error), and `bast.settings.env()` for reading a key. `bast.testing.ai` has `fake_ai` and
-  `DriverSuite`. No provider driver is built in yet (only the fake one); drivers come from the
-  `bast.ai.drivers` entry-point group. Streaming, retrieval and agents are not part of this delivery. See
-  [AI](https://bast.readthedocs.io/en/latest/features/ai/).
-
-### Changed
-
-- **`check_model` is a required member of the AI driver protocol** (`bast.ai.driver.Driver`). Startup now
-  refuses, with a `ConfigurationError` naming the provider, a driver that has no `check_model` of its own,
-  including a class that subclasses `Driver` and inherits the protocol's empty body (which checked nothing);
-  and a `check_model` that answers anything but `Capabilities` or `None`. Its contract now includes refusing a
-  model id the provider does not serve, so a misconfigured model stops the app at boot instead of failing its
-  first call. `bast.testing.ai.DriverSuite` has a new case, `test_unknown_model_refused`, and the fake driver
-  takes `known_models`. **This breaks a third-party driver written against the earlier protocol** that left
-  out `check_model` (it failed with a bare `AttributeError` before, and its `Driver` subclass started
-  silently), or whose `check_model` accepts any model id: that driver now fails the new suite case. Add a
-  `check_model` that refuses unknown ids, or override the suite's `unknown_model` fixture to return `None` if
-  the driver cannot check ids without a call.
-
-- `search` is now a reserved field name on every model, whether the `search` feature is on or not: `Model.search`
-  is the search method, so a model with a field called `search` fails at class definition ("'search' is reserved
-  by Bast"). Rename the field (and its column, with a migration).
-
-- A GraphQL relation load the database refuses as busy (a lock wait that timed out, or a statement stopped at
-  its bound) is answered `busy` for each of its rows, retryable, as the same refusal is for an action: the
-  door now asks the session provider (`translate_error`), as the pipeline does. A lock wait on a query's
-  relation load was `internal_error` before; a subscription's stopped load was already `busy`.
-
-### Security
-
-- A GraphQL document with a syntax error is parsed once, not twice, on `POST /graphql` and on a WebSocket
-  `subscribe`: Strawberry answered the error by parsing the document again and scanning it from its start to
-  place the error, so a 64 KiB document with its error at the end held the event loop about twice as long. The
-  error is unchanged: same message, same locations.
-
-## [2.0.0a1] - 2026-12-13
+## [2.0.0a1] - 2026-12-15
 
 The first pre-release of Bast 2 on PyPI. Bast 2 is a rewrite: it shares the name, the `panther` command
 and the Laravel inspiration with 1.x, and nothing else. An alpha may still change its public API; see
@@ -89,7 +29,8 @@ Install it pinned, `pip install "Bast[sqlite,auth]==2.0.0a1"`. A plain `pip inst
   tenancy, audit and events.
 - **A small kernel with opt-in features:** `database`, `auth`, `organizations`, `audit`, `jobs`, `mail`,
   `storage`, `notifications`, `mcp`, `realtime`, `views`, `rate_limits`, `cache`, `reports` and
-  `observability`, each listed in `config/app.py` and each with its own extra (`Bast[auth]`, ...).
+  `observability`, `ai` and `search`, each listed in `config/app.py`, with an extra (`Bast[auth]`, ...)
+  for a feature that needs packages beyond the kernel.
 - **Database:** async SQLAlchemy models, queries and Alembic migrations with a transaction per action,
   tested on PostgreSQL 16, MySQL 8.4, MariaDB 11.4, SQL Server 2022 and SQLite (oldest supported
   versions tested weekly); read-only actions refuse writes (and run in READ ONLY transactions on
@@ -112,6 +53,39 @@ Install it pinned, `pip install "Bast[sqlite,auth]==2.0.0a1"`. A plain `pip inst
   and the scheduler. `bast` is a deprecated alias.
 - **Documentation** at [bast.readthedocs.io](https://bast.readthedocs.io/): a quickstart, a tutorial,
   feature guides, how-tos, the API reference and the known limitations.
+- **Search** (the `search` feature): full-text search of the models that declare what to search in
+  `Meta.search` (weighted text fields, filters, facets), on PostgreSQL, MySQL, MariaDB, SQL Server and SQLite, each
+  with its own full-text index, or on the `memory` backend. `Model.search()` returns one hit per record, every word
+  and phrase matching, with a snippet and match offsets, facet counts (at most 50 values each) and a cursor (at most
+  1,000 hits deep, no total). `bast.search.search()` searches several models and merges them by reciprocal rank
+  fusion. Every search is scoped as `list` is, organization first and then the policy scopes; the index is written
+  in the record's own transaction. `panther search:migration` writes the search tables' migration, and
+  `panther search:reindex` rebuilds the entries after a declaration change or raw SQL writes. Backends are
+  pluggable (`bast.search.drivers`) and proved by `bast.testing.search.DriverSuite`. See
+  [Search](https://bast.readthedocs.io/en/latest/features/search/).
+- **`bast.jobs.Resumable`**: rows for `ctx.chunks` that keep a checkpoint of their own (`position`, `total`,
+  `resume(checkpoint)`), such as a keyset over ids. The loop stores their position as each chunk commits, and a
+  retry resumes from it, so rows deleted between attempts shift nothing. The search reindex reads its records
+  this way.
+- **The `ai` feature.** Named models from `config/ai.py`, each behind a provider's driver, called with
+  `ai.generate`, `ai.extract` (a Pydantic type, with one corrective retry) and `ai.embed`. Each call checks a
+  monthly spending limit first, retries temporary errors and rate limits inside a deadline, and records one
+  usage row per attempt (counts, never content). `AI_MODEL` picks the default model and `AI_USAGE_LIMIT` is
+  every organization's monthly limit; with `database`, `set_ai_limit` overrides it per organization, and is
+  denied until the app registers the `ai_limits.set` policy. `ai.usage()` reads an organization's spending.
+  Four errors, `AiLimitReached` (429), `AiUnavailable` (503), `AiRefused` (422) and `AiInvalidAnswer` (answered
+  as an internal error), and `bast.settings.env()` for reading a key. `bast.testing.ai` has `fake_ai` and
+  `DriverSuite`. No provider driver is built in yet (only the fake one); drivers come from the
+  `bast.ai.drivers` entry-point group. Streaming, retrieval and agents are not part of this release. See
+  [AI](https://bast.readthedocs.io/en/latest/features/ai/).
+- **AI drivers are checked at startup.** `check_model` is a required member of the driver protocol
+  (`bast.ai.driver.Driver`): it refuses a model id the provider does not serve, so a misconfigured model stops
+  the app at boot instead of failing its first call. Startup refuses, with a `ConfigurationError` naming the
+  provider, a driver that has no `check_model` of its own (a `Driver` subclass that inherits the protocol's empty
+  body included), and a `check_model` that answers anything but `Capabilities` or `None`.
+  `bast.testing.ai.DriverSuite` checks the refusal (`test_unknown_model_refused`; a driver that cannot check ids
+  without a call overrides the suite's `unknown_model` fixture to return `None`), and the fake driver takes
+  `known_models`.
 
 ### Changed
 
@@ -120,6 +94,12 @@ Install it pinned, `pip install "Bast[sqlite,auth]==2.0.0a1"`. A plain `pip inst
   [Upgrading to 2.0 from 1.x](https://github.com/moluwole/Bast/blob/main/UPGRADE.md#upgrading-to-20-from-1x).
   The last 1.x source is at the [`v1-final`](https://github.com/moluwole/Bast/tree/v1-final) tag.
 - Python 3.12 or newer is required.
+- `search` is a reserved field name on every model, whether the `search` feature is on or not: `Model.search`
+  is the search method, so a model with a field called `search` fails at class definition ("'search' is reserved
+  by Bast").
+- A GraphQL relation load the database refuses as busy (a lock wait that timed out, or a statement stopped at
+  its bound) is answered `busy` for each of its rows, retryable, as the same refusal is for an action and for a
+  subscription's load: the door asks the session provider (`translate_error`), as the pipeline does.
 
 ### Fixed
 
@@ -159,6 +139,10 @@ Install it pinned, `pip install "Bast[sqlite,auth]==2.0.0a1"`. A plain `pip inst
   query in its history, favourites and tabs are dropped. Headers saved there by a development snapshot of
   `main` are removed the next time the page loads on that origin. A Strawberry release whose GraphiQL page
   Bast cannot change this way is refused when the app is built with `GRAPHQL_IDE` on (`ConfigurationError`).
+- A GraphQL document with a syntax error is parsed once, not twice, on `POST /graphql` and on a WebSocket
+  `subscribe`: Strawberry answered the error by parsing the document again and scanning it from its start to
+  place the error, so a 64 KiB document with its error at the end held the event loop about twice as long. The
+  error is unchanged: same message, same locations.
 
 [Unreleased]: https://github.com/moluwole/Bast/compare/v2.0.0a1...HEAD
 [2.0.0a1]: https://github.com/moluwole/Bast/releases/tag/v2.0.0a1

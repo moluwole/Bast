@@ -622,7 +622,9 @@ asyncio.run(retention())
   and how many dropped since the last one. A limit check counts the queued rows' cost for their organization
   and month. At shutdown, Bast makes one last attempt (5 seconds at most): it stops the retry, giving the
   write it is in a second to finish (past it, that write is cancelled, so a retry hung in its transaction
-  cannot hold the database's lock against the rest), and writes the queue alongside the writes still running, never waiting
+  cannot hold the database's lock against the rest). A usage write is never cancelled while one of its
+  statements runs: cancelled, it stops once that statement returns, its transaction is rolled back and its
+  connection closed (never reused), and the drain writes its rows on a fresh connection. Bast writes the queue alongside the writes still running, never waiting
   for all of them first, so a write that hangs costs only its own row. The queue goes in batches; a batch
   the database refuses is written a row at a time, so one row it refuses loses only itself. A row queued
   while it runs, or still waiting its turn behind the 4 writes, is written too. The background retry, too,

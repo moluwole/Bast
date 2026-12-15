@@ -47,7 +47,7 @@ directly (`bast.context()`) let the original error escape.
 import asyncio
 import logging
 import weakref
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -67,6 +67,7 @@ from bast._context import Context, RequestJoin
 from bast._dialects import MYSQL_FAMILY
 from bast._redaction import audit_inputs
 from bast.database._writes import is_write_sql
+from bast.database.cancel_safe import cancel_safely
 from bast.database.dialect import (
     _STATEMENT_TIMEOUT_SQL,  # pyright: ignore[reportPrivateUsage]
     _bounded_statement,  # pyright: ignore[reportPrivateUsage]
@@ -261,6 +262,10 @@ class DatabaseSessions:
     async def commit(self, ctx: Context) -> None:
         """Commit `ctx`'s transaction now; see `SessionProvider.commit`."""
         await ctx.session.commit()
+
+    async def cancel_safely[T](self, work: Callable[[], Awaitable[T]]) -> T:
+        """`work()`, never cancelled inside the driver; see `SessionProvider.cancel_safely`."""
+        return await cancel_safely(work)
 
     def translate_error(self, exc: BaseException) -> BastError | None:
         """InvalidInput for a constraint violation or a value the database rejects; Busy for a lock wait or a

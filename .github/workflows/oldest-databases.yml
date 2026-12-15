@@ -13,6 +13,7 @@ on:
     paths:
       - .github/workflows/oldest-databases.yml
       - scripts/test-db
+      - scripts/docker/mssql-fts-2017/**
 
 concurrency:
   group: oldest-databases-${{ github.event.pull_request.number || github.ref }}
@@ -40,11 +41,16 @@ jobs:
         run: |
           set -euo pipefail
           # Only the -oldest part of the script: the current images in it must not satisfy the check. Redis and
-          # python are in this file too, but not in the script, so only the four database images are compared.
+          # python are in this file too, but not in the script, so only the four database images are compared:
+          # three service images here, and SQL Server's, which test-mssql-oldest builds from the Dockerfile.
           oldest=$(awk '/^  postgres-oldest\)/{on=1} /^  \*\) usage/{on=0} on' scripts/test-db)
-          images=$(grep -oE 'image: (postgres|mysql|mariadb|mcr\.microsoft\.com/mssql/server)@sha256:[0-9a-f]{64}' \
-            .github/workflows/oldest-databases.yml | sed 's/^image: //')
-          [ "$(echo "$images" | wc -l)" -eq 4 ] || { echo "expected 4 database images in the workflow" >&2; exit 1; }
+          grep -q 'build=mssql-fts-2017' <<<"$oldest" \
+            || { echo "scripts/test-db's mssql-oldest must build scripts/docker/mssql-fts-2017" >&2; exit 1; }
+          images=$( (grep -oE 'image: (postgres|mysql|mariadb)@sha256:[0-9a-f]{64}' \
+            .github/workflows/oldest-databases.yml | sed 's/^image: //'
+            grep -oE '^FROM mcr\.microsoft\.com/mssql/server@sha256:[0-9a-f]{64}' scripts/docker/mssql-fts-2017/Dockerfile \
+            | sed 's/^FROM //') )
+          [ "$(echo "$images" | wc -l)" -eq 4 ] || { echo "expected 4 database images (3 in the workflow, 1 in the Dockerfile)" >&2; exit 1; }
           status=0
           for image in $images; do
             if grep -qF "$image" <<<"$oldest"; then
@@ -108,7 +114,9 @@ jobs:
 
   test-mysql-oldest:
     runs-on: ubuntu-latest
-    timeout-minutes: 30  # a hang fails the job, not six hours later
+    # 45, not 30: the serial suite reached 30 minutes here (20 on main before search; tests/search runs here in full).
+    # A hang still fails the job.
+    timeout-minutes: 45
     services:
       mysql:
         # 8.0.24, not the 8.0.13 the version table once named: 8.0.13 to 8.0.23 reject CREATE INDEX on a table with an
@@ -152,7 +160,9 @@ jobs:
 
   test-mariadb-oldest:
     runs-on: ubuntu-latest
-    timeout-minutes: 30  # a hang fails the job, not six hours later
+    # 45, not 30: the serial suite reached 30 minutes here (20 on main before search; tests/search runs here in full).
+    # A hang still fails the job.
+    timeout-minutes: 45
     services:
       mariadb:
         image: mariadb@sha256:75079c0fb96894284d00d035bc4bef94234814f6f6c28b79877bc69d3285d760  # mariadb:10.6 (10.6.28)
@@ -194,21 +204,13 @@ jobs:
   test-mssql-oldest:
     # Pinned: Microsoft's apt repository fails its signature check on newer runner images.
     runs-on: ubuntu-24.04
-    timeout-minutes: 30  # a hang fails the job, not six hours later
+    # 45, not 30, as ci.yml's test-mssql: the full-text image and the search proofs add about 9 minutes to the serial
+    # suite. A hang still fails the job.
+    timeout-minutes: 45
+    # SQL Server is not a service container: search needs its Full-Text Search component, which Microsoft's image
+    # leaves out, so a step builds scripts/docker/mssql-fts-2017 (FROM the pinned 2017-latest image, 2017 CU31,
+    # 14.0.3570.2) and runs it.
     services:
-      mssql:
-        image: mcr.microsoft.com/mssql/server@sha256:5f6fd78f8752390dbd3584b91dee463f1f4b2b30beef9af3fd35753d32940c52  # 2017-latest (2017 CU31, 14.0.3570.2)
-        env:
-          ACCEPT_EULA: "Y"
-          MSSQL_SA_PASSWORD: Bast_Test_2026
-        ports:
-          - 1433:1433
-        # The 2017 image has only the old tools, in /opt/mssql-tools: no mssql-tools18, and no -C flag.
-        options: >-
-          --health-cmd "/opt/mssql-tools/bin/sqlcmd -S localhost -U sa -P Bast_Test_2026 -b -Q 'SELECT 1'"
-          --health-interval 10s
-          --health-timeout 10s
-          --health-retries 30
       redis:
         image: redis@sha256:6b645a37f49b0546582468706b32e71a8b7fbb5ba4583d0f9e27a8004716b738  # redis:7 (7.4.12)
         ports:
@@ -243,14 +245,31 @@ jobs:
           sudo apt-get update
           sudo ACCEPT_EULA=Y apt-get install -y msodbcsql18
           odbcinst -q -d -n "ODBC Driver 18 for SQL Server"
-      - name: Create the test database
+      - name: Build SQL Server 2017 with its Full-Text Search component
+        run: docker build -t bast-mssql-fts-2017 scripts/docker/mssql-fts-2017
+      - name: Start SQL Server
+        # The 2017 image has only the old tools, in /opt/mssql-tools: no mssql-tools18, and no -C flag.
+        shell: bash
+        run: |
+          docker run -d --name mssql -p 1433:1433 -e ACCEPT_EULA=Y -e MSSQL_SA_PASSWORD=Bast_Test_2026 bast-mssql-fts-2017
+          for _ in $(seq 1 60); do
+            if docker exec mssql /opt/mssql-tools/bin/sqlcmd -S localhost -U sa -P Bast_Test_2026 -b -Q "SELECT 1" >/dev/null 2>&1; then
+              exit 0
+            fi
+            sleep 5
+          done
+          docker logs mssql >&2
+          echo "SQL Server did not become ready" >&2
+          exit 1
+      - name: Create the test database, and check full-text search is installed
         # The image has no POSTGRES_DB equivalent. Read committed snapshot isolation (RCSI) is what
         # Bast requires on SQL Server: readers do not wait on writers, as on Postgres and MySQL.
         run: >-
-          docker exec ${{ job.services.mssql.id }}
+          docker exec mssql
           /opt/mssql-tools/bin/sqlcmd -S localhost -U sa -P Bast_Test_2026 -b
           -Q "IF DB_ID('bast_test') IS NULL CREATE DATABASE bast_test;
-          ALTER DATABASE bast_test SET READ_COMMITTED_SNAPSHOT ON"
+          ALTER DATABASE bast_test SET READ_COMMITTED_SNAPSHOT ON;
+          IF FULLTEXTSERVICEPROPERTY('IsFullTextInstalled') <> 1 THROW 50000, 'Full-Text Search is not installed', 1"
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
         with:
           version: "0.11.21"
@@ -259,14 +278,20 @@ jobs:
           cache-dependency-glob: uv.lock
       - run: uv sync --locked --extra dev --extra mssql
       # Keep this list of proofs in step with the one in ci.yml's test-mssql job.
-      - name: Live SQL Server proofs (refresh-token row lock and burst, literal [ in contains, exact emails, revoking thousands of tokens), never skipped
+      # tests/search: the full-text DDL, CONTAINSTABLE and ranking on a real full-text index. Its two tests of
+      # another database's own DDL (SQLite's triggers, MySQL's collation) skip here by design, so they are left out.
+      - name: Live SQL Server proofs (refresh-token row lock and burst, literal [ in contains, exact emails, revoking thousands of tokens, search), never skipped
         shell: bash
         run: |
           uv run pytest -v -rs tests/auth/test_refresh_concurrency.py tests/auth/test_refresh_burst.py \
             tests/auth/test_email_identity.py tests/auth/test_many_tokens.py tests/models/test_nullable_unique.py \
-            "tests/models/test_portable_ordering.py::test_contains_treats_brackets_literally" | tee proofs.txt
+            "tests/models/test_portable_ordering.py::test_contains_treats_brackets_literally" \
+            tests/search \
+            --deselect tests/search/test_tables.py::test_sqlite_triggers_keep_the_index_in_step \
+            --deselect tests/search/test_tables.py::test_mysql_text_is_case_insensitive | tee proofs.txt
           if grep -q SKIPPED proofs.txt; then echo "a live SQL Server proof was skipped" >&2; exit 1; fi
-      - run: uv run pytest -v  # serial: tests/conftest.py gives xdist workers their own database on Postgres only
+      # tests/search already ran in the proofs step, with every SQL Server test required to run: not twice.
+      - run: uv run pytest -v --ignore=tests/search  # serial: tests/conftest.py gives xdist workers their own database on Postgres only
 
   # SQLite is not a server, it is the library inside Python, and every Python the other jobs use bundles a recent
   # one. So this job builds SQLite 3.35.5 (the oldest supported: RETURNING and DROP COLUMN) and points the

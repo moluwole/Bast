@@ -30,6 +30,11 @@ committed, by index for a sequence (no copy, no walk over the skipped rows) and 
 iterable (which reads the skipped rows again). So the job must give the same rows in the same order
 on every attempt.
 
+Rows that keep a checkpoint of their own (`Resumable`: a keyset over ids, which rows deleted between
+attempts cannot shift) are not counted: the checkpoint stored is their `position` after the last batch
+committed, a retry reads them from `resume(checkpoint)`, `done` counts the rows committed over every
+attempt, and `total` is theirs.
+
 The checkpoint lives in the job's status, beside the queue, unsigned like the rest of it; so it is
 sealed (`seal_checkpoint`: HMAC with a key derived from APP_KEY for it alone, over the job id, its
 enqueue time and the checkpoint, all taken from the job's signed envelope, so a seal cannot be moved to
@@ -56,9 +61,9 @@ import logging
 from collections.abc import AsyncIterable, AsyncIterator, Iterable, Iterator, Sequence, Sized
 from dataclasses import replace
 from itertools import islice
-from typing import Final
+from typing import Final, Protocol, runtime_checkable
 
-from bast._context import Context, current_context, invalidate_committed, job_context, outside_context
+from bast._context import Context, apply_search_changes, current_context, invalidate_committed, job_context, outside_context
 from bast.errors import ConfigurationError, MissingContextError
 from bast.events import dispatch
 from bast.hooks import get_hooks
@@ -120,6 +125,30 @@ def resume_at(envelope: Envelope, status: JobStatus, total: int | None) -> int:
     return checkpoint if total is None else min(checkpoint, total)
 
 
+@runtime_checkable
+class Resumable[T](Protocol):
+    """Rows that resume from a checkpoint of their own, a whole number of 0 or more they define (the last id
+    handed out, say), rather than from a count of rows: `ctx.chunks` stores `position` once a batch commits, and
+    a retry reads the rows from `resume(checkpoint)` (0 on a first attempt, or when no checkpoint is usable).
+    Iterating them is `resume(0)`."""
+
+    @property
+    def position(self) -> int:
+        """Where the rows stand: after the last row handed out."""
+        ...
+
+    @property
+    def total(self) -> int | None:
+        """How many rows there are in all, if known (the status's `total`)."""
+        ...
+
+    def resume(self, checkpoint: int) -> AsyncIterator[T]:
+        """The rows after `checkpoint`."""
+        ...
+
+    def __aiter__(self) -> AsyncIterator[T]: ...
+
+
 class DeliveryLost(Exception):
     """The running job was delivered again to another worker while this one ran it (it ran past its
     time limit plus the visibility margin), found when its chunked loop could not write its
@@ -175,6 +204,7 @@ class _Loop[T]:
         self._rows = rows
         self._size = size
         self._total = len(rows) if isinstance(rows, Sized) else None
+        self._resumable: Resumable[T] | None = rows if isinstance(rows, Resumable) else None
         self._sync: Iterator[T] | None = None
         self._async: AsyncIterator[T] | None = None
         self._started = False
@@ -203,6 +233,11 @@ class _Loop[T]:
         # The status the worker stored for this delivery as the run began: it carries any checkpoint.
         status = self._running.status
         skip = resume_at(self._envelope, status, self._total)
+        if self._resumable is not None:  # its own checkpoint: no rows to skip
+            done = status.done if skip and isinstance(status.done, int) else 0
+            self._committed_rows = done
+            self._async = aiter(self._resumable.resume(skip))
+            return
         self._committed_rows = skip
         rows = self._rows
         if isinstance(rows, AsyncIterable):
@@ -240,6 +275,7 @@ class _Loop[T]:
             await provider.commit(ctx)
         # Counted as soon as it is committed: a time limit while its events are dispatched still counts it.
         ctx.chunks_committed = (ctx.chunks_committed or 0) + 1
+        await apply_search_changes(ctx)  # never raises: the chunk is committed whatever the search backend does
         # Never raises: the chunk is committed whatever the cache does. A time limit or a shutdown arriving
         # meanwhile is held until the chunk's events and checkpoint are out, then raised (see the end).
         interrupted = await invalidate_committed(ctx)
@@ -256,13 +292,17 @@ class _Loop[T]:
         # kept on the running job once stored: the worker settles the job from it.
         async with running.lock:
             total = running.status.total if self._total is None else self._total
+            checkpoint = self._committed_rows
+            if self._resumable is not None:
+                checkpoint = self._resumable.position
+                total = self._resumable.total if self._resumable.total is not None else total
             written = replace(
                 running.status,
                 state="running",
                 done=self._committed_rows,
                 total=total,
-                checkpoint=self._committed_rows,
-                checkpoint_seal=seal_checkpoint(self._envelope, self._committed_rows),
+                checkpoint=checkpoint,
+                checkpoint_seal=seal_checkpoint(self._envelope, checkpoint),
             )
             if not await running.driver.update_status(self._envelope, written):
                 raise DeliveryLost(

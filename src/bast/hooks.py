@@ -19,6 +19,7 @@ hook here:
 - `views`: the templates, static files and cookie sign-in sessions (`views`);
 - `cache`: the named cache stores, the action-result cache and tag invalidation (`cache`);
 - `ai`: the named models and their drivers (`ai`);
+- `search`: the search backend and language (`search`);
 - `routes`: extra routes the app serves outside the action pipeline (no caller steps, no session):
   `storage` mounts its signed-link routes here;
 - `lifespans`: async context managers the app's lifespan enters on startup, in order, and exits on
@@ -60,6 +61,7 @@ if TYPE_CHECKING:
     from bast.middleware import ActionMiddleware, Middleware
     from bast.rate_limits.limiter import Limiter
     from bast.realtime.runtime import Realtime
+    from bast.search._runtime import SearchRuntime
     from bast.storage.disks import Disks
     from bast.views.runtime import ViewsRuntime
 
@@ -305,6 +307,7 @@ class Hooks:
     views: "ViewsRuntime | None" = None
     cache: "CacheRuntime | None" = None
     ai: "AiRuntime | None" = None
+    search: "SearchRuntime | None" = None
     routes: tuple["BaseRoute", ...] = ()
     lifespans: tuple[Callable[[], AbstractAsyncContextManager[None]], ...] = ()
     shutdown: tuple[Callable[[], Awaitable[None]], ...] = ()

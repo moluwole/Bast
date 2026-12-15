@@ -328,7 +328,7 @@ refused call never changes data.
 
 Among features, the order is the install order (`database`, `auth`, `organizations`, `audit`, `jobs`, `mail`,
 `storage`, `notifications`, `mcp`, `realtime`, `views`, `rate_limits`, `cache`, `reports`), and the first installed is the outermost.
-`cache` and `reports` add no middleware, so `rate_limits` is the innermost feature middleware. A feature installed after it would run inside the limiter, not around it.
+`cache`, `reports` and `search` add no middleware, so `rate_limits` is the innermost feature middleware. A feature installed after it would run inside the limiter, not around it.
 
 ## Related
 

@@ -19,6 +19,8 @@ from bast.subscriptions import publication, queue
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
 
+    from bast.search.drivers import Entry, EntryKey
+
 _logger = logging.getLogger("bast.cache")
 _finishing: "set[asyncio.Future[None]]" = set()
 """Invalidations left to finish in the background after their caller's deadline passed (kept referenced)."""
@@ -88,6 +90,9 @@ class Context:
     invalidates: set[tuple[str | None, str]] = field(default_factory=lambda: set[tuple[str | None, str]](), repr=False)
     """Cache tags to invalidate once the context commits, as (organization segment, tag); segment None: across
     organizations. Filled by the `cache` feature's write listeners; cleared by each commit that invalidates them."""
+    search_changes: "list[Entry | EntryKey]" = field(default_factory=list["Entry | EntryKey"], repr=False)
+    """The search entries the context's flushes wrote (an `Entry`) or removed (an `EntryKey`), with an external
+    search backend (`memory`): handed to it once they commit (`apply_search_changes`), forgotten by a rollback."""
     published_changes: set[tuple[str, int, str]] = field(default_factory=lambda: set[tuple[str, int, str]](), repr=False)
     """The (model plural, id, event) changes handed to GraphQL subscriptions since the context's last commit: one
     each, at most `bast.subscriptions.CHANGES_PER_COMMIT`."""
@@ -163,7 +168,8 @@ class Context:
         transaction is committed (everything it wrote so far), the events it emitted are dispatched
         (jobs it queued are queued then), and its status records the rows committed (`done`, with
         `total` = `len(rows)` when `rows` is sized). A retry resumes after the rows committed, so
-        `rows` must be the same rows in the same order on every attempt. `rows` is any iterable or
+        `rows` must be the same rows in the same order on every attempt; rows that keep a checkpoint of
+        their own (`bast.jobs.chunks.Resumable`) resume from it instead. `rows` is any iterable or
         async iterable; `size` a positive int. Leaving with `break` leaves that batch to the job's
         own commit. If another worker has meanwhile taken the job, the loop raises
         `bast.jobs.DeliveryLost`.
@@ -310,10 +316,29 @@ async def open_context(
                 yield ctx
     finally:
         _current.reset(token)
+    if hooks.search is not None and ctx.search_changes:  # else nothing to apply
+        await apply_search_changes(ctx)
     if hooks.cache is not None and (ctx.invalidates or ctx.declared_invalidates):  # else nothing to invalidate
         await invalidate_committed(ctx)
     if not defer_events and ctx.pending_events:
         await dispatch(ctx.pending_events)
+
+
+async def apply_search_changes(ctx: Context) -> None:
+    """Hand the search changes `ctx` committed to the external search backend and forget them (feature `search`):
+    called once the context commits, and by a job's `chunks` loop as each chunk commits, so each is applied once
+    and one a later chunk rolls back never is. A backend that fails is logged; the commit stands.
+
+    Changes committed by app code calling `ctx.session.commit()` itself, mid-context, are applied only when the
+    context ends cleanly, as the cache invalidation of those writes is (`invalidate_committed`): if the context then
+    fails, they are never applied, and the index misses them until `panther search:reindex`."""
+    from bast.hooks import get_hooks  # bast.hooks imports this module
+
+    if get_hooks().search is None or not ctx.search_changes:
+        return
+    from bast.search.indexing import apply_committed  # only with search on: off, bast.search is never imported
+
+    await apply_committed(ctx)
 
 
 async def invalidate_committed(ctx: Context) -> bool:

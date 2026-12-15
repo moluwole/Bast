@@ -118,7 +118,7 @@ modules, **all off by default**. You switch on the ones a project needs in `conf
 
 ```python
 # config/app.py
-features = ["database", "auth", "organizations", "audit", "jobs", "mail", "storage", "mcp", "rate_limits", "cache", "reports", "ai"]
+features = ["database", "auth", "organizations", "audit", "jobs", "mail", "storage", "mcp", "rate_limits", "cache", "reports", "ai", "search"]
 ```
 
 | Feature | Gives you | Needs |
@@ -136,6 +136,7 @@ features = ["database", "auth", "organizations", "audit", "jobs", "mail", "stora
 | `cache` | a cache scoped to the organization, tag invalidation, cached read actions, `ETag` and `304` on REST reads | `CACHE_STORE=redis` (the default) needs `REDIS_URL` and `Bast[cache]`; `memory` needs nothing |
 | `reports` | dashboard data: report classes that answer with rows or series, grouped counts and sums with `aggregate()` | `database` |
 | `ai` | named models from `config/ai.py`, each behind a provider's driver | `config/ai.py`; a driver for its provider (from a package, until the built-in ones ship) |
+| `search` | full-text search of the models that declare what to search, on the app's own database | `database` |
 
 With no features Bast is a plain action server: no database, nobody signed in. A feature that is
 off costs nothing (it is not even imported). A feature that is missing something it needs stops

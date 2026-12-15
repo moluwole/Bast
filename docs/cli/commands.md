@@ -17,6 +17,7 @@ run against Bast 2.0.0.dev0 in a scratch project on SQLite, except where a secti
 | Project | [`new`](#new), [`generate:key`](#generatekey), [`key:rotate`](#keyrotate) |
 | Starter files | [`create:model`](#createmodel), [`create:action`](#createaction), [`create:policy`](#createpolicy), [`create:mailer`](#createmailer), [`create:notification`](#createnotification) |
 | Database | [`migration:create`](#migrationcreate), [`migration:run`](#migrationrun), [`migration:rollback`](#migrationrollback), [`migration:reset`](#migrationreset), [`organizations:backfill`](#organizationsbackfill) |
+| Search | [`search:migration`](#searchmigration), [`search:reindex`](#searchreindex) |
 | Server | [`run`](#run), [`health`](#health) |
 | Users | [`users:grant`](#usersgrant) |
 | Jobs | [`worker`](#worker), [`scheduler`](#scheduler), [`jobs:failed`](#jobsfailed), [`jobs:retry`](#jobsretry), [`jobs:reseal`](#jobsreseal) |
@@ -638,6 +639,70 @@ Review it, then run `panther migration:run`.
 
 On a database whose failed DDL cannot be rolled back (MySQL, MariaDB, Oracle) it also warns on
 standard error. See [Add organizations to an existing app](../how-to/add-organizations.md).
+
+## `search:migration`
+
+Write the migration that creates the search tables.
+
+```text
+panther search:migration [--language NAME]
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--language NAME` | `language` in `config/search.py`, else `english` | The text-search language the full-text index uses. |
+
+**Needs the `database` and `search` features.** The search tables (`search_entries`, `search_state`) are not
+models, and autogenerate cannot write their full-text indexes, so this command writes their migration: the tables,
+then each database's full-text DDL (on SQL Server outside the transaction). The migration imports nothing from
+Bast. The command writes it; it does not run it.
+
+```text
+$ panther search:migration
+Generating /home/you/notes/migrations/versions/20261214_8a0a59549942_search_tables.py ...  done
+Created migrations/versions/20261214_8a0a59549942_search_tables.py
+Review it, then run `panther migration:run`, then `panther search:reindex` for records saved before.
+```
+
+Run again for the same language, it refuses (exit code 1). After you change `language` (or pass `--language`), it
+writes a migration that rebuilds only the full-text index in the new language, keeping every entry:
+
+```text
+$ panther search:migration
+Generating /home/you/notes/migrations/versions/20261214_5b907d533299_search_language_simple.py ...  done
+Created migrations/versions/20261214_5b907d533299_search_language_simple.py
+Review it, then run `panther migration:run`.
+```
+
+On a database whose failed DDL cannot be rolled back (MySQL, MariaDB, Oracle) it also warns on standard error.
+Until the migration has run, an app with the `database` search backend refuses to start.
+
+## `search:reindex`
+
+Rebuild search entries from the records.
+
+```text
+panther search:reindex [MODEL] [--organization ID]
+```
+
+| Argument or option | Default | Meaning |
+|---|---|---|
+| `MODEL` | every searchable model | The model to rebuild, by name. |
+| `--organization ID` | every organization | Only this organization's records (needs `organizations`). |
+
+**Needs the `database` and `search` features.** Run it after you change a model's `Meta.search` (the app warns at
+startup until you do), and after writes Bast does not see, such as raw SQL. It runs as the system actor
+`search:reindex`, 500 records at a time. With the `jobs` feature on Redis it queues the `search.reindex` job, which
+waits in the `search` queue (run `panther worker --queue search`); otherwise it runs in the command:
+
+```text
+$ panther search:reindex
+Note: 2 records
+2/2
+Reindexed 2 records
+```
+
+A name that is not a searchable model exits with code 2, naming the searchable ones.
 
 ## `run`
 

@@ -169,6 +169,9 @@ def drop_tables_whole(script: Any) -> None:
 
 _AI_LIMITS = "bast_ai_limits"
 _AI_LIMITS_KEY = "organization_id"
+_AI_LIMITS_UNIQUE = f"uq_{_AI_LIMITS}_{_AI_LIMITS_KEY}"
+"""The key's name, before and after: a unique index while the column was nullable (`_unique_key`), a unique
+constraint now."""
 
 _MERGE_APP_WIDE_AI_LIMITS = (
     # The newest app-wide row is kept (the last limit set); MySQL and MariaDB refuse a subquery on the table a
@@ -186,11 +189,19 @@ def key_app_wide_ai_limits(script: Any) -> None:
 
     The `ai` feature's limits table keyed its app-wide row (the calls made with no organization) by a NULL
     `organization_id` at first, and a unique key lets any number of NULL rows in, so concurrent first limits
-    could each insert one (ticket 17tnw2btr1c). The key is now `NO_ORGANIZATION`, 0, and NOT NULL. Autogenerate
-    writes that change for a database that has the old table, but not its data: before the column is made NOT
-    NULL, this puts the statements that keep the newest app-wide row and key it 0; in the downgrade, after the
-    column allows NULL again, the one that gives the row its NULL key back. Any other revision is left alone.
-    `script` is the `MigrationScript` Alembic hands `process_revision_directives`; it is changed in place.
+    could each insert one (ticket 17tnw2btr1c). The key is now `NO_ORGANIZATION`, 0, NOT NULL, and a unique
+    constraint instead of a unique index. Autogenerate writes the column's change for a database that has the
+    old table, but not its data, and not the key's on every database (SQL Server's reflection does not report
+    it, and then refuses to alter a column the old index is on: error 5074). So in that revision's operations on
+    the table, this writes the key's change itself, around the column's:
+
+    - upgrade: the statements that keep the newest app-wide row and key it 0, then the old index dropped, the
+      column made NOT NULL, the unique constraint created;
+    - downgrade: the constraint dropped, the column made nullable, the old index created again (filtered on SQL
+      Server to the rows with a key, as `_unique_key` made it), then the row given its NULL key back.
+
+    Any other revision is left alone. `script` is the `MigrationScript` Alembic hands
+    `process_revision_directives`; it is changed in place.
     """
     for container in script.upgrade_ops_list:
         container.ops = _around_key_change(container.ops, nullable=False)
@@ -203,11 +214,42 @@ def _around_key_change(operations: list[Any], *, nullable: bool) -> list[Any]:
     for op in operations:
         if not _changes_ai_limits_key(op, nullable=nullable):
             kept.append(op)
-        elif nullable:
+            continue
+        rest = [inner for inner in op.ops if not _is_ai_limits_unique(inner)]
+        if nullable:
+            op.ops = [
+                alembic_ops.DropConstraintOp(_AI_LIMITS_UNIQUE, _AI_LIMITS, type_="unique"),
+                *rest,
+                alembic_ops.CreateIndexOp(
+                    _AI_LIMITS_UNIQUE,
+                    _AI_LIMITS,
+                    [_AI_LIMITS_KEY],
+                    unique=True,
+                    mssql_where=text(f"[{_AI_LIMITS_KEY}] IS NOT NULL"),
+                ),
+            ]
             kept.extend([op, alembic_ops.ExecuteSQLOp(_UNKEY_APP_WIDE_AI_LIMIT)])
         else:
+            op.ops = [
+                alembic_ops.DropIndexOp(_AI_LIMITS_UNIQUE, _AI_LIMITS),
+                *rest,
+                alembic_ops.CreateUniqueConstraintOp(_AI_LIMITS_UNIQUE, _AI_LIMITS, [_AI_LIMITS_KEY]),
+            ]
             kept.extend([*(alembic_ops.ExecuteSQLOp(sql) for sql in _MERGE_APP_WIDE_AI_LIMITS), op])
     return kept
+
+
+def _is_ai_limits_unique(op: Any) -> bool:
+    """Whether `op` creates or drops the key, as autogenerate writes it on some databases (written again here)."""
+    kinds = (
+        alembic_ops.DropIndexOp,
+        alembic_ops.CreateIndexOp,
+        alembic_ops.DropConstraintOp,
+        alembic_ops.AddConstraintOp,
+    )
+    return isinstance(op, kinds) and str(getattr(op, "index_name", None) or getattr(op, "constraint_name", None)) == (
+        _AI_LIMITS_UNIQUE
+    )
 
 
 def _changes_ai_limits_key(op: Any, *, nullable: bool) -> bool:

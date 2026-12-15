@@ -16,7 +16,7 @@ from typing import Any
 import pytest
 from alembic.operations import ops
 from click.testing import CliRunner, Result
-from sqlalchemy import BigInteger, Column, Connection, DateTime, Index, Integer, MetaData, Table, insert, inspect, pool, select
+from sqlalchemy import Connection, Index, MetaData, Table, insert, inspect, pool, select
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from bast import cli
@@ -28,6 +28,7 @@ from tests.ai.usage_app import SECRET, WITH_DATABASE, config_package, database_u
 
 APP = "ai_limit_key_app"
 TABLE = "bast_ai_limits"
+KEY = "uq_bast_ai_limits_organization_id"
 
 
 def _in_database[T](url: str, work: Callable[[Connection], T]) -> T:
@@ -49,18 +50,14 @@ def _drop_everything(conn: Connection) -> None:
 
 
 def _old_limits(metadata: MetaData) -> Table:
-    """`bast_ai_limits` as PR #162 made it: a nullable key, so a unique index (SQL Server's filtered to the rows
-    with a key) that lets any number of NULL rows in."""
-    table = Table(
-        TABLE,
-        metadata,
-        Column("id", BigInteger().with_variant(Integer(), "sqlite"), primary_key=True, autoincrement=True),
-        Column("organization_id", BigInteger, nullable=True),
-        Column("limit_micros", BigInteger, nullable=True),
-        Column("created_at", DateTime(timezone=True), nullable=False),
-        Column("updated_at", DateTime(timezone=True), nullable=False),
-        sqlite_autoincrement=True,
-    )
+    """`bast_ai_limits` as PR #162 made it (today's columns, but a nullable key), so a unique index (SQL Server's
+    filtered to the rows with a key) that lets any number of NULL rows in."""
+    current = registry.metadata.tables[TABLE]
+    columns = [column._copy() for column in current.columns]  # pyright: ignore[reportPrivateUsage]
+    for column in columns:
+        if column.name == "organization_id":
+            column.nullable, column.unique = True, False
+    table = Table(TABLE, metadata, *columns, sqlite_autoincrement=True)
     Index(
         f"uq_{TABLE}_organization_id",
         table.c.organization_id,
@@ -112,13 +109,8 @@ def _seed_old_schema(url: str, rows: list[tuple[int | None, int | None]]) -> Non
         registry.metadata.create_all(conn, tables=[t for t in registry.metadata.sorted_tables if t.name != TABLE])
         old = _old_limits(MetaData())
         old.create(conn)
-        from datetime import UTC, datetime
-
-        now = datetime.now(UTC)
         for organization_id, limit in rows:  # one at a time: the ids are in this order
-            conn.execute(
-                insert(old).values(organization_id=organization_id, limit_micros=limit, created_at=now, updated_at=now)
-            )
+            conn.execute(insert(old).values(organization_id=organization_id, limit_micros=limit))
 
     _in_database(url, create)
 
@@ -181,6 +173,27 @@ def test_the_data_step_goes_before_the_key_becomes_not_null_and_after_it_allows_
     assert isinstance(altered, ops.ModifyTableOps)
     [restored, unkey] = script.downgrade_ops_list[0].ops
     assert isinstance(restored, ops.ModifyTableOps) and isinstance(unkey, ops.ExecuteSQLOp)
+
+
+def _kinds(op: ops.MigrateOperation) -> list[str]:
+    assert isinstance(op, ops.ModifyTableOps)
+    return [type(inner).__name__ for inner in op.ops]
+
+
+def test_the_key_is_dropped_before_the_column_changes_and_created_after() -> None:
+    """Written whether autogenerate wrote it or not (on SQL Server it does not): SQL Server refuses to alter a
+    column an index or constraint is on (error 5074). Autogenerate's own key operations are not kept twice."""
+    upgrade = _alter_key(False)
+    upgrade.ops = [*upgrade.ops, ops.DropIndexOp(KEY, TABLE), ops.CreateUniqueConstraintOp(KEY, TABLE, ["organization_id"])]
+    script = _script([upgrade], [_alter_key(True)])  # the downgrade as SQL Server's autogenerate writes it
+    key_app_wide_ai_limits(script)
+    assert _kinds(script.upgrade_ops_list[0].ops[-1]) == ["DropIndexOp", "AlterColumnOp", "CreateUniqueConstraintOp"]
+    restored = script.downgrade_ops_list[0].ops[0]
+    assert _kinds(restored) == ["DropConstraintOp", "AlterColumnOp", "CreateIndexOp"]
+    assert isinstance(restored, ops.ModifyTableOps)
+    index = restored.ops[-1]
+    assert isinstance(index, ops.CreateIndexOp) and index.unique
+    assert str(index.kw["mssql_where"]) == "[organization_id] IS NOT NULL"
 
 
 @pytest.mark.parametrize(

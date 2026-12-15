@@ -75,7 +75,9 @@ another organization, the visitor gets the same answer REST gives (a 403 or 404 
 
 - `@page(path)` registers a `GET` handler (`HEAD` too); `@form(path)` a `POST` one. The path uses
   Starlette's syntax (`/orders/{order_id:int}`), and each path parameter must be a parameter of the handler.
-  A handler is an `async def` that takes the `Page` first.
+  A handler is an `async def` that takes the `Page` first. With [public ids](../models.md#public-ids), take
+  the id as text (`/orders/{order_id}`, `order_id: str`) and pass it to `page.run`: the action resolves the
+  public id, and an integer gets the action's `422` page. A template sees `id` as the public id.
 - A handler returns `await page.render(...)` or `page.redirect(...)`. Nothing else: there is no way to
   return a raw response.
 - Two pages on the same method and path, or a page on a path another part of the app serves (`/api/...`,

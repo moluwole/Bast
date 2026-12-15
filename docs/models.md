@@ -114,14 +114,15 @@ Every model also gets three columns you do not declare:
 | `Decimal` | `NUMERIC(18, 2)` | string, such as `"13.50"`, so no precision is lost |
 | `datetime` | timestamp, stored in UTC | ISO 8601 ending in `Z`. Input must include a time zone |
 | `date` | date | `"2026-12-04"` |
+| `UUID` | `uuid` on PostgreSQL, a 36-character string elsewhere | string, such as `"0b7e…-…"` (36 characters) |
 | `Literal["a", "b"]` | short string, sized to the longest choice | one of the strings |
 | `dict[str, Any]` | JSON (`JSONB` on Postgres) | object |
 | `SomeModel` | `some_model_id` foreign key | `some_model_id` number |
 | `HasMany["SomeModel"]` | none (the other model holds the key) | GraphQL only, see [Relations](#relations) |
 
 Add `| None` to make a field nullable: `due: date | None = None`. Without `| None`, a field is
-`NOT NULL`, and a value is required unless the field has a default. Other unions, lists, enums,
-UUIDs and bytes are not supported: use a `Literal`, a JSON `dict` or a separate model instead.
+`NOT NULL`, and a value is required unless the field has a default. Other unions, lists, enums
+and bytes are not supported: use a `Literal`, a JSON `dict` or a separate model instead.
 
 ### Field options
 
@@ -141,7 +142,7 @@ class Tag(Model):
 
 | Option | Effect |
 |---|---|
-| `default=` | The value when none is given. A mutable default (a dict) is copied for each row |
+| `default=` | The value when none is given. A mutable default (a dict) is copied for each row; a callable, such as `uuid4`, is called for each row |
 | `max_length=` | The longest text a `str` may hold, enforced on input and in the column |
 | `unique=True` | No two rows share the value. With `organizations` on, the rule is per organization |
 | `index=True` | Adds a database index, for fields you filter or sort on |
@@ -184,6 +185,7 @@ becomes `order_items`, and `Category` becomes `categories`. `class Meta` changes
 | `tools` | Which of the `expose`d operations are also offered as tools to AI agents over MCP (see [mcp](features/mcp.md)). A subset of `expose`: naming an operation that is not exposed is a configuration error. Default: none |
 | `subscriptions` | `True`, or a list of `created`, `updated` and `deleted`: the changes clients may subscribe to over GraphQL, with the `realtime` feature (`orderCreated`, `orderUpdated(id)`, `orderDeleted(id)`). Needs `list` and `get` in `expose`. See [GraphQL subscriptions](features/graphql-subscriptions.md). Default: none |
 | `search` | What the `search` feature searches, filters and counts: `{"text": {"title": 3, "body": 1}, "filters": [...], "facets": [...]}`. See [Search](features/search.md#declaring-what-is-searched). Default: not searchable |
+| `public_id` | The name of a field that clients name the record by instead of its integer `id`: see [Public ids](#public-ids). Default: none, or the app-wide `public_ids` |
 | `plural` | The plural used in URLs, action names and policy names (default: the class name in `snake_case`, made plural) |
 | `table` | The table name (default: `plural`). Changing only `table` keeps URLs and policy names as they were |
 | `global_model` | `True` to skip `organization_id`: one shared table for every organization |
@@ -283,6 +285,84 @@ curl -s localhost:8000/graphql "${AUTH[@]}" -d '{"query":"{ notebooks { items { 
 ```json
 {"data":{"notebooks":{"items":[{"id":1,"name":"Work","notes":[]}]}}}
 ```
+
+## Public ids
+
+By default a client names a record by its integer `id`: `GET /api/orders/42`. Integers are easy to guess
+and count (order 42 tells anyone you have had 42 orders). A public id is a field that clients name the
+record by instead. The integer stays the primary key: foreign keys, joins and indexes keep using it, and
+your code still reads `order.id`. It is just never shown to a client, nor accepted from one.
+
+Turn it on for every model of the app in `config/app.py` (or `Bast(public_ids="uid")`):
+
+```python title="config/app.py"
+features = ["database", "auth", "organizations"]
+public_ids = "uid"
+```
+
+Every model, Bast's own `User` and `Organization` included, then has a generated field
+`uid: UUID = field(unique=True, default=uuid4, read_only=True)`. To use one model's own field instead,
+or to give public ids to some models only, name the field in `class Meta`:
+
+```python title="models/orders.py"
+from decimal import Decimal
+from uuid import UUID, uuid4
+
+from bast import Model, field
+
+
+class Order(Model):
+    uid: UUID = field(unique=True, default=uuid4, read_only=True)
+    total: Decimal
+
+    class Meta:
+        public_id = "uid"
+        expose = ["list", "get", "create", "update", "delete"]
+```
+
+A `Meta.public_id` wins over the app-wide setting. The field must be a `UUID` or a `str` (a slug, say:
+`slug: str = field(max_length=40, unique=True)`), `unique=True`, not nullable and not hidden. A model with a
+public id may belong only to models that have one too: otherwise its `<relation>_id` would show the target's
+integer, so the app refuses to start and names the relation.
+
+What a client sees, on REST, GraphQL, the MCP tool door and the WebSocket doors alike:
+
+- **`id` is the public id.** The output has `"id": "0b7e9a1c-…"` (a string; GraphQL types it `ID`), and no
+  `uid` field. The primary key is in no answer, no error message and no list cursor.
+- **Every id a client sends is the public id**: the REST path (`/api/orders/0b7e9a1c-…`), an action's record
+  parameter (`order_id`), a relation input (`customer_id` on create and update), a list filter
+  (`?customer_id=…`), every GraphQL `id` argument, an MCP tool's arguments (their schema says
+  `"format": "uuid"`), a record channel (`orders.0b7e9a1c-…`) and a GraphQL subscription's `id`. An integer
+  names nothing: the REST path answers `404`, an input `422`.
+- **A belongs-to's `<relation>_id`** is the target's public id, and so is `organization_id` when
+  `Organization` has one.
+- **The organization**, in the `X-Organization` header, an [organization
+  argument](features/organizations.md#the-organization-as-an-argument) and a WebSocket's `auth` or
+  `connection_init`, is the organization's public id once `Organization` has one; an integer is refused.
+- **An unknown id and another organization's are the same answer**, `404 not_found`, as without public ids.
+
+The id is resolved inside Bast, in the caller's organization and scopes, so a handler still gets the record
+(or, for an organization argument, the organization's integer key) it declared. In your own code:
+
+```python title="actions/orders.py"
+order = await Order.find_by_public_id(text)          # None when there is none in scope
+order = await Order.find_by_public_id_or_fail(text)  # NotFound
+order = await Order.find(42)                          # still the primary key
+```
+
+**List cursors are sealed** with a key derived from `APP_KEY` (AES-GCM, with the `cryptography` package:
+install it, or an extra that brings it, such as `jobs`), so a cursor cannot be read for the key it continues
+after, nor forged. Without `APP_KEY` or `cryptography` an app with public ids refuses to start, naming what
+is missing. Rotating `APP_KEY` keeps cursors working
+while the old key is in `APP_KEY_PREVIOUS`.
+
+**What still shows integers.** Bast's own built-in actions that answer a hand-built dictionary (the API key,
+invitation, member and personal MCP token actions) still name their rows by integer, as does the access
+token's subject and what the audit log and the job queue record. Your own actions decide what they return:
+return the model (`-> Order`), not `{"id": order.id}`.
+
+**Adding a public id to a table that has rows** needs a value for each existing row before the column can be
+`NOT NULL` and unique: see [the upgrade guide](project/upgrading.md#public-ids-for-an-existing-table).
 
 ## Relations
 

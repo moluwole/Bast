@@ -125,6 +125,11 @@ For a model `Order` (plural `orders`) with all three changes, and the events dec
 | `alertsRaised` | none | `JSON` | `alerts.read`, with no record | `alerts.raised` is raised |
 
 - Field names are the model's class name in camelCase plus the change: `OrderItem` gives `orderItemCreated`.
+- **With [public ids](../models.md#public-ids)** the `id` argument is `ID` (the record's public id) on
+  `orderUpdated` and `orderDeleted`, and `orderDeleted` answers that public id. An integer, a public id of
+  another organization's record and an unknown one all end the subscription with `not_found`.
+  `connection_ack` names the actor and the organization by their public ids, and `connection_init`'s
+  `organization` must be the organization's public id.
 - **`orderDeleted` needs `id`.** A deleted row cannot be read again, so the subscriber is checked, when it
   subscribes, for that record. The event is the id alone, and once it is sent the subscription ends: the server
   sends `complete` and the slot is free. While it waits, it also watches that record's updates (sending none

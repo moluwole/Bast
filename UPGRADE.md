@@ -15,6 +15,50 @@ pre-release, pin the exact version. The `Bast` package on PyPI also holds 1.x: a
 1.x, and a range such as `Bast==2.*` behaves differently per tool until 2.0.0 exists (pip falls back to
 the newest pre-release, uv refuses it unless you pass `--prerelease=allow`).
 
+## Unreleased
+
+These changes are on `main` since 2.0.0a1.
+
+### Public ids: an option, off by default
+
+**Likelihood of impact: none unless you turn it on.** [Public ids](docs/models.md#public-ids) let clients name
+records by a UUID (or a slug) instead of the integer primary key. Without `public_ids` in `config/app.py` and
+without `Meta.public_id`, nothing a client sends or receives changes. Two smaller changes apply to every app:
+
+- **A callable `default=` is now called for each row.** `field(default=uuid4)` gives each row its own value.
+  Before, the callable itself was the value, which no field type can store, so no working app relied on it.
+- **`UUID` is a field type** (`uuid.UUID`): `uuid` on PostgreSQL, a 36-character string elsewhere.
+
+### Public ids for an existing table
+
+**Likelihood of impact: only when you turn public ids on for a model that has rows.** Turning `public_ids`
+on (or adding a `Meta.public_id` field) adds a column that must be unique and `NOT NULL`, and existing rows
+have no value for it. Generate the migration as for any model change, then edit it before you run it so that
+it adds the column as nullable, fills it, and only then makes it required and unique:
+
+```python
+import uuid
+
+import sqlalchemy as sa
+from alembic import op
+
+
+def upgrade() -> None:
+    op.add_column("orders", sa.Column("uid", sa.String(36), nullable=True))
+    orders = sa.table("orders", sa.column("id", sa.BigInteger), sa.column("uid", sa.String(36)))
+    connection = op.get_bind()
+    for (pk,) in connection.execute(sa.select(orders.c.id)).all():
+        connection.execute(orders.update().where(orders.c.id == pk).values(uid=str(uuid.uuid4())))
+    op.alter_column("orders", "uid", existing_type=sa.String(36), nullable=False)
+    op.create_unique_constraint("uq_orders_uid", "orders", ["uid"])
+```
+
+Keep the column type and the constraint's name as the generated migration wrote them (on PostgreSQL the type is
+`UUID`, and with `organizations` the unique constraint is on `organization_id` and `uid`). Do the same for
+`users` and `organizations` when the setting is app-wide. Clients then change too: every id they stored is
+now a public id, so ship the server and the clients' change together, or give clients a way to look the new
+ids up first.
+
 ## 2.0.0a1
 
 These changes are between the development snapshots of `main` and 2.0.0a1. A project started on 2.0.0a1

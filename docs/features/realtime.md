@@ -213,6 +213,12 @@ through the list scopes, and the `get` policy must allow it. A record that does 
 caller's scopes hide, is `not_found`. One the policy refuses is `forbidden`. The id is written as `str(id)`,
 with **no leading zeros** (`orders.042` is not a channel), so one record has one name.
 
+With [public ids](../models.md#public-ids), a record's channel is named by its public id instead
+(`orders.0b7e9a1c-…`, the UUID in lowercase as the API writes it), and the integer names no channel
+(`not_found`, as for a record that does not exist). A push names the record by its public id too:
+`deleted` sends `{"id": "<public id>"}`. The `ready` message's `actor.id` and `organization` are the user's
+and the organization's public ids, and `auth`'s `organization` must be the organization's public id.
+
 ### Subscribing
 
 ```json

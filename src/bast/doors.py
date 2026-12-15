@@ -89,7 +89,7 @@ async def resolve_caller(
     An action that takes its organization from an argument (`ActionSpec.organization_argument`) needs
     `raw_input`, the input as the door received it: see `organization_claim`. The steps then read that
     organization as the organization header, and refuse an organization that is not the caller's with
-    `OrganizationNotFound`.
+    `OrganizationNotFound`; a `CallerDenied` a custom step raises is turned into one too.
     """
     if has_organization(headers, settings) and "organizations" not in get_hooks().features:
         raise organizations_disabled(settings)
@@ -103,8 +103,11 @@ async def resolve_caller(
             claimed = organization_claim(spec, headers, settings, raw_input)
         except InvalidInput as exc:
             await refuse_after_credentials(spec, headers, settings, exc, steps)
-        with organization_from_argument():
-            return await run_caller_steps(spec, with_organization(headers, settings, claimed), steps)
+        try:
+            with organization_from_argument():
+                return await run_caller_steps(spec, with_organization(headers, settings, claimed), steps)
+        except CallerDenied as exc:  # a custom step's own refusal: the same one answer as the built-in steps'
+            raise OrganizationNotFound(exc.actor, credential=exc.credential) from None
     return await run_caller_steps(spec, headers, steps)
 
 
@@ -113,7 +116,8 @@ async def refuse_after_credentials(
 ) -> NoReturn:
     """Raise `refusal`, an input error found before the caller was resolved, once the caller `steps` have
     run without the organization header: a refused credential is answered first, as for an organization
-    header that is not an id."""
+    header that is not an id. The steps run once more than for a valid call (on this error path only), so a
+    custom step counting something per call counts this one too."""
     if get_hooks().callers if steps is None else steps:
         await run_caller_steps(spec, without_organization(headers, settings), steps)
     raise refusal

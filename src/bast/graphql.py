@@ -882,15 +882,17 @@ class _RequestContext(_LoadContext):
         self.request = request
         self.multipart = _is_multipart(request)
         self._settings = settings
-        self._resolved: dict[tuple[bool, bool, int | None], Caller | BastError] = {}
+        self._resolved: dict[tuple[bool, str | None, int | None], Caller | BastError] = {}
         self._resolve_lock = asyncio.Lock()
 
     async def caller(self, spec: ActionSpec, raw: Mapping[str, Any]) -> _Caller:
         """The caller of the root field of `spec` whose input is `raw`."""
         headers = self.request.headers
         # Everything of the spec and the input that resolving the caller reads: whether the action is public,
-        # and for one taking its organization from an argument, that argument (None: missing or invalid).
-        key: tuple[bool, bool, int | None] = (is_public(spec), spec.organization_argument is not None, argument_organization(spec, raw))
+        # and for one taking its organization from an argument, that argument's name (its refusal names it)
+        # and value (None: missing or invalid).
+        argument = spec.organization_argument
+        key = (is_public(spec), argument, None if argument is None else argument_organization(spec, raw))
         async with self._resolve_lock:
             if key not in self._resolved:
                 try:

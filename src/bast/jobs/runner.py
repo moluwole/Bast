@@ -57,7 +57,7 @@ from bast._context import Actor, system
 from bast.actions import ActionSpec, registry, runs_with
 from bast.actors import resolve_actor
 from bast.errors import ConfigurationError, InvalidInput, NotFound, NotRetryable, PolicyDenied, Unauthenticated
-from bast.hooks import get_hooks
+from bast.hooks import OrganizationNotFound, get_hooks
 from bast.jobs.drivers import QueueDriver
 from bast.jobs.envelope import REJECTED, Envelope, JobStatus, check_signature, sign
 from bast.jobs.job import Job
@@ -145,7 +145,7 @@ async def run_one(
                 timeout=envelope.timeout,
                 audited_inputs=None if envelope.sealed is None else envelope.inputs,
             )
-    except PolicyDenied as exc:
+    except (PolicyDenied, OrganizationNotFound) as exc:  # an organization argument naming another: refused
         await _park(driver, envelope, "denied", type(exc).__name__)
         return None
     except (NotFound, InvalidInput, ConfigurationError) as exc:  # trying again would fail the same way

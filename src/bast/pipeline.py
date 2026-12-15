@@ -266,8 +266,9 @@ async def _check_organization_argument(
     claimed = getattr(validated, spec.organization_argument)
     if claimed == organization_id:
         return
+    # As the doors record a refused caller: no organization was entered, and only the claimed one is recorded.
     inputs = {"claimed_organization": str(claimed)}
-    await record_audit(spec, actor, organization_id, via, None, inputs, "denied", "PolicyDenied", credential=credential)
+    await record_audit(spec, actor, None, via, None, inputs, "denied", "PolicyDenied", credential=credential)
     raise OrganizationNotFound(actor, credential=credential)
 
 

@@ -93,5 +93,5 @@ async def test_a_refused_post_is_audited_as_denied(app: Bast, world: World) -> N
     assert response.status_code == 404
     async with context(actor=SYSTEM, org=None):
         [entry] = await AuditEntry.where(action="touch_organization").get()
-    assert (entry.outcome, entry.error, entry.organization_id) == ("denied", "PolicyDenied", world.org)
+    assert (entry.outcome, entry.error, entry.organization_id) == ("denied", "PolicyDenied", None)
     assert entry.inputs == {"claimed_organization": str(world.other_org)}

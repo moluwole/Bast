@@ -136,15 +136,23 @@ curl -s localhost:8000/api/list-customers -H "Authorization: Bearer $TOKEN" \
   and another organization than an API key's or token's all get `404 not_found` "Organization not
   found", after the same single query: a client cannot learn which organizations exist or who belongs
   to them. The refusal is audited as `denied` with the claimed organization, as for the header.
-- **The header, if sent too, must agree.** A header naming the same organization is accepted; one naming
-  another is `422` "X-Organization and organization_id name different organizations". A WebSocket
-  connection that chose an organization when it signed in counts as sending that header.
+- **The header, if sent too, must agree.** A header naming exactly that id (once, with no padding:
+  `07` is not `7`) is accepted; any other is `422` "X-Organization and organization_id name different
+  organizations". A WebSocket connection that chose an organization when it signed in counts as sending
+  that header.
 - **The value** is an organization id: an integer, or a string of 1-18 digits. Anything else, or no
   value, is `422` "organization_id must be an organization id", after the credentials are checked (a bad
   token is still `401`).
 - **In depth.** The pipeline checks that the validated argument equals the organization the call runs
-  in, whoever runs it. A page runs in the signed-in session's organization, so a page passing another is
-  refused with the same `404`; so is a job or `bast.run_action(...)` given a different `organization_id`.
+  in, whoever runs it. A page runs in the signed-in session's organization: the argument cannot switch
+  it, and a page passing another is refused with the same `404`. So is `bast.run_action(...)` given a
+  different `organization_id`. A job must name the organization it is queued in: `dispatch` refuses
+  another with `OrganizationNotFound` and queues nothing (and one that reaches the queue anyway is parked
+  `denied` when it runs).
+- **Custom caller steps.** A `CallerDenied` that one of your own steps (`mcp_caller_steps`) raises for such
+  an action is answered with the same `404`. For header callers under `ORGANIZATION_REFUSAL=not_found`,
+  raise `bast.hooks.organization_refused(message, actor, hidden=True)` from your step to give the same
+  answer.
 - **Declaring it.** The field must be a required `int` parameter of `handle` (not a record or upload
   parameter), the action may not be `public`, and the action needs `organizations` (it is not served
   without it). Each is checked when the class is declared (`ConfigurationError`). The value reaches
@@ -152,10 +160,14 @@ curl -s localhost:8000/api/list-customers -H "Authorization: Bearer $TOKEN" \
 
 ### One answer for "not yours"
 
-With the header, a non-member gets `403` "You are not a member of this organization" (an organization
-that does not exist answers the same). Set `ORGANIZATION_REFUSAL=not_found` to give header callers the
-argument's answer instead: `404 not_found` "Organization not found" for an unknown organization, a
-non-member and an API key or token of another organization alike.
+The header's answer does not change by default: `ORGANIZATION_REFUSAL` is `forbidden`, so a non-member
+still gets `403` "You are not a member of this organization" (an organization that does not exist
+answers the same). Only an organization argument always answers not-found. Set
+`ORGANIZATION_REFUSAL=not_found` to give header callers the argument's answer as well: `404 not_found`
+"Organization not found" for an unknown organization, a non-member and an API key or token of another
+organization alike. On the [realtime door](realtime.md) a connection refused this way still closes
+`4403`, and an open one whose member was removed still closes `4442`; the refusal's body says
+`not_found`.
 
 ## Invitations
 
@@ -412,7 +424,7 @@ the backfill refuses if other organizations already hold rows. The step-by-step 
 | Setting | Default | Meaning |
 |---|---|---|
 | `ORGANIZATION_HEADER` | `X-Organization` | the request header that names the organization |
-| `ORGANIZATION_REFUSAL` | `forbidden` | `not_found`: a header naming an organization that is not the caller's is `404` "Organization not found", as an organization argument always is |
+| `ORGANIZATION_REFUSAL` | `forbidden` | how the header refuses an organization that is not the caller's: `forbidden` (the default) keeps `403` "You are not a member of this organization"; `not_found` answers `404` "Organization not found", as an organization argument always does |
 
 ## Related
 

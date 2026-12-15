@@ -325,7 +325,9 @@ async def _handle(route: RestRoute, request: Request, settings: Settings, receiv
         method: str = request.scope["method"]
         raw: dict[str, Any] | None = None
         try:
-            if route.spec.organization_argument is not None:  # the caller is resolved from the input
+            # The caller is resolved from the input, so it is read first (already within the body cap and the
+            # JSON depth limit); a refusal of it still waits for the credentials to be checked.
+            if route.spec.organization_argument is not None:
                 try:
                     raw = _read_input(route, request, method, record_id, received, settings.request_max_json_depth)
                 except BastError as exc:

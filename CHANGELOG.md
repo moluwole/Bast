@@ -20,7 +20,10 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   header (membership, role, an API key's own organization), a header that disagrees is refused, and an
   unknown organization and a non-member get the same `404 not_found` "Organization not found".
 - **`ORGANIZATION_REFUSAL=not_found`** gives header callers that same `404` instead of `403` "You are not
-  a member of this organization" (the default, `forbidden`, is unchanged).
+  a member of this organization". The default, `forbidden`, keeps the header's `403`; only an
+  organization argument always answers not-found.
+- A job that takes its organization from an argument must name the organization it is queued in
+  (`OrganizationNotFound` at `dispatch` otherwise).
 
 ## [2.0.0a1] - 2026-12-15
 

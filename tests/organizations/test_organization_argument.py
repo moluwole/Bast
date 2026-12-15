@@ -5,6 +5,7 @@ The app is tests/apps/org_argument_app.py: `add_note` and `list_notes` take the 
 B; Cy owns C, which Ada is not a member of.
 """
 
+import sys
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -301,7 +302,7 @@ async def test_a_mismatch_in_the_pipeline_is_audited_as_denied(client: TestClien
         )
 
     [entry] = await _entries("add_note")
-    assert (entry.outcome, entry.error, entry.organization_id) == ("denied", "PolicyDenied", world.a)
+    assert (entry.outcome, entry.error, entry.organization_id) == ("denied", "PolicyDenied", None)
     assert entry.inputs == {"claimed_organization": str(world.c)}
 
 
@@ -375,3 +376,143 @@ def _declare(body: dict[str, Any], annotations: dict[str, Any]) -> None:
 def test_a_bad_declaration_is_refused(body: dict[str, Any], annotations: dict[str, Any], message: str) -> None:
     with pytest.raises(ConfigurationError, match=message):
         _declare(body, annotations)
+
+
+# --- the realtime door with ORGANIZATION_REFUSAL=not_found: a refusal still closes the connection ---------
+
+
+async def test_with_not_found_refusals_a_websocket_into_another_organization_is_refused_4403(
+    hiding_client: TestClient,
+) -> None:
+    from bast.realtime import CloseCode
+
+    client = hiding_client
+    c = await client.orgs.create("C")
+    await client.users.create(org=c, role="owner")
+    ada = await client.users.create(org="A")
+
+    async with client.as_user(ada).websocket(authenticate=False) as ws:
+        answer = await ws.auth(token=issue_access_token(ada.id), organization=c.id)
+        assert answer["type"] == "error"
+        assert (answer["error"]["code"], answer["error"]["message"]) == ("not_found", "Organization not found")
+        assert await ws.closed(timeout=3) == CloseCode.FORBIDDEN
+
+
+@pytest.fixture
+async def rechecking_hiding_client(tmp_path: Path, settings: Settings, fresh_process: None) -> AsyncIterator[TestClient]:
+    update = {"organization_refusal": "not_found", "realtime_recheck_interval": 0.2}
+    async with built_app(APP, FEATURES, tmp_path, settings.model_copy(update=update)) as built, TestClient(built) as c:
+        yield c
+
+
+async def test_with_not_found_refusals_a_removed_member_is_still_closed_4442(rechecking_hiding_client: TestClient) -> None:
+    from bast.organizations import Membership
+    from bast.realtime import CloseCode
+
+    client = rechecking_hiding_client
+    ada = await client.users.create(org="A")
+    async with client.as_user(ada).websocket() as ws:
+        async with context(actor=system("test"), org=None):
+            membership = await Membership.where(user_id=ada.id).first()
+            assert membership is not None
+            await membership.delete()  # by hand: no event, so the periodic re-check finds it
+        assert await ws.closed(timeout=3) == CloseCode.REMOVED
+
+
+# --- personal MCP tokens and custom MCP caller steps ----------------------------------------------------
+
+
+async def test_a_personal_token_acts_only_in_its_own_organization(client: TestClient, world: World) -> None:
+    from tests.support.mcp_tokens import make_token
+
+    token = await make_token(world.ada.id, world.a)
+    view = client.with_headers({"Authorization": f"Bearer {token}"})
+
+    own = await view.call("list_notes", {"organization_id": world.a}, via="tool")
+    member_elsewhere = await view.call("list_notes", {"organization_id": world.b}, via="tool")
+    not_member = await view.call("list_notes", {"organization_id": world.c}, via="tool")
+    unknown = await view.call("list_notes", {"organization_id": UNKNOWN}, via="tool")
+
+    assert own.ok()["organization_id"] == world.a
+    assert refusal(member_elsewhere) == refusal(not_member) == refusal(unknown) == NOT_FOUND
+
+
+async def test_a_personal_token_whose_user_left_the_organization_is_not_found(client: TestClient, world: World) -> None:
+    from bast.organizations import Membership
+    from tests.support.mcp_tokens import make_token
+
+    token = await make_token(world.ada.id, world.b)
+    async with context(actor=system("test"), org=None):
+        membership = await Membership.where(user_id=world.ada.id, organization_id=world.b).first()
+        assert membership is not None
+        await membership.delete()
+
+    result = await client.with_headers({"Authorization": f"Bearer {token}"}).call(
+        "list_notes", {"organization_id": world.b}, via="tool"
+    )
+
+    assert refusal(result) == NOT_FOUND
+
+
+class _HeaderIdentity:
+    """A custom MCP caller step: the user named by `X-Test-User`, refusing (`CallerDenied`) an organization
+    they are not a member of by its own check, as an app's identity step might."""
+
+    async def resolve(self, spec: Any, headers: Any, caller: Any) -> Any:
+        from bast._context import Actor
+        from bast.hooks import Caller, CallerDenied
+        from bast.organizations import Membership
+
+        user = headers.get("x-test-user")
+        if user is None:
+            return caller
+        actor = Actor(type="user", id=user)
+        org = headers.get("x-organization")
+        if org is None:
+            return Caller(actor, None)
+        async with context(actor=system("test"), org=None):
+            member = await Membership.where(user_id=int(user), organization_id=int(org)).first()
+        if member is None:
+            raise CallerDenied("Not a member here", actor)
+        return Caller(actor, int(org))
+
+
+@pytest.fixture
+async def custom_client(tmp_path: Path, settings: Settings, fresh_process: None) -> AsyncIterator[TestClient]:
+    from bast.database import engine as bast_db
+    from bast.testing.database import create_tables, drop_tables, test_database_url
+
+    sys.modules.pop(APP, None)
+    built = Bast(
+        modules=[APP],
+        features=FEATURES,
+        settings=settings.model_copy(update={"database_url": test_database_url(tmp_path)}),
+        mcp_caller_steps=[_HeaderIdentity()],
+    )
+    engine = built.database.engine
+    try:
+        await create_tables(engine)
+        async with TestClient(built) as c:
+            yield c
+    finally:
+        try:
+            await drop_tables(engine)
+        finally:
+            await engine.dispose()
+            bast_db.reset()
+
+
+async def test_a_custom_steps_own_refusal_is_the_same_not_found(custom_client: TestClient) -> None:
+    client = custom_client
+    a = await client.orgs.create("A")
+    c = await client.orgs.create("C")
+    await client.users.create(org=c, role="owner")
+    ada = await client.users.create(org=a, role="owner")
+    view = client.with_headers({"X-Test-User": str(ada.id)})
+
+    own = await view.call("list_notes", {"organization_id": a.id}, via="tool")
+    not_member = await view.call("list_notes", {"organization_id": c.id}, via="tool")
+    unknown = await view.call("list_notes", {"organization_id": UNKNOWN}, via="tool")
+
+    assert own.ok() == {"organization_id": a.id, "roles": ["owner"], "notes": []}
+    assert refusal(not_member) == refusal(unknown) == NOT_FOUND

@@ -196,40 +196,42 @@ async def test_a_failed_total_leaves_no_usage_row_and_the_retry_writes_both_once
     assert await _totals() == [(org, current_month(), 24)]
 
 
+def _commit_lands_then_raises(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """The first usage write's commit lands, then the write fails (a timeout on the client after the server
+    committed), inside the write as a lost confirmation would: the count of writes so far, in a list."""
+    import contextlib
+
+    import bast.ai.usage_store as usage_store
+
+    real = usage_store._writing  # pyright: ignore[reportPrivateUsage]
+    calls = [0]
+
+    @contextlib.asynccontextmanager
+    async def writing() -> AsyncGenerator[Any]:
+        calls[0] += 1
+        async with real() as ctx:
+            yield ctx
+        if calls[0] == 1:
+            raise TimeoutError("the commit's answer never came")
+
+    monkeypatch.setattr(usage_store, "_writing", writing)
+    return calls
+
+
 async def test_a_retry_of_a_write_that_landed_counts_once(store: DatabaseUsage, monkeypatch: pytest.MonkeyPatch) -> None:
     """A commit that lands and then raises (a timeout on the client after the server committed): the retry finds
     the record's id already written and skips it."""
-    real = DatabaseUsage._write  # pyright: ignore[reportPrivateUsage]
-    calls = 0
-
-    async def lands_then_raises(self: DatabaseUsage, *args: Any, **kwargs: Any) -> None:
-        nonlocal calls
-        calls += 1
-        await real(self, *args, **kwargs)
-        if calls == 1:
-            raise TimeoutError("the commit's answer never came")
-
-    monkeypatch.setattr(DatabaseUsage, "_write", lands_then_raises)
+    calls = _commit_lands_then_raises(monkeypatch)
     org = await new_organization("Acme")
     await store.record(_row(org))
     await asyncio.wait_for(store.drained(), timeout=10)
-    assert calls >= 2  # it was retried
+    assert calls[0] >= 2  # it was retried
     assert len(await usage_rows()) == 1
     assert await _totals() == [(org, current_month(), 24)]
 
 
 async def test_shutdown_after_a_write_that_landed_counts_once(store: DatabaseUsage, monkeypatch: pytest.MonkeyPatch) -> None:
-    real = DatabaseUsage._write  # pyright: ignore[reportPrivateUsage]
-    calls = 0
-
-    async def lands_then_raises(self: DatabaseUsage, *args: Any, **kwargs: Any) -> None:
-        nonlocal calls
-        calls += 1
-        await real(self, *args, **kwargs)
-        if calls == 1:
-            raise TimeoutError("the commit's answer never came")
-
-    monkeypatch.setattr(DatabaseUsage, "_write", lands_then_raises)
+    _commit_lands_then_raises(monkeypatch)
     monkeypatch.setattr("bast.ai.usage_store.RETRY_FIRST_WAIT", 60.0)  # the retry never runs: shutdown writes it
     await store.record(_row())
     await store.close()
@@ -600,8 +602,9 @@ async def test_a_context_remembers_the_totals_its_calls_wrote_past_the_ttl(
 
 
 def _late_confirmations(monkeypatch: pytest.MonkeyPatch, late: list[bool]) -> None:
-    """A write made from a caller (not the retrier, which runs in nobody's context) commits, then its
-    confirmation comes after `RECORD_TIMEOUT` while `late[0]`: the record is queued though it landed."""
+    """A write made from a caller (not the retrier, which runs in nobody's context) commits, then, while
+    `late[0]`, its confirmation is lost (the client's timeout after the server committed): the record is queued
+    though it landed. No clock is involved (Quinn F6): the commit lands, then the write fails."""
     import contextlib
 
     import bast.ai.usage_store as usage_store
@@ -609,15 +612,14 @@ def _late_confirmations(monkeypatch: pytest.MonkeyPatch, late: list[bool]) -> No
     real = usage_store._writing  # pyright: ignore[reportPrivateUsage]
 
     @contextlib.asynccontextmanager
-    async def slow_ack() -> AsyncGenerator[Any]:
+    async def lost_ack() -> AsyncGenerator[Any]:
         from_caller = usage_store._current_or_none() is not None  # pyright: ignore[reportPrivateUsage]
         async with real() as ctx:
             yield ctx
         if from_caller and late[0]:
-            await asyncio.sleep(0.3)  # committed; the caller hears of it late
+            raise TimeoutError("committed; the confirmation never came")
 
-    monkeypatch.setattr(usage_store, "_writing", slow_ack)
-    monkeypatch.setattr(usage_store, "RECORD_TIMEOUT", 0.1)
+    monkeypatch.setattr(usage_store, "_writing", lost_ack)
 
 
 async def test_a_retry_that_finds_its_record_written_remembers_the_months_total(
@@ -646,12 +648,14 @@ async def test_shutdown_that_finds_a_record_written_remembers_the_months_total(
     """The same on the shutdown drain's path."""
     from bast._context import current_context
 
-    _late_confirmations(monkeypatch, [True])
+    late = [True]
+    _late_confirmations(monkeypatch, late)
     monkeypatch.setattr("bast.ai.usage_store.RETRY_FIRST_WAIT", 60.0)  # the retry never runs: shutdown writes it
     org = await new_organization("Acme")
     async with in_org(org):
         await store.record(_row(org))
         assert len(store._pending) == 1  # pyright: ignore[reportPrivateUsage]
+        late[0] = False  # the drain's own write is confirmed
         await store.close()
         assert current_context().ai_totals == {(org, current_month()): 24}
     assert store._remembered(org, current_month()) == 24  # pyright: ignore[reportPrivateUsage]

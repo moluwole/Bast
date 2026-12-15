@@ -4,7 +4,8 @@ or a starved pool. Shutdown makes one bounded last attempt and logs what was los
 
 import asyncio
 import logging
-from collections.abc import AsyncIterator, Iterator
+from collections import deque
+from collections.abc import AsyncGenerator, AsyncIterator, Iterator
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -109,7 +110,10 @@ def _warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
 
 
 def test_the_bounds_are_module_constants() -> None:
+    import bast.ai.usage_store as usage_store
+
     assert (RECORD_TIMEOUT, RETRY_QUEUE_SIZE, SHUTDOWN_DRAIN_TIMEOUT) == (0.5, 1000, 5)  # R46: 0.5 s a record
+    assert (usage_store.WRITES_MAX, usage_store.SHUTDOWN_CANCEL_GRACE) == (4, 1.0)
 
 
 async def test_a_record_that_hangs_returns_at_its_timeout_and_lands_later(
@@ -249,7 +253,7 @@ async def test_a_starved_pool_does_not_fail_the_group_and_every_row_lands(
     an action frees its connection (R37)."""
     from bast.organizations import Organization
 
-    monkeypatch.setattr("bast.ai.usage_store.RECORD_TIMEOUT", 0.2)
+    monkeypatch.setattr("bast.ai.usage_store.RECORD_TIMEOUT", 0)  # no caller waits: every record takes the slow path (Quinn F6)
 
     class WriteThenAsk(Action):
         """Writes a record, then asks the model."""
@@ -345,7 +349,7 @@ async def test_shutdown_writes_a_record_queued_while_it_drains(
     real = DatabaseUsage._write  # pyright: ignore[reportPrivateUsage]
     draining, release = asyncio.Event(), asyncio.Event()
 
-    async def held(self: DatabaseUsage, batch: list[dict[str, Any]], **kwargs: Any) -> Any:
+    async def held(self: DatabaseUsage, batch: list[Any], **kwargs: Any) -> Any:
         if not draining.is_set():
             draining.set()
         await release.wait()  # every write waits: the drain's first, and the late record's (it times out)
@@ -418,7 +422,7 @@ async def test_the_retry_writes_the_queue_a_batch_at_a_time(store: DatabaseUsage
     batches: list[int] = []
     real = DatabaseUsage._write  # pyright: ignore[reportPrivateUsage]
 
-    async def counted(self: DatabaseUsage, batch: list[dict[str, Any]], **kwargs: Any) -> Any:
+    async def counted(self: DatabaseUsage, batch: list[Any], **kwargs: Any) -> Any:
         batches.append(len(batch))
         return await real(self, batch, **kwargs)
 
@@ -502,6 +506,8 @@ async def test_a_write_that_outlasts_the_record_timeout_is_not_cancelled_and_lan
     assert cancelled == []
     assert [r.cost_micros for r in await usage_rows()] == [24]
     assert await store.total(org, usage_store.current_month()) == Decimal("0.000024")  # once, not twice
+    assert store._pending == deque()  # pyright: ignore[reportPrivateUsage]
+    assert store._unwritten == set()  # pyright: ignore[reportPrivateUsage]
 
 
 @pytest.mark.skipif(not ON_SQLITE, reason="SQLite: one write lock for the whole file")
@@ -533,3 +539,234 @@ async def test_on_sqlite_concurrent_records_past_their_timeout_all_land_and_leav
         probe.rollback()
     finally:
         probe.close()
+
+
+# --- round 2: the late-write cap, the drain, the counts, other loops (17tnw2btr75) -------------------------
+
+
+class HeldSaves:
+    """`AiUsage.save` held until `release` is set, counting the first writes (not retries) inside it at once.
+    `fail_first` saves fail (`OSError`) once released, as a write that ends badly after its caller left."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, *, fail_first: int = 0) -> None:
+        import bast.ai.usage_store as usage_store
+        from bast.ai.models import AiUsage
+
+        self.release = asyncio.Event()
+        self.saves = 0
+        self.first_writes = 0
+        self.peak_first_writes = 0
+        self.fail_first = fail_first
+        real_save, real_records = AiUsage.save, usage_store._save_records  # pyright: ignore[reportPrivateUsage]
+        held = self
+
+        async def save(record: Any) -> None:
+            held.saves += 1
+            await held.release.wait()
+            if held.fail_first:
+                held.fail_first -= 1
+                raise OSError("connection reset")
+            await real_save(record)
+
+        async def records(batch: list[dict[str, Any]], *, landed_check: bool) -> Any:
+            first = not landed_check
+            if first:
+                held.first_writes += 1
+                held.peak_first_writes = max(held.peak_first_writes, held.first_writes)
+            try:
+                return await real_records(batch, landed_check=landed_check)
+            finally:
+                if first:
+                    held.first_writes -= 1
+
+        monkeypatch.setattr(AiUsage, "save", save)
+        monkeypatch.setattr(usage_store, "_save_records", records)
+        monkeypatch.setattr(usage_store, "RECORD_TIMEOUT", 0)  # no caller waits: every write outlasts its caller
+
+
+async def test_late_writes_are_capped_and_the_rest_wait_in_the_queue(
+    store: DatabaseUsage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Vera H1 and H2, Cody M1: with the database slow, at most `WRITES_MAX` writes run at once, those of
+    callers still waiting and those past them alike, however many callers arrive together; the other records
+    start no write of their own, wait in the queue, are counted, and all land once it is fast again."""
+    import bast.ai.usage_store as usage_store
+
+    monkeypatch.setattr(usage_store, "WRITES_MAX", 2)
+    held = HeldSaves(monkeypatch)
+    monkeypatch.setattr(usage_store, "RECORD_TIMEOUT", 0.05)  # every caller waits, all at the same time
+    org = await new_organization("Acme")
+    await asyncio.gather(*(store.record(_row(org)) for _ in range(10)))
+    assert len(store._late) == 2  # pyright: ignore[reportPrivateUsage]
+    assert len(store._pending) == 10  # pyright: ignore[reportPrivateUsage]
+    assert held.peak_first_writes == 2
+    assert await store.total(org, usage_store.current_month()) == Decimal("0.000240")  # all ten counted
+    held.release.set()
+    await asyncio.wait_for(store.drained(), timeout=10)
+    assert held.peak_first_writes == 2
+    assert len(await usage_rows()) == 10
+    assert await store.total(org, usage_store.current_month()) == Decimal("0.000240")  # once each
+
+
+async def test_shutdown_lets_running_writes_finish_then_writes_the_queue_and_loses_nothing(
+    store: DatabaseUsage, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Vera M1: writes still running when shutdown begins (as 38bd2301's drain had none: it had cancelled
+    them) must finish, and the queue behind them be written, within the bound: nothing is lost."""
+    monkeypatch.setattr("bast.ai.usage_store.RETRY_FIRST_WAIT", 60.0)  # the retry never runs: shutdown writes it
+    held = HeldSaves(monkeypatch)
+    for _ in range(6):
+        await store.record(_row())  # 4 late writes running (`WRITES_MAX`), 2 queued behind them
+    pending = store._pending  # pyright: ignore[reportPrivateUsage]
+    untried = {q.fields["record_id"] for q in pending if q.writing is None}
+    assert len(untried) == 2
+    real = DatabaseUsage._write  # pyright: ignore[reportPrivateUsage]
+    drained: set[str] = set()
+
+    async def write(self: DatabaseUsage, batch: list[Any], *, retrying: bool = False) -> Any:
+        if retrying:
+            drained.update(q.fields["record_id"] for q in batch)
+        return await real(self, batch, retrying=retrying)
+
+    monkeypatch.setattr(DatabaseUsage, "_write", write)
+    closing = asyncio.ensure_future(store.close())
+    await asyncio.sleep(0)  # the drain has begun: it waits on the running writes
+    assert not closing.done()
+    held.release.set()
+    await asyncio.wait_for(closing, timeout=SHUTDOWN_DRAIN_TIMEOUT + 1)
+    assert drained == untried  # it wrote the queued records, and none whose write was still running
+    assert len(await usage_rows()) == 6
+    assert not any("are lost" in message for message in _warnings(caplog))
+
+
+async def test_shutdown_cancels_a_write_still_running_at_its_bound_and_counts_it_lost(
+    store: DatabaseUsage, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Quinn F3: a write that never ends is cancelled once the drain's bound has passed, waited for, and its
+    record counted in the loss (the bound holds by construction: the write is never released)."""
+    monkeypatch.setattr("bast.ai.usage_store.SHUTDOWN_DRAIN_TIMEOUT", 0.05)
+    HeldSaves(monkeypatch)
+    await store.record(_row())
+    [write] = store._first_writes  # pyright: ignore[reportPrivateUsage]
+    await asyncio.wait_for(store.close(), timeout=5)
+    assert write.cancelled()
+    assert store._first_writes == set()  # pyright: ignore[reportPrivateUsage]
+    assert _warnings(caplog)[-1] == (
+        "AI usage store (database): 1 usage records could not be written before shutdown (TimeoutError) and are lost"
+    )
+
+
+async def test_a_write_that_fails_after_its_caller_left_is_retried_and_lands_once(
+    store: DatabaseUsage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Quinn F5: the caller has stopped waiting, then its write fails: the record, queued and counted all along,
+    is written by the retry, once."""
+    import bast.ai.usage_store as usage_store
+
+    held = HeldSaves(monkeypatch, fail_first=1)
+    org = await new_organization("Acme")
+    await store.record(_row(org))
+    assert len(store._pending) == 1  # pyright: ignore[reportPrivateUsage]
+    assert await store.total(org, usage_store.current_month()) == Decimal("0.000024")
+    held.release.set()
+    await asyncio.wait_for(store.drained(), timeout=10)
+    assert held.saves == 2  # the first write, which failed, and the retry's
+    assert [r.cost_micros for r in await usage_rows()] == [24]
+    assert await store.total(org, usage_store.current_month()) == Decimal("0.000024")
+    assert store._pending == deque()  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_a_record_dropped_from_a_full_queue_while_its_write_runs_still_counts(
+    store: DatabaseUsage, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Vera M2: a full queue drops its oldest record, but that record's write is still running: it is still
+    counted, not reported dropped, and lands."""
+    import bast.ai.usage_store as usage_store
+
+    monkeypatch.setattr(usage_store, "RETRY_QUEUE_SIZE", 1)
+    held = HeldSaves(monkeypatch)
+    org = await new_organization("Acme")
+    await store.record(_row(org))
+    await store.record(_row(org))  # the queue is full: the first record leaves it, its write still running
+    assert len(store._pending) == 1  # pyright: ignore[reportPrivateUsage]
+    assert await store.total(org, usage_store.current_month()) == Decimal("0.000048")  # both counted
+    held.release.set()
+    await asyncio.wait_for(store.drained(), timeout=10)
+    assert len(await usage_rows()) == 2
+    assert await store.total(org, usage_store.current_month()) == Decimal("0.000048")
+    await store.close()
+    assert not any("dropped" in message and "since start-up" in message for message in _warnings(caplog))
+
+
+async def test_a_check_in_the_commit_of_a_record_counts_it_once(
+    store: DatabaseUsage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Quinn F2, Vera M2: between a record's commit and its leaving the counts, a check reads the new total; it
+    must not add the record again."""
+    import contextlib
+
+    import bast.ai.usage_store as usage_store
+
+    real = usage_store._writing  # pyright: ignore[reportPrivateUsage]
+    org = await new_organization("Acme")
+    seen: list[Decimal] = []
+
+    @contextlib.asynccontextmanager
+    async def checked_after_commit() -> AsyncGenerator[Any]:
+        async with real() as ctx:
+            yield ctx
+        # committed, and the record still counted as unwritten: a check now reads the table's 24
+        seen.append(await store.total(org, usage_store.current_month()))
+
+    monkeypatch.setattr(usage_store, "_writing", checked_after_commit)
+    await store.record(_row(org))
+    await settled()  # the write may outlast the caller's wait
+    assert seen == [Decimal("0.000024")]
+
+
+def test_a_late_write_of_a_closed_event_loop_neither_breaks_the_drain_nor_loses_its_record(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Cody M2: a record's late write was left running on an event loop that has since closed (per-run loops).
+    On the next loop, shutdown must not wait on that write (`ValueError`), and must write the record."""
+    import bast.ai.usage_store as usage_store
+
+    store = DatabaseUsage(limit=None)
+    written: list[str] = []
+
+    async def write(self: DatabaseUsage, batch: list[Any], *, retrying: bool = False) -> dict[Any, int]:
+        if not retrying:
+            await asyncio.Event().wait()  # the first write never ends on its loop
+        written.extend(queued.fields["action"] for queued in batch)
+        self._landed(batch, {})  # pyright: ignore[reportPrivateUsage]
+        return {}
+
+    monkeypatch.setattr(DatabaseUsage, "_write", write)
+    monkeypatch.setattr(usage_store, "RECORD_TIMEOUT", 0)
+    monkeypatch.setattr(usage_store, "RETRY_FIRST_WAIT", 60.0)
+    first = asyncio.new_event_loop()
+    try:
+        first.run_until_complete(store.record(_row(action="left behind")))
+    finally:
+        first.close()  # its write never finished, and never will
+    assert len(store._late) == 1  # pyright: ignore[reportPrivateUsage]
+    asyncio.run(store.close())
+    assert written == ["left behind"]
+    assert not any("are lost" in message for message in _warnings(caplog))
+
+
+async def test_the_retry_ends_cleanly_when_its_queue_empties_while_it_sleeps(
+    store: DatabaseUsage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A late write lands while the retry sleeps: the retry wakes to an empty queue and simply ends (it once
+    waited on an empty set of writes, a `ValueError`)."""
+    monkeypatch.setattr("bast.ai.usage_store.RETRY_FIRST_WAIT", 0.5)
+    held = HeldSaves(monkeypatch)
+    await store.record(_row())
+    retrier = store._retrier  # pyright: ignore[reportPrivateUsage]
+    assert retrier is not None
+    held.release.set()
+    await settled()  # the late write lands, well inside the retry's first wait
+    assert store._pending == deque()  # pyright: ignore[reportPrivateUsage]
+    await asyncio.wait_for(retrier, timeout=5)  # ends without an error
+    assert len(await usage_rows()) == 1

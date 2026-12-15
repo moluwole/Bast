@@ -111,17 +111,29 @@ def in_org(org: int | None, label: str = "test.call") -> Any:
 
 
 async def settled() -> None:
-    """Return once no record's first write is still running past its caller's wait (`RECORD_TIMEOUT`): under
-    load one can be (CI runs 49459926138 and 49461863599), and a test that reads right after recording must not
-    read before it lands. Its retry, if it failed, is not waited for (`DatabaseUsage.drained` is that)."""
+    """Return once every record has been written or has failed at least once: no first write still running
+    past its caller's wait (`RECORD_TIMEOUT`), and no record queued untried behind slow writes
+    (`WRITES_MAX`). Under load either can be left (CI runs 49459926138 and 49461863599), and a test that
+    reads right after recording must not read before they land. A record whose write failed is not waited for
+    (`DatabaseUsage.drained` is that). Waits on the store's own events (`DatabaseUsage.changed`), never a clock."""
     from bast.ai.usage_store import DatabaseUsage
     from bast.hooks import get_hooks
 
     ai = get_hooks().ai
     if ai is None or not isinstance(ai.usage, DatabaseUsage):
         return
-    while late := set(ai.usage._late):  # pyright: ignore[reportPrivateUsage]
-        await asyncio.wait_for(asyncio.wait(late), timeout=10)
+    store = ai.usage
+
+    async def settle() -> None:
+        while True:
+            if writes := set(store._first_writes):  # pyright: ignore[reportPrivateUsage]
+                await asyncio.wait(writes)
+            elif any(not q.failures for q in store._pending):  # pyright: ignore[reportPrivateUsage]
+                await store.changed()  # the retry writes them, or fails them once
+            else:
+                return
+
+    await asyncio.wait_for(settle(), timeout=10)
 
 
 def waiting_for_every_write(monkeypatch: pytest.MonkeyPatch) -> None:

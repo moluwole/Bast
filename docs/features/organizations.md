@@ -78,8 +78,9 @@ GET /api/customers     with  X-Organization: abc ->  422 validation_error   "X-O
   column, and every query (`where`, `find`, relations, a record parameter's load) and every save is
   confined to the caller's organization. Another organization's id finds nothing: `not_found`.
 - **The caller step.** After `auth` resolves who the caller is, the `organizations` step reads the
-  header. A user must be a member of that organization and gets *that membership's role*; an API key
-  must name its own organization. The role is what policies see (`actor.has_role("manager")`).
+  header. A user must be an active member of that organization and gets *that membership's role*; an
+  API key must name its own organization. A [suspended](#suspending-members) member is refused exactly as
+  a non-member is. The role is what policies see (`actor.has_role("manager")`).
 - **No header.** A user with no header acts in no organization, and every query on a tenant model finds
   nothing: a list is `200` with no items, and a record by id is `404`, so an action on an existing
   record (a record parameter) is `404` too. A role-guarded action is `403`, since the user holds no
@@ -185,6 +186,10 @@ organization alike. On the [realtime door](realtime.md) a connection refused thi
 `4403`, and an open one whose member was removed still closes `4442`; the refusal's body says
 `not_found`.
 
+A [suspended member](#suspending-members), and one your [membership check](#your-own-membership-check)
+refuses, get exactly this answer too, whichever setting you choose: the same status, code, message and
+audit entry as a non-member, from the same single query. Nothing in the answer says the membership exists.
+
 ## Invitations
 
 An owner or admin invites someone to the current organization. The invitation is mailed (so this needs
@@ -259,10 +264,11 @@ List the members, oldest membership first:
 
 ```sh
 curl -s -X POST localhost:8000/api/auth/members/list -H "Authorization: Bearer $TOKEN" -H "X-Organization: 1"
-# [{"user_id": 1, "name": "Ada", "email": "ada@example.com", "role": "owner", "joined_at": "2026-12-04T23:44:30.535856Z"}, ...]
+# [{"user_id": 1, "name": "Ada", "email": "ada@example.com", "role": "owner", "status": "active", "joined_at": "2026-12-04T23:44:30.535856Z"}, ...]
 ```
 
-Each entry has the user's `user_id`, `name`, `email`, the `role` they hold in this organization and when
+Each entry has the user's `user_id`, `name`, `email`, the `role` they hold in this organization, the
+membership's `status` (`active` or `suspended`, see [suspending members](#suspending-members)) and when
 they joined (`joined_at`). Nothing else of the account is returned. Listing is
 [audited](audit.md) although it only reads, because it returns every member's email address.
 
@@ -341,6 +347,56 @@ What removal does:
 The `503` is rare. Send the same request again and it succeeds. Two requests that remove the same person at
 the same time give one success and one `Member not found`.
 
+### Suspending members
+
+Every membership has a `status`. Only an `active` membership lets the user act in the organization. A
+`suspended` one keeps the person's role, account, other memberships and personal MCP tokens, but every door
+refuses them in this organization exactly as it refuses someone who is not a member: REST, GraphQL, MCP
+(access tokens and personal tokens), the realtime and GraphQL WebSockets, pages, and the next attempt of a
+job they queued. Reinstating them gives it all back, with the same role.
+
+```sh
+curl -s -X POST localhost:8000/api/auth/members/suspend -H "Authorization: Bearer $TOKEN" -H "X-Organization: 1" \
+  -H 'content-type: application/json' -d '{"user_id": 2}'
+# {"ok": true, "user_id": 2, "status": "suspended"}
+
+curl -s -X POST localhost:8000/api/auth/members/reinstate -H "Authorization: Bearer $TOKEN" -H "X-Organization: 1" \
+  -H 'content-type: application/json' -d '{"user_id": 2}'
+# {"ok": true, "user_id": 2, "status": "active"}
+```
+
+- Both use the `members.manage` policy, as removal does: an owner or admin, or an API key with either role.
+  Nothing records who suspended someone, so any admin can reinstate a member another admin, or an owner,
+  suspended.
+- **An owner cannot be suspended**, by anyone. Bast has no action to demote an owner, and this keeps an
+  organization from losing its last active owner. No user can suspend themselves.
+- Suspending a suspended member, or reinstating an active one, succeeds and changes nothing.
+- The person's open [realtime](realtime.md#how-a-connection-learns-it-must-end) connections in the
+  organization close at once (`4442`), in every process, as on removal. A request or job attempt already
+  running finishes with the old role.
+- The invitations the person sent in this organization that were never accepted are cancelled, to any
+  address, so they cannot come back in as another account of theirs. Reinstating them does not restore those.
+  Invitations to their own address stay: a suspended member who accepts a new invitation to the same
+  organization stays suspended, because accepting never changes an existing membership.
+- API keys stay, as on removal: they belong to the organization and record no creator. Revoke any a
+  suspended admin knew ([manage API keys](../how-to/api-keys-and-roles.md#revoke-or-rotate-an-api-key)), or
+  their suspension does not stop them.
+- The events `member.suspended` and `member.reinstated` are raised after the change commits, with the
+  payload `{"organization_id": 1, "user_id": 2, "role": "member"}`. Suspending a suspended member raises
+  nothing. Both are built-in event names, at most once, like `member.removed`.
+
+The `status` column holds any string, and only `"active"` lets a member act, so a status of your own
+(`"invited"`, say) is refused too until you set it back. In code, use `bast.organizations.MembershipStatus`
+(`ACTIVE`, `SUSPENDED`). Code that suspends a member another way, by saving `membership.status` itself,
+should emit `member.suspended` with the same payload, or the person's open connections close only at the
+next periodic re-check (`REALTIME_RECHECK_INTERVAL`, 30 seconds).
+
+| Message | Status | Cause |
+|---|---|---|
+| `You cannot suspend yourself` | 422 | `user_id` is the caller's own (details: `user_id`) |
+| `An owner cannot be suspended` | 422 | the target is an owner (details: `user_id`) |
+| `Member not found` | 404 | the user is not a member of this organization, or does not exist |
+
 ## Turning organizations on later
 
 If the project already has rows, switching `organizations` on is a data migration, not just a new
@@ -378,6 +434,52 @@ the backfill refuses if other organizations already hold rows. The step-by-step 
   See [scripts and seeds](../how-to/scripts-and-seeds.md).
 - **A different header name:** set `ORGANIZATION_HEADER`.
 
+### Your own membership check
+
+When an active membership is not enough (a member whose trial ended, a location rule, an app's own
+"locked" flag), give Bast an `async` function. It is asked about every active membership a caller acts
+through, after Bast's own checks, and only `True` lets the member act:
+
+```python
+from bast import Bast
+from myapp.models import MemberFlags
+
+
+async def membership_check(user_id: int, organization_id: int, role: str) -> bool:
+    flags = await MemberFlags.where(user_id=user_id, organization_id=organization_id).first()
+    return flags is None or not flags.locked
+
+
+app = Bast(membership_check=membership_check)
+```
+
+- It runs wherever a membership is resolved: the organization header and an
+  [organization argument](#the-organization-as-an-argument) on REST, GraphQL, MCP (personal tokens and your
+  own [MCP caller steps](mcp.md) included) and the WebSockets, the page session and switching organization,
+  and a queued job's next attempt.
+- A member it refuses gets exactly a non-member's answer (see [one answer](#one-answer-for-not-yours)).
+- It is not asked about a non-member or a suspended member, and never about an API key: keys belong to the
+  organization, not to a membership.
+- Anything but `True` refuses (`1` and `"yes"` too). An exception it raises is a `500`, never a pass.
+- It runs in the caller lookup's read-only session: it may read models, never write. (At page sign-in and
+  when a page switches organization it runs in that action's own transaction instead; it must not write there
+  either.) That session holds a
+  pooled database connection for as long as the check runs, and Bast puts no time limit on it, so a check
+  that waits on something slow (an HTTP call, a cold cache) holds a connection on every request and can run
+  the pool dry under load. Keep it to one indexed query, or an in-process cache, and give any network call
+  a timeout of its own.
+- Every active member pays the check's cost on every request; a non-member and a suspended member never
+  run it. So a refused member's answer is the same as a non-member's in every byte, but not in time: a
+  check slow enough to measure tells a member from a non-member by timing alone (on pages too). Keep it
+  fast and steady if that matters to you.
+- An open WebSocket learns of a change in your check's answer at its next re-check. Emit `member.suspended`
+  (`{"organization_id", "user_id", "role"}`) when it changes, to close the person's connections at once.
+- It needs the `organizations` feature, and must be `async` (`ConfigurationError` otherwise).
+- It refuses the member, not what they handed out. Accepting an invitation does not ask the check about the
+  person who sent it, so when your check starts refusing someone, delete the unaccepted invitations they sent
+  (`Invitation` rows with their `invited_by_id`) as [suspending](#suspending-members) does, or they can bring in
+  another account of theirs.
+
 ## Security considerations
 
 - **Never take an organization id from client input** to open a `bast.context(org=...)`, or to
@@ -408,9 +510,16 @@ the backfill refuses if other organizations already hold rows. The step-by-step 
   connections in that organization at once (`4442`), in every process. Code of yours that deletes a
   `Membership` another way should emit the same `member.removed` event, or the connections close only at the
   next periodic re-check.
-- A member's [personal MCP tokens](mcp-tokens.md#what-cuts-a-token-off) stop working only when their
-  `Membership` row is deleted. [Removing a member](#members) does that. An app that "removes" a member by
-  changing their role or soft-deleting the row leaves those tokens working. After a deleted membership, the old tokens stay refused even if the user rejoins.
+- A member's [personal MCP tokens](mcp-tokens.md#what-cuts-a-token-off) stop working when their
+  `Membership` row is deleted ([removing a member](#members)) or while it is not active
+  ([suspending them](#suspending-members)). An app that "removes" a member by changing their role or
+  soft-deleting the row leaves those tokens working: set the status instead.
+- An owner cannot be suspended, and a membership has one status: a member is suspended in the whole
+  organization, not in part of it (use [your own check](#your-own-membership-check) for that). Only active
+  owners count as the owner an organization must keep: `users:grant --organization` changes a role in place
+  and keeps the status, so it can make a suspended member a suspended owner, who cannot act until reinstated.
+- An [in-app notification](notifications.md) sent in an organization may still go to a suspended member,
+  who can read it once reinstated. After a deleted membership, the old tokens stay refused even if the user rejoins.
 - Turning the feature on for an existing app needs the backfill; turning it off again is a manual
   migration.
 - No per-organization database or schema: all organizations share tables, separated by the column.
@@ -419,11 +528,13 @@ the backfill refuses if other organizations already hold rows. The step-by-step 
 
 | Message | Status | Cause and fix |
 |---|---|---|
-| `You are not a member of this organization` | 403 | the header names an organization the user is not in |
+| `You are not a member of this organization` | 403 | the header names an organization the user is not in, is suspended in, or that your membership check refuses |
 | `Organization not found` | 404 | an organization argument (or, with `ORGANIZATION_REFUSAL=not_found`, the header) names an organization that does not exist or is not the caller's |
 | `X-Organization and organization_id name different organizations` | 422 | the header and the organization argument disagree |
 | `organization_id must be an organization id` | 422 | the organization argument is missing or not an integer |
 | `Action ...: organization_argument: ...` | start-up | the declared field is not a required `int` input, or the action is `public` |
+| `membership_check needs the 'organizations' feature: it checks memberships` | start-up | `Bast(membership_check=...)` in an app without `organizations` |
+| `membership_check must be an async function: ...` | start-up | the check is a plain function |
 | `This API key belongs to another organization` | 403 | an API key sent with another organization's id |
 | `Authentication is required to act in an organization` | 401 | the header without credentials |
 | `X-Organization must be an organization id` | 422 | the header is not an integer |

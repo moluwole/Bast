@@ -227,6 +227,27 @@ async def test_a_foreign_organization_closes_4403(client: TestClient) -> None:
     assert closed.value.code == CloseCode.FORBIDDEN == 4403
 
 
+async def test_a_suspended_member_closes_4403_as_a_non_member_does(client: TestClient) -> None:
+    from bast._context import context, system
+    from bast.organizations import Membership
+
+    user = await client.users.create(org="Acme")
+    other = await client.orgs.create("Other")
+    async with context(actor=system("t"), org=None, label="t"):
+        membership = (await Membership.where(user_id=user.id).get())[0]
+        membership.status = "suspended"
+        await membership.save()
+    token = await client.as_user(user).websocket_token()
+    codes: list[int] = []
+    for organization in (membership.organization_id, other.id):  # suspended in one, never a member of the other
+        async with socket(client) as ws:
+            await ws.send_json({"type": "connection_init", "payload": {"token": token, "organization": organization}})
+            with pytest.raises(WebSocketClosed) as closed:
+                await ws.receive_json()
+            codes.append(closed.value.code)
+    assert codes == [CloseCode.FORBIDDEN, CloseCode.FORBIDDEN]
+
+
 @pytest.mark.parametrize(
     "payload",
     [

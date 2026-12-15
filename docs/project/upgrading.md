@@ -29,7 +29,25 @@ for where the notes are.
 
 ## Unreleased
 
-These changes are on `main` since 2.0.0a1.
+These changes are on `main` after 2.0.0a1.
+
+### Memberships have a status: run a migration
+
+**Likelihood of impact: high** for an app with the `organizations` feature. The `memberships` table has a new
+column, `status`, `NOT NULL` with a database default of `'active'`. Only an active membership lets a member
+act: every read of a membership now selects or filters on it.
+
+- Run `panther migration:create` and `panther migration:run` **before** you deploy the new code. The
+  migration adds the column with its default, so every existing membership becomes active, on a table with
+  rows too. Until it has run, every request in an organization fails.
+- Nothing else changes for an existing member. `POST /api/auth/members/list` now returns each member's
+  `status` as well.
+- New: `POST /api/auth/members/suspend` and `POST /api/auth/members/reinstate`, and
+  `Bast(membership_check=...)` for a check of your own. A suspended member, or one your check refuses, gets a
+  non-member's answer on every door. If your app kept a status of its own in a side table and checked it in
+  its policies, you can move it to `Membership.status` (or to your check) and drop those checks.
+
+See [Suspending members](../features/organizations.md#suspending-members).
 
 ### Public ids: an option, off by default
 
@@ -84,9 +102,9 @@ now a public id, so ship the server and the clients' change together, or give cl
 ids up first.
 
 The built-in actions change with it: `revoke_api_key`, `rotate_api_key`, `revoke_mcp_token`, `assign_role`,
-`remove_member` and `mark_notification_read` take the public id (GraphQL `ID`), their answers carry public
-ids, `notifications`' `next_before` is a sealed cursor, and a search filter on a belongs-to takes the
-target's public id, with its facets counted by it. A client that sent or stored an integer for any of them
+`remove_member`, `suspend_member`, `reinstate_member` and `mark_notification_read` take the public
+id (GraphQL `ID`), their answers carry public ids, `notifications`' `next_before` is a sealed cursor,
+and a search filter on a belongs-to takes the target's public id, with its facets counted by it. A client that sent or stored an integer for any of them
 sends the public id instead.
 
 ## 2.0.0a1

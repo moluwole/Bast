@@ -117,9 +117,11 @@ Both headers at once, or either sent twice, is `422`. A bad, expired or inactive
 reads the organization header:
 
 - **No header:** the caller as `auth` left it, with the user's account checked.
-- **A user:** must be a member of that organization, and gets that membership's role as their only
-  role. The account check and the membership come back in one query (user left-joined to
-  `memberships`). A non-member is refused with `403` (`CallerDenied`).
+- **A user:** must be an active member of that organization, and gets that membership's role as their
+  only role. The account check and the membership come back in one query (user left-joined to
+  `memberships`, the status part of the join). A non-member, or a suspended member, is refused with `403`
+  (`CallerDenied`). The app's `membership_check`, if it has one, is then asked about the active
+  membership; a refusal there is the same `403`.
 - **An API key:** the header must name the key's own organization, else `403`.
 - **No credentials:** `401`, because you cannot act in an organization anonymously.
 - A header that is not an integer, or sent twice, is `422`.

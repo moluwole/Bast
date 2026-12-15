@@ -23,7 +23,7 @@ from bast.auth.request import (
     stored_record_id,
 )
 from bast.errors import InvalidInput, Unauthenticated
-from bast.hooks import ActorResolver, Caller, CallerDenied, organization_refused, user_confirmed
+from bast.hooks import ActorResolver, Caller, CallerDenied, get_hooks, organization_refused, user_confirmed
 from bast.models.ids import (
     OrganizationClaim,
     organization_condition,
@@ -32,7 +32,7 @@ from bast.models.ids import (
     organization_public_statement,
     parse_organization_claim,
 )
-from bast.organizations.models import Membership
+from bast.organizations.models import Membership, MembershipStatus
 from bast.settings import Settings
 
 _USER_ID_RE: Final = re.compile(r"[0-9]{1,18}")
@@ -218,6 +218,19 @@ async def _check_account(user_id: int, generation: int | None) -> None:
     user_confirmed(user_id, generation)
 
 
+async def allowed_role(user_id: int, org_id: int, role: str | None) -> str | None:
+    """`role`, the role of the user's active membership in organization `org_id`, if the app's membership check
+    (`Bast(membership_check=...)`) lets them act there; None (refused as a non-member is) if it does not.
+
+    With no check, `role` as it is. The check runs only for an active membership (None is never checked) and
+    in the current lookup, so it may read models; only `True` lets the member act, and an exception it
+    raises propagates (an error, never a pass)."""
+    check = get_hooks().membership_check
+    if role is None or check is None:
+        return role
+    return role if await check(user_id, org_id, role) is True else None
+
+
 async def _account_and_membership(user_id: int, names: Any, generation: int | None) -> tuple[str | None, int | None]:
     """The user's role in the organization the condition `names` matches (`Membership.organization_id`
     against a primary key or a public id claim) and that organization's id ((None, None): not a member),
@@ -230,16 +243,21 @@ async def _member_role(user_id: int, names: Any) -> tuple[str | None, int | None
     """The user's role in the organization `names` matches, and its id ((None, None): not a member): one
     query, for a caller whose account the `auth` step has checked."""
     memberships = Membership.__table__
-    statement = select(memberships.c.role, memberships.c.organization_id).where(memberships.c.user_id == user_id, names)
+    statement = select(memberships.c.role, memberships.c.organization_id).where(
+        memberships.c.user_id == user_id, names, memberships.c.status == MembershipStatus.ACTIVE
+    )
     async with lookup("organizations.resolve"):
         rows = await lookup_rows(statement)
-    return (rows[0].role, rows[0].organization_id) if rows else (None, None)
+        if not rows:
+            return None, None
+        org_id: int = rows[0].organization_id
+        return await allowed_role(user_id, org_id, rows[0].role), org_id
 
 
 async def _membership_role(user_id: int, names: Any, generation: int | None) -> tuple[str | None, int | None]:
     """`_account_and_membership`'s one query, in the current lookup."""
     users, memberships = User.__table__, Membership.__table__
-    on = and_(memberships.c.user_id == users.c.id, names)
+    on = and_(memberships.c.user_id == users.c.id, names, memberships.c.status == MembershipStatus.ACTIVE)
     statement = (
         select(users.c.is_active, users.c.session_generation, memberships.c.role, memberships.c.organization_id)
         .select_from(users.outerjoin(memberships, on))
@@ -250,13 +268,15 @@ async def _membership_role(user_id: int, names: Any, generation: int | None) -> 
         raise invalid_access_token()
     user_confirmed(user_id, generation)
     row = rows[0]  # one membership per user and organization: at most one row
-    return row.role, row.organization_id
+    if row.organization_id is None:
+        return None, None
+    return await allowed_role(user_id, row.organization_id, row.role), row.organization_id
 
 
 async def resolve_stored_member(user_id: int, org_id: int) -> Actor:
     """The user with their role in organization `org_id`, looked up again (a queued job's actor):
-    `Unauthenticated` if the account is gone or inactive, `CallerDenied` if they are no longer a
-    member. One query, in a read-only lookup of its own (`bast.auth.request.stored_actor_lookup`)."""
+    `Unauthenticated` if the account is gone or inactive, `CallerDenied` if they are no longer an
+    active member (or the app's membership check refuses them). One query, in a read-only lookup of its own (`bast.auth.request.stored_actor_lookup`)."""
     async with stored_actor_lookup():
         role, _ = await _membership_role(user_id, Membership.__table__.c.organization_id == org_id, None)  # no token generation
     if role is None:

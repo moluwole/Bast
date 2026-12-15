@@ -266,6 +266,9 @@ Bast raises some events of its own. Their names are taken: do not emit an event 
 handlers run for both:
 
 - `member.removed`, raised when an owner or admin [removes a member](organizations.md#members).
+- `member.suspended` and `member.reinstated`, raised when an owner or admin
+  [suspends or reinstates a member](organizations.md#suspending-members). Emit `member.suspended` yourself only
+  for a suspension your own code makes, to close the person's open connections at once.
 - `bast.auth.credentials_changed`, raised when a user is signed out everywhere or changes their password, and
   when an API key is revoked or rotated. Its data is `actor_type` (`"user"` or `"api_key"`) and `actor_id`.
   The `realtime` feature uses it to close that caller's open connections

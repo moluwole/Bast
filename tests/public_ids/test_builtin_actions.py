@@ -12,6 +12,8 @@ import pytest
 import bast.mcp.actions  # noqa: F401  # pyright: ignore[reportUnusedImport]  # registered once, outside any test's snapshot
 import bast.notifications.actions  # noqa: F401  # pyright: ignore[reportUnusedImport]
 from bast._context import context
+from bast.auth import User, hash_password
+from bast.organizations import Membership
 from bast.notifications.models import InAppNotification
 from tests.auth.test_auth_actions import outbox, token_in
 from tests.conftest import ALL_FEATURES
@@ -156,3 +158,37 @@ async def test_assigning_a_role_names_the_user_by_public_id(tmp_path: Path) -> N
         guessed = await client.post("/api/auth/roles", json={"user_id": clerk.id, "role": "member"}, headers=headers)
         assert guessed.status_code == 422
         await _no_pk(assigned.json(), guessed.json())
+
+
+async def test_suspending_names_the_member_by_public_id_and_refuses_them_by_the_organizations(
+    client: httpx.AsyncClient,
+) -> None:
+    from bast.auth.tokens import issue_access_token
+
+    owner = await make_member("owner@shop.io")
+    async with context(actor=SYSTEM, org=None):
+        clerk = User(email="clerk@shop.io", password_hash=hash_password(PASSWORD), name="Clerk")
+        await clerk.save()
+        await Membership(user_id=clerk.id, organization_id=owner.org.id, role="admin").save()
+    clerk_headers = {"Authorization": f"Bearer {issue_access_token(clerk.id)}", "X-Organization": owner.org_uid}
+    assert (await client.post("/api/auth/members/list", json={}, headers=clerk_headers)).status_code == 200
+
+    guessed = await _post(client, "/auth/members/suspend", owner, user_id=clerk.id)
+    assert guessed.status_code == 422
+    suspended = await _post(client, "/auth/members/suspend", owner, user_id=uid(clerk))
+    assert suspended.status_code == 200, suspended.text
+    assert suspended.json() == {"ok": True, "user_id": uid(clerk), "status": "suspended"}
+    members = (await _post(client, "/auth/members/list", owner)).json()
+    assert {m["user_id"]: m["status"] for m in members}[uid(clerk)] == "suspended"
+
+    refused = await client.post("/api/auth/members/list", json={}, headers=clerk_headers)  # the org by public id
+    stranger = await make_member("stranger@shop.io")
+    outsider = await client.post(
+        "/api/auth/members/list", json={}, headers={**stranger.headers, "X-Organization": owner.org_uid}
+    )
+    assert refused.status_code == outsider.status_code and refused.json() == outsider.json()
+
+    reinstated = (await _post(client, "/auth/members/reinstate", owner, user_id=uid(clerk))).json()
+    assert reinstated == {"ok": True, "user_id": uid(clerk), "status": "active"}
+    assert (await client.post("/api/auth/members/list", json={}, headers=clerk_headers)).status_code == 200
+    await _no_pk(guessed.json(), suspended.json(), members, refused.json(), reinstated)

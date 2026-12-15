@@ -752,8 +752,9 @@ def build_table(model: type[Model], metadata: MetaData) -> Table:
     """The table of `model` as its features left it (`ModelInfo.apply_features`), in `metadata`.
 
     Foreign keys of belongs-to relations are added by `registry.configure()` once targets resolve.
-    A model may list extra unique column sets in a private `_bast_unique_together` class attribute, and extra
-    indexes in a private `_bast_indexes` one (see `_index`).
+    A model may list extra unique column sets in a private `_bast_unique_together` class attribute, extra
+    indexes in a private `_bast_indexes` one (see `_index`), and database defaults for columns in a private
+    `_bast_server_defaults` one (column name to value), so a migration can add a NOT NULL column to rows.
     Only `organization_id`, when the `organizations` feature that its field requires is off, is left out of a set (a set left empty
     is a `ConfigurationError`); any other column the features leave out fails as an unknown column.
     On SQLite the table is AUTOINCREMENT: without it SQLite hands out a deleted row's id again, and stored
@@ -782,8 +783,9 @@ def build_table(model: type[Model], metadata: MetaData) -> Table:
     for spec in info.fields.values():
         if spec.unique and (spec.nullable or info.tenant):
             keys.append(("organization_id", spec.name) if info.tenant else (spec.name,))
+    server_defaults: dict[str, str] = getattr(model, "_bast_server_defaults", {})
     table = Table(
-        info.table_name, metadata, *_columns(info.fields, info.tenant, keyed), sqlite_autoincrement=True
+        info.table_name, metadata, *_columns(info.fields, info.tenant, keyed, server_defaults), sqlite_autoincrement=True
     )
     for columns in keys:
         _unique_key(table, columns)
@@ -865,7 +867,9 @@ _MSSQL_PREPARER: Final = mssql.dialect().identifier_preparer
 _POSTGRESQL_PREPARER: Final = postgresql.dialect().identifier_preparer
 
 
-def _columns(fields: dict[str, FieldSpec], tenant: bool, keyed: set[str]) -> list[Any]:
+def _columns(
+    fields: dict[str, FieldSpec], tenant: bool, keyed: set[str], server_defaults: dict[str, str] | None = None
+) -> list[Any]:
     items: list[Any] = [Column("id", ID_TYPE, primary_key=True, autoincrement=True)]
     if tenant:
         items.append(
@@ -884,6 +888,7 @@ def _columns(fields: dict[str, FieldSpec], tenant: bool, keyed: set[str]) -> lis
                 nullable=spec.nullable,
                 default=default,
                 index=spec.index,
+                server_default=(server_defaults or {}).get(spec.name),
                 # A nullable one, and a tenant model's (unique per organization), is a key of its own (`_unique_key`).
                 unique=spec.unique and not tenant and not spec.nullable,
             )

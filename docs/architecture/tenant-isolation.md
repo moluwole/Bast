@@ -16,7 +16,7 @@ each organization its own database or schema.
 
 ```mermaid
 flowchart TD
-    req[Request with X-Organization] --> step["organization step<br/>user is a member? API key's own org?"]
+    req[Request with X-Organization] --> step["organization step<br/>user an active member? app's check?<br/>API key's own org?"]
     step -->|no| deny[403 forbidden]
     step -->|yes| ctx["Context<br/>organization_id fixed"]
     ctx --> read["Reads: query gets<br/>organization_id = ctx.organization_id<br/>after the scopes"]
@@ -64,6 +64,17 @@ naming an organization they are not a member of gets `403 forbidden`. An organiz
 exist answers the same, so it reveals nothing about which organizations exist, and nothing in one.
 `ORGANIZATION_REFUSAL=not_found` makes it `404` "Organization not found" instead.
 
+### A suspended member is a non-member
+
+Only an **active** membership counts. The status is a condition of the join in the one query that reads
+the membership, so a suspended membership comes back exactly as no membership does, and from there the
+caller takes the non-member's path: the same error, message, status code and audit entry, at the same
+cost of one query. The app's own check (`Bast(membership_check=...)`) runs after that query, only for an
+active membership, and a refusal takes the same path. Every place that resolves a membership does this:
+the organization step and its rules for custom MCP steps, personal MCP tokens, page sessions and switching
+organization, and a job's stored actor. See
+[suspending members](../features/organizations.md#suspending-members).
+
 ### The organization from an argument
 
 An action declaring `organization_argument` (see
@@ -76,8 +87,8 @@ organization from that input field. The safety rules:
 - **One source.** A header that names another organization is refused; the argument is the
   organization of the call, and its value must equal the context's (the pipeline checks it again after
   validation, so a page, a job or code passing another is refused).
-- **One answer.** An unknown organization, a non-member and another organization's key all get the same
-  `404`, from the same single query, audited as `denied`.
+- **One answer.** An unknown organization, a non-member, a suspended member and another organization's
+  key all get the same `404`, from the same single query, audited as `denied`.
 
 ## Writes: the flush check
 
@@ -123,8 +134,8 @@ explicit ways out are `disk(unscoped=True)` (the whole disk, paths as given) and
 ## Jobs
 
 A queued job keeps who queued it as an `ActorRef`: type, id and organization, never the roles. When the
-job runs, the actor is looked up again, so a user removed from the organization, or deactivated, is
-refused. The job then runs in the organization it was queued in, so its queries, writes and disk
+job runs, the actor is looked up again, so a user removed from or suspended in the organization, or
+deactivated, is refused. The job then runs in the organization it was queued in, so its queries, writes and disk
 are scoped like the request that queued it. A schedule entry with `per_organization` queues one job in
 each organization. See [jobs](jobs.md).
 

@@ -123,6 +123,37 @@ async def test_remove_member_closes_the_members_connections_at_once(shop: ShopFa
             assert await ws.closed(timeout=3) == CloseCode.REMOVED
 
 
+async def test_suspend_member_closes_the_members_connections_at_once(shop: ShopFactory) -> None:
+    from bast.organizations.models import Organization
+
+    async with shop(realtime_recheck_interval=3600) as client:
+        owner = await client.users.create(org="Acme")
+        membership = await _membership(owner)
+        async with context(actor=system("t"), org=None, label="t"):
+            org = await Organization.find(membership.organization_id)
+        member = await client.users.create(org=org, role="member")
+        async with client.as_user(member).websocket() as ws:
+            (await client.as_user(owner).in_org(org).call("suspend_member", {"user_id": member.id})).ok()
+            assert await ws.closed(timeout=3) == CloseCode.REMOVED
+        async with client.as_user(member).websocket(authenticate=False) as ws:
+            from bast.auth.tokens import issue_access_token
+
+            answer = await ws.auth(token=issue_access_token(member.id), organization=org.id)
+            assert (answer["type"], answer["error"]["code"]) == ("error", "forbidden")
+
+
+async def test_a_suspended_members_call_is_refused_before_the_close(shop: ShopFactory) -> None:
+    async with shop(realtime_recheck_interval=3600) as client:
+        owner = await client.users.create(org="Acme")
+        membership = await _membership(owner)
+        async with client.as_user(owner).websocket() as ws:
+            async with context(actor=system("t"), org=None, label="t"):
+                membership.status = "suspended"
+                await membership.save()  # by hand: no event, the connection is still open
+            assert (await ws.call("announce", {"text": "still here?"}))["error"]["code"] == "forbidden"
+            assert await ws.closed(timeout=5) == CloseCode.REMOVED  # the refusal re-checked the caller
+
+
 async def test_a_removed_members_call_is_refused_before_the_close(shop: ShopFactory) -> None:
     async with shop(realtime_recheck_interval=3600) as client:
         owner = await client.users.create(org="Acme")

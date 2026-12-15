@@ -104,8 +104,10 @@ with `expires_at: null` and they keep working. Revoke and re-create them to give
 
 ## What cuts a token off
 
-On the next call after any of: the token is revoked, it expires, the user is deactivated, or the user leaves
-the organization. Leaving means the `Membership` row is deleted: the rule below relies on that. The built-in
+On the next call after any of: the token is revoked, it expires, the user is deactivated, the user leaves
+the organization, or the membership is [suspended](organizations.md#suspending-members) (or your
+[membership check](organizations.md#your-own-membership-check) refuses it). A suspended member's token gets a
+non-member's answer, and works again once they are reinstated: suspension does not delete tokens. Leaving means the `Membership` row is deleted: the rule below relies on that. The built-in
 `POST /api/auth/members/remove` ([Members](organizations.md#members)) does it, and also deletes the person's
 tokens in that organization. An app that "removes" a member by changing their role or by soft-deleting
 the row leaves that person's tokens working. Leaving cuts a token off for good: a token counts only for a

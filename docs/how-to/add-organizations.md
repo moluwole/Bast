@@ -78,7 +78,8 @@ page runs it from start to finish.
 Owners and admins list the members of an organization with `POST /api/auth/members/list` and remove one with
 `POST /api/auth/members/remove` and `{"user_id": 2}`. Removal ends that person's access to the organization on
 their next request, without signing them out. See [Members](../features/organizations.md#members) for who can
-remove whom.
+remove whom. To cut someone off for a while instead, suspend them with `POST /api/auth/members/suspend` and
+bring them back with `POST /api/auth/members/reinstate` ([suspending members](../features/organizations.md#suspending-members)).
 
 ## Verify
 

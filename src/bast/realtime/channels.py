@@ -32,6 +32,13 @@ MEMBER_REMOVED: Final = "member.removed"
 `{"organization_id", "user_id", "role"}`. Code that deletes a membership another way emits it too for an
 immediate close; otherwise the periodic re-check closes the connection within `REALTIME_RECHECK_INTERVAL`."""
 
+MEMBER_SUSPENDED: Final = "member.suspended"
+"""Emitted (by `bast.organizations`' `suspend_member`) when a member is suspended: `{"organization_id",
+"user_id", "role"}`. Handled as `MEMBER_REMOVED` is: the member's connections in that organization are re-checked
+at once, and close (4442). Code that suspends a member another way, or an app whose membership check
+(`Bast(membership_check=...)`) starts refusing someone, emits it too for an immediate close; otherwise the
+periodic re-check closes the connection within `REALTIME_RECHECK_INTERVAL`."""
+
 PUBLISH_EVENT: Final = "bast.realtime.publish"
 """The internal event a publication travels as until its transaction commits."""
 
@@ -171,7 +178,8 @@ async def _credentials_changed(payload: dict[str, Any]) -> None:
 
 
 async def _member_removed(payload: dict[str, Any]) -> None:
-    """After the commit: every process re-checks the removed member's connections in that organization now."""
+    """After the commit: every process re-checks the removed (or suspended) member's connections in that
+    organization now."""
     user_id, organization = payload.get("user_id"), payload.get("organization_id")
     if user_id is not None and isinstance(organization, int):
         await _publish_recheck("user", str(user_id), organization)
@@ -192,3 +200,4 @@ register_builtin(PUBLISH_EVENT, _published)
 # what the same commit changed (and `Realtime` holds that data for a connection until its re-check ends).
 register_builtin(CREDENTIALS_CHANGED, _credentials_changed, first=True)
 register_builtin(MEMBER_REMOVED, _member_removed, first=True)
+register_builtin(MEMBER_SUSPENDED, _member_removed, first=True)

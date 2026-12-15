@@ -9,10 +9,14 @@ find what changed.
 |---|---|
 | Version these docs describe | `2.0.0a1` |
 | Stage | Alpha: the first pre-release of Bast 2. The public API may still change; see [API stability](stability.md). |
+| Released | 2026-12-15: [`2.0.0a1` on PyPI](https://pypi.org/project/Bast/2.0.0a1/) and the [GitHub pre-release](https://github.com/moluwole/Bast/releases/tag/v2.0.0a1) |
 | On PyPI | As `Bast`, a pre-release. `pip install Bast` without `--pre` still installs 1.x (see below). |
 | How to install | `pip install "Bast[sqlite,auth]==2.0.0a1"`. See [Installation](../get-started/installation.md). |
 | Python | 3.12 or newer. CI tests 3.12 and 3.13. |
 | Databases tested on every change | PostgreSQL 16, MySQL 8.4, MariaDB 11.4, SQL Server 2022 and SQLite |
+
+**What's next.** 2.0.0, the first final version of Bast 2, is released once the pilot app, Mayventory,
+runs on it. Any pre-release before then is listed here and in the changelog.
 
 Until 2.0.0 is released, an alpha, beta or release candidate may change the public API between one
 version and the next; each change is in the [upgrade guide](upgrading.md). Pin an exact version

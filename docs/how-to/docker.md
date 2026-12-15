@@ -397,14 +397,14 @@ Bast does not publish a Docker image, and `panther docker` does not assume one. 
 `Dockerfile` builds on the official `python` image, pinned by digest, and installs your app and its
 locked dependencies, Bast included.
 
-**Why.** Bast 2 is a pre-release (`2.0.0a1`), and the `pyproject.toml` that `panther new` writes takes it
-from GitHub rather than PyPI. An image of Bast alone would not run an app anyway, because what an app needs is its own
+**Why.** Bast 2 is a pre-release: `2.0.0a1` is on PyPI, but the `pyproject.toml` that `panther new`
+writes still takes Bast from GitHub rather than PyPI. An image of Bast alone would not run an app anyway, because what an app needs is its own
 code and its locked dependencies. So today Bast comes from its GitHub repository, as the
 `[tool.uv.sources]` entry in your `pyproject.toml` says, and `uv.lock` pins the exact commit. Nothing is
 published, signed or pushed to a registry for Bast, and no registry account exists for it.
 
-**The later path.** If an official image is published, once there is a release to put in it, the
-decisions still to make are:
+**The later path.** There is now a release to put in an image (`2.0.0a1`), but no official image yet.
+If one is published, the decisions still to make are:
 
 - **A registry:** which one, and who may push to it. This has not been chosen.
 - **Signing:** keyless signing with cosign, so the image is tied to the CI run that built it and there is

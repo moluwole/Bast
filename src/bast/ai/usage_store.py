@@ -693,7 +693,7 @@ class DatabaseUsage:
     async def _limit_for(self, organization_id: int | None) -> Decimal | None:
         from bast.ai.models import AiLimit
 
-        limit = await AiLimit.where(organization_id=organization_id).first()
+        limit = await AiLimit.where(organization_id=total_key(organization_id)).first()
         if limit is None or limit.limit_micros is None:
             return self._default
         return from_micros(limit.limit_micros)

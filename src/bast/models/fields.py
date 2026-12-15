@@ -1,6 +1,7 @@
 """Field options, field metadata, and the mapping from Python types to columns."""
 
 import copy
+import re
 import types
 import uuid
 from dataclasses import dataclass
@@ -193,14 +194,19 @@ class PortableUUID(TypeDecorator[uuid.UUID]):
         return value if isinstance(value, uuid.UUID) else uuid.UUID(str(value))
 
 
+_UUID_TEXT: Final = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", re.ASCII)
+"""A UUID's one text form, up to letter case: ASCII hexadecimal digits in groups of 8-4-4-4-12."""
+
+
 def as_uuid(value: Any) -> uuid.UUID:
-    """`value` as a UUID: a `uuid.UUID`, or its text form (hyphenated, any letter case); ValueError or
-    TypeError otherwise (an int or bytes too: a UUID is never taken from a number)."""
+    """`value` as a UUID: a `uuid.UUID`, or its text form (hyphenated 8-4-4-4-12, any letter case), so one
+    record has one text form up to case; ValueError or TypeError otherwise (an int or bytes too: a UUID is
+    never taken from a number)."""
     if isinstance(value, uuid.UUID):
         return value
     if not isinstance(value, str):
         raise TypeError("not a UUID")
-    if len(value) != UUID_TEXT_LENGTH:
+    if _UUID_TEXT.fullmatch(value) is None:
         raise ValueError("not a UUID")
     return uuid.UUID(value)
 

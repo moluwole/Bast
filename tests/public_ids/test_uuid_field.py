@@ -176,3 +176,21 @@ def test_compare_type_reports_a_uuid_column_that_holds_something_else() -> None:
 
     assert compare_type(None, None, None, String(20), PortableUUID()) is True
     assert compare_type(None, None, None, Integer(), PortableUUID()) is True
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "----0b7e9a1c2d3e4f5a8b9c0d1e2f3a4b5c",  # 36 characters, hyphens moved
+        "urn:0b7e9a1c2d3e4f5a8b9c0d1e2f3a4b5c",
+        "0b7e9a1c-2d3e-4f5a-8b9c-0d1e2f3a4b5\u0663",  # a non-ASCII digit
+        "{0b7e9a1c-2d3e-4f5a-8b9c-0d1e2f3a4b}",
+        "0b7e9a1c2d3e4f5a8b9c0d1e2f3a4b5c",
+    ],
+)
+def test_a_uuid_has_one_text_form_up_to_case(text: str) -> None:
+    from bast.models.fields import as_uuid
+
+    assert str(as_uuid("0B7E9A1C-2D3E-4F5A-8B9C-0D1E2F3A4B5C")) == "0b7e9a1c-2d3e-4f5a-8b9c-0d1e2f3a4b5c"
+    with pytest.raises(ValueError):
+        as_uuid(text)

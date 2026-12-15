@@ -89,9 +89,9 @@ def build_output_model(model: type["Model"]) -> type[BaseModel]:
     """The one output model of `model`, every door's (REST, GraphQL, MCP, WebSocket): what a client may read.
 
     Without a public id: `id`, the visible fields, `organization_id` on a tenant model, the timestamps. With
-    one (`bast.models.ids`): `id` is the public id (the field itself is not repeated), each belongs-to's
-    `<name>_id` is its target's public id, and `organization_id` the organization's (left out when the
-    organization has none): no primary key is ever output."""
+    one (`bast.models.ids`): `id` is the public id (the field itself is not repeated), and `organization_id`
+    the organization's (left out when the organization has none). Either way, a belongs-to's `<name>_id` is
+    its target's public id when the target has one: no model's output shows another's primary key."""
     info = model.__bast__
     public = info.public_id
     references = info.public_references

@@ -1560,7 +1560,7 @@ class _Builder:
             names[graphql_name] = python_name
 
         # With a public id (`bast.models.ids`) the output's `id` and its references' `<name>_id` are public ids: `ID`.
-        public_ids = {"id", *model.__bast__.public_references} if model.__bast__.public_id is not None else set[str]()
+        public_ids = {*model.__bast__.public_references, *(("id",) if model.__bast__.public_id is not None else ())}
         for name, info in model.output_model().model_fields.items():
             tp, nullable = _unwrap_optional(info.annotation)
             graphql_name = camel(name)

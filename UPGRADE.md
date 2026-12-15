@@ -41,20 +41,32 @@ import uuid
 
 import sqlalchemy as sa
 from alembic import op
+from sqlalchemy.dialects import mssql, mysql, postgresql
+
+from bast.models.fields import PortableUUID
+
+# The column type exactly as the generated migration wrote it: `uuid` on PostgreSQL, 36 exact characters elsewhere.
+UID = (
+    sa.String(36)
+    .with_variant(postgresql.UUID(as_uuid=True), "postgresql")
+    .with_variant(mysql.VARCHAR(36, charset="utf8mb4", collation="utf8mb4_bin"), "mysql", "mariadb")
+    .with_variant(mssql.NVARCHAR(36, collation="Latin1_General_100_BIN2"), "mssql")
+)
 
 
 def upgrade() -> None:
-    op.add_column("orders", sa.Column("uid", sa.String(36), nullable=True))
-    orders = sa.table("orders", sa.column("id", sa.BigInteger), sa.column("uid", sa.String(36)))
+    op.add_column("orders", sa.Column("uid", UID, nullable=True))
+    # PortableUUID writes a UUID as each database stores it.
+    orders = sa.table("orders", sa.column("id", sa.BigInteger), sa.column("uid", PortableUUID()))
     connection = op.get_bind()
     for (pk,) in connection.execute(sa.select(orders.c.id)).all():
-        connection.execute(orders.update().where(orders.c.id == pk).values(uid=str(uuid.uuid4())))
-    op.alter_column("orders", "uid", existing_type=sa.String(36), nullable=False)
+        connection.execute(orders.update().where(orders.c.id == pk).values(uid=uuid.uuid4()))
+    op.alter_column("orders", "uid", existing_type=UID, nullable=False)
     op.create_unique_constraint("uq_orders_uid", "orders", ["uid"])
 ```
 
-Keep the column type and the constraint's name as the generated migration wrote them (on PostgreSQL the type is
-`UUID`, and with `organizations` the unique constraint is on `organization_id` and `uid`). Do the same for
+Copy the type and the constraint's name from your generated migration rather than from here (with
+`organizations` the unique constraint is on `organization_id` and `uid`). Do the same for
 `users` and `organizations` when the setting is app-wide. Clients then change too: every id they stored is
 now a public id, so ship the server and the clients' change together, or give clients a way to look the new
 ids up first.

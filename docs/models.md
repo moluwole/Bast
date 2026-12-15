@@ -323,7 +323,12 @@ class Order(Model):
 A `Meta.public_id` wins over the app-wide setting. The field must be a `UUID` or a `str` (a slug, say:
 `slug: str = field(max_length=40, unique=True)`), `unique=True`, not nullable and not hidden. A model with a
 public id may belong only to models that have one too: otherwise its `<relation>_id` would show the target's
-integer, so the app refuses to start and names the relation.
+integer, so the app refuses to start and names the relation. A model *without* a public id may belong to one
+that has one: its own `id` stays the integer, and its `<relation>_id` is the target's public id.
+
+**A public id names its record for good.** The generated `uid` is `read_only`. A slug you declare yourself is
+writable unless you say `read_only=True`, and changing it changes the record's `id`: links and record
+channels clients hold under the old one stop resolving. Make it `read_only=True` unless renaming is meant.
 
 What a client sees, on REST, GraphQL, the MCP tool door and the WebSocket doors alike:
 
@@ -354,11 +359,14 @@ order = await Order.find(42)                          # still the primary key
 install it, or an extra that brings it, such as `jobs`), so a cursor cannot be read for the key it continues
 after, nor forged. Without `APP_KEY` or `cryptography` an app with public ids refuses to start, naming what
 is missing. Rotating `APP_KEY` keeps cursors working
-while the old key is in `APP_KEY_PREVIOUS`.
+while the old key is in `APP_KEY_PREVIOUS`. A cursor is bound to its model, not to its caller: one passed to
+another caller only sets where that caller's own list starts, inside their own organization and scopes.
 
-**What still shows integers.** Bast's own built-in actions that answer a hand-built dictionary (the API key,
-invitation, member and personal MCP token actions) still name their rows by integer, as does the access
-token's subject and what the audit log and the job queue record. Your own actions decide what they return:
+**What still shows integers.** Bast's own built-in actions that answer a hand-built dictionary or take an
+id argument (the API key, role, invitation, member, notification and personal MCP token actions) still name
+their rows, and a notification its `organization_id`, by integer, as does the access token's subject and
+what the audit log and the job queue record. [Search](features/search.md) filters and facets on a
+belongs-to take and count the target's primary key: an action that passes them to a client should map them. Your own actions decide what they return:
 return the model (`-> Order`), not `{"id": order.id}`.
 
 **Adding a public id to a table that has rows** needs a value for each existing row before the column can be

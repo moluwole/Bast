@@ -85,6 +85,25 @@ async def test_a_model_without_a_public_id_keeps_its_primary_key(client: httpx.A
     assert (await client.get(f"/api/notes/{created['id']}")).json()["text"] == "hi"
 
 
+async def test_a_model_without_a_public_id_names_its_public_targets_by_their_public_id(
+    client: httpx.AsyncClient,
+) -> None:
+    await _shelf(client)
+    created = await client.post("/api/notes", json={"text": "hi", "shelf_id": "fiction"})
+    assert created.status_code == 201, created.text
+    note = created.json()
+    assert note["shelf_id"] == "fiction" and isinstance(note["id"], int)
+    assert (await client.get(f"/api/notes/{note['id']}")).json()["shelf_id"] == "fiction"
+    assert [n["shelf_id"] for n in (await client.get("/api/notes?shelf_id=fiction")).json()["items"]] == ["fiction"]
+    moved = await client.patch(f"/api/notes/{note['id']}", json={"shelf_id": None})
+    assert moved.status_code == 200 and moved.json()["shelf_id"] is None
+    assert (await client.post("/api/notes", json={"text": "x", "shelf_id": 1})).status_code == 422
+    query = '{ note(id: %d) { id shelfId shelf { id } } }' % note["id"]
+    await client.patch(f"/api/notes/{note['id']}", json={"shelf_id": "fiction"})
+    answer = (await client.post("/graphql", json={"query": query})).json()
+    assert answer["data"]["note"]["shelfId"] == "fiction" and answer["data"]["note"]["shelf"] == {"id": "fiction"}, answer
+
+
 async def test_graphql_types_each_id_by_its_model(client: httpx.AsyncClient) -> None:
     await _shelf(client)
     query = 'mutation { createBook(title: "Dune", shelfId: "fiction") { id shelfId shelf { id label } } }'

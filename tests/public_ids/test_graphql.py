@@ -109,3 +109,22 @@ async def test_a_guessed_integer_or_another_organizations_uuid_is_not_found(clie
     assert approve["errors"][0]["extensions"]["details"] == [
         {"type": "uuid_parsing", "loc": ["order_id"], "msg": "Input should be a valid Order id (a UUID)"}
     ]
+
+
+def _flipped(cursor: str) -> str:
+    """`cursor` with one character changed: no longer what the server sealed."""
+    return cursor[:-1] + ("A" if cursor[-1] != "A" else "B")
+
+
+async def test_a_tampered_or_foreign_cursor_is_refused(client: httpx.AsyncClient) -> None:
+    member = await make_member("owner@shop.io")
+    for _ in range(2):
+        await make_order(member)
+    page = await gql(client, "{ customers(first: 1) { nextCursor } }", member.headers)
+    orders = await gql(client, "{ orders(first: 1) { nextCursor } }", member.headers)
+    cursor, other_model = page["data"]["customers"]["nextCursor"], orders["data"]["orders"]["nextCursor"]
+    query = "query($after: String) { customers(first: 1, after: $after) { items { id } } }"
+    for after in (_flipped(cursor), other_model, "1", "zz", "x" * 5000):
+        refused = await gql(client, query, member.headers, after=after)
+        assert codes(refused) == ["validation_error"], (after[:20], refused)
+        assert refused["errors"][0]["message"] == "Invalid cursor"

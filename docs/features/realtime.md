@@ -217,7 +217,9 @@ With [public ids](../models.md#public-ids), a record's channel is named by its p
 (`orders.0b7e9a1c-…`, the UUID in lowercase as the API writes it), and the integer names no channel
 (`not_found`, as for a record that does not exist). A push names the record by its public id too:
 `deleted` sends `{"id": "<public id>"}`. The `ready` message's `actor.id` and `organization` are the user's
-and the organization's public ids, and `auth`'s `organization` must be the organization's public id.
+and the organization's public ids, and `auth`'s `organization` must be the organization's public id. With a slug public id, do not declare a
+topic named like one of a model's records (`orders.vip` when an order's slug may be `vip`): name topics
+with a prefix that is no model's plural.
 
 ### Subscribing
 

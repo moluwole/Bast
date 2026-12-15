@@ -4,7 +4,8 @@ tests/public_ids/test_relations.py: built with `database` and `auth` only, so no
 - `Shelf`, named by a slug (`Meta.public_id = "slug"`: a str public id), with every CRUD operation.
 - `Book`, named by a UUID (`uid`), belonging to a shelf, with every CRUD operation: its `shelf_id` input,
   output and list filter are the shelf's slug.
-- `Note`, with no public id, belonging to nothing: its id stays its primary key.
+- `Note`, with no public id: its id stays its primary key. It may belong to a shelf, whose public id its
+  `shelf_id` input, output and filter then take: no shelf's primary key reaches a client through it.
 
 Every policy lets anyone in. It declares its models itself, so it is built with the `fresh_process` fixture.
 """
@@ -39,9 +40,11 @@ class Book(Model):
 
 class Note(Model):
     text: str = field(max_length=80)
+    shelf: Shelf | None
+    shelf_id: int | None
 
     class Meta:
-        expose = ["list", "get", "create"]
+        expose = ["list", "get", "create", "update"]
 
 
 def _anyone(actor: Actor, record: Any | None) -> bool:

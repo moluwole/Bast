@@ -266,13 +266,16 @@ def _check_public_references(model: type["Model"], relations: list[tuple["Relati
 
 def _public_reference(table: Any, column: str, target_table: Any, public_column: str) -> Any:
     """The target's public id for `table.<column>`, read with the row (a correlated scalar subquery on the
-    target's primary key: one index lookup per row, no extra round trip)."""
+    target's primary key: one index lookup per row, no extra round trip). When both rows belong to an
+    organization, only a target in the row's own organization is shown: a reference written past the save
+    check (raw SQL, a system job) shows none rather than another organization's public id."""
     from sqlalchemy import select
 
     target = target_table.alias()
-    return column_property(
-        select(target.c[public_column]).where(target.c.id == table.c[column]).correlate_except(target).scalar_subquery()
-    )
+    found = target.c.id == table.c[column]
+    if column != "organization_id" and "organization_id" in target.c and "organization_id" in table.c:
+        found = found & (target.c.organization_id == table.c.organization_id)
+    return column_property(select(target.c[public_column]).where(found).correlate_except(target).scalar_subquery())
 
 
 def _map(model: type["Model"]) -> None:
@@ -281,19 +284,21 @@ def _map(model: type["Model"]) -> None:
     info = model.__bast__
     table = model.__table__
     properties: dict[str, Any] = {}
-    if info.public_id is not None:
-        references: dict[str, tuple[Any, str]] = {}
-        for relation in info.relations.values():
-            if relation.kind == "belongs_to" and relation.target is not None:
-                assert relation.column is not None and relation.target.__bast__.public_id is not None
-                references[relation.column] = (relation.target.__table__, relation.target.__bast__.public_id)
-        organization = models.get("Organization")
-        if info.tenant and organization is not None and organization.__bast__.public_id is not None:
-            references["organization_id"] = (organization.__table__, organization.__bast__.public_id)
-        for column, (target_table, public_column) in references.items():
-            attribute = reference_attribute(column)
-            properties[attribute] = _public_reference(table, column, target_table, public_column)
-            info.public_references[column] = attribute
+    # Each reference to a model with a public id is output as that public id, whether or not this model has one
+    # (a model without one still never shows another model's primary key).
+    references: dict[str, tuple[Any, str]] = {}
+    for relation in info.relations.values():
+        target = relation.target
+        if relation.kind == "belongs_to" and target is not None and target.__bast__.public_id is not None:
+            assert relation.column is not None
+            references[relation.column] = (target.__table__, target.__bast__.public_id)
+    organization = models.get("Organization")
+    if info.tenant and organization is not None and organization.__bast__.public_id is not None:
+        references["organization_id"] = (organization.__table__, organization.__bast__.public_id)
+    for column, (target_table, public_column) in references.items():
+        attribute = reference_attribute(column)
+        properties[attribute] = _public_reference(table, column, target_table, public_column)
+        info.public_references[column] = attribute
     for relation in info.relations.values():
         target = relation.target
         assert target is not None

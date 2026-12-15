@@ -131,16 +131,6 @@ async def _load_public_references(session: AsyncSession, obj: Model) -> None:
         await session.refresh(obj, attribute_names=stale)
 
 
-async def load_public_references(records: Sequence[Model]) -> None:
-    """Read the unread public ids of `records`' references (records loaded without them, as a has-many's
-    `from_statement` loads), one query per record that needs it."""
-    if not records:
-        return
-    session = current_context().session
-    for record in records:
-        await _load_public_references(session, record)
-
-
 async def delete(obj: Model) -> None:
     """Delete a saved `obj`."""
     ctx = current_context()

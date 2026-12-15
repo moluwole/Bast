@@ -443,6 +443,8 @@ async def resolve_references(model: "type[Model]", values: dict[str, Any]) -> di
     `InvalidInput` naming the field, as an out-of-scope primary key is when saved, and never with the value."""
     from bast.errors import InvalidInput
 
+    if not model.__bast__.public_references:  # no reference to a model with a public id: nothing to resolve
+        return values
     resolved = dict(values)
     for column, target in public_references_of(model).items():
         value = resolved.get(column)
@@ -460,6 +462,8 @@ async def resolve_references(model: "type[Model]", values: dict[str, Any]) -> di
 async def resolve_filters(model: "type[Model]", filters: dict[str, Any]) -> dict[str, Any] | None:
     """`filters` (a generated list's exact filters) with each belongs-to filter given as the target's public
     id turned into its primary key; None when one names no visible record (the list is then empty)."""
+    if not model.__bast__.public_references:
+        return filters
     resolved = dict(filters)
     for column, target in public_references_of(model).items():
         value = resolved.get(column)

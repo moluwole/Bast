@@ -155,3 +155,14 @@ async def test_another_organizations_uuid_is_the_same_not_found(app: Bast) -> No
     unknown = error(await _call(app, member, "tool_peek_order", {"order_id": "00000000-0000-4000-8000-000000000000"}))
     assert foreign == unknown
     assert foreign["code"] == "not_found"
+
+
+async def test_a_tampered_cursor_is_refused(app: Bast) -> None:
+    member = await make_member("owner@shop.io")
+    for name in ("Ada", "Bob"):
+        await _call(app, member, "tool_add_customer", {"name": name})
+    cursor = body(await _call(app, member, "tool_list_customers", {"first": 1}))["next_cursor"]
+    flipped = cursor[:-1] + ("A" if cursor[-1] != "A" else "B")
+    for after in (flipped, "1", "zz"):
+        refused = error(await _call(app, member, "tool_list_customers", {"first": 1, "after": after}))
+        assert refused["code"] == "validation_error", (after, refused)

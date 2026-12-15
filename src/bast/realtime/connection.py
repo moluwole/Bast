@@ -43,7 +43,7 @@ from starlette.websockets import WebSocket
 from bast.actions import Action, ActionSpec
 from bast.doors import API_KEY_HEADER, audit_refused_caller, error_details, resolve_caller, retry_after, run_served
 from bast.errors import AiUnavailable, BastError, Busy, PolicyDenied, RateLimitUnavailable, Unauthenticated
-from bast.hooks import Caller, get_hooks
+from bast.hooks import Caller, OrganizationNotFound, get_hooks
 from bast.realtime import CloseCode
 from bast._client import address_bucket
 from bast.realtime.hub import ActorKey
@@ -348,12 +348,12 @@ class BaseConnection:
     async def _resolve_credential(self, headers: Headers) -> Caller:
         """The caller `headers` stand for (`Realtime.resolve`, which audits a refusal as "realtime.connect");
         a refusal closes the connection: 4401 for a credential refused, 4403 for an organization the caller may
-        not act in, 4400 for another client error, 1011 when the server could not tell."""
+        not act in (`PolicyDenied`, or `OrganizationNotFound` with `ORGANIZATION_REFUSAL=not_found`), 4400 for another client error, 1011 when the server could not tell."""
         try:
             return await self._runtime.resolve(headers)
         except Unauthenticated as exc:
             self._refuse(CloseCode.UNAUTHENTICATED, exc.code, exc.message, error_details(exc))
-        except PolicyDenied as exc:
+        except (PolicyDenied, OrganizationNotFound) as exc:  # `ORGANIZATION_REFUSAL=not_found`: not ours, 404
             self._refuse(CloseCode.FORBIDDEN, exc.code, exc.message, error_details(exc))
         except BastError as exc:
             if exc.status >= 500 or isinstance(exc, Busy):
@@ -478,7 +478,7 @@ class BaseConnection:
             else:
                 self.close_soon(CloseCode.REVOKED, "Credential revoked")
             return True
-        except PolicyDenied:
+        except (PolicyDenied, OrganizationNotFound):
             self.close_soon(CloseCode.REMOVED, "No longer allowed in the organization")
             return True
         except TurnTimedOut:
@@ -690,16 +690,16 @@ class Connection(BaseConnection):
         try:
             async with session:
                 try:
-                    caller = await resolve_caller(spec, self.headers, self._settings)
+                    caller = await resolve_caller(spec, self.headers, self._settings, raw_input=call.input)
                 except BastError as exc:
-                    await audit_refused_caller(spec, self.headers, self._settings, exc, "websocket")
+                    await audit_refused_caller(spec, self.headers, self._settings, exc, "websocket", raw_input=call.input)
                     raise
                 body = await run_served(
                     spec, call.input, caller, via="websocket", headers=self.headers, client=self.client, render=dumps
                 )
         except BastError as exc:
             self._send_error(call.id, exc, spec.name)
-            if isinstance(exc, Unauthenticated | PolicyDenied):
+            if isinstance(exc, Unauthenticated | PolicyDenied | OrganizationNotFound):
                 self._runtime.recheck_soon(self)
             return
         except Exception:

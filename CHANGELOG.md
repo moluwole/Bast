@@ -25,6 +25,17 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   as `ctx.credential_id` (`Context.credential_id`). Bast's own access tokens and API keys stay the default,
   and run beside the app's steps only when the list ends with `BUILTIN_CREDENTIALS`. See
   [your own credentials](https://bast.readthedocs.io/en/latest/features/auth/#your-own-credentials).
+- **The organization from an action argument.** `organization_argument = "organization_id"` on an action
+  (or an abstract base, for every tenant action of an app) takes the organization from that input field
+  instead of the `X-Organization` header, on every door. The caller steps check it as they check the
+  header (membership, role, an API key's own organization), a header that disagrees is refused, and an
+  unknown organization and a non-member get the same `404 not_found` "Organization not found".
+  GraphQL types the argument `Int`, so through GraphQL it holds ids up to 2,147,483,647 only.
+- **`ORGANIZATION_REFUSAL=not_found`** gives header callers that same `404` instead of `403` "You are not
+  a member of this organization". The default, `forbidden`, keeps the header's `403`; only an
+  organization argument always answers not-found.
+- A job that takes its organization from an argument must name the organization it is queued in
+  (`OrganizationNotFound` at `dispatch` otherwise).
 
 ### Security
 

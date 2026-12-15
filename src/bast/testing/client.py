@@ -242,11 +242,11 @@ class TestClient:
         if self._acting.kind in ("client", "system"):
             return await call_internal(spec, values, actor=self._actor(), organization_id=self._org_id())
         try:
-            caller = await internal_caller(self.app, spec, self._acting)
+            caller = await internal_caller(self.app, spec, self._acting, values)
         except BastError as exc:
             # As each door does: a refused caller is audited (for a mutating action) before the answer.
             await audit_refused_caller(
-                spec, Headers(headers=await self._headers()), self.app.settings, exc, "internal"
+                spec, Headers(headers=await self._headers()), self.app.settings, exc, "internal", raw_input=values
             )
             return internal_error(exc)
         return await call_internal(

@@ -123,6 +123,11 @@ reads the organization header:
 - **An API key:** the header must name the key's own organization, else `403`.
 - **No credentials:** `401`, because you cannot act in an organization anonymously.
 - A header that is not an integer, or sent twice, is `422`.
+- **An action with `organization_argument`:** the door reads the input first and the step reads that
+  argument as the header (a header that names another organization is `422`). A non-member, an
+  organization that does not exist and another organization's API key are all `404`
+  "Organization not found" (`OrganizationNotFound`); with `ORGANIZATION_REFUSAL=not_found` the header's
+  refusals are too. See [the organization as an argument](../features/organizations.md#the-organization-as-an-argument).
 
 **A deferred check is never lost.** The fold remembers every user a step left unchecked, with the
 token's session generation, and once every step has run it checks the account of any whose check it

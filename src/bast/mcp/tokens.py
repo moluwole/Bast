@@ -20,7 +20,7 @@ from bast.auth.request import lookup, lookup_rows, single_valued
 from bast.auth.tokens import hash_token
 from bast.doors import API_KEY_HEADER
 from bast.errors import InvalidInput, Unauthenticated
-from bast.hooks import Caller, CallerDenied, CallerStep, CredentialRefused, get_hooks
+from bast.hooks import Caller, CallerStep, CredentialRefused, get_hooks, organization_refused
 from bast.models.base import Model
 from bast.models.fields import field
 from bast.settings import Settings
@@ -117,7 +117,8 @@ class PersonalTokenStep:
     the secret matched carries the token's name, so its audit entry names the token. Then the organization header: if sent, it must name the token's
     organization (`CallerDenied`, "This token belongs to another organization"; not an organization id, or
     sent twice: `InvalidInput`). Then the membership (`CallerDenied`, "You are not a member of this
-    organization"). A personal token with an `X-API-Key` header, or either header sent twice, is
+    organization"). Both refusals are `OrganizationNotFound` with `ORGANIZATION_REFUSAL=not_found` or an
+    organization from an action argument (`bast.hooks.organization_refused`). A personal token with an `X-API-Key` header, or either header sent twice, is
     `InvalidInput`.
 
     Anything else (an access token, an API key, no credentials): `inner` folded over the same arguments, as
@@ -126,6 +127,7 @@ class PersonalTokenStep:
 
     def __init__(self, settings: Settings, inner: Sequence[CallerStep]) -> None:
         self._settings = settings
+        self._hidden = settings.organization_refusal == "not_found"
         self._inner = tuple(inner)
 
     async def resolve(self, spec: ActionSpec, headers: Headers, caller: Caller) -> Caller:
@@ -164,9 +166,9 @@ class PersonalTokenStep:
         org_id: int = row.organization_id
         claimed = claimed_organization(headers, self._settings)
         if claimed is not None and claimed != org_id:
-            raise CallerDenied("This token belongs to another organization", actor, credential=row.name)
+            raise organization_refused("This token belongs to another organization", actor, self._hidden, credential=row.name)
         if row.role is None:
-            raise CallerDenied("You are not a member of this organization", actor, credential=row.name)
+            raise organization_refused("You are not a member of this organization", actor, self._hidden, credential=row.name)
         return Caller(Actor(type="user", id=actor.id, roles=frozenset({row.role})), org_id, credential=row.name)
 
 

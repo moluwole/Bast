@@ -173,6 +173,7 @@ and `SPACES_PATH_STYLE` are not in it). The tables below explain them all.
 | `MCP_TOKEN_DEFAULT_TTL_DAYS` | `90` | Days a personal MCP token lasts when created without `expires_in_days` (`mcp` with `auth`). Must be 1 to 3650; every token expires |
 | `MCP_TOKEN_MAX_PER_USER` | `25` | Live personal MCP tokens one user may hold, per organization with `organizations` (`mcp` with `auth`). Must be 1 to 1000 |
 | `ORGANIZATION_HEADER` | `X-Organization` | The request header that names the organization (`organizations` feature) |
+| `ORGANIZATION_REFUSAL` | `forbidden` | How the header refuses an organization that is not the caller's: `forbidden` (the default) keeps 403 "You are not a member of this organization"; `not_found` answers 404 "Organization not found". An organization argument always answers 404 |
 | `DEFAULT_PAGE_SIZE` | `25` | Items per page when a list call does not say |
 | `MAX_PAGE_SIZE` | `100` | The most items one page may hold |
 

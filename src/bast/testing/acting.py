@@ -12,7 +12,7 @@ an app without `auth`) loads none of them.
 """
 
 import asyncio
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Final, Literal
 from uuid import uuid4
@@ -134,13 +134,16 @@ async def organization_of(app: "Bast", acting: Acting) -> int | None:
     )
 
 
-async def internal_caller(app: "Bast", spec: ActionSpec, acting: Acting) -> Caller:
+async def internal_caller(
+    app: "Bast", spec: ActionSpec, acting: Acting, inputs: Mapping[str, Any] | None = None
+) -> Caller:
     """Who an internal call of `spec` runs as, for a user, an API key or no one: the caller the REST and
     GraphQL doors resolve from `acting`'s headers (`bast.doors.resolve_caller` with the installed caller
     steps, `Hooks.callers`, not the MCP door's `Hooks.tool_callers`; it raises their errors). A system
-    actor (the client's own, `as_system`) has no headers: the client runs it as it is."""
+    actor (the client's own, `as_system`) has no headers: the client runs it as it is. `inputs` are the call's,
+    for an action that takes its organization from an argument."""
     headers = await caller_headers(app, acting)
-    return await resolve_caller(spec, Headers(headers=headers), app.settings)
+    return await resolve_caller(spec, Headers(headers=headers), app.settings, raw_input=inputs)
 
 
 def _saved_id(model: Any) -> int:

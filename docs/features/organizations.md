@@ -17,9 +17,10 @@ app with one owner of all the data.
 features = ["database", "auth", "organizations"]
 ```
 
-Needs: `auth` (and so `database`). There is nothing to install beyond `auth`, and no setting except
-the header's name: `ORGANIZATION_HEADER` (default `X-Organization`). The invitation action
-also needs `mail`.
+Needs: `auth` (and so `database`). There is nothing to install beyond `auth`. The settings are the
+header's name, `ORGANIZATION_HEADER` (default `X-Organization`), and how a caller naming an organization
+that is not theirs is refused, `ORGANIZATION_REFUSAL` (see [One answer for "not yours"](#one-answer-for-not-yours)).
+The invitation action also needs `mail`.
 
 If the project already has rows, switching `organizations` on is a data migration: see
 [Turning organizations on later](#turning-organizations-on-later).
@@ -61,8 +62,9 @@ on each request:
     # {"data": {"customers": {"items": [{"id": 1, "name": "Ada"}]}}}
     ```
 
-The header is the only way to say which organization a request is for. These were run against the
-shop. A second user (Bob, who registered his own organization 2) gets:
+By default the header says which organization a request is for; an action can take it from an
+argument instead ([The organization as an argument](#the-organization-as-an-argument)). These were run
+against the shop. A second user (Bob, who registered his own organization 2) gets:
 
 ```text
 GET /api/customers/1   with  X-Organization: 2   ->  404 not_found   "Customer not found"
@@ -89,6 +91,85 @@ GET /api/customers     with  X-Organization: abc ->  422 validation_error   "X-O
   membership, and returns tokens plus `organization_id`.
 - **Jobs** run in the organization they were queued in; scheduled jobs in the organization of their
   entry ([scheduling](scheduling.md)). **Storage** is scoped per organization ([storage](storage.md#organization-scoping)).
+
+## The organization as an argument
+
+An API whose clients name the organization in each call's arguments (`organizationId: 1` in GraphQL,
+`"organization_id": 1` in a REST body) declares `organization_argument` on its actions. That input field,
+not the header, then says which organization the call acts in:
+
+```python title="app/actions.py"
+from bast import Action, Context
+
+from app.models import Customer
+
+
+class TenantAction(Action, abstract=True):
+    organization_argument = "organization_id"  # every action below takes the organization from it
+
+
+class ListCustomers(TenantAction):
+    """The organization's customers."""
+
+    policy = "authenticated"
+    mutates = False
+
+    async def handle(self, ctx: Context, organization_id: int) -> list[Customer]:
+        return await Customer.where().order_by("name").get()
+```
+
+```sh
+curl -s localhost:8000/api/list-customers -H "Authorization: Bearer $TOKEN" \
+  -H 'content-type: application/json' -d '{"organization_id": 1}'
+```
+
+```graphql
+{ listCustomers(organizationId: 1) { id name } }
+```
+
+- **The pipeline resolves it, as it resolves the header.** The doors read the argument before the caller
+  steps run and hand it to them in place of the header, so membership, the membership's role, an API
+  key's own organization and a personal MCP token's are checked exactly as for the header, on REST,
+  GraphQL, MCP, WebSocket calls and pages. Tenancy, the policy and the audit entry then use that
+  organization. Your code never opens a context from the value.
+- **One answer for "not yours".** An organization that does not exist, one the user is not a member of,
+  and another organization than an API key's or token's all get `404 not_found` "Organization not
+  found", after the same single query: a client cannot learn which organizations exist or who belongs
+  to them. The refusal is audited as `denied` with the claimed organization, as for the header.
+- **The header, if sent too, must agree.** A header naming exactly that id (once, with no padding:
+  `07` is not `7`) is accepted; any other is `422` "X-Organization and organization_id name different
+  organizations". A WebSocket connection that chose an organization when it signed in counts as sending
+  that header.
+- **The value** is an organization id: an integer, or a string of 1-18 digits. Anything else, or no
+  value, is `422` "organization_id must be an organization id", after the credentials are checked (a bad
+  token is still `401`). GraphQL types the argument `Int`, which holds ids up to 2,147,483,647.
+- **In depth.** The pipeline checks that the validated argument equals the organization the call runs
+  in, whoever runs it. A page runs in the signed-in session's organization: the argument cannot switch
+  it, and a page passing another is refused with the same `404`. So is `bast.run_action(...)` given a
+  different `organization_id`. A job must name the organization it is queued in: `dispatch` refuses
+  another with `OrganizationNotFound` and queues nothing (and one that reaches the queue anyway is parked
+  `denied` when it runs). An action that dispatches such a job into the wrong organization is a coding
+  error in that action, but its own caller sees the `404` "Organization not found".
+- **Custom caller steps.** Any `CallerDenied` that one of your own steps (`mcp_caller_steps`) raises for
+  such an action is answered with the same `404`, whatever its reason (an IP block or a suspended account
+  too): your step's own message does not reach the caller of an argument action. For header callers under `ORGANIZATION_REFUSAL=not_found`,
+  raise `bast.hooks.organization_refused(message, actor, hidden=True)` from your step to give the same
+  answer.
+- **Declaring it.** The field must be a required `int` parameter of `handle` (not a record or upload
+  parameter), the action may not be `public`, and the action needs `organizations` (it is not served
+  without it). Each is checked when the class is declared (`ConfigurationError`). The value reaches
+  `handle` too; it always equals `ctx.organization_id`.
+
+### One answer for "not yours"
+
+The header's answer does not change by default: `ORGANIZATION_REFUSAL` is `forbidden`, so a non-member
+still gets `403` "You are not a member of this organization" (an organization that does not exist
+answers the same). Only an organization argument always answers not-found. Set
+`ORGANIZATION_REFUSAL=not_found` to give header callers the argument's answer as well: `404 not_found`
+"Organization not found" for an unknown organization, a non-member and an API key or token of another
+organization alike. On the [realtime door](realtime.md) a connection refused this way still closes
+`4403`, and an open one whose member was removed still closes `4442`; the refusal's body says
+`not_found`.
 
 ## Invitations
 
@@ -287,10 +368,11 @@ the backfill refuses if other organizations already hold rows. The step-by-step 
 
 - **Never take an organization id from client input** to open a `bast.context(org=...)`, or to
   call `disk(unscoped=True).for_organization(id)`. The header on a request is checked against the
-  caller's memberships; an id you read from a body is not.
+  caller's memberships; an id you read from a body is not. To take the organization from an argument,
+  declare `organization_argument`: the pipeline then checks it as it checks the header.
 - **`not_found`, not `forbidden`,** for another organization's record: nothing reveals that the id
-  exists. A `403` appears only for naming an organization the caller is not a member of, which the
-  caller already knows.
+  exists. A `403` appears only for naming, in the header, an organization the caller is not a member
+  of, which the caller already knows; `ORGANIZATION_REFUSAL=not_found` makes that a `404` too.
 - **A system actor holds every role.** Code that opens a context with a system actor in an
   organization bypasses role checks (not the organization scope). Keep those contexts small.
 - **Roles are per organization.** A user can be an owner of one and a clerk of another; the header
@@ -321,6 +403,10 @@ the backfill refuses if other organizations already hold rows. The step-by-step 
 | Message | Status | Cause and fix |
 |---|---|---|
 | `You are not a member of this organization` | 403 | the header names an organization the user is not in |
+| `Organization not found` | 404 | an organization argument (or, with `ORGANIZATION_REFUSAL=not_found`, the header) names an organization that does not exist or is not the caller's |
+| `X-Organization and organization_id name different organizations` | 422 | the header and the organization argument disagree |
+| `organization_id must be an organization id` | 422 | the organization argument is missing or not an integer |
+| `Action ...: organization_argument: ...` | start-up | the declared field is not a required `int` input, or the action is `public` |
 | `This API key belongs to another organization` | 403 | an API key sent with another organization's id |
 | `Authentication is required to act in an organization` | 401 | the header without credentials |
 | `X-Organization must be an organization id` | 422 | the header is not an integer |
@@ -340,6 +426,7 @@ the backfill refuses if other organizations already hold rows. The step-by-step 
 | Setting | Default | Meaning |
 |---|---|---|
 | `ORGANIZATION_HEADER` | `X-Organization` | the request header that names the organization |
+| `ORGANIZATION_REFUSAL` | `forbidden` | how the header refuses an organization that is not the caller's: `forbidden` (the default) keeps `403` "You are not a member of this organization"; `not_found` answers `404` "Organization not found", as an organization argument always does |
 
 ## Related
 

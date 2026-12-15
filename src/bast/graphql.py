@@ -159,6 +159,7 @@ from bast._naming import camel, snake_case
 from bast.actions import ActionSpec
 from bast.body_limit import allow_body
 from bast.doors import (
+    argument_organization,
     audit_refused_caller,
     error_details,
     is_public,
@@ -866,9 +867,10 @@ class _RequestContext(_LoadContext):
     """Per-request state: the caller, resolved at most once per request for each kind of field.
 
     The caller depends on the field's action only through whether it is "public" (a public action
-    resolves without the organization header and runs in no organization, ruling R14), so it is
-    cached by that: a request mixing public and other fields resolves at most twice, and no field
-    reuses a caller resolved for the other kind.
+    resolves without the organization header and runs in no organization, ruling R14) and, for an action
+    taking its organization from an argument (`ActionSpec.organization_argument`), on that argument, so it
+    is cached by those: a request mixing public and other fields resolves at most twice, plus once for each
+    organization its arguments name, and no field reuses a caller resolved for another kind.
 
     Its `slots` are the request's own, `Settings.graphql_max_connections` of them: a request holds at most
     that many connections at once, however many root fields run concurrently (`_resolve_lock` is taken
@@ -880,29 +882,30 @@ class _RequestContext(_LoadContext):
         self.request = request
         self.multipart = _is_multipart(request)
         self._settings = settings
-        self._resolved: dict[bool, Caller | BastError] = {}
+        self._resolved: dict[tuple[bool, str | None, int | None], Caller | BastError] = {}
         self._resolve_lock = asyncio.Lock()
 
-    async def caller(self, spec: ActionSpec) -> _Caller:
+    async def caller(self, spec: ActionSpec, raw: Mapping[str, Any]) -> Caller:
+        """The caller of the root field of `spec` whose input is `raw`, as the pipeline is given it (with the
+        app's credential id, `Caller.credential_id`, which `_Caller`, a grouping key, leaves out)."""
         headers = self.request.headers
-        key = is_public(spec)  # everything of the spec that resolving the caller reads
+        # Everything of the spec and the input that resolving the caller reads: whether the action is public,
+        # and for one taking its organization from an argument, that argument's name (its refusal names it)
+        # and value (None: missing or invalid).
+        argument = spec.organization_argument
+        key = (is_public(spec), argument, None if argument is None else argument_organization(spec, raw))
         async with self._resolve_lock:
             if key not in self._resolved:
                 try:
-                    self._resolved[key] = await resolve_caller(spec, headers, self._settings)
+                    self._resolved[key] = await resolve_caller(spec, headers, self._settings, raw_input=raw)
                 except BastError as exc:
                     self._resolved[key] = exc
             outcome = self._resolved[key]
         if isinstance(outcome, BastError):
             # Each refused root field is its own attempt, so each is audited (mutations only).
-            await audit_refused_caller(spec, headers, self._settings, outcome, "graphql")
+            await audit_refused_caller(spec, headers, self._settings, outcome, "graphql", raw_input=raw)
             raise outcome
-        return _Caller(outcome.actor, outcome.organization_id)
-
-    def credential_id(self, spec: ActionSpec) -> str | None:
-        """The app's credential id (`Caller.credential_id`) of the caller `caller(spec)` resolved."""
-        outcome = self._resolved.get(is_public(spec))
-        return outcome.credential_id if isinstance(outcome, Caller) else None
+        return Caller(outcome.actor, outcome.organization_id, credential_id=outcome.credential_id)
 
 
 _OVER_HTTP: Final = "Subscriptions are served over WebSocket at /graphql."
@@ -1726,12 +1729,13 @@ class _Builder:
             request = cast(_RequestContext, info.context)
             try:
                 async with request.slots:  # the caller lookup, a refusal's audit entry and the action
-                    caller = await request.caller(spec)
+                    served = await request.caller(spec, raw)
+                    caller = _Caller(served.actor, served.organization_id)
                     if request.multipart:
                         raw = _upload_input(spec, raw)
                     http = request.request
                     result = await run_served(
-                        spec, raw, Caller(caller.actor, caller.organization_id, credential_id=request.credential_id(spec)),
+                        spec, raw, served,
                         via="graphql", headers=http.headers,
                         client=http.client.host if http.client else None,
                     )

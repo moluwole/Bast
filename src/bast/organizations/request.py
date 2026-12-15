@@ -23,7 +23,7 @@ from bast.auth.request import (
     stored_record_id,
 )
 from bast.errors import InvalidInput, Unauthenticated
-from bast.hooks import ActorResolver, Caller, CallerDenied, user_confirmed
+from bast.hooks import ActorResolver, Caller, CallerDenied, organization_refused, user_confirmed
 from bast.organizations.models import Membership
 from bast.settings import Settings
 
@@ -45,10 +45,16 @@ class OrganizationStep:
     A header that is not an organization id, or is sent twice (in any letter case), is
     `InvalidInput`, unless the user's account is gone or inactive (`Unauthenticated` wins, as it
     did when the `auth` step checked the account itself).
+
+    The `CallerDenied` refusals are `OrganizationNotFound` instead with `ORGANIZATION_REFUSAL=not_found`, and
+    when the organization came from an action argument (`bast.hooks.organization_refused`). An organization
+    that does not exist is refused exactly as one the user is not a member of: the same query finds no
+    membership.
     """
 
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
+        self._hidden = settings.organization_refusal == "not_found"
 
     async def resolve(self, spec: ActionSpec, headers: RequestHeaders, caller: Caller) -> Caller:
         """Which organization the caller acts in, from the organization header (see the class docstring)."""
@@ -73,12 +79,12 @@ class OrganizationStep:
                     membership = await Membership.where(user_id=int(actor.id), organization_id=org_id).first()
                 role = None if membership is None else membership.role
             if role is None:
-                raise CallerDenied("You are not a member of this organization", actor)
+                raise organization_refused("You are not a member of this organization", actor, self._hidden)
             member = Actor(type="user", id=actor.id, roles=frozenset({role}))
             return Caller(member, org_id, credential_id=caller.credential_id)
         if actor.type == "api_key":
             if org_id != caller.organization_id:
-                raise CallerDenied("This API key belongs to another organization", actor)
+                raise organization_refused("This API key belongs to another organization", actor, self._hidden)
             return caller
         raise Unauthenticated("Authentication is required to act in an organization")
 
@@ -113,11 +119,13 @@ class OrganizationRulesStep:
     Anyone else: in no organization, exactly `OrganizationStep`; in one the steps named, an API key keeps it
     (the steps vouch for the key) unless the header names another (`CallerDenied`), and any other actor is
     `Unauthenticated`. A pending user is checked with its token's session generation. The caller's
-    `credential` is kept; the caller returned is never pending.
+    `credential` is kept; the caller returned is never pending. Its `CallerDenied` refusals become
+    `OrganizationNotFound` as `OrganizationStep`'s do.
     """
 
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
+        self._hidden = settings.organization_refusal == "not_found"
 
     async def resolve(self, spec: ActionSpec, headers: RequestHeaders, caller: Caller) -> Caller:
         """`caller`, checked against the organization rules (see the class docstring)."""
@@ -130,7 +138,7 @@ class OrganizationRulesStep:
         claimed = claimed_organization(headers, self._settings)
         if actor.type == "api_key":
             if claimed is not None and claimed != caller.organization_id:
-                raise CallerDenied("This API key belongs to another organization", actor)
+                raise organization_refused("This API key belongs to another organization", actor, self._hidden)
             return caller
         raise Unauthenticated("Authentication is required to act in an organization")
 
@@ -152,9 +160,9 @@ class OrganizationRulesStep:
             return Caller(actor, None, credential=caller.credential, credential_id=caller.credential_id)
         role = None if user_id is None else await _account_and_membership(user_id, org_id, generation)
         if claimed is not None and claimed != org_id:
-            raise CallerDenied("This caller belongs to another organization", actor)
+            raise organization_refused("This caller belongs to another organization", actor, self._hidden)
         if role is None:
-            raise CallerDenied("You are not a member of this organization", actor)
+            raise organization_refused("You are not a member of this organization", actor, self._hidden)
         member = Actor(type="user", id=actor.id, roles=frozenset({role}))
         return Caller(member, org_id, credential=caller.credential, credential_id=caller.credential_id)
 

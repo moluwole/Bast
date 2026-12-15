@@ -47,7 +47,7 @@ from bast._redaction import (
 from bast.actions import Action, ActionSpec, runs_with, spec_for
 from bast.actors import ActorRef, check_organizations_enabled, ref_of
 from bast.errors import ConfigurationError, InvalidInput, MissingContextError
-from bast.hooks import get_hooks
+from bast.hooks import OrganizationNotFound, get_hooks
 from bast.jobs.envelope import Envelope, sign
 from bast.jobs.runtime import QUEUE_EVENT, runtime
 from bast.jobs.sealed import KEY_LABEL, seal
@@ -110,7 +110,8 @@ class Job(Action, abstract=True):
         `bast.context()`), a read-only one (an action declared `mutates = False`) cannot queue a job
         that mutates: ConfigurationError, refused like a write, and nothing is queued. The job's
         policy is checked now for the context's actor (with its record parameters loaded in the
-        context): PolicyDenied here, and nothing is queued. It
+        context): PolicyDenied here, and nothing is queued. A job taking its organization from an argument
+        (`organization_argument`) must name the organization it will run in: `OrganizationNotFound` otherwise. It
         will run as that actor, in that organization, and is queued only once the context commits:
         if it rolls back, the job never existed. Outside any context it is queued at once, to run
         as `actor` (a system actor, "dispatch", by default) in no organization; its policy is
@@ -137,6 +138,10 @@ class Job(Action, abstract=True):
         else:
             ref = ref_of(actor if actor is not None else system("dispatch"), None)
 
+        if spec.organization_argument is not None and getattr(validated, spec.organization_argument) != ref.organization_id:
+            # It would run in `ref`'s organization, which the pipeline refuses: refused now, and nothing is queued.
+            refused = ctx.actor if ctx is not None else actor if actor is not None else system("dispatch")
+            raise OrganizationNotFound(refused)
         _check_upload_organizations(spec, validated, ref)
         envelope = _envelope(cls, spec, full, public, ref, delay)  # refuses secret inputs without APP_KEY
         if ctx is not None:

@@ -270,18 +270,25 @@ def _rpc_result(response: "httpx.Response", what: str) -> dict[str, Any]:
 
 
 async def call_internal(
-    spec: ActionSpec, inputs: Mapping[str, Any], *, actor: Actor, organization_id: int | None
+    spec: ActionSpec,
+    inputs: Mapping[str, Any],
+    *,
+    actor: Actor,
+    organization_id: int | None,
+    credential_id: str | None = None,
 ) -> Result:
     """Run `spec` through `run_action(..., via="internal")`; the result rendered by `to_jsonable` (inside
     the action, as REST renders it), so `data` is what REST sends. A `BastError` becomes an error
     `Result` with REST's status and details; anything else propagates. Its message is always the
     error's own, even for a 5xx error, whose real message REST hides behind a generic one. A
-    `TestFile` input is a `ValueError`: internal calls take upload references."""
+    `TestFile` input is a `ValueError`: internal calls take upload references. `credential_id`: the app's
+    credential id the caller came with (`Caller.credential_id`), the action's `ctx.credential_id`."""
     if files_in(inputs):
         raise ValueError(INTERNAL_NO_FILES)
     try:
         data = await run_action(
-            spec, dict(inputs), actor=actor, organization_id=organization_id, via="internal", render=to_jsonable
+            spec, dict(inputs), actor=actor, organization_id=organization_id, via="internal", render=to_jsonable,
+            credential_id=credential_id,
         )
     except BastError as exc:
         return internal_error(exc)

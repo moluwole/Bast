@@ -340,6 +340,140 @@ Registering an address that exists is refused (`An account with this email alrea
 tells a caller the account exists. With the [`rate_limits`](rate-limiting.md) feature on, registration is limited per address; without it, put a limiter
 in front of the app ([reverse proxy](../deployment/reverse-proxy.md)).
 
+### Your own credentials
+
+An app that signs callers in with tokens of its own gives Bast its own **credential steps**:
+`Bast(credential_steps=[...])`. Opaque session tokens kept in the app's own table are the usual case, with an
+expiry chosen at each sign-in and a sign-out that ends exactly one session. A step decides which user a
+request's credential stands for. Bast does the rest, as it does for its own access tokens:
+
+- It checks that the account exists, is active, and has not been signed out everywhere since the credential
+  was issued.
+- With `organizations`, it checks that the user is a member of the organization the request names, and
+  gives them that membership's role. Without it, it gives them their app-wide roles.
+- Then the action runs through the same pipeline: policies, tenancy, audit and events.
+
+```python title="app.py"
+import hashlib
+from collections.abc import Mapping
+from datetime import UTC, datetime
+
+from bast import Action, Bast, Context
+from bast.auth import Credential
+from bast.errors import Unauthenticated
+from bast.events import CREDENTIALS_CHANGED
+
+# Your own table, a global model: token_hash, uid, user_id, generation, expires_at.
+# At sign-in, store generation=user.session_generation or 0.
+from myapp.models import Session
+
+
+class SessionExpired(Unauthenticated):
+    code = "SESSION_EXPIRED"  # its own code, on every door
+    default_message = "Your session has expired"
+
+
+class Sessions:  # a bast.auth.CredentialStep
+    async def authenticate(self, headers: Mapping[str, str]) -> Credential | None:
+        scheme, _, token = headers.get("authorization", "").partition(" ")
+        if scheme.lower() != "bearer" or not token.startswith("sess_"):
+            return None  # not one of ours: the next step is asked
+        digest = hashlib.sha256(token.encode()).hexdigest()
+        session = await Session.where(token_hash=digest).first()
+        if session is None:
+            raise Unauthenticated("Invalid session")
+        if session.expires_at <= datetime.now(UTC):
+            raise SessionExpired()
+        return Credential(user_id=session.user_id, generation=session.generation, id=session.uid)
+
+
+class EndSession(Action):
+    """Sign out of this session only."""
+
+    policy = "authenticated"
+
+    async def handle(self, ctx: Context) -> dict[str, bool]:
+        session = await Session.where(uid=ctx.credential_id).first()
+        if session is not None:
+            await session.delete()
+            # Re-check the user's open sockets now, not at REALTIME_RECHECK_INTERVAL.
+            ctx.emit(CREDENTIALS_CHANGED, {"actor_type": "user", "actor_id": str(session.user_id)})
+        return {"ok": True}
+
+
+app = Bast(modules=["myapp"], credential_steps=[Sessions()])
+```
+
+What a step answers:
+
+- **A `Credential` or None.** `Credential(user_id=..., generation=..., id=...)` names a `User` row, the
+  user's `session_generation` when the credential was issued, and optionally the credential itself. None
+  means "not mine", and the next step is asked.
+- **A refusal.** A step raises `Unauthenticated` for a credential it recognises and refuses, or a subclass
+  with a code of the app's (`SESSION_EXPIRED` above). Every door answers that with the code and a 401. An
+  exception that is not a Bast error is a 500 `internal_error`, and its message is never shown.
+
+What Bast guarantees:
+
+- **The generation is checked.** [Signing out everywhere](#signing-out-everywhere), changing the password and
+  resetting it move the user's generation on. That ends the app's sessions as it ends Bast's own, so store the
+  generation with each session at sign-in.
+- **A step never gives roles or an organization.** They come from Bast's own tables, checked on every
+  request. So a step cannot let a caller past a policy or into an organization they are not a member of.
+- **`ctx.credential_id`** is the `Credential.id` the call came with, so a sign-out can end exactly that
+  session. It is None for Bast's own tokens, API keys, jobs and `bast.context()` blocks. It is not recorded in
+  the audit log and not shown in reprs. Give an id that names the credential, never its secret.
+- **Ambiguous credentials are refused before any step runs.** An `Authorization` or `X-API-Key` header sent
+  twice, or both headers together, is a `422 validation_error`, as with Bast's own tokens. Those two headers
+  only: a step that reads another header gets its first value, so refuse a repeated one yourself
+  (`headers.getlist(name)` has them all).
+- **Steps run in order, in the doors' one read-only caller lookup.** A step may query the database (keep the
+  token table a global model, `Meta.global_model = True`) but never write to it, so expiry does not slide on
+  use. Bast's own check of the account and membership follows in the same transaction: two statements in all.
+
+Where the steps run:
+
+- **REST, GraphQL and the MCP tool door.** On the [MCP](mcp.md) door they run after its
+  [personal MCP tokens](mcp-tokens.md). `Bast(mcp_caller_steps=...)` replaces them on that door, as it
+  replaces Bast's own.
+- **The [realtime](realtime.md) WebSocket and GraphQL subscriptions.** The steps run at `auth`, on each call
+  and at each re-check. A credential arrives there only as the `auth` message's `token` (given to the steps
+  as `Authorization: Bearer <token>`). The handshake's cookies are never given to the steps: a browser sends
+  them with a socket that a page on any allowed origin opens, CORS-allowed ones included, since WebSockets
+  are not bound by CORS. So a credential kept in a cookie cannot open a connection. A session that ends or expires is refused on the next call. Its connection is
+  closed with `4441`, not the app's own code, at the next re-check: within `REALTIME_RECHECK_INTERVAL`, or at
+  once when the app emits `bast.events.CREDENTIALS_CHANGED` for the user, as `EndSession` above does. Until
+  then its subscriptions keep delivering.
+- **Public actions.** They still resolve the credential and refuse a bad or expired one; they run in no
+  organization.
+- **The test client.** `client.call(..., via=...)` runs the same steps on every door, `internal` included,
+  so a test signs in with the app's own token as a real caller would.
+- **Not the [page door](sign-in.md),** which keeps its own cookie sign-in.
+
+Bast's own tokens:
+
+- **Bast's access tokens and API keys are off** unless the list ends with `BUILTIN_CREDENTIALS`.
+  `credential_steps=[Sessions(), BUILTIN_CREDENTIALS]` asks your step first, then Bast's. It must be last,
+  because it answers any `Authorization` or `X-API-Key` header and refuses a bearer token that is not its
+  own; anywhere else is refused when the app is built.
+- **With it left out,** a request whose `Authorization` or `X-API-Key` header no step recognised is
+  `401 unauthenticated` (`Invalid credentials`), never anonymous. Bast's own auth actions (`login`,
+  `refresh`, ...) are still served, but their access tokens are refused at every door.
+- **`bast.auth.resolve_request(headers, settings)`** runs Bast's own step only, so it is a
+  `ConfigurationError` in an app that left that step out.
+
+Also:
+
+- **Jobs** queued by such a user run as that user, looked up again when the job starts, as for any user.
+- **Tests:** `client.as_user(user)` sends a Bast access token, which your steps refuse unless the list ends
+  with `BUILTIN_CREDENTIALS`. Send your own: `client.with_headers({"Authorization": f"Bearer {token}"})`.
+- **A step that reads a cookie** is still behind the [cross-site guard](../how-to/csrf.md) for a request
+  with no credential header. A request with a credential header passes the guard. That is safe only while
+  nothing sends `Access-Control-Allow-Credentials` to other origins (Bast never does). So have such a step
+  return None for a request that carries `Authorization` or `X-API-Key`.
+- **The audit log** records a refused credential only when it came in an `Authorization` or `X-API-Key`
+  header. Record a step's own refusals of other headers yourself if you need them.
+
 ## Security considerations
 
 - **Keep `APP_KEY` secret and at least 32 bytes.** It signs access tokens and queued jobs, signs
@@ -379,7 +513,8 @@ in front of the app ([reverse proxy](../deployment/reverse-proxy.md)).
   [Refuse cross-site requests (CSRF)](../how-to/csrf.md). Bast does not do OAuth or single sign-on.
 - **Registering reveals whether an address exists** (the duplicate-address refusal above).
 - **Access tokens cannot be revoked one by one**; they die when they expire or when the user's
-  session generation moves on.
+  session generation moves on. For sessions that can be, sign callers in with
+  [your own credentials](#your-own-credentials).
 
 ## Limitations
 
@@ -404,6 +539,9 @@ in front of the app ([reverse proxy](../deployment/reverse-proxy.md)).
 | `'auth' needs: pip install 'Bast[auth]'` | start-up | install the extra |
 | `401 unauthenticated`: `Invalid email or password` | login | wrong address or password (or an inactive account) |
 | `401 unauthenticated`: `Invalid or expired refresh token` | refresh | the token was used, logged out, expired, or from before a sign-out; sign in again |
+| `credential_steps needs the 'auth' feature: ...`, `... needs at least one step ...`, `... needs an async def authenticate(self, headers) method`, `credential_steps takes an instance of each step ...`, `BUILTIN_CREDENTIALS may appear only once ...`, `BUILTIN_CREDENTIALS must be last ...` | start-up | fix `Bast(credential_steps=...)` ([your own credentials](#your-own-credentials)) |
+| `401 unauthenticated`: `Invalid credentials` | any door | with `credential_steps`, no step recognised the `Authorization` or `X-API-Key` header (Bast's own tokens are off unless `BUILTIN_CREDENTIALS` is listed) |
+| `resolve_request runs Bast's own credential step, which this app's credential_steps leave out: ...` | `resolve_request` | the app turned Bast's own step off: resolve callers through the doors, or end `credential_steps` with `BUILTIN_CREDENTIALS` |
 | `422 validation_error` with `String should have at least 12 characters` under `password` | register, reset | the password is too short |
 | `An account with this email already exists` | register | the address is registered |
 | `Only an owner can grant the owner role` | assign role, invite, API key | an admin tried to grant `owner` |

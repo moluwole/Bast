@@ -164,7 +164,8 @@ log shows only the name. See [Audit](audit.md).
 
 The personal-token check is the MCP door's caller step, and an app can replace it:
 `Bast(..., mcp_caller_steps=[...])` gives the door your own steps, and personal tokens are then not accepted
-(Bast's own check is gone with them). With `organizations` on, Bast always runs an organization guard after
+(Bast's own check is gone with them, and so are the app's [own credential steps](auth.md#your-own-credentials),
+`credential_steps`, on this door). With `organizations` on, Bast always runs an organization guard after
 your steps, so a custom step cannot put a user in an organization they do not belong to:
 
 - A user acting in an organization must be an active member of it, and gets that membership's role. A

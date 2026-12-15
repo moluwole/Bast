@@ -92,6 +92,9 @@ class Caller:
     credential: str | None = None
     """The name of the credential the caller presented, when it has one worth recording: a personal MCP
     token's name (`bast.mcp.tokens.PersonalTokenStep`). None for every other caller."""
+    credential_id: str | None = field(default=None, repr=False)
+    """The id of the app's own credential the caller presented (`bast.auth.Credential.id`, from an app's
+    `credential_steps`), which the action reads as `Context.credential_id`. Never audited. None otherwise."""
 
     def __post_init__(self) -> None:
         if self.pending_user_id is not None:

@@ -384,8 +384,15 @@ class BaseConnection:
         says."""
 
     def _headers_for(self, auth: Auth) -> Headers:
-        """The handshake's headers without any credential or organization header, plus the `auth` message's."""
-        stripped = {b"authorization", API_KEY_HEADER.encode(), self._settings.organization_header.lower().encode("latin-1")}
+        """The handshake's headers without any credential, cookie or organization header, plus the `auth`
+        message's. Cookies go too: a browser sends them to a socket any page opens (WebSockets are not bound by
+        CORS), so a caller step that reads one must never see them here."""
+        stripped = {
+            b"authorization",
+            b"cookie",
+            API_KEY_HEADER.encode(),
+            self._settings.organization_header.lower().encode("latin-1"),
+        }
         raw = [(name, value) for name, value in self._ws.headers.raw if name.lower() not in stripped]
         if auth.token is not None:
             raw.append((b"authorization", f"Bearer {auth.token}".encode("latin-1", "replace")))

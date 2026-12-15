@@ -885,8 +885,9 @@ class _RequestContext(_LoadContext):
         self._resolved: dict[tuple[bool, str | None, int | None], Caller | BastError] = {}
         self._resolve_lock = asyncio.Lock()
 
-    async def caller(self, spec: ActionSpec, raw: Mapping[str, Any]) -> _Caller:
-        """The caller of the root field of `spec` whose input is `raw`."""
+    async def caller(self, spec: ActionSpec, raw: Mapping[str, Any]) -> Caller:
+        """The caller of the root field of `spec` whose input is `raw`, as the pipeline is given it (with the
+        app's credential id, `Caller.credential_id`, which `_Caller`, a grouping key, leaves out)."""
         headers = self.request.headers
         # Everything of the spec and the input that resolving the caller reads: whether the action is public,
         # and for one taking its organization from an argument, that argument's name (its refusal names it)
@@ -904,7 +905,7 @@ class _RequestContext(_LoadContext):
             # Each refused root field is its own attempt, so each is audited (mutations only).
             await audit_refused_caller(spec, headers, self._settings, outcome, "graphql", raw_input=raw)
             raise outcome
-        return _Caller(outcome.actor, outcome.organization_id)
+        return Caller(outcome.actor, outcome.organization_id, credential_id=outcome.credential_id)
 
 
 _OVER_HTTP: Final = "Subscriptions are served over WebSocket at /graphql."
@@ -1728,12 +1729,14 @@ class _Builder:
             request = cast(_RequestContext, info.context)
             try:
                 async with request.slots:  # the caller lookup, a refusal's audit entry and the action
-                    caller = await request.caller(spec, raw)
+                    served = await request.caller(spec, raw)
+                    caller = _Caller(served.actor, served.organization_id)
                     if request.multipart:
                         raw = _upload_input(spec, raw)
                     http = request.request
                     result = await run_served(
-                        spec, raw, Caller(caller.actor, caller.organization_id), via="graphql", headers=http.headers,
+                        spec, raw, served,
+                        via="graphql", headers=http.headers,
                         client=http.client.host if http.client else None,
                     )
                 return output.present(result, caller)

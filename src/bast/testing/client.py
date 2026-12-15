@@ -249,7 +249,9 @@ class TestClient:
                 spec, Headers(headers=await self._headers()), self.app.settings, exc, "internal", raw_input=values
             )
             return internal_error(exc)
-        return await call_internal(spec, values, actor=caller.actor, organization_id=caller.organization_id)
+        return await call_internal(
+            spec, values, actor=caller.actor, organization_id=caller.organization_id, credential_id=caller.credential_id
+        )
 
     async def graphql(self, document: str, variables: Mapping[str, Any] | None = None) -> dict[str, Any]:
         """POST `document` with `variables` (sent as given: camelCase, JSON values) to the GraphQL door

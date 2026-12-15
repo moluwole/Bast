@@ -2,7 +2,7 @@
 
 import hmac
 import re
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence, Set
 from contextlib import AbstractAsyncContextManager
 from typing import Any, Final, cast
 
@@ -103,7 +103,18 @@ async def resolve_request(headers: Headers, settings: Settings) -> tuple[Actor, 
 
     `headers` is a mapping or an iterable of `(name, value)` pairs. A mapping's `.items()` is
     iterated, so a multi-valued mapping (Starlette's `Headers`) shows every duplicate.
+
+    It runs Bast's own step only, never an app's `credential_steps`: in an app that turned Bast's own
+    step off (no `BUILTIN_CREDENTIALS` in its list) it is ConfigurationError, so it cannot accept tokens the
+    app refuses at every door.
     """
+    from bast.auth.credentials import AppCredentialSteps
+
+    if any(isinstance(step, AppCredentialSteps) and not step.includes_builtin for step in get_hooks().callers):
+        raise ConfigurationError(
+            "resolve_request runs Bast's own credential step, which this app's credential_steps leave out: "
+            "resolve callers through the doors, or add BUILTIN_CREDENTIALS"
+        )
     pairs = _pairs(headers)
     organization_header = settings.organization_header.lower()
     organizations = "organizations" in get_hooks().features
@@ -126,7 +137,7 @@ def _pairs(headers: Headers) -> list[tuple[str, str]]:
     return list(headers)
 
 
-def single_valued(headers: Headers, guarded: set[str]) -> dict[str, str]:
+def single_valued(headers: Headers, guarded: Set[str]) -> dict[str, str]:
     """`headers` by lower-cased name; InvalidInput if a `guarded` (lower-case) name appears twice."""
     lowered: dict[str, str] = {}
     for name, value in _pairs(headers):
@@ -190,7 +201,7 @@ async def confirm_user(caller: Caller) -> Caller:
     async with lookup("auth.resolve"):
         await _check_account(user_id, caller.pending_generation)
     user_confirmed(user_id, caller.pending_generation)
-    return Caller(caller.actor, caller.organization_id)
+    return Caller(caller.actor, caller.organization_id, credential_id=caller.credential_id)
 
 
 async def _check_account(user_id: int, generation: int | None) -> None:

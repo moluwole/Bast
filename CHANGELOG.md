@@ -14,6 +14,17 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Added
 
+- **Your own credentials** (`Bast(credential_steps=[...])`, 17tnw2btzf0). An app with sign-in tokens of its
+  own (opaque session tokens in its own table, an expiry per sign-in, a sign-out that ends one session)
+  gives Bast `bast.auth.CredentialStep`s. Each answers a `bast.auth.Credential` (a user id, the user's
+  session generation when it was issued, and the credential's id), None, or refuses with `Unauthenticated` or
+  an error subclass with the app's own code (`SESSION_EXPIRED`, say). Bast still checks the account and its
+  session generation (so signing out everywhere ends the app's sessions too) and, with `organizations`, the
+  membership and its role, so a step cannot skip a policy or tenancy. REST, GraphQL, the MCP tool door and the realtime
+  WebSocket run the same steps; jobs queued by the user run as that user. Actions read the credential's id
+  as `ctx.credential_id` (`Context.credential_id`). Bast's own access tokens and API keys stay the default,
+  and run beside the app's steps only when the list ends with `BUILTIN_CREDENTIALS`. See
+  [your own credentials](https://bast.readthedocs.io/en/latest/features/auth/#your-own-credentials).
 - **The organization from an action argument.** `organization_argument = "organization_id"` on an action
   (or an abstract base, for every tenant action of an app) takes the organization from that input field
   instead of the `X-Organization` header, on every door. The caller steps check it as they check the
@@ -25,6 +36,13 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   organization argument always answers not-found.
 - A job that takes its organization from an argument must name the organization it is queued in
   (`OrganizationNotFound` at `dispatch` otherwise).
+
+### Security
+
+- **The realtime handshake's cookies are never given to caller steps** (17tnw2btzf0). A connection's
+  credential is only ever its `auth` message's, even for a socket that a page on a CORS-allowed origin
+  opens with the browser's cookies. No step of Bast's reads cookies; this keeps a cookie-reading credential
+  step (new above) from signing a socket in.
 
 ## [2.0.0a1] - 2026-12-15
 

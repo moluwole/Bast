@@ -82,6 +82,7 @@ async def run_action(
     timeout: float | None = None,
     credential: str | None = None,
     audited_inputs: Mapping[str, Any] | None = None,
+    credential_id: str | None = None,
 ) -> Any:
     """Run the action described by `spec` for `actor` in `organization_id`; return what `handle`
     returns, or with `render`, `render(` that `)`, computed inside the action's context before its
@@ -92,6 +93,9 @@ async def run_action(
 
     `credential` is the name of the credential the call came through when it is not the actor
     itself (a personal MCP token's name); it goes into the action's audit entries as it is.
+
+    `credential_id` is the id of the app's own credential the caller presented (`Caller.credential_id`): the
+    action reads it as `ctx.credential_id`. It is not audited.
 
     `audited_inputs`, when given, are what the audit entries record in place of the validated inputs
     (still redacted by the secret names): the job runner gives a job's public copy, redacted where each
@@ -156,6 +160,7 @@ async def run_action(
                 leaving,  # exits first: sees the error leaving the action, before the rollback
             ):
                 opened = ctx
+                ctx.credential_id = credential_id
                 events = ctx.pending_events
                 if spec.invalidates:  # once the action commits; a rollback drops them with the context
                     segment = "-" if organization_id is None else str(organization_id)

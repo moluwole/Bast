@@ -110,9 +110,27 @@ def in_org(org: int | None, label: str = "test.call") -> Any:
     return bast.context(actor=SYSTEM, org=org, label=label)
 
 
-async def usage_rows() -> list[Any]:
+async def settled() -> None:
+    """Return once no record's first write is still running past its caller's wait (`RECORD_TIMEOUT`): under
+    load one can be (CI runs 49459926138 and 49461863599), and a test that reads right after recording must not
+    read before it lands. Its retry, if it failed, is not waited for (`DatabaseUsage.drained` is that)."""
+    from bast.ai.usage_store import DatabaseUsage
+    from bast.hooks import get_hooks
+
+    ai = get_hooks().ai
+    if ai is None or not isinstance(ai.usage, DatabaseUsage):
+        return
+    while late := set(ai.usage._late):  # pyright: ignore[reportPrivateUsage]
+        await asyncio.wait_for(asyncio.wait(late), timeout=10)
+
+
+async def usage_rows(*, settle: bool = True) -> list[Any]:
+    """Every `AiUsage` row, once the records' first writes have finished (`settled`, unless `settle` is False:
+    a test that holds one hanging)."""
     from bast.ai.models import AiUsage
 
+    if settle:
+        await settled()
     async with bast.context(actor=bast.system("reader"), org=None, label="test.read"):
         return await AiUsage.query().order_by("id").get()
 

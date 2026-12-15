@@ -27,6 +27,7 @@ from tests.ai.usage_app import (
     in_org,
     new_organization,
     reply,
+    settled,
     tables,
 )
 
@@ -271,6 +272,7 @@ async def test_limit_seen_across_processes(fake: FakeDriver) -> None:
     hooks.ai = replace(runtime, usage=first)
     await _ask(org)
     await _ask(org)
+    await settled()  # the other process sees only what landed: under load a write can outlast its caller's wait
     hooks.ai = replace(runtime, usage=second)
     with pytest.raises(AiLimitReached):
         await _ask(org)

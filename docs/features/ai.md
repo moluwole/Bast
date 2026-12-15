@@ -603,7 +603,12 @@ asyncio.run(retention())
   closed in the same way.
 - **With the log-only store there is nothing to reach**, so nothing can fail.
 - **With the database store, a record that cannot be written in half a second is queued for retry.** The answer
-  is kept, and the caller waits no longer than that for its usage. The row waits in memory, in a queue of at
+  is kept, and the caller waits no longer than that for its usage. A write still running then is not
+  cancelled: it carries on in the background, and its row leaves the queue once it lands (a write cancelled
+  inside the database driver is torn down rather than rolled back, and on SQLite that could keep the file's
+  write lock held for good). A limit check counts its cost meanwhile. A write that fails, or one that ran on
+  and then failed, is retried; a retry is bounded by the database's own timeouts (pool, lock, busy), not by
+  Bast's half second. The row waits in memory, in a queue of at
   most 1,000 rows, and a background task writes it with backoff once the database answers again. When the
   queue is full, the oldest row is dropped. The warning (at most one a minute) says how many rows were queued
   and how many dropped since the last one. A limit check counts the queued rows' cost for their organization
@@ -612,8 +617,8 @@ asyncio.run(retention())
   rows it could not write. A process that dies without shutting down (a crash, an out-of-memory kill) loses
   its queue, and the queued rows' cost is then missing from the month's total. A driver whose `close()`
   fails at shutdown is logged (its name and the error's type), and the queue is still written. The row and its cost on the month's total are retried
-  together, and a write that timed out just after it committed is not counted twice: the retry finds its
-  `record_id` and skips it. The bounds are `RECORD_TIMEOUT`, `RETRY_QUEUE_SIZE` and
+  together, and a row written twice (a write that failed just after it committed, then its retry) is not
+  counted twice: the retry finds its `record_id` and skips it. The bounds are `RECORD_TIMEOUT`, `RETRY_QUEUE_SIZE` and
   `SHUTDOWN_DRAIN_TIMEOUT` in `bast.ai.usage_store`.
 - **With the Redis store, a record that cannot be written is skipped:** the answer is kept, and the warning
   says how many records were skipped since the last one. That cost is missing from the month's total.

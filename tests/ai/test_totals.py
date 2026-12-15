@@ -25,7 +25,17 @@ from bast.errors import AiLimitReached, InvalidInput
 from bast.hooks import get_hooks
 from bast.pipeline import run_action
 from bast.testing.ai import fake_ai
-from tests.ai.usage_app import build, database_url, frozen, in_org, new_organization, reply, tables, usage_rows
+from tests.ai.usage_app import (
+    build,
+    database_url,
+    frozen,
+    in_org,
+    new_organization,
+    reply,
+    settled,
+    tables,
+    usage_rows,
+)
 
 ON_SQLITE = database_url(Path(".")).startswith("sqlite")
 READER = bast.system("reader")
@@ -73,6 +83,7 @@ async def _totals() -> list[tuple[int, str, int]]:
     """Every `bast_ai_totals` row as (organization key, month, total in millionths)."""
     from bast.ai.models import AiTotal
 
+    await settled()  # a record's write may still be running past its caller's wait, under load
     async with bast.context(actor=READER, org=None, label="test.read"):
         rows = await AiTotal.query().order_by("organization_id", "month").get()
     return [(row.organization_id, row.month, row.total_micros) for row in rows]
@@ -312,10 +323,12 @@ async def test_an_increment_that_read_a_total_since_replaced_twice_tries_again(
 
     org = await new_organization("Acme")
     await store.record(_row(org))
+    await settled()  # under load, the record's write can still be running past its caller's wait
     async with bast.context(actor=READER, org=None, label="test.read"):
         stale = await AiTotal.where(organization_id=org).first_or_fail()  # the total of 24, read now
     await store.record(_row(org))
     await store.record(_row(org))  # two increments since: 72
+    await settled()
     real = usage_store._current_total  # pyright: ignore[reportPrivateUsage]
     reads = 0
 
@@ -326,6 +339,7 @@ async def test_an_increment_that_read_a_total_since_replaced_twice_tries_again(
 
     monkeypatch.setattr(usage_store, "_current_total", stale_first)
     await store.record(_row(org))
+    await settled()
     assert reads == 2  # the stale attempt conflicted, and the second read the true total
     assert await _totals() == [(org, current_month(), 96)]
 
@@ -374,6 +388,7 @@ async def test_reconcile_totals_recomputes_a_month_from_its_usage_rows(store: Da
     await store.record(_row(acme, action="kept"))
     await store.record(_row(acme, action="deleted"))
     await store.record(_row(None))
+    await settled()  # under load, a record's write can still be running past its caller's wait
     async with bast.context(actor=READER, org=None, label="test.retention"):
         await (await AiUsage.where(action="deleted").first_or_fail()).delete()
         await AiTotal(organization_id=bolt, month=month, total_micros=99).save()  # no rows behind it
@@ -568,8 +583,10 @@ async def test_a_context_remembers_the_totals_its_calls_wrote_past_the_ttl(
     monkeypatch.setattr(DatabaseUsage, "check", check)
     async with in_org(org):
         await ai.generate("hi")
+        await settled()  # each write lands before the clock moves on, as it does when not under load
         now[0] += 3600.0
         await ai.generate("hi")
+        await settled()
         now[0] += 3600.0
         assert store._pending == deque()  # pyright: ignore[reportPrivateUsage]
         assert store._remembered(org, current_month()) is None  # pyright: ignore[reportPrivateUsage]
@@ -1107,9 +1124,11 @@ async def test_a_conflicting_increment_is_retried_under_an_error_warning_filter(
 
     org = await new_organization("Acme")
     await store.record(_row(org))
+    await settled()  # CI run 49461863599: under load, read before the record's write had landed (NotFound)
     async with bast.context(actor=READER, org=None, label="test.read"):
         stale = await AiTotal.where(organization_id=org).first_or_fail()
     await store.record(_row(org))
+    await settled()
     real = usage_store._current_total  # pyright: ignore[reportPrivateUsage]
     reads = 0
 
@@ -1134,6 +1153,7 @@ async def test_a_conflicting_increment_is_retried_under_an_error_warning_filter(
         warnings.resetwarnings()
         warnings.simplefilter("error")
         await store.record(_row(org))
+        await settled()  # the write, and its second attempt, finish under the filter
     assert raised == []  # the store's filter, installed again, hid the stale delete: it did not raise
     assert reads == 2  # tried again at once: not queued
     assert await _totals() == [(org, current_month(), 72)]
@@ -1153,9 +1173,11 @@ async def test_the_stale_delete_raised_as_an_error_is_a_conflict_tried_again_at_
 
     org = await new_organization("Acme")
     await store.record(_row(org))  # the store's filter is installed by now
+    await settled()  # under load, the record's write can still be running past its caller's wait
     async with bast.context(actor=READER, org=None, label="test.read"):
         stale = await AiTotal.where(organization_id=org).first_or_fail()
     await store.record(_row(org))
+    await settled()
     real = usage_store._current_total  # pyright: ignore[reportPrivateUsage]
     reads = 0
 
@@ -1179,6 +1201,7 @@ async def test_the_stale_delete_raised_as_an_error_is_a_conflict_tried_again_at_
     with warnings.catch_warnings():
         warnings.filterwarnings("error", message=STALE_DELETE)  # ahead of the store's: the delete raises
         await store.record(_row(org))
+        await settled()
     assert raised == ["SAWarning"]  # the branch ran: the stale delete arrived as an exception
     assert reads == 2  # and was a conflict, tried again at once: not queued
     assert store._pending == deque()  # pyright: ignore[reportPrivateUsage]
@@ -1456,6 +1479,7 @@ async def test_an_increment_that_keeps_conflicting_is_queued_as_an_outage(
     monkeypatch.setattr(usage_store, "RETRY_FIRST_WAIT", 60.0)  # stays queued for the test
     org = await new_organization("Acme")
     await store.record(_row(org))
+    await settled()
     assert tries == 3
     assert len(store._pending) == 1  # pyright: ignore[reportPrivateUsage]
     logged = [(r.levelname, r.getMessage()) for r in caplog.records if r.name == "bast.ai.usage_store"]

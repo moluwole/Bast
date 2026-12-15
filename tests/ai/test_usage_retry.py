@@ -27,6 +27,7 @@ from tests.ai.usage_app import (
     in_org,
     new_organization,
     reply,
+    settled,
     tables,
     usage_rows,
 )
@@ -58,12 +59,14 @@ async def store(app: Bast) -> AsyncIterator[DatabaseUsage]:
 
 class FlakySave:
     """`AiUsage.save` that fails (`OSError`) or hangs while told to, then writes for real; a record whose action
-    is in `bad` always fails (a row the database refuses)."""
+    is in `bad` always fails (a row the database refuses). A save that hangs carries on once `mode` changes, as
+    a write stuck on a database that comes back does: a write is never cancelled for being slow (17tnw2btr75)."""
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch, mode: str = "fail") -> None:
         from bast.ai.models import AiUsage
 
-        self.mode: str | None = mode
+        self.resumed = asyncio.Event()
+        self._mode: str | None = mode
         self.bad: set[str] = set()
         self.real = AiUsage.save
         self.saves = 0
@@ -74,10 +77,20 @@ class FlakySave:
             if flaky.mode == "fail" or record.action in flaky.bad:
                 raise OSError("connection refused")
             if flaky.mode == "hang":
-                await asyncio.Event().wait()
+                await flaky.resumed.wait()
             await flaky.real(record)
 
         monkeypatch.setattr(AiUsage, "save", save)
+
+    @property
+    def mode(self) -> str | None:
+        return self._mode
+
+    @mode.setter
+    def mode(self, mode: str | None) -> None:
+        self._mode = mode
+        if mode != "hang":
+            self.resumed.set()
 
 
 def _row(organization_id: int | None = None, action: str = "test.call") -> UsageRow:
@@ -105,7 +118,7 @@ async def test_a_record_that_hangs_returns_at_its_timeout_and_lands_later(
     monkeypatch.setattr("bast.ai.usage_store.RECORD_TIMEOUT", 0.05)
     flaky = FlakySave(monkeypatch, "hang")
     await asyncio.wait_for(store.record(_row()), timeout=5)  # bounded by the record's timeout, not the store's
-    assert await usage_rows() == []
+    assert await usage_rows(settle=False) == []  # its write still hangs
     flaky.mode = None
     await asyncio.wait_for(store.drained(), timeout=10)
     [row] = await usage_rows()
@@ -435,6 +448,7 @@ async def test_a_write_out_of_conflict_attempts_is_queued(store: DatabaseUsage, 
 
     monkeypatch.setattr(AiTotal, "save", save)
     await store.record(_row())
+    await settled()  # CI run 49461863599: under load the caller stopped waiting before its first attempt ran
     assert conflicts[0] == 3
     assert await usage_rows() == []  # each attempt rolled its row back
     conflicting = False
@@ -454,3 +468,68 @@ async def test_shutdown_says_how_many_were_dropped_from_a_full_queue_since_start
     assert _warnings(caplog)[-1] == (
         "AI usage store (database): 2 usage records were dropped from a full retry queue since start-up"
     )
+
+
+# --- a record that outlasts its timeout is not cancelled (17tnw2btr75) -------------------------------------
+
+
+async def test_a_write_that_outlasts_the_record_timeout_is_not_cancelled_and_lands(
+    store: DatabaseUsage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The caller stops waiting at `RECORD_TIMEOUT`, but its write is not cancelled mid-transaction: cancelled
+    inside the driver, a write's connection is torn down rather than rolled back, and on SQLite that left its
+    write lock held for good (CI run 49459926138). The record counts as queued meanwhile (R44), and lands."""
+    import bast.ai.usage_store as usage_store
+
+    monkeypatch.setattr(usage_store, "RECORD_TIMEOUT", 0.05)
+    real = usage_store._save_records  # pyright: ignore[reportPrivateUsage]
+    release, cancelled = asyncio.Event(), list[bool]()
+
+    async def slow(batch: list[dict[str, Any]], **kwargs: Any) -> Any:
+        try:
+            await release.wait()  # inside the write's transaction, past the caller's timeout
+        except asyncio.CancelledError:
+            cancelled.append(True)
+            raise
+        return await real(batch, **kwargs)
+
+    monkeypatch.setattr(usage_store, "_save_records", slow)
+    org = await new_organization("Acme")
+    await asyncio.wait_for(store.record(_row(org)), timeout=5)  # returns at the record's timeout
+    assert await store.total(org, usage_store.current_month()) == Decimal("0.000024")  # counted while in flight
+    release.set()
+    await asyncio.wait_for(store.drained(), timeout=10)
+    assert cancelled == []
+    assert [r.cost_micros for r in await usage_rows()] == [24]
+    assert await store.total(org, usage_store.current_month()) == Decimal("0.000024")  # once, not twice
+
+
+@pytest.mark.skipif(not ON_SQLITE, reason="SQLite: one write lock for the whole file")
+async def test_on_sqlite_concurrent_records_past_their_timeout_all_land_and_leave_the_lock_free(
+    store: DatabaseUsage, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """CI run 49459926138: concurrent records on SQLite wait their turn for its one write lock, and those that ran
+    past their timeout were cancelled inside the driver. A cancelled connection was torn down, not rolled back,
+    and could stay open in SQLite with its transaction and the write lock held: every later write failed with
+    "database is locked", the queue never drained and teardown could not drop the tables. A timeout short
+    enough that most writes outlast it: they must all land, and leave the lock free."""
+    import sqlite3
+
+    import bast.ai.usage_store as usage_store
+
+    monkeypatch.setattr(usage_store, "RECORD_TIMEOUT", 0.02)
+    org = await new_organization("Acme")
+
+    async def one(n: int) -> None:
+        async with in_org(org, "test.concurrent"):
+            await store.record(_row(org, action=f"r{n}"))
+
+    await asyncio.gather(*(one(n) for n in range(20)))
+    await asyncio.wait_for(store.drained(), timeout=10)
+    assert len(await usage_rows()) == 20
+    probe = sqlite3.connect(database_url(tmp_path).split("///", 1)[1], timeout=0)
+    try:
+        probe.execute("BEGIN IMMEDIATE")  # nobody holds the write lock any more
+        probe.rollback()
+    finally:
+        probe.close()

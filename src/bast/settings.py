@@ -130,6 +130,12 @@ class Settings(BaseSettings):
     mcp_token_max_per_user: int = Field(default=25, ge=1, le=1000)
     """Live (unexpired) personal MCP tokens one user may hold, per organization when there are any (1-1000)."""
     organization_header: str = "X-Organization"
+    organization_refusal: Literal["forbidden", "not_found"] = "forbidden"
+    """How a caller naming an organization in the organization header that is not theirs is refused
+    (`ORGANIZATION_REFUSAL`): `forbidden`, 403 "You are not a member of this organization" (an unknown
+    organization answers the same); `not_found`, 404 "Organization not found" for an unknown organization, a
+    non-member and an API key of another organization alike. An organization named by an action argument
+    (`Action.organization_argument`) is always refused `not_found`."""
     max_page_size: int = 100
     default_page_size: int = 25
     mail_mailer: str = "console"

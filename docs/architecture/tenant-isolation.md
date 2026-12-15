@@ -60,8 +60,24 @@ A record outside the organization is invisible to the query, so loading it is `N
 is deliberate: a `403` would confirm the record exists.
 
 The one `403` in this area is the organization step: a **user** who sends an organization header
-naming an organization they are not a member of gets `403 forbidden`. That reveals that the
-organization exists, but nothing in it, and only to someone holding a valid account.
+naming an organization they are not a member of gets `403 forbidden`. An organization that does not
+exist answers the same, so it reveals nothing about which organizations exist, and nothing in one.
+`ORGANIZATION_REFUSAL=not_found` makes it `404` "Organization not found" instead.
+
+### The organization from an argument
+
+An action declaring `organization_argument` (see
+[the organizations guide](../features/organizations.md#the-organization-as-an-argument)) takes the
+organization from that input field. The safety rules:
+
+- **The pipeline opens the context, never app code.** The doors read the argument before the caller
+  steps run and give it to them as the organization header. The same steps (membership and role, an API
+  key's or token's own organization) decide, so a custom step is not bypassed.
+- **One source.** A header that names another organization is refused; the argument is the
+  organization of the call, and its value must equal the context's (the pipeline checks it again after
+  validation, so a page, a job or code passing another is refused).
+- **One answer.** An unknown organization, a non-member and another organization's key all get the same
+  `404`, from the same single query, audited as `denied`.
 
 ## Writes: the flush check
 
@@ -122,7 +138,7 @@ bypasses that API.
 | Run raw SQL, or build a SQLAlchemy `select` yourself | No filter and no flush check. You must add `organization_id` yourself |
 | Run an `update()` or `delete()` statement on `ctx.session` yourself (Bast's query API has no bulk update or delete) | The flush check sees ORM objects in the session, not these statements |
 | Use a system actor with a context that names the wrong organization | The filter applies faithfully to that organization. System actors have every role |
-| Take an organization id from request input to open a context or a disk view | You have replaced the header's membership check with whatever you read. Never do it |
+| Take an organization id from request input to open a context or a disk view | You have replaced the header's membership check with whatever you read. Never do it: declare `organization_argument` instead, which the pipeline checks as it checks the header |
 | Declare a model global when it holds customer data | Every organization can read it, subject only to scopes and policies |
 | Use `disk(unscoped=True)` with a path from client input | The whole disk is open to that path |
 | Queue a job from a request that has no organization, then use paths from client input in it | The job runs without an organization: its disk is unscoped |

@@ -683,9 +683,9 @@ class Connection(BaseConnection):
         try:
             async with session:
                 try:
-                    caller = await resolve_caller(spec, self.headers, self._settings)
+                    caller = await resolve_caller(spec, self.headers, self._settings, raw_input=call.input)
                 except BastError as exc:
-                    await audit_refused_caller(spec, self.headers, self._settings, exc, "websocket")
+                    await audit_refused_caller(spec, self.headers, self._settings, exc, "websocket", raw_input=call.input)
                     raise
                 body = await run_served(
                     spec, call.input, caller, via="websocket", headers=self.headers, client=self.client, render=dumps

@@ -7,7 +7,7 @@ from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from types import MappingProxyType
-from typing import Any, Final
+from typing import Any, Final, NoReturn
 
 from starlette.datastructures import Headers
 
@@ -22,7 +22,9 @@ from bast.hooks import (
     CallerDenied,
     CallerStep,
     CredentialRefused,
+    OrganizationNotFound,
     get_hooks,
+    organization_from_argument,
     track_user_checks,
 )
 from bast.pipeline import run_action
@@ -68,7 +70,12 @@ def organizations_disabled(settings: Settings) -> InvalidInput:
 
 
 async def resolve_caller(
-    spec: ActionSpec, headers: Headers, settings: Settings, steps: Sequence[CallerStep] | None = None
+    spec: ActionSpec,
+    headers: Headers,
+    settings: Settings,
+    steps: Sequence[CallerStep] | None = None,
+    *,
+    raw_input: Mapping[str, Any] | None = None,
 ) -> Caller:
     """The caller (actor and organization) `spec` runs for, from the caller `steps` (None: the
     installed ones, `Hooks.callers`; the MCP door passes `Hooks.tool_callers`).
@@ -78,6 +85,11 @@ async def resolve_caller(
     R14: for a "public" action the organization header is ignored (credentials are still resolved)
     and the action runs in no organization. Starlette's `Headers` keeps duplicates, so a caller
     step can refuse an ambiguous request.
+
+    An action that takes its organization from an argument (`ActionSpec.organization_argument`) needs
+    `raw_input`, the input as the door received it: see `organization_claim`. The steps then read that
+    organization as the organization header, and refuse an organization that is not the caller's with
+    `OrganizationNotFound`.
     """
     if has_organization(headers, settings) and "organizations" not in get_hooks().features:
         raise organizations_disabled(settings)
@@ -86,7 +98,68 @@ async def resolve_caller(
     if is_public(spec):
         caller = await run_caller_steps(spec, without_organization(headers, settings), steps)
         return Caller(caller.actor, None, credential=caller.credential)
+    if spec.organization_argument is not None:
+        try:
+            claimed = organization_claim(spec, headers, settings, raw_input)
+        except InvalidInput as exc:
+            await refuse_after_credentials(spec, headers, settings, exc, steps)
+        with organization_from_argument():
+            return await run_caller_steps(spec, with_organization(headers, settings, claimed), steps)
     return await run_caller_steps(spec, headers, steps)
+
+
+async def refuse_after_credentials(
+    spec: ActionSpec, headers: Headers, settings: Settings, refusal: BastError, steps: Sequence[CallerStep] | None = None
+) -> NoReturn:
+    """Raise `refusal`, an input error found before the caller was resolved, once the caller `steps` have
+    run without the organization header: a refused credential is answered first, as for an organization
+    header that is not an id."""
+    if get_hooks().callers if steps is None else steps:
+        await run_caller_steps(spec, without_organization(headers, settings), steps)
+    raise refusal
+
+
+_ORGANIZATION_ID_LIMIT: Final = 10**18
+"""Organization ids are non-negative and at most 18 digits, as the organization header takes them."""
+
+
+def argument_organization(spec: ActionSpec, raw_input: Mapping[str, Any] | None) -> int | None:
+    """The organization id `spec`'s organization argument holds in `raw_input`: an int, or a string of 1-18
+    digits (a query parameter, a form value). None when it is missing or holds anything else (a bool too)."""
+    field = spec.organization_argument
+    value: object = None if field is None or raw_input is None else raw_input.get(field)
+    if isinstance(value, str) and 1 <= len(value) <= 18 and value.isascii() and value.isdigit():
+        return int(value)
+    if isinstance(value, int) and not isinstance(value, bool) and 0 <= value < _ORGANIZATION_ID_LIMIT:
+        return value
+    return None
+
+
+def organization_claim(
+    spec: ActionSpec, headers: Headers, settings: Settings, raw_input: Mapping[str, Any] | None
+) -> int:
+    """The organization an action with an organization argument names, refusing (InvalidInput) a value that
+    is not an organization id, and an organization header sent with it that is not exactly that id (once)."""
+    field = spec.organization_argument
+    assert field is not None
+    claimed = argument_organization(spec, raw_input)
+    if claimed is None:
+        raise InvalidInput(f"{field} must be an organization id", details={field: "Must be an organization id"})
+    header = settings.organization_header
+    sent = headers.getlist(header)
+    if sent and sent != [str(claimed)]:
+        raise InvalidInput(
+            f"{header} and {field} name different organizations",
+            details={field: f"Must be the organization {header} names"},
+        )
+    return claimed
+
+
+def with_organization(headers: Headers, settings: Settings, organization_id: int) -> Headers:
+    """`headers` with the organization header naming `organization_id`, once."""
+    name = settings.organization_header.lower().encode("latin-1")
+    raw = [(key, value) for key, value in headers.raw if key.lower() != name]
+    return Headers(raw=[*raw, (name, str(organization_id).encode("latin-1"))])
 
 
 _user_check_deferred: ContextVar[bool] = ContextVar("bast_user_check_deferred", default=False)
@@ -149,7 +222,13 @@ async def _confirm_dropped_user(user_id: int, generation: int) -> None:
 
 
 async def audit_refused_caller(
-    spec: ActionSpec, headers: Headers, settings: Settings, exc: BastError, via: Via
+    spec: ActionSpec,
+    headers: Headers,
+    settings: Settings,
+    exc: BastError,
+    via: Via,
+    *,
+    raw_input: Mapping[str, Any] | None = None,
 ) -> None:
     """Audit a request to a mutating (or `audit_reads`) action refused while resolving the caller.
 
@@ -158,27 +237,32 @@ async def audit_refused_caller(
     or API key). The actor is who the caller turned out to be, else anonymous. The credential is the
     name of a credential that was found and whose secret matched (`CallerDenied.credential`,
     `CredentialRefused`), else None. No organization was entered, so the entry has none, and its
-    inputs hold only the organization claimed by the header.
-    The request's own inputs were never read. Written through the audit hook; nothing without one.
+    inputs hold only the organization claimed: by the header, or for an action with an organization argument
+    by that argument in `raw_input` (an `OrganizationNotFound` is recorded as a PolicyDenied is).
+    The request's other inputs are never recorded. Written through the audit hook; nothing without one.
     """
     sink = get_hooks().audit
     if sink is None or not (spec.mutates or spec.audit_reads):
         return
-    if isinstance(exc, PolicyDenied):
+    if isinstance(exc, PolicyDenied | OrganizationNotFound):
         error = "PolicyDenied"
     elif isinstance(exc, Unauthenticated) and ("authorization" in headers or API_KEY_HEADER in headers):
         error = "Unauthenticated"
     else:
         return
-    actor = exc.actor if isinstance(exc, CallerDenied) else ANONYMOUS
-    credential = exc.credential if isinstance(exc, CallerDenied | CredentialRefused) else None
+    actor = exc.actor if isinstance(exc, CallerDenied | OrganizationNotFound) else ANONYMOUS
+    credential = exc.credential if isinstance(exc, CallerDenied | CredentialRefused | OrganizationNotFound) else None
+    claimed: str | None = headers.get(settings.organization_header)
+    if spec.organization_argument is not None:
+        argument = argument_organization(spec, raw_input)
+        claimed = claimed if argument is None else str(argument)
     entry = AuditRecord(
         actor=actor,
         organization_id=None,
         action=spec.name,
         via=via,
         record_id=None,
-        inputs=audit_inputs({"claimed_organization": headers.get(settings.organization_header)}),
+        inputs=audit_inputs({"claimed_organization": claimed}),
         outcome="denied",
         error=error,
         credential=credential,

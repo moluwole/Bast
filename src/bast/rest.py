@@ -50,7 +50,15 @@ from starlette.routing import Route
 
 from bast.actions import ActionSpec
 from bast.body_limit import allow_body
-from bast.doors import audit_refused_caller, error_details, resolve_caller, retry_after, run_served, served
+from bast.doors import (
+    audit_refused_caller,
+    error_details,
+    refuse_after_credentials,
+    resolve_caller,
+    retry_after,
+    run_served,
+    served,
+)
 from bast.errors import (
     AiUnavailable,
     BastError,
@@ -314,13 +322,20 @@ async def _handle(route: RestRoute, request: Request, settings: Settings, receiv
     try:
         record_id = _record_id(route, request)
         headers = request.headers
-        try:
-            caller = await resolve_caller(route.spec, headers, settings)
-        except BastError as exc:
-            await audit_refused_caller(route.spec, headers, settings, exc, "rest")
-            raise
         method: str = request.scope["method"]
-        raw = _read_input(route, request, method, record_id, received, settings.request_max_json_depth)
+        raw: dict[str, Any] | None = None
+        try:
+            if route.spec.organization_argument is not None:  # the caller is resolved from the input
+                try:
+                    raw = _read_input(route, request, method, record_id, received, settings.request_max_json_depth)
+                except BastError as exc:
+                    await refuse_after_credentials(route.spec, headers, settings, exc)
+            caller = await resolve_caller(route.spec, headers, settings, raw_input=raw)
+        except BastError as exc:
+            await audit_refused_caller(route.spec, headers, settings, exc, "rest", raw_input=raw)
+            raise
+        if raw is None:
+            raw = _read_input(route, request, method, record_id, received, settings.request_max_json_depth)
         client = request.client
         # The JSON is written inside the action's context, before its commit is awaited: the
         # records it was made from are not kept alive across that round trip.

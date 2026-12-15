@@ -223,6 +223,14 @@ class SessionProvider(Protocol):
         chunked loop commits each chunk with it."""
         ...
 
+    async def cancel_safely[T](self, work: Callable[[], Awaitable[T]], *, deadline: float | None = None) -> T:
+        """`work()`'s result, with `work` (a write in a context of its own) never cancelled inside the
+        database driver: cancelled, it stops at its next safe point, its connection invalidated and its
+        transaction rolled back, before the cancel goes on. With `deadline` (event-loop time), none of its
+        statements waits on a lock past it: one that would gives up, and none starts after it
+        (`TimeoutError`). For the AI usage store's writes (17tnw2btr75)."""
+        ...
+
     def translate_error(self, exc: BaseException) -> BastError | None:
         """The client error `exc` (escaping an action's context) stands for, if it is a database
         error the caller caused (a constraint violation, a rejected value); else None. The

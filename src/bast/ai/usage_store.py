@@ -52,12 +52,27 @@ OUTAGE_RETRY_AFTER: Final = 1
 """The `Retry-After` of the `AiUnavailable` a limit check answers with while its store is unreachable."""
 
 RECORD_TIMEOUT: Final = 0.5
-"""Seconds a database usage record may take (a pool wait included) before it is queued for retry instead: the
-caller waits no longer for its usage (R37, R46). The queue absorbs the rest, and `record_id` keeps a retry of a
-write that in fact landed from counting twice."""
+"""Seconds a caller waits for its database usage record (a pool wait included) before it goes on without it
+(R37, R46). The write itself is not cancelled: it carries on in the background, its record counted as queued
+meanwhile (R44), and if it fails the retry writes it. Cancelled inside the driver, a write's connection is torn
+down rather than rolled back, which on SQLite could leave the transaction, and the file's one write lock, held
+after the connection was closed (17tnw2btr75); so the only cancels (shutdown's) go through `cancel_safely`,
+which never cancels a statement while it runs. `record_id` keeps a write that lands twice from counting twice."""
+
+WRITES_MAX: Final = 4
+"""Records' first writes running at once, in all: those whose callers wait for them and those still running
+after their callers stopped waiting (`RECORD_TIMEOUT`), so the late ones are bounded by it too, however many
+callers come and go. At the bound a new record waits, within its caller's `RECORD_TIMEOUT`, for one to end; if
+none does, it starts no write and goes to the retry queue, which the one retry writes in batches. Each write
+holds a pooled connection for as long as the database takes, so the bound is well under the pool: with the
+default pool (5, plus 10 overflow) usage holds at most 5 connections, these 4 and the retry's 1, and the app's
+own requests keep the other 10 (17tnw2btr75, Vera H1 and H2). A healthy database writes a record in
+milliseconds, so the bound only costs a caller its turn in a burst."""
 
 RETRY_QUEUE_SIZE: Final = 1000
-"""Usage records held in memory for retry at most; past it, the oldest is dropped (and counted in the warning)."""
+"""Usage records held in memory for retry at most; past it, the oldest is dropped (and counted in the warning).
+A late write's record counts here too; dropped while its write still runs, it is lost (and counted) only if that
+write then fails."""
 
 RETRY_FIRST_WAIT: Final = 0.1
 """Seconds before the first retry of the queued records; doubled after each failed retry, up to `RETRY_MAX_WAIT`."""
@@ -87,6 +102,16 @@ STALE_DELETE: Final = r"DELETE statement on table 'bast_ai_totals' expected to d
 
 SHUTDOWN_DRAIN_TIMEOUT: Final = 5.0
 """Seconds shutdown gives its one last attempt at the queued records; what it cannot write is logged as lost."""
+
+SHUTDOWN_RETRY_GRACE: Final = 1.0
+"""Seconds shutdown lets the retry finish the write it is in, while the drain runs alongside it. Past them the
+retry is cancelled: a retry hung in its transaction holds SQLite's one write lock, or the month's total row
+elsewhere, and so holds up every write of the drain behind it. The cancel is safe: every usage write runs
+through the session provider's `cancel_safely`, so it stops at its next safe point, its transaction rolled
+back and its connection invalidated, and the drain writes its records on a fresh connection (Cody r3 H1)."""
+
+SHUTDOWN_CANCEL_GRACE: Final = 1.0
+"""Seconds shutdown waits, past `SHUTDOWN_DRAIN_TIMEOUT`, for the writes it then cancels to end (Cody L3)."""
 
 
 class _Outages:
@@ -401,7 +426,7 @@ def _outage(exc: BaseException) -> bool:
     error, the pool giving up or a dropped connection (SQLAlchemy's `_SQLALCHEMY_OUTAGES`, matched by name and
     module: `bast.ai` imports no SQLAlchemy), or an increment that kept conflicting. Anything else (a misused
     session, a warning raised as an error) is a fault, which is not logged as the store being down (R48, R51)."""
-    if isinstance(exc, (OSError, InvalidInput, _Conflict)):
+    if isinstance(exc, (OSError, InvalidInput, _Conflict, _Backlogged)):
         return True
     return any(
         cls.__name__ in _SQLALCHEMY_OUTAGES and cls.__module__ == "sqlalchemy.exc" for cls in type(exc).__mro__
@@ -422,6 +447,17 @@ class _Queued:
 
     fields: dict[str, Any]
     owner: "weakref.ref[Context] | None" = None
+    writing: "asyncio.Task[dict[tuple[int, str], int]] | None" = None
+    """The record's first write, while it runs on past the caller's wait: the retry leaves the record to it."""
+    dropped: bool = False
+    """It left a full queue while `writing` still ran: lost (and counted) only if that write fails."""
+    failures: int = 0
+    """Writes of it that have failed so far (a record queued behind slow writes has none yet)."""
+    retrying: bool = False
+    """The retry's write has it: `close` leaves it to that write while it runs."""
+    landing: int | None = None
+    """While a write of it commits: the month's total that commit makes. Until the commit ends, a check that
+    read at least that total sees the record there, and so does not count it again (`_queued_micros`)."""
 
     def bucket(self) -> tuple[int, str] | None:
         """The (organization key, month) total it adds to, or None when it adds nothing (no price)."""
@@ -460,15 +496,24 @@ class DatabaseUsage:
     still has queued for that organization and month (R44). A database it cannot reach fails the check closed
     (`AiUnavailable`).
 
-    A record has `RECORD_TIMEOUT` seconds (a wait for a pooled connection included). One that fails or runs out
-    of time is kept in a queue in memory (at most `RETRY_QUEUE_SIZE`, the oldest dropped past it) and written by
-    a background retry with backoff, so the answer is kept, the caller waits no longer, and a brief outage or a
-    starved pool loses no usage (R37). The row and its total are retried together. Each record carries a
+    A caller waits `RECORD_TIMEOUT` seconds for its record (a wait for a pooled connection included). One that
+    fails, or is still being written then, is kept in a queue in memory (at most `RETRY_QUEUE_SIZE`, the oldest
+    dropped past it), so the answer is kept, the caller waits no longer, and a brief outage or a starved pool
+    loses no usage (R37). No write is cancelled for being slow: one still running when its caller stops waiting
+    carries on, and its record leaves the queue when it lands; if it fails, a background retry with backoff
+    writes it. At most `WRITES_MAX` first writes run at once: past them a new record waits its turn within its
+    caller's wait, then, if the database is that slow, starts no write and waits in the queue for the retry, so
+    a slow database cannot take the pool from the app's own requests. A
+    retry is bounded by the database's own timeouts (pool, lock, busy), not cancelled either. A check counts
+    each record of this process from its start until its commit makes it visible, once (`_unwritten`). The
+    row and its total are retried together. Each record carries a
     `record_id` made before its first write, and a retry skips the records already written, so a write whose
     commit landed though the caller saw it fail (a timeout) counts once; it still reads and remembers their
     months' totals, as a fresh write would (R50). `close` (at shutdown) makes one last
-    attempt, within `SHUTDOWN_DRAIN_TIMEOUT` seconds, a record at a time (one that fails loses only itself, and
-    one queued meanwhile is written too), and logs what it could not write.
+    attempt, within `SHUTDOWN_DRAIN_TIMEOUT` seconds: it lets the retry's write and the first writes still
+    running finish, then writes the queue a record at a time (one that fails loses only itself, and one queued
+    meanwhile is written too), and logs every record it could not write: only there, past that bound, is a
+    write still running cancelled.
 
     On SQLite (`single_writer`), a record made while the current context has written goes on that context's own
     session, in a savepoint (the row and its total land or fail together): a second connection could not write
@@ -488,11 +533,65 @@ class DatabaseUsage:
         self._outages = _Outages("database")
         self._pending: deque[_Queued] = deque()
         """The records waiting for a retry, oldest first."""
+        self._unwritten: set[_Queued] = set()
+        """Every record of this store not yet known to be in the totals: being written, queued, or dropped from
+        the queue while its write still runs. A check counts each (R44) from the record's start until its
+        commit ends (`_landed`), and while it commits only if the total read is below the one that commit makes
+        (`_Queued.landing`): never twice, never missed (Vera M2, Quinn F2)."""
         self._draining = False
         """`close` is writing the queue: a record queued meanwhile is left to it, with no retry of its own."""
         self._dropped = 0
         """Records dropped from a full queue since the store started."""
         self._retrier: asyncio.Task[None] | None = None
+        self._retry_writing = False
+        """The retry is in a write (a transaction): `close` lets it finish rather than cancel it there (Cody L2)."""
+        self._first_writes: set[asyncio.Task[dict[tuple[int, str], int]]] = set()
+        """Records' first writes still running, waited for by their callers or not."""
+        self._late: set[asyncio.Task[dict[tuple[int, str], int]]] = set()
+        """Those whose callers stopped waiting (`RECORD_TIMEOUT`): some of `_first_writes`."""
+        self._first_of: dict[asyncio.Task[dict[tuple[int, str], int]], _Queued] = {}
+        """Each running first write's record."""
+        self._deadline: float | None = None
+        """While `close` runs: its bound (event-loop time). No write's statement waits on a lock past it."""
+        self._turns: dict[_Queued, asyncio.AbstractEventLoop] = {}
+        """Records waiting, at `WRITES_MAX`, for a write to end so theirs can start, and their loops: in neither
+        the writes nor the queue, so `drained` and `close` wait for them too (Cody r2 L1)."""
+        self._watchers: list[asyncio.Future[None]] = []
+        """Waiting for the store to change (`_change`)."""
+
+    async def changed(self) -> None:
+        """Return once the store next changes: a write ends (landed or failed), a record is queued, or one
+        waiting its turn stops waiting. For a caller (a test, say) waiting on a condition of the store without
+        polling it."""
+        await self._change()
+
+    def _change(self) -> "asyncio.Future[None]":
+        """A future of the running loop, done at the store's next change (`_notify`)."""
+        watcher = asyncio.get_running_loop().create_future()
+        self._watchers.append(watcher)
+        return watcher
+
+    def _notify(self) -> None:
+        watchers, self._watchers = self._watchers, []
+        for watcher in watchers:
+            if not watcher.done() and not watcher.get_loop().is_closed():
+                watcher.set_result(None)
+
+    async def _until_changed(self, tasks: "set[asyncio.Task[Any]]") -> None:
+        """Wait until one of `tasks` ends or the store changes, whichever is first: never for all of them, so
+        one write that hangs holds up nothing but itself (Cody M1, Vera M1)."""
+        change = self._change()
+        try:
+            await asyncio.wait({change, *tasks}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            change.cancel()
+
+    def _ended(self, batch: list[_Queued], *, failed: bool) -> None:
+        """A write of `batch` has ended: count a failure on each of its records, and wake `changed`."""
+        if failed:
+            for queued in batch:
+                queued.failures += 1
+        self._notify()
 
     async def record(self, row: UsageRow) -> None:
         fields: dict[str, Any] = asdict(row)
@@ -512,42 +611,201 @@ class DatabaseUsage:
                 async with _session_turn(writer), writer.session.begin_nested():
                     await _save_records([fields], landed_check=False)
                 return
-            written = await asyncio.wait_for(self._write([fields]), RECORD_TIMEOUT)
-        except ConfigurationError:
-            raise  # a mistake in the app or in Bast, not an outage
         except Exception as exc:  # the database's own errors are its driver's: Bast imports none of them here
             self._queue(queued, exc)
             return
-        _remember_on_owners([queued], written)
+        self._abandon_other_loops()
+        self._unwritten.add(queued)  # counted from now on, until its commit makes it visible
+        loop = asyncio.get_running_loop()
+        timeout = _record_timeout()
+        deadline = None if timeout is None else loop.time() + timeout
+        if any(q.writing is None and not q.retrying and not q.failures for q in self._pending):
+            # Records already wait for the retry, untried: the database is behind. This one joins them rather
+            # than start a write of its own: one batch writes them far faster than single writes contending
+            # for the same month's total row, which only lengthened the queue (Vera r3 M1).
+            self._queue(queued, _Backlogged())
+            return
+        self._turns[queued] = loop
+        try:
+            while len(self._first_writes) >= WRITES_MAX:  # the bound (Vera H1, H2): a turn, within the caller's wait
+                left = None if deadline is None else deadline - loop.time()
+                if self._draining or (left is not None and left <= 0):
+                    self._queue(queued, _Backlogged())  # the database is that slow (or shutting down): queued
+                    return
+                change = self._change()  # `close` begins, say
+                try:
+                    await asyncio.wait(
+                        {change, *self._first_writes}, timeout=left, return_when=asyncio.FIRST_COMPLETED
+                    )
+                finally:
+                    change.cancel()
+        except asyncio.CancelledError:  # the caller is cancelled before its write began: the retry writes it
+            self._queue(queued, _Backlogged())
+            raise
+        finally:
+            self._turns.pop(queued, None)
+            self._notify()
+        # A task of its own, waited for but never cancelled by this wait (R46, 17tnw2btr75): see `RECORD_TIMEOUT`.
+        write = asyncio.ensure_future(self._write([queued]))
+        self._first_writes.add(write)
+        self._first_of[write] = queued
+        write.add_done_callback(self._first_writes.discard)
+        write.add_done_callback(lambda task: self._first_of.pop(task, None))
+        try:
+            left = None if deadline is None else max(0.0, deadline - loop.time())
+            done, _ = await asyncio.wait({write}, timeout=left)
+        except asyncio.CancelledError:  # the caller is cancelled: its write still lands or is retried
+            self._write_on(queued, write)
+            raise
+        if not done:
+            self._write_on(queued, write)
+            return
+        try:
+            write.result()  # landed: `_write` took it out of `_unwritten` as it committed
+        except ConfigurationError:
+            self._unwritten.discard(queued)
+            raise  # a mistake in the app or in Bast, not an outage
+        except Exception as exc:
+            self._queue(queued, exc)
 
-    async def _write(self, batch: list[dict[str, Any]], *, retrying: bool = False) -> dict[tuple[int, str], int]:
+    def _write_on(self, queued: _Queued, write: "asyncio.Task[dict[tuple[int, str], int]]") -> None:
+        """The caller stopped waiting for `write`, its record's first write: the record is queued, counted as
+        such (R44), and left to `write` while it runs. Once it lands the record leaves the queue in its commit's
+        step (`_landed`); if it fails, the retry writes it."""
+        if write.done():  # it ended in the very step the caller's wait did (Cody L1)
+            if write.cancelled():
+                self._queue(queued, TimeoutError())
+            elif (exc := write.exception()) is not None:
+                self._queue(queued, exc)
+            return  # else landed, and already out of the counts
+        queued.writing = write
+        self._late.add(write)
+        self._queue(queued, TimeoutError())
+
+        def finished(task: "asyncio.Task[dict[tuple[int, str], int]]") -> None:
+            self._late.discard(task)
+            queued.writing = None
+            exc = None if task.cancelled() else task.exception()  # retrieved, so never reported as unhandled
+            if not task.cancelled() and exc is None:
+                return
+            if queued.dropped:  # it left the full queue while this write ran, and the write failed: it is lost
+                self._unwritten.discard(queued)
+                self._dropped += 1
+                self._outages.queued("a record", exc or TimeoutError(), dropped=1)
+            elif task.cancelled():
+                return  # `close`, past its bound, or the loop's end: the record stays queued, and counted
+            else:
+                logger.debug("AI usage record's late write failed (%s): the retry writes it", type(exc).__name__)
+
+        write.add_done_callback(finished)
+
+    @property
+    def _waiting_turn(self) -> int:
+        return len(self._turns)
+
+    def _abandon_other_loops(self) -> None:
+        """Forget the writes of event loops other than the running one (Cody M2): nothing here can wait on them,
+        and a loop that has closed never finishes them. Their records go back to the ordinary path: the retry
+        or `close` writes them (`record_id` keeps one that did land from counting twice)."""
+        loop = asyncio.get_running_loop()
+        for queued in [q for q, waiting_on in self._turns.items() if waiting_on is not loop]:
+            del self._turns[queued]  # its loop ended while it waited its turn: queued for the retry (Cody r3 L1)
+            self._pending.append(queued)
+        for task in [t for t in self._first_writes | self._late if t.get_loop() is not loop]:
+            self._first_writes.discard(task)
+            self._late.discard(task)
+            queued = self._first_of.pop(task, None)
+            if queued is not None and queued.writing is None and queued in self._unwritten:
+                self._pending.append(queued)  # its caller still waited for it, on that loop: queued for the retry
+        for queued in list(self._unwritten):
+            if queued.writing is not None and queued.writing.get_loop() is not loop:
+                queued.writing = None
+                if queued.dropped:  # out of the queue, and its write gone with its loop: lost
+                    self._unwritten.discard(queued)
+                    self._dropped += 1
+        if self._retrier is not None and self._retrier.get_loop() is not loop:
+            self._retrier = None
+
+    async def _write(self, batch: list[_Queued], *, retrying: bool = False) -> dict[tuple[int, str], int]:
         """`batch` as `AiUsage` rows and their costs added to the months' totals, in one context and transaction
         of its own, and the totals it committed, by (organization key, month). A conflicting increment (another
         writer's landed first) rolls the whole transaction back and tries again, up to `TOTAL_ATTEMPTS` times.
         A retry (`retrying`, or a second attempt) first skips the records whose `record_id` is already written:
-        a write that failed after its commit landed.
+        a write that failed after its commit landed. While it commits, each record carries the total its commit
+        makes (`_Queued.landing`); once committed, the records leave the counts (`_landed`).
 
         Every `InvalidInput` is taken for a conflict, as the model layer reports any integrity refusal so; a
         refusal that is not one (a NOT NULL a hand-edited migration added, say) costs `TOTAL_ATTEMPTS`
         transactions per write before the record is queued: a known cost of a broken schema (Cody S2)."""
+        try:
+            written = await self._write_once(batch, retrying=retrying)
+        except BaseException:
+            self._ended(batch, failed=True)
+            raise
+        self._ended(batch, failed=False)
+        return written
+
+    async def _write_once(self, batch: list[_Queued], *, retrying: bool) -> dict[tuple[int, str], int]:
+        """`_write`'s transactions, until one commits or the conflicts run out."""
+        fields = [queued.fields for queued in batch]
+        from bast.hooks import get_hooks
+
+        session = get_hooks().session
         for attempt in itertools.count(1):
-            try:
+
+            async def transaction(landed_check: bool = retrying or attempt > 1) -> dict[tuple[int, str], int]:
                 async with _writing():
-                    written = await _save_records(batch, landed_check=retrying or attempt > 1)
-                self._remember(written)  # committed: the context closed without an error
+                    written = await _save_records(fields, landed_check=landed_check)
+                    # The commit (the context's exit) makes these totals visible. Until it ends, the month's total
+                    # is the old one or this one: this transaction holds the total's row, so no other increment
+                    # can commit in between, and a check tells which it read by comparing (`_queued_micros`).
+                    for queued in batch:
+                        bucket = queued.bucket()
+                        queued.landing = None if bucket is None else written.get(bucket)
+                return written
+
+            try:
+                # Never cancelled inside the driver: a cancel (shutdown's, past its bound) stops it at a safe
+                # point, its connection invalidated and its transaction rolled back (17tnw2btr75).
+                written = await (
+                    transaction() if session is None
+                    else session.cancel_safely(transaction, deadline=self._deadline)
+                )
+                self._landed(batch, written)  # committed: the context closed without an error
                 return written
             except (InvalidInput, _Conflict):  # a unique key refused a row: an increment that lost, or a landed record
                 if attempt >= TOTAL_ATTEMPTS:
                     raise
+            finally:
+                for queued in batch:
+                    queued.landing = None
         raise AssertionError("unreachable")  # pragma: no cover
 
+    def _landed(self, batch: list[_Queued], written: dict[tuple[int, str], int]) -> None:
+        """`batch` is committed: its totals remembered (R40) and on its contexts (R43), and its records out of
+        the counts and the queue, in one step. A check whose read began before the commit and answers after it
+        still sees them, in the remembered total."""
+        self._remember(written)
+        landed = {id(queued) for queued in batch}
+        for queued in batch:
+            self._unwritten.discard(queued)
+        if any(id(queued) in landed for queued in self._pending):
+            self._pending = deque(queued for queued in self._pending if id(queued) not in landed)
+        _remember_on_owners(batch, written)
+
     def _queue(self, queued: _Queued, exc: BaseException) -> None:
+        self._unwritten.add(queued)
         dropped = 0
         if len(self._pending) >= RETRY_QUEUE_SIZE:
-            self._pending.popleft()
-            self._dropped += 1
-            dropped = 1
+            oldest = self._pending.popleft()
+            if oldest.retrying or (oldest.writing is not None and not oldest.writing.done()):
+                oldest.dropped = True  # a write of it still runs: still counted, lost only if that write fails
+            else:
+                self._unwritten.discard(oldest)
+                self._dropped += 1
+                dropped = 1
         self._pending.append(queued)
+        self._notify()
         if _outage(exc):
             self._outages.queued("a record", exc, queued=1, dropped=dropped)
         else:
@@ -560,64 +818,179 @@ class DatabaseUsage:
             self._retrier = loop.create_task(self._retry(), context=contextvars.Context())
 
     async def _retry(self) -> None:
-        """Write the queued records, a batch at a time, until none is left; wait longer after each failure."""
+        """Write the queued records, a batch at a time, until none is left; wait longer after each failure. It
+        stops between writes once `close` has begun (which writes the rest)."""
         wait = RETRY_FIRST_WAIT
-        while self._pending:
+        while self._pending and not self._draining:
             await asyncio.sleep(wait)
-            batch = list(itertools.islice(self._pending, RETRY_BATCH))
+            if self._draining:
+                return
+            self._abandon_other_loops()
+            batch = list(itertools.islice((q for q in self._pending if q.writing is None), RETRY_BATCH))
+            if not batch:
+                if running := {q.writing for q in self._pending if q.writing is not None}:
+                    # Every queued record's first write still runs: the first to end, or a record queued, wakes it.
+                    await self._until_changed(running)
+                continue  # (or the queue emptied while the retry slept)
+            self._retry_writing = True
+            for queued in batch:
+                queued.retrying = True
             try:
-                written = await asyncio.wait_for(
-                    self._write([queued.fields for queued in batch], retrying=True), RECORD_TIMEOUT
-                )
-            except Exception as exc:
+                # Not bounded here: a write cancelled inside the driver is torn down, not rolled back (see
+                # `RECORD_TIMEOUT`). The database's own timeouts (pool, lock, busy) end one that cannot proceed.
+                await self._write(batch, retrying=True)
+            except BaseException as exc:
+                self._lose_dropped(batch, exc)
+                if not isinstance(exc, Exception):
+                    raise
                 if _outage(exc):
                     self._outages.queued("a retry", exc)
                 else:
                     logger.error("AI usage retry failed (%s), not an outage: it is tried again", type(exc).__name__)
-                wait = min(wait * 2, RETRY_MAX_WAIT)
+                wait = min(max(wait, RETRY_FIRST_WAIT / 2) * 2, RETRY_MAX_WAIT)
                 continue
-            done = {id(queued) for queued in batch}  # by identity: a full queue may have dropped some meanwhile
-            self._pending = deque(queued for queued in self._pending if id(queued) not in done)
-            _remember_on_owners(batch, written)
-            wait = RETRY_FIRST_WAIT
+            finally:
+                self._retry_writing = False
+                for queued in batch:
+                    queued.retrying = False
+            wait = 0.0  # it landed: the next batch at once (a backlog drains at the batches' own pace, Vera r3 M1)
 
-    def _queued_micros(self, key: int, month: str) -> int:
-        """The cost this process still has queued for `key` and `month` (R44): not in the table yet."""
-        return sum(queued.fields["cost_micros"] for queued in self._pending if queued.bucket() == (key, month))
+    async def _drain(self, batch: list[_Queued], refused: set[int]) -> str:
+        """`close`'s write of `batch`: at once, or, if that fails, a record at a time. The name of the last
+        error, if any ("" if none)."""
+        try:
+            await self._write(batch, retrying=True)
+            return ""
+        except Exception as exc:
+            if len(batch) == 1:
+                refused.add(id(batch[0]))  # it stays unwritten: counted as lost
+                return type(exc).__name__
+        error = ""
+        for queued in batch:
+            if queued in self._unwritten:  # (a batch that failed after its commit landed)
+                error = await self._drain([queued], refused) or error
+        return error
+
+    def _lose_dropped(self, batch: list[_Queued], exc: BaseException) -> None:
+        """The retry's write of `batch` failed: those of its records that left the full queue meanwhile are
+        lost now, and counted (they were dropped, but kept counted while their write ran)."""
+        lost = [q for q in batch if q.dropped and q in self._unwritten]
+        for queued in lost:
+            self._unwritten.discard(queued)
+        if lost:
+            self._dropped += len(lost)
+            self._outages.queued("a retry", exc if isinstance(exc, Exception) else TimeoutError(), dropped=len(lost))
+
+    def _queued_micros(self, key: int, month: str, known: int) -> int:
+        """The cost of this process's records for `key` and `month` that `known` (the total read, or remembered)
+        does not hold yet (R44): being written, queued, or dropped from the queue while their write still runs.
+        One whose commit is in progress is in `known` once `known` reaches the total that commit makes."""
+        return sum(
+            queued.fields["cost_micros"]
+            for queued in self._unwritten
+            if queued.bucket() == (key, month) and (queued.landing is None or queued.landing > known)
+        )
 
     async def drained(self) -> None:
-        """Return once no record is queued for retry (tests, and operators who want the queue written)."""
+        """Return once no record is queued for retry or being written (tests, and operators who want the queue
+        written)."""
         loop = asyncio.get_running_loop()
-        while self._retrier is not None and not self._retrier.done() and self._retrier.get_loop() is loop:
-            await asyncio.wait({self._retrier})
+        while True:
+            self._abandon_other_loops()
+            if self._retrier is not None and not self._retrier.done():
+                await asyncio.wait({self._retrier})
+            elif writes := {task for task in self._first_writes if task.get_loop() is loop}:
+                await asyncio.wait(writes)  # a record's first write, still running: it lands, or the retry has it
+            elif self._waiting_turn:  # a record waiting its turn: it writes, or is queued
+                await self.changed()
+            elif self._pending and not self._draining:  # queued on a loop that has gone: retried on this one
+                self._retrier = loop.create_task(self._retry(), context=contextvars.Context())
+            else:
+                return
 
     async def close(self) -> None:
-        """At shutdown: stop the retry, make one last attempt at what is queued (at most `SHUTDOWN_DRAIN_TIMEOUT`
-        seconds in all), and log what could not be written. Each record is written in a transaction of its own,
-        so one that fails loses only itself; one queued while the drain runs (a late writer) is written too."""
+        """At shutdown, within `SHUTDOWN_DRAIN_TIMEOUT` seconds plus `SHUTDOWN_CANCEL_GRACE` for the writes it
+        cancels (6 s by default, Vera r5 L1): stop the retry (letting the write it is
+        in finish, within `SHUTDOWN_RETRY_GRACE`), and write the queue alongside the writes still running, never
+        waiting for all of them, so a write that hangs costs only its own record (Cody M1, Vera M1); once the
+        rest is written, a record whose first write still runs is written again alongside it, as that write
+        may never end (as 38bd2301's drain wrote every queued record). The queue goes a batch at a time; a batch
+        that fails is written a record at a time, so a record the database refuses loses only itself. A record
+        queued while the drain runs, or waiting its turn at `WRITES_MAX`, is written too. Past the bound, the
+        writes still running are cancelled (the only place one is, with the retry past its grace) and given
+        `SHUTDOWN_CANCEL_GRACE` seconds to end. Every record still unwritten then is logged as lost. A write
+        begun here waits on a lock no longer than the time left before the bound (`cancel_safely`'s deadline), so
+        a lock another connection never lets go cannot hold shutdown past it (Cody r4 M1)."""
         self._draining = True
-        lost, error = 0, ""
-        writing: _Queued | None = None
+        # Every write from here on gives up its lock wait by the bound, in the database itself (Cody r4 M1): a
+        # cancel at the bound then never waits on a statement, and none is left running to take a lock later.
+        self._deadline = asyncio.get_running_loop().time() + SHUTDOWN_DRAIN_TIMEOUT
+        self._notify()  # records waiting their turn queue themselves for the drain
+        stop_retry: asyncio.TimerHandle | None = None
+        error = ""
+        refused: set[int] = set()  # records the drain wrote alone and the database refused: not tried again
+        doubled: set[int] = set()  # records the drain wrote alongside their first write, which still ran
         try:
             async with asyncio.timeout(SHUTDOWN_DRAIN_TIMEOUT):
-                if self._retrier is not None:
-                    self._retrier.cancel()
-                    await asyncio.gather(self._retrier, return_exceptions=True)
-                    self._retrier = None
-                while self._pending:
-                    writing = self._pending.popleft()
-                    try:
-                        written = await self._write([writing.fields], retrying=True)
-                    except Exception as exc:
-                        lost, error = lost + 1, type(exc).__name__
-                    else:
-                        _remember_on_owners([writing], written)
-                    writing = None
+                self._abandon_other_loops()
+                retrier = self._retrier
+                if retrier is not None and not retrier.done():
+                    if not self._retry_writing:
+                        retrier.cancel()  # asleep, or waiting on first writes: nothing of its own to cut off
+                        await asyncio.gather(retrier, return_exceptions=True)
+                    else:  # it finishes the write it is in, within its grace
+                        stop_retry = asyncio.get_running_loop().call_later(SHUTDOWN_RETRY_GRACE, retrier.cancel)
+                while True:
+                    self._abandon_other_loops()
+                    ready = [
+                        q for q in self._pending if q.writing is None and not q.retrying and id(q) not in refused
+                    ]
+                    if ready:
+                        error = await self._drain(ready[:RETRY_BATCH], refused) or error
+                        continue
+                    # Nothing else to write: the queued records whose first write still runs are written
+                    # alongside it, as a hung write may never end (`record_id` keeps the one that lands second
+                    # from counting twice).
+                    alongside = [
+                        q for q in self._pending
+                        if q.writing is not None and not q.retrying and id(q) not in refused | doubled
+                    ]
+                    if alongside:
+                        doubled.update(id(q) for q in alongside)
+                        error = await self._drain(alongside[:RETRY_BATCH], refused) or error
+                        continue
+                    if not self._waiting_turn and all(id(q) in refused for q in self._unwritten):
+                        break  # every record is written but those the database refused
+                    busy: set[asyncio.Task[Any]] = set(self._first_writes)
+                    if self._retrier is not None and not self._retrier.done():
+                        busy.add(self._retrier)  # finishing the write it is in
+                    if not busy and not self._waiting_turn:
+                        break
+                    await self._until_changed(busy)  # the first to end, or a record queued
         except TimeoutError:
-            lost, error = lost + len(self._pending) + (writing is not None), "TimeoutError"
-            self._pending.clear()
+            error = "TimeoutError"
         finally:
+            # Past the bound, or with every record written: the writes still running are cancelled, and given
+            # their grace to end. On a clean close those are only first writes whose records the drain wrote
+            # alongside them, so they add nothing; the cancel is safe (`cancel_safely`: no statement is cut
+            # off, the transaction is rolled back, the connection never reused), and waiting for them would
+            # hold shutdown to the bound for nothing (Cody r3 L2, kept on purpose).
+            stuck: set[asyncio.Task[Any]] = set(self._first_writes)
+            if self._retrier is not None:
+                stuck.add(self._retrier)
+            stuck = {task for task in stuck if not task.done()}
+            for task in stuck:
+                task.cancel()
+            if stuck:
+                await asyncio.wait(stuck, timeout=SHUTDOWN_CANCEL_GRACE)
+            if stop_retry is not None:
+                stop_retry.cancel()
             self._draining = False
+            self._deadline = None
+            self._retrier = None
+        lost = len(self._unwritten)
+        self._unwritten.clear()
+        self._pending.clear()
         if lost:
             logger.warning(
                 "AI usage store (database): %d usage records could not be written before shutdown (%s) and are lost",
@@ -666,7 +1039,7 @@ class DatabaseUsage:
         read = 0 if total is None else total.total_micros
         own = 0 if owner is None or owner.ai_totals is None else owner.ai_totals.get((key, month), 0)
         known = max(read, self._remembered(key, month) or 0, own)
-        return from_micros(known + self._queued_micros(key, month))
+        return from_micros(known + self._queued_micros(key, month, known))
 
     def _remember(self, written: dict[tuple[int, str], int]) -> None:
         """Keep the totals a committed write left, for `WRITTEN_TOTAL_TTL` seconds (R40). A total only grows
@@ -749,6 +1122,16 @@ def _is_stale_delete(warning: Warning) -> bool:
         and kind.__module__ == "sqlalchemy.exc"
         and re.match(STALE_DELETE, str(warning)) is not None
     )
+
+
+def _record_timeout() -> float | None:
+    """`RECORD_TIMEOUT`, read when a record starts (tests set it, None to wait for every write)."""
+    return RECORD_TIMEOUT
+
+
+class _Backlogged(Exception):
+    """`WRITES_MAX` first writes ran through a caller's whole `RECORD_TIMEOUT`: the database is slow, so its
+    record is queued for the retry without a write of its own (logged as the store being unavailable)."""
 
 
 class _Conflict(Exception):

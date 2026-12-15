@@ -27,6 +27,7 @@ from tests.ai.usage_app import (
     in_org,
     new_organization,
     reply,
+    settled,
     tables,
 )
 
@@ -125,6 +126,7 @@ async def test_concurrent_calls_just_under_the_limit_all_pass_and_overshoot_by_a
     org = await new_organization("Acme")
     fake.script(*(reply() for _ in range(N_CONCURRENT + 1)))
     await _ask(org)  # 24 millionths: just under the limit of 30
+    await settled()
     all_checked = asyncio.Barrier(N_CONCURRENT)
     answer = fake.generate
 
@@ -134,6 +136,7 @@ async def test_concurrent_calls_just_under_the_limit_all_pass_and_overshoot_by_a
 
     monkeypatch.setattr(fake, "generate", after_every_check)
     await asyncio.wait_for(asyncio.gather(*(_ask(org) for _ in range(N_CONCURRENT))), timeout=10)
+    await settled()
     async with in_org(org):
         total = (await ai.usage()).total
     limit, one_call = Decimal("0.00003"), Decimal("0.000024")
@@ -156,6 +159,7 @@ async def test_concurrent_calls_that_retry_overshoot_by_at_most_every_attempt_of
     with fake_ai(app, no_backoff=True) as fake:
         fake.script(*(reply() for _ in range(N_CONCURRENT + 1)))
         await _ask(org)  # 24 millionths: just under the limit of 30
+        await settled()
         all_checked = asyncio.Barrier(N_CONCURRENT)
         answer = fake.generate
         attempts: dict[object, int] = {}
@@ -171,6 +175,7 @@ async def test_concurrent_calls_that_retry_overshoot_by_at_most_every_attempt_of
 
         monkeypatch.setattr(fake, "generate", fail_twice_after_every_check)
         await asyncio.wait_for(asyncio.gather(*(_ask(org) for _ in range(N_CONCURRENT))), timeout=10)
+        await settled()
         async with in_org(org):
             total = (await ai.usage()).total
         limit, one_attempt, attempts_per_call = Decimal("0.00003"), Decimal("0.000024"), 3
@@ -388,6 +393,7 @@ async def test_limit_seen_across_processes(fake: FakeDriver) -> None:
     hooks.ai = replace(runtime, usage=first)
     await _ask(org)
     await _ask(org)
+    await settled()  # the other process sees only what landed: under load a write can outlast its caller's wait
     hooks.ai = replace(runtime, usage=second)
     with pytest.raises(AiLimitReached):
         await _ask(org)
@@ -423,6 +429,7 @@ async def test_ai_usage_summary(fake: FakeDriver, monkeypatch: pytest.MonkeyPatc
     await _set_limit(org, "1.5")
     fake.script(reply())
     await _ask(org)
+    await settled()
     async with in_org(org):
         assert await ai.usage() == UsageSummary(month="2027-05", total=Decimal("0.000024"), limit=Decimal("1.5"))
         assert await ai.usage(month="2027-04") == UsageSummary(month="2027-04", total=Decimal(0), limit=Decimal("1.5"))

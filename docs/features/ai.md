@@ -627,18 +627,42 @@ asyncio.run(retention())
   closed in the same way.
 - **With the log-only store there is nothing to reach**, so nothing can fail.
 - **With the database store, a record that cannot be written in half a second is queued for retry.** The answer
-  is kept, and the caller waits no longer than that for its usage. The row waits in memory, in a queue of at
+  is kept, and the caller waits no longer than that for its usage. A write still running then is not
+  cancelled: it carries on in the background, and its row leaves the queue once it lands (a write cancelled
+  inside the database driver is torn down rather than rolled back, and on SQLite that could keep the file's
+  write lock held for good). At most 4 records' writes run at once (`WRITES_MAX`), waited for or
+  not: past them, a new record waits its turn within its half second, and if none comes it starts no write
+  of its own and waits in the queue for the background retry, which writes the queue in batches on one
+  connection. Each write holds a pooled connection for as long as the database takes, so the bound stays
+  well under the pool: with the default pool (5 connections, plus 10 overflow), usage holds at most 5
+  connections (4 writes and the retry's), and the app's own requests keep the other 10. A healthy database
+  writes a record in milliseconds, so the bound costs a caller no more than its turn in a burst. A limit check counts every record of the process from the moment it is made until
+  its commit makes it visible in the month's total, once: while it is being written, queued, or dropped from
+  a full queue while its write still runs. A write that fails, or one that ran on and then failed, is retried;
+  a retry is bounded by the database's own timeouts (pool, lock, busy), not by Bast's half second. The row
+  waits in memory, in a queue of at
   most 1,000 rows, and a background task writes it with backoff once the database answers again. When the
   queue is full, the oldest row is dropped. The warning (at most one a minute) says how many rows were queued
   and how many dropped since the last one. A limit check counts the queued rows' cost for their organization
-  and month. At shutdown, Bast makes one last attempt at the queue (5 seconds at most), a row at a time, so
-  one row the database refuses loses only itself; a row queued while it runs is written too. It logs how many
-  rows it could not write. A process that dies without shutting down (a crash, an out-of-memory kill) loses
+  and month. At shutdown, Bast makes one last attempt (6 seconds at most: 5 to write, then 1 for the writes it cancels to end): it stops the retry, giving the
+  write it is in a second to finish (past it, that write is cancelled, so a retry hung in its transaction
+  cannot hold the database's lock against the rest). A usage write is never cancelled while one of its
+  statements runs: cancelled, it stops once that statement returns, its transaction is rolled back and its
+  connection closed (never reused), and the drain writes its rows on a fresh connection. Bast writes the queue alongside the writes still running, never waiting
+  for all of them first, so a write that hangs costs only its own row. The queue goes in batches; a batch
+  the database refuses is written a row at a time, so one row it refuses loses only itself. A row queued
+  while it runs, or still waiting its turn behind the 4 writes, is written too. The background retry, too,
+  writes queued rows as soon as one is ready, whatever the other writes are doing. Only past the 5 seconds
+  are the writes still running cancelled. A write shutdown starts waits on a database lock no longer than
+  the time left (it sets the connection's lock wait, or SQLite's busy timeout, to that before each
+  statement), so a lock another connection holds and never lets go cannot keep shutdown past its bound:
+  that row is logged as lost. On MySQL and MariaDB the wait is whole seconds, rounded down. It logs how many rows it
+  could not write, every one of them. A process that dies without shutting down (a crash, an out-of-memory kill) loses
   its queue, and the queued rows' cost is then missing from the month's total. A driver whose `close()`
   fails at shutdown is logged (its name and the error's type), and the queue is still written. The row and its cost on the month's total are retried
-  together, and a write that timed out just after it committed is not counted twice: the retry finds its
-  `record_id` and skips it. The bounds are `RECORD_TIMEOUT`, `RETRY_QUEUE_SIZE` and
-  `SHUTDOWN_DRAIN_TIMEOUT` in `bast.ai.usage_store`.
+  together, and a row written twice (a write that failed just after it committed, then its retry) is not
+  counted twice: the retry finds its `record_id` and skips it. The bounds are `RECORD_TIMEOUT`, `WRITES_MAX`,
+  `RETRY_QUEUE_SIZE` and `SHUTDOWN_DRAIN_TIMEOUT` in `bast.ai.usage_store`.
 - **With the Redis store, a record that cannot be written is skipped:** the answer is kept, and the warning
   says how many records were skipped since the last one. That cost is missing from the month's total.
 

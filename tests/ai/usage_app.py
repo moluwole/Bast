@@ -110,9 +110,46 @@ def in_org(org: int | None, label: str = "test.call") -> Any:
     return bast.context(actor=SYSTEM, org=org, label=label)
 
 
-async def usage_rows() -> list[Any]:
+async def settled() -> None:
+    """Return once every record has been written or has failed at least once: no first write still running
+    past its caller's wait (`RECORD_TIMEOUT`), and no record queued untried behind slow writes
+    (`WRITES_MAX`). Under load either can be left (CI runs 49459926138 and 49461863599), and a test that
+    reads right after recording must not read before they land. A record whose write failed is not waited for
+    (`DatabaseUsage.drained` is that). Waits on the store's own events (`DatabaseUsage.changed`), never a clock."""
+    from bast.ai.usage_store import DatabaseUsage
+    from bast.hooks import get_hooks
+
+    ai = get_hooks().ai
+    if ai is None or not isinstance(ai.usage, DatabaseUsage):
+        return
+    store = ai.usage
+
+    async def settle() -> None:
+        while True:
+            if writes := set(store._first_writes):  # pyright: ignore[reportPrivateUsage]
+                await asyncio.wait(writes)
+            elif any(not q.failures for q in store._pending):  # pyright: ignore[reportPrivateUsage]
+                await store.changed()  # the retry writes them, or fails them once
+            else:
+                return
+
+    await asyncio.wait_for(settle(), timeout=10)
+
+
+def waiting_for_every_write(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The caller waits for its record's write however long it takes (no `RECORD_TIMEOUT`), so a test of what
+    that write does (its conflicts, its errors, its log) sees its outcome on any machine, however loaded: a write
+    that outlasts the caller's wait is a separate path, logged as a timeout (17tnw2btr75)."""
+    monkeypatch.setattr("bast.ai.usage_store.RECORD_TIMEOUT", None)
+
+
+async def usage_rows(*, settle: bool = True) -> list[Any]:
+    """Every `AiUsage` row, once the records' first writes have finished (`settled`, unless `settle` is False:
+    a test that holds one hanging)."""
     from bast.ai.models import AiUsage
 
+    if settle:
+        await settled()
     async with bast.context(actor=bast.system("reader"), org=None, label="test.read"):
         return await AiUsage.query().order_by("id").get()
 

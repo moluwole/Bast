@@ -55,10 +55,13 @@ class AiUsage(Model):
 
 
 class AiLimit(Model):
-    """An organization's monthly limit, overriding `AI_USAGE_LIMIT` (`organization_id` None: the app-wide row,
-    without `organizations`). A None limit means the default; 0 means no limit."""
+    """An organization's monthly limit, overriding `AI_USAGE_LIMIT`. A None limit means the default; 0 means no
+    limit."""
 
-    organization_id: int | None = field(unique=True)
+    organization_id: int = field(unique=True)
+    """The organization's id; `NO_ORGANIZATION` (0, which no id is) for the limit of the calls made with no
+    organization, as in `AiTotal`: a NULL key would let many such rows in, since NULL never equals NULL in a
+    unique key (ticket 17tnw2btr1c)."""
     limit_micros: int | None
 
     class Meta:

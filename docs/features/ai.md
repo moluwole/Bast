@@ -645,7 +645,10 @@ the whole app.
 With `database` on, `set_ai_limit` is an action served on the doors the app has, so an operator can set the
 current organization's limit: a number, `0` for no limit, or `null` to go back to `AI_USAGE_LIMIT`. A limit
 may have at most six decimal places and at most 9,000,000,000,000. Run with no organization, it sets the
-limit of the calls made with no organization.
+limit of the calls made with no organization: the `bast_ai_limits` row of organization `0`, as in
+`bast_ai_totals`. Each organization has one limit row, kept by a unique key. If two first limits for one
+organization are set at the same moment, one is kept and the other call is refused with "try again"; trying again
+updates the kept row.
 
 !!! warning "`0` lifts the cap: it does not block"
     A limit of `0` means **no limit** for that organization, even when `AI_USAGE_LIMIT` is set, so setting `0`

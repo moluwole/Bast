@@ -237,13 +237,60 @@ async def test_set_ai_limit_needs_policy(app: Bast) -> None:
 
 async def test_set_ai_limit_without_organization_sets_the_app_wide_row(app: Bast) -> None:
     from bast.ai.models import AiLimit
+    from bast.ai.usage_store import NO_ORGANIZATION
 
     _allow_setting_limits()
     await _set_limit(None, "2")
     await _set_limit(None, "3")
     async with in_org(None, "test.read"):
         [row] = await AiLimit.query().get()
-    assert (row.organization_id, row.limit_micros) == (None, 3_000_000)
+    assert (row.organization_id, row.limit_micros) == (NO_ORGANIZATION, 3_000_000)
+
+
+async def test_concurrent_first_limits_with_no_organization_make_one_row(app: Bast) -> None:
+    """Ticket 17tnw2btr1c: the app-wide row is keyed `NO_ORGANIZATION`, not NULL, so its unique key holds on every
+    database: N first `set_ai_limit` calls at once with no organization leave one row, whose limit is one of
+    theirs. A call that loses the race is refused, asked to try again, never a second row; its retry updates the row."""
+    from bast.ai.models import AiLimit
+    from bast.ai.usage_store import NO_ORGANIZATION
+
+    _allow_setting_limits()
+    limits = [str(n) for n in range(1, 13)]
+    results = await asyncio.gather(*(_set_limit(None, limit) for limit in limits), return_exceptions=True)
+    refused = [result for result in results if isinstance(result, BaseException)]
+    assert all(isinstance(error, InvalidInput) and "try again" in str(error) for error in refused), refused
+    assert len(refused) < len(limits)
+    async with in_org(None, "test.read"):
+        [row] = await AiLimit.query().get()
+    assert row.organization_id == NO_ORGANIZATION
+    assert row.limit_micros in {int(limit) * 1_000_000 for limit in limits}
+    assert await _runtime().usage.limit_for(None) == Decimal(row.limit_micros) / 1_000_000
+    await _set_limit(None, "13")  # a retry after the race updates the one row
+    async with in_org(None, "test.read"):
+        assert [(r.organization_id, r.limit_micros) for r in await AiLimit.query().get()] == [(NO_ORGANIZATION, 13_000_000)]
+
+
+def test_the_app_wide_limit_row_is_keyed_no_organization(app: Bast) -> None:
+    """The key is NOT NULL and unique: a NULL key would let many app-wide rows in (NULL never equals NULL)."""
+    from bast.ai.models import AiLimit
+
+    column = AiLimit.__table__.c.organization_id
+    assert not column.nullable
+    assert column.unique
+
+
+async def test_the_database_refuses_a_second_app_wide_limit_row(app: Bast) -> None:
+    """On every database: the unique key itself keeps one app-wide row, whatever writes it."""
+    from bast.ai.models import AiLimit
+    from bast.ai.usage_store import NO_ORGANIZATION
+
+    async with in_org(None, "test.write"):
+        await AiLimit(organization_id=NO_ORGANIZATION, limit_micros=1).save()
+    with pytest.raises(InvalidInput):
+        async with in_org(None, "test.write"):
+            await AiLimit(organization_id=NO_ORGANIZATION, limit_micros=2).save()
+    async with in_org(None, "test.read"):
+        assert [row.limit_micros for row in await AiLimit.query().get()] == [1]
 
 
 async def test_only_set_ai_limit_is_served(app: Bast) -> None:

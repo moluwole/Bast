@@ -167,6 +167,62 @@ def drop_tables_whole(script: Any) -> None:
         container.ops = _without_index_drops_of_dropped_tables(container.ops)
 
 
+_AI_LIMITS = "bast_ai_limits"
+_AI_LIMITS_KEY = "organization_id"
+
+_MERGE_APP_WIDE_AI_LIMITS = (
+    # The newest app-wide row is kept (the last limit set); MySQL and MariaDB refuse a subquery on the table a
+    # DELETE deletes from (error 1093) unless it is wrapped in a derived table, which every database reads.
+    f"DELETE FROM {_AI_LIMITS} WHERE {_AI_LIMITS_KEY} IS NULL AND id <> "
+    f"(SELECT newest FROM (SELECT MAX(id) AS newest FROM {_AI_LIMITS} WHERE {_AI_LIMITS_KEY} IS NULL) app_wide)",
+    # 0 is `bast.ai.usage_store.NO_ORGANIZATION`, written as a literal: a revision imports nothing from Bast.
+    f"UPDATE {_AI_LIMITS} SET {_AI_LIMITS_KEY} = 0 WHERE {_AI_LIMITS_KEY} IS NULL",
+)
+_UNKEY_APP_WIDE_AI_LIMIT = f"UPDATE {_AI_LIMITS} SET {_AI_LIMITS_KEY} = NULL WHERE {_AI_LIMITS_KEY} = 0"
+
+
+def key_app_wide_ai_limits(script: Any) -> None:
+    """Merge the app-wide `bast_ai_limits` rows into one keyed 0, in a revision that makes the key NOT NULL.
+
+    The `ai` feature's limits table keyed its app-wide row (the calls made with no organization) by a NULL
+    `organization_id` at first, and a unique key lets any number of NULL rows in, so concurrent first limits
+    could each insert one (ticket 17tnw2btr1c). The key is now `NO_ORGANIZATION`, 0, and NOT NULL. Autogenerate
+    writes that change for a database that has the old table, but not its data: before the column is made NOT
+    NULL, this puts the statements that keep the newest app-wide row and key it 0; in the downgrade, after the
+    column allows NULL again, the one that gives the row its NULL key back. Any other revision is left alone.
+    `script` is the `MigrationScript` Alembic hands `process_revision_directives`; it is changed in place.
+    """
+    for container in script.upgrade_ops_list:
+        container.ops = _around_key_change(container.ops, nullable=False)
+    for container in script.downgrade_ops_list:
+        container.ops = _around_key_change(container.ops, nullable=True)
+
+
+def _around_key_change(operations: list[Any], *, nullable: bool) -> list[Any]:
+    kept: list[Any] = []
+    for op in operations:
+        if not _changes_ai_limits_key(op, nullable=nullable):
+            kept.append(op)
+        elif nullable:
+            kept.extend([op, alembic_ops.ExecuteSQLOp(_UNKEY_APP_WIDE_AI_LIMIT)])
+        else:
+            kept.extend([*(alembic_ops.ExecuteSQLOp(sql) for sql in _MERGE_APP_WIDE_AI_LIMITS), op])
+    return kept
+
+
+def _changes_ai_limits_key(op: Any, *, nullable: bool) -> bool:
+    return (
+        isinstance(op, alembic_ops.ModifyTableOps)
+        and op.table_name == _AI_LIMITS
+        and any(
+            isinstance(inner, alembic_ops.AlterColumnOp)
+            and inner.column_name == _AI_LIMITS_KEY
+            and inner.modify_nullable is nullable
+            for inner in op.ops
+        )
+    )
+
+
 def _without_index_drops_of_dropped_tables(operations: list[Any]) -> list[Any]:
     dropped = {
         (op.schema, op.table_name) for op in operations if isinstance(op, alembic_ops.DropTableOp)

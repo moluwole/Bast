@@ -18,6 +18,7 @@ from bast._context import context, system
 from bast.audit import AuditEntry
 from bast.auth import issue_access_token
 from bast.errors import ConfigurationError
+from bast.mcp import actions as _mcp_actions  # noqa: F401  # registers the token model and actions once, outside any snapshot
 from bast.pipeline import run_action
 from bast.testing import TestClient
 from bast.testing.result import Result, Via
@@ -422,10 +423,14 @@ async def test_with_not_found_refusals_a_removed_member_is_still_closed_4442(rec
 # --- personal MCP tokens and custom MCP caller steps ----------------------------------------------------
 
 
-async def test_a_personal_token_acts_only_in_its_own_organization(client: TestClient, world: World) -> None:
-    from tests.support.mcp_tokens import make_token
+async def _token(client: TestClient, user: Any, org: int) -> str:
+    """A personal MCP token of `user` in organization `org`, made as a client makes one."""
+    created = await client.as_user(user, org).call("create_mcp_token", {"name": "laptop"})
+    return created.ok()["token"]
 
-    token = await make_token(world.ada.id, world.a)
+
+async def test_a_personal_token_acts_only_in_its_own_organization(client: TestClient, world: World) -> None:
+    token = await _token(client, world.ada, world.a)
     view = client.with_headers({"Authorization": f"Bearer {token}"})
 
     own = await view.call("list_notes", {"organization_id": world.a}, via="tool")
@@ -439,9 +444,8 @@ async def test_a_personal_token_acts_only_in_its_own_organization(client: TestCl
 
 async def test_a_personal_token_whose_user_left_the_organization_is_not_found(client: TestClient, world: World) -> None:
     from bast.organizations import Membership
-    from tests.support.mcp_tokens import make_token
 
-    token = await make_token(world.ada.id, world.b)
+    token = await _token(client, world.ada, world.b)
     async with context(actor=system("test"), org=None):
         membership = await Membership.where(user_id=world.ada.id, organization_id=world.b).first()
         assert membership is not None
@@ -516,3 +520,28 @@ async def test_a_custom_steps_own_refusal_is_the_same_not_found(custom_client: T
 
     assert own.ok() == {"organization_id": a.id, "roles": ["owner"], "notes": []}
     assert refusal(not_member) == refusal(unknown) == NOT_FOUND
+
+
+@pytest.fixture
+async def quiet_hiding_client(tmp_path: Path, settings: Settings, fresh_process: None) -> AsyncIterator[TestClient]:
+    update = {"organization_refusal": "not_found", "realtime_recheck_interval": 3600}
+    async with built_app(APP, FEATURES, tmp_path, settings.model_copy(update=update)) as built, TestClient(built) as c:
+        yield c
+
+
+async def test_with_not_found_refusals_a_refused_call_re_checks_and_closes_4442(quiet_hiding_client: TestClient) -> None:
+    from bast.organizations import Membership
+    from bast.realtime import CloseCode
+
+    client = quiet_hiding_client
+    ada = await client.users.create(org="A")
+    async with client.as_user(ada).websocket() as ws:
+        async with context(actor=system("test"), org=None):
+            membership = await Membership.where(user_id=ada.id).first()
+            assert membership is not None
+            await membership.delete()  # by hand: no event, and no periodic re-check for an hour
+
+        answer = await ws.call("header_notes")
+
+        assert (answer["type"], answer["error"]["code"]) == ("error", "not_found")
+        assert await ws.closed(timeout=5) == CloseCode.REMOVED  # the refusal re-checked the caller

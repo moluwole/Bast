@@ -142,7 +142,7 @@ curl -s localhost:8000/api/list-customers -H "Authorization: Bearer $TOKEN" \
   that header.
 - **The value** is an organization id: an integer, or a string of 1-18 digits. Anything else, or no
   value, is `422` "organization_id must be an organization id", after the credentials are checked (a bad
-  token is still `401`).
+  token is still `401`). GraphQL types the argument `Int`, which holds ids up to 2,147,483,647.
 - **In depth.** The pipeline checks that the validated argument equals the organization the call runs
   in, whoever runs it. A page runs in the signed-in session's organization: the argument cannot switch
   it, and a page passing another is refused with the same `404`. So is `bast.run_action(...)` given a

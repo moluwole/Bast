@@ -27,10 +27,11 @@ from typing import Any
 from opentelemetry.trace import SpanKind, Status, StatusCode
 
 from bast.errors import InvalidInput, NotFound, PolicyDenied, Unauthenticated
+from bast.hooks import OrganizationNotFound
 from bast.middleware import ActionCall, CallNext
 from bast.observability.telemetry import meter, tracer
 
-_DENIED = (PolicyDenied, Unauthenticated)
+_DENIED = (PolicyDenied, Unauthenticated, OrganizationNotFound)  # checked first: the last is a NotFound
 _INVALID = (InvalidInput, NotFound)
 
 

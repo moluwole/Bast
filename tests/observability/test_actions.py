@@ -287,3 +287,20 @@ async def test_unauthenticated_is_the_outcome_denied(app: Bast, otel: Telemetry)
     assert span.attributes is not None and span.attributes["bast.outcome"] == "denied"
     assert span.status.status_code is StatusCode.UNSET
     assert count(otel, **{"bast.action": "obs_unauth", "bast.outcome": "denied"}) == 1
+
+
+async def test_an_organization_that_is_not_the_callers_is_the_outcome_denied(app: Bast, otel: Telemetry) -> None:
+    """`OrganizationNotFound` is a NotFound for the client, but a refused caller for operators: probing
+    organization ids counts as denied, not invalid."""
+    from bast.hooks import OrganizationNotFound
+
+    call = ActionCall(
+        action="obs_org", via="rest", actor=system("test"), organization_id=1, headers={}, client=None, input={}
+    )
+
+    async def refuse() -> Any:
+        raise OrganizationNotFound(system("test"))
+
+    with pytest.raises(OrganizationNotFound):
+        await action_telemetry(call, refuse)
+    assert count(otel, **{"bast.action": "obs_org", "bast.outcome": "denied"}) == 1

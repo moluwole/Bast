@@ -8,7 +8,7 @@ queries see only the current organization's rows and writes are checked at the f
 """
 
 from bast.organizations.actions import AcceptInvitation, InviteMember, ListMembers, RemoveMember
-from bast.organizations.models import Invitation, Membership, Organization
+from bast.organizations.models import Invitation, Membership, MembershipStatus, Organization
 from bast.organizations.request import OrganizationStep
 
 __all__ = [
@@ -17,6 +17,7 @@ __all__ = [
     "InviteMember",
     "ListMembers",
     "Membership",
+    "MembershipStatus",
     "Organization",
     "OrganizationStep",
     "RemoveMember",

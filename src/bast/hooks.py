@@ -341,6 +341,12 @@ class ActorResolver(Protocol):
         ...
 
 
+type MembershipCheck = Callable[[int, int, str], Awaitable[bool]]
+"""An app's membership check (`Bast(membership_check=...)`): `await check(user_id, organization_id, role)` for an
+active membership, wherever one is resolved; only `True` lets the member act (see
+`bast.organizations.request.allowed_role`)."""
+
+
 @dataclass
 class Hooks:
     features: frozenset[str] = frozenset()
@@ -364,6 +370,7 @@ class Hooks:
     shutdown: tuple[Callable[[], Awaitable[None]], ...] = ()
     middleware: tuple["Middleware", ...] = ()
     action_middleware: tuple["ActionMiddleware", ...] = ()
+    membership_check: MembershipCheck | None = None
 
 
 _hooks: Hooks = Hooks()

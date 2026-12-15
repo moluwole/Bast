@@ -11,7 +11,9 @@ the app for migrations):
    where the `jobs` feature reads `config/schedule.py` from. Features given in code without a
    `config_package` read no schedule (no file is imported from the working directory). `bast.modules.resolve` checks them (known names, dependencies, installed
    packages, the settings each module needs); any problem is a `ConfigurationError`, as is
-   `mcp_caller_steps` (the MCP door's own caller steps) without `mcp`. `middleware` and
+   `mcp_caller_steps` (the MCP door's own caller steps) without `mcp`, and `membership_check` (an
+   `async def check(user_id, organization_id, role) -> bool` asked about every active membership a
+   caller acts through) without `organizations` or not async. `middleware` and
    `action_middleware` are read the same way, each independently: the given list (`[]` is none),
    else the same name in the config package's `app.py` (nothing when features were given in code
    without a `config_package`). The settings then become the process-wide settings, and the CORS
@@ -56,6 +58,7 @@ engine's connections (if any) are closed.
 """
 
 import importlib
+import inspect
 import logging
 import os
 import pkgutil
@@ -84,7 +87,7 @@ from bast.doors import served
 from bast.errors import ConfigurationError, TooLarge
 from bast.graphql import PATH as GRAPHQL_PATH
 from bast.graphql import GraphQLApp, build_schema, uploads_served
-from bast.hooks import CallerStep
+from bast.hooks import CallerStep, MembershipCheck
 from bast.middleware import Middleware, request_middleware, wrap
 from bast.middleware import action_middleware as _action_middleware
 from bast.modules import import_packages, install_modules, resolve
@@ -115,6 +118,18 @@ def _configured_features(modules: Sequence[str], config_package: str = "config")
     return ()
 
 
+def _checked_membership_check(check: MembershipCheck | None, features: frozenset[str]) -> MembershipCheck | None:
+    """`check`, if the app may have it: it needs `organizations` and must be async (a function or a callable
+    object whose `__call__` is); `ConfigurationError` otherwise."""
+    if check is None:
+        return None
+    if "organizations" not in features:
+        raise ConfigurationError("membership_check needs the 'organizations' feature: it checks memberships")
+    if not (inspect.iscoroutinefunction(check) or inspect.iscoroutinefunction(getattr(check, "__call__", None))):
+        raise ConfigurationError("membership_check must be an async function: async def check(user_id, organization_id, role)")
+    return check
+
+
 class Bast:
     """The ASGI application serving every registered action (see the module docstring)."""
 
@@ -129,6 +144,9 @@ class Bast:
     mcp_caller_steps: tuple[CallerStep, ...] | None
     """The caller steps the MCP door runs instead of its own (the personal token step, then the REST steps);
     None: its own. With `organizations`, REST's organization rules still run after them."""
+    membership_check: MembershipCheck | None
+    """The app's membership check (`Bast(membership_check=...)`, see `bast.organizations.request.allowed_role`);
+    None: a member acts while their membership is active."""
     credential_steps: "tuple[CredentialStep | BuiltinCredentials, ...] | None"
     """The app's own credential steps (`bast.auth.CredentialStep`, and `BUILTIN_CREDENTIALS` where Bast's own
     step runs), as given and checked; None: Bast's own step alone."""
@@ -157,6 +175,7 @@ class Bast:
         action_middleware: Iterable[object] | None = None,
         mcp_caller_steps: Sequence[CallerStep] | None = None,
         credential_steps: "Sequence[CredentialStep | BuiltinCredentials] | None" = None,
+        membership_check: MembershipCheck | None = None,
     ) -> None:
         self.settings = settings if settings is not None else get_settings()
         self.modules = tuple(modules)
@@ -177,6 +196,7 @@ class Bast:
             from bast.auth.credentials import check_credential_steps
 
             self.credential_steps = check_credential_steps(credential_steps)
+        self.membership_check = _checked_membership_check(membership_check, self.features)
         if (middleware is None or action_middleware is None) and self.config_package is not None:
             configured, configured_action = find_middleware(self.config_package)
             middleware = configured if middleware is None else middleware
@@ -218,6 +238,7 @@ class Bast:
         routes = self._routes()
 
         self._hooks = install_modules(self.features, self)
+        self._hooks.membership_check = self.membership_check
         if csrf is not None:
             # The cross-site guard covers the doors a browser page could spend ambient trust on (REST, GraphQL,
             # storage's signed links); /mcp has its own Origin check, and /health and routes outside the doors

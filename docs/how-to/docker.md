@@ -405,8 +405,8 @@ by a development build, from its GitHub repository at the commit `uv.lock` pins.
 git only in that second case. Nothing is published, signed or pushed to a registry for Bast, and no
 registry account exists for it.
 
-**The later path.** If an official image is published, once there is a release to put in it, the
-decisions still to make are:
+**The later path.** There is now a release to put in an image (`2.0.0a1`), but no official image yet.
+If one is published, the decisions still to make are:
 
 - **A registry:** which one, and who may push to it. This has not been chosen.
 - **Signing:** keyless signing with cosign, so the image is tied to the CI run that built it and there is

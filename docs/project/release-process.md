@@ -130,10 +130,6 @@ If any is missing, fix it before you push a tag.
    `pyproject.toml` in step with the stage (`tests/release` fails if it is not). Merge it once CI passes,
    the `Release` dry run included.
 
-    For 2.0.0a1, the version, metadata and changelog entry are already on `main`. Its preparation pull
-    request only sets the changelog date to the tag date, moves anything added under `Unreleased` since
-    into the `2.0.0a1` section, and names the `Unreleased` section of the upgrade guide `2.0.0a1` (it lists
-    what changed since the development snapshots of `main`).
 2. **Rehearse on TestPyPI.** In Actions > Release, run the workflow on `main`. When it finishes,
    install from TestPyPI in a clean environment; TestPyPI does not have Bast's dependencies, so take
    them from PyPI:
@@ -157,7 +153,8 @@ If any is missing, fix it before you push a tag.
     ```
 
 4. **Approve the upload.** The run waits at `publish-pypi` for a `pypi` environment reviewer. Check
-   that `build` and `smoke` passed for this tag, then approve.
+   that `build` and `smoke` passed for this tag, then approve. Nothing is uploaded until a reviewer
+   approves, so the release is not on PyPI while the run shows as waiting.
 5. **Check the result.** Open `https://pypi.org/project/Bast/VERSION/`, then:
 
     ```sh
@@ -165,8 +162,15 @@ If any is missing, fix it before you push a tag.
     pip install "Bast==VERSION" && panther --help
     ```
 
+    PyPI's simple index, which pip reads, can take a minute or two to list a new upload after the
+    project page shows it. If pip says `No matching distribution found for Bast==VERSION` straight
+    after the upload, wait a couple of minutes and try again before treating it as a failure
+    (`pip install --no-cache-dir` rules out pip's own cache).
+
 6. **Write the GitHub release** for the tag, from the changelog section, marked as a pre-release for an
    `a`, `b` or `rc` version.
+7. **Record it in the docs.** In a pull request, update the **Released** row in [Releases](releases.md)
+   with the date and the PyPI and GitHub release links.
 
 ## Pre-releases and the 1.x series
 

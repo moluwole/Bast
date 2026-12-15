@@ -20,6 +20,7 @@ from typing import Any
 
 from bast import Action, Context, Job, Model, field, policy
 from bast._context import Actor
+from bast.events import CREDENTIALS_CHANGED
 from bast.subscriptions import subscription
 
 runs: list[tuple[Actor, int | None, str | None]] = []
@@ -84,6 +85,8 @@ class EndSession(Action):
             if session is not None:
                 await session.delete()
                 ended = 1
+                # The user's open sockets are re-checked now, not at REALTIME_RECHECK_INTERVAL.
+                ctx.emit(CREDENTIALS_CHANGED, {"actor_type": "user", "actor_id": str(session.user_id)})
         return {"ended": ended}
 
 

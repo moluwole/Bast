@@ -20,7 +20,7 @@ refuses them.
 
 import inspect
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final, Protocol, final
 
 from bast._context import Actor
@@ -117,6 +117,10 @@ def check_credential_steps(steps: Sequence[object]) -> tuple["CredentialStep | B
             "own, so no step after it would ever be asked"
         )
     for step in checked:
+        if inspect.isclass(step):
+            raise ConfigurationError(
+                f"credential_steps takes an instance of each step: give {step.__name__}(), not the class"
+            )
         if step is not BUILTIN_CREDENTIALS and not inspect.iscoroutinefunction(getattr(step, "authenticate", None)):
             raise ConfigurationError(
                 f"credential step {type(step).__name__} needs an `async def authenticate(self, headers)` method"
@@ -187,7 +191,7 @@ async def _user_caller(credential: Credential) -> Caller:
         )
         if user_check_deferred():
             return pending  # the organizations step checks the account, with the membership when it needs one
-        return replace(await confirm_user(pending), credential_id=credential.id)
+        return await confirm_user(pending)  # it keeps the credential_id
     async with lookup(_LOOKUP_LABEL):
         roles = await _active_user_roles(credential.user_id, credential.generation)
     return Caller(Actor(type="user", id=actor.id, roles=roles), None, credential_id=credential.id)

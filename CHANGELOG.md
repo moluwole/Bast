@@ -26,6 +26,13 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   and run beside the app's steps only when the list ends with `BUILTIN_CREDENTIALS`. See
   [your own credentials](https://bast.readthedocs.io/en/latest/features/auth/#your-own-credentials).
 
+### Security
+
+- **The realtime handshake's cookies no longer reach caller steps** (17tnw2btzf0). A browser sends its
+  cookies to a WebSocket any page opens, since WebSockets are not bound by CORS. So a caller step that read
+  a cookie could have signed in a socket a page on another origin opened. A connection's credential is now
+  only ever its `auth` message's. No step of Bast's reads cookies.
+
 ## [2.0.0a1] - 2026-12-15
 
 The first pre-release of Bast 2 on PyPI. Bast 2 is a rewrite: it shares the name, the `panther` command

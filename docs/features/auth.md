@@ -361,6 +361,7 @@ from datetime import UTC, datetime
 from bast import Action, Bast, Context
 from bast.auth import Credential
 from bast.errors import Unauthenticated
+from bast.events import CREDENTIALS_CHANGED
 
 # Your own table, a global model: token_hash, uid, user_id, generation, expires_at.
 # At sign-in, store generation=user.session_generation or 0.
@@ -395,6 +396,8 @@ class EndSession(Action):
         session = await Session.where(uid=ctx.credential_id).first()
         if session is not None:
             await session.delete()
+            # Re-check the user's open sockets now, not at REALTIME_RECHECK_INTERVAL.
+            ctx.emit(CREDENTIALS_CHANGED, {"actor_type": "user", "actor_id": str(session.user_id)})
         return {"ok": True}
 
 
@@ -421,7 +424,9 @@ What Bast guarantees:
   session. It is None for Bast's own tokens, API keys, jobs and `bast.context()` blocks. It is not recorded in
   the audit log and not shown in reprs. Give an id that names the credential, never its secret.
 - **Ambiguous credentials are refused before any step runs.** An `Authorization` or `X-API-Key` header sent
-  twice, or both headers together, is a `422 validation_error`, as with Bast's own tokens.
+  twice, or both headers together, is a `422 validation_error`, as with Bast's own tokens. Those two headers
+  only: a step that reads another header gets its first value, so refuse a repeated one yourself
+  (`headers.getlist(name)` has them all).
 - **Steps run in order, in the doors' one read-only caller lookup.** A step may query the database (keep the
   token table a global model, `Meta.global_model = True`) but never write to it, so expiry does not slide on
   use. Bast's own check of the account and membership follows in the same transaction: two statements in all.
@@ -433,13 +438,16 @@ Where the steps run:
   replaces Bast's own.
 - **The [realtime](realtime.md) WebSocket and GraphQL subscriptions.** The steps run at `auth`, on each call
   and at each re-check. A credential arrives there only as the `auth` message's `token` (given to the steps
-  as `Authorization: Bearer <token>`), so a credential kept in a cookie cannot open a connection. A session
-  that ends or expires is refused on the next call. Its connection is closed with `4441`, not the app's own
-  code, at the next re-check (within `REALTIME_RECHECK_INTERVAL`); until then its subscriptions keep
-  delivering.
+  as `Authorization: Bearer <token>`). The handshake's cookies are never given to the steps: a browser sends
+  them to a socket any page opens, since WebSockets are not bound by CORS. So a credential kept in a cookie
+  cannot open a connection. A session that ends or expires is refused on the next call. Its connection is
+  closed with `4441`, not the app's own code, at the next re-check: within `REALTIME_RECHECK_INTERVAL`, or at
+  once when the app emits `bast.events.CREDENTIALS_CHANGED` for the user, as `EndSession` above does. Until
+  then its subscriptions keep delivering.
 - **Public actions.** They still resolve the credential and refuse a bad or expired one; they run in no
   organization.
-- **The test client.**
+- **The test client.** `client.call(..., via=...)` runs the same steps on every door, `internal` included,
+  so a test signs in with the app's own token as a real caller would.
 - **Not the [page door](sign-in.md),** which keeps its own cookie sign-in.
 
 Bast's own tokens:
@@ -463,6 +471,8 @@ Also:
   with no credential header. A request with a credential header passes the guard. That is safe only while
   nothing sends `Access-Control-Allow-Credentials` to other origins (Bast never does). So have such a step
   return None for a request that carries `Authorization` or `X-API-Key`.
+- **The audit log** records a refused credential only when it came in an `Authorization` or `X-API-Key`
+  header. Record a step's own refusals of other headers yourself if you need them.
 
 ## Security considerations
 
@@ -529,7 +539,7 @@ Also:
 | `'auth' needs: pip install 'Bast[auth]'` | start-up | install the extra |
 | `401 unauthenticated`: `Invalid email or password` | login | wrong address or password (or an inactive account) |
 | `401 unauthenticated`: `Invalid or expired refresh token` | refresh | the token was used, logged out, expired, or from before a sign-out; sign in again |
-| `credential_steps needs the 'auth' feature: ...`, `... needs at least one step ...`, `... needs an async def authenticate(self, headers) method`, `BUILTIN_CREDENTIALS may appear only once ...`, `BUILTIN_CREDENTIALS must be last ...` | start-up | fix `Bast(credential_steps=...)` ([your own credentials](#your-own-credentials)) |
+| `credential_steps needs the 'auth' feature: ...`, `... needs at least one step ...`, `... needs an async def authenticate(self, headers) method`, `credential_steps takes an instance of each step ...`, `BUILTIN_CREDENTIALS may appear only once ...`, `BUILTIN_CREDENTIALS must be last ...` | start-up | fix `Bast(credential_steps=...)` ([your own credentials](#your-own-credentials)) |
 | `401 unauthenticated`: `Invalid credentials` | any door | with `credential_steps`, no step recognised the `Authorization` or `X-API-Key` header (Bast's own tokens are off unless `BUILTIN_CREDENTIALS` is listed) |
 | `resolve_request runs Bast's own credential step, which this app's credential_steps leave out: ...` | `resolve_request` | the app turned Bast's own step off: resolve callers through the doors, or end `credential_steps` with `BUILTIN_CREDENTIALS` |
 | `422 validation_error` with `String should have at least 12 characters` under `password` | register, reset | the password is too short |

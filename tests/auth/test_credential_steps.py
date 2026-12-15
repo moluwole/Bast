@@ -79,7 +79,11 @@ def shop(tmp_path: Path, settings: Settings, fresh_process: None) -> ShopFactory
 
     @asynccontextmanager
     async def build(
-        *, steps: Sequence[Any] | None = None, features: Sequence[str] = FEATURES, **overrides: Any
+        *,
+        steps: Sequence[Any] | None = None,
+        features: Sequence[str] = FEATURES,
+        mcp_caller_steps: Sequence[Any] | None = None,
+        **overrides: Any,
     ) -> AsyncIterator[TestClient]:
         sys.modules.pop(SHOP, None)
         configured = settings.model_copy(
@@ -96,6 +100,7 @@ def shop(tmp_path: Path, settings: Settings, fresh_process: None) -> ShopFactory
             features=tuple(features),
             settings=configured,
             credential_steps=[AppSessions()] if steps is None else steps,
+            mcp_caller_steps=mcp_caller_steps,
         )
         engine = app.database.engine
         try:
@@ -367,6 +372,7 @@ def _build(settings: Settings, tmp_path: Path, **options: Any) -> Bast:
         ({"features": ("database",), "credential_steps": [AppSessions()]}, "needs the 'auth' feature"),
         ({"credential_steps": []}, "at least one"),
         ({"credential_steps": [object()]}, "authenticate"),
+        ({"credential_steps": [AppSessions]}, "an instance"),
         ({"credential_steps": [BUILTIN_CREDENTIALS, BUILTIN_CREDENTIALS]}, "once"),
         ({"credential_steps": [BUILTIN_CREDENTIALS, AppSessions()]}, "last"),
     ],
@@ -546,6 +552,40 @@ async def test_no_credential_costs_no_caller_query(client: TestClient) -> None:
 # --- an open connection learns its session ended ----------------------------------------------------
 
 
+class CookieSessions:
+    """An app step that reads its session from a cookie, as a browser app's might."""
+
+    def __init__(self) -> None:
+        self.cookies: list[str | None] = []
+
+    async def authenticate(self, headers: Mapping[str, str]) -> Credential | None:
+        from tests.apps.sessionshop import AppSession
+
+        cookie = headers.get("cookie")
+        self.cookies.append(cookie)
+        if cookie is None or not cookie.startswith("sid="):
+            return None
+        row = await AppSession.where(token_hash=_hash(cookie.removeprefix("sid="))).first()
+        return None if row is None else Credential(user_id=row.user_id, generation=row.generation, id=row.uid)
+
+
+async def test_a_cookie_on_the_realtime_handshake_never_reaches_a_step(shop: ShopFactory) -> None:
+    """WebSockets are not bound by CORS, so a browser sends its cookies to a socket any page opens: the
+    connection's credential is only ever the `auth` message's."""
+    step = CookieSessions()
+    async with shop(steps=[step], features=("database", "auth", "realtime")) as client:
+        ada = await client.users.create()
+        token, _ = await sign_in(ada)
+        assert (await client.with_headers({"Cookie": f"sid={token}"}).call("who_am_i", via="rest")).ok()["id"] == str(ada.id)
+        step.cookies.clear()
+        async with client.anonymous().websocket(
+            authenticate=False, headers={"cookie": f"sid={token}", "origin": client.app.settings.app_url}
+        ) as socket:
+            answer = await socket.auth()
+            assert answer.get("actor", {}).get("type") != "user", answer
+        assert step.cookies and set(step.cookies) == {None}
+
+
 async def test_a_realtime_connection_closes_once_its_app_session_is_ended(shop: ShopFactory) -> None:
     async with shop(realtime_recheck_interval=1) as client:
         acme = await client.orgs.create("Acme")
@@ -554,6 +594,23 @@ async def test_a_realtime_connection_closes_once_its_app_session_is_ended(shop: 
         async with client.with_headers(bearer(token, acme.id)).websocket() as ws:
             await end(uid)
             assert await ws.closed(timeout=6) == 4441
+
+
+async def test_a_sign_out_that_raises_credentials_changed_closes_the_users_sockets_at_once(
+    shop: ShopFactory,
+) -> None:
+    """`end_session` emits `bast.events.CREDENTIALS_CHANGED`: the user's sockets are re-checked then, not at the
+    interval (an hour here)."""
+    async with shop(realtime_recheck_interval=3600) as client:
+        acme = await client.orgs.create("Acme")
+        ada = await client.users.create(org=acme, role="owner")
+        token, _ = await sign_in(ada)
+        other, _ = await sign_in(ada)
+        async with client.with_headers(bearer(token, acme.id)).websocket() as ws:
+            assert (await client.with_headers(bearer(token, acme.id)).call("end_session")).ok() == {"ended": 1}
+            assert await ws.closed(timeout=6) == 4441
+        async with client.with_headers(bearer(other, acme.id)).websocket() as ws:  # the other session lives on
+            assert (await client.with_headers(bearer(other, acme.id)).call("who_am_i")).ok()["id"] == str(ada.id)
 
 
 async def test_a_graphql_subscription_ends_once_its_app_session_is_ended(shop: ShopFactory) -> None:
@@ -573,23 +630,23 @@ async def test_a_graphql_subscription_ends_once_its_app_session_is_ended(shop: S
 # --- the MCP door's own caller steps replace the credential steps there ---------------------------------
 
 
-async def test_mcp_caller_steps_replace_the_credential_steps_on_the_mcp_door(
-    settings: Settings, tmp_path: Path, fresh_process: None
-) -> None:
+async def test_mcp_caller_steps_replace_the_credential_steps_on_the_mcp_door(shop: ShopFactory) -> None:
     from bast.hooks import Caller
 
-    class ToolsAsAda:
-        async def resolve(self, spec: Any, headers: Any, caller: Caller) -> Caller:
-            return caller  # anonymous: the app's credential steps are not asked
+    tools = Actor(type="service", id="tools", roles=frozenset({"owner"}))
 
-    app = _build(
-        settings, tmp_path, features=("database", "auth", "mcp"), credential_steps=[AppSessions()],
-        mcp_caller_steps=[ToolsAsAda()],
-    )
-    assert get_hooks().tool_callers is not None and len(get_hooks().tool_callers or ()) == 1
-    assert any(type(step).__name__ == "AppCredentialSteps" for step in get_hooks().callers)
-    await app.database.engine.dispose()
-    bast_db.reset()
+    class FixedTools:
+        async def resolve(self, spec: Any, headers: Any, caller: Caller) -> Caller:
+            return Caller(tools, None)  # the MCP door's own: the app's credential steps are not asked
+
+    async with shop(features=("database", "auth", "mcp"), mcp_caller_steps=[FixedTools()]) as client:
+        ada = await client.users.create(roles=["owner"])
+        token, uid = await sign_in(ada)
+        view = client.with_headers(bearer(token))
+        on_mcp = (await view.call("who_am_i", via="tool")).ok()
+        assert (on_mcp["type"], on_mcp["id"], on_mcp["credential_id"]) == ("service", "tools", None)
+        on_rest = (await view.call("who_am_i", via="rest")).ok()  # the other doors still run the app's step
+        assert (on_rest["id"], on_rest["credential_id"]) == (str(ada.id), uid)
 
 
 # --- resolve_request, which runs Bast's own step only ---------------------------------------------------

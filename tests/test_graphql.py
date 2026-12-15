@@ -280,9 +280,9 @@ async def test_public_and_other_fields_in_one_request_resolve_their_own_caller(
     publicness: list[bool] = []
     real = graphql_door.resolve_caller
 
-    async def spy(spec: Any, headers: Any, settings: Any) -> Any:
+    async def spy(spec: Any, headers: Any, settings: Any, **options: Any) -> Any:
         publicness.append(spec.policy == "public")
-        return await real(spec, headers, settings)
+        return await real(spec, headers, settings, **options)
 
     monkeypatch.setattr(graphql_door, "resolve_caller", spy)
 
@@ -853,7 +853,7 @@ async def test_root_field_cap_unchanged_with_relations(
 async def test_query_depth_is_limited(client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[object] = []
 
-    async def spy(spec: Any, headers: Any, settings: Any) -> Any:
+    async def spy(spec: Any, headers: Any, settings: Any, **options: Any) -> Any:
         calls.append(headers)
         raise AssertionError("must not run")
 
@@ -1056,9 +1056,9 @@ async def test_root_fields_and_aliases_are_capped(
     calls: list[object] = []
     real = graphql_door.resolve_caller
 
-    async def spy(spec: Any, headers: Any, settings: Any) -> Any:
+    async def spy(spec: Any, headers: Any, settings: Any, **options: Any) -> Any:
         calls.append(headers)
-        return await real(spec, headers, settings)
+        return await real(spec, headers, settings, **options)
 
     monkeypatch.setattr(graphql_door, "resolve_caller", spy)
     limit = app.settings.graphql_max_root_fields

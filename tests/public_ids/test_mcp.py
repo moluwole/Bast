@@ -162,7 +162,9 @@ async def test_a_tampered_cursor_is_refused(app: Bast) -> None:
     for name in ("Ada", "Bob"):
         await _call(app, member, "tool_add_customer", {"name": name})
     cursor = body(await _call(app, member, "tool_list_customers", {"first": 1}))["next_cursor"]
-    flipped = cursor[:-1] + ("A" if cursor[-1] != "A" else "B")
+    from tests.support.public_ids import tampered
+
+    flipped = tampered(cursor)
     for after in (flipped, "1", "zz"):
         refused = error(await _call(app, member, "tool_list_customers", {"first": 1, "after": after}))
         assert refused["code"] == "validation_error", (after, refused)

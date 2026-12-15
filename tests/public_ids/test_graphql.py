@@ -112,8 +112,10 @@ async def test_a_guessed_integer_or_another_organizations_uuid_is_not_found(clie
 
 
 def _flipped(cursor: str) -> str:
-    """`cursor` with one character changed: no longer what the server sealed."""
-    return cursor[:-1] + ("A" if cursor[-1] != "A" else "B")
+    """`cursor` with one bit changed: no longer what the server sealed."""
+    from tests.support.public_ids import tampered
+
+    return tampered(cursor)
 
 
 async def test_a_tampered_or_foreign_cursor_is_refused(client: httpx.AsyncClient) -> None:

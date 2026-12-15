@@ -94,6 +94,16 @@ async def make_order(member: Member, total: str = "12.50") -> tuple[Customer, Or
         return customer, order
 
 
+def tampered(cursor: str) -> str:
+    """A sealed `cursor` with one bit of its middle byte flipped. Changing the last base64 character instead
+    may leave the decoded bytes the same (its unused low bits), so the cursor would still be valid."""
+    import base64
+
+    raw = bytearray(base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)))
+    raw[len(raw) // 2] ^= 0x01
+    return base64.urlsafe_b64encode(bytes(raw)).decode().rstrip("=")
+
+
 def uid(record: Any) -> str:
     """The public id the app-wide setting generated on `record`, as text."""
     value: object = getattr(record, "uid")

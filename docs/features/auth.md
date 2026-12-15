@@ -439,8 +439,8 @@ Where the steps run:
 - **The [realtime](realtime.md) WebSocket and GraphQL subscriptions.** The steps run at `auth`, on each call
   and at each re-check. A credential arrives there only as the `auth` message's `token` (given to the steps
   as `Authorization: Bearer <token>`). The handshake's cookies are never given to the steps: a browser sends
-  them to a socket any page opens, since WebSockets are not bound by CORS. So a credential kept in a cookie
-  cannot open a connection. A session that ends or expires is refused on the next call. Its connection is
+  them with a socket that a page on any allowed origin opens, CORS-allowed ones included, since WebSockets
+  are not bound by CORS. So a credential kept in a cookie cannot open a connection. A session that ends or expires is refused on the next call. Its connection is
   closed with `4441`, not the app's own code, at the next re-check: within `REALTIME_RECHECK_INTERVAL`, or at
   once when the app emits `bast.events.CREDENTIALS_CHANGED` for the user, as `EndSession` above does. Until
   then its subscriptions keep delivering.

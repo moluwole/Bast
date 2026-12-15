@@ -39,10 +39,10 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Security
 
-- **The realtime handshake's cookies no longer reach caller steps** (17tnw2btzf0). A browser sends its
-  cookies to a WebSocket any page opens, since WebSockets are not bound by CORS. So a caller step that read
-  a cookie could have signed in a socket a page on another origin opened. A connection's credential is now
-  only ever its `auth` message's. No step of Bast's reads cookies.
+- **The realtime handshake's cookies are never given to caller steps** (17tnw2btzf0). A connection's
+  credential is only ever its `auth` message's, even for a socket that a page on a CORS-allowed origin
+  opens with the browser's cookies. No step of Bast's reads cookies; this keeps a cookie-reading credential
+  step (new above) from signing a socket in.
 
 ## [2.0.0a1] - 2026-12-15
 

@@ -191,6 +191,30 @@ async def test_an_organization_argument_checks_the_steps_user_on_every_door(clie
     assert refused.failed_with("not_found")
 
 
+async def test_one_graphql_request_resolves_each_argument_organization_on_its_own(client: TestClient) -> None:
+    """The per-request caller is cached by the organization argument's value too: a member of two
+    organizations gets each one's role in one request, and a non-member field fails alone."""
+    acme = await client.orgs.create("Acme")
+    globex = await client.orgs.create("Globex")
+    other = await client.orgs.create("Other")
+    ada = await client.users.create(org=acme, role="owner")
+    from bast.organizations import Membership
+
+    async with context(actor=SEED, org=None):
+        await Membership(user_id=ada.id, organization_id=globex.id, role="member").save()
+    token, uid = await sign_in(ada)
+    body = await client.with_headers(bearer(token)).graphql(
+        "query($a: Int!, $g: Int!, $o: Int!) {"
+        " a: whoAmIIn(organizationId: $a) g: whoAmIIn(organizationId: $g) o: whoAmIIn(organizationId: $o) }",
+        {"a": acme.id, "g": globex.id, "o": other.id},
+    )
+    data = body["data"]
+    assert (data["a"]["roles"], data["a"]["organization_id"], data["a"]["credential_id"]) == (["owner"], acme.id, uid)
+    assert (data["g"]["roles"], data["g"]["organization_id"], data["g"]["credential_id"]) == (["member"], globex.id, uid)
+    assert data["o"] is None
+    assert [(e["path"], e["extensions"]["code"]) for e in body["errors"]] == [(["o"], "not_found")]
+
+
 @pytest.mark.parametrize("via", DOORS)
 async def test_a_policy_refuses_the_steps_user_on_every_door(client: TestClient, via: str) -> None:
     acme = await client.orgs.create("Acme")
@@ -600,6 +624,19 @@ async def test_a_cookie_on_the_realtime_handshake_never_reaches_a_step(shop: Sho
         ) as socket:
             answer = await socket.auth()
             assert answer.get("actor", {}).get("type") != "user", answer
+        assert step.cookies and set(step.cookies) == {None}
+
+
+async def test_a_cookie_on_the_graphql_socket_handshake_never_reaches_a_step(shop: ShopFactory) -> None:
+    """The GraphQL subscription socket takes its credential from `connection_init` only, as /realtime does."""
+    step = CookieSessions()
+    async with shop(steps=[step], features=("database", "auth", "realtime")) as client:
+        ada = await client.users.create()
+        token, _ = await sign_in(ada)
+        async with client.anonymous().graphql_socket(
+            authenticate=False, headers={"cookie": f"sid={token}", "origin": client.app.settings.app_url}
+        ) as socket:
+            await socket.init({})
         assert step.cookies and set(step.cookies) == {None}
 
 

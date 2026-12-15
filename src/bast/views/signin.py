@@ -84,12 +84,13 @@ async def _start(ctx: Context, user_id: int, organization_id: int | None, replac
 
 
 async def _only_organization(user_id: int) -> int | None:
-    """The user's organization when they belong to exactly one (pages act in it from sign-in); else None."""
+    """The user's organization when they have exactly one active membership (pages act in it from sign-in); else
+    None."""
     if "organizations" not in get_hooks().features:
         return None
-    from bast.organizations.models import Membership
+    from bast.organizations.models import Membership, MembershipStatus
 
-    memberships = await Membership.where(user_id=user_id).limit(2).get()
+    memberships = await Membership.where(user_id=user_id, status=MembershipStatus.ACTIVE).limit(2).get()
     return memberships[0].organization_id if len(memberships) == 1 else None
 
 
@@ -144,11 +145,15 @@ class SwitchOrganization(Action):
     async def handle(
         self, ctx: Context, organization: Annotated[int, Field(ge=1, le=BIGINT_MAX)], replaced_session: SessionHash
     ) -> StartedSession:
-        from bast.organizations.models import Membership
+        from bast.organizations.models import Membership, MembershipStatus
+        from bast.organizations.request import allowed_role
 
         user_id = _calling_user(ctx)
-        if await Membership.where(user_id=user_id, organization_id=organization).first() is None:
-            raise PolicyDenied("You are not a member of this organization")
+        membership = await Membership.where(
+            user_id=user_id, organization_id=organization, status=MembershipStatus.ACTIVE
+        ).first()
+        if membership is None or await allowed_role(user_id, organization, membership.role) is None:
+            raise PolicyDenied("You are not a member of this organization")  # suspended or refused: the same
         return await _start(ctx, user_id, organization, replaced_session)
 
 

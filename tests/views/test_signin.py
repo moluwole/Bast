@@ -361,6 +361,89 @@ async def test_removed_member_loses_the_organization_at_once(app: Bast, world: W
     assert "Ada" not in response.text
 
 
+async def _set_status(user_id: int, org_id: int, status: str) -> None:
+    async with context(actor=SYSTEM, org=None):
+        membership = await Membership.where(user_id=user_id, organization_id=org_id).first()
+        assert membership is not None
+        membership.status = status
+        await membership.save()
+
+
+async def test_a_suspended_member_loses_the_organization_at_once_as_a_removed_one_does(app: Bast, world: World) -> None:
+    async with browser(app) as client:
+        await sign_in(client, "solo@x.io")
+        assert listed_customers((await client.get("/customers")).text) == ["Ada"]
+        await _set_status(world.solo, world.org, "suspended")
+        suspended = await client.get("/customers")
+        async with context(actor=SYSTEM, org=None):
+            membership = await Membership.where(user_id=world.solo, organization_id=world.org).first()
+            assert membership is not None
+            await membership.delete()
+        removed = await client.get("/customers")
+    assert suspended.status_code == removed.status_code == 403
+    assert "Ada" not in suspended.text
+
+
+async def test_a_reinstated_member_gets_the_organization_back(app: Bast, world: World) -> None:
+    async with browser(app) as client:
+        await sign_in(client, "solo@x.io")
+        await _set_status(world.solo, world.org, "suspended")
+        assert (await client.get("/customers")).status_code == 403
+        await _set_status(world.solo, world.org, "active")
+        assert listed_customers((await client.get("/customers")).text) == ["Ada"]
+
+
+async def test_signing_in_does_not_pick_a_suspended_membership(app: Bast, world: World) -> None:
+    await _set_status(world.solo, world.org, "suspended")
+    async with browser(app) as client:
+        await sign_in(client, "solo@x.io")
+        response = await client.get("/customers")
+    assert response.status_code == 403
+
+
+async def test_signing_in_picks_the_only_active_membership(app: Bast, world: World) -> None:
+    await _set_status(world.owner, world.org, "suspended")  # owner is in both: only other_org is active
+    async with browser(app) as client:
+        await sign_in(client, "owner@x.io")
+        response = await client.get("/customers")
+    assert listed_customers(response.text) == ["Grace"]
+
+
+async def test_cannot_switch_to_an_organization_you_are_suspended_in(app: Bast, world: World) -> None:
+    await _set_status(world.owner, world.other_org, "suspended")
+    async with browser(app) as client:
+        await sign_in(client, "owner@x.io")
+        before = session_cookie(client)
+        suspended = await post_form(client, "/organization", {"organization": str(world.other_org)})
+        assert session_cookie(client) == before
+    async with browser(app) as client:
+        await sign_in(client, "solo@x.io")
+        not_member = await post_form(client, "/organization", {"organization": str(world.other_org)})
+    assert suspended.status_code == not_member.status_code == 403
+    assert suspended.text == not_member.text
+
+
+async def test_a_member_the_apps_check_refuses_is_signed_in_in_no_organization(app: Bast, world: World) -> None:
+    refused: set[int] = set()
+
+    async def check(user_id: int, organization_id: int, role: str) -> bool:
+        return user_id not in refused
+
+    app._hooks.membership_check = check  # pyright: ignore[reportPrivateUsage]  # as Bast(membership_check=check) sets it
+    async with browser(app) as client:
+        await sign_in(client, "owner@x.io")
+        refused.add(world.owner)
+        switched = await post_form(client, "/organization", {"organization": str(world.other_org)})
+        refused.clear()
+        await post_form(client, "/organization", {"organization": str(world.org)})
+        assert listed_customers((await client.get("/customers")).text) == ["Ada"]
+        refused.add(world.owner)
+        response = await client.get("/customers")
+    assert switched.status_code == 403
+    assert response.status_code == 403
+    assert "Ada" not in response.text
+
+
 async def test_disabled_user_is_signed_out_at_once(app: Bast, world: World) -> None:
     async with browser(app) as client:
         await sign_in(client, "solo@x.io")

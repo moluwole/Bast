@@ -9,7 +9,7 @@ from typing import Any, Final
 
 import jwt
 
-from bast.errors import ConfigurationError, Unauthenticated
+from bast.errors import ConfigurationError, CredentialExpired, Unauthenticated
 from bast.keys import candidate_keys, derived_key
 from bast.settings import get_settings
 
@@ -87,7 +87,11 @@ def access_token_expiry(token: str) -> int | None:
 def decode_access_claims(token: str) -> tuple[int, int]:
     """(user id, session generation) of a valid access token; `Unauthenticated` for anything else (a token
     without a generation included: it was issued before generations, and is refused). Like
-    `decode_access_token`, it does not look at the account: compare the generation with the user row's."""
+    `decode_access_token`, it does not look at the account: compare the generation with the user row's.
+
+    A token valid in every other way (signature, `typ`, `sub`, generation, `iat`/`nbf`) whose `exp` has come
+    (`exp <= now`, no leeway) is `CredentialExpired`: only a token Bast issued may be called expired, so it tells
+    a caller nothing about a token they never held. Both refusals are raised outside any `except`."""
     keys = candidate_keys(AUTH_KEY_LABEL)
     if not keys:
         raise ConfigurationError("APP_KEY is not set: it signs access tokens")
@@ -98,7 +102,7 @@ def decode_access_claims(token: str) -> tuple[int, int]:
                 token,
                 key,
                 algorithms=[ALGORITHM],
-                options={"require": ["exp", "iat", "sub", GENERATION_CLAIM]},
+                options={"require": ["exp", "iat", "sub", GENERATION_CLAIM], "verify_exp": False},
                 leeway=0,
             )
             break
@@ -118,6 +122,11 @@ def decode_access_claims(token: str) -> tuple[int, int]:
         or generation < 0
     ):
         raise Unauthenticated("Invalid or expired access token")
+    exp = claims.get("exp")
+    if isinstance(exp, bool) or not isinstance(exp, int | float):
+        raise Unauthenticated("Invalid or expired access token")
+    if exp <= time.time():
+        raise CredentialExpired()
     return int(sub), generation
 
 

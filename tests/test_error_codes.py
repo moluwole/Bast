@@ -45,6 +45,7 @@ def test_credential_expired_is_an_unauthenticated_with_its_own_code() -> None:
     assert CredentialExpired.status == 401
     assert CredentialExpired(credential="laptop").credential == "laptop"
     assert CredentialExpired().credential is None
+    assert CredentialExpired().message == "Your session has expired; sign in again"
 
 
 def test_organization_not_found_has_its_own_code() -> None:
@@ -192,12 +193,11 @@ async def test_a_bad_token_is_refused_with_the_mapped_code(client: TestClient, v
 
 @pytest.mark.parametrize("via", DOORS)
 async def test_an_expired_bast_access_token_is_refused_with_a_mapped_code(client: TestClient, via: Via) -> None:
-    """Whichever code an expired access token carries (Task 3 gives it its own), the client sees it mapped."""
     acme = await client.orgs.create("Acme")
     ada = await client.users.create(org=acme, role="owner")
     token = issue_access_token(ada.id, generation=ada.session_generation or 0, ttl=-5)
     result = await client.with_headers({"Authorization": f"Bearer {token}"}).call("who_am_i", via=via)
-    assert result.error in {"UNAUTHENTICATED", "SESSION_EXPIRED"}, (via, result.error)
+    _refused(result, "SESSION_EXPIRED", via, 401)
     assert result.status == _status(via, 401)
 
 

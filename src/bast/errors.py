@@ -105,6 +105,7 @@ class CredentialExpired(Unauthenticated):
     code differs, so a client can tell "sign in again" from "you never signed in"."""
 
     code = "session_expired"
+    default_message = "Your session has expired; sign in again"
 
     def __init__(self, message: str = "", *, credential: str | None = None) -> None:
         super().__init__(message)

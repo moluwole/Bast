@@ -15,7 +15,7 @@ from bast._action_chain import ActionCall, run_chain
 from bast._context import ANONYMOUS, Actor, Via, caller_lookup
 from bast._redaction import audit_inputs
 from bast.actions import ActionSpec, runs_with
-from bast.errors import BastError, ConfigurationError, InvalidInput, PolicyDenied, Unauthenticated
+from bast.errors import BastError, ConfigurationError, CredentialExpired, InvalidInput, PolicyDenied, Unauthenticated
 from bast.hooks import (
     AuditRecord,
     Caller,
@@ -248,7 +248,7 @@ async def audit_refused_caller(
     caller is not a member of), and an Unauthenticated when credentials were presented (a bad token
     or API key). The actor is who the caller turned out to be, else anonymous. The credential is the
     name of a credential that was found and whose secret matched (`CallerDenied.credential`,
-    `CredentialRefused`), else None. No organization was entered, so the entry has none, and its
+    `CredentialRefused`, `CredentialExpired`), else None. No organization was entered, so the entry has none, and its
     inputs hold only the organization claimed: by the header, or for an action with an organization argument
     by that argument in `raw_input` (an `OrganizationNotFound` is recorded as a PolicyDenied is).
     The request's other inputs are never recorded. Written through the audit hook; nothing without one.
@@ -263,7 +263,11 @@ async def audit_refused_caller(
     else:
         return
     actor = exc.actor if isinstance(exc, CallerDenied | OrganizationNotFound) else ANONYMOUS
-    credential = exc.credential if isinstance(exc, CallerDenied | CredentialRefused | OrganizationNotFound) else None
+    credential = (
+        exc.credential
+        if isinstance(exc, CallerDenied | CredentialRefused | CredentialExpired | OrganizationNotFound)
+        else None
+    )
     claimed: str | None = headers.get(settings.organization_header)
     if spec.organization_argument is not None:
         argument = argument_organization(spec, raw_input)

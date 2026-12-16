@@ -564,6 +564,15 @@ field:
 - `"set_null"` on a relation that is not optional. The message says to annotate it `Clerk | None`.
 - A value other than the three above.
 - `on_delete` on a plain field. It is for a belongs-to only.
+- `"cascade"` on a tenant model's relation to a [global model](architecture/tenant-isolation.md#global-models), with the `organizations`
+  feature on. Deleting the global record would delete every organization's rows that point at it. Use
+  `"set_null"` or `"restrict"` instead.
+
+**A global target reaches every organization.** The action ignores organizations: it acts on every row that
+points at the deleted record. For a tenant target those rows can only be in its own organization. For a global
+target such as a user, `set_null` clears the reference in every organization's rows, whoever deletes. So the
+global model's delete policy is a permission over other organizations' rows too, and their audit logs record
+nothing of it.
 
 **Who runs the action.** Through Bast (`record.delete()` and the generated delete on every door) the result is
 the same on every database. Who does the work differs:
@@ -585,11 +594,21 @@ What that means for you:
   raw SQL too.
 - **The rows the action changes get no events.** A row it nulls or deletes gets no audit entry, no realtime or
   subscription event and no search-index update. Only the deleted record gets its usual ones, as when the
-  database runs the action itself. If the child model is [searchable](features/search.md), its index keeps the
+  database runs the action itself. The [cache](features/cache.md) is the exception: deleting the record also
+  invalidates the tags of the models the action changes (across organizations for a global target). If the child model is [searchable](features/search.md), its index keeps the
   old entries until `panther search:reindex`.
-- **A child already loaded follows the database.** In the same context, a loaded child's `set_null` reference
-  reads `None` after the delete. After a `cascade`, a loaded child is taken out of the session: changing it and
-  saving it raises `NotFound` ("This Entry no longer exists").
+- **A child already loaded follows the database.** Once the delete's flush succeeds, a child in the session
+  (loaded, or new in that flush) whose `set_null` reference was the deleted record reads `None`. After a
+  `cascade`, a child in the session is taken out of it: changing it and saving it raises `NotFound` ("A record
+  this save writes no longer exists"). A refused delete changes nothing in the session. On PostgreSQL, MySQL
+  and MariaDB, where the database runs the action, Bast reaches only the direct children and the descendants
+  it finds through instances in the session: a loaded grandchild under a child that is not loaded keeps its
+  old state until it is read again. On SQLite and SQL Server Bast reaches every row the action changed.
+- **Bast's own statement-level deletes do not run the action.** Revoking an API key and removing a membership
+  delete with a statement, not through a model's `delete()`. So an `on_delete` that points at Bast's own models
+  is the database's alone: on PostgreSQL, MySQL and MariaDB it runs, on SQLite nothing happens, and on SQL
+  Server the delete is refused. Toward Bast's models, use `"set_null"` or the default, and test on the database
+  you deploy to.
 
 **Changing `on_delete` later** is a schema change: run `panther migration:create` and `panther migration:run`.
 The migration drops the foreign key and creates it again with the new clause (on SQLite, through a table
@@ -598,6 +617,16 @@ rebuild). Two changes write no migration, because the key in the database stays 
 - On MySQL and MariaDB, a change between the default and `"restrict"`. InnoDB reports both the same way, and
   they act the same.
 - On SQL Server, any change. Its key stays `NO ACTION`, and Bast runs the action.
+
+So write the revisions for an `on_delete` change against a database that holds the clause (PostgreSQL, MySQL,
+MariaDB or SQLite). A revision written on SQL Server leaves the change out, and the other databases then keep
+their old key. If you write revisions only on SQL Server, add the change by hand: `op.drop_constraint` and
+`op.create_foreign_key(..., ondelete="SET NULL")`. On SQL Server that revision is harmless, because Bast leaves
+the clause out of its own keys there.
+
+**SQL Server leaves the clause out of Bast's keys only.** A foreign key you declare yourself, in a plain table
+or with `op.create_foreign_key` on a column that is not a Bast belongs-to with `on_delete`, keeps its `ON DELETE`
+clause there.
 
 ## Querying and saving
 

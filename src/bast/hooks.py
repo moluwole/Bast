@@ -9,6 +9,7 @@ hook here:
 - `callers`: turn a request's headers into the caller, run in order by the doors (`auth`, then
   `organizations`);
 - `tool_callers`: the caller steps the MCP door runs instead (`mcp`); None means `callers`;
+- `tools`: the actions the MCP door offers as tools, among those the app serves (`mcp`);
 - `audit`: records what actions did (`audit`);
 - `jobs`: the running job's progress reporting (`jobs`);
 - `actors`: looking a stored actor reference up again, for who a queued job runs as (`auth`, then
@@ -370,6 +371,9 @@ class Hooks:
     """Installed by `organizations`: what an organization argument names (`Action.organization_argument`)."""
     callers: tuple[CallerStep, ...] = ()
     tool_callers: tuple[CallerStep, ...] | None = None
+    tools: "Mapping[str, ActionSpec]" = field(default_factory=lambda: {})
+    """Installed by `mcp`: the marked actions the app serves (`Bast.specs`, so none `auth_actions` turns off), by
+    tool name."""
     audit: AuditSink | None = None
     jobs: JobRuntime | None = None
     actors: ActorResolver | None = None

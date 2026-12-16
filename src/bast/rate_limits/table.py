@@ -5,12 +5,12 @@ startup, so a request costs a dict lookup, not a walk through overrides.
 """
 
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Final
 
 from pydantic import AliasChoices, BaseModel
 
-from bast.actions import ActionSpec
+from bast.actions import ActionSpec, is_bast_action
 from bast.errors import ConfigurationError
 from bast.rate_limits.limits import Fail, RateLimit
 from bast.rate_limits.store import Store
@@ -43,8 +43,17 @@ BUILT_IN: Final[Mapping[str, tuple[RateLimit, ...]]] = {
 when the store is down an attacker must not get unlimited tries. Keyed by action name."""
 
 SHARED_COUNTERS: Final[Mapping[str, str]] = {"sign_in": "login"}
-"""Actions counted under another action's name: a guess through the sign-in form and one through the login API
-spend one budget (when their limits match, as the built-in ones do)."""
+"""Actions counted under another action's name, when that action is Bast's own and served (`shared_counters`): a
+guess through the sign-in form and one through Bast's login API spend one budget (when their limits match, as the
+built-in ones do)."""
+
+
+def shared_counters(served: Iterable[ActionSpec]) -> dict[str, str]:
+    """The `SHARED_COUNTERS` entries that hold for an app serving `served`: those whose other action is served and
+    is Bast's own. An app's own action that took the name counts on its own, and so does an action whose other one
+    is not served. Decided at start-up: the limiter reads the result (`LimiterConfig.shared`) with one dict lookup."""
+    bast_served = {spec.name for spec in served if is_bast_action(spec.action_cls)}
+    return {name: other for name, other in SHARED_COUNTERS.items() if other in bast_served}
 
 
 def resolve_table(
@@ -62,10 +71,14 @@ def resolve_table(
     An override may name any registered action, served or not (`register` is registered even in an app
     that serves `register_without_organizations`), so one config file works across apps; a name no
     action has is a typo and is refused. So is an `input:<name>` part naming no input field of the action
-    it applies to: it would never have a value, and the limit would silently never count. `where` names
+    it applies to (the served action of that name, when there is one): it would never have a value, and the limit
+    would silently never count. `where` names
     the config file (`config/rate_limits.py` in the app's config package) in those errors.
     """
-    specs = {spec.name: spec for spec in registered}
+    served = tuple(served)
+    # One spec per name for the overrides and `SHARED_COUNTERS`: the served one, else the registered one (`registered`
+    # lists the displaced built-ins first, so an app action that took a name wins over Bast's it set aside).
+    specs = {**{spec.name: spec for spec in registered}, **{spec.name: spec for spec in served}}
     for name, limits in overrides.items():
         spec = specs.get(name)
         if spec is None:
@@ -74,6 +87,8 @@ def resolve_table(
     table: dict[str, tuple[RateLimit, ...]] = {}
     for spec in served:
         shares = specs.get(SHARED_COUNTERS.get(spec.name, ""))
+        if shares is not None and not is_bast_action(shares.action_cls):
+            shares = None  # the app's own action took that name: its limits and inputs are its own, not `sign_in`'s
         if spec.name in overrides:
             limits = overrides[spec.name]
         elif spec.rate_limits is not None:
@@ -86,7 +101,7 @@ def resolve_table(
             _check_inputs(spec, limits, f"{where} ({shares.name}, which {spec.name} shares)")
         elif spec.name in BUILT_IN:
             limits = BUILT_IN[spec.name]
-            _check_inputs(spec, limits, "built-in limits")
+            _check_inputs(spec, limits, "built-in limits", took_name=not is_bast_action(spec.action_cls))
         else:
             limits = default
             _check_inputs(spec, limits, f"{where} (default)")
@@ -126,13 +141,20 @@ def without_pages(table: Mapping[str, tuple[RateLimit, ...]]) -> list[str]:
     return without_door(table, "page")
 
 
-def _check_inputs(spec: ActionSpec, limits: tuple[RateLimit, ...], where: str) -> None:
-    """Refuse an `input:<name>` part of `limits` that is not a key `spec`'s input is accepted under."""
+def _check_inputs(spec: ActionSpec, limits: tuple[RateLimit, ...], where: str, *, took_name: bool = False) -> None:
+    """Refuse an `input:<name>` part of `limits` that is not a key `spec`'s input is accepted under. `took_name`:
+    `limits` are Bast's built-in ones, which an app's own action got by taking the built-in's name."""
     keys = _input_keys(spec.input_model)
     for limit in limits:
         for part in limit.parts:
             name = part.removeprefix(_INPUT_PREFIX)
             if part.startswith(_INPUT_PREFIX) and name not in keys:
+                if took_name:
+                    raise ConfigurationError(
+                        f"{spec.action_cls.__qualname__} takes the name of Bast's built-in {spec.name!r}, whose "
+                        f"built-in limits count by input:{name}, which it does not take: declare rate_limits on it, "
+                        f"or set one for {spec.name!r} in config/rate_limits.py"
+                    )
                 raise ConfigurationError(f"{where}: {spec.name} has no input field named {name!r}")
 
 
@@ -159,10 +181,12 @@ def _input_keys(model: type[BaseModel]) -> set[str]:
 
 @dataclass(frozen=True)
 class LimiterConfig:
-    """What the limiter needs, resolved once at startup: the table, the store, the app-wide outage behaviour,
-    and the key that digests input values. (The client's address comes resolved with each call: `CallInfo`.)"""
+    """What the limiter needs, resolved once at startup: the table, the store, the app-wide outage behaviour, the
+    key that digests input values, and which actions count under another's name (`shared_counters`). (The client's
+    address comes resolved with each call: `CallInfo`.)"""
 
     table: Mapping[str, tuple[RateLimit, ...]]
     store: Store
     fail: Fail
     digest_key: bytes | None
+    shared: Mapping[str, str] = field(default_factory=lambda: dict(SHARED_COUNTERS))

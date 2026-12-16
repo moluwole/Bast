@@ -62,6 +62,15 @@ doors: list[str] = ["graphql"]  # no REST door: every /api path is a 404
 `/health` is always served, and the MCP and WebSocket doors follow their features. What a door turned off
 changes, and what needs which door: [Turning a door off](architecture/doors.md#turning-a-door-off).
 
+An app with the `auth` feature that serves its own `login`, `register` or other auth actions turns Bast's built-in
+ones off with a third name in `config/app.py` (or `Bast(auth_actions=...)`):
+
+```python
+auth_actions = {"login": False, "register": False}  # True (the default) serves them all, False none
+```
+
+The names, and what start-up refuses: [Turning built-in actions off](features/auth.md#turning-built-in-actions-off).
+
 ### Turning on the database and sign-in
 
 The notes app needs somewhere to keep notes and a way to know who wrote them, so it needs

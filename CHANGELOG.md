@@ -32,6 +32,33 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   `RateLimited` entry included: a migration is needed (see the upgrade guide), and the address is personal data.
   `AuditRecord` gains `client_address`, defaulted to `None`. `ActionCall` and the limiter's call leave `client`
   and `client_address` out of `repr`, and `AuditRecord` leaves out `client_address`.
+- **Turning Bast's built-in auth actions off** (`auth_actions` in `config/app.py`, or `Bast(auth_actions=...)`,
+  17tnw2btzf1). An app with its own sign-in rules serves its own `login`, `register`, `logout`,
+  `request_password_reset` and the rest under the same names: `True` (the default) serves Bast's, `False` serves
+  none, and a dict of names to `True` or `False` turns the names set to `False` off. A turned-off action is gone
+  from REST, GraphQL, MCP, realtime and the test client; users, sessions, API keys and token verification stay.
+  An app action may now take a built-in's name (it was refused when imported), and is served once Bast's is off;
+  while both would be served, start-up refuses with a message naming `auth_actions`. Start-up also refuses an
+  unknown name or value, `auth_actions` without `auth`, `login` off with nothing else to sign anyone in, and a
+  link in Bast's mail (password reset, email verification) that would point at an action the app does not serve.
+  An app action under a built-in's name keeps that name's built-in rate limits, and `sign_in` shares counters
+  with Bast's `login` only. `Bast.auth_actions_off` lists the names turned off. See
+  [turning built-in actions off](https://bast.readthedocs.io/en/latest/features/auth/#turning-built-in-actions-off).
+- **User errors returned in a result** (`bast.ErrorCodes`, `bast.Problem`, `bast.UserError`, `bast.user_errors`,
+  17tnw2bu95w). An action returns the problems a person can fix in a form, field by field, inside its typed
+  result: `errors=user_errors([Problem(ErrorCode.SKU_TAKEN, "That SKU is already used", field="sku")])`. Codes
+  are UPPER_CASE and come from a subclass of `bast.ErrorCodes`, which holds 23 shared codes (`INVALID_INPUT`,
+  `RATE_LIMITED`, `EMAIL_TAKEN`, ...) and adds the app's own (`class ErrorCode(bast.ErrorCodes): SKU_TAKEN =
+  "SKU_TAKEN"`). A class body is checked at import: a lowercase name, a value that is not the name, an
+  inherited code given another value, an annotation without a value and a public function are a
+  `ConfigurationError`. A `Problem` with a code no class declares is a `ConfigurationError`, and a `UserError`
+  with one is refused by every builder Bast offers (the constructor, `from_problem`, `user_errors`,
+  `model_construct`, `model_copy` and `copy`), so a typo is
+  `internal_error` and never sent. GraphQL has `UserError { code: String! field: String message: String!
+  retryAfterSeconds: Int }`; REST, MCP and the WebSocket send the same four fields, snake_case. The action
+  succeeds, its transaction commits and it is audited as succeeded. These codes are never renamed by
+  `ERROR_CODES`, which renames Bast's request-level codes only. See
+  [Two kinds of error](https://bast.readthedocs.io/en/latest/reference/errors/#two-kinds-of-error-raise-or-return).
 - **Typed results** (17tnw2btzex). A Pydantic model, dataclass or `TypedDict` in an action's return annotation is a
   named GraphQL object type (`CreateWarehousePayload { warehouse: Warehouse errors: [UserError!]! }`), so a
   client selects into it. A field is non-null unless its type is optional or the key `NotRequired`; a Bast

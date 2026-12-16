@@ -192,8 +192,19 @@ store is down, an attacker does not get unlimited guesses.
 | `request_password_reset` | 5 an hour per address; 3 an hour per email |
 | `reset_password` | 10 an hour per address |
 | `accept_invitation` | 20 a minute per address; 10 an hour per invitation token |
-| `sign_in` (the [cookie sign-in](sign-in.md)) | `login`'s limits, **and `login`'s counters**: a guess through the sign-in form and one through `POST /api/auth/login` count against the same budget. It follows `login` when you change it too: an override of `login` in `config/rate_limits.py` applies to `sign_in` (unless you give `sign_in` one of its own) |
+| `sign_in` (the [cookie sign-in](sign-in.md)) | `login`'s limits, **and `login`'s counters** while Bast's `login` is served: a guess through the sign-in form and one through `POST /api/auth/login` count against the same budget. It follows `login` when you change it too: an override of `login` in `config/rate_limits.py` applies to `sign_in` (unless you give `sign_in` one of its own) |
 | `change_password` | 10 an hour per caller |
+
+An action of your own that takes a built-in's name (your `login`, after [turning Bast's off](auth.md#turning-built-in-actions-off))
+gets that name's built-in limits too, unless it declares `rate_limits` or `config/rate_limits.py` has an entry for the
+name. If a built-in limit counts by an input your action does not take, start-up stops with `Login takes the name of
+Bast's built-in 'login', whose built-in limits count by input:email, which it does not take: declare rate_limits on
+it, or set one for 'login' in config/rate_limits.py` (with your class's name and your action's name). `sign_in` shares
+counters with Bast's `login` only, and only while Bast's `login` is served: if you replaced `login`, `sign_in` keeps
+Bast's built-in limits and counts them on its own, so guesses through your `login` do not use up the sign-in form's
+budget, nor the other way round. If you turned Bast's `login` off without serving your own, `sign_in` still follows an
+override of `login` in `config/rate_limits.py` (as it does while Bast's is served), but counts it on its own. Which
+applies is decided at start-up.
 
 The per-token limit on `accept_invitation` counts every attempt, so after ten wrong passwords for one
 invitation, the next attempt is refused for about 6 minutes (one slot refills every 6 minutes), and sustained

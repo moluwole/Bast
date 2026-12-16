@@ -191,6 +191,7 @@ from bast.doors import (
     retry_after,
     run_served,
     served,
+    switch_hint,
 )
 from bast.errors import BastError, Busy, ConfigurationError, InvalidInput, TooLarge, public_code
 from bast.hooks import Caller, get_hooks
@@ -2235,16 +2236,16 @@ def build_schema(
     for model in [*builder.get_specs, *builder.list_specs]:
         builder.object_class(model)  # every served model has a type, so relations can point at it
     roots: dict[str, dict[str, StrawberryField]] = {"Query": {}, "Mutation": {}}
-    owners: dict[tuple[str, str], str] = {}
+    owners: dict[tuple[str, str], ActionSpec] = {}
     for spec in exposed:
         root = root_field(spec).root.capitalize()
         field = builder.action_field(spec)
         name = cast(str, field.graphql_name)
-        if (root, name) in owners:
+        if (owner := owners.get((root, name))) is not None:
             raise ConfigurationError(
-                f"GraphQL field name clash: {root}.{name} ({spec.name} and {owners[(root, name)]})"
+                f"GraphQL field name clash: {root}.{name} ({spec.name} and {owner.name}){switch_hint(owner, spec)}"
             )
-        owners[(root, name)] = spec.name
+        owners[(root, name)] = spec
         roots[root][name] = field
     if subscriptions:
         # Imported here: the module (and what it imports) only matters to an app delivering subscriptions.

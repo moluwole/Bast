@@ -50,11 +50,23 @@ def _ratio(run: Callable[[], object], against: Callable[[], object]) -> float:
     return min(ours) / min(theirs)
 
 
+def _assert_at_most(bound: float, run: Callable[[], object], against: Callable[[], object]) -> None:
+    """`run` costs at most `bound` times `against`: measured up to three times, failing only when every one of them is
+    over (review: a busy CI runner put one best-of-9 at 1.7536 against 1.75). A real regression is over each time;
+    the bound itself is not loosened."""
+    ratios: list[float] = []
+    for _ in range(3):
+        ratios.append(_ratio(run, against))
+        if ratios[-1] <= bound:
+            return
+    pytest.fail(f"costs {', '.join(f'{r:.2f}' for r in ratios)} times, each over {bound}")
+
+
 @pytest.mark.parametrize("unit", [CHUNK, b"[0],", b"1,", b'"a",'])
 def test_a_body_with_a_number_that_may_overflow_costs_about_what_it_costs_without(unit: bytes) -> None:
     triggered, untriggered = _body(MiB, unit, TRIGGER), _body(MiB, unit, b"1")
     assert _json.loads(triggered)["t"] == -1e19
-    assert _ratio(lambda: _json.loads(triggered), lambda: _json.loads(untriggered)) <= 2
+    _assert_at_most(2, lambda: _json.loads(triggered), lambda: _json.loads(untriggered))
 
 
 def test_a_large_body_with_a_number_that_may_overflow_costs_about_what_it_costs_without() -> None:
@@ -62,7 +74,7 @@ def test_a_large_body_with_a_number_that_may_overflow_costs_about_what_it_costs_
     than the body does, and shows here. Against the same body untriggered, not a smaller one: two sizes differ in
     how they sit in the caches, which a loaded host makes worse."""
     triggered, untriggered = _body(4 * MiB, CHUNK, TRIGGER), _body(4 * MiB, CHUNK, b"1")
-    assert _ratio(lambda: _json.loads(triggered), lambda: _json.loads(untriggered)) <= 2
+    _assert_at_most(2, lambda: _json.loads(triggered), lambda: _json.loads(untriggered))
 
 
 @pytest.mark.parametrize(
@@ -74,7 +86,7 @@ def test_a_body_full_of_numbers_that_may_overflow_costs_no_more_than_a_nested_on
     same size (many small, nested containers) costs to decode: about 0.8-1.2 times on an idle host."""
     flood, nested = _body(MiB, unit, b"1"), _body(MiB, CHUNK, b"1")
     _json.loads(flood)
-    assert _ratio(lambda: _json.loads(flood), lambda: _json.loads(nested)) <= CEILING
+    _assert_at_most(CEILING, lambda: _json.loads(flood), lambda: _json.loads(nested))
 
 
 def _spread(count: int, number: bytes) -> bytes:
@@ -95,7 +107,7 @@ def test_many_numbers_that_may_overflow_among_nested_values_cost_about_what_none
     """Past what `_careful` looks at one by one too (review round 4, Shadow L2): about 0.9-1.5 times on an idle host."""
     triggered, untriggered = _spread(count, number), _spread(1, b"1,")
     assert len(_json.loads(triggered)) > count
-    assert _ratio(lambda: _json.loads(triggered), lambda: _json.loads(untriggered)) <= 2
+    _assert_at_most(2, lambda: _json.loads(triggered), lambda: _json.loads(untriggered))
 
 
 @pytest.mark.parametrize("count", [1, 8000, 10000, 13000, 22000])
@@ -104,7 +116,7 @@ def test_no_body_costs_much_more_than_the_costliest_ordinary_body(count: int, nu
     """The target, in absolute terms: whatever numbers a client puts among nested values, either side of where
     `_careful` hands over to `_many` (one for each 128 bytes), the body costs about what an ordinary nested one does."""
     triggered, nested = _spread(count, number), _body(MiB, CHUNK, b"1")
-    assert _ratio(lambda: _json.loads(triggered), lambda: _json.loads(nested)) <= CEILING
+    _assert_at_most(CEILING, lambda: _json.loads(triggered), lambda: _json.loads(nested))
 
 
 ROW = b'{"id": 1, "name": "n1", "v": 0.5, "ok": true},'
@@ -116,7 +128,7 @@ def test_hundreds_of_numbers_that_may_overflow_cost_about_what_none_do(unit: byt
     times on a loaded host, 2.5 allowing for one (review round 5, Quinn M2); the old codecs cost 2-6 times."""
     triggered = b"[" + (unit * (MiB // len(unit) // count) + TRIGGER + b",") * count + b"0]"
     untriggered = triggered.replace(TRIGGER, b"-1")
-    assert _ratio(lambda: _json.loads(triggered), lambda: _json.loads(untriggered)) <= 2.5
+    _assert_at_most(2.5, lambda: _json.loads(triggered), lambda: _json.loads(untriggered))
 
 
 @pytest.mark.parametrize("count", [8000, 8300, 20000])
@@ -126,10 +138,10 @@ def test_no_flat_body_costs_much_more_than_the_costliest_ordinary_body(unit: byt
     reads each integer through Python past it), and a flood of 64-bit ids (Vera)."""
     triggered = b"[" + (unit * (MiB // len(unit) // count) + TRIGGER + b",") * count + b"0]"
     nested = _body(MiB, CHUNK, b"1")
-    assert _ratio(lambda: _json.loads(triggered), lambda: _json.loads(nested)) <= CEILING
+    _assert_at_most(CEILING, lambda: _json.loads(triggered), lambda: _json.loads(nested))
 
 
 def test_a_flood_of_64_bit_ids_costs_no_more_than_the_costliest_ordinary_body() -> None:
     ids = b"[" + b",".join(str(18446744073709551615 - 7919 * i).encode() for i in range(50000)) + b"]"
     nested = _body(MiB, CHUNK, b"1")
-    assert _ratio(lambda: _json.loads(ids), lambda: _json.loads(nested)) <= CEILING
+    _assert_at_most(CEILING, lambda: _json.loads(ids), lambda: _json.loads(nested))

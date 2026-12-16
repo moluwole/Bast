@@ -17,6 +17,10 @@ Generated columns can be annotated for the type checker (`customer_id: int`,
 generated column and adds nothing else. The declaration is validated completely
 before anything is registered, so a bad declaration leaves no trace.
 
+`class Base(Model, abstract=True)` declares fields, relations and `Meta` defaults that concrete subclasses
+inherit (`bast.models.inheritance`); it has no table and is never registered. Subclassing a concrete model is
+refused.
+
 Declaring a model only records it. Its table is built when the app starts, by
 `registry.configure(features=...)`, because what it holds depends on the app's
 features: the organization column (and per-organization unique constraints),
@@ -43,6 +47,16 @@ from bast.errors import ConfigurationError, NotFound
 from bast.models import registry
 from bast.modules import FEATURES
 from bast.models.ddl import add_table_schema
+from bast.models.inheritance import (
+    AbstractDeclaration,
+    Entry,
+    accumulated,
+    collect,
+    is_classvar,
+    merged_meta,
+    own_entries,
+)
+from bast.models.table_schema import Index as SchemaIndex
 from bast.models.table_schema import TableSchema, Trigger, parse_table_schema
 from bast.models.fields import (
     ID_TYPE,
@@ -237,9 +251,9 @@ class Model:
     # `organization_id` is deliberately not declared here: global models have no such column.
     # Tenant models that read it declare `organization_id: int` themselves.
 
-    def __init_subclass__(cls, **kwargs: Any) -> None:
+    def __init_subclass__(cls, *, abstract: bool = False, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
-        _declare(cls)
+        _declare(cls, abstract=abstract)
 
     def __init__(self, **values: Any) -> None:
         info = type(self).__bast__
@@ -258,6 +272,9 @@ class Model:
     def query(cls) -> "Query[Self]":
         """A query over this model, scoped to the current context when it runs."""
         from bast.models.query import Query
+
+        if is_abstract(cls):
+            raise _abstract_model_error(cls.__name__)
 
         return Query(cls)
 
@@ -427,18 +444,52 @@ def _evaluate(cls: type, annotation: Any) -> Any:
     return eval(annotation, module_globals, _AnnotationNamespace(module_globals))  # noqa: S307
 
 
-def _model_name(target: Any) -> str | None:
-    """The model name an annotation refers to, or None if it is not a model reference."""
+def _model_name(where: str, target: Any) -> str | None:
+    """The model name an annotation refers to, or None if it is not a model reference. An abstract model is
+    refused: it has no table to point at."""
     if isinstance(target, str):
         return target if target.isidentifier() else None
     forward_arg = getattr(target, "__forward_arg__", None)  # typing.ForwardRef
     if isinstance(forward_arg, str):
-        return _model_name(forward_arg)
+        return _model_name(where, forward_arg)
     if isinstance(target, type) and issubclass(target, _ModelRef):
         return target.ref_name
     if isinstance(target, type) and issubclass(target, Model) and target is not Model:
+        if is_abstract(target):
+            raise ConfigurationError(
+                f"{where}: {target.__name__} is an abstract model, which has no table; "
+                "point the relation at a concrete model"
+            )
         return target.__name__
     return None
+
+
+def is_abstract(model: type) -> bool:
+    """Whether `model` itself was declared `abstract=True` (its subclasses are not, unless they say so)."""
+    return "__bast_abstract__" in vars(model)
+
+
+def _is_concrete(klass: type) -> bool:
+    return issubclass(klass, Model) and klass is not Model and not is_abstract(klass)
+
+
+class _AbstractModel:
+    """The `__bast__` of an abstract model: every attribute is a ConfigurationError, so querying it, building
+    it, or asking for its schemas says plainly that it has no table."""
+
+    __slots__ = ("_name",)
+
+    def __init__(self, name: str) -> None:
+        self._name = name
+
+    def __getattr__(self, attr: str) -> Any:
+        if attr.startswith("__"):  # hasattr, getattr(default), copy and pickle probe dunders: absent, not an error
+            raise AttributeError(attr)
+        raise _abstract_model_error(self._name)
+
+
+def _abstract_model_error(name: str) -> ConfigurationError:
+    return ConfigurationError(f"{name} is an abstract model: it has no table; declare a concrete subclass")
 
 
 @dataclass(frozen=True)
@@ -522,7 +573,8 @@ def _operations(where: str, raw: Any) -> tuple[Operation, ...]:
     return cast(tuple[Operation, ...], tuple(items))
 
 
-def _parse_meta(cls: type) -> _Meta:
+def _meta_options(cls: type) -> dict[str, Any]:
+    """The options of the `Meta` written on `cls` itself; an unknown one is refused."""
     meta: Any = cls.__dict__.get("Meta")
     meta_vars = cast(dict[str, Any], vars(meta)) if meta is not None else {}
     options = {key: value for key, value in meta_vars.items() if not key.startswith("__")}
@@ -532,6 +584,42 @@ def _parse_meta(cls: type) -> _Meta:
             f"{cls.__name__}.Meta: unknown option(s) {', '.join(sorted(unknown))}; "
             f"allowed: {', '.join(sorted(META_OPTIONS))}"
         )
+    return options
+
+
+ACCUMULATED_OPTIONS: Final = ("indexes", "checks")
+"""Table-level schema options that add up along the hierarchy: a child adds to its abstract bases', never drops."""
+
+
+def _check_abstract_meta(name: str, own: dict[str, Any]) -> None:
+    """What an abstract model's own `Meta` cannot set: what names one table, since every child is a table."""
+    for option in ("table", "plural"):
+        if option in own:
+            raise ConfigurationError(f"{name}.Meta.{option}: a table name is per model; set it on each concrete model")
+    for option in ("triggers", "external"):
+        if option in own:
+            raise ConfigurationError(f"{name}.Meta.{option}: names objects on one table; set it on each concrete model")
+    indexes: Any = own.get("indexes")
+    if isinstance(indexes, list | tuple) and any(
+        isinstance(index, SchemaIndex) and index.name is not None for index in cast("Sequence[Any]", indexes)
+    ):
+        raise ConfigurationError(
+            f"{name}.Meta.indexes: an index on an abstract model cannot set name; its name is made per table"
+        )
+
+
+def _inherited_options(cls: type, own: dict[str, Any]) -> dict[str, Any]:
+    """`Meta` options of `cls`: each option from the nearest class that sets it (`merged_meta`), except the
+    table-level schema in `ACCUMULATED_OPTIONS`, which is every abstract base's, base first, then its own."""
+    options = merged_meta(cls, own)
+    for option in ACCUMULATED_OPTIONS:
+        if option in options:
+            options[option] = accumulated(cls, own, option)
+    return options
+
+
+def _parse_meta(cls: type, options: dict[str, Any]) -> _Meta:
+    """`options` (the merged `Meta` of `cls`) checked; the table name and plural default to `cls`'s own name."""
     global_model = options.get("global_model", False)
     if not isinstance(global_model, bool):
         raise ConfigurationError(f"{cls.__name__}.Meta.global_model must be a bool")
@@ -563,37 +651,91 @@ def _parse_meta(cls: type) -> _Meta:
     )
 
 
-def _declare(cls: type[Model]) -> None:
+def _declare(cls: type[Model], *, abstract: bool = False) -> None:
+    """Validate the declaration of `cls` completely, then record it: an abstract model keeps its own entries and
+    `Meta` for its subclasses (`__bast_abstract__`) and is not registered; a concrete one is registered with every
+    field it declares or inherits."""
     name = cls.__name__
-    if any(issubclass(base, Model) and base is not Model for base in cls.__bases__):
+    if any(_is_concrete(base) for base in cls.__mro__[1:]):
         raise ConfigurationError(f"{name}: subclassing another model is not supported")
-    if name in registry.models:
+    own = _meta_options(cls)
+    if abstract:
+        _check_abstract_meta(name, own)
+    elif name in registry.models:
         raise ConfigurationError(f"A model named {name!r} is already declared")
 
-    meta = _parse_meta(cls)
-    table_name, global_model = meta.table, meta.global_model
-    if any(model.__bast__.table_name == table_name for model in registry.models.values()):
-        raise ConfigurationError(f"{name}: table {table_name!r} is already used by another model")
+    meta = _parse_meta(cls, _inherited_options(cls, own))
+    if not abstract and any(model.__bast__.table_name == meta.table for model in registry.models.values()):
+        raise ConfigurationError(f"{name}: table {meta.table!r} is already used by another model")
 
+    record = own_entries(cls)  # before the defaults are removed below
+    entries = collect(cls, is_abstract_model=is_abstract, is_model=lambda klass: issubclass(klass, Model), evaluate=_evaluate)
+    fields, relations, search, table_schema = _parse(cls, entries, meta, abstract=abstract)
+
+    # Everything is validated: record the declaration (`registry.configure()` builds a concrete model's table).
+    for entry in record:
+        if entry.attr in cls.__dict__ and (entry.attr in fields or entry.attr in relations):
+            delattr(cls, entry.attr)  # defaults live on the column / FieldSpec, not the class
+    if abstract:
+        cls.__bast_abstract__ = AbstractDeclaration(tuple(record), own)  # pyright: ignore[reportAttributeAccessIssue]
+        cls.__bast__ = cast(ModelInfo, _AbstractModel(name))
+        return
+    cls.__bast__ = ModelInfo(
+        name=name,
+        table_name=meta.table,
+        plural=meta.plural,
+        global_model=meta.global_model,
+        expose=meta.expose,
+        declared_fields=fields,
+        declared_relations=relations,
+        requires=meta.requires,
+        excluded_by=meta.excluded_by,
+        tools=meta.tools,
+        cached=meta.cached,
+        subscriptions=meta.subscriptions,
+        search=search,
+        declared_public_id=meta.public_id,
+        table_schema=table_schema,
+    )
+    registry.register(cls)
+
+
+def _where(cls: type, entry: Entry) -> str:
+    """`<Model>.<field>` for error messages, naming the abstract base an inherited field comes from."""
+    where = f"{cls.__name__}.{entry.attr}"
+    return where if entry.owner is cls else f"{where} (inherited from {entry.owner.__name__})"
+
+
+def _options(value: Any) -> FieldOptions:
+    return value if isinstance(value, FieldOptions) else FieldOptions(default=value)
+
+
+def _parse(
+    cls: type, entries: list[Entry], meta: _Meta, *, abstract: bool = False
+) -> "tuple[dict[str, FieldSpec], dict[str, Relation], SearchSpec | None, TableSchema]":
+    """The fields, relations, search and table-level schema `entries` (every attribute `cls` declares or inherits,
+    base first) and `meta` declare, checked. Records nothing.
+
+    `organization_id` on a global model is a plain field only when a concrete model declares it itself: an
+    abstract base's, or an inherited one, is refused (every child would inherit a column only tenants have)."""
+    name, global_model = cls.__name__, meta.global_model
     reserved = {"id", "created_at", "updated_at"}
     if not global_model:
         reserved.add("organization_id")
     fields: dict[str, FieldSpec] = {}
     relations: dict[str, Relation] = {}
-    raw_annotations: dict[str, Any] = cls.__dict__.get("__annotations__", {})
+    by_attr = {entry.attr: entry for entry in entries}
 
-    for attr, raw in raw_annotations.items():
-        if attr.startswith("_") or attr == "Meta":
-            continue
-        where = f"{name}.{attr}"
+    for entry in entries:
+        attr, raw = entry.attr, entry.raw
+        where = _where(cls, entry)
         try:
-            annotation = _evaluate(cls, raw)
+            annotation = _evaluate(entry.owner, raw)
         except Exception as exc:
             raise ConfigurationError(f"{where}: cannot evaluate annotation {raw!r} ({exc})") from exc
-        if get_origin(annotation) is ClassVar:
+        if is_classvar(annotation):
             continue
-        value = cls.__dict__.get(attr, MISSING)
-        options = value if isinstance(value, FieldOptions) else FieldOptions(default=value)
+        options = _options(entry.value)
         if options.requires is not None and options.requires not in FEATURES:
             raise ConfigurationError(f"{where}: requires must be a feature name: {', '.join(FEATURES)}")
 
@@ -602,11 +744,13 @@ def _declare(cls: type[Model]) -> None:
             if options.unique:
                 raise ConfigurationError(f"{where}: organization_id cannot be unique")
             continue  # typing-only declaration of the generated tenant column
+        if attr == "organization_id" and (abstract or entry.owner is not cls):
+            raise ConfigurationError(f"{where}: only a tenant model has organization_id")
         if attr in reserved or hasattr(Model, attr):
             raise ConfigurationError(f"{where}: {attr!r} is reserved by Bast")
 
         if get_origin(annotation) is HasMany:
-            target_name = _model_name(get_args(annotation)[0])
+            target_name = _model_name(where, get_args(annotation)[0])
             if target_name is None:
                 raise ConfigurationError(f"{where}: HasMany[...] needs a model or model name")
             if options != FieldOptions():
@@ -619,7 +763,7 @@ def _declare(cls: type[Model]) -> None:
         except UnsupportedType:
             raise ConfigurationError(f"{where}: unsupported field type {raw!r}") from None
 
-        target_name = _model_name(inner)
+        target_name = _model_name(where, inner)
         if target_name is not None:
             if options.default is not MISSING or options.max_length is not None:
                 raise ConfigurationError(f"{where}: a belongs-to relation takes no default or max_length")
@@ -639,7 +783,7 @@ def _declare(cls: type[Model]) -> None:
                 column=column,
                 nullable=nullable,
                 requires=options.requires,
-                keeps_column=column in raw_annotations,
+                keeps_column=column in by_attr,
             )
             fields[column] = FieldSpec(
                 name=column,
@@ -660,7 +804,7 @@ def _declare(cls: type[Model]) -> None:
                     max_length=options.max_length,
                     indexed=options.unique or options.index,
                     model=name,
-                    field=attr,
+                    field=where.removeprefix(f"{name}."),  # with " (inherited from <Base>)"
                     tenant_unique=options.unique and not global_model,
                 )
         except UnsupportedType:
@@ -694,12 +838,12 @@ def _declare(cls: type[Model]) -> None:
         raise ConfigurationError(f"{name}: field name(s) clash: {', '.join(sorted(clashes))}")
     for relation in relations.values():
         if relation.column is not None:
-            explicit = raw_annotations.get(relation.column)
+            explicit = by_attr.get(relation.column)
             if explicit is not None:  # an annotated FK column must match the relation
                 _check_generated_annotation(
-                    f"{name}.{relation.column}",
-                    _evaluate(cls, explicit),
-                    _options_for(cls, relation.column),
+                    _where(cls, explicit),
+                    _evaluate(explicit.owner, explicit.raw),
+                    _options(explicit.value),
                     nullable=relation.nullable,
                 )
 
@@ -714,34 +858,7 @@ def _declare(cls: type[Model]) -> None:
         {column: (None if spec.relation else spec.python_type) for column, spec in fields.items()},
         global_model=global_model,
     )
-
-    # Everything is validated: record the declaration (`registry.configure()` builds the table).
-    for attr in raw_annotations:
-        if attr in cls.__dict__ and (attr in fields or attr in relations):
-            delattr(cls, attr)  # defaults live on the column / FieldSpec, not the class
-    cls.__bast__ = ModelInfo(
-        name=name,
-        table_name=table_name,
-        plural=meta.plural,
-        global_model=global_model,
-        expose=meta.expose,
-        declared_fields=fields,
-        declared_relations=relations,
-        requires=meta.requires,
-        excluded_by=meta.excluded_by,
-        tools=meta.tools,
-        cached=meta.cached,
-        subscriptions=meta.subscriptions,
-        search=search,
-        declared_public_id=meta.public_id,
-        table_schema=table_schema,
-    )
-    registry.register(cls)
-
-
-def _options_for(cls: type, attr: str) -> FieldOptions:
-    value = cls.__dict__.get(attr, MISSING)
-    return value if isinstance(value, FieldOptions) else FieldOptions(default=value)
+    return fields, relations, search, table_schema
 
 
 def _check_generated_annotation(where: str, annotation: Any, options: FieldOptions, *, nullable: bool) -> None:

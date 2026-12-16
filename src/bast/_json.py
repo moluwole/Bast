@@ -9,9 +9,10 @@ the two libraries differ are closed here:
 
 - **Numbers past 64 bits.** An integer outside `[-2**63, 2**64 - 1]` is read as a float, and a number too
   large for a float (`1e400`, an integer of 309 digits) is refused, as before; pydantic_core alone keeps a
-  large integer exact and reads `1e400` as infinity. The decoded value is walked for such numbers (in Python)
-  only when a scan of the text (one regular expression, linear) finds a number that could be one: 19 digits
-  before any point, or an exponent of 3 digits.
+  large integer exact and reads `1e400` as infinity. A text that may hold such a number (19 digits before any
+  point, or an exponent of 3 digits) is found by a substring search in C, then a scan of the few that match;
+  only such a text is read again, by the standard library's decoder with orjson's rules. It reads the text, not
+  the value, so a number refused under a repeated key (`{"a": 1e400, "a": 1}`) is still refused.
 - **Not-a-number.** `NaN` and `Infinity` are refused on the way in and written as `null` on the way out.
 - **Text with a lone surrogate** is refused as not JSON (pydantic_core raises a `TypeError` for it).
 - **No shared string cache.** Strings decoded for one request are never kept for the next
@@ -83,6 +84,7 @@ _IN_A_NUMBER: Final = re.compile(rb",[ ]*+\.?+(?:0{19}|0++(?:\.0++)?+e\.?+000)")
 A UUID or a hash in a string can hold `e` and three digits, but follows a quote or a letter, not one of these.
 Possessive, so linear in the body."""
 _INFINITY: Final = float("inf")
+_TOO_DEEP: Final = object()
 
 
 def loads(data: bytes | bytearray | memoryview | str) -> Any:
@@ -91,36 +93,40 @@ def loads(data: bytes | bytearray | memoryview | str) -> Any:
     try:
         value = from_json(data, allow_inf_nan=False, cache_strings=False)  # pyright: ignore[reportArgumentType]: a memoryview lands below
     except ValueError as exc:
-        if str(exc).startswith("recursion limit exceeded"):
-            return _deep(data)
-        raise JSONDecodeError("The text is not valid JSON") from None
+        if not str(exc).startswith("recursion limit exceeded"):
+            raise JSONDecodeError("The text is not valid JSON") from None
+        value = _TOO_DEEP  # read below, outside the handler: a refusal there keeps no error behind it
     except TypeError:
         if isinstance(data, memoryview):
             return loads(data.tobytes())
         if isinstance(data, str):  # a lone surrogate: the text has no UTF-8 form
             raise JSONDecodeError("The text is not valid UTF-8") from None
         raise
+    if value is _TOO_DEEP:
+        return _deep(data)
     try:
-        zeroed = data.translate(_DIGITS_AS_ZERO)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]: a memoryview was made bytes above
-        if not (_MAY_OVERFLOW[0] in zeroed or _MAY_OVERFLOW[1] in zeroed or _MAY_OVERFLOW[2] in zeroed):  # pyright: ignore[reportOperatorIssue]
-            return value
-    except TypeError:  # text: a bytes substring is not in a str
+        b"" in data  # pyright: ignore[reportOperatorIssue, reportUnusedExpression]  # noqa: B015: a TypeError for text, before it is translated
+    except TypeError:
         return _checked(value, data.encode())  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownArgumentType]
-    return _within_64_bits(value) if _number_may_overflow(data) else value  # pyright: ignore[reportArgumentType]
+    zeroed: Any = data.translate(_DIGITS_AS_ZERO)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]: a memoryview was made bytes above
+    if not (_MAY_OVERFLOW[0] in zeroed or _MAY_OVERFLOW[1] in zeroed or _MAY_OVERFLOW[2] in zeroed):
+        return value
+    return _reread(data) if _number_may_overflow(data) else value  # pyright: ignore[reportArgumentType]
 
 
 def _checked(value: Any, data: bytes) -> Any:
-    """`value`, read from `data`, with every integer past 64 bits made a float."""
+    """For text, what `loads` does for bytes: `value`, decoded from `data`; or, when `data` may hold a number past
+    64 bits or past a float's range, `data` read again by the standard library's decoder with orjson's rules."""
     zeroed = data.translate(_DIGITS_AS_ZERO)
     if not (_MAY_OVERFLOW[0] in zeroed or _MAY_OVERFLOW[1] in zeroed or _MAY_OVERFLOW[2] in zeroed):
         return value
-    return _within_64_bits(value) if _number_may_overflow(data) else value
+    return _reread(data) if _number_may_overflow(data) else value
 
 
 def _number_may_overflow(data: bytes | bytearray) -> bool:
     """Whether a run of 19 digits or a 3-digit exponent found in `data` is in a number that may overflow, not in a
     string. The text is valid JSON (it was decoded), so such a number is always found; a string that holds `, 1e400`
-    is found too, and then the value is walked for nothing. Runs only where the substrings are found, as the scan
+    is found too, and then the text is read again for nothing. Runs only where the substrings are found, as the scan
     costs several times what finding them does (about a nanosecond a byte)."""
     return _IN_A_NUMBER.search(b"," + data.translate(_CLASSES)) is not None
 
@@ -131,13 +137,28 @@ def _deep(data: bytes | bytearray | memoryview | str) -> Any:
     floats, a number too large for a float refused, strict UTF-8, no lone surrogate). The doors refuse text this
     deep before decoding it (`REQUEST_MAX_JSON_DEPTH` is at most 200): this reads back a value Bast wrote itself,
     a cached result or a broker message."""
+    value = _reread(data)
+    try:
+        to_json(value)  # a lone surrogate, or deeper than `dumps` writes
+    except (ValueError, PydanticSerializationError):
+        pass
+    else:
+        return value
+    raise JSONDecodeError("The text is not valid JSON")  # outside the handler: the error, which holds the text, is not kept
+
+
+def _reread(data: bytes | bytearray | memoryview | str) -> Any:
+    """`data` read by the standard library's decoder with orjson's rules: no `NaN` or `Infinity`, an integer past
+    64 bits as a float, a number too large for a float refused, strict UTF-8, the last of a repeated key winning.
+    Faster than walking the value pydantic_core decoded, and it reads the text: a number under a repeated key is
+    still read. pydantic_core has already decoded `data` (or refused it only for
+    its depth), so the rest of the text is valid JSON."""
     try:
         text = data if isinstance(data, str) else bytes(data).decode("utf-8")
-        value = json.loads(text, parse_constant=_no_constant, parse_int=_int, parse_float=_float)
-        to_json(value)  # a lone surrogate, or deeper than `dumps` writes
-    except (ValueError, RecursionError, PydanticSerializationError):
-        raise JSONDecodeError("The text is not valid JSON") from None
-    return value
+        return json.loads(text, parse_constant=_no_constant, parse_int=_int, parse_float=_float)
+    except (ValueError, RecursionError):
+        pass
+    raise JSONDecodeError("The text is not valid JSON")  # outside the handler: the error, which holds the text, is not kept
 
 
 def _no_constant(name: str) -> Any:
@@ -154,27 +175,6 @@ def _float(text: str) -> float:
     if value in (_INFINITY, -_INFINITY):
         raise ValueError("A number in the text is too large")
     return value
-
-
-def _within_64_bits(value: Any) -> Any:
-    """`value` with every integer past 64 bits made a float; `JSONDecodeError` for a number too large for one."""
-    root = [value]
-    stack: list[list[Any] | dict[str, Any]] = [root]
-    while stack:
-        container = stack.pop()
-        items = container.items() if isinstance(container, dict) else enumerate(container)
-        for key, item in list(items):  # pyright: ignore[reportUnknownVariableType, reportUnknownArgumentType]
-            if isinstance(item, dict | list):
-                stack.append(cast("list[Any] | dict[str, Any]", item))
-            elif isinstance(item, float):
-                if item in (_INFINITY, -_INFINITY):
-                    raise JSONDecodeError("A number in the text is too large")
-            elif isinstance(item, int) and not isinstance(item, bool) and not _INT_MIN <= item <= _INT_MAX:
-                try:
-                    container[key] = float(item)  # pyright: ignore[reportArgumentType, reportCallIssue, reportUnknownVariableType]
-                except OverflowError:
-                    raise JSONDecodeError("A number in the text is too large") from None
-    return root[0]
 
 
 def dumps(value: Any, *, sort_keys: bool = False) -> bytes:
@@ -237,7 +237,7 @@ def _canonical(value: Any, default: Callable[[Any], Any], non_str_keys: bool) ->
         return _iso(value)
     if isinstance(value, UUID):
         return str(value)
-    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+    if "__dataclass_fields__" in type(value).__dict__:  # a dataclass; a plain subclass of one goes to `default`
         return {
             f.name: _canonical(getattr(value, f.name), default, non_str_keys)
             for f in dataclasses.fields(value)
@@ -264,8 +264,8 @@ def _key(key: Any, non_str_keys: bool) -> str:
 
 def _iso(value: datetime | date | time) -> str:
     """ISO 8601 as orjson wrote it: an offset of whole minutes as `isoformat` writes it; an offset with seconds
-    (old local mean times in the tz database) rounded to the nearest minute, half up, as `+HH:MM` with the minutes
-    not carried into the hours (`+00:60`). A `time` with a time zone is refused, as orjson refused it."""
+    (old local mean times in the tz database) rounded to the nearest minute, half up, after dropping any fraction
+    of a second downwards, as `+HH:MM` with the minutes not carried into the hours (`+00:60`). A `time` with a time zone is refused, as orjson refused it."""
     if not isinstance(value, datetime | time):
         return value.isoformat()
     offset = value.utcoffset()
@@ -273,8 +273,9 @@ def _iso(value: datetime | date | time) -> str:
         raise JSONEncodeError("Cannot write a time with a time zone")
     if offset is None or not (offset.seconds % 60 or offset.microseconds):
         return value.isoformat()
+    seconds = offset.days * 86400 + offset.seconds  # a fraction of a second dropped downwards, as orjson did
     sign = "-" if offset < timedelta(0) else "+"
-    total = abs(int(offset.total_seconds()))
+    total = abs(seconds)
     return f"{value.replace(tzinfo=None).isoformat()}{sign}{total // 3600:02}:{(total % 3600 + 30) // 60:02}"
 
 

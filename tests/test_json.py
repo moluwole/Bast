@@ -248,16 +248,14 @@ def test_text_input_reads_an_integer_past_64_bits_as_a_float() -> None:
     [
         b'{"id": "12345678901234567890123", "card": "4111111111111111111"}',
         b'{"hash": "3e555f0e1234", "note": "x1E999"}',
-        b'{"a": 1234567890123456789.5}',  # 19 digits, but a fraction: a float, nothing to convert
         b'{"id": "5f0e1234-7e99-4e12-9e00-0e0000000000", "sha": "9e1234567890123456789e+999"}',
     ],
 )
-def test_digits_that_cannot_overflow_skip_the_walk(text: bytes, monkeypatch: pytest.MonkeyPatch) -> None:
-    def walked(value: Any) -> Any:
-        raise AssertionError("walked")
+def test_digits_that_cannot_overflow_are_not_read_again(text: bytes, monkeypatch: pytest.MonkeyPatch) -> None:
+    def reread(data: Any) -> Any:
+        raise AssertionError("read again")
 
-    if b"." not in text:
-        monkeypatch.setattr(_json, "_within_64_bits", walked)
+    monkeypatch.setattr(_json, "_reread", reread)
     _json.loads(text)
 
 
@@ -280,24 +278,81 @@ def test_a_body_with_no_long_digit_run_is_never_scanned(text: bytes | str, monke
 
 
 @pytest.mark.parametrize(
-    "text",
+    ("text", "value"),
     [
-        b"18446744073709551616",
-        b" \n-18446744073709551616",
-        b"[ 18446744073709551616]",
-        b'{"a" :\n\t18446744073709551616}',
-        b"[1,-99999999999999999999]",
-        b"[1.5E+400]",
-        b"[1e0400]",
-        b'{"x": 2.5e309}',
-        b"[" + b"9" * 400 + b".0]",
+        (b"18446744073709551616", 1.8446744073709552e19),
+        (b" \n-18446744073709551616", -1.8446744073709552e19),
+        (b"[ 18446744073709551616]", [1.8446744073709552e19]),
+        (b'{"a" :\n\t18446744073709551616}', {"a": 1.8446744073709552e19}),
+        (b"[1,-99999999999999999999]", [1, -1e20]),
+        (b'{"a": 1234567890123456789.5}', {"a": 1.2345678901234568e18}),
+        (b'[98765432109876543210, "98765432109876543210"]', [9.876543210987655e19, "98765432109876543210"]),
     ],
 )
-def test_a_number_that_may_overflow_is_always_scanned(text: bytes) -> None:
-    """Every number past 64 bits or a float's range is found by the scan, wherever whitespace puts it."""
-    try:
-        found: Any = _json.loads(text)
-    except _json.JSONDecodeError:
-        return  # too large for a float: refused
-    leaves = found if isinstance(found, list) else list(found.values()) if isinstance(found, dict) else [found]  # pyright: ignore[reportUnknownVariableType, reportUnknownArgumentType]
-    assert all(isinstance(v, float) or -(2**63) <= v <= 2**64 - 1 for v in leaves)  # pyright: ignore[reportUnknownVariableType]
+def test_an_integer_past_64_bits_is_read_as_a_float_wherever_it_sits(text: bytes, value: Any) -> None:
+    found = _json.loads(text)
+    assert found == value
+    assert repr(found) == repr(value)  # a float, not an int equal to it
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        b"[1.5E+400]",
+        b"[1e+400]",
+        b"[1e0400]",
+        b"1E400",
+        b'{"x": 2.5e309}',
+        b'{"x":\n -2.5e309}',
+        b'{"x":\r1e400}',
+        b"[\r\n\t 1E+400]",
+        b"[1E-5, 1e+400]",
+        b"[" + b"9" * 400 + b".0]",
+        b"[" + b"9" * 400 + b"]",
+    ],
+)
+def test_a_number_past_a_floats_range_is_refused_wherever_it_sits(text: bytes) -> None:
+    with pytest.raises(_json.JSONDecodeError):
+        _json.loads(text)
+    with pytest.raises(_json.JSONDecodeError):
+        _json.loads(text.decode())
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        b'{"a": 1e400, "a": 1}',
+        b'{"a": {"b": 1e999, "b": 0}}',
+        b'[{"a": ' + b"9" * 309 + b', "a": 2}]',
+    ],
+)
+def test_a_number_past_a_floats_range_is_refused_under_a_repeated_key(text: bytes) -> None:
+    """orjson refused the text, though the last of a repeated key wins and the number is not in the value."""
+    with pytest.raises(_json.JSONDecodeError):
+        _json.loads(text)
+
+
+def test_a_repeated_key_still_keeps_the_last_value_when_the_text_is_read_again() -> None:
+    assert _json.loads(b'{"a": 18446744073709551616, "a": 1, "b": 18446744073709551617}') == {
+        "a": 1,
+        "b": 1.8446744073709552e19,
+    }
+
+
+def test_strings_are_not_cached_between_reads() -> None:
+    """`cache_strings=False`: one request's strings are not kept and handed to the next."""
+    first = _json.loads(b'{"key_of_a_request": "value_of_a_request"}')
+    second = _json.loads(b'{"key_of_a_request": "value_of_a_request"}')
+    assert next(iter(first)) is not next(iter(second))
+    assert first["key_of_a_request"] is not second["key_of_a_request"]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [b"[" * 230 + b"1e400" + b"]" * 230, b"[" * 230 + b'"\\ud800"' + b"]" * 230, b'{"a": 1e400, "a": 1}'],
+)
+def test_a_refusal_read_again_keeps_no_error_that_holds_the_text(text: bytes) -> None:
+    with pytest.raises(_json.JSONDecodeError) as caught:
+        _json.loads(text)
+    assert caught.value.__cause__ is None
+    assert caught.value.__context__ is None

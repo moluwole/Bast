@@ -22,16 +22,35 @@ def _subclasses(cls: type[BastError]) -> list[type[BastError]]:
     return found
 
 
-def status_for(code: str) -> int:
-    """The HTTP status of the `BastError` whose `code` is `code`; 500 for a code no error carries. A code the
-    `ERROR_CODES` setting maps Bast's to is read as the first of Bast's codes mapped to it."""
-    from bast.settings import get_settings  # not at import: the settings module imports the errors module
-
-    code = next((own for own, shown in get_settings().error_codes.items() if shown == code), code)
+def _own_status(code: str) -> int | None:
+    """The HTTP status of the `BastError` whose own `code` is `code`; None if none carries it."""
     for error in (BastError, *_subclasses(BastError)):
         if error.code == code:
             return error.status
-    return 500
+    return None
+
+
+def _shown_as(code: str) -> list[str]:
+    """Bast's codes the `ERROR_CODES` setting shows as `code`, in the setting's order."""
+    from bast.settings import get_settings  # not at import: the settings module imports the errors module
+
+    return [own for own, shown in get_settings().error_codes.items() if shown == code]
+
+
+def status_for(code: str) -> int:
+    """The HTTP status of the `BastError` whose `code` is `code`; 500 for a code no error carries. A code the
+    `ERROR_CODES` setting maps Bast's to is read as the first of Bast's codes mapped to it, so under a many-to-one
+    mapping (two codes shown as one) it is ambiguous: `statuses_for` answers every status the code may come with."""
+    shown = _shown_as(code)
+    status = _own_status(shown[0] if shown else code)
+    return 500 if status is None else status
+
+
+def statuses_for(code: str) -> frozenset[int]:
+    """Every HTTP status a refusal shown as `code` may come with: those of each of Bast's codes the `ERROR_CODES`
+    setting shows as `code`, and that of `code` itself as an error's code; {500} if no error carries any."""
+    found = {status for own in (*_shown_as(code), code) if (status := _own_status(own)) is not None}
+    return frozenset(found or {500})
 
 
 @dataclass(frozen=True)
@@ -57,10 +76,11 @@ class Result:
         return self.data
 
     def failed_with(self, code: str) -> bool:
-        """Whether the call failed with `code`; over REST the status must also be the code's own."""
+        """Whether the call failed with `code`; over REST the status must also be the code's own (one of them,
+        `statuses_for`, when `ERROR_CODES` shows several codes as `code`)."""
         if self.error != code:
             return False
-        return self.via != "rest" or self.status == status_for(code)
+        return self.via != "rest" or self.status in statuses_for(code)
 
     def assert_error(self, code: str, *, details: Any = None) -> None:
         """Assert the call failed with `code` (and, if given, exactly these `details`)."""

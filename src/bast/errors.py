@@ -307,6 +307,8 @@ BAST_ERROR_CODES: Final = frozenset(
         "method_not_allowed",
         "unavailable",
         "too_many_connections",
+        "conflict",
+        "request_timeout",
     }
 )
 """Every code Bast itself answers with: the keys the `ERROR_CODES` setting may rename."""

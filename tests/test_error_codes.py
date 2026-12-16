@@ -6,7 +6,7 @@ import sys
 from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 import httpx
 import pytest
@@ -27,7 +27,7 @@ from bast.settings import Settings, configure_settings
 from bast.testing import TestClient
 from bast.testing.database import create_tables, drop_tables, test_database_url
 from bast.testing.doors import MCP_HEADERS, rest_routes
-from bast.testing.result import Result, Via, status_for
+from bast.testing.result import Result, Via, status_for, statuses_for
 from bast.testing.websocket import WebSocketClosed
 
 
@@ -73,6 +73,8 @@ def test_bast_error_codes_lists_every_code() -> None:
         "method_not_allowed",
         "unavailable",
         "too_many_connections",
+        "conflict",
+        "request_timeout",
     }
 
 
@@ -247,6 +249,29 @@ async def test_status_for_maps_a_mapped_code_back(client: TestClient) -> None:
     assert status_for("TOO_LARGE") == 413
     assert status_for("ORGANIZATION_NOT_FOUND") == 404
     assert status_for("EMAIL_NOT_VERIFIED") == 500  # no error carries it
+
+
+TWO_TO_ONE: Final = {"forbidden": "ACCESS_DENIED", "unauthenticated": "ACCESS_DENIED"}
+
+
+def test_failed_with_accepts_each_status_of_a_code_several_map_to(settings: Settings) -> None:
+    configure_settings(settings.model_copy(update={"error_codes": TWO_TO_ONE}))
+    assert statuses_for("ACCESS_DENIED") == {401, 403}
+    assert status_for("ACCESS_DENIED") == 403  # the first key: ambiguous, as its docstring says
+    assert Result(via="rest", error="ACCESS_DENIED", status=401).failed_with("ACCESS_DENIED")
+    assert Result(via="rest", error="ACCESS_DENIED", status=403).failed_with("ACCESS_DENIED")
+    assert not Result(via="rest", error="ACCESS_DENIED", status=404).failed_with("ACCESS_DENIED")
+    assert statuses_for("forbidden") == {403}  # a Bast code mapped away still has its own status
+    assert statuses_for("EMAIL_NOT_VERIFIED") == {500}
+
+
+async def test_two_codes_shown_as_one_both_fail_with_it_over_rest(errorcodes: AppFactory) -> None:
+    async with errorcodes(error_codes=TWO_TO_ONE) as client:
+        acme, _, bo = await _owner_and_member(client)
+        bad_token = await client.with_headers({"Authorization": "Bearer not-a-token"}).call("who_am_i")
+        assert (bad_token.status, bad_token.failed_with("ACCESS_DENIED")) == (401, True)
+        denied = await client.as_user(bo, acme).call("owner_only")
+        assert (denied.status, denied.failed_with("ACCESS_DENIED")) == (403, True)
 
 
 async def test_audit_records_the_refusal_unchanged(client: TestClient) -> None:

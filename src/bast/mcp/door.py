@@ -20,9 +20,9 @@ Before the SDK, in order, the door itself answers:
 - a request while the SDK's session manager is not running (the app served without its lifespan): 503
   `unavailable`, logged.
 - a body over `REQUEST_MAX_BYTES` (the app's body cap, `bast.body_limit`; 1 MiB by default): 413 with a
-  fixed JSON-RPC error, -32600 "Request body too large" with `{"code": "too_large", "max_bytes": N}` as its
-  data, refused on its `Content-Length` before a byte is read or the moment it passes the cap. A body that is not JSON: a fixed
-  -32700 "Parse error"; one that is not a single, well-formed JSON-RPC request or notification object: a
+  fixed JSON-RPC error, -32600 "Request body too large" with `{"code": "too_large", "max_bytes": N}` (the code
+  as `ERROR_CODES` shows it) as its data, refused on its `Content-Length` before a byte is read or the moment it
+  passes the cap. A body that is not JSON: a fixed -32700 "Parse error"; one that is not a single, well-formed JSON-RPC request or notification object: a
   fixed -32600 "Invalid Request" (both 400, echoing nothing: the SDK's legacy path quotes the input).
 
 The caller's headers reach the call handler on the SDK's per-request context (`ctx.request`, the HTTP

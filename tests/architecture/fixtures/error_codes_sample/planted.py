@@ -26,6 +26,20 @@ def _refusal(id: str, code: str, message: str) -> list[dict[str, Any]]:
     return [{"message": message, "extensions": {"code": public_code(code)}}]  # kept
 
 
+def _error(status: int, code: str, message: str) -> dict[str, Any]:
+    """Forwards its `code` to `error_body`: a literal passed to it is checked too."""
+    del status
+    return error_body(code, message)
+
+
+def extend(exc: "Listed", body: dict[str, Any]) -> None:
+    body["extensions"]["code"] = exc.code  # planted-dict: assigned bare
+    body["code"] = public_code(exc.code)  # kept
+    body.update(code=exc.code)  # planted-dict: updated bare
+    body.setdefault("code", exc.code)  # planted-dict: defaulted bare
+    body.setdefault("code", -1)  # kept
+
+
 class MadeUp(Exception):
     code = "made_up"  # planted-code: a code not in BAST_ERROR_CODES
 
@@ -50,4 +64,7 @@ class Refuser:
             protocol_error("1", "made_up_error", "No", None),  # planted-code: not listed
             _refusal("1", "made_up_refusal", "No"),  # planted-code: not listed
             public_code("made_up_public"),  # planted-code: not listed
+            error_body(code="made_up_keyword", message="No"),  # planted-code: by keyword, not listed
+            _error(400, "made_up_forward", "No"),  # planted-code: through a forwarder, not listed
+            _error(404, "not_found", "No"),  # kept
         ]

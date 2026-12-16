@@ -23,7 +23,11 @@ def _subclasses(cls: type[BastError]) -> list[type[BastError]]:
 
 
 def status_for(code: str) -> int:
-    """The HTTP status of the `BastError` whose `code` is `code`; 500 for a code no error carries."""
+    """The HTTP status of the `BastError` whose `code` is `code`; 500 for a code no error carries. A code the
+    `ERROR_CODES` setting maps Bast's to is read as the first of Bast's codes mapped to it."""
+    from bast.settings import get_settings  # not at import: the settings module imports the errors module
+
+    code = next((own for own, shown in get_settings().error_codes.items() if shown == code), code)
     for error in (BastError, *_subclasses(BastError)):
         if error.code == code:
             return error.status

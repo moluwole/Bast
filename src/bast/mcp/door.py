@@ -52,7 +52,7 @@ from bast import actions
 from bast.actions import ActionSpec, runs_with
 from bast.cors import url_origin
 from bast.doors import audit_refused_caller, error_details, resolve_caller, retry_after, run_served
-from bast.errors import AiUnavailable, BastError, Busy, RateLimitUnavailable, TooLarge
+from bast.errors import AiUnavailable, BastError, Busy, RateLimitUnavailable, TooLarge, public_code
 from bast.hooks import get_hooks
 from bast.json_depth import too_deep
 from bast.mcp.tools import tool_definitions
@@ -169,7 +169,11 @@ def _too_large(exc: TooLarge) -> dict[str, Any]:
     return {
         "jsonrpc": "2.0",
         "id": None,
-        "error": {"code": -32600, "message": "Request body too large", "data": {"code": exc.code, "max_bytes": exc.max_bytes}},
+        "error": {
+            "code": -32600,
+            "message": "Request body too large",
+            "data": {"code": public_code(exc.code), "max_bytes": exc.max_bytes},
+        },
     }
 
 
@@ -178,7 +182,11 @@ def _too_deep(max_depth: int) -> dict[str, Any]:
     return {
         "jsonrpc": "2.0",
         "id": None,
-        "error": {"code": -32700, "message": "Parse error", "data": {"code": "bad_request", "max_depth": max_depth}},
+        "error": {
+            "code": -32700,
+            "message": "Parse error",
+            "data": {"code": public_code("bad_request"), "max_depth": max_depth},
+        },
     }
 
 

@@ -19,6 +19,7 @@ from typing import Any, Final, cast
 
 import orjson
 
+from bast.errors import public_code
 from bast.json_depth import too_deep, too_deep_message
 
 MAX_ID_LENGTH: Final = 64
@@ -204,7 +205,8 @@ def result(id: str, data: bytes | None) -> bytes:
 
 def error(id: str | None, code: str, text: str, details: Any) -> bytes:
     """The error answering message `id` (None: one whose id could not be read), in REST's error body."""
-    return orjson.dumps({"type": "error", "id": id, "error": {"code": code, "message": text, "details": details}})
+    body = {"code": public_code(code), "message": text, "details": details}
+    return orjson.dumps({"type": "error", "id": id, "error": body})
 
 
 def push(channel: str, event: str, data: bytes) -> bytes:

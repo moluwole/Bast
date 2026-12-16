@@ -52,6 +52,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final, cast
 import orjson
 from starlette.websockets import WebSocket
 
+from bast.errors import public_code
 from bast.json_depth import too_deep, too_deep_message
 from bast.realtime import CloseCode
 from bast.realtime.connection import BaseConnection, TurnTimedOut, turn
@@ -226,7 +227,7 @@ def _frame(id: str, kind: str, payload: object = None) -> bytes:
 
 def _refusal(id: str, code: str, message: str) -> bytes:
     """An `error` answering subscription `id` before it ran."""
-    return _frame(id, "error", [{"message": message, "extensions": {"code": code}}])
+    return _frame(id, "error", [{"message": message, "extensions": {"code": public_code(code)}}])
 
 
 class GraphQLConnection(BaseConnection):

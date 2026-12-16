@@ -68,6 +68,7 @@ from bast.errors import (
     RateLimitUnavailable,
     TooLarge,
     UnsupportedMediaType,
+    public_code,
 )
 from bast.hooks import get_hooks
 from bast.json_depth import too_deep, too_deep_message
@@ -420,7 +421,7 @@ def json_response(content: Any, status: int = 200, headers: dict[str, str] | Non
 
 
 def error_body(code: str, message: str, details: Any = None) -> dict[str, Any]:
-    return {"error": {"code": code, "message": message, "details": details}}
+    return {"error": {"code": public_code(code), "message": message, "details": details}}
 
 
 def error_response(exc: BastError, *, action: str | None = None) -> Response:

@@ -437,7 +437,9 @@ def test_a_string_with_escapes_beside_a_large_number_is_kept(strings: tuple[str,
     text = json.dumps([first, 2**64, {second: first, "n": -(10**19)}], ensure_ascii=False).encode()
     value = [first, 1.8446744073709552e19, {second: first, "n": -1e19}]
     for form in (text, text.decode(), memoryview(text), bytearray(text)):
-        assert _json.loads(form) == value
+        found = _json.loads(form)
+        assert found == value
+        assert type(found[1]) is float and type(found[2]["n"]) is float  # `2**64 == 2.0**64`: the type tells them apart
 
 
 @pytest.mark.parametrize(
@@ -538,3 +540,47 @@ def test_a_string_ending_in_an_escaped_backslash_beside_a_number_past_a_float_is
     with pytest.raises(_json.JSONDecodeError):
         _json.loads(text.encode())
     assert _json.loads(text.replace("1e400", "1").encode())[:2] == ["a\\", 1]
+
+
+@pytest.mark.parametrize("repeats", [129, 130, 200, 256, 300])
+def test_numbers_repeated_before_another_do_not_hide_it(repeats: int) -> None:
+    """Review round 4 (Quinn, M1): the repeats come first, then the one number they must not hide."""
+    found = _json.loads(("[" + "-10000000000000000000, " * repeats + "-9223372036854775809]").encode())
+    assert found[-1] == -9.223372036854776e18 and type(found[-1]) is float
+    with pytest.raises(_json.JSONDecodeError):
+        _json.loads(("[" + "10000000000000000000e000, " * repeats + "1" + "0" * 309 + "]").encode())
+
+
+@pytest.mark.parametrize("count", [3, 300])
+@pytest.mark.parametrize("past", ["1e400", "1E400", "1E+400", "-1e400", "2" + "0" * 308, "-2" + "0" * 308])
+def test_a_number_past_a_floats_range_among_empty_containers_is_refused(count: int, past: str) -> None:
+    """Review round 4 (Quinn, L1): `[]`, `{}` and `:` beside many numbers, both spellings of the exponent, both signs,
+    each way the text is looked at."""
+    head = '{"a": [], "b": {}, "c": [[], {}, {"d": []}], "x": [' + ", ".join(["1E300"] * count)
+    assert _json.loads((head + "]}").encode())["x"][0] == 1e300
+    with pytest.raises(_json.JSONDecodeError):
+        _json.loads((head + ", " + past + "]}").encode())
+
+
+@pytest.mark.parametrize("count", [3, 300])
+@pytest.mark.parametrize(("text", "value"), [("1" + "0" * 308, 1e308), ("-1" + "0" * 308, -1e308)])
+def test_an_integer_of_309_digits_within_a_floats_range_is_read_as_a_float(count: int, text: str, value: float) -> None:
+    found = _json.loads(("[" + ", ".join(["-10000000000000000000"] * count) + ", " + text + "]").encode())
+    assert found[-1] == value and type(found[-1]) is float
+    assert all(type(v) is float for v in found)
+
+
+@pytest.mark.parametrize(
+    "write",
+    [
+        lambda: _json.dumps(object()),
+        lambda: _json.dumps({"a": [object()]}, sort_keys=True),
+        lambda: _json.canonical({"a": 2**64}, str),
+        lambda: _json.canonical({object(): 1}, str, non_str_keys=True),
+    ],
+)
+def test_a_value_that_cannot_be_written_hides_the_error_behind_it(write: Any) -> None:
+    with pytest.raises(_json.JSONEncodeError) as caught:
+        write()
+    assert caught.value.__cause__ is None
+    assert caught.value.__suppress_context__ or caught.value.__context__ is None

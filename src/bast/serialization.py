@@ -245,9 +245,7 @@ class JsonRenderer:
         except PydanticSerializationError:
             raise result_mismatch(self.output_type, value) from None
         if self.check is not None:
-            from bast.output_types import run_check
-
-            run_check(self.check, self.output_type, value)
+            self.check(value)
         return body
 
     def __repr__(self) -> str:

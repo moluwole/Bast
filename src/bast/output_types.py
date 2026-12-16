@@ -7,6 +7,7 @@ GraphQL door gives it a named object type.
 This module imports no engine: it is the kernel's view of object outputs.
 """
 
+import keyword
 import re
 import types
 import typing
@@ -218,7 +219,7 @@ def object_field_types(cls: Any) -> list[Any] | None:
 # --- the shape of a result -------------------------------------------------------------------------
 
 type Check = Callable[[Any], None]
-"""Refuses a value that does not have the shape of its declared type (`ResultMismatch`); returns nothing."""
+"""Refuses a value that does not have the shape of its declared type (`_Refused`); returns nothing."""
 
 
 class _Refused(Exception):
@@ -232,12 +233,103 @@ class _Refused(Exception):
         self.path: list[str] = []
 
 
+class _Failed(Exception):
+    """Raised by a generated checker (`ShapeCheck.fast`): the value does not have its declared shape. It says
+    nothing more; the interpreted check (`ShapeCheck.slow`) then finds where, for the message."""
+
+
 def type_label(tp: Any) -> str:
     """A type as a mismatch message names it: a class by its qualified name, anything else as written."""
     return tp.__qualname__ if isinstance(tp, type) else repr(tp).replace("typing.", "")
 
 
-def shape_check(output_type: Any) -> Check | None:
+# What a typed result must hold, compiled once from its declared type (`_Compiler`) into a plan of these nodes.
+# The plan is the one statement of what "matches" means: it is generated into a checker per class (`_generate`,
+# the fast predicate every result goes through) and interpreted into closures (`_interpret`, run only once the
+# predicate refused a value, to say where).
+
+
+@dataclass(frozen=True, slots=True)
+class _NotNone:
+    """Anything but `None` (a leaf: Pydantic's dump checks the rest of it)."""
+
+    label: str
+
+
+@dataclass(frozen=True, slots=True)
+class _OrNone:
+    """`None`, or a value `inner` accepts."""
+
+    inner: "_Node"
+
+
+@dataclass(frozen=True, slots=True)
+class _IsInstance:
+    """An instance of `cls` (a record's position: Pydantic's dump checks the instance only in JSON mode)."""
+
+    cls: type
+    label: str
+
+
+@dataclass(frozen=True, slots=True)
+class _Each:
+    """An instance of `kind` (`list`, `tuple`, `set` or `frozenset`), each item accepted by `item` (if any)."""
+
+    kind: type
+    label: str
+    item: "_Node | None"
+
+
+@dataclass(frozen=True, slots=True)
+class _Values:
+    """Anything but `None`; when it is a `dict` (Pydantic's dump refused anything else), each value accepted by
+    `item`."""
+
+    label: str
+    item: "_Node"
+
+
+@dataclass(frozen=True, slots=True)
+class _Object:
+    """A value of the object output class `cls`: its `_Plan`."""
+
+    cls: type
+
+
+type _Node = _NotNone | _OrNone | _IsInstance | _Each | _Values | _Object
+
+
+@dataclass(frozen=True, slots=True)
+class _Field:
+    """A field of an object class that needs more than "not `None`": its further check of a value that is not
+    `None`, whether `None` may stand there, its `exclude_if`, whether it may be missing and its label."""
+
+    name: str
+    inner: _Node | None
+    nullable: bool
+    exclude_if: Callable[[Any], bool] | None
+    may_be_missing: bool
+    label: str
+
+
+class _Plan:
+    """What a value of the object class `cls` must hold, in three kinds of field so the common case is cheap:
+    `required` (a TypedDict's keys that must be present, checked at once), `plain` (a value that may not be
+    `None` and needs no other check, with its label) and `rest` (anything else). Only the fields a dump sends
+    (not `exclude=True`) are here."""
+
+    __slots__ = ("cls", "label", "mapping", "plain", "required", "rest")
+
+    def __init__(self, cls: type, label: str, mapping: bool) -> None:
+        self.cls = cls
+        self.label = label
+        self.mapping = mapping
+        self.required: frozenset[str] = frozenset()
+        self.plain: list[tuple[str, str]] = []
+        self.rest: list[_Field] = []
+
+
+def shape_check(output_type: Any) -> "ShapeCheck | None":
     """What a typed result must hold beyond what Pydantic's serializer checks (`warnings="error"` refuses a leaf
     of the wrong type, a dict for a model, a tuple for a list, a cycle), compiled once from the declared type
     `output_type`; None when there is nothing to check.
@@ -247,24 +339,52 @@ def shape_check(output_type: Any) -> Check | None:
 
     - `None` where the declared type is not optional (a `NotRequired` key may hold `None`: it is nullable);
     - a TypedDict value missing a required key;
-    - anything but a `list` at a `list[...]`, and anything but an instance (a mapping, for a TypedDict) at an
-      object class.
+    - anything but a `list` at a `list[...]`, and anything but an instance (a `dict`, for a TypedDict) at an
+      object class or a record.
 
     Only the fields a dump sends are read (not `exclude=True`, not a field its `exclude_if` leaves out), a
-    computed field included. Call it on a value Pydantic dumped without a warning: a value holding itself is
-    refused by that dump, never reached here."""
-    return _Compiler(output_type).compile(output_type)
+    computed field included; a field typed with a PEP 695 type alias is checked as the alias's value. Call it on
+    a value Pydantic dumped without a warning: a value holding itself is refused by that dump, never reached
+    here."""
+    compiler = _Compiler()
+    root = compiler.compile(output_type)
+    if root is None:
+        return None
+    return ShapeCheck(output_type, _generate(root, compiler.plans), _Interpreter(compiler.plans).check(root))
+
+
+class ShapeCheck:
+    """A compiled `shape_check`: `fast`, a checker generated per class with its field reads inlined (raises
+    `_Failed`), and `slow`, the same plan interpreted (raises `_Refused` with where), run only once `fast`
+    refused a value, to build the message. Calling it refuses a value that does not match with a
+    `ResultMismatch`."""
+
+    __slots__ = ("fast", "output_type", "slow")
+
+    def __init__(self, output_type: Any, fast: Callable[[Any], None], slow: Check) -> None:
+        self.output_type: Any = output_type
+        self.fast = fast
+        self.slow = slow
+
+    def __call__(self, value: Any) -> None:
+        try:
+            self.fast(value)
+        except _Failed:
+            run_check(self.slow, self.output_type, value)
+            # Both run one plan, so the interpreted check refuses too; should it not, the value is still refused.
+            raise mismatch(self.output_type, type_label(self.output_type), type(value).__qualname__) from None
 
 
 class _Compiler:
-    def __init__(self, root: Any) -> None:
-        self.root = root
-        self.objects: dict[type, Check] = {}
-        self.labels: dict[tuple[type, str], str] = {}
+    """Compiles a declared type into its plan: `compile` gives the root node (None: nothing to check) and
+    `plans` the plan of every object class it reaches (registered before its fields, so recursive classes end)."""
+
+    def __init__(self) -> None:
+        self.plans: dict[type, _Plan] = {}
         self.aliases: set[int] = set()
         """The PEP 695 type aliases whose value is being compiled: one met again inside its own value ends there."""
 
-    def compile(self, tp: Any) -> Check | None:  # noqa: C901  (one branch per kind of annotation)
+    def compile(self, tp: Any) -> _Node | None:  # noqa: C901  (one branch per kind of annotation)
         while typing.get_origin(tp) is Annotated:
             tp = typing.get_args(tp)[0]
         if tp is Any or tp is object or tp is type(None) or tp is None or isinstance(tp, str | typing.ForwardRef | typing.TypeVar):
@@ -288,35 +408,169 @@ class _Compiler:
                 inner = self.compile(rest[0])
                 if not nullable:
                     return inner
-                return None if inner is None else _or_none(inner)
-            return None if nullable or Any in rest else _not_none(tp)
+                return None if inner is None or isinstance(inner, _NotNone) else _OrNone(inner)
+            return None if nullable or Any in rest else _NotNone(type_label(tp))
         if origin is Literal:
-            return None if None in args else _not_none(tp)
+            return None if None in args else _NotNone(type_label(tp))
         if isinstance(tp, type) and is_object_output(tp):
-            return self.object_check(tp)
+            return self.object(tp)
         if is_model_class(tp):
-            return _instance(tp)
+            return _IsInstance(tp, type_label(tp))
         if origin in (list, set, frozenset) or (origin is tuple and len(args) == 2 and args[1] is Ellipsis):
             item = self.compile(args[0]) if args else None
-            return _collection(tp, cast(type, origin), item)
+            return _Each(cast(type, origin), type_label(tp), item)
         if origin is dict and len(args) == 2:
             value = self.compile(args[1])
-            return _not_none(tp) if value is None else _mapping_values(tp, value)
-        return _not_none(tp)
+            return _NotNone(type_label(tp)) if value is None else _Values(type_label(tp), value)
+        return _NotNone(type_label(tp))
 
-    def object_check(self, cls: type) -> Check:
-        known = self.objects.get(cls)
+    def object(self, cls: type) -> _Object:
+        if cls in self.plans:
+            return _Object(cls)
+        mapping = is_typeddict(cls)
+        plan = _Plan(cls, type_label(cls), mapping)
+        self.plans[cls] = plan
+        required: set[str] = set()
+        for field in object_fields(cls) or ():
+            if field.excluded:
+                continue
+            inner = self.compile(field.annotation)
+            nullable = field.may_be_missing or inner is None or isinstance(inner, _OrNone)
+            if isinstance(inner, _NotNone):
+                inner = None  # "not None" is the field's own check
+            elif isinstance(inner, _OrNone):
+                inner = inner.inner
+            label = type_label(_bare(field.annotation))
+            if mapping and not field.may_be_missing:
+                required.add(field.name)
+            if nullable and inner is None:
+                continue  # nothing to check
+            if not nullable and inner is None and field.exclude_if is None:
+                plan.plain.append((field.name, label))
+            else:
+                plan.rest.append(_Field(field.name, inner, nullable, field.exclude_if, field.may_be_missing, label))
+        plan.required = frozenset(required)
+        return _Object(cls)
+
+
+def _bare(tp: Any) -> Any:
+    while typing.get_origin(tp) is Annotated:
+        tp = typing.get_args(tp)[0]
+    return tp
+
+
+# --- the plan as a generated checker -------------------------------------------------------------------
+
+
+def _generate(root: _Node, plans: dict[type, _Plan]) -> Callable[[Any], None]:
+    """The plan as Python source, compiled once: one function per object class, its field reads inlined
+    (`v.sku is None or v.qty is None`), and one for the root. It raises `_Failed` where the plan refuses."""
+    names: dict[type, str] = {cls: f"_o{index}" for index, cls in enumerate(plans)}
+    constants: dict[str, Any] = {"_Failed": _Failed}
+    lines: list[str] = []
+
+    def constant(value: Any) -> str:
+        name = f"_k{len(constants)}"
+        constants[name] = value
+        return name
+
+    def read(plan: _Plan, name: str) -> str:
+        if plan.mapping:
+            return f"v[{name!r}]"
+        return f"v.{name}" if name.isidentifier() and not keyword.iskeyword(name) else f"getattr(v, {name!r})"
+
+    def emit(node: _Node, var: str, indent: int, depth: int) -> None:
+        pad = "    " * indent
+        match node:
+            case _NotNone():
+                lines.append(f"{pad}if {var} is None: raise _Failed")
+            case _OrNone(inner):
+                lines.append(f"{pad}if {var} is not None:")
+                emit(inner, var, indent + 1, depth)
+            case _IsInstance(cls):
+                lines.append(f"{pad}if not isinstance({var}, {constant(cls)}): raise _Failed")
+            case _Each(kind, _, item):
+                lines.append(f"{pad}if not isinstance({var}, {constant(kind)}): raise _Failed")
+                if item is not None:
+                    each = f"_e{depth}"
+                    lines.append(f"{pad}for {each} in {var}:")
+                    emit(item, each, indent + 1, depth + 1)
+            case _Values(_, item):
+                each = f"_e{depth}"
+                lines.append(f"{pad}if {var} is None: raise _Failed")
+                lines.append(f"{pad}if isinstance({var}, dict):")
+                lines.append(f"{pad}    for {each} in {var}.values():")
+                emit(item, each, indent + 2, depth + 1)
+            case _Object(cls):
+                lines.append(f"{pad}{names[cls]}({var})")
+
+    for cls, plan in plans.items():
+        lines.append(f"def {names[cls]}(v):")
+        kind = "dict" if plan.mapping else constant(cls)
+        lines.append(f"    if not isinstance(v, {kind}): raise _Failed")
+        if plan.required:
+            lines.append(f"    if not {constant(plan.required)} <= v.keys(): raise _Failed")
+        if plan.plain:
+            lines.append("    if " + " or ".join(f"{read(plan, name)} is None" for name, _ in plan.plain) + ": raise _Failed")
+        for field in plan.rest:
+            pad = "    "
+            if plan.mapping:
+                lines.append(f"    if {field.name!r} in v:")
+                pad = "        "
+            lines.append(f"{pad}x = {read(plan, field.name)}")
+            excluded = None if field.exclude_if is None else constant(field.exclude_if)
+            if not (field.nullable or field.may_be_missing):
+                lines.append(f"{pad}if x is None:")
+                lines.append(f"{pad}    if {'True' if excluded is None else f'not {excluded}(x)'}: raise _Failed")
+                if field.inner is not None:
+                    lines.append(f"{pad}else:")
+            elif field.inner is not None:
+                lines.append(f"{pad}if x is not None:")
+            if field.inner is not None:
+                if excluded is not None:
+                    lines.append(f"{pad}    if not {excluded}(x):")
+                    emit(field.inner, "x", len(pad) // 4 + 2, 0)
+                else:
+                    emit(field.inner, "x", len(pad) // 4 + 1, 0)
+        lines.append("    return None")
+    lines.append("def _root(v):")
+    emit(root, "v", 1, 0)
+    lines.append("    return None")
+    exec(compile("\n".join(lines), "<bast.output_types shape check>", "exec"), constants)  # noqa: S102  (source built here from the declared type only)
+    return cast(Callable[[Any], None], constants["_root"])
+
+
+# --- the plan interpreted, to say where a value is refused ----------------------------------------------
+
+
+class _Interpreter:
+    """The plan as closures that raise `_Refused` with the expected type, the type found and where."""
+
+    def __init__(self, plans: dict[type, _Plan]) -> None:
+        self.plans = plans
+        self.objects: dict[type, Check] = {}
+
+    def check(self, node: _Node) -> Check:
+        match node:
+            case _NotNone(label):
+                return _not_none(label)
+            case _OrNone(inner):
+                return _or_none(self.check(inner))
+            case _IsInstance(cls, label):
+                return _instance(cls, label)
+            case _Each(kind, label, item):
+                return _collection(label, kind, None if item is None else self.check(item))
+            case _Values(label, item):
+                return _mapping_values(label, self.check(item))
+            case _Object(cls):
+                return self.object(self.plans[cls])
+
+    def object(self, plan: _Plan) -> Check:
+        known = self.objects.get(plan.cls)
         if known is not None:
             return known
-        # The fields of the class that need a check, in three kinds, so the common case runs at C speed:
-        # `required` (mapping: keys that must be present, checked at once), `plain` (a value that may not be
-        # None and needs no other check) and `rest` (anything else).
-        mapping = is_typeddict(cls)
-        label = type_label(cls)
-        required: set[str] = set()
-        plain: list[str] = []
-        # (name, further check of a value that is not None, whether None may stand there, exclude_if, may be missing)
-        rest: list[tuple[str, Check | None, bool, Callable[[Any], bool] | None, bool]] = []
+        cls, label, mapping, required, plain = plan.cls, plan.label, plan.mapping, plan.required, plan.plain
+        rest: list[tuple[_Field, Check | None]] = []
 
         def check(value: Any) -> None:
             if not (isinstance(value, dict) if mapping else isinstance(value, cls)):
@@ -326,58 +580,36 @@ class _Compiler:
                 refused = _Refused(f"its required key {name!r}", "no such key")
                 refused.path.append(name)
                 raise refused
-            for name in plain:
+            for name, field_label in plain:
                 if (value[name] if mapping else getattr(value, name)) is None:
-                    refused = _Refused(self.labels[(cls, name)], "NoneType")
+                    refused = _Refused(field_label, "NoneType")
                     refused.path.append(name)
                     raise refused
-            for name, inner, nullable, exclude_if, may_be_missing in rest:
+            for field, inner in rest:
                 if mapping:
-                    if name not in value:
+                    if field.name not in value:
                         continue  # a required key is present (checked above): this one may be missing
-                    item = value[name]
+                    item = value[field.name]
                 else:
-                    item = getattr(value, name)
+                    item = getattr(value, field.name)
+                exclude_if = field.exclude_if
                 if item is None:
-                    if nullable or may_be_missing or (exclude_if is not None and exclude_if(item)):
+                    if field.nullable or field.may_be_missing or (exclude_if is not None and exclude_if(item)):
                         continue
-                    refused = _Refused(self.labels[(cls, name)], "NoneType")
-                    refused.path.append(name)
+                    refused = _Refused(field.label, "NoneType")
+                    refused.path.append(field.name)
                     raise refused
                 if inner is None or (exclude_if is not None and exclude_if(item)):
                     continue
                 try:
                     inner(item)
                 except _Refused as refused:
-                    refused.path.append(name)
+                    refused.path.append(field.name)
                     raise
 
         self.objects[cls] = check
-        for field in object_fields(cls) or ():
-            if field.excluded:
-                continue
-            inner = self.compile(field.annotation)
-            nullable = field.may_be_missing or inner is None or getattr(inner, "or_none", False)
-            if getattr(inner, "not_none_only", False):
-                inner = None
-            elif getattr(inner, "or_none", False):
-                inner = cast(Any, inner).inner
-            self.labels[(cls, field.name)] = type_label(_bare(field.annotation))
-            if mapping and not field.may_be_missing:
-                required.add(field.name)
-            if nullable and inner is None:
-                continue  # nothing to check
-            if not nullable and inner is None and field.exclude_if is None:
-                plain.append(field.name)
-            else:
-                rest.append((field.name, inner, nullable, field.exclude_if, field.may_be_missing))
+        rest.extend((field, None if field.inner is None else self.check(field.inner)) for field in plan.rest)
         return check
-
-
-def _bare(tp: Any) -> Any:
-    while typing.get_origin(tp) is Annotated:
-        tp = typing.get_args(tp)[0]
-    return tp
 
 
 def _or_none(inner: Check) -> Check:
@@ -385,26 +617,18 @@ def _or_none(inner: Check) -> Check:
         if value is not None:
             inner(value)
 
-    check.or_none = True  # pyright: ignore[reportFunctionMemberAccess]  (read by `_Compiler.object_check`)
-    check.inner = inner  # pyright: ignore[reportFunctionMemberAccess]
     return check
 
 
-def _not_none(tp: Any) -> Check:
-    label = type_label(tp)
-
+def _not_none(label: str) -> Check:
     def check(value: Any) -> None:
         if value is None:
             raise _Refused(label, "NoneType")
 
-    check.not_none_only = True  # pyright: ignore[reportFunctionMemberAccess]  (read by `_Compiler.object_check`)
     return check
 
 
-def _instance(cls: type) -> Check:
-    """A record's position: Pydantic's dump checks the instance only in JSON mode, this in every mode."""
-    label = type_label(cls)
-
+def _instance(cls: type, label: str) -> Check:
     def check(value: Any) -> None:
         if not isinstance(value, cls):
             raise _Refused(label, type(value).__qualname__)
@@ -412,9 +636,7 @@ def _instance(cls: type) -> Check:
     return check
 
 
-def _collection(tp: Any, kind: type, item: Check | None) -> Check:
-    label = type_label(tp)
-
+def _collection(label: str, kind: type, item: Check | None) -> Check:
     def check(value: Any) -> None:
         if not isinstance(value, kind):
             raise _Refused(label, type(value).__qualname__)
@@ -430,9 +652,7 @@ def _collection(tp: Any, kind: type, item: Check | None) -> Check:
     return check
 
 
-def _mapping_values(tp: Any, item: Check) -> Check:
-    label = type_label(tp)
-
+def _mapping_values(label: str, item: Check) -> Check:
     def check(value: Any) -> None:
         if value is None:
             raise _Refused(label, "NoneType")

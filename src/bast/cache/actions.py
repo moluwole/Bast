@@ -206,6 +206,8 @@ def _mentions_secrets(tp: Any, seen: set[int]) -> bool:
     seen.add(id(tp))
     if isinstance(tp, typing.TypeAliasType):  # a PEP 695 type alias: what it names
         return _mentions_secrets(tp.__value__, seen)
+    if isinstance(typing.get_origin(tp), typing.TypeAliasType):  # a generic one, subscripted: its value and its arguments
+        return _mentions_secrets(typing.get_origin(tp).__value__, seen) or any(_mentions_secrets(arg, seen) for arg in typing.get_args(tp))
     if isinstance(tp, type) and issubclass(tp, SecretStr | SecretBytes):
         return True
     if isinstance(tp, type) and (issubclass(tp, BaseModel) or is_object_output(tp)):
@@ -220,6 +222,8 @@ def _mentions_records(tp: Any, seen: set[int]) -> bool:
     seen.add(id(tp))
     if isinstance(tp, typing.TypeAliasType):  # a PEP 695 type alias: what it names
         return _mentions_records(tp.__value__, seen)
+    if isinstance(typing.get_origin(tp), typing.TypeAliasType):  # a generic one, subscripted: its value and its arguments
+        return _mentions_records(typing.get_origin(tp).__value__, seen) or any(_mentions_records(arg, seen) for arg in typing.get_args(tp))
     if is_model_class(tp):
         return True
     origin = typing.get_origin(tp)

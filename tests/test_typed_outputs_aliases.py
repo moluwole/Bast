@@ -3,7 +3,7 @@ alias's value (Cody M1, Quinn L3). `type Errs = list[Err]` is `[Err!]!` on Graph
 refused on every door before the commit (tests/test_typed_mismatch_rolls_back.py covers the doors). A
 recursive alias ends: it is checked as far as it is not recursive, and stays `JSON` on GraphQL."""
 
-from typing import Any, TypedDict
+from typing import Any, TypeAliasType, TypedDict
 
 import pytest
 from pydantic import BaseModel
@@ -98,3 +98,31 @@ def test_the_cache_looks_inside_an_alias_for_records_and_secrets(store: Any) -> 
 
     assert holds_records(spec_for(action("ShowAliasWares", wares_holder)))
     assert holds_secrets(spec_for(action("ShowAliasTokens", tokens_holder)))
+
+
+def test_the_cache_and_the_record_walk_look_inside_a_generic_alias(store: Any) -> None:
+    """A subscripted generic alias (`Box[int]`) is looked into as its value, never only its arguments: a cached
+    value form never holds a record or a secret through one, and a template dump of one is walked (Shadow LOW-2,
+    round 3)."""
+    from typing import TypeVar
+
+    from pydantic import SecretStr, create_model
+
+    from bast.actions import spec_for
+    from bast.cache.actions import form_for, holds_records, holds_secrets
+    from bast.output_types import may_hold_records
+
+    item: Any = TypeVar("item")
+    alias: Any = TypeAliasType
+    box = alias("Box", list[item] | store, type_params=(item,))  # pyright: ignore[reportInvalidTypeForm, reportGeneralTypeIssues]
+    secret_box = alias("SBox", tuple[item, SecretStr], type_params=(item,))  # pyright: ignore[reportInvalidTypeForm, reportGeneralTypeIssues]
+    plain_box = alias("PBox", list[item], type_params=(item,))  # pyright: ignore[reportInvalidTypeForm, reportGeneralTypeIssues]
+    wares_holder = create_model("GenericWaresHolder", wares=(box[int], ...))
+    tokens_holder = create_model("GenericTokensHolder", tokens=(secret_box[int], ...))
+    plain_holder = create_model("GenericPlainHolder", items=(plain_box[int], ...))
+
+    wares, tokens, plain = (spec_for(action(f"ShowGeneric{index}", holder)) for index, holder in enumerate((wares_holder, tokens_holder, plain_holder)))
+    assert holds_records(wares) and holds_secrets(tokens)
+    assert not holds_records(plain) and not holds_secrets(plain)
+    assert form_for(wares, None) is None and form_for(tokens, None) is None  # the value form: uncached
+    assert may_hold_records(wares_holder)

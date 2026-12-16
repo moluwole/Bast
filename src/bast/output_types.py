@@ -947,6 +947,8 @@ def _holds(tp: Any, seen: set[int]) -> bool:  # noqa: C901  (one branch per kind
     if tp in _CONTAINERS or tp is typing.Union:
         return True  # unparameterized: holds anything
     origin = typing.get_origin(tp)
+    if isinstance(origin, typing.TypeAliasType):
+        return True  # a generic type alias, subscripted: as a plain one, assumed to hold one
     if origin is Literal:
         return False
     if isinstance(tp, type) and is_object_output(tp):

@@ -281,8 +281,8 @@ def test_two_classes_with_one_name_clash() -> None:
 
 
 def test_a_class_used_as_input_and_output_is_two_types() -> None:
-    class Echo(Action):
-        """Echo."""
+    class EchoError(Action):
+        """Echo an error."""
 
         policy = "public"
         mutates = False
@@ -290,8 +290,8 @@ def test_a_class_used_as_input_and_output_is_two_types() -> None:
         async def handle(self, ctx: Context, error: UserError) -> UserError:
             return error
 
-    sdl = sdl_for(Echo)
-    assert "echo(error: UserErrorInput!): UserError\n" in sdl
+    sdl = sdl_for(EchoError)
+    assert "echoError(error: UserErrorInput!): UserError\n" in sdl
     assert "type UserError {" in sdl and "input UserErrorInput {" in sdl
 
 

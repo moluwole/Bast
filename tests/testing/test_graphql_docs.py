@@ -9,8 +9,10 @@ from pathlib import Path
 
 import graphql
 import pytest
+from pydantic import BaseModel
 
-from bast import Bast, Settings
+from bast import Action, Bast, Context, Settings
+from bast.actions import spec_for
 from bast.database import engine as bast_db
 from bast.graphql import build_schema, root_field
 from bast.testing import graphql_docs
@@ -122,3 +124,24 @@ def test_a_schema_is_not_kept_alive_by_its_cached_view(app: Bast) -> None:
     del schema
     gc.collect()
     assert gone() is None
+
+
+class Node(BaseModel):
+    label: str
+    children: list["Node"]
+
+
+class DefaultSelectionTree(Action):
+    """A self-referencing result."""
+
+    policy = "public"
+    mutates = False
+
+    async def handle(self, ctx: Context) -> Node:
+        return Node(label="root", children=[Node(label="leaf", children=[])])
+
+
+def test_default_selection_of_a_self_referencing_output_ends_in_typename() -> None:
+    spec = spec_for(DefaultSelectionTree)
+    document, _ = document_for(build_schema([spec]), spec, {}, select=None)
+    assert document == "query { defaultSelectionTree { label children { __typename } } }"

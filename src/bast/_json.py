@@ -69,9 +69,10 @@ translated body each is a substring, found by a search in C (a fraction of a nan
 _MAY_OVERFLOW: Final = (b"0" * 19, b"e000")
 _BOUNDS: Final = bytes(i if chr(i) in "0123456789.-+eE" else 32 for i in range(256))
 """A character of a number kept, every other byte made a space: a number is then a run between spaces."""
-_PAST_A_FLOAT: Final = (b"e000", b"0" * 309)
-"""In the digit-zeroed text: a 3-digit exponent that is not negative, or 309 digits in a row: the only numbers that
-can be past a float's range."""
+_PAST_A_FLOAT: Final = (b"e000", b"0" * 210)
+"""In the digit-zeroed text: a 3-digit exponent that is not negative, or 210 digits in a row: the only numbers that
+can be past a float's range. With an exponent of two figures or fewer a number is past it only with 210 digits or
+more before the point (`1` and 220 zeros `e99`: review round 5, Cody H1); 209 digits and `e99` come to under 1e308."""
 _PAST_64_BITS: Final = (b"0" * 20, b"-" + b"0" * 19)
 """In the digit-zeroed text: 20 digits in a row, or a minus and 19: the only integers that can be outside
 `[-2**63, 2**64 - 1]` (`0` * 20 also finds every run of 309)."""
@@ -261,12 +262,14 @@ def _numbers_at(data: bytes, zeroed: bytes, bounds: bytes, needle: bytes, most: 
 
 
 def _deep(data: bytes | bytearray | memoryview | str, *, finite: bool = False) -> Any:
-    """A text nested past what pydantic_core decodes (about 200 levels) but no deeper than `dumps` writes (255):
-    read by the standard library's decoder with the same rules (no `NaN` or `Infinity`, integers past 64 bits as
-    floats, a number too large for a float refused, strict UTF-8, no lone surrogate). The doors refuse text this
-    deep before decoding it (`REQUEST_MAX_JSON_DEPTH` is at most 200): this reads back a value Bast wrote itself,
-    a cached result or a broker message. A lone surrogate under a key that is repeated, which the value does not
-    keep, is not looked for at this depth (Bast never writes one)."""
+    """A text nested past what pydantic_core decodes (about 200 levels) but no deeper than `dumps` writes (255),
+    or one dense with integers past 64 bits (`_many`, which pydantic_core has not decoded: the standard library's
+    grammar refuses what is not JSON), read by the standard library's decoder with the same rules (no `NaN` or
+    `Infinity`, integers past 64 bits as floats, a number too large for a float refused, strict UTF-8, no lone
+    surrogate). The doors refuse text this deep before decoding it (`REQUEST_MAX_JSON_DEPTH` is at most 200): at
+    this depth it reads back a value Bast wrote itself, a cached result or a broker message. A lone surrogate under
+    a key that is repeated, which the value does not keep, is not looked for at this depth (Bast never writes one);
+    `_many` looks for it first."""
     value = _reread(data, finite=finite)
     try:
         to_json(value)  # a lone surrogate, or deeper than `dumps` writes
@@ -281,8 +284,9 @@ def _reread(data: bytes | bytearray | memoryview | str, *, finite: bool = False)
     """`data` read by the standard library's decoder with orjson's rules: no `NaN` or `Infinity`, an integer past
     64 bits as a float, a number too large for a float refused, strict UTF-8, the last of a repeated key winning.
     Faster than walking the value pydantic_core decoded, and it reads the text: a number under a repeated key is
-    still read. pydantic_core has already decoded `data`, or refused it only for its depth: the text is JSON.
-    `finite` when every number of it is known to be within a float's range."""
+    still read. Either pydantic_core refused `data` only for its depth, or (`_many`) has not decoded it, and the
+    decoder's own grammar refuses what is not JSON. `finite` when every number of it is known to be within a float's
+    range."""
     try:
         text = data if isinstance(data, str) else bytes(data).decode("utf-8")
         if finite:  # every number is already known to be within a float's range

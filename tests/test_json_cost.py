@@ -6,6 +6,7 @@ these tests catch a return to work for each value of the body, not a few percent
 `tests/test_json.py`.
 """
 
+import gc
 import time
 import timeit
 from collections.abc import Callable
@@ -30,12 +31,19 @@ def _body(size: int, unit: bytes, first: bytes) -> bytes:
 
 def _ratio(run: Callable[[], object], against: Callable[[], object]) -> float:
     """Best of 9 of `run` over best of 9 of `against`, in this process's CPU time (CI runs the suite on every CPU, so
-    time spent waiting for one is not counted), the two timed in turn so that what load is left falls on both."""
+    time spent waiting for one is not counted), the two timed in turn so that what load is left falls on both, with the
+    garbage collector on as a server runs (`timeit` turns it off: review round 5, Shadow L3). What the process holds
+    already is frozen first, so that the collector walks what the decode makes and not what other tests left."""
     ours: list[float] = []
     theirs: list[float] = []
-    for _ in range(9):
-        ours.append(timeit.timeit(run, number=1, timer=time.process_time))
-        theirs.append(timeit.timeit(against, number=1, timer=time.process_time))
+    gc.collect()
+    gc.freeze()
+    try:
+        for _ in range(9):
+            ours.append(timeit.Timer(run, "gc.enable()", timer=time.process_time).timeit(number=1))
+            theirs.append(timeit.Timer(against, "gc.enable()", timer=time.process_time).timeit(number=1))
+    finally:
+        gc.unfreeze()
     return min(ours) / min(theirs)
 
 
@@ -101,7 +109,24 @@ ROW = b'{"id": 1, "name": "n1", "v": 0.5, "ok": true},'
 
 @pytest.mark.parametrize(("unit", "count"), [(b"1,", 300), (ROW, 300), (ROW, 2000), (b'"abc1",', 300)])
 def test_hundreds_of_numbers_that_may_overflow_cost_about_what_none_do(unit: bytes, count: int) -> None:
-    """Just past `_FEW` (review round 4, Vera: the cliff at 257) in bodies that are cheap to decode."""
+    """Just past `_FEW` (review round 4, Vera: the cliff at 257) in bodies that are cheap to decode: about 1.1-1.9
+    times on a loaded host, 2.5 allowing for one (review round 5, Quinn M2); the old codecs cost 2-6 times."""
     triggered = b"[" + (unit * (MiB // len(unit) // count) + TRIGGER + b",") * count + b"0]"
     untriggered = triggered.replace(TRIGGER, b"-1")
-    assert _ratio(lambda: _json.loads(triggered), lambda: _json.loads(untriggered)) <= 2
+    assert _ratio(lambda: _json.loads(triggered), lambda: _json.loads(untriggered)) <= 2.5
+
+
+@pytest.mark.parametrize("count", [8000, 8300, 20000])
+@pytest.mark.parametrize("unit", [b"1,", b"[0],", ROW])
+def test_no_flat_body_costs_much_more_than_the_costliest_ordinary_body(unit: bytes, count: int) -> None:
+    """Either side of the hand-over in bodies of many small values (review round 5, Quinn M1: the standard library
+    reads each integer through Python past it), and a flood of 64-bit ids (Vera)."""
+    triggered = b"[" + (unit * (MiB // len(unit) // count) + TRIGGER + b",") * count + b"0]"
+    nested = _body(MiB, CHUNK, b"1")
+    assert _ratio(lambda: _json.loads(triggered), lambda: _json.loads(nested)) <= CEILING
+
+
+def test_a_flood_of_64_bit_ids_costs_no_more_than_the_costliest_ordinary_body() -> None:
+    ids = b"[" + b",".join(str(18446744073709551615 - 7919 * i).encode() for i in range(50000)) + b"]"
+    nested = _body(MiB, CHUNK, b"1")
+    assert _ratio(lambda: _json.loads(ids), lambda: _json.loads(nested)) <= CEILING

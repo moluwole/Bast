@@ -584,3 +584,66 @@ def test_a_value_that_cannot_be_written_hides_the_error_behind_it(write: Any) ->
         write()
     assert caught.value.__cause__ is None
     assert caught.value.__suppress_context__ or caught.value.__context__ is None
+
+
+@pytest.mark.parametrize("count", [3, 300, 3000])
+@pytest.mark.parametrize(
+    "past",
+    [
+        "1" + "0" * 220 + "e99",
+        "1" + "0" * 250 + ".5e80",
+        "-1" + "0" * 300 + "e9",
+        "1" + "0" * 400,
+        "2" + "0" * 209 + "e99",
+    ],
+)
+def test_a_long_number_with_a_short_exponent_past_a_floats_range_is_refused(count: int, past: str) -> None:
+    """Review round 5 (Cody, H1): digits and an exponent of two figures past 308, among many integers past 64 bits."""
+    text = "[" + ", ".join(["-10000000000000000000"] * count + [past]) + "]"
+    for form in (text.encode(), text):
+        with pytest.raises(_json.JSONDecodeError):
+            _json.loads(form)
+
+
+@pytest.mark.parametrize("count", [3, 300])
+def test_many_negative_integers_just_past_64_bits_are_all_floats(count: int) -> None:
+    found = _json.loads(("[" + ", ".join(["-9223372036854775809"] * count) + "]").encode())
+    assert all(v == -9.223372036854776e18 and type(v) is float for v in found)
+
+
+@pytest.mark.parametrize("count", [3, 300])
+@pytest.mark.parametrize("escape", ["\\ud800", "\\uD800", "\\uDC00"])
+def test_a_lone_surrogate_in_the_last_string_beside_many_integers_is_refused(count: int, escape: str) -> None:
+    text = "[" + ", ".join(["18446744073709551616"] * count) + ', "a' + escape + '"]'
+    with pytest.raises(_json.JSONDecodeError):
+        _json.loads(text.encode())
+
+
+@pytest.mark.parametrize("count", [3, 300])
+def test_a_surrogate_pair_beside_a_string_ending_in_a_backslash_is_read(count: int) -> None:
+    text = '["\\ud83d\\ude00", "a\\\\", ' + ", ".join(["18446744073709551616"] * count) + "]"
+    found = _json.loads(text.encode())
+    assert found[:2] == ["\U0001f600", "a\\"] and type(found[2]) is float
+
+
+@pytest.mark.parametrize("count", [3, 300])
+@pytest.mark.parametrize(("text", "value"), [("9" + "0" * 208 + "e99", 9e307), ("-1" + "0" * 209 + "e98", -1e307)])
+def test_a_long_number_with_a_short_exponent_within_a_floats_range_is_read(
+    count: int, text: str, value: float
+) -> None:
+    found = _json.loads(("[" + ", ".join(["-10000000000000000000"] * count + [text]) + "]").encode())
+    assert found[-1] == value and type(found[-1]) is float
+
+
+@pytest.mark.parametrize(
+    "past", ["1" + "0" * 300 + ".0e99", "-1" + "0" * 300 + ".0e99", "9" * 308 + "e1", "2" + "0" * 209 + "E+99"]
+)
+def test_a_long_number_with_a_short_exponent_is_refused_in_a_body_past_the_cap(past: str) -> None:
+    """Review round 5 (Shadow, M3): more numbers than `_careful` looks at one by one, then one past a float's range,
+    as a value and under a key that is repeated."""
+    many = ", ".join(["11111111111111111111"] * 9000)
+    for text in ("[" + many + ", " + past + "]", '{"n": [' + many + '], "a": ' + past + ', "a": 1}'):
+        with pytest.raises(_json.JSONDecodeError):
+            _json.loads(text.encode())
+    found = _json.loads(("[" + many + ", " + "9" * 209 + "e99]").encode())
+    assert found[-1] == float("9" * 209 + "e99") and type(found[-1]) is float

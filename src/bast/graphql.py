@@ -834,6 +834,10 @@ def _leaf(tp: Any) -> _Present:
     return present
 
 
+_PRESENTING: Final[ContextVar[set[int] | None]] = ContextVar("bast_graphql_presenting", default=None)
+"""The ids of the objects of a typed result being presented, from the root to the one at hand."""
+
+
 def _object_presenter(cls: type, fields: list[tuple[str, _Present]]) -> _Present:
     """The presenter of the object output class `cls`, whose fields (Python name, presenter) are
     `fields` (filled after it is made, so recursive classes can use it): a `SimpleNamespace` by Python
@@ -868,10 +872,6 @@ def _object_presenter(cls: type, fields: list[tuple[str, _Present]]) -> _Present
                 _PRESENTING.reset(token)
 
     return present
-
-
-_PRESENTING: Final[ContextVar[set[int] | None]] = ContextVar("bast_graphql_presenting", default=None)
-"""The ids of the objects of a typed result being presented, from the root to the one at hand."""
 
 
 def _list_presenter(item: _Present) -> _Present:

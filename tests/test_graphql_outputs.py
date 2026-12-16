@@ -580,6 +580,7 @@ async def test_an_undeclared_key_never_reaches_graphql(app_for: Any, caplog: pyt
             rest = await client.post(f"/api/{kebab(name)}", json={})
             assert rest.status_code == 200 and rest.json() == expected, rest.text
             assert type(rest.json()["f"]) is type(body["data"][name]["f"]) is float
+            assert type(rest.json()["i"]) is type(body["data"][name]["i"]) is int  # not `true` (True == 1)
         boxed = await gql(client, "{ boxed { item { name } } }")
         assert boxed == {"data": {"boxed": {"item": {"name": "North"}}}}
         introspected = await gql(client, '{ __type(name: "Base") { fields { name } } }')

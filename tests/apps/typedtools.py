@@ -3,7 +3,7 @@ Pydantic model, a list, an optional one, and a payload holding a record with a h
 error objects (the GraphQL mutation-payload shape)."""
 
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, NotRequired, TypedDict
 
 from pydantic import BaseModel
 
@@ -88,3 +88,19 @@ class PlainText(Action):
 
     async def handle(self, ctx: Context) -> str:
         return "hello"
+
+
+class Keys(TypedDict):
+    name: str
+    nickname: NotRequired[str]
+
+
+class KeysRoot(Action):
+    """A TypedDict root: an undeclared key and a missing NotRequired key."""
+
+    policy = "public"
+    tool = True
+
+    async def handle(self, ctx: Context) -> Keys:
+        value: Any = {"name": "North", "leaked_key": "inferred-value"}
+        return value

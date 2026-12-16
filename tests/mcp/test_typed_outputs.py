@@ -104,3 +104,19 @@ async def test_renderer_is_built_once_per_spec(typed: Bast) -> None:
 
     spec: Any = registry["create_depot"]
     assert renderer_of(spec) is renderer_of(spec)
+
+
+async def test_typeddict_root_schema_and_structured_content_match_rest(typed: Bast) -> None:
+    tools = await listed(typed)
+    schema = tools["keys_root"].output_schema
+    assert schema is not None
+    assert schema["type"] == "object" and schema["required"] == ["name"]
+    assert set(schema["properties"]) == {"name", "nickname"}
+    async with running(typed):
+        result = await call_tool("keys_root", {}, NO_HEADERS, typed.settings)
+        async with http(typed) as rest:
+            over_rest = await rest.post("/api/keys-root", json={})
+    assert result.structured_content == {"name": "North"}  # undeclared key dropped, missing NotRequired key omitted
+    assert over_rest.status_code == 200 and over_rest.json() == result.structured_content
+    [item] = result.content
+    assert isinstance(item, TextContent) and "leaked_key" not in item.text and "inferred-value" not in item.text

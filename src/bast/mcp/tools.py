@@ -2,8 +2,7 @@
 
 import re
 from collections.abc import Iterable, Sequence
-import typing
-from typing import Any, Final
+from typing import Annotated, Any, Final, get_args, get_origin
 
 from mcp.types import Tool, ToolAnnotations
 from pydantic import TypeAdapter
@@ -72,8 +71,8 @@ def declares_output_schema(spec: ActionSpec) -> bool:
 
 
 def _root(tp: Any) -> Any:
-    while typing.get_origin(tp) is typing.Annotated:
-        tp = typing.get_args(tp)[0]
+    while get_origin(tp) is Annotated:
+        tp = get_args(tp)[0]
     return tp
 
 

@@ -551,3 +551,38 @@ def test_cache_does_not_value_cache_payload_with_record(store: Any) -> None:
     assert holds_secrets(spec_returning(Hidden))
     assert form_for(spec_returning(Hidden), None) is None
     assert not holds_secrets(spec_returning(Plain))
+
+
+async def test_three_doors_same_answer(tmp_path: Path, settings: Any, fresh_process: None) -> None:
+    """The done-when payload: a record with a hidden field and a list of errors, one `data` through every door."""
+    from bast import Bast
+    from bast.testing import TestClient
+    from bast.testing.database import create_tables, drop_tables, test_database_url
+
+    module = "tests.apps.typed_doors"
+    sys.modules.pop(module, None)
+    app = Bast(
+        modules=[module], features=("database", "mcp", "realtime"),
+        settings=settings.model_copy(update={"database_url": test_database_url(tmp_path)}),
+    )
+    engine = app.database.engine
+    try:
+        await create_tables(engine)
+        async with TestClient(app) as client:
+            results = {via: await client.call("create_warehouse", {}, via=via) for via in ("rest", "graphql", "tool", "websocket")}
+    finally:
+        try:
+            await drop_tables(engine)
+        finally:
+            await engine.dispose()
+            bast_db.reset()
+    expected = results["rest"].ok()
+    assert expected["warehouse"]["name"] == "North"
+    assert expected["errors"] == [
+        {"code": "taken", "field": "name", "message": "Name taken"},
+        {"code": "note", "field": None, "message": "Heads up"},
+    ]
+    for via, result in results.items():
+        assert result.error is None, (via, result.message)
+        assert result.data == expected, via
+        assert "secret_code" not in str(result.data), via

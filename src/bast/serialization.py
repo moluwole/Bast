@@ -348,8 +348,8 @@ def type_label_of(core_schema: Any) -> str:
 
 @dataclass(frozen=True, slots=True)
 class _Leaf:
-    """A leaf position of a declared kind: `int` (a `bool` written as a number), `float` (an `int` written as a
-    float), `datetime`, `date`, `Decimal`, `record` (through its output model) or `any` (`json_values`, whole)."""
+    """A leaf position of a declared kind: `int` (a `bool` written as a number), `float` (an `int` or a `bool`
+    written as a float), `datetime`, `date`, `Decimal`, `record` (through its output model) or `any` (`json_values`, whole)."""
 
     kind: str
 
@@ -432,7 +432,7 @@ class _Converter:
             return None
         if tp is int:  # Pydantic's JSON mode writes a `bool` at an `int` as a number; its Python mode keeps it
             return self.leaf("int")
-        if tp is float:  # and an `int` at a `float` as a float
+        if tp is float:  # and an `int` or a `bool` at a `float` as a float
             return self.leaf("float")
         origin = typing.get_origin(tp)
         args = typing.get_args(tp)
@@ -567,7 +567,7 @@ def _generate_converter(root: _ConvertNode, objects: dict[type, list[tuple[str, 
             case _Leaf("int"):
                 return [f"{pad}if {var}.__class__ is _bool: {target} = _int({var})"]
             case _Leaf("float"):
-                return [f"{pad}if {var}.__class__ is _int: {target} = _float({var})"]
+                return [f"{pad}if {var}.__class__ is _int or {var}.__class__ is _bool: {target} = _float({var})"]
             case _Leaf(kind) if kind in _INLINE:
                 cls, convert = _INLINE[kind]
                 return [f"{pad}if {var}.__class__ is {cls}: {target} = {convert}({var})",
@@ -650,7 +650,7 @@ def _int_value(value: Any) -> Any:
 
 
 def _float_value(value: Any) -> Any:
-    return float(value) if type(value) is int else value
+    return float(value) if type(value) is int or type(value) is bool else value
 
 
 def _decimal_value(value: Any) -> Any:

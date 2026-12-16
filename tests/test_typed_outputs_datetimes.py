@@ -270,6 +270,8 @@ def spelled(**changes: Any) -> Spelled:
 SPELLED: list[tuple[Any, Any]] = [
     (Spelled, spelled()),
     (Spelled, spelled(count=True, ratio=2)),  # a bool at an int is a number, an int at a float a float
+    (Spelled, spelled(count=False, ratio=True)),  # and a bool at a float a float (Vera I9)
+    (dict[str, list[float]], {"xs": [1, True, 2.5, False]}),
     (list[Spelled], [spelled(), spelled(maybe=Decimal("9"))]),
     (Wrapper, Wrapper(
         base=Sub(at=AT, extra_at=AT), plain=Sub(at=AT, extra_at=AT), loose=Loose(at=AT, more=AT),  # pyright: ignore[reportCallIssue]
@@ -285,10 +287,11 @@ def test_the_conversion_writes_what_json_mode_writes(declared: Any, value: Any) 
     """Aware datetimes only: everything else is spelled as Pydantic's JSON mode spells it, by the compiled
     conversion and by `json_values`, its rules in full."""
     render = JsonRenderer(declared)
+    assert render(value) == TypeAdapter(declared).dump_json(value)  # bytes: `true` is not `1.0`, though `True == 1.0`
     expected = json.loads(TypeAdapter(declared).dump_json(value))
-    assert json.loads(render(value)) == expected
     generic = json.loads(encode(json_values(TypeAdapter(declared).dump_python(value))))
-    if value is not SPELLED[1][1]:  # `json_values` alone does not know the declared type: it keeps a bool a bool
+    if declared is Spelled and value is SPELLED[0][1] or declared is not Spelled and declared != dict[str, list[float]]:
+        # `json_values` alone does not know the declared type: it keeps a bool a bool
         assert generic == expected
 
 

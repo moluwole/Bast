@@ -113,7 +113,8 @@ The record is loaded, through the scopes and the caller's organization, before t
 
 | Situation | Status | `code` |
 |---|---|---|
-| Credentials are present but invalid or expired | 401 | `unauthenticated` |
+| Credentials are present but invalid | 401 | `unauthenticated` |
+| A token was valid and has expired | 401 | `session_expired` |
 | The record does not exist, is in another organization, or a scope hides it | 404 | `not_found` |
 | The policy returned `False`, or your code raised `PolicyDenied` | 403 | `forbidden` |
 | The `X-Organization` header names an organization the caller is not in | 403 | `forbidden` |

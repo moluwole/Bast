@@ -589,7 +589,7 @@ The codes of [`/realtime`](realtime.md#ending-connections), with three of the pr
 | `1011` | an unexpected error, or the database was unavailable at `connection_init` | yes, after a pause |
 | `1013` | the client read too slowly, or a subscription had `REALTIME_SEND_QUEUE` events waiting | yes, and keep up |
 | `4400` | a message the door cannot read (not JSON, an unknown `type`, a `subscribe` without `id` or `query`, a binary frame), or a `connection_init` payload it cannot use | fix the client |
-| `4401` | the credential in `connection_init` is refused (an expired one is `session_expired`), or a `subscribe` or `complete` arrived before `connection_ack` | sign in again |
+| `4401` | the credential in `connection_init` is refused (no frame is sent first: the close reason is the refusal's message, such as "Your session has expired; sign in again"), or a `subscribe` or `complete` arrived before `connection_ack` | sign in again |
 | `4403` | the caller may not act in the organization `connection_init` named | no |
 | `4406` | the client did not offer `graphql-transport-ws` (accepted, then closed at once) | fix the client |
 | `4408` | no `connection_init` within `REALTIME_AUTH_TIMEOUT`, or nothing from the client for `REALTIME_IDLE_TIMEOUT` | yes |

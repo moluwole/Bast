@@ -11,7 +11,8 @@ that stops them. Test each one you rely on.
 
 | Situation | Code | REST status |
 |---|---|---|
-| Credentials are present but invalid or expired | `unauthenticated` | 401 |
+| Credentials are present but invalid | `unauthenticated` | 401 |
+| A token was valid and has expired | `session_expired` | 401 |
 | The record does not exist, is in another organization, or a scope hides it from this caller | `not_found` | 404 |
 | The policy returned `False` (or your code raised `PolicyDenied`) | `forbidden` | 403 |
 | The organization header names an organization the user does not belong to | `forbidden` | 403 |

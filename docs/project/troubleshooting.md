@@ -63,7 +63,8 @@ Every REST error has this shape:
 
 | Status | `code` | Meaning |
 |---|---|---|
-| 401 | `unauthenticated` | The credentials were present and bad: a wrong, expired or malformed token. |
+| 401 | `unauthenticated` | The credentials were present and bad: a wrong or malformed token. |
+| 401 | `session_expired` | The token was valid and has expired: sign in again. |
 | 403 | `forbidden` | A policy said no. The caller may be signed in or not. |
 | 404 | `not_found` | No such route, or no such record (or, with organizations, none the caller can see). |
 | 422 | `validation_error` | The input is invalid; `details` lists the fields. |

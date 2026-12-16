@@ -11,8 +11,8 @@ is a `500` with a generic message.
 
 | Class | Status | Code | When it is raised | Retried by jobs? |
 |---|---:|---|---|---|
-| `Unauthenticated` | 401 | `unauthenticated` | Missing or bad credentials, a credential signed out of, or an inactive account |
-| `CredentialExpired` | 401 | `session_expired` | An access token or personal MCP token that was valid and has expired, or an expired session of your own [credential step](../features/auth.md#your-own-credentials). An `Unauthenticated`, so a job treats it the same way | Yes, if raised by `handle`. A stored actor that fails the look-up when the job starts parks the job as `denied` |
+| `Unauthenticated` | 401 | `unauthenticated` | Missing or bad credentials, a credential signed out of, or an inactive account | Yes, if raised by `handle`. A stored actor that fails the look-up when the job starts parks the job as `denied` |
+| `CredentialExpired` | 401 | `session_expired` | An access token or personal MCP token that was valid and has expired, or an expired session of your own [credential step](../features/auth.md#your-own-credentials). An `Unauthenticated`, so a job treats it the same way | Same as `Unauthenticated` |
 | `PolicyDenied` | 403 | `forbidden` | A policy said no, or a user named an organization they are not in. Also the flush checks of [tenant isolation](../architecture/tenant-isolation.md) | No: parked as `denied` |
 | `NotFound` | 404 | `not_found` | The record does not exist, or the caller cannot see it. Also a URL id that is malformed | No: parked as `failed` |
 | `OrganizationNotFound` | 404 | `organization_not_found` | The organization a caller named is not theirs: it does not exist, they are not a member, or it is not their API key's. See [Organizations](../features/organizations.md#one-answer-for-not-yours). A `NotFound`, so a job treats it the same way | No: parked as `failed` |

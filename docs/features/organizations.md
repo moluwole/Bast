@@ -554,7 +554,7 @@ app = Bast(membership_check=membership_check)
 | Setting | Default | Meaning |
 |---|---|---|
 | `ORGANIZATION_HEADER` | `X-Organization` | the request header that names the organization |
-| `ORGANIZATION_REFUSAL` | `forbidden` | how the header refuses an organization that is not the caller's: `forbidden` (the default) keeps `403` "You are not a member of this organization"; `not_found` answers `404` "Organization not found", as an organization argument always does |
+| `ORGANIZATION_REFUSAL` | `forbidden` | how the header refuses an organization that is not the caller's: `forbidden` (the default) keeps `403` "You are not a member of this organization"; `not_found` answers `404` `organization_not_found`, "Organization not found", as an organization argument always does |
 
 ## Related
 

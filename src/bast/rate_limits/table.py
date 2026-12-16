@@ -63,10 +63,14 @@ def resolve_table(
     An override may name any registered action, served or not (`register` is registered even in an app
     that serves `register_without_organizations`), so one config file works across apps; a name no
     action has is a typo and is refused. So is an `input:<name>` part naming no input field of the action
-    it applies to: it would never have a value, and the limit would silently never count. `where` names
+    it applies to (the served action of that name, when there is one): it would never have a value, and the limit
+    would silently never count. `where` names
     the config file (`config/rate_limits.py` in the app's config package) in those errors.
     """
-    specs = {spec.name: spec for spec in registered}
+    served = tuple(served)
+    # One spec per name for the overrides and `SHARED_COUNTERS`: the served one, else the registered one (`registered`
+    # lists the displaced built-ins first, so an app action that took a name wins over Bast's it set aside).
+    specs = {**{spec.name: spec for spec in registered}, **{spec.name: spec for spec in served}}
     for name, limits in overrides.items():
         spec = specs.get(name)
         if spec is None:

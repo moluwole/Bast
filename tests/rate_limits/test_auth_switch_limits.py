@@ -11,7 +11,7 @@ from typing import Any
 import httpx
 import pytest
 
-from bast import Bast, RateLimit, Settings
+from bast import Action, Bast, Context, RateLimit, Settings
 from bast._context import context, system
 from bast.audit import AuditEntry
 from bast.auth import User, hash_password
@@ -151,3 +151,31 @@ async def test_app_login_is_audited(settings: Settings, tmp_path: Path, fresh_pr
         async with context(actor=system("test"), org=None):
             found = await AuditEntry.where(action="login").get()
         assert [entry.outcome for entry in found] == ["succeeded"]
+
+
+def test_override_checked_against_the_served_login(
+    settings: Settings, tmp_path: Path, fresh_process: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An app `login` that does not run (its feature is off) leaves Bast's served: an override naming `login` is
+    checked against Bast's inputs, so one by an input only the app's takes is refused, not left never counting."""
+
+    class Login(Action):
+        """The app's own sign-in by user name, not served yet (it needs mail)."""
+
+        policy = "public"
+        path = "/auth/login"
+        requires = ("mail",)
+
+        async def handle(self, ctx: Context, username: str, password: str) -> dict[str, Any]:
+            return {}
+
+    _write_overrides(
+        tmp_path,
+        monkeypatch,
+        "rlcfg_gated_login",
+        "from bast import RateLimit\nlimits = {'login': (RateLimit('5/hour', by='input:username'),)}\n",
+    )
+    with pytest.raises(ConfigurationError) as raised:
+        _app(settings, tmp_path, [], auth_actions=None, config_package="rlcfg_gated_login")
+    assert str(raised.value) == "rlcfg_gated_login/rate_limits.py: login has no input field named 'username'"
+    del Login

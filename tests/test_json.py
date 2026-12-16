@@ -273,7 +273,7 @@ def test_a_body_with_no_long_digit_run_is_never_scanned(text: bytes | str, monke
     def scanned(*args: Any) -> bool:
         raise AssertionError("scanned")
 
-    monkeypatch.setattr(_json, "_number_may_overflow", scanned)
+    monkeypatch.setattr(_json, "_careful", scanned)
     _json.loads(text)
 
 
@@ -300,6 +300,9 @@ def test_an_integer_past_64_bits_is_read_as_a_float_wherever_it_sits(text: bytes
     [
         b"[1.5E+400]",
         b"[1e+400]",
+        b"[12e400]",
+        b"[25.5E+400]",
+        b"[-12e+400]",
         b"[1e0400]",
         b"1E400",
         b'{"x": 2.5e309}',
@@ -356,3 +359,157 @@ def test_a_refusal_read_again_keeps_no_error_that_holds_the_text(text: bytes) ->
         _json.loads(text)
     assert caught.value.__cause__ is None
     assert caught.value.__context__ is None
+
+
+def _python_calls(run: Any) -> int:
+    import sys
+
+    calls = 0
+
+    def count(frame: Any, event: str, arg: Any) -> None:
+        nonlocal calls
+        if event in ("call", "c_call"):
+            calls += 1
+
+    sys.setprofile(count)
+    try:
+        run()
+    finally:
+        sys.setprofile(None)
+    return calls
+
+
+@pytest.mark.parametrize(
+    "unit",
+    [b"[0],", b"[],", b"{},", b"1,", b'"a",', b"[[[[[[[[[[0]]]]]]]]]],", b'{"a": [1, {"b": null}]},'],
+)
+def test_a_number_that_may_overflow_costs_no_work_for_each_other_value(unit: bytes) -> None:
+    """A client can always send one such number: the rest of the body, however many values it holds, costs only
+    what decoding it costs (Shadow, review round 2 and 3; the owner asked for this to be fixed)."""
+    def body(units: int) -> bytes:
+        return b'{"big": -10000000000000000000, "huge": "1e400", "x": [' + unit * units + b"0]}"
+
+    small, large = _python_calls(lambda: _json.loads(body(100))), _python_calls(lambda: _json.loads(body(20000)))
+    assert large == small
+    assert _json.loads(body(3))["big"] == -1e19
+
+
+@pytest.mark.parametrize("count", [3, 300])
+def test_many_integers_past_64_bits_are_all_read_as_floats(count: int) -> None:
+    import json
+
+    past = [2**64 + i for i in range(count)] + [-(2**63) - 1]
+    kept = [2**64 - 1, -(2**63), 10**19]
+    quoted = 'k\\"'  # a key holding a backslash and a quote
+    text = json.dumps([*past, *kept, "18446744073709551616", {quoted: 2**64 + 1}]).encode()
+    found = _json.loads(text)
+    assert found[: count + 1] == [float(n) for n in past]
+    assert all(type(v) is float for v in found[: count + 1])
+    assert found[count + 1 : count + 4] == kept
+    assert all(type(v) is int for v in found[count + 1 : count + 4])
+    assert found[-2:] == ["18446744073709551616", {quoted: 1.8446744073709552e19}]
+
+
+@pytest.mark.parametrize("count", [3, 300])
+def test_many_large_exponents_are_read_and_one_past_a_float_is_refused(count: int) -> None:
+    finite = ", ".join(["1e300", "-1.5E+308", "1e-400", "12345678901e297"] * count)
+    assert _json.loads(f"[{finite}]".encode())[:2] == [1e300, -1.5e308]
+    for past in ("1e309", "-1.8e308", "1" + "0" * 309, "123456789012e298"):
+        with pytest.raises(_json.JSONDecodeError):
+            _json.loads(f"[{finite}, {past}]".encode())
+        with pytest.raises(_json.JSONDecodeError):
+            _json.loads(f'{{"a": {past}, "a": [{finite}]}}'.encode())
+
+
+@pytest.mark.parametrize(
+    "strings",
+    [
+        ("\\", '\\"'),  # an escaped backslash; an escaped backslash then an escaped quote
+        ('" 18446744073709551616 "', '\\\\"'),
+        ('"', ", 1e400"),
+        ("été", "  1e400"),
+    ],
+)
+def test_a_string_with_escapes_beside_a_large_number_is_kept(strings: tuple[str, str]) -> None:
+    import json
+
+    first, second = strings
+    text = json.dumps([first, 2**64, {second: first, "n": -(10**19)}], ensure_ascii=False).encode()
+    value = [first, 1.8446744073709552e19, {second: first, "n": -1e19}]
+    for form in (text, text.decode(), memoryview(text), bytearray(text)):
+        assert _json.loads(form) == value
+
+
+@pytest.mark.parametrize(
+    "text",
+    [b'["a\x00", 18446744073709551616]', b'["a\x01\\\\", 18446744073709551616]', b"[18446744073709551616,"],
+)
+def test_a_text_that_is_not_json_with_a_large_number_is_refused(text: bytes) -> None:
+    with pytest.raises(_json.JSONDecodeError):
+        _json.loads(text)
+
+
+def test_many_large_exponents_beside_true_and_false_are_read() -> None:
+    finite = ", ".join(["1e300", "true", "false", "null"] * 300)
+    assert _json.loads(f"[{finite}]".encode())[:4] == [1e300, True, False, None]
+
+
+@pytest.mark.parametrize("text", [b"[18446744073709551616-]", b"[1e400-]", b"[--18446744073709551616]", b"[1e400.5]"])
+def test_a_malformed_large_number_is_refused_as_not_json(text: bytes) -> None:
+    with pytest.raises(_json.JSONDecodeError) as caught:
+        _json.loads(text)
+    assert caught.value.__context__ is None
+
+
+@pytest.mark.parametrize("count", [3, 300])
+@pytest.mark.parametrize(
+    "shape",
+    [
+        '["\\ud800", {numbers}]',
+        "[" * 300 + "{numbers}" + "]" * 300,
+        "[{numbers}] x",
+        "[{numbers}, 01]",
+        '{{"a": [{numbers}],}}',
+    ],
+)
+def test_what_is_refused_stays_refused_beside_many_integers_past_64_bits(count: int, shape: str) -> None:
+    numbers = ", ".join(["18446744073709551616"] * count)
+    with pytest.raises(_json.JSONDecodeError):
+        _json.loads(shape.format(numbers=numbers).encode())
+    with pytest.raises(_json.JSONDecodeError):
+        _json.loads(shape.format(numbers=numbers.replace("18446744073709551616", "1e300")).encode())
+
+
+@pytest.mark.parametrize("count", [3, 300])
+def test_a_text_nested_past_200_levels_beside_integers_past_64_bits_is_read(count: int) -> None:
+    numbers = ", ".join(["18446744073709551616"] * count)
+    value = _json.loads(("[" * 230 + numbers + "]" * 230).encode())
+    for _ in range(230):
+        value = value[0] if isinstance(value[0], list) else value
+    assert value == [1.8446744073709552e19] * count
+
+
+def test_a_refusal_hides_the_error_behind_it() -> None:
+    for text in (b"{", b"[1e400]", b"[18446744073709551616, ", "\ud800", b"[" * 5000 + b"]" * 5000):
+        with pytest.raises(_json.JSONDecodeError) as caught:
+            _json.loads(text)
+        assert caught.value.__cause__ is None
+        assert caught.value.__suppress_context__ or caught.value.__context__ is None
+
+
+@pytest.mark.parametrize("inner", [b"0", b"18446744073709551616"])
+def test_a_text_past_the_standard_librarys_recursion_is_refused_not_crashed(inner: bytes) -> None:
+    """20000 levels: past pydantic_core's limit, then past the C stack the standard library's decoder allows."""
+    with pytest.raises(_json.JSONDecodeError) as caught:
+        _json.loads(b"[" * 20000 + inner + b"]" * 20000)
+    assert caught.value.__context__ is None
+
+
+def test_dumps_sorts_the_keys_of_a_dict_in_a_tuple() -> None:
+    assert _json.dumps(({"b": 1, "a": (2, {"d": 3, "c": 4})},), sort_keys=True) == b'[{"a":[2,{"c":4,"d":3}],"b":1}]'
+
+
+@pytest.mark.parametrize("value", [123, None, [1]])
+def test_loads_reads_only_bytes_and_text(value: Any) -> None:
+    with pytest.raises(TypeError):
+        _json.loads(value)

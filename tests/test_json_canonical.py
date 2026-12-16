@@ -6,7 +6,7 @@ rate-limit counter when an app upgrades. The expected strings are what orjson 3.
 
 import enum
 import uuid
-from datetime import UTC, date, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from typing import Any
 
@@ -214,11 +214,9 @@ def test_the_limiter_writes_keys_that_would_repeat_another_way() -> None:
 
 
 def test_the_canonical_form_refuses_what_orjson_refused() -> None:
-    from datetime import timezone
-
     from bast import _json
 
-    for value in (2**64, -(2**63) - 1, time(1, tzinfo=timezone.utc)):
+    for value in (2**64, -(2**63) - 1, time(1, tzinfo=UTC)):
         with pytest.raises(_json.JSONEncodeError):
             _json.canonical({"v": value}, str)
     assert _json.canonical([2**64 - 1, -(2**63), time(1)], str) == [2**64 - 1, -(2**63), "01:00:00"]
@@ -236,3 +234,44 @@ def test_a_value_nested_past_pythons_recursion_is_refused_not_crashed() -> None:
         _json.dumps(deep, sort_keys=True)
     with pytest.raises(_json.JSONEncodeError):
         _json.dumps(deep)
+
+
+class _Number(enum.Enum):
+    THREE = 3
+
+
+class _Text(enum.Enum):
+    X = "x"
+
+
+@pytest.mark.parametrize(
+    ("key", "text"),
+    [
+        (_Number.THREE, "3"),
+        (_Text.X, "x"),
+        (None, "null"),
+        (True, "true"),
+        (False, "false"),
+        (0, "0"),
+        (-5, "-5"),
+        (2**63, "9223372036854775808"),
+        (1.5, "1.5"),
+        (0.1, "0.1"),
+        (-0.0, "-0.0"),
+        (1e20, "1e+20"),
+        (1e-7, "1e-7"),
+        (3.0, "3.0"),
+        (float("nan"), "null"),
+        (float("inf"), "null"),
+        (date(2026, 1, 2), "2026-01-02"),
+        (time(1, 2, 3, 4), "01:02:03.000004"),
+        (datetime(2026, 1, 2, 3, 4, 5, 6), "2026-01-02T03:04:05.000006"),
+        (datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone(timedelta(hours=-5))), "2026-01-02T03:04:05-05:00"),
+        (uuid.UUID(int=7), "00000000-0000-0000-0000-000000000007"),
+    ],
+)
+def test_a_key_that_is_not_a_string_is_spelled_as_orjson_spelled_it(key: Any, text: str) -> None:
+    """As orjson 3.13 wrote each with `OPT_NON_STR_KEYS` (read off orjson itself, review round 3)."""
+    from bast import _json
+
+    assert _json.canonical({key: 1}, str, non_str_keys=True) == {text: 1}

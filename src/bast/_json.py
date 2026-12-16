@@ -9,10 +9,12 @@ the two libraries differ are closed here:
 
 - **Numbers past 64 bits.** An integer outside `[-2**63, 2**64 - 1]` is read as a float, and a number too
   large for a float (`1e400`, an integer of 309 digits) is refused, as before; pydantic_core alone keeps a
-  large integer exact and reads `1e400` as infinity. A text that may hold such a number (19 digits before any
-  point, or an exponent of 3 digits) is found by a substring search in C, then a scan of the few that match;
-  only such a text is read again, by the standard library's decoder with orjson's rules. It reads the text, not
-  the value, so a number refused under a repeated key (`{"a": 1e400, "a": 1}`) is still refused.
+  large integer exact and reads `1e400` as infinity. A text that may hold such a number (a run of 19 digits, or
+  an exponent of 3 digits) is found by a substring search in C. Then each such number is looked at in the text,
+  not the value, so one refused under a repeated key (`{"a": 1e400, "a": 1}`) is still refused; an integer past
+  64 bits is given `.0` in the text, and the text is decoded once. The cost is for each such number, not each
+  value of the body. A text with hundreds of them has all its numbers checked at once in Rust, and is read
+  again by the standard library's decoder only when an integer may be past 64 bits (tests/test_json_cost.py).
 - **Not-a-number.** `NaN` and `Infinity` are refused on the way in and written as `null` on the way out.
 - **Text with a lone surrogate** is refused as not JSON (pydantic_core raises a `TypeError` for it).
 - **No shared string cache.** Strings decoded for one request are never kept for the next
@@ -36,14 +38,13 @@ itself decodes to about 200 levels, the most `REQUEST_MAX_JSON_DEPTH` allows.
 
 import dataclasses
 import json
-import re
 from collections.abc import Callable
 from datetime import date, datetime, time, timedelta
 from enum import Enum
-from typing import Any, Final, cast
+from typing import Any, Final, NoReturn, cast
 from uuid import UUID
 
-from pydantic_core import PydanticSerializationError, from_json, to_json
+from pydantic_core import PydanticSerializationError, SchemaValidator, core_schema, from_json, to_json
 
 __all__ = ["JSONDecodeError", "JSONEncodeError", "canonical", "dumps", "loads"]
 
@@ -58,77 +59,188 @@ class JSONEncodeError(TypeError):
 
 _INT_MIN: Final = -(2**63)
 _INT_MAX: Final = 2**64 - 1
-_DIGITS_AS_ZERO: Final = bytes.maketrans(b"123456789E", b"000000000e")
-"""Every digit made `0` and `E` made `e`. A number that may be past 64 bits has a run of 19 digits before any point;
-one that may be past a float's range has a 3-digit exponent that is not negative. In the translated body each is one
-of these substrings, found by a search in C (a fraction of a nanosecond a byte for most bodies)."""
-_MAY_OVERFLOW: Final = (b"0" * 19, b"e000", b"e+000")
-_CLASSES: Final = bytes(
-    b"0"[0]
-    if chr(i) in "0123456789"
-    else b"e"[0]
-    if chr(i) in "eE"
-    else b"."[0]
-    if chr(i) in ".-+"
-    else b","[0]
-    if chr(i) in "[:,"
-    else b" "[0]
-    if chr(i) in " \t\n\r"
-    else b"x"[0]
-    for i in range(256)
-)
-"""Each byte by what it is next to a number: `0` a digit, `e` an exponent, `.` a sign or a point, `,` what a number
-follows, ` ` whitespace, `x` anything else (a quote, a letter, a brace, a byte of UTF-8)."""
-_IN_A_NUMBER: Final = re.compile(rb",[ ]*+\.?+(?:0{19}|0++(?:\.0++)?+e\.?+000)")
-"""In the classes of `,` and the body: a number (after the start, `[`, `:` or `,` and whitespace) that may overflow.
-A UUID or a hash in a string can hold `e` and three digits, but follows a quote or a letter, not one of these.
-Possessive, so linear in the body."""
+_DIGITS_AS_ZERO: Final = bytes.maketrans(b"123456789E+", b"000000000ee")
+"""Every digit made `0`, and `E` and `+` made `e`. A number that may be past 64 bits has a run of 19 digits; one that
+may be past a float's range has a 3-digit exponent that is not negative (`e000`, or `e+000` made `ee000`). In the
+translated body each is a substring, found by a search in C (a fraction of a nanosecond a byte)."""
+_MAY_OVERFLOW: Final = (b"0" * 19, b"e000")
+_BOUNDS: Final = bytes(i if chr(i) in "0123456789.-+eE" else 32 for i in range(256))
+"""A character of a number kept, every other byte made a space: a number is then a run between spaces."""
+_PAST_A_FLOAT: Final = (b"e000", b"0" * 309)
+"""In the digit-zeroed text: a 3-digit exponent that is not negative, or 309 digits in a row: the only numbers that
+can be past a float's range."""
+_PAST_64_BITS: Final = (b"0" * 20, b"-" + b"0" * 19)
+"""In the digit-zeroed text: 20 digits in a row, or a minus and 19: the only integers that can be outside
+`[-2**63, 2**64 - 1]` (`0` * 20 also finds every run of 309)."""
+_ESCAPED_BACKSLASH: Final = b"\x01\x01"
+_ESCAPED_QUOTE: Final = b"\x02\x02"
+"""What an escaped backslash and an escaped quote are made while the quotes of a text are counted or split at: the
+same length, and no quote. JSON holds no raw control character, so neither is part of a text that is decoded."""
+_FEW: Final = 256
+"""Up to this many numbers that may overflow (or strings that look like them) are looked at one by one, at about half
+a microsecond each; past it, all the numbers of the text at once (`_many`)."""
+_AS_LIST: Final = bytes.maketrans(b"{}:", b"[],")
+_FINITE: Final = SchemaValidator(core_schema.list_schema(core_schema.float_schema(allow_inf_nan=False)))
+"""Every number of a text, as a list of floats: refused when one is past a float's range."""
 _INFINITY: Final = float("inf")
 _TOO_DEEP: Final = object()
 
 
 def loads(data: bytes | bytearray | memoryview | str) -> Any:
     """The JSON value `data` holds (UTF-8 bytes, or text); `JSONDecodeError` for anything that is not one."""
-    # On every request: no isinstance checks on the way through, only where an error already sends it.
+    # On every request: no isinstance checks and no extra calls on the way through. Text, bytes, a bytearray and a
+    # memoryview are told apart by the error each raises.
+    raw: Any = data
+    zeroed: Any = None
     try:
-        value = from_json(data, allow_inf_nan=False, cache_strings=False)  # pyright: ignore[reportArgumentType]: a memoryview lands below
+        b"" in raw  # pyright: ignore[reportUnusedExpression]: a TypeError for text
+        zeroed = raw.translate(_DIGITS_AS_ZERO)  # an AttributeError for a memoryview
+    except (TypeError, AttributeError):
+        pass
+    if zeroed is None:  # outside the handler: a refusal below keeps no error behind it
+        return loads(_other(raw))
+    if _MAY_OVERFLOW[0] in zeroed or _MAY_OVERFLOW[1] in zeroed:
+        return _careful(bytes(raw), zeroed)
+    try:  # `_decoded`, inline: one call less on every request
+        value = from_json(raw, allow_inf_nan=False, cache_strings=False)
     except ValueError as exc:
         if not str(exc).startswith("recursion limit exceeded"):
             raise JSONDecodeError("The text is not valid JSON") from None
         value = _TOO_DEEP  # read below, outside the handler: a refusal there keeps no error behind it
-    except TypeError:
-        if isinstance(data, memoryview):
-            return loads(data.tobytes())
-        if isinstance(data, str):  # a lone surrogate: the text has no UTF-8 form
-            raise JSONDecodeError("The text is not valid UTF-8") from None
-        raise
-    if value is _TOO_DEEP:
-        return _deep(data)
+    return _deep(data) if value is _TOO_DEEP else value
+
+
+def _other(data: Any) -> bytes:
+    """Text as UTF-8, or a memoryview's bytes; a `TypeError`, as pydantic_core gave, for anything else."""
+    if isinstance(data, memoryview):
+        return data.tobytes()
+    if not isinstance(data, str):
+        raise TypeError("Expected bytes, bytearray or str")
     try:
-        b"" in data  # pyright: ignore[reportOperatorIssue, reportUnusedExpression]  # noqa: B015: a TypeError for text, before it is translated
-    except TypeError:
-        return _checked(value, data.encode())  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownArgumentType]
-    zeroed: Any = data.translate(_DIGITS_AS_ZERO)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]: a memoryview was made bytes above
-    if not (_MAY_OVERFLOW[0] in zeroed or _MAY_OVERFLOW[1] in zeroed or _MAY_OVERFLOW[2] in zeroed):
-        return value
-    return _reread(data) if _number_may_overflow(data) else value  # pyright: ignore[reportArgumentType]
+        return data.encode()
+    except UnicodeEncodeError:  # a lone surrogate: the text has no UTF-8 form
+        pass
+    raise JSONDecodeError("The text is not valid UTF-8")
 
 
-def _checked(value: Any, data: bytes) -> Any:
-    """For text, what `loads` does for bytes: `value`, decoded from `data`; or, when `data` may hold a number past
-    64 bits or past a float's range, `data` read again by the standard library's decoder with orjson's rules."""
-    zeroed = data.translate(_DIGITS_AS_ZERO)
-    if not (_MAY_OVERFLOW[0] in zeroed or _MAY_OVERFLOW[1] in zeroed or _MAY_OVERFLOW[2] in zeroed):
-        return value
-    return _reread(data) if _number_may_overflow(data) else value
+def _decoded(text: bytes | bytearray, data: bytes | bytearray | None = None) -> Any:
+    """`text` decoded by pydantic_core; a text deeper than it decodes read by `_deep` from `data` (`text` itself,
+    or the text `text` was written from)."""
+    try:
+        value = from_json(text, allow_inf_nan=False, cache_strings=False)
+    except ValueError as exc:
+        if not str(exc).startswith("recursion limit exceeded"):
+            raise JSONDecodeError("The text is not valid JSON") from None
+        value = _TOO_DEEP  # read below, outside the handler: a refusal there keeps no error behind it
+    return _deep(text if data is None else data) if value is _TOO_DEEP else value
 
 
-def _number_may_overflow(data: bytes | bytearray) -> bool:
-    """Whether a run of 19 digits or a 3-digit exponent found in `data` is in a number that may overflow, not in a
-    string. The text is valid JSON (it was decoded), so such a number is always found; a string that holds `, 1e400`
-    is found too, and then the text is read again for nothing. Runs only where the substrings are found, as the scan
-    costs several times what finding them does (about a nanosecond a byte)."""
-    return _IN_A_NUMBER.search(b"," + data.translate(_CLASSES)) is not None
+def _careful(data: bytes, zeroed: bytes) -> Any:
+    """`data`, which may hold a number past 64 bits or past a float's range, decoded once, with orjson's rules.
+
+    Each such number is looked at: one past a float's range is refused, wherever it is in the text (one under a key
+    that is repeated too, though the value would not hold it); after each integer past 64 bits the text is given
+    `.0`, which pydantic_core reads as the nearest float, as orjson did. Then the text is decoded. What looks like
+    such a number in a string is passed over, by the count of the quotes before it. Past `_FEW` of them, `_many`.
+    Linear in the body, with no work for each of its values."""
+    bounds = data.translate(_BOUNDS)
+    numbers: dict[int, bytes] = {}
+    for needle in _PAST_A_FLOAT[:1] + _PAST_64_BITS:
+        numbers.update(_numbers_at(data, zeroed, bounds, needle, _FEW + 1 - len(numbers)))
+        if len(numbers) > _FEW:
+            return _many(data)
+    text = data.replace(b"\\\\", _ESCAPED_BACKSLASH).replace(b'\\"', _ESCAPED_QUOTE) if b"\\" in data else data
+    ends: list[int] = []
+    quotes = before = 0
+    for start in sorted(numbers):
+        quotes += text.count(b'"', before, start)
+        before = start
+        if quotes % 2:
+            continue  # in a string
+        number = numbers[start]
+        finite, past = _finite(number), _past_64_bits(number)
+        if not finite or past is None:  # past a float's range, or not a number: refused
+            return _refused()
+        if past:
+            ends.append(start + len(number))
+    return _decoded(_as_floats(data, ends), data)
+
+
+def _many(data: bytes) -> Any:
+    """`_careful` for a text with many numbers that may overflow, or many strings that look like them: decoded, then,
+    where its numbers outside strings may be past a float's range, every one of them checked at once by pydantic_core
+    (a list of them as floats); where they may be past 64 bits, the text read again (`_reread`), once the value
+    decoded first is let go, so the two are not alive at once."""
+    value = _decoded(data)
+    text = data.replace(b"\\\\", _ESCAPED_BACKSLASH).replace(b'\\"', _ESCAPED_QUOTE) if b"\\" in data else data
+    outside = b"0".join(text.split(b'"')[0::2])  # each string made a `0`: still JSON, as `data` is
+    zeroed = outside.translate(_DIGITS_AS_ZERO)
+    if _PAST_A_FLOAT[0] in zeroed or _PAST_A_FLOAT[1] in zeroed:
+        # One list of every value: literals made `0`, objects made lists, no whitespace, empty lists made `0`, then no
+        # brackets. As `data` is JSON, no number joins another.
+        flat = outside.replace(b"true", b"0").replace(b"false", b"0").replace(b"null", b"0")
+        flat = flat.translate(_AS_LIST, b" \t\n\r").replace(b"[]", b"0").translate(None, b"[]")
+        try:
+            _FINITE.validate_json(b"[" + flat + b"]")
+        except ValueError:
+            value = _TOO_DEEP
+        if value is _TOO_DEEP:
+            return _refused()
+    if _PAST_64_BITS[0] in zeroed or _PAST_64_BITS[1] in zeroed:
+        del value
+        return _reread(data, finite=True)
+    return value
+
+
+def _refused() -> NoReturn:
+    raise JSONDecodeError("The text is not valid JSON")
+
+
+def _as_floats(text: bytes, ends: list[int]) -> bytes:
+    """`text` with `.0` after each integer that ends at one of `ends`."""
+    if not ends:
+        return text
+    pieces: list[bytes] = []
+    start = 0
+    for end in ends:
+        pieces += (text[start:end], b".0")
+        start = end
+    pieces.append(text[start:])
+    return b"".join(pieces)
+
+
+def _past_64_bits(number: bytes) -> bool | None:
+    """Whether `number` is an integer outside `[-2**63, 2**64 - 1]`; `None` when it is not a number."""
+    if b"." in number or b"e" in number or b"E" in number:
+        return False
+    if len(number) > 21:
+        return number.lstrip(b"-").isdigit() or None
+    try:
+        return not _INT_MIN <= int(number) <= _INT_MAX
+    except ValueError:
+        return None
+
+
+def _finite(number: bytes) -> bool:
+    """Whether `number` is within a float's range (a text that is not a number is not)."""
+    try:
+        return float(number) not in (_INFINITY, -_INFINITY)
+    except ValueError:
+        return False
+
+
+def _numbers_at(data: bytes, zeroed: bytes, bounds: bytes, needle: bytes, most: int) -> dict[int, bytes]:
+    """Up to `most` numbers of `data` that hold `needle` (in `zeroed`), by where each starts."""
+    found: dict[int, bytes] = {}
+    at = zeroed.find(needle)
+    while at != -1 and len(found) < most:
+        start = bounds.rfind(b" ", 0, at) + 1
+        end = bounds.find(b" ", at)
+        if end == -1:
+            end = len(bounds)
+        found[start] = data[start:end]
+        at = zeroed.find(needle, end)
+    return found
 
 
 def _deep(data: bytes | bytearray | memoryview | str) -> Any:
@@ -136,7 +248,8 @@ def _deep(data: bytes | bytearray | memoryview | str) -> Any:
     read by the standard library's decoder with the same rules (no `NaN` or `Infinity`, integers past 64 bits as
     floats, a number too large for a float refused, strict UTF-8, no lone surrogate). The doors refuse text this
     deep before decoding it (`REQUEST_MAX_JSON_DEPTH` is at most 200): this reads back a value Bast wrote itself,
-    a cached result or a broker message."""
+    a cached result or a broker message. A lone surrogate under a key that is repeated, which the value does not
+    keep, is not looked for at this depth (Bast never writes one)."""
     value = _reread(data)
     try:
         to_json(value)  # a lone surrogate, or deeper than `dumps` writes
@@ -144,21 +257,23 @@ def _deep(data: bytes | bytearray | memoryview | str) -> Any:
         pass
     else:
         return value
-    raise JSONDecodeError("The text is not valid JSON")  # outside the handler: the error, which holds the text, is not kept
+    raise JSONDecodeError("The text is not valid JSON")  # outside the handler: the error holding the text is not kept
 
 
-def _reread(data: bytes | bytearray | memoryview | str) -> Any:
+def _reread(data: bytes | bytearray | memoryview | str, *, finite: bool = False) -> Any:
     """`data` read by the standard library's decoder with orjson's rules: no `NaN` or `Infinity`, an integer past
     64 bits as a float, a number too large for a float refused, strict UTF-8, the last of a repeated key winning.
     Faster than walking the value pydantic_core decoded, and it reads the text: a number under a repeated key is
-    still read. pydantic_core has already decoded `data` (or refused it only for
-    its depth), so the rest of the text is valid JSON."""
+    still read. pydantic_core has already decoded `data`, or refused it only for its depth: the text is JSON.
+    `finite` when every number of it is known to be within a float's range."""
     try:
         text = data if isinstance(data, str) else bytes(data).decode("utf-8")
+        if finite:  # every number is already known to be within a float's range
+            return json.loads(text, parse_constant=_no_constant, parse_int=_finite_int)
         return json.loads(text, parse_constant=_no_constant, parse_int=_int, parse_float=_float)
     except (ValueError, RecursionError):
         pass
-    raise JSONDecodeError("The text is not valid JSON")  # outside the handler: the error, which holds the text, is not kept
+    raise JSONDecodeError("The text is not valid JSON")  # outside the handler: the error holding the text is not kept
 
 
 def _no_constant(name: str) -> Any:
@@ -168,6 +283,11 @@ def _no_constant(name: str) -> Any:
 def _int(text: str) -> int | float:
     value = int(text)
     return value if _INT_MIN <= value <= _INT_MAX else _float(text)
+
+
+def _finite_int(text: str) -> int | float:
+    value = int(text)
+    return value if _INT_MIN <= value <= _INT_MAX else float(text)
 
 
 def _float(text: str) -> float:
@@ -265,7 +385,8 @@ def _key(key: Any, non_str_keys: bool) -> str:
 def _iso(value: datetime | date | time) -> str:
     """ISO 8601 as orjson wrote it: an offset of whole minutes as `isoformat` writes it; an offset with seconds
     (old local mean times in the tz database) rounded to the nearest minute, half up, after dropping any fraction
-    of a second downwards, as `+HH:MM` with the minutes not carried into the hours (`+00:60`). A `time` with a time zone is refused, as orjson refused it."""
+    of a second downwards, as `+HH:MM` with the minutes not carried into the hours (`+00:60`). A `time` with a time
+    zone is refused, as orjson refused it."""
     if not isinstance(value, datetime | time):
         return value.isoformat()
     offset = value.utcoffset()

@@ -12,7 +12,7 @@ narrowed by the actor's policy scopes; neither can be bypassed through this API.
 import base64
 import binascii
 import json
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
@@ -447,10 +447,11 @@ def _coerce(python_type: Any, value: Any) -> Any:
     raise TypeError("this field cannot be compared")  # JSON fields: only `isnull` / `=None`
 
 
-async def _execute(session: AsyncSession, statement: Executable) -> Result[Any]:
-    """Run a statement; a value the database rejects is the caller's input error, not a crash."""
+async def _execute(session: AsyncSession, statement: Executable, params: Mapping[str, Any] | None = None) -> Result[Any]:
+    """Run a statement (with `params` for its bound parameters); a value the database rejects is the caller's
+    input error, not a crash."""
     try:
-        return await session.execute(statement)
+        return await session.execute(statement, params)
     except DataError as exc:
         refused = refusal_of(exc)
     except DBAPIError:

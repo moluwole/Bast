@@ -1,0 +1,1031 @@
+"""Which action results are object outputs, and the GraphQL type name a class asks for.
+
+An object output is a class whose instances an action may return as a typed result: a Pydantic model
+(not a Bast `Model`, not a `RootModel`), a dataclass, or a TypedDict. Every door reads its fields; the
+GraphQL door gives it a named object type.
+
+This module imports no engine: it is the kernel's view of object outputs.
+"""
+
+import keyword
+import re
+import types
+import typing
+from collections.abc import Callable
+from dataclasses import dataclass, fields, is_dataclass
+from datetime import UTC, date, datetime
+from typing import Annotated, Any, Final, Literal, cast
+
+from bast._lazy import is_model_class, page_class
+from bast.errors import ConfigurationError
+
+_GRAPHQL_NAME: Final = re.compile(r"[_A-Za-z][_0-9A-Za-z]*")
+
+
+def valid_graphql_name(name: str) -> bool:
+    """Whether `name` is a GraphQL name a type may take: letters, digits and underscores, not starting with a
+    digit nor with `__` (reserved for introspection)."""
+    return bool(_GRAPHQL_NAME.fullmatch(name)) and not name.startswith("__")
+
+
+def graphql_name[C: type](name: str) -> Callable[[C], C]:
+    """A class decorator naming the GraphQL type a result class becomes: `@graphql_name("CreateWarehouseResult")`.
+
+    Without it the type is named after the class. `ConfigurationError` when `name` is not a string, or not a
+    GraphQL name (see `valid_graphql_name`): a typo is refused here rather than turning the class into `JSON`."""
+    if not isinstance(name, str):  # pyright: ignore[reportUnnecessaryIsInstance]  (a check for untyped callers)
+        raise ConfigurationError(f"graphql_name takes the type name as a string, got {name!r}")
+    if not valid_graphql_name(name):
+        raise ConfigurationError(
+            f"graphql_name takes a GraphQL name (letters, digits and underscores, not starting with a digit "
+            f"nor with '__'), got {name!r}"
+        )
+
+    def decorate(cls: C) -> C:
+        setattr(cls, "__bast_graphql_name__", name)  # noqa: B010
+        return cls
+
+    return decorate
+
+
+def is_typeddict(tp: Any) -> bool:
+    """`typing.is_typeddict`, also for `typing_extensions.TypedDict` classes (a different class on
+    some Pythons): both are `dict` subclasses that know their required keys."""
+    return isinstance(tp, type) and issubclass(tp, dict) and hasattr(cast(object, tp), "__required_keys__")
+
+
+def is_object_output(tp: Any) -> bool:
+    """Whether `tp` is an object output class: a Pydantic model that is not a Bast model nor a
+    `RootModel`, a dataclass (not a `Page`, which every door shows as a page), or a TypedDict. A class
+    only, never an instance or a generic alias."""
+    if not isinstance(tp, type):
+        return False
+    if is_model_class(tp) or _is_page(tp):
+        return False
+    if is_typeddict(tp) or is_dataclass(tp):
+        return True
+    from pydantic import BaseModel, RootModel  # lazy: the kernel's import of this module costs nothing
+
+    return issubclass(tp, BaseModel) and not issubclass(tp, RootModel)
+
+
+def _is_page(tp: Any) -> bool:
+    page = page_class()
+    return page is not None and (tp is page or typing.get_origin(tp) is page)
+
+
+def contains_object_output(tp: Any) -> bool:
+    """Whether the annotation `tp` mentions an object output class anywhere: at its root, in a union, in
+    `Annotated`, in a PEP 695 type alias's value, or in the arguments of `list`, `tuple`, `dict` and other
+    generics. A `Page` and a Bast model are not looked into: they render as they always have."""
+    return _contains_object_output(tp, set())
+
+
+def _contains_object_output(tp: Any, aliases: set[int]) -> bool:
+    if is_object_output(tp):
+        return True
+    if is_model_class(tp) or _is_page(tp) or typing.get_origin(tp) is Literal:
+        return False
+    if isinstance(tp, typing.TypeAliasType):
+        if id(tp) in aliases:  # a recursive alias: its value is being looked into already
+            return False
+        aliases.add(id(tp))
+        return _contains_object_output(tp.__value__, aliases)
+    if typing.get_origin(tp) is typing.Annotated:
+        return _contains_object_output(typing.get_args(tp)[0], aliases)
+    return any(_contains_object_output(arg, aliases) for arg in typing.get_args(tp))
+
+
+@dataclass(frozen=True, slots=True)
+class ObjectField:
+    """One field of an object output class, as Pydantic dumps it: its name, its annotation (without
+    `Required`, `NotRequired` or `ReadOnly`; `Annotated` kept), whether it may be missing (a TypedDict key
+    that is not required), its Pydantic field info (a `FieldInfo`, a computed field's `ComputedFieldInfo`, or
+    None) and whether it is a computed field."""
+
+    name: str
+    annotation: Any
+    may_be_missing: bool
+    info: Any
+    computed: bool = False
+
+    @property
+    def excluded(self) -> bool:
+        """Whether Pydantic always leaves the field out of a dump (`exclude=True`)."""
+        return self.info is not None and getattr(self.info, "exclude", None) is True
+
+    @property
+    def exclude_if(self) -> Callable[[Any], bool] | None:
+        """The field's `exclude_if`: Pydantic leaves it out of a dump whenever this says so of its value."""
+        return None if self.info is None else getattr(self.info, "exclude_if", None)
+
+
+_QUALIFIERS: Final = ("Required", "NotRequired", "ReadOnly")
+
+
+def strip_qualifiers(tp: Any) -> Any:
+    """`tp` without the TypedDict qualifiers `Required`, `NotRequired` and `ReadOnly` (also inside `Annotated`)."""
+    while True:
+        origin = typing.get_origin(tp)
+        if getattr(origin, "_name", None) in _QUALIFIERS:
+            tp = typing.get_args(tp)[0]
+        elif origin is Annotated and getattr(typing.get_origin(typing.get_args(tp)[0]), "_name", None) in _QUALIFIERS:
+            inner = typing.get_args(tp)[0]
+            tp = Annotated[(strip_qualifiers(inner), *tp.__metadata__)]  # pyright: ignore[reportUnknownMemberType]
+        else:
+            return tp
+
+
+def _qualifier(tp: Any) -> str | None:
+    """`Required` or `NotRequired` when the annotation of a TypedDict key says so (through `Annotated` and
+    `ReadOnly`), else None."""
+    while True:
+        origin = typing.get_origin(tp)
+        name = getattr(origin, "_name", None)
+        if name in ("Required", "NotRequired"):
+            return cast(str, name)
+        if name == "ReadOnly" or origin is Annotated:
+            tp = typing.get_args(tp)[0]
+            continue
+        return None
+
+
+def typeddict_required_keys(cls: type, hints: dict[str, Any]) -> frozenset[str]:
+    """The required keys of the TypedDict `cls`, whose resolved annotations (`get_type_hints(...,
+    include_extras=True)`) are `hints`: `__required_keys__`, corrected by each key's own `Required` or
+    `NotRequired`. Under `from __future__ import annotations` the class cannot see those (its annotations are
+    strings when it is made), so `__required_keys__` alone lists a `NotRequired` key of a total class."""
+    required = set(getattr(cls, "__required_keys__", hints))
+    for name, annotation in hints.items():
+        qualifier = _qualifier(annotation)
+        if qualifier == "NotRequired":
+            required.discard(name)
+        elif qualifier == "Required":
+            required.add(name)
+    return frozenset(required)
+
+
+def _field_info(annotation: Any, default: Any) -> Any:
+    """The Pydantic `FieldInfo` Pydantic builds for a dataclass field or a TypedDict key: from `Field(...)`
+    in its `Annotated` metadata and its default; None when neither gives one."""
+    from pydantic.fields import FieldInfo
+    from pydantic_core import PydanticUndefined
+
+    annotated = typing.get_origin(annotation) is Annotated and any(
+        isinstance(item, FieldInfo) for item in annotation.__metadata__
+    )
+    if not annotated and not isinstance(default, FieldInfo):
+        return None
+    return FieldInfo.from_annotated_attribute(annotation, default if isinstance(default, FieldInfo) else PydanticUndefined)
+
+
+def object_fields(cls: Any) -> list[ObjectField] | None:
+    """The fields of an object output class, as Pydantic dumps them (excluded ones included: see
+    `ObjectField.excluded`): a Pydantic model's fields then its computed fields, a dataclass's fields, a
+    TypedDict's keys (a key not required, by `NotRequired` or `total=False`, may be missing). None for a
+    dataclass or TypedDict whose annotations cannot be resolved."""
+    from pydantic import BaseModel  # lazy: the kernel's import of this module costs nothing
+
+    if isinstance(cls, type) and issubclass(cls, BaseModel):
+        found = [ObjectField(name, info.annotation, False, info) for name, info in cls.model_fields.items()]
+        computed = cls.model_computed_fields.items()
+        return found + [ObjectField(name, info.return_type, False, info, computed=True) for name, info in computed]
+    plain = cast(type, cls)
+    try:
+        hints = typing.get_type_hints(plain, include_extras=True)
+    except Exception:  # noqa: BLE001  (a forward reference that names nothing, an annotation that is not a type)
+        return None
+    if is_dataclass(plain):
+        known = cast(dict[str, Any], getattr(plain, "__pydantic_fields__", None) or {})  # a Pydantic dataclass's own
+        return [
+            ObjectField(item.name, hints.get(item.name, item.type), False,
+                        known.get(item.name) or _field_info(hints.get(item.name, item.type), item.default))
+            for item in fields(plain)
+        ]
+    required = typeddict_required_keys(cast(type, plain), hints)
+    return [
+        ObjectField(name, strip_qualifiers(annotation), name not in required, _field_info(strip_qualifiers(annotation), None))
+        for name, annotation in hints.items()
+    ]
+
+
+def object_field_types(cls: Any) -> list[Any] | None:
+    """The annotations of an object class's fields (`object_fields`). None for a dataclass or TypedDict whose
+    annotations cannot be resolved: a caller that must be sure what it holds (the cache) then assumes the
+    worst."""
+    found = object_fields(cls)
+    return None if found is None else [item.annotation for item in found]
+
+
+# --- the shape of a result -------------------------------------------------------------------------
+
+type Check = Callable[[Any], None]
+"""Refuses a value that does not have the shape of its declared type (`_Refused`); returns nothing."""
+
+
+class _Refused(Exception):
+    """A value that does not have its declared shape, with where it sits (declared field names and list
+    positions only: never a key or anything else of the value)."""
+
+    def __init__(self, expected: str, got: str) -> None:
+        super().__init__(expected, got)
+        self.expected = expected
+        self.got = got
+        self.path: list[str] = []
+
+
+class _Failed(Exception):
+    """Raised by a generated checker (`ShapeCheck.fast`): the value does not have its declared shape. It says
+    nothing more; the interpreted check (`ShapeCheck.slow`) then finds where, for the message."""
+
+
+def type_label(tp: Any) -> str:
+    """A type as a mismatch message names it: a class by its qualified name, anything else as written."""
+    return tp.__qualname__ if isinstance(tp, type) else repr(tp).replace("typing.", "")
+
+
+# What a typed result must hold, compiled once from its declared type (`_Compiler`) into a plan of these nodes.
+# The plan is the one statement of what "matches" means: it is generated into a checker per class (`_generate`,
+# the fast predicate every result goes through) and interpreted into closures (`_interpret`, run only once the
+# predicate refused a value, to say where).
+
+
+@dataclass(frozen=True, slots=True)
+class _NotNone:
+    """Anything but `None` (a leaf: Pydantic's dump checks the rest of it)."""
+
+    label: str
+
+
+@dataclass(frozen=True, slots=True)
+class _Stamp:
+    """A `datetime` (or a `date`) position: anything but `None` here, as `_NotNone`. The scan (`ShapeCheck.scan`)
+    also refuses a naive `datetime` (any `datetime`, at a `date`): Pydantic's JSON writes one differently."""
+
+    label: str
+    day: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _Text:
+    """A `bytes` position: anything but `None`, and `bytes` there valid UTF-8, the only bytes JSON can hold (REST
+    writes them as text). Checked before the commit, so a value no door can write rolls back on GraphQL too, whose
+    presenter writes after it."""
+
+    label: str
+
+
+@dataclass(frozen=True, slots=True)
+class _OneOf:
+    """One of a `Literal`'s values (Pydantic's Python-mode dump lets any value through there): equal to one, and
+    of its type (`True` is not `1`)."""
+
+    values: tuple[Any, ...]
+    label: str
+
+
+@dataclass(frozen=True, slots=True)
+class _OrNone:
+    """`None`, or a value `inner` accepts."""
+
+    inner: "_Node"
+
+
+@dataclass(frozen=True, slots=True)
+class _IsInstance:
+    """An instance of `cls` (a record's position: Pydantic's dump checks the instance only in JSON mode)."""
+
+    cls: type
+    label: str
+
+
+@dataclass(frozen=True, slots=True)
+class _Each:
+    """An instance of `kind` (`list`, `tuple`, `set` or `frozenset`), each item accepted by `item` (if any)."""
+
+    kind: type
+    label: str
+    item: "_Node | None"
+
+
+@dataclass(frozen=True, slots=True)
+class _Values:
+    """Anything but `None`; when it is a `dict` (Pydantic's dump refused anything else), each value accepted by
+    `item`."""
+
+    label: str
+    item: "_Node"
+
+
+@dataclass(frozen=True, slots=True)
+class _Object:
+    """A value of the object output class `cls`: its `_Plan`."""
+
+    cls: type
+
+
+type _Node = _NotNone | _Stamp | _Text | _OneOf | _OrNone | _IsInstance | _Each | _Values | _Object
+
+
+@dataclass(frozen=True, slots=True)
+class _Field:
+    """A field of an object class that needs more than "not `None`": its further check of a value that is not
+    `None`, whether `None` may stand there, its `exclude_if`, whether it may be missing and its label."""
+
+    name: str
+    inner: _Node | None
+    nullable: bool
+    exclude_if: Callable[[Any], bool] | None
+    may_be_missing: bool
+    label: str
+
+
+class _Plan:
+    """What a value of the object class `cls` must hold, in three kinds of field so the common case is cheap:
+    `required` (a TypedDict's keys that must be present, checked at once), `plain` (a value that may not be
+    `None` and needs no other check, with its label) and `rest` (anything else). Only the fields a dump sends
+    (not `exclude=True`) are here."""
+
+    __slots__ = ("cls", "label", "mapping", "plain", "required", "rest")
+
+    def __init__(self, cls: type, label: str, mapping: bool) -> None:
+        self.cls = cls
+        self.label = label
+        self.mapping = mapping
+        self.required: frozenset[str] = frozenset()
+        self.plain: list[tuple[str, str]] = []
+        self.rest: list[_Field] = []
+
+
+def shape_check(output_type: Any) -> "ShapeCheck | None":
+    """What a typed result must hold beyond what Pydantic's serializer checks (`warnings="error"` refuses a leaf
+    of the wrong type, a dict for a model, a tuple for a list, a cycle), compiled once from the declared type
+    `output_type`; None when there is nothing to check.
+
+    Pydantic's serializer takes `None` anywhere and a TypedDict without its required keys. This refuses, as
+    GraphQL refuses them at a non-null field:
+
+    - `None` where the declared type is not optional (a `NotRequired` key may hold `None`: it is nullable);
+    - a TypedDict value missing a required key;
+    - anything but a `list` at a `list[...]`, and anything but an instance (a `dict`, for a TypedDict) at an
+      object class or a record.
+
+    Only the fields a dump sends are read (not `exclude=True`, not a field its `exclude_if` leaves out), a
+    computed field included; a field typed with a PEP 695 type alias is checked as the alias's value. Call it on
+    a value Pydantic dumped without a warning: a value holding itself is refused by that dump, never reached
+    here."""
+    compiler = _Compiler()
+    root = compiler.compile(output_type)
+    if root is None:
+        return None
+    plans = compiler.plans
+    return ShapeCheck(
+        output_type, _generate(root, plans, scan=False), _Interpreter(plans).check(root), _generate(root, plans, scan=True)
+    )
+
+
+class ShapeCheck:
+    """A compiled `shape_check`: `fast`, a checker generated per class with its field reads inlined (raises
+    `_Failed`), and `slow`, the same plan interpreted (raises `_Refused` with where), run only once `fast`
+    refused a value, to build the message. Calling it refuses a value that does not match with a
+    `ResultMismatch`.
+
+    `scan` is the generated checker that also refuses a naive `datetime` (and any `datetime` at a `date`),
+    raising `_Failed`: a value it passes may be written by Pydantic's JSON dump (see
+    `serialization.JsonRenderer`). Unlike `fast`, it may run before Pydantic dumped the value: a value holding
+    itself recurses, and anything it raises means "take the other path"."""
+
+    __slots__ = ("fast", "output_type", "scan", "slow")
+
+    def __init__(self, output_type: Any, fast: Callable[[Any], None], slow: Check, scan: Callable[[Any], None]) -> None:
+        self.output_type: Any = output_type
+        self.fast = fast
+        self.slow = slow
+        self.scan = scan
+
+    def __call__(self, value: Any) -> None:
+        try:
+            self.fast(value)
+        except _Failed:
+            run_check(self.slow, self.output_type, value)
+            # Both run one plan, so the interpreted check refuses too; should it not, the value is still refused.
+            raise mismatch(self.output_type, type_label(self.output_type), type(value).__qualname__) from None
+
+
+class _Compiler:
+    """Compiles a declared type into its plan: `compile` gives the root node (None: nothing to check) and
+    `plans` the plan of every object class it reaches (registered before its fields, so recursive classes end)."""
+
+    def __init__(self) -> None:
+        self.plans: dict[type, _Plan] = {}
+        self.aliases: set[int] = set()
+        """The PEP 695 type aliases whose value is being compiled: one met again inside its own value ends there."""
+
+    def compile(self, tp: Any) -> _Node | None:  # noqa: C901  (one branch per kind of annotation)
+        while typing.get_origin(tp) is Annotated:
+            tp = typing.get_args(tp)[0]
+        if tp is Any or tp is object or tp is type(None) or tp is None or isinstance(tp, str | typing.ForwardRef | typing.TypeVar):
+            return None
+        if isinstance(tp, typing.TypeAliasType):
+            # Checked as its value. A recursive alias is checked as far as it is not recursive: where it meets
+            # itself the check ends (Pydantic's dump still checks the leaves below).
+            if id(tp) in self.aliases:
+                return None
+            self.aliases.add(id(tp))
+            try:
+                return self.compile(tp.__value__)
+            finally:
+                self.aliases.discard(id(tp))
+        origin = typing.get_origin(tp)
+        args = typing.get_args(tp)
+        if origin is typing.Union or origin is types.UnionType:
+            rest = [arg for arg in args if arg is not type(None)]
+            nullable = len(rest) < len(args)
+            if len(rest) == 1:
+                inner = self.compile(rest[0])
+                if not nullable:
+                    return inner
+                return None if inner is None or isinstance(inner, _NotNone) else _OrNone(inner)
+
+            return None if nullable or Any in rest else _NotNone(type_label(tp))
+        if origin is Literal:
+            values = tuple(arg for arg in args if arg is not None)
+            check = _OneOf(values, type_label(tp))
+            return _OrNone(check) if None in args else check
+        if tp is datetime or tp is date:
+            return _Stamp(type_label(tp), tp is date)
+        if tp is bytes:
+            return _Text("bytes (UTF-8)")
+        if isinstance(tp, type) and is_object_output(tp):
+            return self.object(tp)
+        if is_model_class(tp):
+            return _IsInstance(tp, type_label(tp))
+        if origin in (list, set, frozenset) or (origin is tuple and len(args) == 2 and args[1] is Ellipsis):
+            item = self.compile(args[0]) if args else None
+            return _Each(cast(type, origin), type_label(tp), item)
+        if origin is dict and len(args) == 2:
+            value = self.compile(args[1])
+            return _NotNone(type_label(tp)) if value is None else _Values(type_label(tp), value)
+        return _NotNone(type_label(tp))
+
+    def object(self, cls: type) -> _Object:
+        if cls in self.plans:
+            return _Object(cls)
+        mapping = is_typeddict(cls)
+        plan = _Plan(cls, type_label(cls), mapping)
+        self.plans[cls] = plan
+        required: set[str] = set()
+        for field in object_fields(cls) or ():
+            if field.excluded:
+                continue
+            inner = self.compile(field.annotation)
+            nullable = field.may_be_missing or inner is None or isinstance(inner, _OrNone)
+            if isinstance(inner, _NotNone):
+                inner = None  # "not None" is the field's own check
+            elif isinstance(inner, _OrNone):
+                inner = inner.inner
+            label = type_label(bare(field.annotation))
+            if mapping and not field.may_be_missing:
+                required.add(field.name)
+            if nullable and inner is None:
+                continue  # nothing to check
+            if not nullable and inner is None and field.exclude_if is None:
+                plan.plain.append((field.name, label))
+            else:
+                plan.rest.append(_Field(field.name, inner, nullable, field.exclude_if, field.may_be_missing, label))
+        plan.required = frozenset(required)
+        return _Object(cls)
+
+
+def bare(tp: Any) -> Any:
+    """`tp` without its `Annotated` wrappers."""
+    while typing.get_origin(tp) is Annotated:
+        tp = typing.get_args(tp)[0]
+    return tp
+
+
+# --- the plan as a generated checker -------------------------------------------------------------------
+
+
+def _generate(root: _Node, plans: dict[type, _Plan], scan: bool) -> Callable[[Any], None]:
+    """The plan as Python source, compiled once: one function per object class, its field reads inlined
+    (`v.sku is None or v.qty is None`). It raises `_Failed` where the plan refuses; with `scan`, also at a naive
+    `datetime` (any `datetime` at a `date`). Returns the root's function itself (the root class's, when the
+    root is one), so a call is one call."""
+    names: dict[type, str] = {cls: f"_o{index}" for index, cls in enumerate(plans)}
+    constants: dict[str, Any] = {
+        "_Failed": _Failed, "_DATETIME": datetime, "_UTC": UTC, "_odd_offset": _odd_offset, "_one_of": _one_of,
+        "_BYTES": bytes, "_utf8": _utf8,
+    }
+    lines: list[str] = []
+
+    def constant(value: Any) -> str:
+        name = f"_k{len(constants)}"
+        constants[name] = value
+        return name
+
+    def read(plan: _Plan, name: str) -> str:
+        if plan.mapping:
+            return f"v[{name!r}]"
+        return f"v.{name}" if name.isidentifier() and not keyword.iskeyword(name) else f"getattr(v, {name!r})"
+
+    def effective(node: _Node | None) -> _Node | None:
+        """What is left to check of a field's value that is not `None` (its own `None` is checked by the field):
+        a `_Stamp` is nothing more without `scan`."""
+        return None if isinstance(node, _Stamp) and not scan else node
+
+    def item_check(node: _Node | None) -> _Node | None:
+        """What is left to check of an item: an optional `_Stamp` is nothing without `scan`."""
+        if not scan and isinstance(node, _OrNone) and isinstance(node.inner, _Stamp):
+            return None
+        return node
+
+    def emit(node: _Node, var: str, indent: int, depth: int) -> None:
+        pad = "    " * indent
+        match node:
+            case _NotNone():
+                lines.append(f"{pad}if {var} is None: raise _Failed")
+            case _Stamp(_, day):
+                lines.append(f"{pad}if {var} is None: raise _Failed")
+                if scan and day:
+                    lines.append(f"{pad}if isinstance({var}, _DATETIME): raise _Failed")
+                elif scan:
+                    lines.append(  # naive, or an offset Pydantic's writer would cut to the minute (UTC: neither)
+                        f"{pad}if isinstance({var}, _DATETIME) and {var}.tzinfo is not _UTC and _odd_offset({var}): raise _Failed"
+                    )
+            case _OrNone(inner):
+                lines.append(f"{pad}if {var} is not None:")
+                emit(inner, var, indent + 1, depth)
+            case _IsInstance(cls):
+                lines.append(f"{pad}if not isinstance({var}, {constant(cls)}): raise _Failed")
+            case _Text():
+                lines.append(f"{pad}if {var} is None: raise _Failed")
+                lines.append(f"{pad}if {var}.__class__ is _BYTES and not _utf8({var}): raise _Failed")
+            case _OneOf(values):
+                lines.append(f"{pad}if not _one_of({var}, {constant(values)}): raise _Failed")
+            case _Each(kind, _, item):
+                lines.append(f"{pad}if not isinstance({var}, {constant(kind)}): raise _Failed")
+                item = item_check(item)
+                if item is not None:
+                    each = f"_e{depth}"
+                    lines.append(f"{pad}for {each} in {var}:")
+                    emit(item, each, indent + 1, depth + 1)
+            case _Values(_, item):
+                lines.append(f"{pad}if {var} is None: raise _Failed")
+                item = item_check(item)
+                if item is not None:
+                    each = f"_e{depth}"
+                    lines.append(f"{pad}if isinstance({var}, dict):")
+                    lines.append(f"{pad}    for {each} in {var}.values():")
+                    emit(item, each, indent + 2, depth + 1)
+            case _Object(cls):
+                lines.append(f"{pad}{names[cls]}({var})")
+
+    for cls, plan in plans.items():
+        lines.append(f"def {names[cls]}(v):")
+        kind = "dict" if plan.mapping else constant(cls)
+        lines.append(f"    if not isinstance(v, {kind}): raise _Failed")
+        if plan.required:
+            lines.append(f"    if not {constant(plan.required)} <= v.keys(): raise _Failed")
+        plain = [name for name, _ in plan.plain]
+        rest: list[_Field] = []
+        for field in plan.rest:
+            inner = effective(field.inner)
+            if inner is None and not field.nullable and not field.may_be_missing and field.exclude_if is None:
+                plain.append(field.name)
+            elif inner is not None or not (field.nullable or field.may_be_missing):
+                rest.append(dataclasses_replace(field, inner))
+        if plain:
+            lines.append("    if " + " or ".join(f"{read(plan, name)} is None" for name in plain) + ": raise _Failed")
+        for field in rest:
+            pad = "    "
+            if plan.mapping:
+                lines.append(f"    if {field.name!r} in v:")
+                pad = "        "
+            lines.append(f"{pad}x = {read(plan, field.name)}")
+            excluded = None if field.exclude_if is None else constant(field.exclude_if)
+            if not (field.nullable or field.may_be_missing):
+                lines.append(f"{pad}if x is None:")
+                lines.append(f"{pad}    if {'True' if excluded is None else f'not {excluded}(x)'}: raise _Failed")
+                if field.inner is not None:
+                    lines.append(f"{pad}else:")
+            elif field.inner is not None:
+                lines.append(f"{pad}if x is not None:")
+            if field.inner is not None:
+                if excluded is not None:
+                    lines.append(f"{pad}    if not {excluded}(x):")
+                    emit(field.inner, "x", len(pad) // 4 + 2, 0)
+                else:
+                    emit(field.inner, "x", len(pad) // 4 + 1, 0)
+        lines.append("    return None")
+    if isinstance(root, _Object):
+        entry = names[root.cls]
+    else:
+        entry = "_root"
+        lines.append("def _root(v):")
+        emit(root, "v", 1, 0)
+        lines.append("    return None")
+    filename = "<bast.output_types shape scan>" if scan else "<bast.output_types shape check>"
+    exec(compile("\n".join(lines), filename, "exec"), constants)  # noqa: S102  (source built here from the declared type only)
+    return cast(Callable[[Any], None], constants[entry])
+
+
+def dataclasses_replace(field: _Field, inner: _Node | None) -> _Field:
+    """`field` with `inner` as its further check."""
+    return _Field(field.name, inner, field.nullable, field.exclude_if, field.may_be_missing, field.label)
+
+
+# --- the plan interpreted, to say where a value is refused ----------------------------------------------
+
+
+class _Interpreter:
+    """The plan as closures that raise `_Refused` with the expected type, the type found and where."""
+
+    def __init__(self, plans: dict[type, _Plan]) -> None:
+        self.plans = plans
+        self.objects: dict[type, Check] = {}
+
+    def check(self, node: _Node) -> Check:
+        match node:
+            case _NotNone(label) | _Stamp(label):
+                return _not_none(label)
+            case _OrNone(inner):
+                return _or_none(self.check(inner))
+            case _IsInstance(cls, label):
+                return _instance(cls, label)
+            case _OneOf(values, label):
+                return _literal(values, label)
+            case _Text(label):
+                return _text(label)
+            case _Each(kind, label, item):
+                return _collection(label, kind, None if item is None else self.check(item))
+            case _Values(label, item):
+                return _mapping_values(label, self.check(item))
+            case _Object(cls):
+                return self.object(self.plans[cls])
+
+    def object(self, plan: _Plan) -> Check:
+        known = self.objects.get(plan.cls)
+        if known is not None:
+            return known
+        cls, label, mapping, required, plain = plan.cls, plan.label, plan.mapping, plan.required, plan.plain
+        rest: list[tuple[_Field, Check | None]] = []
+
+        def check(value: Any) -> None:
+            if not (isinstance(value, dict) if mapping else isinstance(value, cls)):
+                raise _Refused(label, type(value).__qualname__)
+            if mapping and not required <= value.keys():
+                name = next(name for name in sorted(required) if name not in value)
+                refused = _Refused(f"its required key {name!r}", "no such key")
+                refused.path.append(name)
+                raise refused
+            for name, field_label in plain:
+                if (value[name] if mapping else getattr(value, name)) is None:
+                    refused = _Refused(field_label, "NoneType")
+                    refused.path.append(name)
+                    raise refused
+            for field, inner in rest:
+                if mapping:
+                    if field.name not in value:
+                        continue  # a required key is present (checked above): this one may be missing
+                    item = value[field.name]
+                else:
+                    item = getattr(value, field.name)
+                exclude_if = field.exclude_if
+                if item is None:
+                    if field.nullable or field.may_be_missing or (exclude_if is not None and exclude_if(item)):
+                        continue
+                    refused = _Refused(field.label, "NoneType")
+                    refused.path.append(field.name)
+                    raise refused
+                if inner is None or (exclude_if is not None and exclude_if(item)):
+                    continue
+                try:
+                    inner(item)
+                except _Refused as refused:
+                    refused.path.append(field.name)
+                    raise
+
+        self.objects[cls] = check
+        rest.extend((field, None if field.inner is None else self.check(field.inner)) for field in plan.rest)
+        return check
+
+
+def _or_none(inner: Check) -> Check:
+    def check(value: Any) -> None:
+        if value is not None:
+            inner(value)
+
+    return check
+
+
+def _not_none(label: str) -> Check:
+    def check(value: Any) -> None:
+        if value is None:
+            raise _Refused(label, "NoneType")
+
+    return check
+
+
+def _utf8(value: bytes) -> bool:
+    """Whether `value` is valid UTF-8 (ASCII at once; the decode error, which names a byte, never leaves)."""
+    if value.isascii():
+        return True
+    try:
+        value.decode()
+    except UnicodeDecodeError:
+        return False
+    return True
+
+
+def _text(label: str) -> Check:
+    def check(value: Any) -> None:
+        if value is None or (value.__class__ is bytes and not _utf8(value)):
+            raise _Refused(label, type(value).__qualname__)
+
+    return check
+
+
+def _odd_offset(value: datetime) -> bool:
+    """Whether a datetime is naive (no offset) or its UTC offset is not a whole number of minutes: Pydantic's JSON
+    writer spells a naive one without `Z` and drops the seconds and microseconds of an offset, so the scan sends
+    such a value to the Python-mode path, whose writer does neither."""
+    offset = value.utcoffset()
+    return offset is None or bool(offset.seconds % 60 or offset.microseconds)
+
+
+def _one_of(value: Any, values: tuple[Any, ...]) -> bool:
+    """Whether `value` is one of a `Literal`'s `values`: equal to one of them and of its type, or, for a `str` or
+    `int` value of the literal, of a subclass of it (a `StrEnum` or `IntEnum` member, as Pydantic accepts) that is
+    not `bool` (`True` is not `1`)."""
+    kind = type(value)  # pyright: ignore[reportUnknownVariableType]
+    for item in values:
+        base = type(item)  # pyright: ignore[reportUnknownVariableType]
+        if kind is base or ((base is str or base is int) and kind is not bool and isinstance(value, base)):
+            if value == item:
+                return True
+    return False
+
+
+def _literal(values: tuple[Any, ...], label: str) -> Check:
+    def check(value: Any) -> None:
+        if value is None or not _one_of(value, values):
+            raise _Refused(label, type(value).__qualname__)
+
+    return check
+
+
+def _instance(cls: type, label: str) -> Check:
+    def check(value: Any) -> None:
+        if not isinstance(value, cls):
+            raise _Refused(label, type(value).__qualname__)
+
+    return check
+
+
+def _collection(label: str, kind: type, item: Check | None) -> Check:
+    def check(value: Any) -> None:
+        if not isinstance(value, kind):
+            raise _Refused(label, type(value).__qualname__)
+        if item is None:
+            return
+        for index, each in enumerate(cast(list[Any], value)):
+            try:
+                item(each)
+            except _Refused as refused:
+                refused.path.append(f"[{index}]" if kind is list or kind is tuple else "[]")
+                raise
+
+    return check
+
+
+def _mapping_values(label: str, item: Check) -> Check:
+    def check(value: Any) -> None:
+        if value is None:
+            raise _Refused(label, "NoneType")
+        if not isinstance(value, dict):
+            return  # Pydantic's dump refused it already
+        for each in cast(dict[Any, Any], value).values():
+            try:
+                item(each)
+            except _Refused as refused:
+                refused.path.append("[…]")  # never the key: it is the value's
+                raise
+
+    return check
+
+
+def run_check(check: Check, output_type: Any, value: Any) -> None:
+    """`check(value)`, its refusal as a `ResultMismatch` naming the declared type, the type expected and the
+    type found, and where (field names and list positions)."""
+    try:
+        check(value)
+    except _Refused as refused:
+        raise mismatch(output_type, refused.expected, refused.got, refused.path) from None
+
+
+def mismatch(output_type: Any, expected: str, got: str, path: list[str] | None = None) -> Any:
+    """The `ResultMismatch` for a result that does not match `output_type`: types and declared names only."""
+    from bast.serialization import ResultMismatch
+
+    where = "".join(f".{step}" if not step.startswith("[") else step for step in reversed(path or [])).lstrip(".")
+    at = f" at {where}" if where else ""
+    return ResultMismatch(
+        f"The result does not match its declared type {type_label(output_type)}: expected {expected}, got {got}{at}"
+    )
+
+
+def locate_mismatch(output_type: Any, value: Any) -> Any:
+    """The `ResultMismatch` for `value`, which Pydantic refused to dump as `output_type`: the first position
+    whose value Pydantic refuses, found by walking the declared type, named by types and declared names only
+    (Pydantic's own message quotes the value). It is the slow path: run only once a dump failed."""
+    try:
+        _locate(output_type, value, set())
+    except _Refused as refused:
+        return mismatch(output_type, refused.expected, refused.got, refused.path)
+    return mismatch(output_type, type_label(output_type), type(value).__qualname__)
+
+
+def _locate(tp: Any, value: Any, seen: set[int]) -> None:  # noqa: C901  (one branch per kind of annotation)
+    aliases: set[int] = set()
+    while typing.get_origin(tp) is Annotated or (isinstance(tp, typing.TypeAliasType) and id(tp) not in aliases):
+        if isinstance(tp, typing.TypeAliasType):
+            aliases.add(id(tp))  # an alias whose value is itself ends here
+            tp = tp.__value__
+        else:
+            tp = typing.get_args(tp)[0]
+    origin = typing.get_origin(tp)
+    args = typing.get_args(tp)
+    if origin is typing.Union or origin is types.UnionType:
+        rest = [arg for arg in args if arg is not type(None)]
+        if value is None and len(rest) < len(args):
+            return
+        if len(rest) == 1:
+            _locate(rest[0], value, seen)
+            return
+    if isinstance(tp, type) and is_object_output(tp):
+        if not (isinstance(value, dict) if is_typeddict(tp) else isinstance(value, tp)):
+            raise _Refused(type_label(tp), type(value).__qualname__)
+        if id(value) in seen:
+            raise _Refused(f"a value that does not hold itself ({type_label(tp)})", f"a {type(value).__qualname__} inside itself")
+        seen.add(id(value))
+        try:
+            for field in object_fields(tp) or ():
+                if field.excluded:
+                    continue
+                if is_typeddict(tp):
+                    held = cast(dict[str, Any], value)
+                    if field.name not in held:
+                        continue
+                    item = held[field.name]
+                else:
+                    item = getattr(value, field.name, None)
+                try:
+                    _locate(field.annotation, item, seen)
+                except _Refused as refused:
+                    refused.path.append(field.name)
+                    raise
+        finally:
+            seen.discard(id(value))
+        return
+    if origin in (list, set, frozenset, tuple) and args and isinstance(value, origin):
+        if origin is tuple and not (len(args) == 2 and args[1] is Ellipsis):
+            return _leaf_locate(tp, value)
+        for index, each in enumerate(cast(list[Any], value)):
+            try:
+                _locate(args[0], each, seen)
+            except _Refused as refused:
+                refused.path.append(f"[{index}]" if origin is list or origin is tuple else "[]")
+                raise
+        return
+    if origin is dict and len(args) == 2 and isinstance(value, dict):
+        for each in cast(dict[Any, Any], value).values():
+            try:
+                _locate(args[1], each, seen)
+            except _Refused as refused:
+                refused.path.append("[…]")
+                raise
+        return
+    _leaf_locate(tp, value)
+
+
+def _leaf_locate(tp: Any, value: Any) -> None:
+    """Refuse `value` (`_Refused`) when Pydantic's serializer for `tp` warns about it."""
+    from pydantic import ConfigDict, TypeAdapter
+    from pydantic_core import PydanticSerializationError
+
+    try:
+        adapter: Any = TypeAdapter(tp)
+    except Exception:  # noqa: BLE001  (an annotation Pydantic cannot build alone)
+        try:
+            adapter = TypeAdapter(tp, config=ConfigDict(arbitrary_types_allowed=True))
+        except Exception:  # noqa: BLE001
+            return
+    try:
+        adapter.dump_python(value, mode="json", warnings="error")
+    except PydanticSerializationError:
+        raise _Refused(type_label(tp), type(value).__qualname__) from None
+    except Exception:  # noqa: BLE001  (a serializer that fails outright: the leaf is the culprit)
+        raise _Refused(type_label(tp), type(value).__qualname__) from None
+
+
+_MAY_HOLD_RECORDS: Final = "__bast_may_hold_records__"
+
+
+def may_hold_records(cls: type) -> bool:
+    """Whether a Python-mode dump of an instance of the object class `cls` can hold a Bast record (a Pydantic
+    dump keeps a record itself): a field typed with a `Model`, `Any`, `object`, an unparameterized container,
+    a type variable, or an annotation that cannot be resolved, at any depth through unions, containers and
+    other object classes; and anything whose dump the declared fields do not foretell: a class with
+    `extra="allow"` (its extra fields are dumped as they are), a custom serializer (`field_serializer`,
+    `model_serializer`, `PlainSerializer`, `WrapSerializer`) or `SerializeAsAny` (a subclass's own fields). Decided once per class and kept in the class's own `__dict__` (the class and the
+    answer go away together); a class that refuses the attribute is decided on each call."""
+    known = cls.__dict__.get(_MAY_HOLD_RECORDS)
+    if isinstance(known, bool):
+        return known
+    found = _holds(cls, set())
+    try:
+        setattr(cls, _MAY_HOLD_RECORDS, found)
+    except (AttributeError, TypeError):
+        pass
+    return found
+
+
+def annotation_may_hold_records(tp: Any) -> bool:
+    """`may_hold_records` for any annotation (an action's return type), decided on each call: call it once."""
+    return _holds(tp, set())
+
+
+_CONTAINERS: Final = (list, tuple, set, frozenset, dict)
+
+
+def has_serializer(metadata: Any) -> bool:
+    """Whether an `Annotated` item is a serializer of its own (`PlainSerializer`, `WrapSerializer`)."""
+    from pydantic import PlainSerializer, WrapSerializer
+
+    return isinstance(metadata, PlainSerializer | WrapSerializer)
+
+
+def reshapes(metadata: Any) -> bool:
+    """Whether an `Annotated` item makes a dump differ from what its type foretells: a serializer of its own,
+    `SerializeAsAny` (a subclass's own fields). The one statement of it: `may_hold_records`, the JSON conversion
+    (`serialization._Converter`) and the shape scan's reach all follow it."""
+    from pydantic import SerializeAsAny
+
+    return has_serializer(metadata) or isinstance(metadata, cast(type, SerializeAsAny))
+
+
+def serializes_itself(cls: type) -> bool:
+    """Whether the class `cls` has a `model_serializer` or a `field_serializer`: its dump is that code's."""
+    decorators = getattr(cls, "__pydantic_decorators__", None)
+    return decorators is not None and bool(decorators.model_serializers or decorators.field_serializers)
+
+
+def dump_unforeseen(cls: type) -> bool:
+    """Whether the dump of the object class `cls` can hold what its fields' types do not say: a custom serializer's
+    output (`serializes_itself`) or extra fields (`extra="allow"`)."""
+    if serializes_itself(cls):
+        return True
+    config = cast(dict[str, Any], getattr(cls, "model_config", None) or getattr(cls, "__pydantic_config__", None) or {})
+    return config.get("extra") == "allow"
+
+
+def _holds(tp: Any, seen: set[int]) -> bool:  # noqa: C901  (one branch per kind of annotation)
+    while typing.get_origin(tp) is Annotated:
+        if any(reshapes(item) for item in tp.__metadata__):
+            return True
+        tp = typing.get_args(tp)[0]
+    if tp is Any or tp is object or isinstance(tp, str | typing.ForwardRef | typing.TypeVar | typing.TypeAliasType):
+        return True
+    if is_model_class(tp):
+        return True
+    if tp in _CONTAINERS or tp is typing.Union:
+        return True  # unparameterized: holds anything
+    origin = typing.get_origin(tp)
+    if isinstance(origin, typing.TypeAliasType):
+        return True  # a generic type alias, subscripted: as a plain one, assumed to hold one
+    if origin is Literal:
+        return False
+    if isinstance(tp, type) and is_object_output(tp):
+        if id(tp) in seen:
+            return False
+        seen.add(id(tp))
+        if dump_unforeseen(tp):
+            return True
+        found = object_fields(tp)
+        if found is None:
+            return True
+        for field in found:
+            metadata = cast(list[Any], getattr(field.info, "metadata", None) or [])
+            if any(reshapes(item) for item in metadata) or _holds(field.annotation, seen):
+                return True
+        return False
+    if _is_page(tp):
+        return True
+    if origin is not None:
+        return any(_holds(arg, seen) for arg in typing.get_args(tp) if arg is not Ellipsis)
+    from pydantic import BaseModel
+
+    if isinstance(tp, type) and issubclass(tp, BaseModel):  # a RootModel
+        return True
+    return False

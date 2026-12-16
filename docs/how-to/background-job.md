@@ -138,7 +138,8 @@ and recovers a job that failed.
     summarise_notebook IZqQpU95r2lTEjB6q38cCg succeeded attempts=1
     ```
 
-    Over GraphQL the same status is `{ jobStatus(jobId: "...") }`, as one JSON value. The `state` is
+    Over GraphQL the same status is `{ jobStatus(jobId: "...") { state attempts done total note error } }`, an
+    object you select fields from. The `state` is
     `queued`, `running`, `retrying`, `succeeded`, `failed` or `denied`. A job id that does not exist is `404 not_found`.
     The status stays readable for `JOB_STATUS_RETENTION` seconds after the job finishes.
 

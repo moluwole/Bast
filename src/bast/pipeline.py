@@ -3,7 +3,11 @@
 Order: validate the input, open a context (read-only for an action declared `mutates = False`;
 with a session when the `database` feature is on), load the record parameters (org-scoped, through
 the record hook), resolve the upload parameters into `Upload`s (`bast.uploads.resolve`), check the policy against the first record parameter's record, run `handle`,
-render the result (when the door asks for it), commit, audit, then dispatch the emitted events.
+check a typed result against its declared type (`serialization.declared_check`), render the result (when
+the door asks for it), commit, audit, then dispatch the emitted events. A result that does not match its
+declared type (a Pydantic model, dataclass or TypedDict in the return annotation) fails the action on
+every door, before the commit: a door's declared-type renderer checks it as it renders, and for any
+other door (GraphQL, calls from code) the pipeline runs the same check itself.
 A door that turns the result into its answer anyway (REST: JSON bytes) passes `render`: pending
 changes are flushed (as the commit would, under the same checks), then the result is rendered
 inside the action's context, before its transaction ends, so the records it holds are dropped
@@ -39,6 +43,7 @@ from bast.actions import ActionSpec, runs_with
 from bast._context import NOTHING, Actor, Context, Via, open_context, owned_by_job
 from bast.errors import BastError, ConfigurationError, FollowUp, InvalidInput, NotFound, PolicyDenied
 from bast.events import dispatch
+from bast.serialization import CHECKING_RENDERERS, declared_check
 from bast.hooks import AuditRecord, OrganizationNotFound, get_hooks
 from bast.uploads.resolve import audit_forms, resolve_uploads, stored_audit_forms
 from bast.uploads.upload import JOB_CONTEXT
@@ -187,23 +192,31 @@ async def run_action(
                 runtime = hooks.cache if spec.cached is not None else None
                 form = None if runtime is None else cached_form(spec, render)
                 if runtime is not None and form is not None:
-                    # After the record load and the policy: a cached answer never skips either.
+                    # After the record load and the policy: a cached answer never skips either. Already in
+                    # the form the door asked for (rendered, for `render`), and checked against the declared
+                    # type before it was stored (a hit was stored checked).
                     result = await run_cached(
                         runtime, spec, ctx, validated, form, lambda: handle(ctx, **records, **values), render
                     )
                 else:
                     result = await handle(ctx, **records, **values)
-                if runtime is not None and form is not None:
-                    pass  # already in the form the door asked for (rendered, for `render`)
-                elif render is not None:
-                    if ctx.has_session:
-                        # What the commit would write is written now, under the same checks, so
-                        # the answer shows the stored rows (ids, timestamps, onupdate values).
-                        await ctx.session.flush()
-                    rendered = render(result)
-                    if record_id is None:  # only once rendered: a failed render rolls the row back
-                        record_id = _record_id(result)
-                    result = rendered
+                    # A typed result must match its declared type, on every door: refused here, before the
+                    # commit, so a mismatch rolls back and is audited "failed". A declared-type renderer
+                    # checks as it renders; for any other door (GraphQL, code) the check runs on its own.
+                    # (A renderer that checks as it renders needs no other check: decided here, one call fewer.)
+                    check = None if isinstance(render, CHECKING_RENDERERS) else declared_check(spec, render)
+                    if render is not None or check is not None:
+                        if ctx.has_session:
+                            # What the commit would write is written now, under the same checks, so
+                            # the answer shows the stored rows (ids, timestamps, onupdate values).
+                            await ctx.session.flush()
+                        if check is not None:
+                            check(result)
+                    if render is not None:
+                        rendered = render(result)
+                        if record_id is None:  # only once rendered: a failed render rolls the row back
+                            record_id = _record_id(result)
+                        result = rendered
         except Exception as exc:
             # A TaskGroup child's refusal, alone in its group: the action refused. A plain raise keeps
             # the refusal's own `__cause__`; the group stays visible as its `__context__`.

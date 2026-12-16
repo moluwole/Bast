@@ -251,6 +251,7 @@ def _build_spec(cls: type[Action]) -> ActionSpec:
             ref = record_ref(model)  # the primary key, or the model's public id (`bast.models.ids`)
             fields[field_name] = (ref | None, None) if optional else (ref, ...)
         else:
+            _refuse_held_record(annotation, where)
             field_name = param.name
             fields[field_name] = (annotation, ... if param.default is param.empty else param.default)
     names = [f"{p}_id" if p in record_params else p for p in (param.name for param in params[2:])]
@@ -573,8 +574,10 @@ def _referenced_names(text: str) -> set[str]:
 
 
 def _is_typeddict(cls: type) -> bool:
-    """`typing.is_typeddict`, also for `typing_extensions.TypedDict` classes (as the GraphQL door tells them)."""
-    return issubclass(cls, dict) and hasattr(cast(object, cls), "__required_keys__")
+    """`bast.output_types.is_typeddict`, imported on use: the kernel takes no feature module at import."""
+    from bast.output_types import is_typeddict
+
+    return is_typeddict(cls)
 
 
 def _model_fails_like(model: type[BaseModel], error: Exception) -> bool:
@@ -709,8 +712,54 @@ def _record_type(annotation: Any, where: str) -> tuple[type[Model] | None, bool]
         if len(rest) == 1 and len(rest) < len(args) and _is_model(rest[0]):
             return rest[0], True
     if _mentions_model(annotation):
-        raise ConfigurationError(f"{where}: only `Model` or `Model | None` record parameters are supported")
+        raise ConfigurationError(
+            f"{where}: a record parameter is `Model` or `Model | None`; for a record in any other shape, take its id instead"
+        )
     return None, False
+
+
+def _refuse_held_record(annotation: Any, where: str) -> None:
+    """ConfigurationError when an input field's type holds a Bast model inside an object class (a Pydantic
+    model, dataclass or TypedDict, at any depth): a client cannot send a record, only its id. A record held
+    that way would declare (a `Model` is a Pydantic type, for results) but could never be filled."""
+    found = _held_record(annotation, None, set())
+    if found is not None:
+        model, holder = found
+        held = f"{holder.__qualname__} holds a {model.__name__}" if holder is not None else f"a {model.__name__} inside"
+        raise ConfigurationError(
+            f"{where}: {held} record, which no client can send: take its id instead "
+            f"(a `{snake_case(model.__name__)}_id` field), and load the record in `handle`"
+        )
+
+
+def _held_record(annotation: Any, holder: type | None, seen: set[type]) -> tuple[type[Model], type | None] | None:
+    """The first Bast model inside `annotation`, with the nearest object class holding it (None at the
+    top), through unions, containers, `Annotated` and the fields of object classes (each class walked
+    once, so a recursive class ends); None if there is none."""
+    from bast import output_types  # on use: the kernel takes no feature module at import
+
+    if _is_model(annotation):
+        return annotation, holder
+    origin = get_origin(annotation)
+    if origin is Literal:
+        return None
+    args = get_args(annotation)
+    if origin is Annotated:
+        args = args[:1]
+    for arg in args:
+        found = _held_record(arg, holder, seen)
+        if found is not None:
+            return found
+    if not output_types.is_object_output(annotation) or annotation in seen:
+        return None
+    cls = cast(type, annotation)
+    seen.add(cls)
+    # None for a class whose annotations cannot be resolved: nothing to walk (`ensure_input_complete` reports it)
+    for child in output_types.object_field_types(cls) or ():
+        found = _held_record(child, cls, seen)
+        if found is not None:
+            return found
+    return None
 
 
 def _words(name: str) -> list[str]:

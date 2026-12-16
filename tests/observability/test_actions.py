@@ -137,7 +137,7 @@ async def test_the_original_error_reaches_the_door(client: httpx.AsyncClient, ot
 
 
 async def test_graphql_two_root_fields_two_spans_one_http_span(client: httpx.AsyncClient, otel: Telemetry) -> None:
-    query = f'query {{ obsSay obsEcho(text: "{SECRET_TEXT}") }}'
+    query = f'query {{ obsSay {{ ok }} obsEcho(text: "{SECRET_TEXT}") {{ ok }} }}'
     response = await client.post("/graphql", json={"query": query})
     assert response.status_code == 200 and "errors" not in response.json(), response.text
     spans = action_spans(otel)

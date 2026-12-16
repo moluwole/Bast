@@ -225,8 +225,9 @@ problems a client can fix in `errors`, and raise a `BastError` when the call its
 
 - **The type is named after the class.** `UserError` is `UserError`. One class is one type, however many
   actions use it. The class docstring is the type's description.
-- **A field is camelCase.** The fields of a model (not those with `exclude=True`) and its computed fields,
-  every field of a dataclass and every key of a `TypedDict` are fields of the type.
+- **A field is camelCase.** The fields of a model and its computed fields, every field of a dataclass and every
+  key of a `TypedDict` are fields of the type, except a field marked `exclude=True` (`Field(exclude=True)`,
+  as a default or in `Annotated`), which REST never sends either.
 - **`list[X]` is a list.** `errors: list[UserError]` is `[UserError!]!`.
 - **The class can be the whole result,** or sit behind `| None` or in a `list[...]`. Behind `| None` the
   action may answer `null`.
@@ -272,7 +273,8 @@ A field of a result class is non-null unless its type says otherwise:
 
 - `warehouse: Warehouse | None` is nullable. `errors: list[UserError]` is `[UserError!]!`.
 - A `TypedDict` key marked `NotRequired`, or any key of a `total=False` class, is nullable. A key the action
-  leaves out is `null`.
+  leaves out is `null`. This holds under `from __future__ import annotations` too: Bast reads `NotRequired` and
+  `Required` from the resolved annotations.
 - **Root fields stay nullable,** as for every other action. If the action fails, the field is `null`, its
   siblings keep their data and the error is in `errors`.
 
@@ -323,7 +325,8 @@ class CreateWarehousePayload(BaseModel):
 ```
 
 The name is not inherited: a subclass is named after itself unless it is decorated too. The name must be a
-valid GraphQL name, or the class stays `JSON`.
+valid GraphQL name (letters, digits and underscores, not starting with a digit nor with `__`):
+`graphql_name("bad-name")` is a `ConfigurationError`.
 
 Two types with one name are a `ConfigurationError` when the app starts. That covers two classes with the
 same name, a class and a model, a class and a generated name such as `OrderPage` or `NewNoteInput`, and a
@@ -337,7 +340,9 @@ sub-selection. A `JSON` result is whole: the client cannot choose its fields.
 - A class with a custom serializer: a `model_serializer`, a `field_serializer`, or a `PlainSerializer` or
   `WrapSerializer` on a field. The class is `JSON` as a whole.
 - A class with a field name that is not a valid GraphQL name, or two fields that are one name in camelCase
-  (`unit_price` and `unitPrice`). The type name given to `graphql_name` must be valid too.
+  (`unit_price` and `unitPrice`).
+- A class with a field that uses `exclude_if`, which REST sends for some values only. The class is `JSON` as a
+  whole, so the field is present on GraphQL exactly when REST sends it.
 - A union of two or more object classes (`UserError | Count`).
 - A dataclass or `TypedDict` that renames a field by an alias. The key REST sends cannot be known there.
 - A `dict` result, and any other result that is not a model, a page, an object class or a scalar.
@@ -354,17 +359,20 @@ The annotation is the contract, and every door holds the action to it:
   a subclass is fine, and only the declared fields leave.
 - Where a `TypedDict` is declared, the action returns a mapping. Only the declared keys leave: an undeclared
   key is dropped.
-- A leaf must match its annotation: a `str` for `str`, an `int` for `int`.
+- A leaf must match its annotation: a `str` for `str`, an `int` for `int`, a `list` for `list[...]`.
+- `None` only where the type is optional, and every required key of a `TypedDict`.
 
 Anything else, such as a plain `dict` returned for a model, is refused on every door as `internal_error`: a
 `500` over REST, a `null` root field with that code over GraphQL, a tool error over MCP. The value is never
-sent. The log names the action and the types and never the values. Bast does not build the
+sent. The check runs in the pipeline, before the action commits, so the action's writes roll back and its
+audit entry says "failed", whichever door it came through. The log names the action and the types and never the values. Bast does not build the
 model from the dict, because that would run its validators while the answer is written. Return the model.
 
 ### REST, MCP and the WebSocket
 
-REST sends the JSON of the declared type, so the body has the declared fields and nothing else, in the
-spelling REST has always used (snake_case keys, a `Decimal` as a string, datetimes in ISO 8601).
+REST sends the JSON of the declared type, so the body has the declared fields and nothing else: snake_case
+keys, a `Decimal` as a string, datetimes in ISO 8601. A naive `datetime` is written as Pydantic writes it,
+without an offset (a plain `dict` result takes it as UTC and writes `Z`): return aware datetimes.
 
 MCP does the same, and tells the client the shape. A tool whose action returns an object class declares an
 `outputSchema`, the JSON Schema of that class, and every result carries `structuredContent` with the same
@@ -372,6 +380,9 @@ JSON as the text item. This holds when the return type is one object class. A to
 `list[X]`, a model, a `dict` or a scalar declares no output schema and sends text only. See [MCP](../features/mcp.md#what-a-tool-returns).
 
 ### Known gaps
+
+- A naive `datetime` in a result class is sent without an offset, on every door, though the `DateTime` scalar
+  says UTC is `Z`. Pydantic's serializer of a nested model cannot be told to take a naive value as UTC.
 
 - A Pydantic model with `extra="allow"` sends its extra fields over REST, but they cannot be selected on
   GraphQL: the type has the declared fields only.

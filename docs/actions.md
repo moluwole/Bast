@@ -259,7 +259,10 @@ the declared shape. Bast turns the returned value into JSON like this:
 | `None` | REST: `null`; GraphQL: `true` |
 
 Anything else is a programming error: the call fails with a 500, and the transaction rolls back. So is a value
-that does not match its declared class, such as a `dict` returned where a model is declared.
+that does not match its declared class, such as a `dict` returned where a model is declared, `None` in a field
+that is not optional, or a `TypedDict` without one of its required keys. The pipeline checks the result before
+the commit, on every door (REST, GraphQL, MCP, the WebSocket and calls from code), so the write is rolled back
+and the audit entry says "failed".
 
 ## Routes
 

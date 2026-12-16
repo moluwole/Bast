@@ -202,7 +202,8 @@ class TestClient:
         self, action: str, inputs: Mapping[str, Any] | None = None, *, via: Via = "rest", select: str | None = None
     ) -> Result:
         """Run `action` with `inputs` (snake_case, records as `<param>_id`, as REST takes them) through the
-        `via` door and answer its `Result`: the same `data` through every door.
+        `via` door and answer its `Result`: the same `data` through every door (for a recursive typed result,
+        the default GraphQL selection stops at the first repeated type with `__typename`: pass `select=`).
 
         `LookupError` when the app has no such action or the door does not serve it (internal-only, not a
         tool, not served): a mistake in the test, not an outcome. `select` is the GraphQL selection, for

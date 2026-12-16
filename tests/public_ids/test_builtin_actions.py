@@ -124,7 +124,8 @@ async def test_personal_mcp_tokens_are_named_by_public_id(client: httpx.AsyncCli
 
 async def test_graphql_types_the_builtin_ids_as_id(client: httpx.AsyncClient) -> None:
     owner = await make_member("owner@shop.io")
-    query = "{ notifications(limit: 1) }"  # JSON
+    item = "id organizationId kind title body data read readAt createdAt"  # every field, as the JSON answer had
+    query = "{ notifications(limit: 1) { items { " + item + " } nextBefore } }"
     answer = (await client.post("/graphql", json={"query": query}, headers=owner.headers)).json()
     assert "errors" not in answer, answer
     created = await client.post(

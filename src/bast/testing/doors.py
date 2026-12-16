@@ -29,7 +29,7 @@ from bast.graphql import root_field
 from bast.mcp import PATH as MCP_PATH
 from bast.pipeline import run_action
 from bast.rest import RestRoute, plan_routes
-from bast.serialization import to_jsonable
+from bast.serialization import values_renderer_of
 from bast.testing.graphql_docs import data_for, document_for, jsonable_input
 from bast.testing.result import ALL_DOORS, Result, Via, status_for
 from bast.testing.uploads import TestFile
@@ -282,8 +282,9 @@ async def call_internal(
     organization_id: int | None,
     credential_id: str | None = None,
 ) -> Result:
-    """Run `spec` through `run_action(..., via="internal")`; the result rendered by `to_jsonable` (inside
-    the action, as REST renders it), so `data` is what REST sends. A `BastError` becomes an error
+    """Run `spec` through `run_action(..., via="internal")`; the result rendered as the JSON values REST sends
+    (`serialization.values_renderer_of`: a typed result by its declared type, anything else by `to_jsonable`;
+    inside the action, as REST renders it), so `data` is what REST sends. A `BastError` becomes an error
     `Result` with REST's status and details; anything else propagates. Its message is always the
     error's own, even for a 5xx error, whose real message REST hides behind a generic one. A
     `TestFile` input is a `ValueError`: internal calls take upload references. `credential_id`: the app's
@@ -292,7 +293,7 @@ async def call_internal(
         raise ValueError(INTERNAL_NO_FILES)
     try:
         data = await run_action(
-            spec, dict(inputs), actor=actor, organization_id=organization_id, via="internal", render=to_jsonable,
+            spec, dict(inputs), actor=actor, organization_id=organization_id, via="internal", render=values_renderer_of(spec),
             credential_id=credential_id,
         )
     except BastError as exc:

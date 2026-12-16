@@ -43,6 +43,7 @@ from mcp.server.context import ServerRequestContext
 from mcp.server.lowlevel import Server
 from mcp.server.streamable_http_manager import StreamableHTTPASGIApp, StreamableHTTPSessionManager
 from mcp.types import CallToolRequestParams, CallToolResult, ListToolsResult, PaginatedRequestParams, TextContent, Tool
+from pydantic_core import from_json
 from starlette.datastructures import Headers
 from starlette.requests import Request
 from starlette.responses import Response
@@ -55,9 +56,9 @@ from bast.doors import audit_refused_caller, error_details, resolve_caller, retr
 from bast.errors import AiUnavailable, BastError, Busy, RateLimitUnavailable, TooLarge, public_code
 from bast.hooks import get_hooks
 from bast.json_depth import too_deep
-from bast.mcp.tools import tool_definitions
+from bast.mcp.tools import declares_output_schema, tool_definitions
 from bast.rest import error_body, json_response
-from bast.serialization import dumps
+from bast.serialization import renderer_of
 from bast.settings import Settings
 
 logger = logging.getLogger("bast.mcp")
@@ -249,9 +250,12 @@ async def _call(
             await audit_refused_caller(spec, headers, settings, exc, "tool", raw_input=arguments)
             raise
         body: bytes = await run_served(
-            spec, arguments or {}, caller, via="tool", headers=headers, client=client, render=dumps
+            spec, arguments or {}, caller, via="tool", headers=headers, client=client, render=renderer_of(spec)
         )
-        return CallToolResult(content=[TextContent(type="text", text=body.decode())])
+        # (`pydantic_core.from_json` keeps an int beyond 64 bits exact, where orjson reads it as a float: the
+        # structured content is the same JSON as the text item)
+        structured = from_json(body) if declares_output_schema(spec) else None
+        return CallToolResult(content=[TextContent(type="text", text=body.decode())], structured_content=structured)
     except BastError as exc:
         return _bast_error(exc, spec.name)
     except Exception:

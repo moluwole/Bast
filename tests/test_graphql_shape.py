@@ -346,7 +346,10 @@ async def test_documents_at_the_bounds_are_validated_quickly(http: httpx.AsyncCl
     # errors at two nodes each (a name defined twice), located by `get_locations`; named, or it is refused unvalidated
     operations = "\n" * 50000 + " ".join("query Q { __typename }" for _ in range(119))  # 595 selections
     directives = "{ __typename" + "\n" * 60000 + " @skip(if: false)" * 140 + " }"  # 983 tokens
-    expected = ("root fields", "Int cannot", "Cannot query field", "error limit reached", "only one", "can only be used")
+    expected = (
+        "root fields", "Int cannot", "Cannot query field", "error limit reached", "only one", "can only be used",
+        "must have a selection of subfields",  # `quote` answers a `QuoteOut` object: no tokens are left to select into it
+    )
     for query in (chained, wide, repeated, merged, literals, padded, unused, operations, directives):
         assert shape_error(parse(query, max_tokens=1000), max_selections=600, max_overlaps=1000) is None
         validations.seconds.clear()
@@ -470,7 +473,7 @@ def test_errors_at_several_nodes_are_located_as_graphql_core_locates_them() -> N
 
 
 async def test_ordinary_documents_are_served(http: httpx.AsyncClient, validations: Validations) -> None:
-    body = await post(http, '{ quote(symbol: "TEA", quantity: 2) }')
+    body = await post(http, '{ quote(symbol: "TEA", quantity: 2) { symbol total } }')
     assert body == {"data": {"quote": {"symbol": "TEA", "total": "5.00"}}}
     full = get_introspection_query(
         descriptions=True, specified_by_url=True, directive_is_repeatable=True, schema_description=True,

@@ -246,19 +246,23 @@ await policies.check("notebooks.get", ctx.actor, other_notebook)   # raises Poli
 
 ## What an action returns
 
-The return annotation is part of the API: GraphQL uses it for the field's type. Bast turns the
-returned value into JSON like this:
+The return annotation is part of the API: GraphQL uses it for the field's type, and every door sends
+the declared shape. Bast turns the returned value into JSON like this:
 
 | Return | JSON |
 |---|---|
 | a model | the record, without hidden fields |
 | a list of models, or a `Page` (`await query.paginate(...)`) | a list, or `{"items": [...], "next_cursor": ...}` |
 | `dict`, `list`, `str`, `int`, `bool` | as is |
-| a pydantic `BaseModel` | its JSON form |
+| a pydantic `BaseModel`, a dataclass or a `TypedDict` | its declared fields as JSON. GraphQL makes it an object type you select fields from ([typed results](how-to/rest-and-graphql.md#typed-results-payloads-value-objects-and-read-models)) |
 | `Decimal`, `datetime`, `date` | `"13.50"`, `"2026-12-04T21:57:06.657121Z"`, `"2026-12-04"` |
 | `None` | REST: `null`; GraphQL: `true` |
 
-Anything else is a programming error: the call fails with a 500, and the transaction rolls back.
+Anything else is a programming error: the call fails with a 500, and the transaction rolls back. So is a value
+that does not match its declared class, such as a `dict` returned where a model is declared, `None` in a field
+that is not optional, or a `TypedDict` without one of its required keys. The pipeline checks the result before
+the commit, on every door (REST, GraphQL, MCP, the WebSocket and calls from code), so the write is rolled back
+and the audit entry says "failed".
 
 ## Routes
 

@@ -2,12 +2,13 @@
 the policy and the tenant-scoped record load run on every call, hit or miss; invalidated by writes; never holding
 a hidden field; and an unreachable store is a miss, not an error."""
 
+import logging
 import sys
 from collections.abc import AsyncIterator
 from pathlib import Path
 from types import ModuleType
 from decimal import Decimal
-from typing import Any
+from typing import Any, cast
 
 import httpx
 import pytest
@@ -167,7 +168,9 @@ async def test_a_removed_member_is_refused_although_their_result_is_cached(
 async def test_a_cached_list_is_served_until_a_write_invalidates_it(client: httpx.AsyncClient, shop: ModuleType):
     org, ada = await make_member("ada@x.io")
     await add_memo(shop, org, "first")
-    titles = lambda body: [item["title"] for item in body["items"]]  # noqa: E731
+    def titles(body: dict[str, Any]) -> list[str]:
+        return [item["title"] for item in body["items"]]
+
     assert titles((await client.get("/api/memos", headers=ada)).json()) == ["first"]
     # A row added behind the cache's back is not seen: the list is served from the cache.
     await raw_sql(
@@ -206,11 +209,9 @@ async def test_a_hidden_field_is_never_in_the_cache(app: Bast, client: httpx.Asy
     memo = await add_memo(shop, org, "vault", pin="hunter2-hidden-pin")
     assert (await client.get(f"/api/memos/{memo}", headers=ada)).status_code == 200
     assert (await client.get("/api/memos", headers=ada)).status_code == 200
-    runtime = get_hooks().cache
-    assert runtime is not None
-    stored = runtime.stores["memory"]._entries  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+    stored = _entries()
     assert stored  # something was cached
-    assert not any(b"hunter2-hidden-pin" in value for value, _ in stored.values())  # pyright: ignore[reportUnknownVariableType]
+    assert not any(b"hunter2-hidden-pin" in value for value, _ in stored.values())
 
 
 async def test_errors_are_never_cached(client: httpx.AsyncClient, shop: ModuleType):
@@ -219,10 +220,8 @@ async def test_errors_are_never_cached(client: httpx.AsyncClient, shop: ModuleTy
     assert (await client.post("/api/fragile", json={}, headers=ada)).status_code == 500
     assert shop.CALLS["fragile"] == 2
     assert (await client.get("/api/memos/999", headers=ada)).status_code == 404
-    runtime = get_hooks().cache
-    assert runtime is not None
-    stored = runtime.stores["memory"]._entries  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
-    assert not [key for key in stored if ":r:" in key]  # pyright: ignore[reportUnknownVariableType]  # no action result
+    stored = _entries()
+    assert not [key for key in stored if ":r:" in key]  # no action result
 
 
 async def test_an_unreachable_store_still_answers(client: httpx.AsyncClient, shop: ModuleType):
@@ -250,11 +249,9 @@ async def test_a_secret_input_keys_its_own_entry_and_never_appears_in_a_key(
     ]
     assert answers == [{"ok": False}, {"ok": True}]
     assert shop.CALLS["check"] == 2  # once per code
-    runtime = get_hooks().cache
-    assert runtime is not None
-    stored = runtime.stores["memory"]._entries  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
-    assert not any("code-" in key for key in stored)  # pyright: ignore[reportUnknownVariableType]
-    assert not any(b"code-" in value for value, _ in stored.values())  # pyright: ignore[reportUnknownVariableType]
+    stored = _entries()
+    assert not any("code-" in key for key in stored)
+    assert not any(b"code-" in value for value, _ in stored.values())
 
 
 async def test_a_typed_result_is_the_same_type_on_a_hit(shop: ModuleType):
@@ -283,19 +280,123 @@ async def _run_twice(shop: ModuleType, name: str) -> list[Any]:
     return [await run_action(actions[name], {}, actor=owner, organization_id=org, via="internal") for _ in range(2)]
 
 
+def _entries() -> dict[str, tuple[bytes, Any]]:
+    """The memory store's entries (key: value bytes, expiry)."""
+    runtime = get_hooks().cache
+    assert runtime is not None
+    return cast(dict[str, tuple[bytes, Any]], getattr(runtime.stores["memory"], "_entries"))  # noqa: B009
+
+
+def _stored_values() -> list[bytes]:
+    return [value for value, _ in _entries().values()]
+
+
+async def test_a_typed_result_that_does_not_match_is_refused_and_never_stored(shop: ModuleType):
+    """A refused miss is never stored, so it never becomes a served hit: every call is refused."""
+    from bast._context import Actor
+    from bast.actions import registry as actions
+    from bast.pipeline import run_action
+    from bast.serialization import ResultMismatch
+
+    org, _ = await make_member("ada@x.io")
+    owner = Actor(type="user", id="1", roles=frozenset({"owner"}))
+    for _ in range(2):
+        with pytest.raises(ResultMismatch):
+            await run_action(actions["dict_for_totals"], {}, actor=owner, organization_id=org, via="internal")
+    assert shop.CALLS["dict_for_totals"] == 2
+    assert not any(b"undeclared-never-stored" in value for value in _stored_values())
+
+
+async def test_a_typed_result_is_stored_in_its_declared_shape(shop: ModuleType):
+    results = await _run_twice(shop, "wider_result")
+    assert shop.CALLS["wider"] == 1
+    assert isinstance(results[1], shop.Totals) and results[1].count == 2
+    values = _stored_values()
+    assert values and not any(b"extra-never-stored" in value or b"internal_note" in value for value in values)
+
+
 async def test_a_result_that_cannot_be_read_back_is_computed_not_failed(shop: ModuleType):
     results = await _run_twice(shop, "shaped_result")
     assert all(isinstance(result, shop.Shaped) and result.x == 1 for result in results)
+
+
+async def test_a_typed_result_whose_json_cannot_be_read_back_runs_uncached(
+    shop: ModuleType, caplog: pytest.LogCaptureFixture
+):
+    """A TypedDict with a required key excluded from its dump (Cody L1): its stored JSON could never validate back,
+    so it would never hit and log on every call. Decided once per spec, it runs uncached, and nothing is stored."""
+    with caplog.at_level(logging.WARNING, logger="bast.cache"):
+        results = await _run_twice(shop, "hidden_key_result")
+    assert results == [{"count": 3, "token": "tok-excluded"}] * 2
+    assert shop.CALLS["hidden_key"] == 2
+    assert not any("could not be read back" in record.getMessage() for record in caplog.records), caplog.text
+    assert not any(b"tok-excluded" in value or b'"count":3' in value for value in _stored_values())
+
+
+def test_reads_back_is_false_only_for_a_required_field_left_out() -> None:
+    import dataclasses
+    from typing import Annotated, NotRequired, TypedDict
+
+    from pydantic import BaseModel, Field
+
+    from bast import Action, Context
+    from bast.actions import spec_for
+    from bast.cache.actions import reads_back
+
+    class Required(TypedDict):
+        token: Annotated[str, Field(exclude=True)]
+
+    class Optional(TypedDict):
+        token: NotRequired[Annotated[str, Field(exclude=True)]]
+
+    @dataclasses.dataclass
+    class NoDefault:
+        token: Annotated[str, Field(exclude=True)]
+
+    @dataclasses.dataclass
+    class WithDefault:
+        token: str = Field(default="x", exclude=True)
+
+    class ModelRequired(BaseModel):
+        token: str = Field(exclude=True)
+
+    class ModelDefault(BaseModel):
+        token: str = Field(default="x", exclude=True)
+
+    class Holder(BaseModel):
+        inner: list[Required | None]
+
+    def spec(returns: Any) -> Any:
+        async def handle(self: Action, ctx: Context) -> Any:
+            return None
+
+        handle.__annotations__ = {"ctx": Context, "return": returns}
+        return spec_for(type(f"Read{returns.__name__}", (Action,), {"__doc__": "x.", "policy": "public", "mutates": False, "handle": handle}))
+
+    for returns, expected in (
+        (Required, False), (Optional, True), (NoDefault, False), (WithDefault, True), (ModelRequired, False),
+        (ModelDefault, True), (Holder, False),
+    ):
+        assert reads_back(spec(returns)) is expected, returns
+
+
+async def test_a_naive_datetime_is_the_same_on_a_hit_as_on_a_miss(shop: ModuleType, caplog: pytest.LogCaptureFixture):
+    """The value form is stored as Pydantic's JSON of the declared type, which reads back as it was: a naive
+    datetime stays naive (the doors' `Z` is for clients), and a `NaiveDatetime` field is a hit (Cody M1, round 3)."""
+    with caplog.at_level(logging.WARNING, logger="bast.cache"):
+        miss, hit = await _run_twice(shop, "stamped_result")
+    assert shop.CALLS["stamped"] == 1  # the second call is a hit
+    assert hit == miss and hit.at.tzinfo is None and hit.local.tzinfo is None
+    assert hit.at < shop.STAMP.replace(year=2027)  # compares with a naive datetime, as the miss does
+    assert not any("could not be read back" in record.getMessage() for record in caplog.records), caplog.text
 
 
 async def test_a_result_holding_a_secret_is_returned_uncached(shop: ModuleType):
     results = await _run_twice(shop, "issue_credentials")
     assert [result.token.get_secret_value() for result in results] == ["tok-secret-never-cached"] * 2
     assert shop.CALLS["credentials"] == 2
-    runtime = get_hooks().cache
-    assert runtime is not None
-    stored = runtime.stores["memory"]._entries  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
-    assert not any(b"tok-secret" in value for value, _ in stored.values())  # pyright: ignore[reportUnknownVariableType]
+    stored = _entries()
+    assert not any(b"tok-secret" in value for value, _ in stored.values())
 
 
 # --- other doors -------------------------------------------------------------------------------------------

@@ -34,7 +34,7 @@ from graphql import (
 from strawberry.types.base import StrawberryObjectDefinition
 
 from bast.actions import ActionSpec
-from bast.graphql import INPUT_KEY, root_field
+from bast.graphql import INPUT_KEY, OUTPUT_KEY, root_field
 from bast.serialization import to_jsonable
 
 _UPPER = re.compile(r"(?<=[a-z0-9])([A-Z])")
@@ -77,7 +77,9 @@ class _View:
         return schema
 
     def _definition(self, name: str) -> StrawberryObjectDefinition | None:
-        definition = self.schema.get_type_by_name(name)
+        # not `Schema.get_type_by_name`: it is an `lru_cache` on the method, which keeps the schema alive for good
+        entry = self.schema.schema_converter.type_map.get(name)
+        definition = None if entry is None else entry.definition
         return definition if isinstance(definition, StrawberryObjectDefinition) else None
 
     def input_keys(self, name: str) -> dict[str, str]:
@@ -100,9 +102,20 @@ class _View:
             definition = self._definition(name)
             converter = self.schema.config.name_converter
             fields = definition.fields if definition is not None else []
-            names = {converter.get_graphql_name(item): item.python_name for item in fields}
+            generated = self.is_output(name)
+            names = {
+                converter.get_graphql_name(item): (
+                    str(item.metadata.get(OUTPUT_KEY, item.python_name)) if generated else item.python_name
+                )
+                for item in fields
+            }
             self._python_names[name] = names
         return names
+
+    def is_output(self, name: str) -> bool:
+        """Whether `name` is a type generated for an action's object result class (not a record's type)."""
+        definition = self._definition(name)
+        return definition is not None and bool(getattr(definition.origin, "__bast_output__", False))
 
 
 _VIEWS: WeakKeyDictionary[strawberry.Schema, _View] = WeakKeyDictionary()
@@ -164,7 +177,7 @@ def document_for(
         declarations.append(f"${name}: {arg_type}")
         arguments.append(f"{name}: ${name}")
         variables[name] = _variable(view, arg_type, jsonable_input(inputs[key]))
-    selection = select if select is not None else _default_selection(_type(gql_field))
+    selection = select if select is not None else _default_selection(view, _type(gql_field))
     call = f"{where.name}({', '.join(arguments)})" if arguments else where.name
     if selection:
         call = f"{call} {{ {selection} }}"
@@ -184,14 +197,14 @@ def subscription_document(
     if root is None or field not in root.fields:
         raise LookupError(f"The GraphQL schema has no Subscription field {field!r}")
     gql_field = root.fields[field]
+    view = _view(schema)
     given = dict(arguments or {})
     unknown = [name for name in given if name not in gql_field.args]
     if unknown:
         raise ValueError(f"Subscription.{field} has no argument(s) {', '.join(map(repr, unknown))}")
-    view = _view(schema)
     declarations = [f"${name}: {_type(gql_field.args[name])}" for name in given]
     variables = {name: _variable(view, _type(gql_field.args[name]), jsonable_input(value)) for name, value in given.items()}
-    selection = select if select is not None else _default_selection(_type(gql_field))
+    selection = select if select is not None else _default_selection(view, _type(gql_field))
     call = f"{field}({', '.join(f'{name}: ${name}' for name in given)})" if given else field
     if selection:
         call = f"{call} {{ {selection} }}"
@@ -231,14 +244,34 @@ def _is_page(tp: GraphQLObjectType) -> bool:
     )
 
 
-def _default_selection(tp: Any) -> str:
+def _leaves(named: GraphQLObjectType) -> list[str]:
+    return [name for name, item in named.fields.items() if _is_leaf(_type(item)) and not item.args]
+
+
+def _default_selection(view: _View, tp: Any, path: frozenset[str] = frozenset()) -> str:
+    """The default selection of `tp`: a page's `items` and `nextCursor`; a generated output type's leaves and,
+    recursively, its object fields (a type already on the path is `__typename` only); any other object
+    type (a record's) its leaves, never its relation fields. A union or interface field of an output type is
+    skipped: it has no selection that fits every member, so pass `select=` to read one."""
     named = _named(tp)
     if not isinstance(named, GraphQLObjectType):
         return ""
     if _is_page(named):
-        return f"items {{ {_default_selection(_type(named.fields['items']))} }} nextCursor"
-    leaves = [name for name, item in named.fields.items() if _is_leaf(_type(item)) and not item.args]
-    return " ".join(leaves) or "__typename"
+        return f"items {{ {_default_selection(view, _type(named.fields['items']), path)} }} nextCursor"
+    if not view.is_output(named.name):
+        return " ".join(_leaves(named)) or "__typename"
+    if named.name in path:
+        return "__typename"
+    inside = path | {named.name}
+    parts: list[str] = []
+    for name, item in named.fields.items():
+        if item.args:
+            continue
+        if _is_leaf(_type(item)):
+            parts.append(name)
+        elif isinstance(_named(_type(item)), GraphQLObjectType):
+            parts.append(f"{name} {{ {_default_selection(view, _type(item), inside)} }}")
+    return " ".join(parts) or "__typename"
 
 
 def returns_nothing(spec: ActionSpec) -> bool:

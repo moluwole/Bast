@@ -15,8 +15,8 @@ from bast import Bast, Settings, policies
 from tests.support.validations import Validations
 
 BARE: Final = "tests.apps.bare"
-A: Final = 'query A { quote(symbol: "a", quantity: 1) }'
-B: Final = 'query B { quote(symbol: "b", quantity: 2) }'
+A: Final = 'query A { quote(symbol: "a", quantity: 1) { symbol total } }'
+B: Final = 'query B { quote(symbol: "b", quantity: 2) { symbol total } }'
 MESSAGE: Final = "This document has more than one operation: `operationName` must name the one to run"
 REFUSED: Final = {"error": {"code": "bad_request", "message": MESSAGE, "details": None}}
 
@@ -116,7 +116,7 @@ async def test_an_unknown_operation_name_is_still_refused(http: httpx.AsyncClien
     [
         A,  # one named operation: it is the one to run
         A.replace("query A", ""),  # one anonymous operation
-        'query A { ...F } fragment F on Query { quote(symbol: "a", quantity: 1) }',  # a fragment is no operation
+        'query A { ...F } fragment F on Query { quote(symbol: "a", quantity: 1) { symbol total } }',  # a fragment is no operation
     ],
 )
 async def test_one_operation_runs_without_operation_name(

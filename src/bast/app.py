@@ -89,6 +89,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from bast import actions, policies
 from bast.actions import ActionSpec, ensure_input_complete, runs_with
+from bast.serialization import renderer_of
 from bast.body_limit import RequestBodyLimit, body_limits
 from bast.config import find_doors, find_features, find_middleware, find_public_ids
 from bast.cors import CorsLayer, cors_config
@@ -256,6 +257,7 @@ class Bast:
         runnable = [spec for spec in actions.registry.values() if runs_with(spec, self.features)]
         for spec in runnable:  # a forward reference that never resolves: refused now, not a 500 on every call
             ensure_input_complete(spec)
+            renderer_of(spec)  # a return type Pydantic cannot serialize: refused now, naming the action
         policies.ensure_registered(spec.policy for spec in runnable)
         self.specs = served(runnable, self.features)
         # Route and name clashes are configuration errors too, raised before any side effect.

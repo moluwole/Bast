@@ -174,8 +174,9 @@ anonymous caller and an API key get `403`. Mail and the list are separate: a not
 | Mark all read | `POST /api/notifications/read-all` | `markAllNotificationsRead` | none |
 
 All four are `POST` over REST, like every action ([Actions](../actions.md)); the inputs are the JSON body.
-In GraphQL the arguments are camelCase (`unreadOnly`, `notificationId`), and each result is the JSON scalar
-with the same snake_case keys as REST (`next_before`, `created_at`), as [`jobStatus`](jobs.md) is.
+In GraphQL the arguments are camelCase (`unreadOnly`, `notificationId`), and each result is an object type
+(`NotificationPage`, `NotificationOut`, `UnreadCount`, `MarkedRead`) that you select fields from, with
+camelCase names (`nextBefore`, `createdAt`). REST keeps the snake_case keys (`next_before`, `created_at`).
 
 === "REST"
 
@@ -188,8 +189,15 @@ with the same snake_case keys as REST (`next_before`, `created_at`), as [`jobSta
 === "GraphQL"
 
     ```graphql
-    query { notifications(unreadOnly: true, limit: 20) }
+    query {
+      notifications(unreadOnly: true, limit: 20) {
+        items { id organizationId kind title body data read readAt createdAt }
+        nextBefore
+      }
+    }
     ```
+
+    The answer has the same values as the REST body below, under camelCase names.
 
 ```json
 {
@@ -225,7 +233,7 @@ outside 1 to 2^63 - 1, is a `422` (`validation_error` in GraphQL).
 === "GraphQL"
 
     ```graphql
-    query { notificationsUnreadCount }
+    query { notificationsUnreadCount { count latestId } }
     ```
 
 ```json
@@ -252,11 +260,11 @@ can see, read or not (`null` when there is none): it changes when one arrives ev
 === "GraphQL"
 
     ```graphql
-    mutation { markNotificationRead(notificationId: 41) }
+    mutation { markNotificationRead(notificationId: 41) { id read readAt } }
     ```
 
     ```graphql
-    mutation { markAllNotificationsRead }
+    mutation { markAllNotificationsRead { updated } }
     ```
 
 Marking one read returns that notification, with `read` true. One already read keeps the time it was first

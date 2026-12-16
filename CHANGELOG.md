@@ -23,7 +23,12 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   declared type is refused as `internal_error` on every door. A class with a custom serializer, a union of
   classes and a dataclass or `TypedDict` that renames fields by an alias stay `JSON`. The built-in
   `notifications`, `notificationsUnreadCount`, `markNotificationRead`, `markAllNotificationsRead` and
-  `jobStatus` are object types now, so a query needs a sub-selection (see the upgrade guide). See
+  `jobStatus` are object types now, so a query needs a sub-selection (see the upgrade guide). A naive
+  `datetime` inside a typed result is now sent as UTC with `Z` on every door, as in a plain `dict` result
+  (a Pydantic model or dataclass result sent it without an offset before). A result class with a serializer
+  that runs only in JSON mode (`when_used="json"` or `"json-unless-none"`) or a `ser_json_*` setting is
+  refused when the app starts, with a `ConfigurationError` naming the action and the class. Both are
+  breaking: see the [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md#typed-results-are-graphql-object-types-and-every-door-sends-the-declared-shape). See
   [typed results](https://bast.readthedocs.io/en/latest/how-to/rest-and-graphql/#typed-results-payloads-value-objects-and-read-models).
 - **Indexes, checks and triggers in `Meta`** (17tnw2bu3a6). `Meta.indexes = [Index(...)]` declares composite,
   unique, partial (`where=`, any predicate) and `lower()` (`Lower("name")`) indexes, with `organization_id`

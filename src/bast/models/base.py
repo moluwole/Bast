@@ -59,6 +59,10 @@ from bast.models.fields import (
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    from pydantic import GetCoreSchemaHandler, GetJsonSchemaHandler
+    from pydantic.json_schema import JsonSchemaValue
+    from pydantic_core import CoreSchema
+
     from bast.cache.declare import Cached
     from bast.search.declaration import SearchSpec
     from bast.search.results import SearchPage
@@ -374,6 +378,31 @@ class Model:
             list_of_outputs: Any = list.__class_getitem__(cls.output_model())  # list[<output model>]
             adapters["output_list"] = TypeAdapter(list_of_outputs)
         return adapters["output_list"]
+
+    # --- as a Pydantic field type (a record inside a result class) -------------------------------
+
+    @classmethod
+    def __get_pydantic_core_schema__(cls, source: Any, handler: "GetCoreSchemaHandler") -> "CoreSchema":
+        """A record as a field of a Pydantic model, dataclass or TypedDict: validated as an instance of
+        `cls`; dumped in JSON mode through `output_model()` (`to_jsonable`, so a hidden field never leaves and
+        a public id is `id`), and in Python mode as the record itself."""
+        from pydantic_core import core_schema
+
+        return core_schema.is_instance_schema(
+            cls, serialization=core_schema.plain_serializer_function_ser_schema(_record_json, when_used="json")
+        )
+
+    @classmethod
+    def __get_pydantic_json_schema__(cls, schema: "CoreSchema", handler: "GetJsonSchemaHandler") -> "JsonSchemaValue":
+        """The JSON Schema of `output_model()`: what a record dumps as."""
+        return handler(cls.output_model().__pydantic_core_schema__)
+
+
+def _record_json(record: Model) -> Any:
+    """A record held by a result class, in JSON mode: its output model's dump (`to_jsonable`)."""
+    from bast.serialization import to_jsonable
+
+    return to_jsonable(record)
 
 
 class HasMany[T: Model]:

@@ -1,0 +1,281 @@
+"""Typed action results: payload classes (Pydantic models, dataclasses, TypedDicts) that may hold records.
+
+A Bast `Model` is a Pydantic field type: it validates as an instance check, dumps in JSON mode through
+its output model (so a hidden field never leaves and a public id is `id`), and its JSON Schema is the
+output model's. An action input cannot hold a record inside an object class: it takes its id instead.
+"""
+
+from collections.abc import Iterator
+from dataclasses import dataclass
+from typing import Annotated, Any, NotRequired, TypedDict
+
+import pytest
+from pydantic import BaseModel, Field, RootModel, TypeAdapter, ValidationError
+
+import bast
+from bast import Action, Context
+from bast.errors import ConfigurationError
+from bast.models import Model, field, registry
+from bast.output_types import graphql_name, is_object_output
+from bast.serialization import dumps, to_jsonable, to_python
+from tests.conftest import ALL_FEATURES
+
+
+@pytest.fixture
+def store() -> Iterator[type[Model]]:
+    """A model with a hidden field."""
+
+    class TypedWarehouse(Model):
+        name: str
+        secret_code: str = field(hidden=True)
+
+        class Meta:
+            global_model = True
+
+    try:
+        registry.configure(features=frozenset(ALL_FEATURES))
+        yield TypedWarehouse
+    finally:
+        registry.unregister("TypedWarehouse")
+
+
+def a_record(model: type[Model]) -> Any:
+    from datetime import UTC, datetime
+
+    now = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
+    return model(id=7, name="North", secret_code="s3cr3t", created_at=now, updated_at=now)
+
+
+# --- Model as a Pydantic field type ----------------------------------------------------------------
+
+
+def test_payload_holding_a_record_declares(store: Any) -> None:
+    class Payload(BaseModel):
+        warehouse: store | None  # pyright: ignore[reportInvalidTypeForm]
+        errors: list[str] = []
+
+    record = a_record(store)
+    payload = Payload(warehouse=record)
+    assert payload.warehouse is record  # pyright: ignore[reportUnknownMemberType]  (python mode keeps the record itself)
+    dumped = payload.model_dump(mode="json")
+    assert dumped["warehouse"] == to_jsonable(record)
+    assert "secret_code" not in dumped["warehouse"]
+    assert dumped["warehouse"]["name"] == "North"
+    assert payload.model_dump()["warehouse"] is record
+    assert Payload(warehouse=None).model_dump(mode="json") == {"warehouse": None, "errors": []}
+
+
+def test_a_record_field_refuses_anything_but_a_record(store: Any) -> None:
+    class Payload(BaseModel):
+        warehouse: store  # pyright: ignore[reportInvalidTypeForm]
+
+    with pytest.raises(ValidationError):
+        Payload(warehouse={"id": 7, "name": "North"})
+
+
+def test_a_list_of_records_dumps_each_through_its_output_model(store: Any) -> None:
+    class Payload(BaseModel):
+        warehouses: list[store]  # pyright: ignore[reportInvalidTypeForm]
+
+    record = a_record(store)
+    dumped = Payload(warehouses=[record, record]).model_dump(mode="json")
+    assert dumped["warehouses"] == [to_jsonable(record), to_jsonable(record)]
+    assert b"s3cr3t" not in Payload(warehouses=[record]).model_dump_json().encode()
+
+
+def test_dumps_of_a_payload_holding_a_record_leaves_no_hidden_field(store: Any) -> None:
+    class Payload(BaseModel):
+        warehouse: store | None  # pyright: ignore[reportInvalidTypeForm]
+
+    body = dumps(Payload(warehouse=a_record(store)))
+    assert b"s3cr3t" not in body
+    assert b"secret_code" not in body
+    shown = to_python(Payload(warehouse=a_record(store)))["warehouse"]
+    assert shown["name"] == "North"
+    assert "secret_code" not in shown
+
+
+def test_dataclass_result_is_jsonable(store: Any) -> None:
+    @dataclass
+    class Result:
+        count: int
+        label: str | None = None
+
+    assert to_jsonable(Result(count=2)) == {"count": 2, "label": None}
+    assert to_python(Result(count=2, label="x")) == {"count": 2, "label": "x"}
+    assert dumps(Result(count=3)) == b'{"count":3,"label":null}'
+
+
+def test_dataclass_holding_a_record_is_jsonable_without_the_hidden_field(store: Any) -> None:
+    @dataclass
+    class Result:
+        warehouse: store  # pyright: ignore[reportInvalidTypeForm]
+
+    dumped = to_jsonable(Result(warehouse=a_record(store)))
+    assert dumped == {"warehouse": to_jsonable(a_record(store))}
+    assert "secret_code" not in dumped["warehouse"]
+    shown = to_python(Result(warehouse=a_record(store)))
+    assert shown["warehouse"]["name"] == "North"
+    assert "secret_code" not in shown["warehouse"]
+
+
+def test_json_schema_of_a_record_is_its_output_model(store: Any) -> None:
+    class Payload(BaseModel):
+        warehouse: store | None  # pyright: ignore[reportInvalidTypeForm]
+
+    schema = TypeAdapter(Payload).json_schema(mode="serialization")
+    shapes = list(object_shapes(schema))
+    assert set(store.output_model().model_fields) in shapes
+    assert all("secret_code" not in shape for shape in shapes)
+    assert "secret_code" not in str(schema)
+
+
+def object_shapes(schema: Any) -> Iterator[set[str]]:
+    """The property names of every object schema inside `schema`, at any depth (inlined or in `$defs`)."""
+    if isinstance(schema, dict):
+        if "properties" in schema:
+            yield set(schema["properties"])  # pyright: ignore[reportUnknownArgumentType]
+        for value in schema.values():  # pyright: ignore[reportUnknownVariableType]
+            yield from object_shapes(value)
+    elif isinstance(schema, list):
+        for item in schema:  # pyright: ignore[reportUnknownVariableType]
+            yield from object_shapes(item)
+
+
+# --- the input refusal ------------------------------------------------------------------------------
+
+
+def test_input_holding_a_record_is_refused(store: Any) -> None:
+    class Move(BaseModel):
+        target: store  # pyright: ignore[reportInvalidTypeForm]
+
+    with pytest.raises(ConfigurationError, match="take its id"):
+
+        class MoveStock(Action):  # pyright: ignore[reportUnusedClass]
+            """Move stock."""
+
+            policy = "public"
+
+            async def handle(self, ctx: Context, move: Move) -> None:
+                return None
+
+
+def test_input_holding_a_record_deep_inside_is_refused(store: Any) -> None:
+    class Leg(TypedDict):
+        stop: NotRequired[store | None]  # pyright: ignore[reportInvalidTypeForm]
+
+    @dataclass
+    class Route:
+        legs: list[Leg]
+
+    class Plan(BaseModel):
+        routes: dict[str, tuple[Annotated[Route, Field(description="a route")], ...]] | None = None
+        again: "Plan | None" = None
+
+    with pytest.raises(ConfigurationError, match="Leg holds a TypedWarehouse record.*take its id"):
+
+        class PlanRoutes(Action):  # pyright: ignore[reportUnusedClass]
+            """Plan routes."""
+
+            policy = "public"
+
+            async def handle(self, ctx: Context, plan: Plan) -> None:
+                return None
+
+
+def test_a_list_of_records_as_a_parameter_is_refused(store: Any) -> None:
+    with pytest.raises(ConfigurationError, match="take its id"):
+
+        class TouchAll(Action):  # pyright: ignore[reportUnusedClass]
+            """Touch warehouses."""
+
+            policy = "public"
+
+            async def handle(
+                self,
+                ctx: Context,
+                stores: list[store],  # pyright: ignore[reportInvalidTypeForm, reportUnknownParameterType]
+            ) -> None:
+                return None
+
+
+def test_a_record_parameter_is_still_an_id(store: Any) -> None:
+    from bast.actions import spec_for
+
+    class Rename(Action):
+        """Rename a warehouse."""
+
+        policy = "public"
+
+        async def handle(
+            self,
+            ctx: Context,
+            warehouse: store,  # pyright: ignore[reportInvalidTypeForm, reportUnknownParameterType]
+            name: str,
+        ) -> None:
+            return None
+
+    spec = spec_for(Rename)
+    assert set(spec.input_model.model_fields) == {"warehouse_id", "name"}
+    assert spec.record_params == {"warehouse": store}
+
+
+def test_an_input_class_without_a_record_is_accepted() -> None:
+    from bast.actions import spec_for
+
+    class Note(BaseModel):
+        text: str
+        again: "Note | None" = None
+
+    class AddNote(Action):
+        """Add a note."""
+
+        policy = "public"
+
+        async def handle(self, ctx: Context, note: Note) -> None:
+            return None
+
+    assert "note" in spec_for(AddNote).input_model.model_fields
+
+
+# --- output_types -----------------------------------------------------------------------------------
+
+
+def test_graphql_name_sets_the_type_name() -> None:
+    @graphql_name("Renamed")
+    class Thing(BaseModel):
+        x: int
+
+    assert Thing.__bast_graphql_name__ == "Renamed"  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+    assert bast.graphql_name is graphql_name
+    assert "graphql_name" in bast.__all__
+
+
+def test_graphql_name_takes_a_string() -> None:
+    with pytest.raises(ConfigurationError):
+        graphql_name(3)  # pyright: ignore[reportArgumentType]
+
+
+def test_is_object_output(store: Any) -> None:
+    class Plain(BaseModel):
+        x: int
+
+    @dataclass
+    class Data:
+        x: int
+
+    class Keys(TypedDict):
+        x: int
+
+    class Wrapped(RootModel[list[int]]):
+        pass
+
+    assert is_object_output(Plain)
+    assert is_object_output(Data)
+    assert is_object_output(Keys)
+    assert not is_object_output(store)
+    assert not is_object_output(Wrapped)
+    assert not is_object_output(Data(x=1))
+    assert not is_object_output(int)
+    assert not is_object_output(dict)
+    assert not is_object_output(list[Plain])

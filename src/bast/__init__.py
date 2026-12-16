@@ -30,6 +30,7 @@ if TYPE_CHECKING:
     from bast.middleware import ActionCall, Middleware
     from bast.models import HasMany, Model, field
     from bast.models.query import Page, Query
+    from bast.output_types import graphql_name
     from bast.notifications import InAppContent, MailContent, Notification, notify
     from bast.pipeline import run_action
     from bast.policies import policy, scope
@@ -77,6 +78,7 @@ _EXPORTS: Final[dict[str, str]] = {
     "daily": "bast.jobs",
     "every_minutes": "bast.jobs",
     "field": "bast.models",
+    "graphql_name": "bast.output_types",
     "hourly": "bast.jobs",
     "monthly": "bast.jobs",
     "notify": "bast.notifications",
@@ -154,6 +156,7 @@ __all__ = [
     "daily",
     "every_minutes",
     "field",
+    "graphql_name",
     "hourly",
     "monthly",
     "notify",

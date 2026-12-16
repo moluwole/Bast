@@ -251,6 +251,7 @@ def _build_spec(cls: type[Action]) -> ActionSpec:
             ref = record_ref(model)  # the primary key, or the model's public id (`bast.models.ids`)
             fields[field_name] = (ref | None, None) if optional else (ref, ...)
         else:
+            _refuse_held_record(annotation, where)
             field_name = param.name
             fields[field_name] = (annotation, ... if param.default is param.empty else param.default)
     names = [f"{p}_id" if p in record_params else p for p in (param.name for param in params[2:])]
@@ -709,8 +710,64 @@ def _record_type(annotation: Any, where: str) -> tuple[type[Model] | None, bool]
         if len(rest) == 1 and len(rest) < len(args) and _is_model(rest[0]):
             return rest[0], True
     if _mentions_model(annotation):
-        raise ConfigurationError(f"{where}: only `Model` or `Model | None` record parameters are supported")
+        raise ConfigurationError(
+            f"{where}: a record parameter is `Model` or `Model | None`; for a record in any other shape, take its id instead"
+        )
     return None, False
+
+
+def _refuse_held_record(annotation: Any, where: str) -> None:
+    """ConfigurationError when an input field's type holds a Bast model inside an object class (a Pydantic
+    model, dataclass or TypedDict, at any depth): a client cannot send a record, only its id. A record held
+    that way would declare (a `Model` is a Pydantic type, for results) but could never be filled."""
+    found = _held_record(annotation, None, set())
+    if found is not None:
+        model, holder = found
+        held = f"{holder.__qualname__} holds a {model.__name__}" if holder is not None else f"a {model.__name__} inside"
+        raise ConfigurationError(
+            f"{where}: {held} record, which no client can send: take its id instead "
+            f"(a `{snake_case(model.__name__)}_id` field), and load the record in `handle`"
+        )
+
+
+def _held_record(annotation: Any, holder: type | None, seen: set[type]) -> tuple[type[Model], type | None] | None:
+    """The first Bast model inside `annotation`, with the nearest object class holding it (None at the
+    top), through unions, containers, `Annotated` and the fields of object classes (each class walked
+    once, so a recursive class ends); None if there is none."""
+    from bast.output_types import is_object_output
+
+    if _is_model(annotation):
+        return annotation, holder
+    origin = get_origin(annotation)
+    if origin is Literal:
+        return None
+    args = get_args(annotation)
+    if origin is Annotated:
+        args = args[:1]
+    for arg in args:
+        found = _held_record(arg, holder, seen)
+        if found is not None:
+            return found
+    if not is_object_output(annotation) or annotation in seen:
+        return None
+    cls = cast(type, annotation)
+    seen.add(cls)
+    for child in _field_types(cls):
+        found = _held_record(child, cls, seen)
+        if found is not None:
+            return found
+    return None
+
+
+def _field_types(cls: type) -> list[Any]:
+    """The field annotations of an object class; none for one whose annotations cannot be resolved
+    (`ensure_input_complete` reports that)."""
+    if issubclass(cls, BaseModel):
+        return [info.annotation for info in cls.model_fields.values()]
+    try:
+        return list(typing.get_type_hints(cast(object, cls), include_extras=True).values())
+    except Exception:  # noqa: BLE001  (a missing name: left to the input model's own check)
+        return []
 
 
 def _words(name: str) -> list[str]:

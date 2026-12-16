@@ -6,22 +6,26 @@
 - a `Page` as `{"items": [...], "next_cursor": ...}`;
 - `Decimal` as a string (no float rounding); `datetime` as ISO-8601 with its offset, UTC as `Z`
   (a naive datetime is taken to be UTC); `date` as ISO-8601;
-- a pydantic `BaseModel` via `model_dump(mode="json")`;
+- a pydantic `BaseModel` via `model_dump(mode="json")`, and a dataclass instance through
+  `TypeAdapter(type(value))`; a record held in either dumps through its output model;
 - dicts (string keys), lists and tuples recursively.
 
 Anything else is a `TypeError`: a result the framework does not know how to show is a bug, never
 something to guess at (`repr` could leak internals).
 
 `to_python` is the same conversion for a page template (`bast.views`): the same fields leave (a model's output
-model, so never a hidden field), but `Decimal`, `datetime` and `date` stay as they are, for a template to format.
+model, so never a hidden field, also for a record held in a `BaseModel` or a dataclass), but `Decimal`,
+`datetime` and `date` stay as they are, for a template to format.
 """
 
+from dataclasses import is_dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any, cast
+from weakref import WeakKeyDictionary
 
 import orjson
-from pydantic import BaseModel
+from pydantic import BaseModel, TypeAdapter
 
 from bast._lazy import is_model_instance, page_class
 
@@ -49,6 +53,8 @@ def to_jsonable(value: object) -> Any:
         return value.isoformat()
     if isinstance(value, BaseModel):
         return value.model_dump(mode="json")
+    if _is_dataclass_instance(value):
+        return _dataclass_adapter(type(value)).dump_python(value, mode="json")
     if isinstance(value, dict):
         out: dict[str, Any] = {}
         for key, item in cast(dict[object, object], value).items():
@@ -81,7 +87,9 @@ def to_python(value: object) -> Any:
             items = adapter.dump_python(adapter.validate_python(page.items, from_attributes=True), mode="python")
         return {"items": items, "next_cursor": page.next_cursor}
     if isinstance(value, BaseModel):
-        return value.model_dump(mode="python")
+        return _held_records(value.model_dump(mode="python"))
+    if _is_dataclass_instance(value):
+        return _held_records(_dataclass_adapter(type(value)).dump_python(value, mode="python"))
     if isinstance(value, dict):
         out: dict[str, Any] = {}
         for key, item in cast(dict[object, object], value).items():
@@ -92,6 +100,35 @@ def to_python(value: object) -> Any:
     if isinstance(value, list | tuple):
         return [to_python(item) for item in cast(list[object] | tuple[object, ...], value)]
     raise TypeError(f"Cannot serialize a value of type {type(value).__name__}")
+
+
+# One adapter per dataclass, built on first use; a class that goes away takes its adapter with it.
+_DATACLASS_ADAPTERS: "WeakKeyDictionary[type, TypeAdapter[Any]]" = WeakKeyDictionary()
+
+
+def _is_dataclass_instance(value: object) -> bool:
+    return is_dataclass(value) and not isinstance(value, type)
+
+
+def _dataclass_adapter(cls: type) -> "TypeAdapter[Any]":
+    adapter = _DATACLASS_ADAPTERS.get(cls)
+    if adapter is None:
+        adapter = _DATACLASS_ADAPTERS[cls] = TypeAdapter(cls)
+    return adapter
+
+
+def _held_records(value: Any) -> Any:
+    """A python-mode dump with each record it holds (python mode keeps a record itself) replaced by
+    `to_python(record)`, its output model's fields; every other value as it is."""
+    if is_model_instance(value):
+        return to_python(value)
+    if isinstance(value, dict):
+        return {key: _held_records(item) for key, item in cast(dict[Any, Any], value).items()}
+    if isinstance(value, list):
+        return [_held_records(item) for item in cast(list[Any], value)]
+    if isinstance(value, tuple):
+        return tuple(_held_records(item) for item in cast(tuple[Any, ...], value))
+    return value
 
 
 def _one_model(items: "list[Model]") -> "type[Model] | None":

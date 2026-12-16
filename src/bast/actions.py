@@ -60,6 +60,8 @@ type CrudOp = Literal["list", "get", "create", "update", "delete"]
 
 registry: dict[str, ActionSpec] = {}
 """Every declared action's spec, by action name."""
+displaced: dict[str, ActionSpec] = {}
+"""Bast's built-in switchable actions whose name an app action took, by action name (see `candidates`)."""
 
 
 @dataclass(frozen=True)
@@ -103,6 +105,8 @@ class ActionSpec:
     organization_argument: str | None = None
     """The input field that names the organization the action runs in (see `Action.organization_argument`);
     None: the organization header does."""
+    switch: str | None = None
+    """The `auth_actions` name that turns this built-in off (Bast's own actions only); None: not switchable."""
 
 
 class Action:
@@ -172,14 +176,28 @@ class Action:
                 f"Action {cls.__name__}: its name is {len(spec.name)} characters; at most {AUDITED_NAME_LENGTH} "
                 "(the audit log's): set a shorter `name`"
             )
-        if spec.name in registry:
+        existing = registry.get(spec.name)
+        if existing is None:
+            if spec.name in displaced and spec.switch is not None:
+                raise ConfigurationError(f"Action {spec.name!r} is already registered")
+            registry[spec.name] = spec
+        elif existing.switch is not None and spec.switch is None:
+            displaced[spec.name] = existing  # an app action takes a built-in's name
+            registry[spec.name] = spec
+        elif existing.switch is None and spec.switch is not None and spec.name not in displaced:
+            displaced[spec.name] = spec  # the built-in arrives after the app's action
+        else:
             raise ConfigurationError(f"Action {spec.name!r} is already registered")
-        registry[spec.name] = spec
+
+
+def candidates() -> tuple[ActionSpec, ...]:
+    """Every spec an app may choose from: the registered ones, then the displaced built-ins."""
+    return (*registry.values(), *displaced.values())
 
 
 def spec_for(action_cls: type[Action]) -> ActionSpec:
     """The registered ActionSpec of `action_cls`."""
-    for spec in registry.values():
+    for spec in (*registry.values(), *displaced.values()):
         if spec.action_cls is action_cls:
             return spec
     raise ConfigurationError(f"{action_cls.__name__} is not a registered action")
@@ -189,11 +207,14 @@ def spec_for(action_cls: type[Action]) -> ActionSpec:
 def _registry_snapshot() -> Generator[None]:
     """Restore the action registry on exit (test isolation)."""
     saved = dict(registry)
+    saved_displaced = dict(displaced)
     try:
         yield
     finally:
         registry.clear()
         registry.update(saved)
+        displaced.clear()
+        displaced.update(saved_displaced)
 
 
 # --- building the spec ---------------------------------------------------------------------------
@@ -303,7 +324,18 @@ def _build_spec(cls: type[Action]) -> ActionSpec:
         invalidates=_invalidates(cls, label),
         cached=_cached(cls, label, policy, resource, record_params, bool(cls.mutates), upload_params),
         organization_argument=organization_argument,
+        switch=_switch(cls, label),
     )
+
+
+def _switch(cls: type[Action], label: str) -> str | None:
+    """The `__bast_switch__` Bast's own action declares; an app's is ignored."""
+    declared: object = cls.__dict__.get("__bast_switch__")
+    if declared is None or not (cls.__module__ == "bast" or cls.__module__.startswith("bast.")):
+        return None
+    if not isinstance(declared, str):
+        raise ConfigurationError(f"Action {label}: __bast_switch__ must be a string, got {declared!r}")
+    return declared
 
 
 def _organization_argument(

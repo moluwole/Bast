@@ -274,3 +274,43 @@ def test_behaviour_after_migrating(project: Path) -> None:
     assert asyncio.run(go()) == [("Lamp", None)]
     count = _on_database(os.environ["DATABASE_URL"], lambda conn: conn.execute(text("SELECT COUNT(*) FROM od_owners")).scalar())
     assert count == 0
+
+
+STAMPS = """
+from bast import Model, field
+from bast.auth import User
+
+
+class OdDoc(Model):
+    title: str = field(max_length=100)
+    created_by: User | None{on_delete}
+    updated_by: User | None{on_delete}
+"""
+
+
+def test_history_replays_after_the_models_drop_on_delete(project: Path) -> None:
+    """A revision written while two stamps to `users` declared set_null carries `ondelete='SET NULL'` on both
+    keys. The models later drop `on_delete`, and a fresh database replays that revision with today's models. On
+    SQL Server the DDL must still leave the clause out, whoever's key it is: two SET NULL keys from one table to
+    `users` are refused there (error 1785)."""
+    from bast.models import registry
+
+    url = os.environ["DATABASE_URL"]
+    (project / "odmodels.py").write_text(STAMPS.format(on_delete=' = field(on_delete="set_null")'))
+    with registry._registry_snapshot():  # pyright: ignore[reportPrivateUsage]  # the first models are forgotten after
+        ok("migration:create", "-m", "initial")
+    [first] = _revisions(project)
+    assert first.read_text().count("ondelete='SET NULL'") >= 2
+
+    sys.modules.pop("odmodels", None)
+    (project / "odmodels.py").write_text(STAMPS.format(on_delete=""))
+    ok("migration:run")
+
+    def stamps(conn: Connection) -> list[str | None]:
+        keys = [fk for fk in sa_inspect(conn).get_foreign_keys("od_docs") if fk["referred_table"] == "users"]
+        return [key.get("options", {}).get("ondelete") for key in keys]
+
+    found = _on_database(url, stamps)
+    assert len(found) == 2
+    if _database(url) == "mssql":
+        assert all(value is None or str(value).upper() == "NO ACTION" for value in found)

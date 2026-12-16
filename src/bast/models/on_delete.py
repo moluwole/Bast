@@ -1,8 +1,9 @@
 """ON DELETE on a belongs-to (`field(on_delete="set_null" | "cascade" | "restrict")`).
 
 The belongs-to's foreign key carries the clause (`registry.configure`, with `SQL_ON_DELETE`). Where the
-database cannot hold it, the DDL leaves it out: SQL Server refuses two SET NULL or CASCADE keys from one table
-to the same table, and any self-reference with one (error 1785), and has no RESTRICT; Oracle has no RESTRICT.
+database cannot hold it, the DDL leaves it out. SQL Server refuses two SET NULL or CASCADE keys from one table
+to the same table, and any self-reference with one (error 1785), and has no RESTRICT: there no foreign key gets
+an ON DELETE, the app's own included. Oracle has no RESTRICT: it is left out of every key.
 On those, and on SQLite (whose foreign keys Bast does not enforce), Bast runs the action itself when a model is
 deleted (`EMULATED_ON_DELETE`), from `ModelInfo.referrers`: every belongs-to with an action that targets it.
 
@@ -68,43 +69,13 @@ def _without_on_delete(element: ForeignKeyConstraint, compiler: Any, **kw: Any) 
     return compiler.visit_foreign_key_constraint(bare, **kw)
 
 
-BAST_ON_DELETE: Final = "bast_on_delete"
-"""`ForeignKeyConstraint.info` key: set on the belongs-to keys with an `on_delete` that `registry.configure` builds."""
-
-
-def is_bast_on_delete_key(element: ForeignKeyConstraint) -> bool:
-    """Whether `element` is the foreign key of a Bast belongs-to with an `on_delete`: marked so in its `info`
-    (the model's own constraint, in `create_all`), or joining the same table, column and target table as a
-    mapped belongs-to that declares one (a migration's `op.create_table` or `op.create_foreign_key`, whose
-    constraint is built from the revision and carries no `info`). Any other key is the app's own."""
-    if element.info.get(BAST_ON_DELETE):
-        return True
-    table = getattr(element, "table", None)
-    if table is None or len(element.column_keys) != 1:
-        return False
-    target = str(element.elements[0].target_fullname).split(".")[-2]
-    return (str(table.name), str(element.column_keys[0]), target) in _declared_on_delete_keys()
-
-
-def _declared_on_delete_keys() -> set[tuple[str, str, str]]:
-    from bast.models import registry  # lazy: the registry imports this module
-
-    keys: set[tuple[str, str, str]] = set()
-    for model in registry.models.values():
-        if not model.__bast__.mapped:
-            continue
-        for relation in model.__bast__.relations.values():
-            if relation.kind == "belongs_to" and relation.on_delete is not None and relation.target is not None:
-                assert relation.column is not None
-                keys.add((model.__table__.name, relation.column, relation.target.__table__.name))
-    return keys
-
-
 @compiles(ForeignKeyConstraint, "mssql")
 def _mssql_foreign_key(element: ForeignKeyConstraint, compiler: Any, **kw: Any) -> str:
-    """SQL Server: a Bast belongs-to's key gets no ON DELETE at all (NO ACTION); Bast runs the action in the
-    flush. The app's own keys keep theirs."""
-    if element.ondelete is None or not is_bast_on_delete_key(element):
+    """SQL Server: no foreign key gets an ON DELETE (NO ACTION), Bast's or the app's own; Bast runs a
+    belongs-to's action in the flush. Every key, because a migration's key carries nothing that says whose it
+    is, and history is replayed against the models of the moment: a kept SET NULL or CASCADE can be refused
+    (error 1785), and NO ACTION fails closed (the delete is refused, never widened)."""
+    if element.ondelete is None:
         return compiler.visit_foreign_key_constraint(element, **kw)
     return _without_on_delete(element, compiler, **kw)
 

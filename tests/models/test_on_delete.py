@@ -361,7 +361,10 @@ def _offline_mssql(build: "Callable[[Operations], None]") -> str:
     return buffer.getvalue()
 
 
-def test_sql_server_keeps_a_hand_made_keys_clause() -> None:
+def test_sql_server_strips_a_hand_made_keys_clause_too() -> None:
+    """On SQL Server no foreign key keeps an ON DELETE, the app's own included: a revision is replayed against
+    the models of the moment, so whose key it is cannot be told reliably, and a kept clause can be refused
+    (error 1785). Leaving it out fails closed: NO ACTION refuses the delete, it never widens it."""
     _stamped()
     hand = sa.MetaData()
     sa.Table("od_hand_parents", hand, sa.Column("id", sa.Integer, primary_key=True))
@@ -372,13 +375,16 @@ def test_sql_server_keeps_a_hand_made_keys_clause() -> None:
         sa.Column("parent_id", sa.Integer),
         sa.ForeignKeyConstraint(["parent_id"], ["od_hand_parents.id"], ondelete="CASCADE"),
     )
-    assert "ON DELETE CASCADE" in str(CreateTable(table).compile(dialect=mssql.dialect()))
-    sql = _offline_mssql(
-        lambda op: op.create_foreign_key(
-            "fk_hand", "od_hand_rows", "od_hand_parents", ["parent_id"], ["id"], ondelete="CASCADE"
+    ddl = str(CreateTable(table).compile(dialect=mssql.dialect()))
+    assert "FOREIGN KEY" in ddl and "ON DELETE" not in ddl
+    assert "ON DELETE CASCADE" in str(CreateTable(table).compile(dialect=postgresql.dialect()))
+    for clause in ("CASCADE", "SET NULL", "RESTRICT"):
+        sql = _offline_mssql(
+            lambda op, clause=clause: op.create_foreign_key(
+                "fk_hand", "od_hand_rows", "od_hand_parents", ["parent_id"], ["id"], ondelete=clause
+            )
         )
-    )
-    assert "ON DELETE CASCADE" in sql
+        assert "FOREIGN KEY" in sql and "ON DELETE" not in sql
 
 
 def test_sql_server_strips_bast_keys_in_a_migration() -> None:
@@ -398,11 +404,6 @@ def test_sql_server_strips_bast_keys_in_a_migration() -> None:
         )
     )
     assert "FOREIGN KEY" in sql and "ON DELETE" not in sql
-
-
-def test_bast_keys_are_marked() -> None:
-    entry = _stamped()["entry"]
-    assert _foreign_key(entry, "created_by_id").info.get("bast_on_delete") is True
 
 
 def _keys(ondelete: str | None) -> sa.ForeignKeyConstraint:

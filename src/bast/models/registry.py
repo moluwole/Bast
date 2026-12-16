@@ -24,7 +24,7 @@ from sqlalchemy.orm import column_property, relationship, strategies
 from sqlalchemy.orm.relationships import RelationshipProperty
 
 from bast.errors import ConfigurationError, RelationNotLoaded
-from bast.models.on_delete import BAST_ON_DELETE, SQL_ON_DELETE, Referrer  # also registers the foreign key DDL hooks
+from bast.models.on_delete import SQL_ON_DELETE, Referrer  # also registers the foreign key DDL hooks
 
 if TYPE_CHECKING:
     from bast.models.base import Model, Relation
@@ -193,11 +193,8 @@ def configure(*, features: frozenset[str], public_ids: str | None = None) -> Non
             if relation.kind == "belongs_to":
                 assert relation.column is not None
                 ondelete = None if relation.on_delete is None else SQL_ON_DELETE[relation.on_delete]
-                info = {} if ondelete is None else {BAST_ON_DELETE: True}  # its DDL may leave the clause out
                 model.__table__.append_constraint(
-                    ForeignKeyConstraint(
-                        [relation.column], [f"{target.__table__.name}.id"], ondelete=ondelete, info=info
-                    )
+                    ForeignKeyConstraint([relation.column], [f"{target.__table__.name}.id"], ondelete=ondelete)
                 )
 
     for model, _ in resolved:

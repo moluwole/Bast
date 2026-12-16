@@ -14,6 +14,18 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Added
 
+- **Turning Bast's built-in auth actions off** (`auth_actions` in `config/app.py`, or `Bast(auth_actions=...)`,
+  17tnw2btzf1). An app with its own sign-in rules serves its own `login`, `register`, `logout`,
+  `request_password_reset` and the rest under the same names: `True` (the default) serves Bast's, `False` serves
+  none, and a dict of names to `True` or `False` turns the names set to `False` off. A turned-off action is gone
+  from REST, GraphQL, MCP, realtime and the test client; users, sessions, API keys and token verification stay.
+  An app action may now take a built-in's name (it was refused when imported), and is served once Bast's is off;
+  while both would be served, start-up refuses with a message naming `auth_actions`. Start-up also refuses an
+  unknown name or value, `auth_actions` without `auth`, `login` off with nothing else to sign anyone in, and a
+  link in Bast's mail (password reset, email verification) that would point at an action the app does not serve.
+  An app action under a built-in's name keeps that name's built-in rate limits, and `sign_in` shares counters
+  with Bast's `login` only. `Bast.auth_actions_off` lists the names turned off. See
+  [turning built-in actions off](https://bast.readthedocs.io/en/latest/features/auth/#turning-built-in-actions-off).
 - **User errors returned in a result** (`bast.ErrorCodes`, `bast.Problem`, `bast.UserError`, `bast.user_errors`,
   17tnw2bu95w). An action returns the problems a person can fix in a form, field by field, inside its typed
   result: `errors=user_errors([Problem(ErrorCode.SKU_TAKEN, "That SKU is already used", field="sku")])`. Codes

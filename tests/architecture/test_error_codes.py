@@ -37,7 +37,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
 
-from bast.errors import BAST_ERROR_CODES, BastError
+from bast.errors import BAST_ERROR_CODES
 from tests.architecture._rules import SRC
 
 PLANTED: Final = Path(__file__).resolve().parent / "fixtures" / "error_codes_sample"

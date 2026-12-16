@@ -951,3 +951,51 @@ def test_check_with_a_retry_never_exits_3(tmp_path: Path) -> None:
 def test_a_clean_first_attempt_with_an_empty_retry_passes(tmp_path: Path) -> None:
     baseline = tight()
     assert _check_retry(tmp_path, tight(), _retry_of(tight()), baseline) == 0
+
+
+def test_a_retry_with_zero_jobs_fails_cleanly(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    baseline, current = tight(), tight()
+    current["jobs"]["concurrency 4"]["bast"] = job_runs(100, 101)
+    retry = copy.deepcopy(current)
+    retry["results"] = {}
+    del retry["jobs"]["concurrency 1"]
+    retry["jobs"]["concurrency 4"]["bast"] = job_runs(0, 0)
+    assert _check_retry(tmp_path, current, retry, baseline) == 1
+    assert "the second attempt: jobs concurrency 4: a median of 0 jobs/s" in capsys.readouterr().out
+
+
+def test_retry_does_not_take_shard(tmp_path: Path) -> None:
+    now = tmp_path / "now.json"
+    now.write_text(json.dumps(tight()))
+    with pytest.raises(SystemExit) as exit_:
+        report.main(["check", "--shard", str(now), str(now), "--retry", str(now)])
+    assert exit_.value.code == 2
+
+
+def test_a_noisy_row_too_slow_in_both_attempts_is_labelled_noisy(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    baseline, current = tight(), tight()
+    current["results"]["1"]["POST /api/quote"]["bast"]["runs"] = [run(400, 1, 1), run(500, 1, 1), run(700, 1, 1)]
+    assert _check_retry(tmp_path, current, _retry_of(_halve(tight(), *QUOTE), QUOTE), baseline) == 1
+    out = capsys.readouterr().out
+    assert "NOISY rung 1 POST /api/quote" in out and "too slow in both attempts" in out
+
+
+def test_a_provisional_baseline_only_warns_with_a_retry(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    baseline = _provisional(tight())
+    current, retry = _halve(tight(), *QUOTE), _retry_of(_halve(tight(), *QUOTE), QUOTE)
+    assert _check_retry(tmp_path, current, retry, baseline) == 0
+    assert "WARNING rung 1 POST /api/quote" in capsys.readouterr().out
+
+
+def test_a_slower_row_with_an_empty_retry_fails(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    baseline = tight()
+    assert _check_retry(tmp_path, _halve(tight(), *QUOTE), _retry_of(tight()), baseline) == 1
+    assert "not measured again" in capsys.readouterr().out
+
+
+def test_a_new_rung_in_the_retry_is_not_gated(tmp_path: Path) -> None:
+    baseline = tight()
+    current = _halve(tight(), *QUOTE)
+    retry = _retry_of(tight(), QUOTE)
+    retry["results"]["7"] = {"GET /orders": copy.deepcopy(tight()["results"]["2"]["GET /api/orders?first=25"])}
+    assert _check_retry(tmp_path, current, retry, baseline) == 0

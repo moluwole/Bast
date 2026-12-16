@@ -10,8 +10,8 @@
 runners land on different CPU models, which move both apps' absolute requests/s by up to 2.3x, while
 the ratio between them holds (see "The CI gate" in bench/RESULTS.md). It fails when, at a rung and
 endpoint, Bast's median requests/s divided by FastAPI's is more than 12% below the same ratio in the
-baseline: exit 3 when such slower rows are all that is wrong (one more measurement on a fresh runner may clear
-them), exit 1 when anything is broken. A rise of the p99 ratio beyond 15% is printed as a NOTE and never fails: on the runners it
+baseline: exit 3 when such slower rows are all that is wrong (one more measurement on a fresh runner
+may clear them), exit 1 when anything is broken. A rise of the p99 ratio beyond 15% is printed as a NOTE and never fails: on the runners it
 moves by up to 60% between runs. A regression that slows both apps alike (the shared harness, Postgres,
 a common dependency) does not trip the gate. A baseline whose `meta` has `"provisional": true` turns
 slower ratios into WARNING lines and exit 0; a broken run (a rung and endpoint missing from either
@@ -495,6 +495,8 @@ def second_attempt(current: Json, retry: Json, baseline: Json) -> tuple[list[str
             slower.append(f"{_noted(message, noise)}; not measured again (its shard has no second attempt)")
             continue
         second = _ratio_of(retry, key)
+        if second is None:  # a median of 0 jobs/s: already in `broken` from the second attempt's own compare
+            continue
         if key in again:
             slower.append(f"{_noted(message, noise)}; too slow in both attempts (the second: {again[key].split(': ', 1)[1]})")
         else:
@@ -659,6 +661,8 @@ def main(argv: list[str] | None = None) -> int:
     join.add_argument("out", type=Path)
     join.add_argument("shards", type=Path, nargs="+")
     args = parser.parse_args(argv)
+    if args.command == "check" and args.shard and args.retry:
+        parser.error("--retry checks a whole run's two attempts; it does not take --shard")
     if args.command == "merge":
         return _merge_files(args.out, args.shards)
     current: Json = json.loads(args.results_json.read_text())
@@ -704,7 +708,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.shard:
             then = "measure the shard once more on a fresh runner; a row fails only when it is too slow in both"
         else:
-            then = "re-run the failing shard (or the workflow) to measure it once more"
+            then = ("no second attempt was given (in CI the `retry` job should have measured the shard again); "
+                    "re-run the failing shard (or the workflow) to measure it once more")
         _say(f"{len(failed)} slower row(s), nothing broken: {then}")
         return 3
     _say("no regression against the baseline" if not failed else f"{len(failed)} regression(s)")

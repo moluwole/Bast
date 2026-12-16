@@ -6,6 +6,7 @@ MCP tool, so the `ERROR_CODES` setting can be seen renaming Bast's codes on ever
 - `note_get` takes a `Note` record: a missing id is refused by Bast's own record load;
 - `note_create` takes a title of at least one character: an empty one is invalid input;
 - `in_org` takes its organization from its `organization_id` argument (`organization_argument`);
+- `ping` (public, read-only) may be called once a minute per caller: a second call is rate limited;
 - the GraphQL subscription `notes.added` is for owners only (`errorcodes.owner`);
 - `verified_only` (mutating, audited) and the job `verified_job` are guarded by the policy `verified`, which refuses a
   user whose id is in `UNVERIFIED` by raising `EmailNotVerified`, a `PolicyDenied` of the app's own (code
@@ -18,7 +19,7 @@ from typing import Annotated, Any
 
 from pydantic import Field
 
-from bast import Action, Context, Job, Model, field, policy
+from bast import Action, Context, Job, Model, RateLimit, field, policy
 from bast._context import Actor
 from bast.errors import PolicyDenied
 from bast.subscriptions import subscription
@@ -113,6 +114,18 @@ class InOrg(Action):
 
     async def handle(self, ctx: Context, organization_id: int) -> dict[str, Any]:
         return {"id": ctx.actor.id, "organization_id": ctx.organization_id}
+
+
+class Ping(Action):
+    """Answer, at most once a minute per caller."""
+
+    policy = "public"
+    mutates = False
+    tool = True
+    rate_limits = (RateLimit("1/minute"),)
+
+    async def handle(self, ctx: Context) -> dict[str, bool]:
+        return {"ok": True}
 
 
 class VerifiedOnly(Action):

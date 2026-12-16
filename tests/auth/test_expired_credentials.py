@@ -7,6 +7,7 @@ import base64
 import hashlib
 import hmac
 import json
+import math
 import sys
 import time
 from collections.abc import AsyncIterator, Callable
@@ -225,6 +226,43 @@ async def test_a_float_exp_is_honoured(client: TestClient, via: Via) -> None:
     assert result.data == {"type": "user", "id": str(ada.id)}, (via, result)
 
 
+HUGE: Final = 10**400
+"""An integer `exp` too large for a float: compared exactly, as PyJWT compared it before Bast read `exp` itself."""
+
+
+@pytest.mark.parametrize("via", DOORS)
+async def test_an_integer_exp_too_large_for_a_float_is_accepted(client: TestClient, via: Via) -> None:
+    """Never a 500: an integer is compared exactly (only a float `exp` is checked for being finite)."""
+    acme, ada = await _ada(client)
+    token = _crafted(ada, exp=HUGE)
+    result = await client.with_headers({"Authorization": f"Bearer {token}", "X-Organization": str(acme.id)}).call(
+        "who_am_i", via=via
+    )
+    assert result.data == {"type": "user", "id": str(ada.id)}, (via, result)
+
+
+@pytest.mark.parametrize("via", DOORS)
+async def test_a_negative_integer_exp_too_large_for_a_float_is_session_expired(client: TestClient, via: Via) -> None:
+    _, ada = await _ada(client)
+    _refused(await _call(client, _crafted(ada, exp=-HUGE), via), "session_expired", via, EXPIRED_MESSAGE)
+
+
+async def test_a_realtime_connection_with_an_integer_exp_too_large_for_a_float_stays_open(client: TestClient) -> None:
+    """Its expiry watch never comes due (and never fails reading the time)."""
+    _, ada = await _ada(client)
+    runtime = client.app._hooks.realtime  # pyright: ignore[reportPrivateUsage]
+    assert runtime is not None
+    async with client.websocket(authenticate=False) as socket:
+        assert (await socket.auth(token=_crafted(ada, exp=HUGE)))["type"] == "ready"
+        assert (await socket.ping())["type"] == "pong"
+        assert (await socket.call("who_am_i"))["type"] == "result"
+        (connection,) = runtime.live
+        assert connection.expires_at == HUGE
+        watchers = connection._watchers  # pyright: ignore[reportPrivateUsage]
+        assert len(watchers) == 2  # the re-check timer and the expiry watch: neither failed
+        assert [watcher.exception() for watcher in watchers if watcher.done()] in ([], [None])
+
+
 @pytest.mark.parametrize("via", DOORS)
 async def test_an_expired_token_of_a_session_signed_out_of_is_session_expired(client: TestClient, via: Via) -> None:
     """Deliberate: expiry is checked before the account, so a token Bast issued that has run out is answered
@@ -280,6 +318,42 @@ def test_decoding_an_expired_token_raises_outside_any_except(settings: Settings)
         decode_access_claims(expired[:-4] + "AAAA")
     assert type(refused.value) is Unauthenticated
     assert refused.value.__context__ is None
+
+
+@pytest.mark.parametrize(
+    ("exp", "expected"),
+    [
+        (1_800_000_000, 1_800_000_000),
+        (1_800_000_000.9, 1_800_000_000),
+        (-5.5, -6),
+        (HUGE, HUGE),
+        (True, None),
+        (float("nan"), None),
+        (float("inf"), None),
+        (float("-inf"), None),
+        ("1800000000", None),
+        (None, None),
+    ],
+    ids=repr,
+)
+def test_access_token_expiry_reads_an_integer_or_a_finite_float(
+    settings: Settings, exp: object, expected: int | None
+) -> None:
+    """A finite float `exp` is floored to whole seconds; a bool, a non-finite float or anything else is None."""
+    from bast.auth.tokens import access_token_expiry
+
+    claims: dict[str, Any] = {"sub": "1", "iat": int(time.time()), "typ": ACCESS_TOKEN_TYPE, GENERATION_CLAIM: 0}
+    if exp is not None:
+        claims["exp"] = exp
+    if isinstance(exp, float) and not math.isfinite(exp):
+        signing_input = ".".join(
+            base64.urlsafe_b64encode(json.dumps(part).encode()).rstrip(b"=").decode()
+            for part in ({"alg": ALGORITHM, "typ": "JWT"}, claims)
+        )
+        token = f"{signing_input}.c2ln"  # read without checking the signature
+    else:
+        token = jwt.encode(claims, _signing_key(), algorithm=ALGORITHM)  # pyright: ignore[reportUnknownMemberType]
+    assert access_token_expiry(token) == expected
 
 
 # --- personal MCP tokens ---------------------------------------------------------------------------------

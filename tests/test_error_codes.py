@@ -8,12 +8,16 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from pathlib import Path
 from typing import Any, Final
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import httpx
+import orjson
 import pytest
 from pydantic import SecretStr, ValidationError
+from starlette.applications import Starlette
 
 from bast import Bast
+from bast import settings as bast_settings
 from bast._context import context, system
 from bast.audit import AuditEntry
 from bast.auth import User
@@ -27,11 +31,13 @@ from bast.mcp import PATH as MCP_PATH
 from bast.organizations import Organization
 from bast.realtime import CloseCode
 from bast.settings import Settings, configure_settings
+from bast.storage.local import LocalDisk
+from bast.storage.routes import storage_routes
 from bast.testing import TestClient
 from bast.testing.database import create_tables, drop_tables, test_database_url
 from bast.testing.doors import MCP_HEADERS, rest_routes
 from bast.testing.result import Result, Via, status_for, statuses_for
-from bast.testing.websocket import WebSocketClosed
+from bast.testing.websocket import WebSocketClosed, WebSocketRejected
 
 
 def _settings(**values: object) -> Settings:
@@ -117,7 +123,7 @@ def test_error_codes_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> No
 # --- every door writes the mapped code (tests/apps/errorcodes.py) ---------------------------------------
 
 APP = "tests.apps.errorcodes"
-FEATURES = ("database", "auth", "organizations", "audit", "mcp", "realtime", "jobs")
+FEATURES = ("database", "auth", "organizations", "audit", "mcp", "realtime", "jobs", "rate_limits")
 DOORS: tuple[Via, ...] = ("rest", "graphql", "tool", "websocket", "internal")
 UPPER = {code: code.upper() for code in BAST_ERROR_CODES}
 SEED = system("seed")
@@ -202,7 +208,6 @@ async def test_an_expired_bast_access_token_is_refused_with_a_mapped_code(client
     token = issue_access_token(ada.id, generation=ada.session_generation or 0, ttl=-5)
     result = await client.with_headers({"Authorization": f"Bearer {token}"}).call("who_am_i", via=via)
     _refused(result, "SESSION_EXPIRED", via, 401)
-    assert result.status == _status(via, 401)
 
 
 @pytest.mark.parametrize("via", DOORS)
@@ -440,7 +445,7 @@ async def test_a_queued_job_whose_policy_raises_is_parked_denied(client: TestCli
 
 
 async def test_a_subscription_the_policy_refuses_carries_its_code(client: TestClient) -> None:
-    acme, ada, bo = await _owner_and_member(client)
+    acme, _, bo = await _owner_and_member(client)
     _unverified(bo)
     async with client.as_user(bo, acme).graphql_socket() as socket:
         denied = await socket.subscribe("subscription { notesVerified }")
@@ -450,7 +455,7 @@ async def test_a_subscription_the_policy_refuses_carries_its_code(client: TestCl
 
 
 async def test_a_push_to_a_user_the_policy_refuses_is_not_delivered(client: TestClient) -> None:
-    acme, ada, bo = await _owner_and_member(client)
+    acme, _, bo = await _owner_and_member(client)
     async with client.as_user(bo, acme).graphql_socket() as socket:
         subscribed = await socket.subscribe("subscription { notesVerified }")
         _unverified(bo)  # after the subscribe check: the push checks the policy again
@@ -463,3 +468,148 @@ async def test_a_push_to_a_user_the_policy_refuses_is_not_delivered(client: Test
         async with context(actor=SEED, org=acme.id, label="t") as ctx:
             ctx.emit("notes.verified", {"n": 2})
         assert (await subscribed.next())["data"] == {"notesVerified": {"n": 2}}  # the refused push never came
+
+
+# --- more refusals under the mapping: rate limits, CSRF, storage links, GraphQL batches, realtime --------
+
+LIMITED_DOORS: tuple[Via, ...] = ("rest", "graphql", "tool", "websocket")
+"""The doors a rate limit applies on: an internal call is never rate limited."""
+
+
+@pytest.mark.parametrize("via", LIMITED_DOORS)
+async def test_a_rate_limited_call_is_the_mapped_code_with_its_retry_after(client: TestClient, via: Via) -> None:
+    assert (await client.call("ping", via=via)).ok() == {"ok": True}
+    second = await client.call("ping", via=via)
+    _refused(second, "RATE_LIMITED", via, 429)
+    assert second.message
+    if via == "rest":
+        assert second.raw is not None
+        assert int(second.raw.headers["retry-after"]) > 0
+    elif via == "graphql":
+        assert second.raw is not None
+        assert second.raw.json()["errors"][0]["extensions"]["retryAfter"] > 0
+    else:
+        assert second.details["retry_after"] > 0
+
+
+async def test_a_cross_site_refusal_is_the_mapped_forbidden(client: TestClient) -> None:
+    route = rest_routes(client.app)["note_create"]
+    cross_site = {"Origin": "https://evil.example", "Sec-Fetch-Site": "cross-site"}
+    response = await client.rest.request(route.method, route.path, json={"title": "x"}, headers=cross_site)
+    assert (response.status_code, _code(response)) == (403, "FORBIDDEN")
+    assert response.json()["error"]["message"] == "Cross-site request refused"
+
+
+async def test_a_refused_storage_link_is_the_mapped_forbidden(tmp_path: Path, settings: Settings) -> None:
+    configure_settings(settings.model_copy(update={"error_codes": UPPER}))
+    disk = LocalDisk("local", tmp_path / "root", url="http://testserver", signing_key=b"k" * 32)
+    await disk.put("a.txt", b"hello")
+    link = urlsplit(await disk.download_link("a.txt"))
+    query = dict(parse_qsl(link.query))
+    tampered = urlunsplit(link._replace(query=urlencode({**query, "signature": "x" + query["signature"][1:]})))
+    app = Starlette(routes=storage_routes({"local": disk}))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as http:
+        assert (await http.get(urlunsplit(link))).content == b"hello"  # the link itself is good
+        response = await http.get(tampered)
+    assert (response.status_code, _code(response)) == (403, "FORBIDDEN")
+
+
+async def test_a_batched_graphql_post_is_the_mapped_bad_request(client: TestClient) -> None:
+    response = await client.rest.post("/graphql", json=[{"query": "{ __typename }"}])
+    assert (response.status_code, _code(response)) == (400, "BAD_REQUEST")
+    assert response.json()["error"]["message"] == "Batching is not enabled"
+
+
+@pytest.mark.parametrize("via", DOORS)
+async def test_an_organization_refused_as_forbidden_is_the_mapped_forbidden(errorcodes: AppFactory, via: Via) -> None:
+    """`ORGANIZATION_REFUSAL=forbidden`: the header's refusal is a 403 `forbidden`, shown mapped; an organization
+    named by an argument is still `organization_not_found` (that setting is for the header alone)."""
+    async with errorcodes(organization_refusal="forbidden") as client:
+        _, ada, _ = await _owner_and_member(client)
+        other = await client.orgs.create("Other")
+        by_header = await client.as_user(ada, other).call("who_am_i", via=via)
+        _refused(by_header, "FORBIDDEN", via, 403)
+        assert by_header.message == "You are not a member of this organization"
+        no_header = client.with_headers({"Authorization": f"Bearer {issue_access_token(ada.id)}"})
+        by_argument = await no_header.call("in_org", {"organization_id": other.id}, via=via)
+        _refused(by_argument, "ORGANIZATION_NOT_FOUND", via, 404)
+
+
+async def test_error_codes_from_the_environment_rename_a_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fresh_process: None
+) -> None:
+    """A real `Bast(...)` build reading its settings from the environment: `ERROR_CODES` as JSON."""
+    environment = {
+        "ERROR_CODES": '{"forbidden": "ACCESS_DENIED"}',
+        "DATABASE_URL": test_database_url(tmp_path),
+        "APP_KEY": "test-secret-key-at-least-32-bytes-long",
+        "REALTIME_BROKER": "memory",
+        "RATE_LIMIT_STORE": "memory",
+        "QUEUE_DRIVER": "memory",
+    }
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(bast_settings, "_settings", None)
+    sys.modules.pop(APP, None)
+    app = Bast(modules=[APP], features=FEATURES)
+    assert app.settings.error_codes == {"forbidden": "ACCESS_DENIED"}
+    engine = app.database.engine
+    try:
+        await create_tables(engine)
+        async with TestClient(app) as client:
+            acme, _, bo = await _owner_and_member(client)
+            for via in DOORS:
+                _refused(await client.as_user(bo, acme).call("owner_only", via=via), "ACCESS_DENIED", via, 403)
+    finally:
+        try:
+            await drop_tables(engine)
+        finally:
+            await engine.dispose()
+            bast_db.reset()
+
+
+def _denial(rejected: WebSocketRejected) -> tuple[int | None, str]:
+    return rejected.status, orjson.loads(rejected.body)["error"]["code"]
+
+
+async def test_a_refused_realtime_origin_is_the_mapped_forbidden(client: TestClient) -> None:
+    with pytest.raises(WebSocketRejected) as rejected:
+        async with client.websocket(headers={"Origin": "https://evil.example"}):
+            pass
+    assert _denial(rejected.value) == (403, "FORBIDDEN")
+
+
+async def test_too_many_realtime_sockets_waiting_is_the_mapped_too_many_connections(errorcodes: AppFactory) -> None:
+    async with errorcodes(realtime_max_pending_per_address=1) as client, client.websocket(authenticate=False):
+        with pytest.raises(WebSocketRejected) as rejected:
+            async with client.websocket(authenticate=False):
+                pass
+        assert _denial(rejected.value) == (429, "TOO_MANY_CONNECTIONS")
+
+
+async def test_an_unknown_realtime_action_is_the_mapped_not_found(client: TestClient) -> None:
+    async with client.websocket() as socket:
+        answer = await socket.call("no_such_action")
+    assert (answer["type"], answer["error"]["code"], answer["error"]["message"]) == ("error", "NOT_FOUND", "Unknown action")
+
+
+AUDITED_DOORS: tuple[Via, ...] = ("rest", "graphql", "tool", "internal")
+"""The doors a refused credential is audited on for the action it called: the realtime door refuses one at `auth`,
+before any call names an action."""
+
+
+@pytest.mark.parametrize("via", AUDITED_DOORS)
+async def test_audit_records_an_expired_token_as_unauthenticated_with_no_credential(
+    client: TestClient, via: Via
+) -> None:
+    """An expired Bast access token on a mutating, audited action: denied, `Unauthenticated` (the class family, as
+    for any refused credential), and no credential named (a bare access token is no named credential)."""
+    _, ada, _ = await _owner_and_member(client)
+    token = issue_access_token(ada.id, generation=ada.session_generation or 0, ttl=-5)
+    result = await client.with_headers({"Authorization": f"Bearer {token}"}).call("owner_only", via=via)
+    _refused(result, "SESSION_EXPIRED", via, 401)
+    async with context(actor=SEED, org=None):
+        entries = await AuditEntry.where(action="owner_only").get()
+    assert [(entry.outcome, entry.error, entry.credential) for entry in entries] == [
+        ("denied", "Unauthenticated", None)
+    ]

@@ -385,15 +385,19 @@ accept fails when the index is created.
 
 **In migrations.** `migration:create` writes what the database lacks, by name: an index, a check or a trigger
 the table does not have yet. Run it again with no model change and it finds nothing. It drops a check named
-`ck_<table>_...` that the models no longer declare, and Alembic drops an index the models no longer declare;
-it never drops a trigger. It does not compare definitions: to change a `where`, a check's SQL or a
+`ck_<table>_...` and an index named `uq_...` or `ix_...` that the models no longer declare (Alembic drops a
+plain index itself; SQLite and MySQL hide expression indexes from it, so Bast drops those); it never drops a
+trigger, or a name in `external`. It does not compare definitions: to change a `where`, a check's SQL or a
 trigger, give it a new name (and drop the old one by hand, for a trigger). The revision holds each database's
 SQL and picks the one it runs on, so it runs on another database than it was written against, and stops with
-the reason on one that cannot have the form. On SQLite a check is added or dropped by rebuilding the table
-(SQLite has no `ALTER TABLE ... ADD CONSTRAINT`); the revision puts back the table's expression indexes and
-triggers, which the rebuild loses. Any other SQLite rebuild (Alembic's, for a changed column) loses them too:
-`migration:create` then writes them again. `create_all` (tests, `bast.testing`) makes all of them, triggers
-included, and runs a trigger's `drop` before it drops the table.
+the reason on one that cannot have the form. The one exception is the downgrade of a dropped check or index:
+it puts back what the database had, so it runs on that database only. A check or index name in the database
+that is not letters, digits and underscores is left alone, with a warning. On SQLite a check is added or
+dropped by rebuilding the table (SQLite has no `ALTER TABLE ... ADD CONSTRAINT`), and Alembic rebuilds a table
+to change a column; either way the revision notes the table's expression indexes and triggers first and puts
+back those the rebuild lost, on upgrade and on downgrade. `create_all` (tests, `bast.testing`) makes all of
+them, triggers included, and runs a trigger's `drop` before it drops the table. The app's `include_object`
+applies: a table it leaves out gets nothing.
 
 **Refused rows.** A row the database refuses for an index or a check is `InvalidInput` on every door (REST
 422 `validation_error`), like a unique field's. MySQL and MariaDB report a broken check as an error of another

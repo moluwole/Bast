@@ -94,3 +94,100 @@ def test_external_names_and_undeclared_triggers_are_left_alone_and_a_dropped_che
     assert _schema_ops(found) == [("drop", "check", "ck_dials_retired")]
     dropped = [inner.index_name for op in found if isinstance(op, ops.ModifyTableOps) for inner in op.ops]
     assert dropped == ["ix_dials_stray"]  # an undeclared index Bast does not know is Alembic's to drop
+
+
+def test_a_reflected_check_whose_name_is_not_an_identifier_is_left_alone_with_a_warning(dial: Any) -> None:
+    # A name from the database's catalog reaches the revision's code; one that is not a plain identifier (here,
+    # one with a newline) could end a comment line and run as code, so autogenerate does not touch it.
+    engine = sa.create_engine("sqlite://")
+    with engine.begin() as conn:
+        registry.metadata.create_all(conn, tables=[registry.metadata.tables["dials"]])
+        sql = conn.exec_driver_sql("SELECT sql FROM sqlite_master WHERE name = 'dials'").scalar_one()
+        conn.exec_driver_sql("PRAGMA writable_schema = ON")
+        extra = ', CONSTRAINT "ck_dials_x\nraise SystemExit" CHECK (level < 1000))'
+        conn.exec_driver_sql(
+            "UPDATE sqlite_master SET sql = ? WHERE name = 'dials'", (sql.rstrip().removesuffix(")") + extra,)
+        )
+        conn.exec_driver_sql("PRAGMA writable_schema = OFF")
+    with engine.connect() as conn, pytest.warns(UserWarning, match="not a plain name"):
+        found = _ops(conn)
+    assert _schema_ops(found) == []
+
+
+def test_a_rendered_revision_keeps_every_name_inside_a_comment_or_a_string() -> None:
+    from bast.models.migrate import _reflected_check_drop, _render_schema_object  # pyright: ignore[reportPrivateUsage]
+
+    op = _reflected_check_drop("dials", "postgresql", "ck_dials_x\nraise SystemExit", "level < 1000")
+    for rendered in (op, op.reverse()):
+        lines = "\n".join(_render_schema_object(None, rendered)).splitlines()
+        assert not [line for line in lines if line.lstrip().startswith("raise SystemExit")]
+
+
+def _rebuild_with(conn: sa.Connection, extra: str) -> None:
+    """Give the `dials` table more table-level SQL (constraints), as an older revision or a hand could have."""
+    sql = conn.exec_driver_sql("SELECT sql FROM sqlite_master WHERE name = 'dials'").scalar_one()
+    conn.exec_driver_sql("PRAGMA writable_schema = ON")
+    conn.exec_driver_sql("UPDATE sqlite_master SET sql = ? WHERE name = 'dials'", (sql.rstrip().removesuffix(")") + extra,))
+    conn.exec_driver_sql("PRAGMA writable_schema = OFF")
+
+
+def test_a_retired_check_is_dropped_on_every_database_and_put_back_on_this_one(dial: Any) -> None:
+    engine = sa.create_engine("sqlite://")
+    with engine.begin() as conn:
+        registry.metadata.create_all(conn, tables=[registry.metadata.tables["dials"]])
+        _rebuild_with(conn, ", CONSTRAINT ck_dials_retired CHECK (level < 1000))")
+    with engine.connect() as conn:
+        [drop] = [op for op in _ops(conn) if isinstance(op, SchemaObjectOp)]
+    assert drop.refused == {}
+    assert set(drop.sql) == {"postgresql", "mysql", "mariadb", "mssql"} and drop.sqlite_check == ("drop", None)
+    assert drop.sql["mysql"] == ("ALTER TABLE dials DROP CHECK ck_dials_retired",)
+    assert drop.sql["mssql"] == ("ALTER TABLE dials DROP CONSTRAINT ck_dials_retired",)
+    put_back = drop.reverse()
+    assert put_back.sqlite_check == ("add", "level < 1000")
+    assert set(put_back.refused) == {"postgresql", "mysql", "mariadb", "mssql"}
+
+
+def test_an_expression_index_the_models_no_longer_declare_is_dropped(dial: Any) -> None:
+    # Alembic cannot read an expression index on SQLite (or MySQL), so it would never drop a renamed or removed one.
+    engine = sa.create_engine("sqlite://")
+    with engine.begin() as conn:
+        registry.metadata.create_all(conn, tables=[registry.metadata.tables["dials"]])
+        conn.exec_driver_sql("CREATE UNIQUE INDEX uq_dials_lower_code ON dials (lower(code))")
+        conn.exec_driver_sql("CREATE INDEX by_hand_lower ON dials (lower(code))")  # not named like Bast's: left alone
+    with engine.connect() as conn, pytest.warns(match="expression-based index"):
+        found = _ops(conn)
+    [drop] = [op for op in found if isinstance(op, SchemaObjectOp)]
+    assert (drop.action, drop.kind, drop.name) == ("drop", "index", "uq_dials_lower_code")
+    assert drop.sql["sqlite"] == ("DROP INDEX uq_dials_lower_code",)
+    assert drop.sql["mysql"] == ("DROP INDEX uq_dials_lower_code ON dials",)
+    assert drop.reverse().sql == {"sqlite": ("CREATE UNIQUE INDEX uq_dials_lower_code ON dials (lower(code))",)}
+
+
+def test_definitions_are_compared_by_name_only(dial: Any) -> None:
+    # The documented rule: to change a check's SQL, rename it.
+    engine = sa.create_engine("sqlite://")
+    with engine.begin() as conn:
+        registry.metadata.create_all(conn, tables=[registry.metadata.tables["dials"]])
+        sql = conn.exec_driver_sql("SELECT sql FROM sqlite_master WHERE name = 'dials'").scalar_one()
+        assert "level >= 0" in sql
+        conn.exec_driver_sql("PRAGMA writable_schema = ON")
+        conn.exec_driver_sql("UPDATE sqlite_master SET sql = ? WHERE name = 'dials'", (sql.replace("level >= 0", "level >= 5"),))
+        conn.exec_driver_sql("PRAGMA writable_schema = OFF")
+    with engine.connect() as conn:
+        assert _ops(conn) == []
+
+
+def test_a_table_the_apps_include_object_leaves_out_gets_nothing(dial: Any) -> None:
+    def include_object(item: Any, name: Any, type_: str, reflected: bool, compare_to: Any) -> bool:
+        return not (type_ == "table" and name == "dials")
+
+    engine = sa.create_engine("sqlite://")
+    with engine.begin() as conn:
+        conn.exec_driver_sql("CREATE TABLE dials (id INTEGER PRIMARY KEY)")
+    with engine.connect() as conn:
+        context = MigrationContext.configure(
+            conn, opts={"compare_type": compare_type, "include_object": include_object, "target_metadata": registry.metadata}
+        )
+        upgrade = produce_migrations(context, registry.metadata).upgrade_ops
+    assert upgrade is not None
+    assert [op for op in upgrade.ops if isinstance(op, SchemaObjectOp)] == []

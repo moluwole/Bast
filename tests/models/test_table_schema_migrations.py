@@ -74,19 +74,30 @@ class Product(Model):
     name: str = field(max_length=200)
     rate: int = 0
     is_deleted: bool = False
+    code: str | None = field(max_length={length}, default=None)
 
     class Meta:
         indexes = [{index}]
-        checks = [Check("rate >= 0 AND rate <= 100", name="rate_range")]
+        checks = [Check("rate >= 0 AND rate <= 100", name="rate_range"){product_checks}]
         external = ["ix_products_by_hand"]
 
 
 class LedgerEntry(Model):
     amount: int
+    memo: str | None = field(max_length={length}, default=None)
 
     class Meta:
         triggers = [{trigger}]
+        checks = [{ledger_checks}]
 """
+
+# The second version of the models: a longer column on each table (on SQLite, a rebuild of each), and a check more
+# on each (on SQLite, Bast's own rebuild of each).
+SECOND = {
+    "length": 40,
+    "product_checks": ', Check("rate <> 50", name="rate_not_fifty")',
+    "ledger_checks": 'Check("amount >= 0", name="amount_positive")',
+}
 
 APP = """
 from bast import Bast, Settings
@@ -138,8 +149,9 @@ def _fresh_app_modules() -> None:
             sys.modules.pop(name, None)
 
 
-def _write_models(project: Path, index: str) -> None:
-    (project / "tsmodels.py").write_text(MODELS.format(index=index, trigger=TRIGGER.strip()))
+def _write_models(project: Path, index: str, **version: Any) -> None:
+    values = {"length": 20, "product_checks": "", "ledger_checks": ""} | version
+    (project / "tsmodels.py").write_text(MODELS.format(index=index, trigger=TRIGGER.strip(), **values))
 
 
 @pytest.fixture
@@ -173,7 +185,6 @@ def invoke(*args: str) -> Result:
 
 def ok(*args: str) -> Result:
     result = invoke(*args)
-    import traceback; traceback.print_exception(*result.exc_info) if result.exc_info and result.exit_code else None
     assert result.exit_code == 0, (result.output, result.exception)
     return result
 
@@ -182,9 +193,10 @@ def _revisions(project: Path) -> list[Path]:
     return sorted((project / "migrations" / "versions").glob("*.py"))
 
 
-def _run(*steps: Callable[[Any, Any], Any]) -> list[Any]:
-    """Each `step(Product, LedgerEntry)` in a context (a transaction) of its own, in one new organization, against
-    the project's app. A step the database refuses gives the refusal's message."""
+def _run(*steps: Callable[[Any, Any], Any] | tuple[int, Callable[[Any, Any], Any]]) -> list[Any]:
+    """Each `step(Product, LedgerEntry)` in a context (a transaction) of its own, against the project's app, in the
+    first of two new organizations (or, for `(n, step)`, the n-th). A step the database refuses gives the refusal's
+    message."""
     from bast._context import context, system
     from bast.organizations import Organization
 
@@ -193,12 +205,13 @@ def _run(*steps: Callable[[Any, Any], Any]) -> list[Any]:
         models = importlib.import_module("tsmodels")
         try:
             async with context(actor=system("test"), org=None) as ctx:
-                organization = Organization(name="Acme", slug=f"acme-{os.urandom(4).hex()}")
-                ctx.session.add(organization)
+                organizations = [Organization(name=name, slug=f"{name}-{os.urandom(4).hex()}") for name in ("a", "b")]
+                ctx.session.add_all(organizations)
             out: list[Any] = []
-            for step in steps:
+            for item in steps:
+                which, step = item if isinstance(item, tuple) else (0, item)
                 try:
-                    async with context(actor=system("test"), org=organization.id):
+                    async with context(actor=system("test"), org=organizations[which].id):
                         out.append(await step(models.Product, models.LedgerEntry))
                 except InvalidInput as exc:
                     out.append(f"refused: {exc}")
@@ -256,7 +269,110 @@ def test_autogenerate_writes_the_schema_once_and_the_database_keeps_it(project: 
         _on_database(os.environ["DATABASE_URL"], lambda conn: conn.execute(text("UPDATE ledger_entries SET amount = 6")))
 
     ok("migration:rollback")
-    assert _on_database(os.environ["DATABASE_URL"], lambda conn: MetaData().reflect(conn) or True)
+    assert _left_behind(os.environ["DATABASE_URL"]) == []
+
+
+def _left_behind(url: str) -> list[str]:
+    """The models' tables, and on PostgreSQL the trigger's function, the database still has."""
+
+    def look(conn: Connection) -> list[str]:
+        metadata = MetaData()
+        metadata.reflect(conn)
+        found = sorted({"products", "ledger_entries"} & set(metadata.tables))
+        if conn.dialect.name == "postgresql":
+            found += [str(row[0]) for row in conn.execute(text("SELECT proname FROM pg_proc WHERE proname = 'ledger_entries_append_only'"))]
+        return found
+
+    return _on_database(url, look)
+
+
+def _schema_objects(url: str) -> set[str]:
+    """The names of the models' indexes and triggers the database has (Bast's own catalog queries)."""
+    from bast.models.migrate import _INDEX_NAMES, _TRIGGER_NAMES, _names  # pyright: ignore[reportPrivateUsage]
+
+    def look(conn: Connection) -> set[str]:
+        found: set[str] = set()
+        for table in ("products", "ledger_entries"):
+            found |= _names(conn, _INDEX_NAMES, table) | _names(conn, _TRIGGER_NAMES, table)
+        return found
+
+    return _on_database(url, look)
+
+
+def test_a_later_revision_keeps_the_indexes_and_triggers_and_rolls_back(project: Path) -> None:
+    from bast.models import registry
+
+    url = os.environ["DATABASE_URL"]
+    database = _database(url)
+    index = INDEX_FORMS[database]
+    with registry._registry_snapshot():  # pyright: ignore[reportPrivateUsage]  # the first models are forgotten after
+        ok("migration:create", "-m", "initial")
+        ok("migration:run")
+    kept = _schema_objects(url)
+    assert "ledger_entries_append_only" in kept
+
+    sys.modules.pop("tsmodels", None)
+    _write_models(project, index, **SECOND)
+    second = ok("migration:create", "-m", "longer codes and more checks")
+    assert "No changes detected" not in second.output
+    ok("migration:run")
+    assert kept <= _schema_objects(url)  # a rebuild of the table lost nothing
+    again = ok("migration:create", "-m", "nothing changed")
+    assert "No changes detected" in again.output, [path.read_text() for path in _revisions(project)[2:]]
+
+    async def ledger_entry(product: Any, ledger: Any) -> str:
+        await ledger(amount=5).save()
+        return "saved"
+
+    async def fifty(product: Any, ledger: Any) -> str:
+        await product(name="Fifty", rate=50).save()
+        return "saved"
+
+    found = _run(ledger_entry, fifty)
+    assert found == ["saved", "refused: This Product conflicts with existing data or is missing a required value"]
+    with pytest.raises(Exception, match="append-only"):
+        _on_database(url, lambda conn: conn.execute(text("UPDATE ledger_entries SET amount = 6")))
+
+    for path in _revisions(project)[2:]:
+        path.unlink()
+    ok("migration:rollback")
+    assert kept <= _schema_objects(url)  # and the downgrade's rebuild lost nothing either
+    ok("migration:rollback")
+    assert _left_behind(url) == []
+
+
+def test_a_tenant_index_is_unique_within_each_organization(project: Path) -> None:
+    database = _database(os.environ["DATABASE_URL"])
+    ok("migration:create", "-m", "initial")
+    ok("migration:run")
+
+    def saving(name: str) -> Callable[[Any, Any], Any]:
+        async def step(product: Any, ledger: Any) -> str:
+            await product(name=name).save()
+            return "saved"
+
+        return step
+
+    other = "widget" if database in LOWER else "Widget"
+    found = _run((0, saving("Widget")), (1, saving(other)), (0, saving(other)))
+    assert found == ["saved", "saved", "refused: This Product conflicts with existing data or is missing a required value"]
+
+
+def test_a_trigger_refusal_is_a_client_error_where_the_database_says_so(project: Path) -> None:
+    if _database(os.environ["DATABASE_URL"]) not in ("postgresql", "sqlite"):
+        pytest.skip("MySQL's SIGNAL and SQL Server's THROW are not refusals Bast can tell apart (documented)")
+    ok("migration:create", "-m", "initial")
+    ok("migration:run")
+
+    async def edit_entry(product: Any, ledger: Any) -> str:
+        entry = ledger(amount=5)
+        await entry.save()
+        entry.amount = 6
+        await entry.save()
+        return "saved"
+
+    [found] = _run(edit_entry)
+    assert str(found).startswith("refused: ")
 
 
 @pytest.mark.parametrize("database", ["mysql", "mariadb"])

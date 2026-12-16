@@ -89,6 +89,21 @@ def test_sql_server_filters_a_unique_index_on_nullable_columns(snapshot: Any) ->
     assert _ddl(index, "mssql").endswith("WHERE (is_deleted = 0) AND sku IS NOT NULL")
 
 
+def test_rows_whose_unique_columns_are_null_do_not_collide(snapshot: Any) -> None:
+    # Every database but SQL Server already lets NULLs repeat in a unique index; SQL Server gets IS NOT NULL above.
+    _product(global_model=True, indexes=[Index("sku", "name", unique=True)])
+    registry.configure(features=ALL)
+    engine = sa.create_engine("sqlite://")
+    table = registry.metadata.tables["products"]
+    with engine.begin() as conn:
+        table.create(conn)
+        insert = table.insert()
+        conn.execute(insert, [{"name": "Widget", "sku": None, "rate": 0, "is_deleted": False}] * 2)
+        conn.execute(insert, {"name": "Widget", "sku": "W1", "rate": 0, "is_deleted": False})
+        with pytest.raises(sa.exc.IntegrityError):
+            conn.execute(insert, {"name": "Widget", "sku": "W1", "rate": 0, "is_deleted": False})
+
+
 @pytest.mark.parametrize("dialect", ["mysql", "mariadb"])
 def test_mysql_and_mariadb_refuse_a_partial_unique_index(snapshot: Any, dialect: str) -> None:
     _product(indexes=[Index("sku", unique=True, where="is_deleted = 0")])

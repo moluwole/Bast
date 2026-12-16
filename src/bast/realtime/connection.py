@@ -330,6 +330,16 @@ class BaseConnection:
         """Read the protocol's first message(s) and `_establish` the caller, or refuse (`_refuse`)."""
         raise NotImplementedError
 
+    async def _told(self, caller: Caller) -> tuple[Any, Any]:
+        """What the client is told its caller is: the actor's id and the organization, as public ids when
+        the app has them (`bast.models.ids.told_caller`)."""
+        actor = caller.actor
+        if "database" not in get_hooks().features:
+            return actor.id, caller.organization_id
+        from bast.models.ids import told_caller
+
+        return await told_caller(actor.type, actor.id, caller.organization_id)
+
     async def _establish(self, auth: Auth) -> Caller:
         """Resolve `auth`'s credential (`_resolve_credential`), count the connection against its actor, and
         keep what it authenticated as for the connection's life."""
@@ -538,7 +548,8 @@ class Connection(BaseConnection):
             self._refuse(CloseCode.BAD_MESSAGE, "bad_request", "The first message must be auth")
         caller = await self._establish(first)
         actor = caller.actor
-        self.send(message("ready", actor={"type": actor.type, "id": actor.id}, organization=caller.organization_id))
+        actor_id, organization = await self._told(caller)
+        self.send(message("ready", actor={"type": actor.type, "id": actor_id}, organization=organization))
 
     def _report_refusal(self, error_code: str, text: str, details: object) -> None:
         self.send(error(None, error_code, text, details))

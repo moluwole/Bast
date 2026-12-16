@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from typing import TYPE_CHECKING, Any, Final, cast
+from uuid import UUID
 
 from sqlalchemy import (
     Column,
@@ -41,7 +42,7 @@ from bast.database.dialect import _LIKE_ESCAPE, _ContainsPattern, dialect_name, 
 from bast.database.refusal import refused_input, refusal_of
 from bast.errors import ConfigurationError, InvalidInput, NotFound
 from bast.json_depth import too_deep
-from bast.models.fields import is_json_dict, literal_values
+from bast.models.fields import as_uuid, is_json_dict, literal_values
 from bast.settings import get_settings
 
 if TYPE_CHECKING:
@@ -340,13 +341,27 @@ class Query[M: "Model"]:
         if self._ordering:
             payload["v"] = [_to_json(getattr(item, order.column)) for order in self._ordering]
         raw = json.dumps(payload, separators=(",", ":")).encode()
+        if self._model.__bast__.public_id is not None:  # the primary key never leaves the server unsealed
+            from bast.models.ids import seal_cursor
+
+            return seal_cursor(self._model, raw)
         return base64.urlsafe_b64encode(raw).decode().rstrip("=")
 
     def _decode_cursor(self, cursor: str) -> list[Any]:
         """The ordering values a cursor carries (matching `_full_ordering()`), or InvalidInput."""
         invalid = _invalid_cursor
+        if not isinstance(cursor, str):  # pyright: ignore[reportUnnecessaryIsInstance]
+            raise invalid()
         try:
-            text = base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)).decode("utf-8")
+            if self._model.__bast__.public_id is not None:  # sealed (`_encode_cursor`)
+                from bast.models.ids import open_cursor
+
+                opened = open_cursor(self._model, cursor)
+                if opened is None:
+                    raise invalid()
+                text = opened.decode("utf-8")
+            else:
+                text = base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)).decode("utf-8")
         except (ValueError, binascii.Error, UnicodeDecodeError):
             raise invalid() from None
         if too_deep(text, _CURSOR_DEPTH):  # a client's text: `json` would recurse on it (RecursionError, a 500)
@@ -423,6 +438,8 @@ def _coerce(python_type: Any, value: Any) -> Any:
         if isinstance(value, str):
             return date.fromisoformat(value)
         raise TypeError("not a date")
+    if python_type is UUID:
+        return as_uuid(value)
     if python_type is str or literal_values(python_type) is not None:
         if isinstance(value, str):
             return value
@@ -461,6 +478,8 @@ def _invalid_cursor() -> InvalidInput:
 
 
 def _to_json(value: Any) -> Any:
+    if isinstance(value, UUID):
+        return str(value)
     if isinstance(value, Decimal | datetime | date):
         return str(value) if isinstance(value, Decimal) else value.isoformat()
     return value

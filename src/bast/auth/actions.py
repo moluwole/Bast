@@ -27,7 +27,7 @@ import logging
 import re
 from datetime import UTC, datetime, timedelta
 from functools import cache
-from typing import Annotated, Any, Final, cast
+from typing import TYPE_CHECKING, Annotated, Any, Final, cast
 
 from pydantic import AfterValidator, Field, StringConstraints
 from sqlalchemy import CursorResult, Select, delete, or_, select, update
@@ -44,6 +44,7 @@ from bast.hooks import get_hooks
 from bast.errors import InvalidInput, NotFound, PolicyDenied, Unauthenticated
 from bast.events import CREDENTIALS_CHANGED
 from bast.models.base import Model
+from bast.models.ids import key_of, model_ref, shown_id, shown_key
 from bast.models.query import BIGINT_MAX
 from bast.settings import get_settings
 
@@ -349,7 +350,7 @@ class Register(Action):
         organization = Organization(name=organization_name, slug=await _unique_slug(organization_name))
         await organization.save()
         await Membership(user_id=user.id, organization_id=organization.id, role="owner").save()
-        return {**await _registered(user), "organization_id": organization.id}
+        return {**await _registered(user), "organization_id": shown_id(organization)}
 
 
 class RegisterWithoutOrganizations(Action):
@@ -648,8 +649,26 @@ class SignOutEverywhere(Action):
 
 
 KeyId = Annotated[int, Field(ge=1, le=BIGINT_MAX)]
-"""An API key's id: positive and within the 64-bit column, so an id no key can have is invalid input,
-never a database error."""
+"""A primary key: positive and within the 64-bit column, so an id no row can have is invalid input, never a
+database error."""
+
+if TYPE_CHECKING:
+    ApiKeyId = Any
+else:
+    ApiKeyId = model_ref("ApiKey", key=KeyId)
+"""An API key's id as a client sends it: its primary key (`KeyId`), or its public id with public ids on."""
+
+if TYPE_CHECKING:
+    UserId = Any
+else:
+    UserId = model_ref("User", key=KeyId)
+"""A user's id as a client sends it: its primary key (`KeyId`), or its public id with public ids on."""
+
+if TYPE_CHECKING:
+    AnyUserId = Any
+else:
+    AnyUserId = model_ref("User")
+"""As `UserId`, with any int taken as a primary key (an id no user has is then `NotFound`)."""
 
 
 async def _issue_api_key(name: str, role: str, organization_id: int | None) -> dict[str, Any]:
@@ -661,7 +680,7 @@ async def _issue_api_key(name: str, role: str, organization_id: int | None) -> d
     if "organizations" in get_hooks().features:
         key.organization_id = organization_id  # pyright: ignore[reportAttributeAccessIssue]
     await key.save()
-    return {"id": key.id, "name": name, "prefix": prefix, "role": role, "api_key": plaintext}
+    return {"id": shown_id(key), "name": name, "prefix": prefix, "role": role, "api_key": plaintext}
 
 
 class CreateApiKey(Action):
@@ -697,12 +716,16 @@ class ListApiKeys(Action):
     mutates = False
 
     async def handle(self, ctx: Context) -> list[dict[str, Any]]:
+        from bast.models import registry
+
         keys = await ApiKey.where(**_api_key_scope(ctx)).order_by("id").get()
         in_organizations = "organizations" in get_hooks().features
+        # Every key listed is the current organization's: its id as a client sees it is read once.
+        organization = await shown_key(registry.models["Organization"], ctx.organization_id) if in_organizations else None
         rows: list[dict[str, Any]] = []
         for key in keys:
             row: dict[str, Any] = {
-                "id": key.id,
+                "id": shown_id(key),
                 "name": key.name,
                 "prefix": key.prefix,
                 "role": key.role,
@@ -710,7 +733,7 @@ class ListApiKeys(Action):
                 "created_at": key.created_at,
             }
             if in_organizations:
-                row["organization_id"] = key.organization_id  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+                row["organization_id"] = organization
             rows.append(row)
         return rows
 
@@ -769,8 +792,9 @@ class RevokeApiKey(Action):
     requires = ("auth",)
     path = "/auth/api-keys/revoke"
 
-    async def handle(self, ctx: Context, id: KeyId) -> dict[str, Any]:
-        key = await locked_api_key(ctx, id)
+    async def handle(self, ctx: Context, id: ApiKeyId) -> dict[str, Any]:
+        found = await key_of(ApiKey, id)
+        key = None if found is None else await locked_api_key(ctx, found)
         if key is None:
             raise NotFound("API key not found")
         _check_owner_key(ctx, key, "revoke")
@@ -788,8 +812,9 @@ class RotateApiKey(Action):
     requires = ("auth",)
     path = "/auth/api-keys/rotate"
 
-    async def handle(self, ctx: Context, id: KeyId) -> dict[str, Any]:
-        old = await locked_api_key(ctx, id)
+    async def handle(self, ctx: Context, id: ApiKeyId) -> dict[str, Any]:
+        found = await key_of(ApiKey, id)
+        old = None if found is None else await locked_api_key(ctx, found)
         if old is None:
             raise NotFound("API key not found")
         _check_owner_key(ctx, old, "rotate")
@@ -820,13 +845,15 @@ class AssignRole(Action):
     excluded_by = ("organizations",)
     path = "/auth/roles"
 
-    async def handle(self, ctx: Context, user_id: int, role: Role) -> dict[str, Any]:
+    async def handle(self, ctx: Context, user_id: AnyUserId, role: Role) -> dict[str, Any]:
         check_grantable(ctx, role)
-        if await User.find(user_id) is None:
+        key = await key_of(User, user_id)
+        user = None if key is None else await User.find(key)
+        if user is None:
             raise NotFound("User not found")
-        if await UserRole.where(user_id=user_id, role=role).first() is None:
-            await UserRole(user_id=user_id, role=role).save()
-        return {"user_id": user_id, "role": role}
+        if await UserRole.where(user_id=user.id, role=role).first() is None:
+            await UserRole(user_id=user.id, role=role).save()
+        return {"user_id": shown_id(user), "role": role}
 
 
 __all__ = [

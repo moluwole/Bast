@@ -144,6 +144,9 @@ curl -s localhost:8000/api/list-customers -H "Authorization: Bearer $TOKEN" \
 - **The value** is an organization id: an integer, or a string of 1-18 digits. Anything else, or no
   value, is `422` "organization_id must be an organization id", after the credentials are checked (a bad
   token is still `401`). GraphQL types the argument `Int`, which holds ids up to 2,147,483,647.
+  With [public ids](../models.md#public-ids) on `Organization`, the value is the organization's public
+  id instead (GraphQL types it `ID`) and an integer is refused with `422`. `handle` still receives the
+  organization's integer key, equal to `ctx.organization_id`, and so does a job's argument.
 - **In depth.** The pipeline checks that the validated argument equals the organization the call runs
   in, whoever runs it. A page runs in the signed-in session's organization: the argument cannot switch
   it, and a page passing another is refused with the same `404`. So is `bast.run_action(...)` given a
@@ -160,6 +163,17 @@ curl -s localhost:8000/api/list-customers -H "Authorization: Bearer $TOKEN" \
   parameter), the action may not be `public`, and the action needs `organizations` (it is not served
   without it). Each is checked when the class is declared (`ConfigurationError`). The value reaches
   `handle` too; it always equals `ctx.organization_id`.
+
+### Public organization ids
+
+With [public ids](../models.md#public-ids) (`public_ids = "uid"` for the app), `Organization` has a `uid`
+too, and every place a client names an organization takes it instead of the integer: the `X-Organization`
+header, an organization argument, the realtime door's `auth` message and the GraphQL WebSocket's
+`connection_init`. An integer there names no organization: the header is `422` "Must be an organization id",
+the WebSocket `auth` an error `bad_request`. An unknown public id and another organization's still get the
+same answer as each other. Answers name the organization by its public id too (`organization_id` in a
+record, and the realtime `ready` and `connection_ack` messages). The `organizations` feature's own actions
+(members, invitations) still answer with integer ids; see the [limitations](#limitations).
 
 ### One answer for "not yours"
 
@@ -479,11 +493,14 @@ app = Bast(membership_check=membership_check)
   organization bypasses role checks (not the organization scope). Keep those contexts small.
 - **Roles are per organization.** A user can be an owner of one and a clerk of another; the header
   decides which role a request has.
-- A header sent twice is refused (`InvalidInput`), as is one that is not an integer.
+- A header sent twice is refused (`InvalidInput`), as is one that is not an integer (or, with public
+  ids, not the organization's public id).
 
 ## Limitations
 
 - One organization per request: a request cannot span organizations.
+- With [public ids](../models.md#public-ids), the feature's own actions (invitations, members, API keys and
+  `register`'s answer) still name users, memberships, invitations and organizations by their integer ids.
 - A user has one role per organization.
 - Bast does not move records between organizations, and has no API to rename or delete an
   organization or to change a member's role (the models exist; write an action).

@@ -36,6 +36,23 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   organization argument always answers not-found.
 - A job that takes its organization from an argument must name the organization it is queued in
   (`OrganizationNotFound` at `dispatch` otherwise).
+- **Public ids** (`public_ids = "uid"` for the app, or `Meta.public_id` per model, 17tnw2btz6e). Clients
+  name records by a UUID (or a unique slug) instead of the integer primary key, which stays the key for
+  foreign keys, joins and indexes. `id` in every answer is the public id, and the REST path, record
+  parameters (`order_id`), relation inputs and filters, GraphQL `id` arguments, MCP tool arguments, record
+  channels and GraphQL subscriptions all take it; an integer names nothing. The `X-Organization` header, an
+  organization argument and the WebSocket handshakes take the organization's public id. Ids are resolved in
+  the caller's organization, so an unknown id and another tenant's get the same `404`. List cursors are
+  sealed (AES-GCM, from `APP_KEY`) so they hold no primary key. `Model.find_by_public_id(_or_fail)` look a
+  record up in code. Bast's own actions (API keys, roles, invitations, members, notifications, personal MCP
+  tokens) answer and take public ids too, and search filters and facets on a belongs-to use the target's.
+  A new architecture rule (`tests/architecture/test_public_ids.py`) keeps id parsing,
+  record lookups and output building in one module each, finds a primary key put into a built-in action's
+  answer or typed as its input or output, and walks every door, built-in action and search with public ids
+  on. See
+  [public ids](https://bast.readthedocs.io/en/latest/models/#public-ids).
+- **`UUID` fields** (`uuid.UUID`): native `uuid` on PostgreSQL, a 36-character string elsewhere. A callable
+  `default=` (`default=uuid4`) is called for each row.
 - **Membership status** (17tnw2btzun). `Membership.status` is `active` or `suspended`
   (`bast.organizations.MembershipStatus`; any other value is refused too), and only an active membership
   lets a member act. A suspended member gets exactly a non-member's answer on every door (REST, GraphQL, MCP

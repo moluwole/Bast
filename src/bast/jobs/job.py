@@ -138,7 +138,9 @@ class Job(Action, abstract=True):
         else:
             ref = ref_of(actor if actor is not None else system("dispatch"), None)
 
-        if spec.organization_argument is not None and getattr(validated, spec.organization_argument) != ref.organization_id:
+        if spec.organization_argument is not None and not await _names_organization(
+            getattr(validated, spec.organization_argument), ref.organization_id
+        ):
             # It would run in `ref`'s organization, which the pipeline refuses: refused now, and nothing is queued.
             refused = ctx.actor if ctx is not None else actor if actor is not None else system("dispatch")
             raise OrganizationNotFound(refused)
@@ -247,6 +249,17 @@ def _stored_form(name: str, value: Any) -> dict[str, Any]:
             "or anything else: no door serves a job"
         )
     return value._job_form()  # pyright: ignore[reportPrivateUsage]
+
+
+async def _names_organization(claimed: Any, organization_id: int | None) -> bool:
+    """Whether an organization argument's validated value names `organization_id`: the same primary key, or
+    (with public ids) the public id of that organization (`Hooks.organization_claims`)."""
+    if claimed == organization_id:
+        return True
+    if isinstance(claimed, int) or organization_id is None:
+        return False
+    claims = get_hooks().organization_claims
+    return claims is not None and await claims.primary_key(claimed) == organization_id
 
 
 def _check_upload_organizations(spec: ActionSpec, validated: BaseModel, ref: ActorRef) -> None:

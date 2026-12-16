@@ -286,9 +286,16 @@ class SessionProvider(Protocol):
 
 
 class RecordLoader(Protocol):
-    async def load(self, spec: "ActionSpec", ids: Mapping[str, int]) -> dict[str, Any]:
-        """The record of each record parameter in `ids` (parameter name -> id), loaded in the
-        current context; one that is not there is NotFound."""
+    async def load(self, spec: "ActionSpec", ids: Mapping[str, Any]) -> dict[str, Any]:
+        """The record of each record parameter in `ids` (parameter name -> id: the primary key, or the
+        model's public id when it has one), loaded in the current context; one that is not there is NotFound."""
+        ...
+
+
+class OrganizationClaims(Protocol):
+    async def primary_key(self, claim: Any) -> int | None:
+        """The primary key of the organization a validated organization argument names (`OrganizationRef`'s
+        value: a primary key, or a public id), or None when none has it. Read in a lookup of its own."""
         ...
 
 
@@ -352,6 +359,8 @@ class Hooks:
     features: frozenset[str] = frozenset()
     session: SessionProvider | None = None
     records: RecordLoader | None = None
+    organization_claims: OrganizationClaims | None = None
+    """Installed by `organizations`: what an organization argument names (`Action.organization_argument`)."""
     callers: tuple[CallerStep, ...] = ()
     tool_callers: tuple[CallerStep, ...] | None = None
     audit: AuditSink | None = None

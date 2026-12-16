@@ -28,6 +28,7 @@ from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import InstanceState, Session, UOWTransaction
+from sqlalchemy.orm.attributes import set_committed_value
 from sqlalchemy.sql import visitors
 from sqlalchemy.sql.elements import BindParameter, ColumnClause
 
@@ -105,6 +106,7 @@ async def save(obj: Model) -> None:
             _check_organization(ctx, obj, sa_inspect(obj))
         session.add(obj)
         await session.flush()
+        await _load_public_references(session, obj)
     except BastError:
         await _undo_save(session, obj, was_attached)
         raise
@@ -114,6 +116,19 @@ async def save(obj: Model) -> None:
         raise refused_input(f"This {type(obj).__name__} conflicts with existing data or is missing a required value", refused)
     if watched:
         record_change(obj, "created" if created else "updated")
+
+
+async def _load_public_references(session: AsyncSession, obj: Model) -> None:
+    """Read the public ids a public id model's output shows for its `<name>_id` columns (`bast.models.ids`)
+    once a save left them unread (a new record, or a changed reference): one query, only then. Never left to
+    a lazy load, which an async session cannot do."""
+    references = type(obj).__bast__.public_references
+    if not references:
+        return
+    unloaded = sa_inspect(obj).unloaded
+    stale = [attribute for attribute in references.values() if attribute in unloaded]
+    if stale:
+        await session.refresh(obj, attribute_names=stale)
 
 
 async def delete(obj: Model) -> None:
@@ -222,6 +237,12 @@ async def load_related(records: Sequence[Model], name: str) -> list[Any]:
     # Typed like the table's columns: `from_statement` takes each value's result processing (Decimal,
     # datetime, booleans, type decorators) from these, so an untyped column would skip it.
     typed: dict[str, ColumnClause[Any]] = {key: column(col.name, col.type) for key, col in table.c.items()}
+    # A public id model's references (`bast.models.ids`) are read in the same statement, each its mapped
+    # expression labelled as its attribute, so no row is left to load them one by one.
+    mapper = sa_inspect(target)
+    extra = list(target.__bast__.public_references.values())
+    references = [mapper.attrs[name].expression.label(name) for name in extra]
+    typed.update({name: column(name, mapper.attrs[name].expression.type) for name in target.__bast__.public_references.values()})
     names = list(typed.values())
     order = [typed[remote], typed["id"]]
     distinct = _distinct(parents)
@@ -235,14 +256,17 @@ async def load_related(records: Sequence[Model], name: str) -> list[Any]:
         # wrapped selects' `.c` (or an aliased entity over the UNION) would build a proxy of every
         # column for every parent, the bulk of the statement's construction cost.
         bounded = [
-            select(table).where(*scoped, table.c[remote] == parent).order_by(table.c.id).limit(cap).subquery()
+            select(table, *references).where(*scoped, table.c[remote] == parent).order_by(table.c.id).limit(cap).subquery()
             for parent in chunk
         ]
         members = [select(*names).select_from(member) for member in bounded]
         rows = members[0] if len(members) == 1 else union_all(*members)
         # `from_statement` loads the rows into `target` by column name.
-        statement = select(target).from_statement(rows.order_by(*order))
-        for row in (await _execute(ctx.session, statement)).scalars().all():
+        statement = select(target, *(typed[name] for name in extra)).from_statement(rows.order_by(*order))
+        for row, *values in (await _execute(ctx.session, statement)).all():
+            for name, value in zip(extra, values, strict=True):
+                if name in sa_inspect(row).unloaded:
+                    set_committed_value(row, name, value)
             grouped.setdefault(getattr(row, remote), []).append(row)
     return [[] if parent is None else list(grouped.get(parent, ())) for parent in parents]
 
@@ -365,8 +389,9 @@ def _check_references(session: Session, ctx: Context | None, obj: Model, state: 
 def _check_reference(
     session: Session, ctx: Context | None, obj: Model, column: str, target: type[Model], target_id: Any
 ) -> None:
+    named = "" if target.__bast__.public_id is not None else f" {target_id}"  # a client never sees a public model's key
     missing = InvalidInput(
-        f"{column}: no {target.__name__} with id {target_id}",
+        f"{column}: no {target.__name__} with id{named}",
         details={column: f"No {target.__name__} with this id"},
     )
     if isinstance(target_id, bool) or not isinstance(target_id, int) or not -(2**63) <= target_id < 2**63:

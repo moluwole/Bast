@@ -18,6 +18,7 @@ non-nullable field is rejected by validation.
 """
 
 import inspect
+from dataclasses import replace
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -30,6 +31,7 @@ from bast._naming import snake_case
 from bast.models.base import Model
 from bast.models.fields import FieldSpec, is_filterable
 from bast.models.schema import input_type
+from bast.models.ids import resolve_filters, resolve_references
 from bast.models.query import Page
 
 _ORDER: tuple[CrudOp, ...] = ("list", "get", "create", "update", "delete")
@@ -118,6 +120,13 @@ def _param(name: str, annotation: Any, default: Any = inspect.Parameter.empty) -
     return inspect.Parameter(name, inspect.Parameter.KEYWORD_ONLY, default=default, annotation=annotation)
 
 
+def _filter_type(model: type[Model], spec: FieldSpec) -> Any:
+    """A list filter's annotation: the field's type, or for a belongs-to's `<name>_id` the target's id type."""
+    if spec.relation is not None:
+        return input_type(replace(spec, nullable=True), model)
+    return spec.python_type | None
+
+
 def _filter_fields(model: type[Model]) -> list[FieldSpec]:
     return [
         spec
@@ -138,12 +147,14 @@ def _make_handle(model: type[Model], op: CrudOp, singular: str) -> Callable[...,
     if op == "list":
         filters = _filter_fields(model)
         params = [_param("first", int | None, None), _param("after", str | None, None)]
-        params += [_param(spec.name, spec.python_type | None, None) for spec in filters]
+        params += [_param(spec.name, _filter_type(model, spec), None) for spec in filters]
         returns = Page[model]
 
         async def list_handle(self: Action, ctx: Context, **kwargs: Any) -> Any:
             page_args = {key: kwargs.pop(key) for key in ("first", "after")}
-            exact = {key: value for key, value in kwargs.items() if value is not None}
+            exact = await resolve_filters(model, {key: value for key, value in kwargs.items() if value is not None})
+            if exact is None:  # a belongs-to filter names no record this caller can see
+                return Page[Any](items=[], next_cursor=None)
             return await model.where(**exact).paginate(**page_args)
 
         handle = list_handle
@@ -158,15 +169,17 @@ def _make_handle(model: type[Model], op: CrudOp, singular: str) -> Callable[...,
     elif op == "create":
         for spec in writable:
             default: Any = inspect.Parameter.empty
-            if spec.has_default:
+            if spec.default_is_factory:  # `default=uuid4`: called for each call, never one shared value
+                default = Field(default_factory=spec.default)
+            elif spec.has_default:
                 default = spec.make_default()
             elif spec.nullable:
                 default = None
-            params.append(_param(spec.name, input_type(spec), default))
+            params.append(_param(spec.name, input_type(spec, model), default))
         returns = model
 
         async def create_handle(self: Action, ctx: Context, **kwargs: Any) -> Any:
-            record = model(**kwargs)
+            record = model(**await resolve_references(model, kwargs))
             await record.save()
             return record
 
@@ -174,7 +187,7 @@ def _make_handle(model: type[Model], op: CrudOp, singular: str) -> Callable[...,
     elif op == "update":
         params = [_param(singular, model)]
         for spec in writable:
-            annotation: Any = input_type(spec)
+            annotation: Any = input_type(spec, model)
             # A FieldInfo as the default: pydantic uses it as the field (factory default, so no
             # non-serialisable default reaches the JSON schema).
             params.append(_param(spec.name, annotation, Field(default_factory=_new_unset, exclude_if=_is_unset)))
@@ -182,7 +195,8 @@ def _make_handle(model: type[Model], op: CrudOp, singular: str) -> Callable[...,
 
         async def update_handle(self: Action, ctx: Context, **kwargs: Any) -> Any:
             record = kwargs.pop(singular)
-            for key, value in kwargs.items():
+            sent = {key: value for key, value in kwargs.items() if value is not _UNSET}
+            for key, value in (await resolve_references(model, sent)).items():
                 if value is not _UNSET:
                     setattr(record, key, value)
             await record.save()

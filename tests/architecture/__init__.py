@@ -22,6 +22,11 @@ The rules:
   door); and no Bast module is imported by a name string, which would hide it from every rule.
 - `test_layers.py`: which internal modules may import which (the kernel, the app, the database layer).
 - `test_cycles.py`: no import-time cycle between Bast's top-level modules.
+- `test_public_ids.py`: with public ids, one resolver module (`bast.models.ids`) reads every id a client sends
+  and one output builder (`bast.models.schema`) writes every record it gets: no door, push-side or
+  caller-resolving module parses an id, looks a record up or builds an output or a cursor itself (named
+  exceptions only), and every door and push-side module is walked over an app with public ids, which must name
+  records by them and answer no primary key (a new door fails until it has a walk).
 - `test_checkers.py`: the checkers find planted violations, so no rule passes vacuously.
 
 How imports are counted (see `_imports.py`): the engine rules count every import, inside functions and

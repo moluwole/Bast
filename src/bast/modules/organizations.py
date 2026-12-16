@@ -17,12 +17,13 @@ if TYPE_CHECKING:
 class OrganizationsModule(Module):
     @override
     def install(self, app: "Bast", hooks: Hooks) -> None:
-        from bast.organizations.request import OrganizationActorResolver, OrganizationStep
+        from bast.organizations.request import OrganizationActorResolver, OrganizationArgumentClaims, OrganizationStep
 
         if hooks.actors is None:
             raise ConfigurationError("'organizations' needs the 'auth' feature's actor resolver installed first")
         hooks.callers = (*hooks.callers, OrganizationStep(app.settings))
         hooks.actors = OrganizationActorResolver(hooks.actors)
+        hooks.organization_claims = OrganizationArgumentClaims()
 
 
 MODULE: Final = OrganizationsModule(name="organizations", requires=("auth",), imports=("bast.organizations",))

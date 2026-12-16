@@ -111,3 +111,113 @@ def test_dynamic_imports_finds_every_form(source: str, literal: str | None) -> N
 
 def test_dynamic_imports_ignores_other_calls() -> None:
     assert dynamic_imports('import json\njson.loads("{}")\nimport_module = print\n') == []
+
+
+# --- test_public_ids.py: a door parsing an id, looking a record up or building an output itself ------------
+
+PLANTED_DOOR = """
+from bast.models.schema import build_output_model
+
+
+async def handle(request):
+    order = await Order.find_or_fail(int(request.path_params["id"]))
+    others = await Order.where(id=request.query_params["id"]).get()
+    named = UUID(request.headers["x-order"])
+    return build_output_model(Order).model_validate(order)
+"""
+
+
+def test_public_id_rule_reports_planted_id_parsing_lookups_and_builders() -> None:
+    from tests.architecture.test_public_ids import id_findings, violations
+
+    found = id_findings("bast.rest", PLANTED_DOOR)
+    assert sorted((f.function, f.call) for f in found) == [
+        ("handle", "UUID"),
+        ("handle", "build_output_model"),
+        ("handle", "find_or_fail"),
+        ("handle", "int"),
+        ("handle", "where(id=)"),
+    ]
+    assert len(violations(found, {})) == 5
+    allowed = {("bast.rest", "handle", call): (1, "planted") for call in ("UUID", "build_output_model", "find_or_fail", "int")}
+    assert [v.split(" calls ")[1] for v in violations(found, allowed)] == ["where(id=)"]
+    twice = id_findings("bast.rest", "def f(a, b):\n    return int(a) + int(b)\n")
+    assert len(violations(twice, {("bast.rest", "f", "int"): (1, "planted: one allowed")})) == 1
+
+
+def test_public_id_rule_ignores_the_resolver_and_other_calls() -> None:
+    from tests.architecture.test_public_ids import id_findings
+
+    through_the_resolver = (
+        "from bast.models.ids import load_record, parse_path_id\n"
+        "async def handle(model, text):\n"
+        "    record = await load_record(model, parse_path_id(model, text))\n"
+        "    return await model.where(name=text).first(), str(record.id)\n"
+    )
+    assert id_findings("bast.rest", through_the_resolver) == []
+
+
+def test_public_id_rule_reports_a_door_without_a_walk() -> None:
+    from tests.architecture.test_public_ids import unwalked
+
+    assert unwalked({"bast.rest", "bast.new_door"}, {"bast.rest"}) == ["bast.new_door"]
+    assert unwalked({"bast.rest"}, {"bast.rest", "bast.old_door"}) == []
+
+
+PLANTED_ACTION = """
+async def handle(self, ctx, key):
+    shown = shown_id(key)
+    leaked = key.id
+    row = {"id": key.id, "name": key.name, "organization_id": await shown_key(Organization, key.organization_id)}
+    row["user_id"] = leaked
+    row["owner_id"] = shown
+    ctx.emit("key.made", {"id": key.id})
+    if key is None:
+        raise InvalidInput("no", details={"user_id": "Not found"})
+    return [{"id": k.id} for k in keys], {"id": shown_id(key), "creator_id": None}
+"""
+
+
+def test_public_id_rule_reports_a_primary_key_put_into_an_answer() -> None:
+    from tests.architecture.test_public_ids import shown_id_findings, violations
+
+    found = shown_id_findings("bast.auth.actions", PLANTED_ACTION)
+    assert sorted((f.function, f.call) for f in found) == [("handle", '"id"'), ("handle", '"id"'), ("handle", '"user_id"')]
+    assert len(violations(found, {})) == 3
+
+
+def test_public_id_rule_reports_a_bare_integer_id_in_an_actions_input_or_output() -> None:
+    from typing import Annotated
+
+    from pydantic import BaseModel, Field, create_model
+
+    from bast.models.ids import model_ref, shown_ref
+    from tests.architecture.test_public_ids import Declared, bare_integer_ids
+
+    class Out(BaseModel):
+        id: int
+        organization_id: int | None
+        shown_id: shown_ref("User")  # pyright: ignore[reportInvalidTypeForm]
+        count: int
+
+    class Page(BaseModel):
+        items: list[Out]
+
+    bare = create_model("In", user_id=(Annotated[int, Field(ge=1)], ...), limit=(int, 20))
+    typed = create_model("In", user_id=(model_ref("User"), ...), organization_id=(int, ...))
+    specs = [
+        Declared("planted", bare, Page),
+        Declared("typed", typed, None, organization_argument="organization_id"),
+    ]
+    assert bare_integer_ids(specs) == [
+        "planted takes user_id: int",
+        "planted answers Out.id: int",
+        "planted answers Out.organization_id: int",
+    ]
+    assert bare_integer_ids(specs, allowed=["planted.user_id", "planted.id", "planted.organization_id"]) == []
+
+
+def test_public_id_rule_reports_a_builtin_module_without_a_walk() -> None:
+    from tests.architecture.test_public_ids import NO_IDS, BUILTIN_WALKS, unwalked
+
+    assert unwalked({"bast.auth.actions", "bast.new.actions"} - set(NO_IDS), BUILTIN_WALKS) == ["bast.new.actions"]

@@ -59,12 +59,13 @@ def write_backfill(config: Config, features: frozenset[str], name: str, slug: st
     """Write the backfill migration into the script directory of `config` and return its path.
 
     `features` are the app's (with `organizations`); the registry is configured for them again on
-    return."""
+    return, with the app's public ids."""
+    public_ids = registry.configured_public_ids()
     try:
-        before = _tables(features - {"organizations"})
-        after = _tables(features)
+        before = _tables(features - {"organizations"}, public_ids)
+        after = _tables(features, public_ids)
     finally:
-        registry.configure(features=features)
+        registry.configure(features=features, public_ids=public_ids)
     upgrade, downgrade, tenant_tables = _bodies(before, after)
     script = ScriptDirectory.from_config(config).generate_revision(rev_id(), MESSAGE, head="head")
     assert script is not None  # generate_revision returns None only from a revision hook
@@ -86,9 +87,9 @@ def write_backfill(config: Config, features: frozenset[str], name: str, slug: st
     return path
 
 
-def _tables(features: frozenset[str]) -> dict[str, Table]:
-    """The tables (in dependency order) of the registry configured for `features`."""
-    registry.configure(features=features)
+def _tables(features: frozenset[str], public_ids: str | None = None) -> dict[str, Table]:
+    """The tables (in dependency order) of the registry configured for `features` (and `public_ids`)."""
+    registry.configure(features=features, public_ids=public_ids)
     return {table.name: table for table in registry.metadata.sorted_tables}
 
 

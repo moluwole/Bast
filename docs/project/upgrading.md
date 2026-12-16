@@ -49,6 +49,64 @@ act: every read of a membership now selects or filters on it.
 
 See [Suspending members](../features/organizations.md#suspending-members).
 
+### Public ids: an option, off by default
+
+**Likelihood of impact: none unless you turn it on.** [Public ids](../models.md#public-ids) let clients name
+records by a UUID (or a slug) instead of the integer primary key. Without `public_ids` in `config/app.py` and
+without `Meta.public_id`, nothing a client sends or receives changes. Two smaller changes apply to every app:
+
+- **A callable `default=` is now called for each row.** `field(default=uuid4)` gives each row its own value.
+  Before, the callable itself was the value, which no field type can store, so no working app relied on it.
+- **`UUID` is a field type** (`uuid.UUID`): `uuid` on PostgreSQL, a 36-character string elsewhere.
+
+### Public ids for an existing table
+
+**Likelihood of impact: only when you turn public ids on for a model that has rows.** Turning `public_ids`
+on (or adding a `Meta.public_id` field) adds a column that must be unique and `NOT NULL`, and existing rows
+have no value for it. Generate the migration as for any model change, then edit it before you run it so that
+it adds the column as nullable, fills it, and only then makes it required and unique:
+
+```python
+import uuid
+
+import sqlalchemy as sa
+from alembic import op
+from sqlalchemy.dialects import mssql, mysql, postgresql
+
+from bast.models.fields import PortableUUID
+
+# The column type exactly as the generated migration wrote it: `uuid` on PostgreSQL, 36 exact characters elsewhere.
+UID = (
+    sa.String(36)
+    .with_variant(postgresql.UUID(as_uuid=True), "postgresql")
+    .with_variant(mysql.VARCHAR(36, charset="utf8mb4", collation="utf8mb4_bin"), "mysql", "mariadb")
+    .with_variant(mssql.NVARCHAR(36, collation="Latin1_General_100_BIN2"), "mssql")
+)
+
+
+def upgrade() -> None:
+    op.add_column("orders", sa.Column("uid", UID, nullable=True))
+    # PortableUUID writes a UUID as each database stores it.
+    orders = sa.table("orders", sa.column("id", sa.BigInteger), sa.column("uid", PortableUUID()))
+    connection = op.get_bind()
+    for (pk,) in connection.execute(sa.select(orders.c.id)).all():
+        connection.execute(orders.update().where(orders.c.id == pk).values(uid=uuid.uuid4()))
+    op.alter_column("orders", "uid", existing_type=UID, nullable=False)
+    op.create_unique_constraint("uq_orders_uid", "orders", ["uid"])
+```
+
+Copy the type and the constraint's name from your generated migration rather than from here (with
+`organizations` the unique constraint is on `organization_id` and `uid`). Do the same for
+`users` and `organizations` when the setting is app-wide. Clients then change too: every id they stored is
+now a public id, so ship the server and the clients' change together, or give clients a way to look the new
+ids up first.
+
+The built-in actions change with it: `revoke_api_key`, `rotate_api_key`, `revoke_mcp_token`, `assign_role`,
+`remove_member`, `suspend_member`, `reinstate_member` and `mark_notification_read` take the public
+id (GraphQL `ID`), their answers carry public ids, `notifications`' `next_before` is a sealed cursor,
+and a search filter on a belongs-to takes the target's public id, with its facets counted by it. A client that sent or stored an integer for any of them
+sends the public id instead.
+
 ## 2.0.0a1
 
 These changes are between the development snapshots of `main` and 2.0.0a1. A project started on 2.0.0a1

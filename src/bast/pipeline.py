@@ -131,7 +131,11 @@ async def run_action(
     # The policy and the audit concern the first record parameter only (the spec's resource), even
     # when it is optional and absent. Further record parameters are org-scoped but not policy-checked.
     first_param = next(iter(spec.record_params), None)
-    record_id: int | None = None if first_param is None else getattr(validated, f"{first_param}_id")
+    # The audit log keeps the primary key: a public id (`bast.models.ids`) is recorded once its record is loaded.
+    record_id: int | None = None
+    if first_param is not None:
+        named: Any = getattr(validated, f"{first_param}_id")
+        record_id = named if type(named) is int else None
     phase: _Phase = "load"
     result: Any = None
     events: list[tuple[str, Any]] = []
@@ -176,6 +180,8 @@ async def run_action(
                     inputs.update(audit_forms(spec, values))
                 phase = "run"
                 first = None if first_param is None else records[first_param]
+                if record_id is None and first is not None:
+                    record_id = _record_id(first)
                 await policies.check(spec.policy, actor, first)
                 handle = getattr(spec.action_cls(), "handle")
                 runtime = hooks.cache if spec.cached is not None else None
@@ -271,6 +277,12 @@ async def _check_organization_argument(
     claimed = getattr(validated, spec.organization_argument)
     if claimed == organization_id:
         return
+    if not isinstance(claimed, int) and organization_id is not None:  # a public id: the action gets the key
+        claims = get_hooks().organization_claims
+        if claims is not None and await claims.primary_key(claimed) == organization_id:
+            # As declared (`int`): set without validating again, which takes the public id only.
+            object.__setattr__(validated, spec.organization_argument, organization_id)
+            return
     # As the doors record a refused caller: no organization was entered, and only the claimed one is recorded.
     inputs = {"claimed_organization": str(claimed)}
     await record_audit(spec, actor, None, via, None, inputs, "denied", "PolicyDenied", credential=credential)
@@ -476,7 +488,7 @@ async def load_records(spec: ActionSpec, validated: Any) -> dict[str, Any]:
     loader = get_hooks().records
     if loader is None:
         raise ConfigurationError(f"Action {spec.name} takes record parameters: this needs the 'database' feature")
-    wanted: dict[str, int | None] = {param: getattr(validated, f"{param}_id") for param in spec.record_params}
+    wanted: dict[str, Any] = {param: getattr(validated, f"{param}_id") for param in spec.record_params}
     loaded = await loader.load(spec, {param: id_ for param, id_ in wanted.items() if id_ is not None})
     return {param: None if id_ is None else loaded[param] for param, id_ in wanted.items()}
 

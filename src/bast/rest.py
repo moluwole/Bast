@@ -12,8 +12,9 @@ Routing (everything under `/api`; `{id}` is the record id):
     any other action                 POST /api/{name}
 
 `{plural}` and `{name}` are kebab-cased (`order_items` -> `order-items`). `{id}` fills the first
-record parameter (`<param>_id`); it must be a non-negative integer of at most 18 digits, anything
-else is `not_found` (a route never reveals what an id looks like). POST and PATCH take a JSON
+record parameter (`<param>_id`); it must be a non-negative integer of at most 18 digits, or for a model
+with a public id (`bast.models.ids`) that public id (an integer then names nothing); anything else is
+`not_found` (a route never reveals what an id looks like). POST and PATCH take a JSON
 object body (an empty body is `{}`); GET and DELETE take query parameters, each at most once. The
 URL's id may not also be sent as input.
 
@@ -36,7 +37,6 @@ and status; anything else is logged on the `bast.rest` logger and answered with 
 """
 
 import logging
-import re
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
 from types import NoneType, UnionType
@@ -65,7 +65,6 @@ from bast.errors import (
     Busy,
     ConfigurationError,
     InvalidInput,
-    NotFound,
     RateLimitUnavailable,
     TooLarge,
     UnsupportedMediaType,
@@ -80,7 +79,6 @@ from bast.uploads.upload import SpooledPart, media_type
 logger = logging.getLogger("bast.rest")
 
 PREFIX: Final = "/api"
-_ID_RE: Final = re.compile(r"[0-9]{1,18}")
 _BODY_METHODS: Final = frozenset({"POST", "PATCH"})
 _INTERNAL_MESSAGE: Final = "Internal server error"
 
@@ -360,17 +358,19 @@ async def _handle(route: RestRoute, request: Request, settings: Settings, receiv
         return internal_error_response()
 
 
-def _record_id(route: RestRoute, request: Request) -> int | None:
+def _record_id(route: RestRoute, request: Request) -> Any:
+    """The URL's `{id}` as the record parameter's model names its records (`bast.models.ids.parse_path_id`:
+    its public id, or a primary key of 1-18 digits); `NotFound` for anything else."""
     if route.id_field is None:
         return None
-    value = cast(str, request.path_params.get("id", ""))
-    if not _ID_RE.fullmatch(value):
-        raise NotFound()
-    return int(value)
+    from bast.models.ids import parse_path_id  # a route with an id has a record parameter: models are loaded
+
+    first = next(iter(route.spec.record_params))
+    return parse_path_id(route.spec.record_params[first], cast(str, request.path_params.get("id", "")))
 
 
 def _read_input(  # noqa: PLR0917
-    route: RestRoute, request: Request, method: str, record_id: int | None, received: _Body, max_json_depth: int
+    route: RestRoute, request: Request, method: str, record_id: Any, received: _Body, max_json_depth: int
 ) -> dict[str, Any]:
     raw: dict[str, Any]
     if method in _BODY_METHODS:

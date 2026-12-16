@@ -2,9 +2,9 @@
 
 from datetime import datetime
 from decimal import Decimal
-from typing import TYPE_CHECKING, Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any, Optional
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, PlainSerializer, create_model
+from pydantic import AwareDatetime, BaseModel, BeforeValidator, ConfigDict, Field, PlainSerializer, create_model
 
 from bast._redaction import MODEL_TAG
 from bast.models.fields import DECIMAL_PRECISION, DECIMAL_SCALE, FieldSpec
@@ -23,14 +23,21 @@ _InputDecimal = Annotated[Decimal, Field(max_digits=DECIMAL_PRECISION, decimal_p
 _OutputDecimal = Annotated[Decimal, PlainSerializer(_decimal_to_str, return_type=str, when_used="json")]
 
 
-def input_type(spec: FieldSpec) -> Any:
+def input_type(spec: FieldSpec, model: "type[Model] | None" = None) -> Any:
     """The annotation a client-sent value of this field is validated against, in every generated input.
 
     Shared by `Model.input_model()` and the generated CRUD actions (`bast.crud`), so the two never
     disagree: a bounded `str` carries its `max_length`, a `Decimal` the column's precision and
-    scale, a `datetime` must be timezone-aware.
+    scale, a `datetime` must be timezone-aware, and a belongs-to's `<name>_id` of `model` names its
+    target as the target's records are named (`bast.models.ids.record_ref`: its public id when it has one).
     """
     tp: Any = spec.python_type
+    relation = None if model is None or spec.relation is None else model.__bast__.relations.get(spec.relation)
+    if relation is not None and relation.target is not None:
+        from bast.models.ids import record_ref
+
+        ref: Any = record_ref(relation.target)
+        return ref | None if spec.nullable else ref
     if tp is Decimal:
         tp = _InputDecimal
     elif tp is datetime:
@@ -54,27 +61,52 @@ def build_input_model(model: type["Model"], *, partial: bool) -> type[BaseModel]
             # Omitted fields stay unset (use `model_dump(exclude_unset=True)`); explicit null is
             # still rejected for non-nullable fields because the default is not validated.
             default: Any = None
+        elif spec.default_is_factory:  # `default=uuid4`: a new value for each input, never one shared
+            default = Field(default_factory=spec.default)
         elif spec.has_default:
             default = spec.make_default()
         elif spec.nullable:
             default = None
         else:
             default = ...
-        fields[spec.name] = (input_type(spec), default)
+        fields[spec.name] = (input_type(spec, model), default)
     suffix = "Patch" if partial else "Input"
     built = create_model(f"{model.__name__}{suffix}", __config__=ConfigDict(extra="forbid"), **fields)
     setattr(built, MODEL_TAG, model)  # the way back to `model`, for audit redaction of its hidden fields
     return built
 
 
+def _as_text(value: Any) -> Any:
+    """A public id read from a record (a `UUID`, or the slug) as text; anything else (None) left to fail."""
+    return value if value is None or isinstance(value, str) else str(value)
+
+
+_PublicId = Annotated[str, BeforeValidator(_as_text)]
+"""A public id as a client sees it: text (a UUID's hyphenated form, or the slug itself)."""
+
+
 def build_output_model(model: type["Model"]) -> type[BaseModel]:
+    """The one output model of `model`, every door's (REST, GraphQL, MCP, WebSocket): what a client may read.
+
+    Without a public id: `id`, the visible fields, `organization_id` on a tenant model, the timestamps. With
+    one (`bast.models.ids`): `id` is the public id (the field itself is not repeated), and `organization_id`
+    the organization's (left out when the organization has none). Either way, a belongs-to's `<name>_id` is
+    its target's public id when the target has one: no model's output shows another's primary key."""
     info = model.__bast__
-    fields: dict[str, Any] = {"id": (int, ...)}
+    public = info.public_id
+    references = info.public_references
+    fields: dict[str, Any] = {"id": (int, ...) if public is None else (_PublicId, Field(validation_alias=public))}
     for spec in info.fields.values():
-        if spec.hidden:  # secrets never leave through a door
+        if spec.hidden or spec.name == public:  # secrets never leave through a door; the public id is `id`
+            continue
+        if spec.name in references:
+            reference: Any = Optional[_PublicId] if spec.nullable else _PublicId  # noqa: UP045  # Annotated has no `|`
+            fields[spec.name] = (reference, Field(validation_alias=references[spec.name]))
             continue
         fields[spec.name] = (_output_type(spec), ...)
-    if info.tenant:
+    if info.tenant and "organization_id" in references:
+        fields["organization_id"] = (_PublicId, Field(validation_alias=references["organization_id"]))
+    elif info.tenant and public is None:
         fields["organization_id"] = (int, ...)
     fields["created_at"] = (datetime, ...)
     fields["updated_at"] = (datetime, ...)

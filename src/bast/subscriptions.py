@@ -172,7 +172,8 @@ def record_change(
             "organization": organization,
             "key": f"model/{info.plural}/{event}",
             "model": info.plural,
-            "id": identity,
+            "id": identity,  # inside Bast only: a client is told the public id, with one
+            **({} if info.public_id is None else {"named": str(getattr(obj, info.public_id))}),
         },
     )
 

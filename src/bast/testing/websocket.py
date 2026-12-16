@@ -231,7 +231,7 @@ class RealtimeSocket(TestWebSocket):
         return f"{prefix}{self._ids}"
 
     async def auth(
-        self, *, token: str | None = None, api_key: str | None = None, organization: int | None = None
+        self, *, token: str | None = None, api_key: str | None = None, organization: int | str | None = None
     ) -> dict[str, Any]:
         """Send `auth`; the answer (`ready`, kept as `.ready`, or an `error`)."""
         sent: dict[str, Any] = {"type": "auth"}

@@ -1,7 +1,9 @@
 """Field options, field metadata, and the mapping from Python types to columns."""
 
 import copy
+import re
 import types
+import uuid
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal
@@ -10,6 +12,7 @@ from typing import Any, Final, Literal, Union, get_args, get_origin
 from sqlalchemy import JSON, BigInteger, Boolean, Date, DateTime, Float, Integer, Numeric, String, Text, func
 from sqlalchemy.dialects import mssql, mysql, oracle
 from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import UUID as PostgresUUID
 from sqlalchemy.engine import Dialect
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.sql import expression
@@ -114,8 +117,16 @@ class FieldSpec:
     def has_default(self) -> bool:
         return self.default is not MISSING
 
+    @property
+    def default_is_factory(self) -> bool:
+        """The default is a callable (`default=uuid4`): called for each new record, never shared."""
+        return callable(self.default)
+
     def make_default(self) -> Any:
-        """A fresh copy of the default, so mutable defaults are never shared."""
+        """A fresh default: the callable's result (`default=uuid4`), else a copy of the value, so mutable
+        defaults are never shared."""
+        if self.default_is_factory:
+            return self.default()
         return copy.deepcopy(self.default)
 
 
@@ -150,6 +161,54 @@ class UTCDateTime(TypeDecorator[datetime]):
         return _as_utc(value)
 
 
+
+
+UUID_TEXT_LENGTH: Final = 36
+"""A UUID as text: 32 hexadecimal digits and 4 hyphens, the form stored off PostgreSQL."""
+
+
+class PortableUUID(TypeDecorator[uuid.UUID]):
+    """`uuid.UUID` values on every backend: PostgreSQL's native `uuid`; elsewhere a 36-character string that
+    compares exactly (`_portable_string(..., exact=True)`: `utf8mb4_bin` on MySQL and MariaDB, a binary
+    collation on SQL Server, whose own UNIQUEIDENTIFIER sorts in another order than its text). Stored as the
+    lower-case hyphenated form, so equal UUIDs are equal text; read back as a `uuid.UUID`. A bound value may
+    be a `UUID` or its text form (any letter case); anything else is a ValueError (a query's input error)."""
+
+    impl = String(UUID_TEXT_LENGTH)
+    cache_ok = True
+
+    def load_dialect_impl(self, dialect: Dialect) -> TypeEngine[Any]:
+        if dialect.name == "postgresql":
+            return dialect.type_descriptor(PostgresUUID(as_uuid=True))
+        return dialect.type_descriptor(_portable_string(UUID_TEXT_LENGTH, exact=True))
+
+    def process_bind_param(self, value: Any, dialect: Dialect) -> Any:
+        if value is None:
+            return None
+        parsed = as_uuid(value)
+        return parsed if dialect.name == "postgresql" else str(parsed)
+
+    def process_result_value(self, value: Any, dialect: Dialect) -> uuid.UUID | None:
+        if value is None:
+            return None
+        return value if isinstance(value, uuid.UUID) else uuid.UUID(str(value))
+
+
+_UUID_TEXT: Final = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", re.ASCII)
+"""A UUID's one text form, up to letter case: ASCII hexadecimal digits in groups of 8-4-4-4-12."""
+
+
+def as_uuid(value: Any) -> uuid.UUID:
+    """`value` as a UUID: a `uuid.UUID`, or its text form (hyphenated 8-4-4-4-12, any letter case), so one
+    record has one text form up to case; ValueError or TypeError otherwise (an int or bytes too: a UUID is
+    never taken from a number)."""
+    if isinstance(value, uuid.UUID):
+        return value
+    if not isinstance(value, str):
+        raise TypeError("not a UUID")
+    if _UUID_TEXT.fullmatch(value) is None:
+        raise ValueError("not a UUID")
+    return uuid.UUID(value)
 
 
 def _as_utc(value: datetime | None) -> datetime | None:
@@ -220,6 +279,8 @@ def column_type(python_type: Any, max_length: int | None, *, keyed: bool = False
         return _portable_string(max(len(choice) for choice in choices), exact=keyed)
     if is_json_dict(python_type):
         return JSON().with_variant(JSONB(), "postgresql")
+    if python_type is uuid.UUID:
+        return PortableUUID()
     if isinstance(python_type, type) and python_type in _SCALAR_TYPES:
         return _SCALAR_TYPES[python_type]
     raise UnsupportedType

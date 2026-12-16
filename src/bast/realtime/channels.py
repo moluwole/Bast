@@ -4,9 +4,10 @@ A topic is an exact name declared with a policy, checked with no record when a c
 
     realtime.channel("alerts", policy="alerts.read")
 
-A record channel exists for every model the app serves a CRUD `get` for: `orders.42` is order 42, and
-subscribing to it needs what `get_order` needs (the record visible in the connection's organization through
-the list scopes, then the `get` policy for it).
+A record channel exists for every model the app serves a CRUD `get` for: `orders.42` is order 42 (with a
+public id, `orders.<its public id>`: the integer names nothing), and subscribing to it needs what `get_order`
+needs (the record visible in the connection's organization through the list scopes, then the `get` policy for
+it).
 
 Publishing (`publish`, `publish_record`) happens inside a context (an action, a job, `bast.context`) and
 queues an event, so nothing leaves unless its transaction commits. Every channel is per organization: a
@@ -44,9 +45,11 @@ PUBLISH_EVENT: Final = "bast.realtime.publish"
 DEFAULT_EVENT: Final = "published"
 """A topic publication's `event` when none is given."""
 
-RECORD_CHANNEL: Final = re.compile(r"^([a-z][a-z0-9_]*)\.([1-9][0-9]{0,17})\Z")
-"""A record channel: `<model plural>.<id>`, the id written as `str(id)` (no leading zero), so one record has one
-channel name."""
+RECORD_CHANNEL: Final = re.compile(
+    r"^([a-z][a-z0-9_]*)\.([1-9][0-9]{0,17}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\Z"
+)
+"""A record channel: `<model plural>.<id>`, the id written as `str(id)` (no leading zero; a UUID public id in its
+lowercase canonical form), so one record has one channel name. A topic may not look like one."""
 
 _TOPIC_NAME: Final = re.compile(r"^[a-z][a-z0-9_.:-]{0,199}\Z")
 _EVENT_NAME: Final = re.compile(r"^[a-z][a-z0-9_.:-]{0,63}\Z")
@@ -121,10 +124,10 @@ def publish(
 
 
 def publish_record(record: object, *, event: str = "updated", organization_id: int | None = None) -> None:
-    """Tell the subscribers of `record`'s channel (`"<plural>.<id>"`) about it once the current transaction
-    commits, as `event`. The record itself is not sent through the broker: each receiver reads it again, as
-    themselves, and gets it only when their `get` policy and list scopes allow. `event="deleted"` sends only
-    `{"id": ...}`, to whoever is subscribed. The organization is the record's (a tenant model's), else the
+    """Tell the subscribers of `record`'s channel (`"<plural>.<id>"`, with a public id `"<plural>.<public id>"`)
+    about it once the current transaction commits, as `event`. The record itself is not sent through the
+    broker: each receiver reads it again, as themselves, and gets it only when their `get` policy and list
+    scopes allow. `event="deleted"` sends only `{"id": ...}` (the public id, with one), to whoever is subscribed. The organization is the record's (a tenant model's), else the
     context's, or `organization_id`."""
     ctx = current_context()
     info: Any = getattr(type(record), "__bast__", None)
@@ -136,15 +139,18 @@ def publish_record(record: object, *, event: str = "updated", organization_id: i
     if organization is None:
         own = getattr(record, "organization_id", None) if info.tenant else None
         organization = own if isinstance(own, int) else ctx.organization_id
+    public = getattr(info, "public_id", None)
+    named = record_id if public is None else str(getattr(record, public))  # what a client names it by
     ctx.emit(
         PUBLISH_EVENT,
         {
             "kind": "record",
             "organization": organization,
-            "channel": f"{info.plural}.{record_id}",
+            "channel": f"{info.plural}.{named}",
             "event": event,
             "model": info.plural,
-            "id": record_id,
+            "id": record_id,  # read again by it, inside Bast: never sent to a client
+            "named": named,
         },
     )
 

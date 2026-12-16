@@ -26,6 +26,7 @@ fields declared `field(requires=...)`, and whether the model exists at all
 
 import builtins
 import sys
+import uuid
 from dataclasses import dataclass, replace
 from dataclasses import field as dataclass_field
 from datetime import UTC, datetime
@@ -66,7 +67,10 @@ if TYPE_CHECKING:
 Operation = Literal["list", "get", "create", "update", "delete"]
 OPERATIONS: Final[frozenset[str]] = frozenset({"list", "get", "create", "update", "delete"})
 META_OPTIONS: Final[frozenset[str]] = frozenset(
-    {"table", "global_model", "expose", "tools", "plural", "requires", "excluded_by", "cached", "subscriptions", "search"}
+    {
+        "table", "global_model", "expose", "tools", "plural", "requires", "excluded_by", "cached", "subscriptions",
+        "search", "public_id",
+    }
 )
 
 
@@ -109,6 +113,15 @@ class ModelInfo:
     """`Meta.subscriptions`: the changes a client may subscribe to over GraphQL."""
     search: "SearchSpec | None" = None
     """`Meta.search`: what is searched, filtered and faceted, checked at declaration."""
+    declared_public_id: str | None = None
+    """`Meta.public_id`: the field that is the model's public id, whatever the app's `public_ids`."""
+    public_id: str | None = None
+    """The field clients see as `id` instead of the primary key (`Meta.public_id`, else the app's `public_ids`),
+    set by `registry.configure()`; None: the primary key is the id clients see. See `bast.models.ids`."""
+    public_references: dict[str, str] = dataclass_field(default_factory=lambda: {})
+    """Each `<name>_id` column (a belongs-to's, and `organization_id`) whose target has a public id, by the
+    mapped attribute holding that target's public id (`bast.models.ids.reference_attribute`), set by
+    `registry.configure()`: what the output shows for the column."""
     fields: dict[str, FieldSpec] = dataclass_field(default_factory=lambda: {})
     relations: dict[str, Relation] = dataclass_field(default_factory=lambda: {})
     tenant: bool = False
@@ -134,11 +147,13 @@ class ModelInfo:
         """Whether the model exists in an app with `features` (its `Meta.requires` and `excluded_by`)."""
         return set(self.requires) <= features and not set(self.excluded_by) & features
 
-    def apply_features(self, features: frozenset[str]) -> None:
-        """Set `fields`, `relations` and `tenant` to what exists with `features`.
+    def apply_features(self, features: frozenset[str], public_ids: str | None = None) -> None:
+        """Set `fields`, `relations`, `tenant` and `public_id` to what exists with `features` and the app's
+        `public_ids` (the field name every model's public id has, or None).
 
         A field or belongs-to whose `requires` is off is left out; such a belongs-to's `<name>_id`
-        stays as a plain column if the model annotates it."""
+        stays as a plain column if the model annotates it. With `public_ids` and no `Meta.public_id`, the
+        model's public id is its field of that name, generated when it declares none (`public_id_field`)."""
         fields: dict[str, FieldSpec] = {}
         for name, spec in self.declared_fields.items():
             if spec.requires is None or spec.requires in features:
@@ -152,8 +167,50 @@ class ModelInfo:
             if relation.requires is None or relation.requires in features
         }
         self.tenant = not self.global_model and "organizations" in features
+        self.public_id = None
+        self.public_references = {}
+        name = self.declared_public_id or public_ids
+        if name is not None:
+            spec = fields.get(name)
+            if spec is None:
+                if self.declared_public_id is not None or name in self.relations or name in _GENERATED_COLUMNS:
+                    raise ConfigurationError(
+                        f"{self.name}.Meta.public_id names {name!r}, which is not a field"
+                        if self.declared_public_id is not None
+                        else f"{self.name}: public_ids names {name!r}, which this model uses for something else"
+                    )
+                spec = fields[name] = public_id_field(name)
+            _check_public_id(f"{self.name}.{name}", spec)
+            self.public_id = name
         self.schemas.clear()
         self.adapters.clear()
+
+
+_GENERATED_COLUMNS: Final = frozenset({"id", "created_at", "updated_at", "organization_id"})
+
+
+def public_id_field(name: str) -> FieldSpec:
+    """The public id a model gets from the app's `public_ids` when it declares no field of that name:
+    `<name>: UUID = field(unique=True, default=uuid4, read_only=True)` (unique within the organization on a
+    tenant model, as any unique field is)."""
+    return FieldSpec(name=name, python_type=uuid.UUID, nullable=False, default=uuid.uuid4, unique=True, read_only=True)
+
+
+def _check_public_id(where: str, spec: FieldSpec) -> None:
+    """A public id identifies one record for good: a plain, unique, non-null, visible UUID or str field."""
+    problem = None
+    if spec.relation is not None:
+        problem = "cannot be a relation's id column"
+    elif spec.python_type is not uuid.UUID and spec.python_type is not str:
+        problem = "must be a UUID or a str field"
+    elif not spec.unique:
+        problem = "must be unique (field(unique=True))"
+    elif spec.nullable:
+        problem = "cannot be nullable"
+    elif spec.hidden:
+        problem = "cannot be hidden: clients use it to name the record"
+    if problem is not None:
+        raise ConfigurationError(f"{where}: a public id {problem}")
 
 
 class Model:
@@ -206,6 +263,29 @@ class Model:
     async def find_or_fail(cls, id: int) -> Self:
         """The record with this id in the current scope; raises NotFound otherwise."""
         record = await cls.query().where(id=id)._only()  # pyright: ignore[reportPrivateUsage]
+        if record is None:
+            raise NotFound(f"{cls.__name__} not found")
+        return record
+
+    @classmethod
+    async def _load_input(cls, value: Any) -> Self:
+        """For framework use (the record loader): the record a validated input id names (`bast.models.ids`)."""
+        from bast.models.ids import load_record
+
+        return cast(Self, await load_record(cls, value))
+
+    @classmethod
+    async def find_by_public_id(cls, value: Any) -> Self | None:
+        """The record with this public id (`Meta.public_id`, or the app's `public_ids`) in the current scope, or
+        None (also for a value that is no public id of this model). `ConfigurationError` without a public id."""
+        from bast.models.ids import find_by_public_id
+
+        return cast(Self | None, await find_by_public_id(cls, value))
+
+    @classmethod
+    async def find_by_public_id_or_fail(cls, value: Any) -> Self:
+        """The record with this public id in the current scope; raises NotFound otherwise."""
+        record = await cls.find_by_public_id(value)
         if record is None:
             raise NotFound(f"{cls.__name__} not found")
         return record
@@ -361,6 +441,7 @@ class _Meta:
     cached: "dict[str, Cached]" = dataclass_field(default_factory=lambda: {})
     subscriptions: tuple[Literal["created", "updated", "deleted"], ...] = ()
     search: Any = None  # the raw `Meta.search`, parsed once the fields are known
+    public_id: str | None = None
 
 
 def _subscription_events(
@@ -458,9 +539,12 @@ def _parse_meta(cls: type) -> _Meta:
     subscriptions = _subscription_events(
         f"{cls.__name__}.Meta.subscriptions", options.get("subscriptions"), expose
     )
+    public_id = options.get("public_id")
+    if public_id is not None and (not isinstance(public_id, str) or not public_id):
+        raise ConfigurationError(f"{cls.__name__}.Meta.public_id must be a string: the name of a field")
     return _Meta(
         table, plural, global_model, expose, requires, excluded_by, tools, cached, subscriptions,
-        options.get("search"),
+        options.get("search"), public_id,
     )
 
 
@@ -628,6 +712,7 @@ def _declare(cls: type[Model]) -> None:
         cached=meta.cached,
         subscriptions=meta.subscriptions,
         search=search,
+        declared_public_id=meta.public_id,
     )
     registry.register(cls)
 
@@ -795,7 +880,7 @@ def _columns(
         sa_type = ID_TYPE if spec.relation else column_type(spec.python_type, spec.max_length, keyed=in_key)
         default: Any = None
         if spec.has_default:
-            default = spec.make_default if isinstance(spec.default, dict | list) else spec.default
+            default = spec.make_default if isinstance(spec.default, dict | list) or spec.default_is_factory else spec.default
         items.append(
             Column(
                 spec.name,

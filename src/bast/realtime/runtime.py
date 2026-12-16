@@ -22,7 +22,7 @@ from bast.hooks import Caller, get_hooks
 from bast.errors import BastError, NotFound, PolicyDenied
 from bast.realtime import CloseCode
 from bast.realtime.broker import Broker, MemoryBroker, RedisBroker
-from bast.realtime.channels import RECORD_CHANNEL, topic_policy
+from bast.realtime.channels import topic_policy
 from bast.realtime.connection import CONNECT_SPEC, BaseConnection, Connection
 from bast.realtime.hub import Hub
 from bast.realtime.protocol import push
@@ -193,17 +193,23 @@ class Realtime:
         if policy is not None:
             await policies.check(policy, actor, None)
             return
-        matched = RECORD_CHANNEL.match(channel)
-        spec = self._records.get(matched.group(1)) if matched else None
-        if matched is None or spec is None or spec.resource is None:
+        from bast.models.ids import load_record, parse_path_id
+
+        plural, _, named = channel.partition(".")
+        spec = self._records.get(plural) if named else None
+        if spec is None or spec.resource is None:
             raise NotFound("Unknown channel")
+        value = parse_path_id(spec.resource, named)  # NotFound for what names no record of it
+        if str(value) != named:  # one record, one channel name: its canonical form only
+            raise NotFound()
         async with open_context(
             actor=actor, org=organization_id, via="websocket", label="realtime.subscribe",
             defer_events=True, read_only=True, audit_writes=False,
         ):
-            record = await spec.resource.where(id=int(matched.group(2))).first()
-            if record is None:
-                raise NotFound()
+            try:
+                record = await load_record(spec.resource, value)
+            except NotFound:
+                raise NotFound() from None
             await policies.check(spec.policy, actor, record)
 
     async def receive(self, published: dict[str, Any]) -> None:
@@ -297,7 +303,7 @@ class Realtime:
             _send(receivers, channel, push(channel, event, dumps(published.get("data"))))
             return
         if event == "deleted":
-            _send(receivers, channel, push(channel, event, dumps({"id": published["id"]})))
+            _send(receivers, channel, push(channel, event, dumps({"id": published.get("named", published["id"])})))
             return
         spec = self._records.get(published["model"])
         if spec is None or spec.resource is None:
@@ -337,7 +343,7 @@ class Realtime:
                 return
             # Only to the record's own subscribers, as its id, never re-read; its `updated(id)` subscribers end.
             for connection in await self._settled(self._graphql_holders([scoped], organization)):
-                connection.deliver(scoped, None, record_id)
+                connection.deliver(scoped, None, published.get("named", record_id))  # the id a client knows
             watched = _updated_key(message_key, record_id)
             for connection in await self._settled(self._graphql_holders([watched], organization)):
                 connection.gone(watched)
@@ -523,7 +529,9 @@ class Realtime:
             defer_events=True, read_only=True, audit_writes=False,
             statement_timeout=self.statement_timeout,
         ):
-            record = await spec.resource.where(id=record_id).first()
+            from bast.models.ids import find_by_key
+
+            record = await find_by_key(spec.resource, record_id)  # the key the publication carried
             if record is None:
                 return None
             try:

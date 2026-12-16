@@ -101,6 +101,7 @@ from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
+from uuid import UUID
 from tempfile import SpooledTemporaryFile
 from typing import (
     TYPE_CHECKING,
@@ -310,6 +311,10 @@ def _value_type(tp: Any) -> Any:
     """The GraphQL type (as a Strawberry annotation) of a non-model value; JSON when nothing fits."""
     if tp is bool or tp is int or tp is float or tp is str:
         return tp
+    if getattr(tp, "__bast_record_ref__", False):  # an id naming a record (`bast.models.ids.record_ref`)
+        return strawberry.ID if tp.takes_public_id() else int
+    if tp is UUID:
+        return str
     if tp is Decimal:
         return str
     if tp is datetime:
@@ -1554,11 +1559,14 @@ class _Builder:
                 )
             names[graphql_name] = python_name
 
+        # With a public id (`bast.models.ids`) the output's `id` and its references' `<name>_id` are public ids: `ID`.
+        public_ids = {*model.__bast__.public_references, *(("id",) if model.__bast__.public_id is not None else ())}
         for name, info in model.output_model().model_fields.items():
             tp, nullable = _unwrap_optional(info.annotation)
             graphql_name = camel(name)
             claim(graphql_name, name)
-            annotations[name] = _nullable(_value_type(tp) if not is_json_dict(tp) else JSON, nullable)
+            value_type = strawberry.ID if name in public_ids else _value_type(tp) if not is_json_dict(tp) else JSON
+            annotations[name] = _nullable(value_type, nullable)
             setattr(cls, name, strawberry.field(name=graphql_name))
         for relation in model.__bast__.relations.values():
             target = relation.target

@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from sqlalchemy import Table, event, func, insert, select
+from sqlalchemy import Table, event, func, insert, select, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 
@@ -198,9 +198,6 @@ def test_worker_database_url_without_a_server_database(tmp_path: Path) -> None:
     assert worker_database_url(sqlite, "gw0") == sqlite  # a SQLite file is per test already
     mssql = "mssql+aioodbc://sa:pw@h:1433/bast_test?driver=ODBC+Driver+18+for+SQL+Server"
     assert worker_database_url(mssql, "") == mssql  # not under xdist
-    with pytest.raises(pytest.UsageError, match="SQL Server") as refused:
-        worker_database_url(mssql, "gw0")
-    assert "pw@" not in str(refused.value)
     with pytest.raises(pytest.UsageError, match="must name a database"):
         worker_database_url("postgresql+asyncpg://u@h", "gw0")
 
@@ -284,8 +281,8 @@ async def test_empty_tables_handles_foreign_keys(engine: AsyncEngine) -> None:
 
 
 @pytest.mark.skipif(
-    not os.environ.get("TEST_DATABASE_URL", "").startswith(("postgresql", "mysql", "mariadb")),
-    reason="needs a Postgres, MySQL or MariaDB TEST_DATABASE_URL",
+    not os.environ.get("TEST_DATABASE_URL", "").startswith(("postgresql", "mysql", "mariadb", "mssql")),
+    reason="needs a Postgres, MySQL, MariaDB or SQL Server TEST_DATABASE_URL",
 )
 def test_worker_database_url_creates_the_worker_database() -> None:
     # Synchronous, as in pytest_configure: it runs its own event loop.
@@ -299,11 +296,22 @@ def test_worker_database_url_creates_the_worker_database() -> None:
         engine = create_engine(worker_url)
         try:
             async with engine.connect() as conn:
+                if conn.dialect.name == "mssql":  # Bast requires read committed snapshot isolation there
+                    snapshot = text("SELECT is_read_committed_snapshot_on FROM sys.databases WHERE name = DB_NAME()")
+                    assert (await conn.execute(snapshot)).scalar_one()
                 return (await conn.execute(select(1))).scalar_one()
         finally:
             await engine.dispose()
 
     assert asyncio.run(probe()) == 1
+
+
+def test_worker_database_url_reports_a_sql_server_it_cannot_reach() -> None:
+    url = "mssql+aioodbc://sa:secret_pw@127.0.0.1:1/bast_test?driver=ODBC+Driver+18+for+SQL+Server&LoginTimeout=1"
+    pytest.importorskip("aioodbc", exc_type=ImportError)  # ImportError: no ODBC library here
+    with pytest.raises(pytest.UsageError, match="bast_test_gw0") as refused:
+        worker_database_url(url, "gw0")
+    assert "secret_pw" not in str(refused.value)
 
 
 async def test_wait_for_full_text_returns_at_once_without_a_full_text_catalog(monkeypatch: pytest.MonkeyPatch) -> None:

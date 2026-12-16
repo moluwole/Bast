@@ -254,8 +254,8 @@ jobs:
   test-mssql:
     # Pinned: Microsoft's apt repository fails its signature check on newer runner images.
     runs-on: ubuntu-24.04
-    # 45, not 30: the serial suite alone takes over 20 minutes here, and the full-text image and the search proofs
-    # add about 9. A hang still fails the job.
+    # 45, not 30: the full-text image build and the serial search proofs take a fixed share before the suite, which
+    # runs under -n auto. A hang still fails the job.
     timeout-minutes: 45
     strategy:
       matrix:
@@ -339,7 +339,7 @@ jobs:
             --deselect tests/search/test_tables.py::test_mysql_text_is_case_insensitive | tee proofs.txt
           if grep -q SKIPPED proofs.txt; then echo "a live SQL Server proof was skipped" >&2; exit 1; fi
       # tests/search already ran in the proofs step, with every SQL Server test required to run: not twice.
-      - run: uv run pytest -v --ignore=tests/search  # serial: bast.testing.database.worker_database_url has no per-worker databases on SQL Server yet
+      - run: uv run pytest -n auto --ignore=tests/search  # one worker per CPU; tests/conftest.py gives each its own database (`<name>_gw<n>`) and Redis db
 
   # CPython 3.12.3 is Ubuntu 24.04's system Python; its email parser differs from later 3.12 releases
   # (it crashes on some malformed addresses and accepts domain literals), so the address rule runs on it too.

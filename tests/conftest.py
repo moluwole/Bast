@@ -75,13 +75,13 @@ suite proves that with it off nothing changes."""
 
 
 def pytest_configure(config: pytest.Config) -> None:
-    """Under `pytest -n` (pytest-xdist), give each worker its own database (Postgres, MySQL, MariaDB) and Redis db.
+    """Under `pytest -n` (pytest-xdist), give each worker its own database (Postgres, MySQL, MariaDB, SQL Server) and Redis db.
 
     The suite shares one `TEST_DATABASE_URL` database (fixtures create and drop every table in it) and
     one `TEST_REDIS_URL` keyspace (flushed around each Redis test), so parallel workers would wipe each
     other's state. Each worker rewrites both variables before any test reads them: the database becomes
     `<name>_<worker>`, created when missing (`bast.testing.database.worker_database_url`: Postgres,
-    MySQL and MariaDB; SQL Server is refused); Redis gets db `<worker number> + 1`. Serial runs are unchanged."""
+    MySQL, MariaDB and SQL Server); Redis gets db `<worker number> + 1`. Serial runs are unchanged."""
     worker = os.environ.get("PYTEST_XDIST_WORKER")  # gw0, gw1, ... in a worker; unset otherwise
     if not worker:
         return

@@ -14,7 +14,7 @@ The tables are those of `bast.models.registry.metadata` as it is configured: bui
 (`Bast(...)`) configures it for the app's features, so build the app first.
 
 Under pytest-xdist, `worker_database_url(url, worker)` gives each worker its own database on
-Postgres, MySQL and MariaDB (the pytest plugin does it itself). SQL Server is not supported under xdist yet: run its tests serially.
+Postgres, MySQL, MariaDB and SQL Server (the pytest plugin does it itself).
 
 SQLAlchemy and pytest are imported when a function needs them, so importing this module costs nothing.
 """
@@ -257,7 +257,9 @@ def worker_database_url(url: str, worker: str) -> str:
     - Postgres: the database `<name>_<worker>` on the same server, created when missing.
     - MySQL and MariaDB: the same, with `CREATE DATABASE IF NOT EXISTS`; the account needs the
       CREATE privilege, or a pytest.UsageError says so.
-    - SQL Server: not supported yet, a pytest.UsageError (run its tests without `-n`).
+    - SQL Server: the same, created from `master` with `READ_COMMITTED_SNAPSHOT ON` (read committed
+      snapshot isolation, which Bast requires there); the login needs CREATE DATABASE (or ALTER on an
+      existing one), or a pytest.UsageError says so.
     - SQLite and anything else: `url` (a SQLite file is per test already).
 
     The worker databases are kept between runs (a local server collects `<name>_gw0`, `_gw1`, ...)."""
@@ -267,17 +269,15 @@ def worker_database_url(url: str, worker: str) -> str:
 
     base = _parse(url)
     backend = base.get_backend_name()
-    if backend == "mssql":
-        raise pytest.UsageError(
-            "SQL Server test databases are not per xdist worker yet: run the tests without pytest -n (pytest-xdist)"
-        )
-    if backend != "postgresql" and backend not in MYSQL_FAMILY:
+    if backend not in ("postgresql", "mssql") and backend not in MYSQL_FAMILY:
         return url
     if not base.database:
         raise pytest.UsageError("The test database URL must name a database to run under pytest -n")
     name = f"{base.database}_{worker}"
     if backend == "postgresql":
         _create_postgres_database(base, name)
+    elif backend == "mssql":
+        _create_mssql_database(base, name)
     else:
         _create_mysql_database(base, name)
     return base.set(database=name).render_as_string(hide_password=False)
@@ -338,6 +338,51 @@ def _create_mysql_database(base: "URL", name: str) -> None:
         raise pytest.UsageError(
             f"Could not create the test database {name!r} for this xdist worker ({failure}). Give the account "
             "the CREATE privilege, create the database yourself, or run the tests without pytest -n."
+        )
+
+
+def _create_mssql_database(base: "URL", name: str) -> None:
+    """Create `name` on the SQL Server `base` names, from `master`, with read committed snapshot isolation on.
+
+    `CREATE DATABASE` and `ALTER DATABASE` cannot run in a transaction, so the connection is in autocommit.
+    `WITH NO_WAIT` makes turning snapshot isolation on fail at once, instead of waiting forever, when another
+    connection is using the database (another run on the same worker database)."""
+    import asyncio
+
+    import pytest
+    from sqlalchemy import text
+    from sqlalchemy.exc import DBAPIError
+
+    from bast.database.engine import create_engine
+
+    async def create() -> str | None:
+        engine = create_engine(base.set(database="master"), isolation_level="AUTOCOMMIT")
+        try:
+            quoted = engine.dialect.identifier_preparer.quote_identifier(name)
+            async with engine.connect() as conn:
+                found = text("SELECT is_read_committed_snapshot_on FROM sys.databases WHERE name = :name")
+                snapshot = (await conn.execute(found, {"name": name})).scalar()
+                if snapshot is None:
+                    try:
+                        await conn.execute(text(f"CREATE DATABASE {quoted}"))
+                    except DBAPIError as exc:
+                        if "1801" not in str(exc.orig):  # 1801: created by another process since the check
+                            raise
+                    snapshot = (await conn.execute(found, {"name": name})).scalar()
+                if not snapshot:
+                    await conn.execute(text(f"ALTER DATABASE {quoted} SET READ_COMMITTED_SNAPSHOT ON WITH NO_WAIT"))
+        except DBAPIError as exc:
+            return str(exc.orig)
+        finally:
+            await engine.dispose()
+        return None
+
+    failure = asyncio.run(create())
+    if failure is not None:
+        raise pytest.UsageError(
+            f"Could not create the test database {name!r} for this xdist worker ({failure}). Give the login "
+            "CREATE DATABASE, create the database yourself with READ_COMMITTED_SNAPSHOT ON, or run the tests "
+            "without pytest -n."
         )
 
 

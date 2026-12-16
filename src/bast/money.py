@@ -12,16 +12,19 @@ places than its currency has is refused, because a silent round is a silent wron
 Imports only the standard library and `bast.errors`."""
 
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from decimal import Decimal
 from types import MappingProxyType
 from typing import Final
 
+from bast.errors import ConfigurationError
+
 MINOR_UNITS_MAX: Final = 2**63 - 1
 """The largest amount, in minor units, that fits a signed 64-bit database column (`BIGINT`)."""
 
 _CODE: Final = re.compile(r"[A-Z]{3}")
+_COUNTRY: Final = re.compile(r"[A-Z]{2}")
 _MAX_DIGITS: Final = len(str(MINOR_UNITS_MAX))
 
 
@@ -275,3 +278,74 @@ def from_minor(value: int, currency: str | Currency) -> Decimal:
     unit = _lookup(currency)
     digits = tuple(map(int, str(abs(value)).rjust(unit.minor_units + 1, "0")))
     return Decimal((int(value < 0), digits, -unit.minor_units))
+
+
+class Currencies:
+    """The currencies an app supports, in the order it declared them, with the one to fall back to and the
+    one a customer in each country starts with.
+
+        currencies = Currencies(["NGN", "USD", "GBP"], fallback="USD", defaults={"NG": "NGN", "GB": "GBP"})
+        currencies.default_for("NG")   # the NGN Currency
+        currencies.default_for("FR")   # no default for France: the fallback, USD
+
+    Each entry is an `ISO_4217` code or a `Currency`. A mistake raises `ConfigurationError` when the app is
+    built: an unknown or repeated currency, none at all, a fallback or a default that is not supported, or a
+    country that is not two capital letters. These messages name the code, because it is the app's own
+    setting."""
+
+    codes: tuple[str, ...]
+    """The supported codes, in the declared order."""
+    fallback: Currency
+    """The currency used when a country has no default."""
+
+    def __init__(
+        self, supported: Iterable[str | Currency], *, fallback: str, defaults: Mapping[str, str] | None = None
+    ) -> None:
+        found: dict[str, Currency] = {}
+        for entry in supported:
+            try:
+                item = currency(entry)
+            except ValueError:
+                raise ConfigurationError(f"Unknown currency {entry!r} in the supported currencies") from None
+            if item.code in found:
+                raise ConfigurationError(f"Currency {item.code} is listed twice in the supported currencies")
+            found[item.code] = item
+        if not found:
+            raise ConfigurationError("Name at least one supported currency")
+        if fallback not in found:
+            raise ConfigurationError(f"The fallback currency {fallback!r} is not one of the supported currencies")
+        by_country: dict[str, Currency] = {}
+        for country, code in (defaults or {}).items():
+            if not _COUNTRY.fullmatch(country):
+                raise ConfigurationError(f"The default-currency country {country!r} is not a two-letter capital code")
+            if code not in found:
+                raise ConfigurationError(f"The default currency {code!r} for {country} is not a supported currency")
+            by_country[country] = found[code]
+        self._by_code: Final = MappingProxyType(found)
+        self._by_country: Final = MappingProxyType(by_country)
+        self.codes = tuple(found)
+        self.fallback = found[fallback]
+
+    def __contains__(self, code: object) -> bool:
+        """Whether `code` is a supported currency code. Anything but a str is not."""
+        return isinstance(code, str) and code in self._by_code
+
+    def __iter__(self) -> Iterator[Currency]:
+        """The supported currencies, in the declared order."""
+        return iter(self._by_code.values())
+
+    def __len__(self) -> int:
+        """How many currencies are supported."""
+        return len(self._by_code)
+
+    def get(self, code: str) -> Currency:
+        """The supported `Currency` for `code` (exact match). A `ValueError` if it is not supported."""
+        found = self._by_code.get(code) if isinstance(code, str) else None  # pyright: ignore[reportUnnecessaryIsInstance]
+        if found is None:
+            raise ValueError("Unsupported currency")
+        return found
+
+    def default_for(self, country: str | None) -> Currency:
+        """The currency a customer in `country` (a two-letter capital code, matched exactly) starts with,
+        else the fallback. `None`, an unknown country and a lowercase code all give the fallback."""
+        return self._by_country.get(country, self.fallback) if country is not None else self.fallback

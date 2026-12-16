@@ -7,7 +7,8 @@ from typing import Any, cast
 
 import pytest
 
-from bast.money import ISO_4217, MINOR_UNITS_MAX, Currency, currency, from_minor, to_minor
+from bast.errors import ConfigurationError
+from bast.money import ISO_4217, MINOR_UNITS_MAX, Currencies, Currency, currency, from_minor, to_minor
 
 
 def test_two_decimal_currency_round_trips() -> None:
@@ -170,3 +171,70 @@ def test_a_custom_currency_object_is_used_as_given() -> None:
 def test_currency_refuses_a_bad_code_or_minor_units(code: str, units: object) -> None:
     with pytest.raises(ValueError):
         Currency(code, "x", cast(Any, units))
+
+
+def mayventory() -> Currencies:
+    return Currencies(
+        ["NGN", "USD", "GBP", "CAD"],
+        fallback="USD",
+        defaults={"NG": "NGN", "US": "USD", "GB": "GBP", "CA": "CAD"},
+    )
+
+
+def test_mayventory_s_set() -> None:
+    supported = mayventory()
+    assert supported.codes == ("NGN", "USD", "GBP", "CAD")
+    assert [c.code for c in supported] == ["NGN", "USD", "GBP", "CAD"]
+    assert len(supported) == 4
+    assert supported.fallback is ISO_4217["USD"]
+    assert supported.get("GBP") is ISO_4217["GBP"]
+    assert "NGN" in supported
+    assert "EUR" not in supported
+    for country, code in {"NG": "NGN", "US": "USD", "GB": "GBP", "CA": "CAD"}.items():
+        assert supported.default_for(country).code == code
+
+
+@pytest.mark.parametrize("country", ["FR", "ng", None, ""])
+def test_default_for_falls_back(country: str | None) -> None:
+    assert mayventory().default_for(country).code == "USD"
+
+
+def test_get_refuses_an_unsupported_currency() -> None:
+    with pytest.raises(ValueError, match="Unsupported currency"):
+        mayventory().get("EUR")
+    with pytest.raises(ValueError):
+        mayventory().get("usd")
+
+
+def test_in_with_a_non_str_is_false() -> None:
+    supported = mayventory()
+    assert 5 not in supported
+    assert None not in supported
+    assert ISO_4217["USD"] not in supported
+
+
+def test_a_currency_object_may_be_supported() -> None:
+    mine = Currency("ZZZ", "Test money", 3)
+    supported = Currencies([mine, "USD"], fallback="ZZZ")
+    assert supported.get("ZZZ") is mine
+    assert supported.fallback is mine
+
+
+@pytest.mark.parametrize(
+    ("supported", "fallback", "defaults", "message"),
+    [
+        (["USD", "QQQ"], "USD", None, "QQQ"),
+        (["USD", "USD"], "USD", None, "USD"),
+        ([], "USD", None, "at least one"),
+        (["USD"], "EUR", None, "EUR"),
+        (["USD"], "USD", {"NG": "NGN"}, "NGN"),
+        (["USD", "NGN"], "USD", {"ng": "NGN"}, "ng"),
+        (["USD", "NGN"], "USD", {"NGA": "NGN"}, "NGA"),
+        (["USD", "NGN"], "USD", {"NG": "ngn"}, "ngn"),
+    ],
+)
+def test_a_bad_configuration_is_refused(
+    supported: list[str], fallback: str, defaults: dict[str, str] | None, message: str
+) -> None:
+    with pytest.raises(ConfigurationError, match=message):
+        Currencies(supported, fallback=fallback, defaults=defaults)

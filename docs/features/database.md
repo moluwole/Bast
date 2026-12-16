@@ -386,7 +386,8 @@ accept fails when the index is created.
 **In migrations.** `migration:create` writes what the database lacks, by name: an index, a check or a trigger
 the table does not have yet. Run it again with no model change and it finds nothing. It drops a check named
 `ck_<table>_...` and an index named `uq_...` or `ix_...` that the models no longer declare (Alembic drops a
-plain index itself; SQLite and MySQL hide expression indexes from it, so Bast drops those); it never drops a
+plain index itself; SQLite and MySQL hide expression indexes from it, so Bast drops those, with a warning that
+names each one); it never drops a
 trigger, or a name in `external`. It does not compare definitions: to change a `where`, a check's SQL or a
 trigger, give it a new name (and drop the old one by hand, for a trigger). The revision holds each database's
 SQL and picks the one it runs on, so it runs on another database than it was written against, and stops with

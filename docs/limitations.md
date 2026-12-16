@@ -59,8 +59,9 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
 - A typed GraphQL result (a Pydantic model, dataclass or `TypedDict` an action returns) is an object type, but
   a class with a custom serializer, a union of object classes, and a dataclass or `TypedDict` that renames
   fields by an alias stay `JSON`. A model with `extra="allow"` sends its extra fields over REST, and they
-  cannot be selected on GraphQL. GraphQL's `Int` is 32 bits, as for model fields. A model-level `ser_json_*`
-  setting is not applied to GraphQL fields. See [typed results](how-to/rest-and-graphql.md#typed-results-payloads-value-objects-and-read-models).
+  cannot be selected on GraphQL. GraphQL's `Int` is 32 bits, as for model fields. A result class with a
+  serializer that runs only in JSON mode (`when_used="json"`) or a `ser_json_*` setting is refused when the app
+  starts: a typed result is dumped in Python mode. See [typed results](how-to/rest-and-graphql.md#typed-results-payloads-value-objects-and-read-models).
 - The relation-load limit counts relation fields resolved, not queries, and there is no finer cost
   analysis.
 

@@ -371,8 +371,18 @@ model from the dict, because that would run its validators while the answer is w
 ### REST, MCP and the WebSocket
 
 REST sends the JSON of the declared type, so the body has the declared fields and nothing else: snake_case
-keys, a `Decimal` as a string, datetimes in ISO 8601. A naive `datetime` is written as Pydantic writes it,
-without an offset (a plain `dict` result takes it as UTC and writes `Z`): return aware datetimes.
+keys, a `Decimal` as a string, datetimes in ISO 8601. A datetime is spelled as in any other result, on every
+door: a naive one is taken as UTC and written with `Z` (`2026-01-01T00:00:00Z`), an aware one in UTC with `Z`,
+any other offset as it is. GraphQL's `DateTime` fields and `JSON` leaves use the same spelling.
+
+The result is dumped once by its declared type in Python mode, then written as JSON by Bast's rules. So a
+serializer that Pydantic runs only in JSON mode cannot apply, and the app refuses to start when a result class
+has one, naming the action and the class:
+
+- a `field_serializer`, `model_serializer`, `PlainSerializer` or `WrapSerializer` with `when_used="json"` or
+  `"json-unless-none"`. Use the default, `when_used="always"`, or `"unless-none"`;
+- a `ser_json_*` setting other than the default in a model's, dataclass's or `TypedDict`'s config
+  (`ser_json_timedelta`, `ser_json_temporal`, `ser_json_bytes`, `ser_json_inf_nan`).
 
 MCP does the same, and tells the client the shape. A tool whose action returns an object class declares an
 `outputSchema`, the JSON Schema of that class, and every result carries `structuredContent` with the same
@@ -381,15 +391,12 @@ JSON as the text item. This holds when the return type is one object class. A to
 
 ### Known gaps
 
-- A naive `datetime` in a result class is sent without an offset, on every door, though the `DateTime` scalar
-  says UTC is `Z`. Pydantic's serializer of a nested model cannot be told to take a naive value as UTC.
-
 - A Pydantic model with `extra="allow"` sends its extra fields over REST, but they cannot be selected on
   GraphQL: the type has the declared fields only.
 - GraphQL's `Int` is 32 bits, as it is for a model's fields. An `int` field beyond that range fails over
   GraphQL and is sent over REST.
-- A model-level `ser_json_*` setting (`ser_json_timedelta`, `ser_json_bytes`) is not applied to a GraphQL
-  field. A field the setting changes can differ between REST and GraphQL.
+- A serializer that runs only in JSON mode, and a `ser_json_*` setting, are refused in a result class (see
+  above), not applied.
 
 ## Subscribe to changes over GraphQL
 

@@ -197,7 +197,7 @@ from bast.hooks import Caller, get_hooks
 from bast.json_depth import too_deep, too_deep_message
 from bast.output_types import contains_object_output, is_object_output, object_fields, typeddict_required_keys, valid_graphql_name
 from bast.output_types import is_typeddict as _is_typeddict
-from bast.serialization import ResultMismatch, result_mismatch, to_jsonable
+from bast.serialization import ResultMismatch, json_values, result_mismatch, to_jsonable
 from bast.settings import Settings
 from bast.subscriptions import subscription
 from bast.uploads.multipart import (
@@ -841,8 +841,9 @@ def _row_presenter(model: "type[Model]") -> _Present:
 
 def _leaf(tp: Any) -> _Present:
     """The presenter of a value GraphQL shows as a scalar (`JSON` included): its JSON spelling as REST
-    renders it, by a `TypeAdapter` of its annotation built once (`str`, `int`, `bool` and `float` by
-    `_plain_leaf`). An annotation Pydantic builds no adapter for alone (an arbitrary class, which the
+    renders it, by a `TypeAdapter` of its annotation built once, dumped in Python mode and turned into JSON values
+    as REST turns its dump (`serialization.json_values`: a datetime by `serialization._datetime`, so a naive one
+    is UTC with `Z`), `str`, `int`, `bool` and `float` by `_plain_leaf`. An annotation Pydantic builds no adapter for alone (an arbitrary class, which the
     enclosing model allows with `arbitrary_types_allowed`) is built with arbitrary types allowed, as
     REST's adapter of the enclosing class builds it; one it cannot build even so refuses every value. A
     value that does not match the annotation is refused (`ResultMismatch`, naming types only), as REST
@@ -866,7 +867,7 @@ def _leaf(tp: Any) -> _Present:
 
     def present(value: Any, caller: _Caller) -> Any:
         try:
-            return adapter.dump_python(value, mode="json", warnings="error")
+            return json_values(adapter.dump_python(value, mode="python", warnings="error"))
         except PydanticSerializationError:
             raise result_mismatch(tp, value) from None
 

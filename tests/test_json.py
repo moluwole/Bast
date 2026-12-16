@@ -818,6 +818,17 @@ def test_a_lone_surrogate_under_a_repeated_key_past_the_cap_and_past_200_levels_
     """Review round 7 (Cody L1): the standard library reads a text this deep, and drops the value of a key that is
     repeated; the lone surrogate there is still refused, as the previous codec refused it."""
     text = _past_the_cap([b"-10000000000000000000"], among=b'{"a": "\\ud800", "a": 1}')
-    with pytest.raises(_json.JSONDecodeError):
+    with pytest.raises(_json.JSONDecodeError) as raised:
         _json.loads(b"[" * deep + text + b"]" * deep)
+    assert raised.value.__cause__ is None and raised.value.__context__ is None
     assert _json.loads(b"[" * deep + text.replace(b"\\ud800", b"x") + b"]" * deep)
+
+
+def test_a_surrogate_pair_beside_escapes_past_the_cap_and_past_200_levels_is_read() -> None:
+    """Review round 7b (Cody L1): the strings are looked at as they were sent, escaped quotes and backslashes too."""
+    among = b'{"a": "\\ud83d\\ude00 \\" \\\\", "a": 1}'
+    text = b"[" * 201 + _past_the_cap([b"-10000000000000000000"], among=among) + b"]" * 201
+    found = _json.loads(text)
+    for _ in range(201):
+        found = found[0]
+    assert found[0] == -1e19 and found[1] == {"a": 1}

@@ -23,7 +23,7 @@ from bast import actions
 from bast._context import Actor
 from bast.actions import ActionSpec, runs_with
 from bast.doors import ACTION_DOORS, error_details, shown_doors
-from bast.errors import BastError
+from bast.errors import BastError, public_code
 from bast.graphql import PATH as GRAPHQL_PATH
 from bast.graphql import root_field
 from bast.mcp import PATH as MCP_PATH
@@ -302,8 +302,10 @@ async def call_internal(
 
 
 def internal_error(exc: BastError) -> Result:
-    """`exc` as an internal error `Result`: its code, its own message, REST's status and details."""
-    return Result(via="internal", error=exc.code, message=exc.message, details=error_details(exc), status=exc.status)
+    """`exc` as an internal error `Result`: the code a client is shown (`public_code`), its own message, REST's
+    status and details."""
+    code = public_code(exc.code)
+    return Result(via="internal", error=code, message=exc.message, details=error_details(exc), status=exc.status)
 
 
 # --- shared ----------------------------------------------------------------------------------------

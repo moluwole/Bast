@@ -2,7 +2,7 @@
 
 Every error Bast raises on purpose is a subclass of `BastError`, with a stable `code` and an HTTP
 `status`. Import them from `bast.errors`. `Busy`, `RateLimitUnavailable`, `TooLarge`,
-`UnsupportedMediaType` and `NotRetryable` are only available there. The others are also exported from `bast`.
+`UnsupportedMediaType` and `NotRetryable` are only available there. `OrganizationNotFound` is in `bast.hooks`. The others are also exported from `bast`.
 
 Raise one from `handle` to answer a client with that status and code. Anything that is not a `BastError`
 is a `500` with a generic message.
@@ -11,9 +11,11 @@ is a `500` with a generic message.
 
 | Class | Status | Code | When it is raised | Retried by jobs? |
 |---|---:|---|---|---|
-| `Unauthenticated` | 401 | `unauthenticated` | Missing, bad or expired credentials, or an inactive account | Yes, if raised by `handle`. A stored actor that fails the look-up when the job starts parks the job as `denied` |
+| `Unauthenticated` | 401 | `unauthenticated` | Missing or bad credentials, a credential signed out of, or an inactive account | Yes, if raised by `handle`. A stored actor that fails the look-up when the job starts parks the job as `denied` |
+| `CredentialExpired` | 401 | `session_expired` | An access token or personal MCP token that was valid and has expired, or an expired session of your own [credential step](../features/auth.md#your-own-credentials). An `Unauthenticated`, so a job treats it the same way | Same as `Unauthenticated` |
 | `PolicyDenied` | 403 | `forbidden` | A policy said no, or a user named an organization they are not in. Also the flush checks of [tenant isolation](../architecture/tenant-isolation.md) | No: parked as `denied` |
 | `NotFound` | 404 | `not_found` | The record does not exist, or the caller cannot see it. Also a URL id that is malformed | No: parked as `failed` |
+| `OrganizationNotFound` | 404 | `organization_not_found` | The organization a caller named is not theirs: it does not exist, they are not a member, or it is not their API key's. See [Organizations](../features/organizations.md#one-answer-for-not-yours). A `NotFound`, so a job treats it the same way | No: parked as `failed` |
 | `InvalidInput` | 422 | `validation_error` | Input refused: validation, a body that is not a JSON object, an organization header on an app without `organizations`, a database constraint or a bad value | No: parked as `failed` |
 | `TooLarge` | 413 | `too_large` | Bast raises it only in and below the doors: a request body over `REQUEST_MAX_BYTES`, or a multipart body over `REQUEST_UPLOAD_MAX_BYTES` (a REST route whose action takes an `Upload`, or GraphQL). Nothing ran, and it is not audited | Yes, if raised by `handle` |
 | `UnsupportedMediaType` | 415 | `unsupported_media_type` | Bast raises it only in the REST door: a body of a content type the action does not take (see [uploads](../features/storage.md#sending-a-file-over-rest)). Nothing ran | Yes, if raised by `handle` |
@@ -46,6 +48,78 @@ job runner, whatever retries are left. Bast's `PermanentMailError` is one.
 The "Retried by jobs?" column is the runner's rule: `PolicyDenied`, `NotFound`, `InvalidInput`,
 `ConfigurationError` and any `NotRetryable` error park the job at once, and any other error is retried with
 backoff until the job's `retries` run out. See [how jobs are delivered](../architecture/jobs.md#4-the-worker).
+
+## Your own codes
+
+A code of your own is a subclass with its own `code`. Raise it from `handle`, from a policy or from a
+[credential step](../features/auth.md#your-own-credentials), and every door sends it as it is. Subclass the
+error that already has the right status: `Unauthenticated` for 401, `PolicyDenied` for 403, `NotFound` for
+404, `InvalidInput` for 422, or `BastError` and set `status` yourself.
+
+```python
+from bast.errors import PolicyDenied
+
+
+class EmailNotVerified(PolicyDenied):
+    code = "EMAIL_NOT_VERIFIED"
+    default_message = "Verify your email address first"
+```
+
+- The code, the status and the message reach REST, GraphQL, MCP and the realtime doors unchanged. A code
+  of your own is never renamed by [`ERROR_CODES`](#renaming-basts-codes-error_codes).
+- A policy refuses this way by raising the subclass. It is audited as `denied`, with the class name as the
+  error. A job is parked as `denied` (not retried), and a GraphQL subscription push is not delivered. See
+  [Refusing with your own code](../policies.md#refusing-with-your-own-code).
+- Pick a code that is not one of Bast's. The `code` is for programs, so keep it stable.
+
+## Renaming Bast's codes: `ERROR_CODES`
+
+A client written for another API may expect other names for the same refusals. The `ERROR_CODES` setting
+maps Bast's own code to the one clients see. It is a JSON object in the environment:
+
+```sh
+ERROR_CODES='{"unauthenticated":"UNAUTHENTICATED","session_expired":"SESSION_EXPIRED","forbidden":"FORBIDDEN","organization_not_found":"ORGANIZATION_NOT_FOUND","not_found":"NOT_FOUND","validation_error":"BAD_USER_INPUT"}'
+```
+
+With that, a validation error is `BAD_USER_INPUT` and an expired access token is `SESSION_EXPIRED`, on every
+door:
+
+```json
+{"error":{"code":"BAD_USER_INPUT","message":"Invalid input","details":[{"type":"missing","loc":["name"],"msg":"Field required"}]}}
+```
+
+- **Keys** are Bast's own codes. These are all of them: `unauthenticated`, `session_expired`, `forbidden`,
+  `not_found`, `organization_not_found`, `validation_error`, `too_large`, `unsupported_media_type`, `busy`,
+  `rate_limited`, `ai_limit_reached`, `ai_unavailable`, `ai_refused`, `ai_invalid_answer`, `internal_error`,
+  `bad_request`, `method_not_allowed`, `unavailable`, `too_many_connections`, `conflict` and
+  `request_timeout`. Any other key stops the app at start-up, with a message that names the codes it can
+  take (`bast.errors.BAST_ERROR_CODES` holds the set). `ai_invalid_answer` is never shown: it is a server
+  error, and every door answers a 500 or more as `internal_error`, so map `internal_error` instead. Some
+  codes come from one door or place only: `conflict` and `request_timeout` from
+  [storage upload links](../features/storage.md), `too_many_connections` from the realtime door,
+  `method_not_allowed` from routing (a wrong method on a route, GraphQL over GET, a storage link) and
+  `unavailable` from the MCP door.
+- **Values** start with a letter, then take letters, digits and `_ . : -`, up to 64 characters in all. Anything
+  else stops the app at start-up. Several codes may share one value (`unauthenticated` and `session_expired`
+  both shown as `UNAUTHENTICATED`, say).
+- **A code of your own is never mapped.** Only Bast's codes are keys: a code you set on an error of your own
+  that is not one of Bast's is never renamed. A subclass of Bast's errors that keeps its parent's code is
+  renamed as the parent's is (a `PolicyDenied` of your own without a `code` of its own is renamed as
+  `forbidden` is).
+- **It is applied once, where each door writes the code:** REST and MCP error bodies, GraphQL
+  `extensions.code`, the `data.code` of an MCP JSON-RPC error, the error frames of the realtime door and of
+  `graphql-ws`, and the refusals that never reach an action: an unknown route (404), a wrong method (405), a
+  body over the cap, CORS, CSRF and `Origin` refusals, storage links and GraphQL syntax errors.
+- **Nothing else changes.** Statuses, messages, `details`, WebSocket close codes and audit entries keep
+  Bast's own values: the audit log records what happened, not what clients are shown. Over REST a status
+  never moves with the name.
+- **Tests see the shown code.** Results from [`bast.testing`](../testing/index.md) carry the code a client
+  would see, and `assert_error` takes it. Under a mapping that shows several of Bast's codes as one,
+  `bast.testing.result.statuses_for(code)` answers every status that code may come with.
+
+!!! note "The docs elsewhere name Bast's codes"
+    The rest of these docs write Bast's own codes (`not_found`, `forbidden`). With `ERROR_CODES` set, read
+    each as the code you mapped it to.
 
 ## The REST error body
 
@@ -214,6 +288,8 @@ A batched request (a JSON array) is answered `400` with the REST error body and 
 ::: bast.errors.BastError
 
 ::: bast.errors.Unauthenticated
+
+::: bast.errors.CredentialExpired
 
 ::: bast.errors.PolicyDenied
 

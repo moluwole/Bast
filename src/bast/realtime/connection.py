@@ -42,7 +42,15 @@ from starlette.websockets import WebSocket
 
 from bast.actions import Action, ActionSpec
 from bast.doors import API_KEY_HEADER, audit_refused_caller, error_details, resolve_caller, retry_after, run_served
-from bast.errors import AiUnavailable, BastError, Busy, PolicyDenied, RateLimitUnavailable, Unauthenticated
+from bast.errors import (
+    AiUnavailable,
+    BastError,
+    Busy,
+    CredentialExpired,
+    PolicyDenied,
+    RateLimitUnavailable,
+    Unauthenticated,
+)
 from bast.hooks import Caller, OrganizationNotFound, get_hooks
 from bast.realtime import CloseCode
 from bast._client import address_bucket
@@ -421,7 +429,11 @@ class BaseConnection:
             self._watchers.append(asyncio.create_task(self._expire(self.expires_at)))
 
     async def _expire(self, at: int) -> None:
-        await asyncio.sleep(max(0.0, at - time.time()))
+        try:
+            delay = at - time.time()
+        except OverflowError:  # an integer `exp` too large for a float: it never comes (`decode_access_claims`)
+            return
+        await asyncio.sleep(max(0.0, delay))
         self.close_soon(CloseCode.EXPIRED, "Token expired")
 
     async def _recheck_every(self, interval: float) -> None:
@@ -466,9 +478,10 @@ class BaseConnection:
 
     async def recheck(self, *, optional: bool = False) -> bool:
         """Resolve the caller again from the connection's headers: refused, the connection closes (4440 past
-        the token's expiry, else 4441; 4442 when it may no longer act in the organization). An error that
-        is no refusal (the database down) is logged and the connection kept as the caller it had: the next
-        re-check tries again (and sees any role change then), and every call re-resolves anyway.
+        the token's expiry or refused with `CredentialExpired`, else 4441; 4442 when it may no longer act in the
+        organization). An error that is no refusal (the database down) is logged and the connection kept as the
+        caller it had: the next re-check tries again (and sees any role change then), and every call re-resolves
+        anyway.
         A caller whose roles changed has its subscriptions checked again; one it may no longer hold, or whose
         check fails with any error, is dropped (`unsubscribed` with no id). False when it had no turn and answer
         within `Realtime.event_timeout` (the caller is then neither refused nor replaced); `optional`: skipped
@@ -482,8 +495,9 @@ class BaseConnection:
             # stalled database never make a revoked credential wait. The bound covers the wait for the turn.
             async with turn(self._runtime.credential_slots, self._runtime.event_timeout):
                 caller = await self._runtime.resolve(self.headers, RECHECK_SPEC)
-        except Unauthenticated:
-            if self.expires_at is not None and time.time() >= self.expires_at:
+        except Unauthenticated as refused:
+            expired = self.expires_at is not None and time.time() >= self.expires_at
+            if expired or isinstance(refused, CredentialExpired):  # an app's step may say so itself
                 self.close_soon(CloseCode.EXPIRED, "Token expired")
             else:
                 self.close_soon(CloseCode.REVOKED, "Credential revoked")

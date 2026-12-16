@@ -65,7 +65,7 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   (or an abstract base, for every tenant action of an app) takes the organization from that input field
   instead of the `X-Organization` header, on every door. The caller steps check it as they check the
   header (membership, role, an API key's own organization), a header that disagrees is refused, and an
-  unknown organization and a non-member get the same `404 not_found` "Organization not found".
+  unknown organization and a non-member get the same `404 organization_not_found` "Organization not found".
   GraphQL types the argument `Int`, so through GraphQL it holds ids up to 2,147,483,647 only.
 - **`ORGANIZATION_REFUSAL=not_found`** gives header callers that same `404` instead of `403` "You are not
   a member of this organization". The default, `forbidden`, keeps the header's `403`; only an
@@ -104,6 +104,22 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   Bast resolves one. Only `True` lets the member act; a refusal is a non-member's answer, and an exception is
   a `500`, never a pass. See
   [your own membership check](https://bast.readthedocs.io/en/latest/features/organizations/#your-own-membership-check).
+
+- **Error codes of your own, and `ERROR_CODES`.** A policy refuses with its own code by raising a
+  `PolicyDenied` subclass (`code = "EMAIL_NOT_VERIFIED"`): every door sends it as it is, the call is audited
+  as denied, a job is parked denied and a subscription push is not delivered. The `ERROR_CODES` setting (a
+  JSON object) maps each of Bast's own codes (`bast.errors.BAST_ERROR_CODES`) to the code clients see, once,
+  where each door writes it. Statuses, messages and audit entries do not change. New
+  `bast.errors.CredentialExpired` (401, `session_expired`) for an expired access token, an expired personal
+  MCP token and an expired session of an app's own credential step; a realtime connection whose re-check
+  is refused with it closes `4440` ("Token expired"), not `4441`. See
+  [Errors](https://bast.readthedocs.io/en/latest/reference/errors/#your-own-codes).
+
+### Changed
+
+- **Two default error codes changed.** An expired access or MCP token is `session_expired` (it was
+  `unauthenticated`), and an organization refusal is `organization_not_found` (it was `not_found`). Map them
+  back with `ERROR_CODES`. See the [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).
 
 ### Fixed
 

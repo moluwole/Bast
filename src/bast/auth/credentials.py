@@ -3,12 +3,14 @@
 An app that signs callers in with its own tokens (opaque session tokens in a table of its own, say) gives Bast
 one or more `CredentialStep`s. Each looks at the request's headers and answers a `Credential` (a user id, the
 user's session generation when the credential was issued, and optionally the credential's own id), None ("not
-mine"), or raises (`Unauthenticated`, or any `BastError` subclass of the app's, such as an expired session's own
-code). Bast does the rest, exactly as for its own access tokens: the account must exist, be active and still be
-in that session generation (so signing out everywhere, a password change and a password reset end the app's
-sessions too); with `organizations`, the user must be a member of the organization the request names, and acts
-with that membership's role; without it, with their app-wide roles. A step never gives roles or an
-organization, so it cannot let a caller past a policy or out of a tenant.
+mine"), or raises: `CredentialExpired` (`session_expired`, 401) for a session of the app's that was valid and has
+run out, so clients can tell "sign in again" from "never signed in"; `Unauthenticated` for anything else it
+refuses; or any `BastError` subclass of the app's with a code of its own. Bast does the rest, exactly as for its
+own access tokens: the account must exist, be active and still be in that session generation (so signing out
+everywhere, a password change and a password reset end the app's sessions too); with `organizations`, the user
+must be a member of the organization the request names, and acts with that membership's role; without it, with
+their app-wide roles. A step never gives roles or an organization, so it cannot let a caller past a policy or out
+of a tenant.
 
 `BUILTIN_CREDENTIALS` at the end of the list stands for Bast's own step (access tokens and API keys); leave it
 out to turn both off at every door. The steps run on every door that resolves a caller from headers (REST,
@@ -81,8 +83,10 @@ class CredentialStep(Protocol):
 
     async def authenticate(self, headers: Mapping[str, str]) -> Credential | None:
         """The user `headers` (the request's, names in any letter case) stand for; None when the step does not
-        recognise the credential (the next step is asked). Raise `Unauthenticated` (or a subclass with a code of
-        the app's) for a credential the step recognises and refuses."""
+        recognise the credential (the next step is asked). For a credential the step recognises and refuses,
+        raise `CredentialExpired` (`session_expired`) when it is the app's own session, once valid, past its
+        expiry (only once the credential checked out: never for one the caller may never have held), else
+        `Unauthenticated` (or a subclass with a code of the app's)."""
         ...
 
 

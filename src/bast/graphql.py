@@ -192,7 +192,7 @@ from bast.doors import (
     run_served,
     served,
 )
-from bast.errors import BastError, Busy, ConfigurationError, InvalidInput, TooLarge
+from bast.errors import BastError, Busy, ConfigurationError, InvalidInput, TooLarge, public_code
 from bast.hooks import Caller, get_hooks
 from bast.json_depth import too_deep, too_deep_message
 from bast.output_types import bare, contains_object_output, has_serializer, is_object_output, object_fields, reshapes, serializes_itself
@@ -969,7 +969,7 @@ class _Output:
 
 
 def _client_error(exc: BastError) -> GraphQLError:
-    extensions: dict[str, Any] = {"code": exc.code}
+    extensions: dict[str, Any] = {"code": public_code(exc.code)}
     if isinstance(exc, InvalidInput):
         extensions["details"] = error_details(exc)
     wait = retry_after(exc)
@@ -979,7 +979,7 @@ def _client_error(exc: BastError) -> GraphQLError:
 
 
 def _internal_error() -> GraphQLError:
-    return GraphQLError(_INTERNAL_MESSAGE, extensions={"code": "internal_error"})
+    return GraphQLError(_INTERNAL_MESSAGE, extensions={"code": public_code("internal_error")})
 
 
 def _as_graphql_error(exc: Exception, where: str) -> GraphQLError:
@@ -1021,10 +1021,10 @@ def _format_error(error: GraphQLError) -> dict[str, Any]:
     if error.path is None:
         # The request itself is wrong (syntax, validation, variables): GraphQL's message is about
         # the query, never about the server.
-        formatted["extensions"] = {"code": "bad_request"}
+        formatted["extensions"] = {"code": public_code("bad_request")}
         return formatted
     formatted["message"] = _INTERNAL_MESSAGE
-    formatted["extensions"] = {"code": "internal_error"}
+    formatted["extensions"] = {"code": public_code("internal_error")}
     return formatted
 
 
@@ -1223,13 +1223,14 @@ _OVER_HTTP: Final = "Subscriptions are served over WebSocket at /graphql."
 
 def _over_http() -> ExecutionResult:
     """The answer to a subscription sent over HTTP: the error shape of any other bad request."""
-    return ExecutionResult(data=None, errors=[GraphQLError(_OVER_HTTP, extensions={"code": "bad_request"})])
+    error = GraphQLError(_OVER_HTTP, extensions={"code": public_code("bad_request")})
+    return ExecutionResult(data=None, errors=[error])
 
 
 def _too_large(cap: int) -> ExecutionResult:
     """The answer to a document over `GRAPHQL_MAX_DOCUMENT_BYTES`, refused before it is parsed."""
     message = f"A GraphQL document may be at most {cap} bytes"
-    return ExecutionResult(data=None, errors=[GraphQLError(message, extensions={"code": "bad_request"})])
+    return ExecutionResult(data=None, errors=[GraphQLError(message, extensions={"code": public_code("bad_request")})])
 
 
 _BAD_MAP: Final = "The multipart request's map must give each file at most one path, under `variables.`"

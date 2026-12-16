@@ -29,7 +29,7 @@ APP: Final = "tests.apps.org_argument_app"
 FEATURES: Final = ("database", "auth", "organizations", "audit", "mcp", "realtime")
 DOORS: Final[tuple[Via, ...]] = ("rest", "graphql", "tool", "websocket", "internal")
 UNKNOWN: Final = 987_654_321
-NOT_FOUND: Final = ("not_found", "Organization not found", None)
+NOT_FOUND: Final = ("organization_not_found", "Organization not found", None)
 
 
 @pytest.fixture
@@ -132,7 +132,7 @@ async def test_the_rest_answer_is_404_for_both(client: TestClient, world: World)
     unknown = await rest.post("/api/list-notes", json={"organization_id": UNKNOWN})
 
     assert not_member.status_code == unknown.status_code == 404
-    assert not_member.json() == unknown.json() == {"error": {"code": "not_found", "message": "Organization not found", "details": None}}
+    assert not_member.json() == unknown.json() == {"error": {"code": "organization_not_found", "message": "Organization not found", "details": None}}
 
 
 async def test_a_non_member_and_an_unknown_organization_cost_the_same_queries(
@@ -243,7 +243,7 @@ async def test_graphql_root_fields_naming_different_organizations_are_resolved_a
 
     assert body["data"]["mine"]["organization_id"] == world.a
     assert body["data"]["theirs"] is None
-    assert [error["extensions"]["code"] for error in body["errors"]] == ["not_found"]
+    assert [error["extensions"]["code"] for error in body["errors"]] == ["organization_not_found"]
     assert body["errors"][0]["message"] == "Organization not found"
 
 
@@ -395,7 +395,7 @@ async def test_with_not_found_refusals_a_websocket_into_another_organization_is_
     async with client.as_user(ada).websocket(authenticate=False) as ws:
         answer = await ws.auth(token=issue_access_token(ada.id), organization=c.id)
         assert answer["type"] == "error"
-        assert (answer["error"]["code"], answer["error"]["message"]) == ("not_found", "Organization not found")
+        assert (answer["error"]["code"], answer["error"]["message"]) == ("organization_not_found", "Organization not found")
         assert await ws.closed(timeout=3) == CloseCode.FORBIDDEN
 
 
@@ -543,5 +543,5 @@ async def test_with_not_found_refusals_a_refused_call_re_checks_and_closes_4442(
 
         answer = await ws.call("header_notes")
 
-        assert (answer["type"], answer["error"]["code"]) == ("error", "not_found")
+        assert (answer["type"], answer["error"]["code"]) == ("error", "organization_not_found")
         assert await ws.closed(timeout=5) == CloseCode.REMOVED  # the refusal re-checked the caller

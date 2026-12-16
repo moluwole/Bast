@@ -68,17 +68,51 @@ def _without_on_delete(element: ForeignKeyConstraint, compiler: Any, **kw: Any) 
     return compiler.visit_foreign_key_constraint(bare, **kw)
 
 
+BAST_ON_DELETE: Final = "bast_on_delete"
+"""`ForeignKeyConstraint.info` key: set on the belongs-to keys with an `on_delete` that `registry.configure` builds."""
+
+
+def is_bast_on_delete_key(element: ForeignKeyConstraint) -> bool:
+    """Whether `element` is the foreign key of a Bast belongs-to with an `on_delete`: marked so in its `info`
+    (the model's own constraint, in `create_all`), or joining the same table, column and target table as a
+    mapped belongs-to that declares one (a migration's `op.create_table` or `op.create_foreign_key`, whose
+    constraint is built from the revision and carries no `info`). Any other key is the app's own."""
+    if element.info.get(BAST_ON_DELETE):
+        return True
+    table = getattr(element, "table", None)
+    if table is None or len(element.column_keys) != 1:
+        return False
+    target = str(element.elements[0].target_fullname).split(".")[-2]
+    return (str(table.name), str(element.column_keys[0]), target) in _declared_on_delete_keys()
+
+
+def _declared_on_delete_keys() -> set[tuple[str, str, str]]:
+    from bast.models import registry  # lazy: the registry imports this module
+
+    keys: set[tuple[str, str, str]] = set()
+    for model in registry.models.values():
+        if not model.__bast__.mapped:
+            continue
+        for relation in model.__bast__.relations.values():
+            if relation.kind == "belongs_to" and relation.on_delete is not None and relation.target is not None:
+                assert relation.column is not None
+                keys.add((model.__table__.name, relation.column, relation.target.__table__.name))
+    return keys
+
+
 @compiles(ForeignKeyConstraint, "mssql")
 def _mssql_foreign_key(element: ForeignKeyConstraint, compiler: Any, **kw: Any) -> str:
-    """SQL Server: no ON DELETE at all (NO ACTION); Bast runs the action in the flush."""
-    if element.ondelete is None:
+    """SQL Server: a Bast belongs-to's key gets no ON DELETE at all (NO ACTION); Bast runs the action in the
+    flush. The app's own keys keep theirs."""
+    if element.ondelete is None or not is_bast_on_delete_key(element):
         return compiler.visit_foreign_key_constraint(element, **kw)
     return _without_on_delete(element, compiler, **kw)
 
 
 @compiles(ForeignKeyConstraint, "oracle")
 def _oracle_foreign_key(element: ForeignKeyConstraint, compiler: Any, **kw: Any) -> str:
-    """Oracle has SET NULL and CASCADE but no RESTRICT: NO ACTION (the default) refuses the delete the same way."""
+    """Oracle has SET NULL and CASCADE but no RESTRICT: NO ACTION (the default) refuses the delete the same way.
+    Left out of every key, Bast's or not: Oracle cannot compile the keyword at all."""
     if element.ondelete is None or element.ondelete.upper() != "RESTRICT":
         return compiler.visit_foreign_key_constraint(element, **kw)
     return _without_on_delete(element, compiler, **kw)

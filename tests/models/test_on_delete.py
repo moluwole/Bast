@@ -4,9 +4,13 @@ The declaration is checked when the class is created: `set_null` needs an option
 values are accepted, and only a belongs-to takes the option.
 """
 
-from collections.abc import Iterator
+import io
+from collections.abc import Callable, Iterator
+from types import SimpleNamespace
 
 import pytest
+from alembic.migration import MigrationContext
+from alembic.operations import Operations
 import sqlalchemy as sa
 from sqlalchemy.dialects import mssql, mysql, oracle, postgresql
 from sqlalchemy.schema import AddConstraint, CreateTable
@@ -15,6 +19,7 @@ from bast import HasMany, Model, field
 from bast.database import Database
 from bast.errors import ConfigurationError
 from bast.models import registry
+from bast.models.migrate import read_sql_server_no_action
 from bast.models.on_delete import Referrer
 from tests.conftest import ALL_FEATURES
 
@@ -346,3 +351,81 @@ def test_a_tenant_cascade_from_a_global_target_is_accepted_without_organizations
 
     registry.configure(features=ALL - {"organizations"})  # the snapshot's exit starts over
     assert OdProduct.__bast__.relations["category"].on_delete == "cascade"
+
+
+def _offline_mssql(build: "Callable[[Operations], None]") -> str:
+    """The SQL Server DDL of migration operations, compiled offline (as `migration:run --sql` would)."""
+    buffer = io.StringIO()
+    migration = MigrationContext.configure(dialect_name="mssql", opts={"as_sql": True, "output_buffer": buffer})
+    build(Operations(migration))
+    return buffer.getvalue()
+
+
+def test_sql_server_keeps_a_hand_made_keys_clause() -> None:
+    _stamped()
+    hand = sa.MetaData()
+    sa.Table("od_hand_parents", hand, sa.Column("id", sa.Integer, primary_key=True))
+    table = sa.Table(
+        "od_hand_rows",
+        hand,
+        sa.Column("id", sa.Integer, primary_key=True),
+        sa.Column("parent_id", sa.Integer),
+        sa.ForeignKeyConstraint(["parent_id"], ["od_hand_parents.id"], ondelete="CASCADE"),
+    )
+    assert "ON DELETE CASCADE" in str(CreateTable(table).compile(dialect=mssql.dialect()))
+    sql = _offline_mssql(
+        lambda op: op.create_foreign_key(
+            "fk_hand", "od_hand_rows", "od_hand_parents", ["parent_id"], ["id"], ondelete="CASCADE"
+        )
+    )
+    assert "ON DELETE CASCADE" in sql
+
+
+def test_sql_server_strips_bast_keys_in_a_migration() -> None:
+    _stamped()
+    sql = _offline_mssql(
+        lambda op: op.create_foreign_key(
+            "fk_stamp", "od_entries", "od_authors", ["created_by_id"], ["id"], ondelete="SET NULL"
+        )
+    )
+    assert "FOREIGN KEY" in sql and "ON DELETE" not in sql
+    sql = _offline_mssql(
+        lambda op: op.create_table(
+            "od_entries",
+            sa.Column("id", sa.Integer, primary_key=True),
+            sa.Column("parent_id", sa.Integer),
+            sa.ForeignKeyConstraint(["parent_id"], ["od_entries.id"], ondelete="SET NULL"),
+        )
+    )
+    assert "FOREIGN KEY" in sql and "ON DELETE" not in sql
+
+
+def test_bast_keys_are_marked() -> None:
+    entry = _stamped()["entry"]
+    assert _foreign_key(entry, "created_by_id").info.get("bast_on_delete") is True
+
+
+def _keys(ondelete: str | None) -> sa.ForeignKeyConstraint:
+    meta = sa.MetaData()
+    sa.Table("od_parents", meta, sa.Column("id", sa.Integer, primary_key=True))
+    fk = sa.ForeignKeyConstraint(["parent_id"], ["od_parents.id"], ondelete=ondelete)
+    sa.Table("od_rows", meta, sa.Column("id", sa.Integer, primary_key=True), sa.Column("parent_id", sa.Integer), fk)
+    return fk
+
+
+@pytest.mark.parametrize(
+    ("database", "declared", "read_as"),
+    [
+        ("oracle", "RESTRICT", "RESTRICT"),  # Oracle holds no RESTRICT: its NO ACTION is what the model asks for
+        ("oracle", "SET NULL", None),  # Oracle holds SET NULL: a key without it is a real change
+        ("oracle", "CASCADE", None),
+        ("mssql", "SET NULL", "SET NULL"),
+        ("mssql", "RESTRICT", "RESTRICT"),
+    ],
+)
+def test_autogenerate_reads_a_left_out_clause_as_declared(database: str, declared: str, read_as: str | None) -> None:
+    migration = MigrationContext.configure(dialect_name=database)
+    read_sql_server_no_action(SimpleNamespace(migration_context=migration), None, None)
+    reflected, model = _keys(None), _keys(declared)
+    migration.impl.correct_for_autogen_foreignkeys({reflected}, {model})
+    assert reflected.ondelete == read_as

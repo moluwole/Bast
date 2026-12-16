@@ -19,7 +19,9 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   down), or refuse. Without it nothing changes. `set_null` on a relation that is not optional is a
   `ConfigurationError` at start-up. PostgreSQL, MySQL and MariaDB run the action through the foreign key's
   `ON DELETE` clause; on SQLite (whose foreign keys Bast does not enforce) and SQL Server (whose key stays
-  `NO ACTION`) Bast runs it in the delete's flush, so the result is the same through every door. `migration:create`
+  `NO ACTION`) Bast runs it in the delete's flush, so the result is the same through every door. On SQL Server no
+  foreign key keeps an `ON DELETE` clause, the app's own included: a cascade you write by hand is `NO ACTION`
+  there, and every revision replays on a fresh database whatever the models declare today. `migration:create`
   writes the clause, and a change to it re-creates the key. The rows the action changes get no audit entry,
   realtime event or search-index update; the cache tags of their models are invalidated. A tenant model's
   `cascade` to a global model is a `ConfigurationError` with `organizations` on: it would delete other

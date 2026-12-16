@@ -596,7 +596,7 @@ the same on every database. Who does the work differs:
 |---|---|---|
 | PostgreSQL, MySQL, MariaDB | The database | `ON DELETE SET NULL`, `CASCADE` or `RESTRICT` |
 | SQLite | Bast, in the delete's flush | The clause is stored, but does nothing: Bast does not turn on SQLite's foreign keys |
-| SQL Server | Bast, in the delete's flush | `NO ACTION`, with no clause. SQL Server refuses two `SET NULL` or `CASCADE` keys from one table to the same table, and a self-reference with one |
+| SQL Server | Bast, in the delete's flush | `NO ACTION`, with no clause, on every foreign key. SQL Server refuses two `SET NULL` or `CASCADE` keys from one table to the same table, and a self-reference with one |
 | Oracle (best effort) | The database | `RESTRICT` is left out: Oracle has no such clause, and its default refuses the same way |
 
 What that means for you:
@@ -636,12 +636,18 @@ rebuild). Two changes write no migration, because the key in the database stays 
 So write the revisions for an `on_delete` change against a database that holds the clause (PostgreSQL, MySQL,
 MariaDB or SQLite). A revision written on SQL Server leaves the change out, and the other databases then keep
 their old key. If you write revisions only on SQL Server, add the change by hand: `op.drop_constraint` and
-`op.create_foreign_key(..., ondelete="SET NULL")`. On SQL Server that revision is harmless, because Bast leaves
-the clause out of its own keys there.
+`op.create_foreign_key(..., ondelete="SET NULL")`. SQL Server runs that revision too: there Bast leaves the
+clause out of every foreign key.
 
-**SQL Server leaves the clause out of Bast's keys only.** A foreign key you declare yourself, in a plain table
-or with `op.create_foreign_key` on a column that is not a Bast belongs-to with `on_delete`, keeps its `ON DELETE`
-clause there.
+**On SQL Server, no foreign key keeps an `ON DELETE` clause**, the app's own included. Bast leaves it out of
+every key it compiles there: in the tables it creates, in a revision's `op.create_table` and
+`op.create_foreign_key`, and in a plain table you declare yourself. A cascade you write by hand is `NO ACTION`
+on SQL Server: deleting the parent is refused while rows point at it, and nothing is deleted with it. Bast runs
+the action in the flush only for a belongs-to that declares `on_delete`. This is what lets every revision
+replay on a fresh SQL Server database, whatever the models declare today: a revision written when two stamps had
+`set_null` would otherwise be refused there (error 1785) once the models dropped it. To delete the children of
+your own key on SQL Server, declare the relation as a belongs-to with `on_delete="cascade"`, or delete them
+before the parent.
 
 ## Querying and saving
 

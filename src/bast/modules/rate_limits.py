@@ -39,7 +39,7 @@ class RateLimitsModule(Module):
         from bast._client import parse_trusted
         from bast.keys import derived_key
         from bast.modules.auth import MIN_APP_KEY_BYTES
-        from bast.actions import registry
+        from bast.actions import displaced, registry
         from bast.config import load_rate_limits_config
         from bast.rate_limits.limiter import Limiter, rate_limit_middleware
         from bast.rate_limits.store import MemoryStore, Store
@@ -56,7 +56,7 @@ class RateLimitsModule(Module):
         # A bad override stops the app here, before a store connection is built.
         # The page door's own actions (the cookie sign-in, with `views`) are limited like served ones.
         limited = (*app.specs, *app.page_specs)
-        table = resolve_table(registry.values(), limited, default, overrides, where=where)
+        table = resolve_table([*displaced.values(), *registry.values()], limited, default, overrides, where=where)
         features = hooks.features
         # The rate-limit doors (`RateLimit.doors`, in their own order) this app serves: an action door it keeps on,
         # or the door of a feature it has.

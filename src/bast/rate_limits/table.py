@@ -75,6 +75,8 @@ def resolve_table(
     table: dict[str, tuple[RateLimit, ...]] = {}
     for spec in served:
         shares = specs.get(SHARED_COUNTERS.get(spec.name, ""))
+        if shares is not None and shares.switch is None:
+            shares = None  # the app's own action took that name: its limits and inputs are its own, not `sign_in`'s
         if spec.name in overrides:
             limits = overrides[spec.name]
         elif spec.rate_limits is not None:
@@ -87,7 +89,7 @@ def resolve_table(
             _check_inputs(spec, limits, f"{where} ({shares.name}, which {spec.name} shares)")
         elif spec.name in BUILT_IN:
             limits = BUILT_IN[spec.name]
-            _check_inputs(spec, limits, "built-in limits")
+            _check_inputs(spec, limits, "built-in limits", took_name=_is_apps(spec))
         else:
             limits = default
             _check_inputs(spec, limits, f"{where} (default)")
@@ -127,13 +129,26 @@ def without_pages(table: Mapping[str, tuple[RateLimit, ...]]) -> list[str]:
     return without_door(table, "page")
 
 
-def _check_inputs(spec: ActionSpec, limits: tuple[RateLimit, ...], where: str) -> None:
-    """Refuse an `input:<name>` part of `limits` that is not a key `spec`'s input is accepted under."""
+def _is_apps(spec: ActionSpec) -> bool:
+    """Whether `spec` is the app's own action (not one of Bast's, whose module is `bast` or under it)."""
+    module = spec.action_cls.__module__
+    return not (module == "bast" or module.startswith("bast."))
+
+
+def _check_inputs(spec: ActionSpec, limits: tuple[RateLimit, ...], where: str, *, took_name: bool = False) -> None:
+    """Refuse an `input:<name>` part of `limits` that is not a key `spec`'s input is accepted under. `took_name`:
+    `limits` are Bast's built-in ones, which an app's own action got by taking the built-in's name."""
     keys = _input_keys(spec.input_model)
     for limit in limits:
         for part in limit.parts:
             name = part.removeprefix(_INPUT_PREFIX)
             if part.startswith(_INPUT_PREFIX) and name not in keys:
+                if took_name:
+                    raise ConfigurationError(
+                        f"{spec.action_cls.__qualname__} takes the name of Bast's built-in {spec.name!r}, whose "
+                        f"built-in limits count by input:{name}, which it does not take: declare rate_limits on it, "
+                        f"or set one for {spec.name!r} in config/rate_limits.py"
+                    )
                 raise ConfigurationError(f"{where}: {spec.name} has no input field named {name!r}")
 
 

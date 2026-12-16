@@ -163,6 +163,20 @@ sends the public id instead.
 
 Testing helpers follow: `client.call(..., via="graphql")` selects a typed result down through its object fields and maps them back to REST's keys, so `data` is the same on every door for a result that does not refer to itself. A recursive result (a class that holds itself, such as a tree) stops at the first repeat with `{"__typename": ...}`: pass `select=` to compare it to REST.
 
+### `on_delete` on a belongs-to: nothing to do unless you opt in
+
+**Likelihood of impact: none unless you add it.** A belongs-to can now say what deleting its target does to the
+rows that point at it: `field(on_delete="set_null")`, `"cascade"` or `"restrict"`. See
+[When the target is deleted](../models.md#when-the-target-is-deleted-on_delete). Without the option nothing changes: the foreign key has no
+`ON DELETE` clause, and deleting a record that is still referenced is refused, as before (except on SQLite, where Bast does not enforce
+foreign keys).
+
+Adding `on_delete` to a relation that already has a table is a schema change. Run `panther migration:create`: the
+migration drops the foreign key and creates it again with the clause (on SQLite, through a table rebuild). Then
+run `panther migration:run`. Two changes write no migration, because the database's key stays the same: a change
+between the default and `"restrict"` on MySQL and MariaDB, and any change on SQL Server, where the key stays
+`NO ACTION` and Bast runs the action.
+
 ## 2.0.0a1
 
 These changes are between the development snapshots of `main` and 2.0.0a1. A project started on 2.0.0a1

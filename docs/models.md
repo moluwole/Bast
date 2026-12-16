@@ -149,6 +149,7 @@ class Tag(Model):
 | `read_only=True` | Returned in output, but never accepted as client input (sending it is a `422`). A hidden field is read-only unless you set `read_only=False` |
 | `hidden=True` | Never returned, never usable as a list filter, redacted from audit records ([`audit`](features/audit.md)), and kept out of job envelopes in clear (a job that takes one has it [encrypted](features/jobs.md#secret-inputs), so it needs `APP_KEY`), but usable in code. A hidden field is also read-only: the generated create and update refuse it (a `422` on REST, an unknown argument on GraphQL, and no property in an MCP tool's input schema), so a client cannot overwrite a hash or secret. For a value the client sends but must never read back, such as a PIN, write `hidden=True, read_only=False`: that makes the field writable on both create and update, so use it only when every caller allowed to update may also replace the value. A hidden field can never be [searched](features/search.md#declaring-what-is-searched); hiding one that was, run `panther search:reindex`, or its old text stays searchable |
 | `requires="feature"` | The field only exists when that feature is on |
+| `on_delete=` | On a belongs-to: what deleting the target does to the rows that point at it. See [When the target is deleted](#when-the-target-is-deleted-on_delete) |
 
 **A hidden field needs a default or `| None` when the model exposes `create`.** A hidden field is
 read-only, and clients cannot send a read-only field, so create would have nothing to fill it with.
@@ -518,6 +519,86 @@ say when there are more. For a relation that can grow large, page through it wit
 Many-to-many relations have no special syntax. Use a join model with two belongs-to fields, for
 example `NoteTag` with `note: Note` and `tag: Tag`.
 
+### When the target is deleted: `on_delete`
+
+By default a belongs-to's foreign key has no `ON DELETE` clause, so the database treats it as `NO ACTION`.
+Deleting a record that other rows still point at is refused with `InvalidInput`: "This Clerk is still
+referenced by other records", a `422` on REST. Give the belongs-to `on_delete=` to choose what happens instead:
+
+| `on_delete=` | Deleting the target |
+|---|---|
+| not set | Refused while a row points at it, as before |
+| `"set_null"` | Keeps each row that points at it, and sets its reference to null. The relation must be optional (`Clerk \| None`) |
+| `"cascade"` | Deletes each row that points at it. Their own references act in turn: a `cascade` deletes further down, a `set_null` nulls |
+| `"restrict"` | Refused while a row points at it, the same as not set |
+
+```python
+from bast import Model, field
+
+
+class Clerk(Model):
+    name: str = field(max_length=50)
+
+    class Meta:
+        global_model = True
+
+
+class Ledger(Model):
+    name: str = field(max_length=50)
+    created_by: Clerk | None = field(on_delete="set_null")
+
+
+class Entry(Model):
+    memo: str = field(max_length=100)
+    ledger: Ledger = field(on_delete="cascade")
+    approved_by: Clerk | None = field(on_delete="restrict")
+```
+
+Deleting a clerk clears `created_by_id` on their ledgers and keeps the ledgers, unless the clerk approved an
+entry: then the delete is refused. Deleting a ledger deletes its entries. A delete is one transaction, so when any
+part of it is refused, nothing changes.
+
+The option is checked when the class is declared. These stop the app with a `ConfigurationError` that names the
+field:
+
+- `"set_null"` on a relation that is not optional. The message says to annotate it `Clerk | None`.
+- A value other than the three above.
+- `on_delete` on a plain field. It is for a belongs-to only.
+
+**Who runs the action.** Through Bast (`record.delete()` and the generated delete on every door) the result is
+the same on every database. Who does the work differs:
+
+| Database | Runs the action | The foreign key in the schema |
+|---|---|---|
+| PostgreSQL, MySQL, MariaDB | The database | `ON DELETE SET NULL`, `CASCADE` or `RESTRICT` |
+| SQLite | Bast, in the delete's flush | The clause is stored, but does nothing: Bast does not turn on SQLite's foreign keys |
+| SQL Server | Bast, in the delete's flush | `NO ACTION`, with no clause. SQL Server refuses two `SET NULL` or `CASCADE` keys from one table to the same table, and a self-reference with one |
+| Oracle (best effort) | The database | `RESTRICT` is left out: Oracle has no such clause, and its default refuses the same way |
+
+What that means for you:
+
+- **SQLite refuses nothing.** It does not enforce foreign keys in Bast, so `restrict` and the default let the
+  delete through and leave the reference pointing at a row that is gone, as before. `set_null` and `cascade`
+  work, because Bast runs them. Test a refusal on another database.
+- **A raw SQL delete on SQL Server is refused** while rows point at the target. Only Bast's own delete runs the
+  action there, and the key is `NO ACTION`. On PostgreSQL, MySQL and MariaDB the database runs the action for
+  raw SQL too.
+- **The rows the action changes get no events.** A row it nulls or deletes gets no audit entry, no realtime or
+  subscription event and no search-index update. Only the deleted record gets its usual ones, as when the
+  database runs the action itself. If the child model is [searchable](features/search.md), its index keeps the
+  old entries until `panther search:reindex`.
+- **A child already loaded follows the database.** In the same context, a loaded child's `set_null` reference
+  reads `None` after the delete. After a `cascade`, a loaded child is taken out of the session: changing it and
+  saving it raises `NotFound` ("This Entry no longer exists").
+
+**Changing `on_delete` later** is a schema change: run `panther migration:create` and `panther migration:run`.
+The migration drops the foreign key and creates it again with the new clause (on SQLite, through a table
+rebuild). Two changes write no migration, because the key in the database stays the same:
+
+- On MySQL and MariaDB, a change between the default and `"restrict"`. InnoDB reports both the same way, and
+  they act the same.
+- On SQL Server, any change. Its key stays `NO ACTION`, and Bast runs the action.
+
 ## Querying and saving
 
 Inside an action, models query the database directly. Each call is scoped to the caller: rows of
@@ -633,6 +714,8 @@ Commit `migrations/` with your code, and run `panther migration:run` whenever yo
 | `Tag.label: a unique or indexed str field needs a length: add max_length` | Give the field `max_length=` |
 | `MissingContextError: No active Bast context` | Wrap the code in `async with bast.context(...)` |
 | `RelationNotLoaded` | Load the relation with `await obj.related("name")` first |
+| `on_delete='set_null' needs an optional belongs-to` | Annotate the relation `Target \| None` |
+| `This X is still referenced by other records` | Rows still point at the record. Delete or move them first, or give their relation an [`on_delete`](#when-the-target-is-deleted-on_delete) |
 | `unsupported field type` | Use a supported type from [Field types](#field-types) |
 | `no such table: notes` (or your database's equivalent) | Run `panther migration:create` and `migration:run` |
 

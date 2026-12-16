@@ -14,6 +14,15 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Added
 
+- **`on_delete` on a belongs-to** (17tnw2bu798). `field(on_delete="set_null" | "cascade" | "restrict")` says what
+  deleting the target does to the rows that point at it: null their reference and keep them, delete them (and on
+  down), or refuse. Without it nothing changes. `set_null` on a relation that is not optional is a
+  `ConfigurationError` at start-up. PostgreSQL, MySQL and MariaDB run the action through the foreign key's
+  `ON DELETE` clause; on SQLite (whose foreign keys Bast does not enforce) and SQL Server (whose key stays
+  `NO ACTION`) Bast runs it in the delete's flush, so the result is the same through every door. `migration:create`
+  writes the clause, and a change to it re-creates the key. The rows the action changes get no audit entry,
+  realtime event or search-index update. See
+  [When the target is deleted](https://bast.readthedocs.io/en/latest/models/#when-the-target-is-deleted-on_delete).
 - **Typed results** (17tnw2btzex). A Pydantic model, dataclass or `TypedDict` in an action's return annotation is a
   named GraphQL object type (`CreateWarehousePayload { warehouse: Warehouse errors: [UserError!]! }`), so a
   client selects into it. A field is non-null unless its type is optional or the key `NotRequired`; a Bast

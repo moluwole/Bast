@@ -15,7 +15,7 @@ from typing import Any
 import httpx
 import pytest
 from pydantic import SecretStr
-from sqlalchemy import select, update
+from sqlalchemy import event, select, update
 from starlette.datastructures import Headers
 
 from bast import Bast, Settings
@@ -211,6 +211,40 @@ async def test_non_member_is_denied_after_one_query(app_all: Bast, world: World)
         response, counts = await count_during(app_all, lambda: client.get("/api/orders", headers=headers))
     assert response.status_code == 403
     assert (counts.caller_checkouts, counts.caller_statements) == (1, 1)
+
+
+async def test_the_membership_query_is_built_once_and_bound_per_request(app_all: Bast, world: World) -> None:
+    """The organization step's query is one statement, built once and run with each request's values: building
+    it (and hashing it for the compiled cache) per request was most of what the step cost in Python."""
+    async with context(actor=SYSTEM, org=None):
+        await Membership(user_id=world.outsider, organization_id=world.other_org, role="viewer").save()
+    executed: list[tuple[Any, Any]] = []
+
+    def on_execute(_conn: Any, clause: Any, multiparams: Any, params: Any, _options: Any) -> None:
+        try:
+            label = current_context().label
+        except MissingContextError:
+            return
+        if label == "caller.resolve":
+            executed.append((clause, multiparams or params))
+
+    sync_engine = app_all.database.engine.sync_engine
+    event.listen(sync_engine, "before_execute", on_execute)
+    try:
+        callers = [
+            await resolve_caller(spec("list_orders"), Headers({**bearer(user), "X-Organization": str(org)}), app_all.settings)
+            for user, org in ((world.member, world.org), (world.outsider, world.other_org))
+        ]
+    finally:
+        event.remove(sync_engine, "before_execute", on_execute)
+    assert [(caller.actor.id, caller.actor.roles, caller.organization_id) for caller in callers] == [
+        (str(world.member), frozenset({"owner"}), world.org),
+        (str(world.outsider), frozenset({"viewer"}), world.other_org),
+    ]
+    assert len(executed) == 2
+    (first, first_values), (second, second_values) = executed
+    assert first is second
+    assert first_values != second_values
 
 
 async def test_member_of_another_org_is_denied(app_all: Bast, world: World) -> None:

@@ -19,7 +19,11 @@ class McpModule(Module):
         from bast.mcp.door import build_mcp_app
         from bast.mcp.tools import check_tools
 
-        tools = check_tools(actions.registry.values(), app.features)  # a marked action that is not served stops startup here
+        marked = check_tools(actions.candidates(), app.features)  # a marked action that is not served stops startup here
+        # Only what the app serves: a built-in `auth_actions` turned off is no tool, and a displaced one that is served is.
+        served = {spec.name: spec for spec in app.specs}
+        tools = tuple(spec for spec in marked if served.get(spec.name) is spec)
+        hooks.tools = {spec.name: spec for spec in tools}
         door = build_mcp_app(tools, app.settings)
         # A `Route`, not a `Mount` (which would redirect /mcp to /mcp/), with every method: the door answers
         # every non-POST method itself with 405, and hands POST to the SDK.

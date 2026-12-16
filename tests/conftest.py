@@ -26,12 +26,6 @@ from bast.models.base import Model
 from bast.modules import install_modules
 from bast.testing.database import worker_database_url
 
-# The shop's actions and policies register here, at start-up, outside every test's registry snapshot. A
-# test that imported them first (tests/architecture's `world` fixture does, through tests.support.public_ids)
-# kept the module imported while its snapshot forgot the policies: under `pytest -n` the next shop built in
-# that worker failed with "Unregistered policies: customers.create, ...". A full run hid it, because other
-# test modules import the shop at collection.
-from tests.support import shop_actions as _shop_actions  # noqa: F401  # pyright: ignore[reportUnusedImport]
 from tests.support.selection import is_serial, parse_shard, shard_of
 
 APP_PACKAGES: Final = ("tests.apps.", "bench.ladder.bast_rungs.")

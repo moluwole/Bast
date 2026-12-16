@@ -103,6 +103,25 @@ def without_door(table: Mapping[str, tuple[RateLimit, ...]], door: str) -> list[
     return sorted(name for name, limits in table.items() if any(door not in limit.doors for limit in limits))
 
 
+def unservable(
+    table: Mapping[str, tuple[RateLimit, ...]], served: Iterable[str], turned_off: Iterable[str]
+) -> list[tuple[str, tuple[str, ...]]]:
+    """The `(action, doors)` of each limit whose `doors` meet none of the `served` doors and name one of the
+    `turned_off` action doors: it could never count, so `Bast(doors=...)` refuses it at start-up. A limit on doors
+    the app never had (a feature that is off) is left as it was, and so is every limit in an app serving no
+    rate-limit door at all (`doors=[]` without `mcp`, `realtime` or `views`): Bast's own limits on its built-in
+    actions could not be moved anywhere, and nothing is served to count on."""
+    served_set, off = set(served), set(turned_off)
+    if not served_set:
+        return []
+    return sorted(
+        (name, limit.doors)
+        for name, limits in table.items()
+        for limit in limits
+        if not served_set.intersection(limit.doors) and off.intersection(limit.doors)
+    )
+
+
 def without_pages(table: Mapping[str, tuple[RateLimit, ...]]) -> list[str]:
     """`without_door(table, "page")`."""
     return without_door(table, "page")

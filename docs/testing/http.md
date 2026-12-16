@@ -20,7 +20,7 @@ result = await client.call("write_memo", {"text": "Order paper"}, via="graphql")
   string or JSON body for REST, camelCase arguments and `id` for GraphQL, the tool's arguments for
   the tool door. Values may be Python ones (`Decimal`, `datetime`, `UUID`): they are sent the way JSON
   carries them.
-- `via` is `"rest"` (the default), `"graphql"`, `"tool"`, `"websocket"` or `"internal"`. `bast.testing.ALL_DOORS`
+- `via` is `"rest"` (the default; `"graphql"` in an app that [turns the REST door off](../architecture/doors.md#turning-a-door-off)), `"graphql"`, `"tool"`, `"websocket"` or `"internal"`. `bast.testing.ALL_DOORS`
   lists all five.
 
 A test that runs through every door:
@@ -93,7 +93,7 @@ but a mistake in the test raises instead of returning:
 
 | Raises | When |
 |---|---|
-| `LookupError` | The app has no such action, or the door does not serve it: an internal-only action (call it with `via="internal"`), an action that is not a tool, an app without `mcp` (or `realtime`, for `via="websocket"`), an action with no REST route. |
+| `LookupError` | The app has no such action, or the door does not serve it: an internal-only action (call it with `via="internal"`), an action that is not a tool, an app without `mcp` (or `realtime`, for `via="websocket"`), a door the app turns off (`Bast(doors=...)`), an action with no REST route. |
 | `ValueError` | `via` is not one of the five, `select=` without `via="graphql"`, or a REST call missing the input that fills its URL. |
 | `RuntimeError` | The client is not running (`async with TestClient(app)`, or the `client` fixture). |
 

@@ -37,6 +37,13 @@ the app for migrations):
    handler), and the routes are mounted: REST under `/api` (see `bast.rest`), GraphQL at
    `POST /graphql` (see `bast.graphql`), `GET /health`, and the routes modules add outside the
    action pipeline (`Hooks.routes`: the storage feature's signed links, the MCP door at `/mcp`).
+   `doors` (given, else in `config/app.py`, read like `middleware`; default both) says which of the
+   action doors, `"rest"` and `"graphql"`, are served (`Bast.doors`, checked by
+   `bast.doors.checked_doors` before anything is imported): a door turned off has none of its
+   routes, only a closed door over its paths, so they are the app's plain 404 (`/api/...` a `not_found`, never a 405 or 401), and the GraphQL
+   door off takes the subscriptions WebSocket at `/graphql` with it. The schema is still built (and its
+   names checked). `/health` is always served; `mcp`, `storage` and `realtime` follow their features.
+   `Bast.served_doors` is every door served, the names `Middleware(doors=...)` takes.
    The request middleware (see `bast.middleware`) is checked and built now, so a failing
    constructor raises here: the app's own inside Starlette's server-error handling, outside
    routing; the features' (`Hooks.middleware`) outside that, around the whole app. The first listed
@@ -50,7 +57,7 @@ the app for migrations):
    (`bast.csrf.CrossSiteGuard`, on unless `CSRF_PROTECTION=false`) is the last, innermost, feature
    middleware, after the modules' own (so observability measures a refusal and gives it a request
    id) and outside the app's, scoped with `doors=` to the REST, GraphQL and storage doors the app
-   serves: it refuses state-changing requests a browser marks as sent from another site, before
+   serves (no guard when it serves none of them): it refuses state-changing requests a browser marks as sent from another site, before
    any action runs. `/mcp` (its own Origin check), `/health` and routes outside the doors are not
    guarded. A refusal still gets CORS headers for an allowed origin.
 
@@ -66,6 +73,7 @@ import os
 import pkgutil
 import sys
 from collections.abc import AsyncGenerator, Iterable, Sequence
+from collections.abc import Set as AbstractSet
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import replace
 from typing import TYPE_CHECKING, Final, cast
@@ -83,10 +91,10 @@ from bast import actions, policies
 from bast.actions import ActionSpec, ensure_input_complete, runs_with
 from bast.serialization import renderer_of
 from bast.body_limit import RequestBodyLimit, body_limits
-from bast.config import find_features, find_middleware, find_public_ids
+from bast.config import find_doors, find_features, find_middleware, find_public_ids
 from bast.cors import CorsLayer, cors_config
 from bast.csrf import CrossSiteGuard, CsrfConfig, csrf_config
-from bast.doors import served
+from bast.doors import ACTION_DOORS, checked_doors, served
 from bast.errors import ConfigurationError, TooLarge
 from bast.graphql import PATH as GRAPHQL_PATH
 from bast.graphql import GraphQLApp, build_schema, uploads_served
@@ -94,6 +102,7 @@ from bast.hooks import CallerStep, MembershipCheck
 from bast.middleware import Middleware, request_middleware, wrap
 from bast.middleware import action_middleware as _action_middleware
 from bast.modules import import_packages, install_modules, resolve
+from bast.rest import PREFIX as REST_PREFIX
 from bast.rest import build_routes, http_exception_handler, json_response, too_large_handler, unhandled_exception_handler
 from bast.settings import Settings, configure_settings, get_settings
 
@@ -166,6 +175,12 @@ class Bast:
     """The package `config/schedule.py` is read from (with the `jobs` feature): the one the features
     came from, or the one given; None when the features were given in code without one, and then
     no schedule is read."""
+    doors: frozenset[str]
+    """The action doors this app serves (`bast.doors.ACTION_DOORS`: "rest", "graphql"): `Bast(doors=...)`, else `doors`
+    in `config/app.py`, else both. A door turned off has none of its routes, only a closed door over its paths: the app's plain 404."""
+    served_doors: frozenset[str]
+    """Every door this app serves (`bast.middleware.DOORS`, the names `Middleware(doors=...)` takes): its action doors,
+    `health` always, and `mcp`, `storage` and `realtime` with their features."""
     middleware: tuple[Middleware, ...]
     """The request middleware, outermost first: the features' (`Hooks.middleware`: CORS first when on, then the
     modules' own, then the cross-site guard unless `CSRF_PROTECTION=false`), then the app's."""
@@ -183,6 +198,7 @@ class Bast:
         credential_steps: "Sequence[CredentialStep | BuiltinCredentials] | None" = None,
         public_ids: str | None = None,
         membership_check: MembershipCheck | None = None,
+        doors: Sequence[str] | AbstractSet[str] | None = None,
     ) -> None:
         self.settings = settings if settings is not None else get_settings()
         self.modules = tuple(modules)
@@ -208,7 +224,14 @@ class Bast:
             configured, configured_action = find_middleware(self.config_package)
             middleware = configured if middleware is None else middleware
             action_middleware = configured_action if action_middleware is None else action_middleware
-        served_doors = _served_doors(self.features)
+        # Read like `middleware`: the argument, else the config package's `app.py`, else both action doors.
+        if doors is not None:
+            self.doors = checked_doors(doors, "Bast(doors=...)")
+        elif self.config_package is not None and (configured_doors := find_doors(self.config_package)) is not None:
+            self.doors = checked_doors(configured_doors, f"{self.config_package.replace('.', '/')}/app.py")
+        else:
+            self.doors = frozenset(ACTION_DOORS)
+        served_doors = self.served_doors = _served_doors(self.features, self.doors)
         app_middleware = request_middleware(middleware or (), served_doors)
         self._action_entries = _action_middleware(action_middleware or ())
         configure_settings(self.settings)
@@ -262,8 +285,10 @@ class Bast:
             # with none (the kernel alone), a junk bearer token after an approved preflight would otherwise do.
             # Known only now, once the features have installed their caller steps.
             csrf = replace(csrf, exempt_credentials=bool(self._hooks.callers))
+            # With none of its doors served (an MCP-only app) there is nothing to guard, and no guard at all.
             guarded = served_doors & _GUARDED_DOORS
-            self._hooks.middleware = (*self._hooks.middleware, Middleware(CrossSiteGuard, doors=guarded, config=csrf))
+            if guarded:
+                self._hooks.middleware = (*self._hooks.middleware, Middleware(CrossSiteGuard, doors=guarded, config=csrf))
         if cors is not None:
             # CORS goes first, outermost, so a preflight is answered before any other middleware sees it
             # and every response gets its headers. Observability's request middleware sits inside it, so a
@@ -312,16 +337,24 @@ class Bast:
         return self._starlette.routes
 
     def _routes(self) -> list[BaseRoute]:
-        graphql_methods = ["GET", "POST"] if self.settings.graphql_ide_enabled else ["POST"]
-        return [
-            Route("/health", _health, methods=["GET"]),
-            *build_routes(self.specs, self.settings),
-            Route(
-                GRAPHQL_PATH,
-                GraphQLApp(self.graphql_schema, self.settings, uploads=uploads_served(self.specs, self.features)),
-                methods=graphql_methods,
-            ),
-        ]
+        """`/health`, then each action door the app serves (`doors`). A door turned off gets none of its routes (its
+        REST routes are not even planned, so a REST-only route clash does not refuse a GraphQL-only app), only a
+        closed door over its paths (`_ClosedDoor`, every method): the app's plain 404, so no route a feature adds
+        later (a page with path parameters, `/{name}`) can catch `/api/...` or `/graphql`."""
+        routes: list[BaseRoute] = [Route("/health", _health, methods=["GET"])]
+        if "rest" in self.doors:
+            routes.extend(build_routes(self.specs, self.settings))
+        else:
+            routes.extend(Route(path, _closed_door) for path in (REST_PREFIX, f"{REST_PREFIX}/{{path:path}}"))
+        if "graphql" in self.doors:
+            graphql_methods = ["GET", "POST"] if self.settings.graphql_ide_enabled else ["POST"]
+            uploads = uploads_served(self.specs, self.features)
+            routes.append(
+                Route(GRAPHQL_PATH, GraphQLApp(self.graphql_schema, self.settings, uploads=uploads), methods=graphql_methods)
+            )
+        else:
+            routes.append(Route(GRAPHQL_PATH, _closed_door))
+        return routes
 
     @asynccontextmanager
     async def _lifespan(self, app: Starlette) -> AsyncGenerator[None]:
@@ -358,14 +391,27 @@ _GUARDED_DOORS: Final = frozenset({"rest", "graphql", "storage"})
 each checks the Origin itself."""
 
 
-def _served_doors(features: frozenset[str]) -> frozenset[str]:
-    """The doors (`bast.middleware.DOORS`) an app with `features` serves."""
-    return frozenset({"rest", "graphql", "health"} | {door for door in ("mcp", "storage", "realtime") if door in features})
+def _served_doors(features: frozenset[str], doors: frozenset[str] = frozenset(ACTION_DOORS)) -> frozenset[str]:
+    """The doors (`bast.middleware.DOORS`) an app with `features` and the action `doors` on serves."""
+    return frozenset({"health"} | doors | {door for door in ("mcp", "storage", "realtime") if door in features})
 
 
 def _starlette_middleware(middleware: Middleware) -> StarletteMiddleware:
     """`middleware` as an entry of Starlette's own stack."""
     return StarletteMiddleware(wrap, middleware=middleware)
+
+
+class _ClosedDoor:
+    """The paths of a door the app turns off (`Bast(doors=...)`), with any method: exactly the app's 404 for a path
+    it does not serve (an ASGI app, not a function endpoint, so Starlette matches every method, not only GET)."""
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        # Reported like any unknown path: no route template for observability's span name and `http.route`.
+        scope.pop("route", None)
+        raise HTTPException(status_code=404)
+
+
+_closed_door: Final = _ClosedDoor()
 
 
 async def _health(request: Request) -> Response:

@@ -47,11 +47,13 @@ def error(result: CallToolResult) -> dict[str, Any]:
     return error_body
 
 
-def build_toolbox(settings: Settings, action_middleware: Sequence[object] | None = None) -> Bast:
-    """The toolbox app, its module imported afresh (inside the test's registry snapshots)."""
+def build_toolbox(
+    settings: Settings, action_middleware: Sequence[object] | None = None, doors: Sequence[str] | None = None
+) -> Bast:
+    """The toolbox app, its module imported afresh (inside the test's registry snapshots); `doors` as `Bast(doors=...)`."""
     sys.modules.pop(TOOLBOX, None)
     # Registered for good when another test module imported the toolbox at collection; the policy
     # snapshot restores it after the test.
     policies._policies.pop("toolbox.refused", None)  # pyright: ignore[reportPrivateUsage]
     kernel = settings.model_copy(update={"database_url": None, "app_key": None})
-    return Bast(modules=[TOOLBOX], features=("mcp",), settings=kernel, action_middleware=action_middleware)
+    return Bast(modules=[TOOLBOX], features=("mcp",), settings=kernel, action_middleware=action_middleware, doors=doors)

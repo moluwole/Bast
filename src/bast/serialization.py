@@ -103,7 +103,8 @@ def to_python(value: object) -> Any:
 
 
 # Each dataclass keeps its adapter in its own `__dict__`, built on first use: the class and its adapter
-# go away together (a cache keyed by the class would keep the class alive through the adapter).
+# go away together (a cache keyed by the class would keep the class alive through the adapter). A class
+# that refuses the attribute gets a new adapter on each use.
 _ADAPTER_ATTR: Final = "__bast_type_adapter__"
 
 
@@ -115,7 +116,10 @@ def _dataclass_adapter(cls: type) -> "TypeAdapter[Any]":
     adapter = cls.__dict__.get(_ADAPTER_ATTR)  # this class's own, never a base dataclass's
     if adapter is None:
         adapter = TypeAdapter(cls)
-        setattr(cls, _ADAPTER_ATTR, adapter)
+        try:
+            setattr(cls, _ADAPTER_ATTR, adapter)
+        except (AttributeError, TypeError):  # a class that refuses new attributes: used uncached
+            pass
     return cast("TypeAdapter[Any]", adapter)
 
 

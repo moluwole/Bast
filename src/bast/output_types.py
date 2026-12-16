@@ -69,10 +69,11 @@ def contains_object_output(tp: Any) -> bool:
     return any(contains_object_output(arg) for arg in typing.get_args(tp))
 
 
-def object_field_types(cls: Any) -> list[Any]:
+def object_field_types(cls: Any) -> list[Any] | None:
     """The annotations of an object class's fields: a Pydantic model's fields and computed fields, a
-    dataclass's fields, a TypedDict's keys (a `NotRequired` key as `NotRequired[...]`). A dataclass or
-    TypedDict whose annotations cannot be resolved gives none."""
+    dataclass's fields, a TypedDict's keys (a `NotRequired` key as `NotRequired[...]`). None for a dataclass
+    or TypedDict whose annotations cannot be resolved: a caller that must be sure what it holds (the cache)
+    then assumes the worst."""
     from pydantic import BaseModel  # lazy: the kernel's import of this module costs nothing
 
     if isinstance(cls, type) and issubclass(cls, BaseModel):
@@ -81,8 +82,8 @@ def object_field_types(cls: Any) -> list[Any]:
     plain = cast(type, cls)
     try:
         hints = typing.get_type_hints(plain, include_extras=True)
-    except Exception:  # an unresolvable forward reference: nothing to look into
-        return []
+    except (NameError, TypeError):  # a forward reference that names nothing, or an annotation that is not a type
+        return None
     if is_dataclass(plain):
         return [hints.get(item.name, item.type) for item in fields(plain)]
     return list(hints.values())

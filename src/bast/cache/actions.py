@@ -138,7 +138,8 @@ def _mentions_secrets(tp: Any, seen: set[int]) -> bool:
     if isinstance(tp, type) and issubclass(tp, SecretStr | SecretBytes):
         return True
     if isinstance(tp, type) and (issubclass(tp, BaseModel) or is_object_output(tp)):
-        return any(_mentions_secrets(field, seen) for field in object_field_types(tp))
+        held = object_field_types(tp)
+        return held is None or any(_mentions_secrets(field, seen) for field in held)  # unresolvable: assume one
     return any(_mentions_secrets(arg, seen) for arg in typing.get_args(tp))
 
 
@@ -154,7 +155,8 @@ def _mentions_records(tp: Any, seen: set[int]) -> bool:
     if isinstance(tp, type) and tp.__name__ == "Page" and tp.__module__ == "bast.models.query":
         return True
     if is_object_output(tp):
-        return any(_mentions_records(field, seen) for field in object_field_types(tp))
+        held = object_field_types(tp)
+        return held is None or any(_mentions_records(field, seen) for field in held)  # unresolvable: assume one
     return any(_mentions_records(arg, seen) for arg in typing.get_args(tp))
 
 

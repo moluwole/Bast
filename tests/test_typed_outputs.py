@@ -5,10 +5,14 @@ its output model (so a hidden field never leaves and a public id is `id`), and i
 output model's. An action input cannot hold a record inside an object class: it takes its id instead.
 """
 
+import os
+import sys
 from collections.abc import Iterator
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Annotated, Any, NotRequired, TypedDict
 
+import httpx
 import pytest
 from pydantic import BaseModel, Field, RootModel, SecretStr, TypeAdapter, ValidationError
 
@@ -16,9 +20,11 @@ import bast
 from bast import Action, Context
 from bast.errors import ConfigurationError
 from bast.models import Model, field, registry
+from bast.database import engine as bast_db
 from bast.output_types import graphql_name, is_object_output
 from bast.serialization import dumps, to_jsonable, to_python
 from tests.conftest import ALL_FEATURES
+from tests.test_rest import APP_MODULE, SECRET
 
 
 @pytest.fixture
@@ -305,11 +311,11 @@ def test_contains_object_output(store: Any) -> None:
     assert contains_object_output(Plain | None)
     assert contains_object_output(list[Data])
     assert contains_object_output(dict[str, tuple[Annotated[Keys, "meta"], ...]])
-    for untyped in (None, int, str, Any, dict[str, Any], list[int], store, store | None, Page[store], Page, Wrapped()):
+    for untyped in (None, int, str, Any, dict[str, Any], list[int], store, store | None, Page[store], Page, root_model()):
         assert not contains_object_output(untyped), untyped
 
 
-def Wrapped() -> Any:  # a RootModel is not an object output: it dumps as its root
+def root_model() -> Any:  # a RootModel is not an object output: it dumps as its root
     class Root(RootModel[list[int]]):
         pass
 
@@ -348,15 +354,25 @@ def test_typeddict_and_plain_dict_holding_a_record_dump_without_the_hidden_field
     assert b"secret_code" not in TypeAdapter(Payload).dump_json(value)
 
 
-async def test_rest_body_is_the_declared_shape(store: Any, tmp_path: Any) -> None:
-    import httpx
+async def post_to_app(tmp_path: Path, path: str) -> httpx.Response:
+    """POST `{}` to `path` on the test app, built with the actions this test declared."""
+    sys.modules.pop(APP_MODULE, None)  # the test app imports again, inside this test's registry snapshot
+    url = os.environ.get("TEST_DATABASE_URL") or f"sqlite+aiosqlite:///{tmp_path}/typed.db"
+    app = bast.Bast(modules=[APP_MODULE], features=ALL_FEATURES, settings=bast.Settings(database_url=url, app_key=SECRET))
+    engine = app.database.engine
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(registry.metadata.create_all)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            return await client.post(path, json={})
+    finally:
+        async with engine.begin() as conn:
+            await conn.run_sync(registry.metadata.drop_all)
+        await engine.dispose()
+        bast_db.reset()
 
-    import os
-    import sys
 
-    from bast.database import engine as bast_db
-    from tests.test_rest import APP_MODULE, SECRET
-
+async def test_rest_body_is_the_declared_shape(store: Any, tmp_path: Path) -> None:
     class Payload(TypedDict):
         warehouse: store | None  # pyright: ignore[reportInvalidTypeForm]
         note: NotRequired[str]
@@ -370,25 +386,70 @@ async def test_rest_body_is_the_declared_shape(store: Any, tmp_path: Any) -> Non
             value: Any = {"warehouse": a_record(store), "extra": "never sent"}
             return value
 
-    sys.modules.pop(APP_MODULE, None)  # the test app imports again, inside this test's registry snapshot
-    url = os.environ.get("TEST_DATABASE_URL") or f"sqlite+aiosqlite:///{tmp_path}/typed.db"
-    app = bast.Bast(modules=[APP_MODULE], features=ALL_FEATURES, settings=bast.Settings(database_url=url, app_key=SECRET))
-    engine = app.database.engine
-    try:
-        async with engine.begin() as conn:
-            await conn.run_sync(registry.metadata.create_all)
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-            response = await client.post("/api/show-warehouse", json={})
-        assert response.status_code == 200, response.text
-        body = response.json()
-        assert set(body) == {"warehouse"}  # the undeclared key and the missing NotRequired key are both absent
-        assert body["warehouse"]["name"] == "North"
-        assert "secret_code" not in body["warehouse"]
-    finally:
-        async with engine.begin() as conn:
-            await conn.run_sync(registry.metadata.drop_all)
-        await engine.dispose()
-        bast_db.reset()
+    response = await post_to_app(tmp_path, "/api/show-warehouse")
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert set(body) == {"warehouse"}  # the undeclared key and the missing NotRequired key are both absent
+    assert body["warehouse"]["name"] == "North"
+    assert "secret_code" not in body["warehouse"]
+
+
+async def test_rest_body_of_a_dict_returned_for_a_model_is_inferred(store: Any, tmp_path: Path) -> None:
+    """An action declared `-> Summary` that returns a plain dict: Pydantic serializes the dict by inference
+    (with a serialization warning), so its keys are all sent, an undeclared one included."""
+
+    class Summary(BaseModel):
+        name: str
+
+    class Summarize(Action):  # pyright: ignore[reportUnusedClass]
+        """Summarize."""
+
+        policy = "public"
+
+        async def handle(self, ctx: Context) -> Summary:
+            value: Any = {"name": "North", "extra": "inferred"}
+            return value
+
+    with pytest.warns(UserWarning, match="serializ"):
+        response = await post_to_app(tmp_path, "/api/summarize")
+    assert response.status_code == 200, response.text
+    assert response.json() == {"name": "North", "extra": "inferred"}
+
+
+def test_an_unresolvable_object_class_is_taken_to_hold_records_and_secrets() -> None:
+    from bast.cache.actions import _mentions_records, _mentions_secrets  # pyright: ignore[reportPrivateUsage]
+    from bast.output_types import object_field_types
+
+    @dataclass
+    class Dangling:
+        ref: "NoSuchName"  # pyright: ignore[reportUndefinedVariable]  # noqa: F821
+
+    class Keys(TypedDict):
+        ref: "NoSuchName"  # pyright: ignore[reportUndefinedVariable]  # noqa: F821
+
+    for cls in (Dangling, Keys):
+        assert object_field_types(cls) is None
+        assert _mentions_records(cls, set())  # never cached in the value form: it fails closed
+        assert _mentions_secrets(cls, set())
+        assert _mentions_records(list[cls] | None, set())
+
+
+def test_a_dataclass_refusing_setattr_still_gets_an_adapter() -> None:
+    from bast.serialization import _dataclass_adapter  # pyright: ignore[reportPrivateUsage]
+
+    class Locked(type):
+        def __setattr__(cls, name: str, value: Any) -> None:
+            if name.startswith("__bast"):  # the dataclass machinery may set its own attributes; Bast may not
+                raise AttributeError(name)
+            super().__setattr__(name, value)
+
+    @dataclass
+    class Sealed(metaclass=Locked):
+        x: int
+
+    assert to_jsonable(Sealed(x=1)) == {"x": 1}
+    assert _dataclass_adapter(Sealed) is not _dataclass_adapter(Sealed)  # built each time, never cached
+    assert "__bast_type_adapter__" not in Sealed.__dict__
 
 
 def test_cache_does_not_value_cache_payload_with_record(store: Any) -> None:

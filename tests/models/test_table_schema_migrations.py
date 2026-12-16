@@ -225,7 +225,7 @@ def test_autogenerate_writes_the_schema_once_and_the_database_keeps_it(project: 
     # An index made by hand and named in Meta.external.
     _on_database(os.environ["DATABASE_URL"], lambda conn: conn.execute(text("CREATE INDEX ix_products_by_hand ON products (rate)")))
     again = ok("migration:create", "-m", "nothing changed")
-    assert "No changes detected" in again.output
+    assert "No changes detected" in again.output, [path.read_text() for path in _revisions(project)[1:]]
     assert _revisions(project) == [first]
 
     def saving(**values: Any) -> Callable[[Any, Any], Any]:
@@ -252,15 +252,8 @@ def test_autogenerate_writes_the_schema_once_and_the_database_keeps_it(project: 
     assert found[4] == ("saved" if database in PARTIAL else refused)  # only live rows are unique where it can say so
     assert found[5] == "saved"
 
-    def update_ledger(conn: Connection) -> str:
-        try:
-            with conn.begin_nested():
-                conn.execute(text("UPDATE ledger_entries SET amount = 6"))
-        except Exception as exc:  # each database's own error class
-            return str(exc)
-        return "updated"
-
-    assert "append-only" in _on_database(os.environ["DATABASE_URL"], update_ledger)
+    with pytest.raises(Exception, match="append-only"):  # each database's own error class
+        _on_database(os.environ["DATABASE_URL"], lambda conn: conn.execute(text("UPDATE ledger_entries SET amount = 6")))
 
     ok("migration:rollback")
     assert _on_database(os.environ["DATABASE_URL"], lambda conn: MetaData().reflect(conn) or True)

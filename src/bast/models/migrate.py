@@ -645,6 +645,17 @@ def _names(connection: Connection, queries: dict[str, str], table: str) -> set[s
     return {str(row[0]) for row in connection.execute(text(query), {"table": table})}
 
 
+def _check_constraints(connection: Connection, table: str) -> dict[str, str]:
+    """The table's named CHECK constraints and their SQL, as the database has them. SQLAlchemy does not reflect
+    them on SQL Server, so that one is read from its catalog."""
+    if connection.dialect.name == "mssql":
+        query = text("SELECT name, definition FROM sys.check_constraints WHERE parent_object_id = OBJECT_ID(:table)")
+        return {str(row[0]): str(row[1]) for row in connection.execute(query, {"table": table})}
+    return {
+        str(c["name"]): str(c["sqltext"]) for c in sa_inspect(connection).get_check_constraints(table) if c.get("name")
+    }
+
+
 def _op_name(op: Any) -> str | None:
     name = getattr(op, "index_name", None) or getattr(op, "constraint_name", None)
     return None if name is None else str(name)
@@ -708,14 +719,7 @@ def compare_table_schema(autogen_context: Any, upgrade_ops: Any, schemas: Any) -
         new = name in created
         indexes: set[str] = set() if new else _names(connection, _INDEX_NAMES, name)
         triggers: set[str] = set() if new else _names(connection, _TRIGGER_NAMES, name)
-        reflected_checks: dict[str, str] = {}
-        if not new:
-            try:
-                reflected_checks = {
-                    str(c["name"]): str(c["sqltext"]) for c in sa_inspect(connection).get_check_constraints(name) if c.get("name")
-                }
-            except NotImplementedError:
-                reflected_checks = {}
+        reflected_checks = {} if new else _check_constraints(connection, name)
         for check in table.constraints:
             if isinstance(check, CheckConstraint) and schema_object(check) is not None:
                 if str(check.name) not in reflected_checks:

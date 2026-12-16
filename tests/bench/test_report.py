@@ -153,7 +153,7 @@ def test_gate_cli_exit_codes(tmp_path: Path) -> None:
     good.write_text(json.dumps(fixture()))
     bad.write_text(json.dumps(_slower(fixture())))
     assert report.main(["check", str(good), str(base)]) == 0
-    assert report.main(["check", str(bad), str(base)]) == 1
+    assert report.main(["check", str(bad), str(base)]) == 3  # only slower rows: one more measurement may clear them
 
 
 def test_gate_fails_on_rungs_missing_from_either_side() -> None:
@@ -223,7 +223,7 @@ def test_provisional_baseline_warns_on_slower_numbers_and_passes(
 def test_firm_baseline_still_fails_on_slower_numbers(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     baseline = fixture()
     assert report.is_provisional(baseline) is False
-    assert _check(tmp_path, _slower(fixture()), baseline) == 1
+    assert _check(tmp_path, _slower(fixture()), baseline) == 3
     lines = capsys.readouterr().out.splitlines()
     assert len([line for line in lines if line.startswith("REGRESSION ")]) == 1
     assert len([line for line in lines if line.startswith("NOTE ")]) == 1
@@ -341,7 +341,7 @@ def test_check_jobs_slower_is_regression(tmp_path: Path, capsys: pytest.CaptureF
     current["jobs"]["concurrency 4"]["bast"] = job_runs(250, 250)  # ratio 250/900 against 400/900: -37.5%
     found = report.regressions(current, baseline)
     assert len(found) == 1 and "jobs concurrency 4" in found[0] and "jobs/s" in found[0] and "-37.5%" in found[0]
-    assert _check(tmp_path, current, baseline) == 1
+    assert _check(tmp_path, current, baseline) == 3
     assert "REGRESSION jobs concurrency 4" in capsys.readouterr().out
     # a provisional baseline only warns
     assert _check(tmp_path, current, _provisional(with_jobs(fixture()))) == 0
@@ -695,7 +695,7 @@ def test_cli_merge_prints_a_shard_error_on_one_line(tmp_path: Path, capsys: pyte
     assert not any(line.startswith("::") for line in capsys.readouterr().out.splitlines())
 
 
-# --- noisy runners: a slower row whose runs spread widely is NOISY (it still fails), and a shard may retry it
+# --- noisy runners: a slower row whose runs spread widely is NOISY (a printed label; it still fails)
 
 
 def tight() -> dict[str, Any]:
@@ -748,12 +748,12 @@ def test_check_exits_3_when_every_failure_is_noisy(tmp_path: Path, capsys: pytes
     assert "NOISY rung 1 POST /api/quote" in out and "REGRESSION" not in out
 
 
-def test_check_exits_1_when_a_failure_is_not_noisy(tmp_path: Path) -> None:
+def test_check_exits_3_when_every_failure_is_a_slower_row_noisy_or_not(tmp_path: Path) -> None:
     baseline, current = tight(), tight()
     current["results"]["1"]["POST /api/quote"]["bast"]["runs"] = [run(400, 1, 1), run(500, 1, 1), run(700, 1, 1)]
     for r in current["results"]["2"]["GET /api/orders?first=25"]["bast"]["runs"]:
         r["rps"] *= 0.5
-    assert _check(tmp_path, current, baseline) == 1
+    assert _check(tmp_path, current, baseline) == 3
 
 
 def test_check_exits_1_on_a_broken_run_even_with_noisy_rows(tmp_path: Path) -> None:
@@ -788,7 +788,7 @@ def test_shard_check_of_a_jobs_only_shard_compares_its_jobs(tmp_path: Path) -> N
     now, base = tmp_path / "now.json", tmp_path / "base.json"
     now.write_text(json.dumps(current))
     base.write_text(json.dumps(baseline))
-    assert report.main(["check", "--shard", str(now), str(base)]) == 1
+    assert report.main(["check", "--shard", str(now), str(base)]) == 3
 
 
 def test_shard_check_of_an_unchanged_jobs_only_shard_passes(tmp_path: Path) -> None:
@@ -801,7 +801,7 @@ def test_shard_check_of_an_unchanged_jobs_only_shard_passes(tmp_path: Path) -> N
     assert report.main(["check", "--shard", str(now), str(base)]) == 0
 
 
-def test_shard_check_exits_3_and_says_it_retries(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def test_shard_check_exits_3_and_says_a_fresh_runner_measures_again(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     baseline, current = tight(), tight()
     del current["results"]["2"]
     current["results"]["1"]["POST /api/quote"]["bast"]["runs"] = [run(400, 1, 1), run(500, 1, 1), run(700, 1, 1)]
@@ -809,16 +809,16 @@ def test_shard_check_exits_3_and_says_it_retries(tmp_path: Path, capsys: pytest.
     now.write_text(json.dumps(current))
     base.write_text(json.dumps(baseline))
     assert report.main(["check", "--shard", str(now), str(base)]) == 3
-    assert "measuring the shard once more" in capsys.readouterr().out
+    assert "measure the shard once more on a fresh runner" in capsys.readouterr().out
     assert report.main(["check", str(now), str(base)]) == 1  # the whole run: rung 2 is missing
 
 
-def test_whole_run_check_of_noisy_rows_does_not_promise_a_retry(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def test_whole_run_check_of_slower_rows_does_not_promise_a_retry(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     baseline, current = tight(), tight()
     current["results"]["1"]["POST /api/quote"]["bast"]["runs"] = [run(400, 1, 1), run(500, 1, 1), run(700, 1, 1)]
     assert _check(tmp_path, current, baseline) == 3
     out = capsys.readouterr().out
-    assert "retr" not in out and "noisy runner" in out and "re-run the failing shard" in out
+    assert "fresh runner" not in out and "re-run the failing shard" in out
 
 
 def test_provisional_baseline_only_warns_on_a_noisy_row(tmp_path: Path) -> None:
@@ -845,3 +845,109 @@ def test_shard_check_of_a_shard_with_only_a_new_rung_passes(tmp_path: Path) -> N
     base.write_text(json.dumps(baseline))
     assert report.main(["check", "--shard", str(now), str(base)]) == 0
     assert report.main(["check", str(now), str(base)]) == 1  # the whole run: every baselined rung is missing
+
+
+# --- a second attempt on a fresh runner (`check --retry`): a row fails only when it is too slow in both
+
+
+def _halve(data: dict[str, Any], rung: str, endpoint: str) -> dict[str, Any]:
+    for r in data["results"][rung][endpoint]["bast"]["runs"]:
+        r["rps"] *= 0.5  # steady runs: slower, not noisy
+    return data
+
+
+QUOTE, LIST = ("1", "POST /api/quote"), ("2", "GET /api/orders?first=25")
+
+
+def _check_retry(tmp_path: Path, current: dict[str, Any], retry: dict[str, Any], baseline: dict[str, Any]) -> int:
+    now, again, base = tmp_path / "now.json", tmp_path / "again.json", tmp_path / "base.json"
+    now.write_text(json.dumps(current))
+    again.write_text(json.dumps(retry))
+    base.write_text(json.dumps(baseline))
+    return report.main(["check", str(now), str(base), "--retry", str(again)])
+
+
+def _retry_of(data: dict[str, Any], *keep: tuple[str, str]) -> dict[str, Any]:
+    """`data` as a second attempt of only the shards measuring `keep` (no jobs)."""
+    data = copy.deepcopy(data)
+    data["results"] = {rung: {endpoint: data["results"][rung][endpoint]} for rung, endpoint in keep}
+    del data["jobs"]
+    return data
+
+
+def test_a_row_too_slow_in_both_attempts_fails(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    baseline = tight()
+    current, retry = _halve(tight(), *QUOTE), _retry_of(_halve(tight(), *QUOTE), QUOTE)
+    assert _check_retry(tmp_path, current, retry, baseline) == 1
+    out = capsys.readouterr().out
+    line = next(line for line in out.splitlines() if line.startswith("REGRESSION rung 1 POST /api/quote"))
+    assert "in both attempts" in line and line.count("0.5") >= 2  # both ratios are printed
+
+
+def test_a_row_too_slow_only_in_the_first_attempt_passes(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    baseline = tight()
+    current, retry = _halve(tight(), *QUOTE), _retry_of(tight(), QUOTE)
+    assert _check_retry(tmp_path, current, retry, baseline) == 0
+    out = capsys.readouterr().out
+    assert "CLEARED rung 1 POST /api/quote" in out and "REGRESSION" not in out
+
+
+def test_a_different_row_too_slow_only_in_the_second_attempt_does_not_fail(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    baseline = tight()
+    current = _halve(tight(), *QUOTE)
+    retry = _retry_of(_halve(tight(), *LIST), QUOTE, LIST)  # the list was fine the first time
+    assert _check_retry(tmp_path, current, retry, baseline) == 0
+    assert "REGRESSION" not in capsys.readouterr().out
+
+
+def test_a_slower_row_its_retry_did_not_measure_fails(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    baseline = tight()
+    current, retry = _halve(tight(), *QUOTE), _retry_of(tight(), LIST)
+    assert _check_retry(tmp_path, current, retry, baseline) == 1
+    assert "not measured again" in capsys.readouterr().out
+
+
+def test_a_slower_job_row_too_slow_in_both_attempts_fails(tmp_path: Path) -> None:
+    baseline, current = tight(), tight()
+    current["jobs"]["concurrency 4"]["bast"] = job_runs(100, 101)
+    retry = copy.deepcopy(current)
+    retry["results"] = {}
+    del retry["jobs"]["concurrency 1"]
+    assert _check_retry(tmp_path, current, retry, baseline) == 1
+    retry["jobs"]["concurrency 4"] = copy.deepcopy(tight()["jobs"]["concurrency 4"])
+    assert _check_retry(tmp_path, current, retry, baseline) == 0
+
+
+def test_a_broken_first_attempt_fails_whatever_the_retry(tmp_path: Path) -> None:
+    baseline, current = tight(), tight()
+    del current["results"]["2"]
+    assert _check_retry(tmp_path, current, _retry_of(tight(), QUOTE, LIST), baseline) == 1
+
+
+def test_a_partial_retry_fails(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    baseline = tight()
+    current, retry = _halve(tight(), *QUOTE), _retry_of(tight(), QUOTE)
+    retry["meta"] |= {"partial": True, "error": "boom"}
+    assert _check_retry(tmp_path, current, retry, baseline) == 1
+    assert "second attempt is partial" in capsys.readouterr().out
+
+
+def test_a_retry_answering_errors_fails(tmp_path: Path) -> None:
+    baseline = tight()
+    current, retry = _halve(tight(), *QUOTE), _retry_of(tight(), QUOTE)
+    for r in retry["results"]["1"]["POST /api/quote"]["bast"]["runs"]:
+        r["status"] = {"200": 50, "500": 50}
+    assert _check_retry(tmp_path, current, retry, baseline) == 1
+
+
+def test_check_with_a_retry_never_exits_3(tmp_path: Path) -> None:
+    baseline = tight()
+    current = tight()
+    current["results"]["1"]["POST /api/quote"]["bast"]["runs"] = [run(400, 1, 1), run(500, 1, 1), run(700, 1, 1)]
+    retry = _retry_of(current, QUOTE)
+    assert _check_retry(tmp_path, current, retry, baseline) == 1
+
+
+def test_a_clean_first_attempt_with_an_empty_retry_passes(tmp_path: Path) -> None:
+    baseline = tight()
+    assert _check_retry(tmp_path, tight(), _retry_of(tight()), baseline) == 0

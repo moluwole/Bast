@@ -12,11 +12,14 @@ name: Bench
 # The ladder runs as five shards on separate runners at the same time (it took 47 minutes as one job,
 # rung 6 alone 23): rungs 1-3, rungs 4-5, rung 6's requests with its jobs at worker concurrency 4, and
 # rung 6's jobs at concurrency 1, and rung 7. Every ratio is still Bast against its rival in one shard, on one runner.
-# The `ladder` job then joins the shards (`bench.ladder.report merge`), uploads the joined results and
-# gates on them once; a shard that failed or left nothing fails it (its rungs are missing from the run).
-# A shard whose too-slow rows are all NOISY (runs spread beyond 30%, a noisy runner) measures once more by
-# itself; a NOISY row that is still too slow after that fails the gate like any other. A rung new since
-# the baseline (`UNBASELINED` in bench/ladder/report.py, now rung 7) is noted, not gated, until a re-baseline.
+# A shard whose only failures are too-slow rows (`check --shard` exits 3) is measured once more by the
+# `retry` job, on a fresh runner: the hosted runners' readings have heavy tails (a clean run of unchanged code
+# read 19% low on one row), and a second draw on the same runner is not independent of the first. The
+# `ladder` job then joins the shards (`bench.ladder.report merge`), and the second attempts apart, uploads both
+# and gates once (`check --retry`): a row fails only when it is too slow in both attempts. A broken shard
+# (partial, rungs missing, a rise of non-2xx responses) is never re-measured and fails; so does a second
+# attempt that fails. A rung new since the baseline (`UNBASELINED` in bench/ladder/report.py, now rung 7) is
+# noted, not gated, until a re-baseline. Numbers behind the second attempt: "Noisy runners" in bench/RESULTS.md.
 #
 # To re-baseline: run this workflow on the integration branch (workflow_dispatch), download the
 # `bench-results` artifact of that workflow_dispatch run (never of a pull request's run, whose numbers come
@@ -38,11 +41,11 @@ jobs:
   shard:
     name: shard (${{ matrix.name }})
     runs-on: ubuntu-latest
-    timeout-minutes: 50  # a retried shard measures twice (about 30 minutes for the longest)
+    timeout-minutes: 30  # one measurement (10-15 minutes, more for rung 6)
     strategy:
       fail-fast: false  # the other shards' results are still worth keeping
       matrix:
-        include:
+        include:  # the same list as the `retry` job's: keep them in step
           - name: rungs 1-3
             id: rungs-1-3
             args: --rungs 1-3
@@ -66,27 +69,13 @@ jobs:
         with:
           python-version: "3.12"
       # The runner script uses only the standard library: the apps, Postgres, Redis and oha run in containers.
-      # The shard checks its own rows (`check --shard`). When every row that is too slow is NOISY (its runs
-      # spread beyond 30%: a noisy runner, see "Noisy runners" in bench/RESULTS.md), it measures once more on
-      # the same runner and keeps the second measurement; the first is kept as noisy-attempt.json. A
-      # regression on steady runs is not retried: the `ladder` job fails on it.
       - name: Run the shard
         env:
           SHARD_ARGS: ${{ matrix.args }}
         # Unquoted on purpose, to split the flags; `set -f` stops any pattern in them from expanding.
         run: |
           set -f
-          ladder() { python -m bench.ladder.run --runs 3 --duration 15 --connections 64 $SHARD_ARGS --out bench-results.json; }
-          ladder
-          status=0
-          python -m bench.ladder.report check --shard bench-results.json bench/ladder/baseline.json || status=$?
-          if [ "$status" -eq 3 ]; then
-            echo "::notice::every slower row of this shard is noisy: measuring it once more"
-            mv bench-results.json noisy-attempt.json
-            ladder
-          elif [ "$status" -ne 0 ]; then
-            echo "::warning::this shard's check did not pass (exit $status); the ladder job gates on the joined run"
-          fi
+          python -m bench.ladder.run --runs 3 --duration 15 --connections 64 $SHARD_ARGS --out bench-results.json
       - name: Upload the shard's results
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
@@ -96,12 +85,80 @@ jobs:
           path: |
             bench-results.json
             bench-results.partial.json
-            noisy-attempt.json
           if-no-files-found: ignore
           overwrite: true  # a re-run of failed jobs uploads again under the same name
 
-  ladder:
+  # One leg per shard, each on a runner of its own (a fresh one, not the shard's): it reads its shard's results
+  # and measures the shard once more only when `check --shard` says the sole trouble is too-slow rows (exit 3).
+  # A clean shard costs a minute here; a broken or missing one is left to the `ladder` job, which fails on it.
+  retry:
+    name: retry (${{ matrix.name }})
     needs: shard
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:  # the same list as the `shard` job's: keep them in step
+          - name: rungs 1-3
+            id: rungs-1-3
+            args: --rungs 1-3
+          - name: rungs 4-5
+            id: rungs-4-5
+            args: --rungs 4-5
+          - name: rung 6, requests and jobs at concurrency 4
+            id: rung-6-c4
+            args: --rungs 6 --job-concurrency 4
+          - name: rung 6, jobs at concurrency 1
+            id: rung-6-c1
+            args: --rungs 6 --job-concurrency 1 --jobs-only
+          - name: rung 7
+            id: rung-7
+            args: --rungs 7
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
+        with:
+          python-version: "3.12"
+      - name: Download the shard's results
+        continue-on-error: true  # a shard that left nothing: its rungs are missing, and the `ladder` job fails on that
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          name: bench-results-${{ matrix.id }}
+          path: first
+      - name: Measure the shard once more if only too-slow rows failed
+        env:
+          SHARD_ARGS: ${{ matrix.args }}
+        run: |
+          set -f
+          if [ ! -f first/bench-results.json ]; then
+            echo "no complete results from the shard: nothing to measure again (the ladder job fails on it)"
+            exit 0
+          fi
+          status=0
+          python -m bench.ladder.report check --shard first/bench-results.json bench/ladder/baseline.json || status=$?
+          if [ "$status" -eq 3 ]; then
+            echo "::notice::only too-slow rows failed: measuring the shard once more on this runner"
+            python -m bench.ladder.run --runs 3 --duration 15 --connections 64 $SHARD_ARGS --out retry-attempt.json
+          elif [ "$status" -ne 0 ]; then
+            echo "::warning::the shard is broken (exit $status): not measured again, the ladder job fails on it"
+          fi
+      - name: Upload the second attempt
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: retry-results-${{ matrix.id }}  # not bench-results-*: the ladder job joins the attempts apart
+          path: |
+            retry-attempt.json
+            retry-attempt.partial.json
+          if-no-files-found: ignore
+          overwrite: true
+
+  ladder:
+    needs: [shard, retry]
     if: ${{ !cancelled() }}  # also after a failed shard: its partial results still get joined and kept
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -117,10 +174,27 @@ jobs:
         with:
           pattern: bench-results-*
           path: shards  # one folder per shard
+      - name: Download the second attempts
+        continue-on-error: true  # none to find when every shard passed; a missing one fails `check` (not measured again)
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          pattern: retry-results-*
+          path: retries  # one folder per shard measured again; none when every shard passed
       # Refuses shards that overlap or ran with different settings; a partial shard makes the joined run
       # partial (bench-results.partial.json, and this step fails).
       - name: Join the shards
         run: python -m bench.ladder.report merge bench-results.json shards/*/bench-results*.json
+      # A partial second attempt makes this step fail (retry-attempts.partial.json): a re-measure that broke
+      # clears nothing.
+      - name: Join the second attempts
+        run: |
+          shopt -s nullglob
+          attempts=(retries/*/retry-attempt*.json)
+          if [ ${#attempts[@]} -eq 0 ]; then
+            echo "no shard was measured again"
+            exit 0
+          fi
+          python -m bench.ladder.report merge retry-attempts.json "${attempts[@]}"
       - name: Upload the results
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
@@ -129,16 +203,33 @@ jobs:
           path: |
             bench-results.json
             bench-results.partial.json
+            retry-attempts.json
+            retry-attempts.partial.json
           if-no-files-found: ignore
           overwrite: true  # a re-run of failed jobs uploads again under the same name
+      # A row fails only when it is too slow in both attempts; the lines also go to the job summary.
       - name: Compare Bast with the baseline
-        run: python -m bench.ladder.report check bench-results.json bench/ladder/baseline.json
+        run: |
+          set -o pipefail
+          retry=()
+          if [ -f retry-attempts.json ]; then retry=(--retry retry-attempts.json); fi
+          { echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          status=0
+          python -m bench.ladder.report check bench-results.json bench/ladder/baseline.json "${retry[@]}" \
+            | tee -a "$GITHUB_STEP_SUMMARY" || status=$?
+          { echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
       - name: Every shard finished
         if: always()
         env:
           SHARDS: ${{ needs.shard.result }}
+          RETRIES: ${{ needs.retry.result }}
         run: |
           if [ "$SHARDS" != success ]; then
             echo "a shard did not finish (result: $SHARDS)"
+            exit 1
+          fi
+          if [ "$RETRIES" != success ]; then
+            echo "a second attempt did not finish (result: $RETRIES)"
             exit 1
           fi

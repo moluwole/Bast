@@ -714,17 +714,42 @@ EPYC 7763, EPYC 9V45, Xeon Platinum 8370C) with no shard retried.
 rung 6 approve 0.99 (0.99 in run 47704903306), jobs/s at concurrency 1 0.66 (0.66) and at 4 0.73 (0.74). The baseline
 was not re-taken for the split.
 
-**Noisy runners.** Each run now lands on four runners, so it meets a noisy one more often. In the first three
+**Noisy runners.** Each run now lands on five runners, so it meets a noisy one more often. In the first three
 sharded runs every shard on an AMD EPYC 9V74 was noisy, and two of them failed the gate on one row each (rung 5
-approve -24%, rung 6 approve -27%) while the other shards, on EPYC 7763, EPYC 9V45 and Intel runners, gave tight
-runs. The failing rows' runs spread by 37% to 56% (max minus min over the median, Bast 150, 166, 220 requests/s
-and 153, 179, 252), every healthy row by 19% at most. So `check` calls a too-slow row whose runs spread by more
-than **30%** for either app `NOISY` (it still fails, and the line names the spreads), prints the runners' CPU
-models first, and exits 3 when every failure is a noisy row. Each shard checks its own rows (`check --shard`)
-and on exit 3 measures once more on the same runner, keeping the first attempt as `noisy-attempt.json` in its
-artifact; a regression on steady runs is not retried. A clean run costs nothing more; a retried shard about
-doubles its time (about 30 minutes for the longest). The cost: on a noisy runner a real regression gets a second
-draw, and only the second counts; but a 12% drop on a runner whose runs move by 37-56% was never resolvable there.
+approve -24%, rung 6 approve -27%), with runs spreading by 37% to 56% (max minus min over the median). `check` still
+labels a too-slow row whose runs spread by more than **30%** for either app `NOISY`, but the label no longer decides
+anything: the tails are wider than one draw can tell from a regression, on steady runs as well as spread ones (below).
+
+**A second attempt on a fresh runner.** Since 17tnw2bug9n, `check --shard` exits **3** when too-slow rows are all
+that is wrong with a shard (1 when anything is broken), and the `retry` job then measures that shard once more on a
+runner of its own; the `ladder` job joins the second attempts apart (`retry-attempts.json` in the `bench-results`
+artifact, next to the first attempts) and runs `check --retry`. **A row fails only when it is too slow in both
+attempts**, or when its shard was not measured again. A row too slow only in the second attempt does not fail (its
+first reading was within the limit). A broken shard (partial, rungs missing, a rise of non-2xx responses) is never
+re-measured; it fails, and so does a second attempt that fails or is partial. The check's lines, both ratios of each
+tripped row included, go to the job summary. Before this, a shard was measured again only when every too-slow row
+was NOISY, on the same runner, and only the second draw counted.
+
+Why, in numbers (300 bench.yml runs, 2026-12-05 to 2026-12-16; 114 since 2026-12-13, on rungs 2 to 6):
+- **Single readings have heavy tails.** Since 2026-12-13 a row's readings sit within 2.3-3.5% (median absolute
+  deviation) of its median, but its lowest fall 14% to 36% below. A run of PR #185 (baseline data only, no code
+  change) read rung 4 approve 0.806 and rung 5 approve 1.221. With every row baselined at its own median, **8% of runs
+  would still trip** somewhere.
+- **The same runner is a poor second draw.** Of 8 same-runner retries whose first attempt tripped an approve or list
+  row, 4 came back clean, while full re-runs (fresh runners) usually passed.
+- **Simulated on those readings** (rows at their medians; a shard re-drawn from the readings of other runs):
+  | rule | false alarm per run | catches a 12% / 15% / 20% drop of one row |
+  |---|---|---|
+  | one draw (before) | 8.7% | 53% / 86% / 96% |
+  | the second draw counts | 0.4% | 26% / 73% / 91% |
+  | geometric mean of the two | 1.6% | 41% / 80% / 94% |
+  With each baseline 3% too high (a single dispatch run's error), the false alarms become 19.3%, 1.6% and 4.1%.
+  Too slow in both attempts, per row, has the second rule's catch rate and a lower false alarm. It was chosen over
+  the geometric mean because it holds up better against baseline error and against one -36% reading (Vera,
+  17tnw2bug9n). The cost: a drop of exactly 12% is caught about a quarter of the time. A real regression shows on
+  every push and every main run, while a tail reading does not.
+- **The cost in time.** A clean shard spends about a minute in its `retry` leg. A shard that trips is measured
+  twice, 10 to 15 minutes more, at about the trip rate: 6% of runs with the baselines below, so 3% more runner time.
 
 To re-baseline: run bench.yml on the integration branch (`workflow_dispatch`), download the `bench-results` artifact
 of that run (never of a pull request's run, whose numbers come from the pull request's code) and commit its

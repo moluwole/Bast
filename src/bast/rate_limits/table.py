@@ -11,7 +11,7 @@ from typing import Final
 from pydantic import AliasChoices, BaseModel
 
 from bast._client import Network
-from bast.actions import ActionSpec
+from bast.actions import ActionSpec, is_bast_action
 from bast.errors import ConfigurationError
 from bast.rate_limits.limits import Fail, RateLimit
 from bast.rate_limits.store import Store
@@ -75,7 +75,7 @@ def resolve_table(
     table: dict[str, tuple[RateLimit, ...]] = {}
     for spec in served:
         shares = specs.get(SHARED_COUNTERS.get(spec.name, ""))
-        if shares is not None and shares.switch is None:
+        if shares is not None and not is_bast_action(shares.action_cls):
             shares = None  # the app's own action took that name: its limits and inputs are its own, not `sign_in`'s
         if spec.name in overrides:
             limits = overrides[spec.name]
@@ -89,7 +89,7 @@ def resolve_table(
             _check_inputs(spec, limits, f"{where} ({shares.name}, which {spec.name} shares)")
         elif spec.name in BUILT_IN:
             limits = BUILT_IN[spec.name]
-            _check_inputs(spec, limits, "built-in limits", took_name=_is_apps(spec))
+            _check_inputs(spec, limits, "built-in limits", took_name=not is_bast_action(spec.action_cls))
         else:
             limits = default
             _check_inputs(spec, limits, f"{where} (default)")
@@ -127,12 +127,6 @@ def unservable(
 def without_pages(table: Mapping[str, tuple[RateLimit, ...]]) -> list[str]:
     """`without_door(table, "page")`."""
     return without_door(table, "page")
-
-
-def _is_apps(spec: ActionSpec) -> bool:
-    """Whether `spec` is the app's own action (not one of Bast's, whose module is `bast` or under it)."""
-    module = spec.action_cls.__module__
-    return not (module == "bast" or module.startswith("bast."))
 
 
 def _check_inputs(spec: ActionSpec, limits: tuple[RateLimit, ...], where: str, *, took_name: bool = False) -> None:

@@ -195,9 +195,16 @@ def candidates() -> tuple[ActionSpec, ...]:
     return (*registry.values(), *displaced.values())
 
 
+def is_bast_action(cls: type) -> bool:
+    """Whether `cls` is one of Bast's own (its module is `bast` or under it), not the app's. A mistake guard, not a
+    trust check: any code in the process may name its module `bast.<something>`."""
+    module = cls.__module__
+    return module == "bast" or module.startswith("bast.")
+
+
 def spec_for(action_cls: type[Action]) -> ActionSpec:
     """The registered ActionSpec of `action_cls`."""
-    for spec in (*registry.values(), *displaced.values()):
+    for spec in candidates():
         if spec.action_cls is action_cls:
             return spec
     raise ConfigurationError(f"{action_cls.__name__} is not a registered action")
@@ -331,7 +338,7 @@ def _build_spec(cls: type[Action]) -> ActionSpec:
 def _switch(cls: type[Action], label: str) -> str | None:
     """The `__bast_switch__` Bast's own action declares; an app's is ignored."""
     declared: object = cls.__dict__.get("__bast_switch__")
-    if declared is None or not (cls.__module__ == "bast" or cls.__module__.startswith("bast.")):
+    if declared is None or not is_bast_action(cls):
         return None
     if not isinstance(declared, str):
         raise ConfigurationError(f"Action {label}: __bast_switch__ must be a string, got {declared!r}")

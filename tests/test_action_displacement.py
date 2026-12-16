@@ -146,3 +146,13 @@ def test_candidates_has_both() -> None:
 
     classes = {s.action_cls for s in actions.candidates()}
     assert {AppLogin, auth_actions.Login} <= classes
+
+
+def test_is_bast_action() -> None:
+    from bast.actions import is_bast_action
+
+    assert is_bast_action(Login)
+    assert is_bast_action(ConfirmEmail)
+    assert not is_bast_action(type("Mine", (), {"__module__": "myapp.auth"}))
+    assert not is_bast_action(type("Lookalike", (), {"__module__": "bastion.auth"}))
+    assert is_bast_action(type("Top", (), {"__module__": "bast"}))

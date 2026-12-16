@@ -87,7 +87,7 @@ async def test_another_and_an_unknown_organization_get_the_same_not_found(client
     foreign = await ada_view.call("list_notes", {"organization_id": str(theirs.uid)}, via=via)
     unknown = await ada_view.call("list_notes", {"organization_id": UNKNOWN}, via=via)
     assert refusal(foreign) == refusal(unknown)
-    assert refusal(foreign)[0] == "not_found"
+    assert refusal(foreign)[0] == "organization_not_found"
 
 
 async def test_the_header_takes_the_public_id_only(client: TestClient) -> None:

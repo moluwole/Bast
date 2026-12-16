@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from bast.errors import (
         BastError,
         ConfigurationError,
+        CredentialExpired,
         InvalidInput,
         MissingContextError,
         NotFound,
@@ -52,6 +53,7 @@ _EXPORTS: Final[dict[str, str]] = {
     "BastError": "bast.errors",
     "CallNext": "bast._action_chain",
     "ConfigurationError": "bast.errors",
+    "CredentialExpired": "bast.errors",
     "Context": "bast._context",
     "HasMany": "bast.models",
     "InAppContent": "bast.notifications",
@@ -128,6 +130,7 @@ __all__ = [
     "BastError",
     "CallNext",
     "ConfigurationError",
+    "CredentialExpired",
     "Context",
     "HasMany",
     "InAppContent",

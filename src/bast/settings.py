@@ -5,6 +5,7 @@ Real environment variables override `.env`. Every setting is optional: each modu
 import json
 import math
 import os
+import re
 from decimal import Decimal
 from typing import Annotated, Final, Literal, Self, cast
 
@@ -75,6 +76,29 @@ def _comma_list(value: object) -> object:
     return [item.strip() for item in cast("list[str]", items) if item.strip()]
 
 
+_ERROR_CODE_VALUE: Final = re.compile(r"[A-Za-z][A-Za-z0-9_.:-]{0,63}")
+
+
+def _error_codes(value: dict[str, str]) -> dict[str, str]:
+    """Each key must be a code Bast answers with (`bast.errors.BAST_ERROR_CODES`), so a typo is refused at startup
+    rather than leaving the code unchanged; each value 1-64 characters, a letter first, then letters, digits and
+    `_ . : -`."""
+    from bast.errors import BAST_ERROR_CODES
+
+    unknown = sorted(set(value) - BAST_ERROR_CODES)
+    if unknown:
+        raise ValueError(
+            f"unknown Bast error code(s) {', '.join(unknown)}; the codes that can be renamed are "
+            f"{', '.join(sorted(BAST_ERROR_CODES))}"
+        )
+    for code, public in value.items():
+        if not _ERROR_CODE_VALUE.fullmatch(public):
+            raise ValueError(
+                f"the code shown for {code} must be 1-64 characters: a letter, then letters, digits and _ . : -"
+            )
+    return value
+
+
 CommaList = Annotated[list[str], NoDecode, BeforeValidator(_comma_list)]
 """A list setting that takes a comma-separated string or a JSON list from the environment, or a list."""
 
@@ -134,8 +158,13 @@ class Settings(BaseSettings):
     """How a caller naming an organization in the organization header that is not theirs is refused
     (`ORGANIZATION_REFUSAL`): `forbidden`, 403 "You are not a member of this organization" (an unknown
     organization answers the same); `not_found`, 404 "Organization not found" for an unknown organization, a
-    non-member and an API key of another organization alike. An organization named by an action argument
-    (`Action.organization_argument`) is always refused `not_found`."""
+    non-member and an API key of another organization alike (the code is `organization_not_found`). An
+    organization named by an action argument (`Action.organization_argument`) is always refused so."""
+    error_codes: Annotated[dict[str, str], AfterValidator(_error_codes)] = Field(default_factory=dict)
+    """The code each door shows for a Bast error (`ERROR_CODES`, a JSON object): `{"forbidden": "FORBIDDEN"}`
+    answers `FORBIDDEN` wherever Bast would answer `forbidden`. Keys are Bast's own codes
+    (`bast.errors.BAST_ERROR_CODES`; an unknown one is refused); a code of the app's own is never renamed. Unset,
+    every code is Bast's."""
     max_page_size: int = 100
     default_page_size: int = 25
     mail_mailer: str = "console"

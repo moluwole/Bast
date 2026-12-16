@@ -188,7 +188,7 @@ async def test_an_organization_argument_checks_the_steps_user_on_every_door(clie
     answer = (await view.call("who_am_i_in", {"organization_id": acme.id}, via=via)).ok()  # type: ignore[arg-type]
     assert (answer["roles"], answer["organization_id"], answer["credential_id"]) == (["owner"], acme.id, uid)
     refused = await view.call("who_am_i_in", {"organization_id": other.id}, via=via)  # type: ignore[arg-type]
-    assert refused.failed_with("not_found")
+    assert refused.failed_with("organization_not_found")
 
 
 async def test_one_graphql_request_resolves_each_argument_organization_on_its_own(client: TestClient) -> None:
@@ -212,7 +212,7 @@ async def test_one_graphql_request_resolves_each_argument_organization_on_its_ow
     assert (data["a"]["roles"], data["a"]["organization_id"], data["a"]["credential_id"]) == (["owner"], acme.id, uid)
     assert (data["g"]["roles"], data["g"]["organization_id"], data["g"]["credential_id"]) == (["member"], globex.id, uid)
     assert data["o"] is None
-    assert [(e["path"], e["extensions"]["code"]) for e in body["errors"]] == [(["o"], "not_found")]
+    assert [(e["path"], e["extensions"]["code"]) for e in body["errors"]] == [(["o"], "organization_not_found")]
 
 
 @pytest.mark.parametrize("via", DOORS)

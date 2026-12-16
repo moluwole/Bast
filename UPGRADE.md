@@ -19,6 +19,23 @@ the newest pre-release, uv refuses it unless you pass `--prerelease=allow`).
 
 These changes are on `main` after 2.0.0a1.
 
+### Turning Bast's built-in auth actions off (`auth_actions`)
+
+**Likelihood of impact: none.** Nothing changes for an app that does not use it: every built-in auth action is
+served, as before. Read on only to serve your own `login`, `register` or another action under a built-in's name.
+
+- Before, an action of yours named like a built-in (`class Login(Action)`) stopped the app when it was imported
+  (`Action 'login' is already registered`). Now it is accepted, and the app starts only once Bast's is off.
+- To replace Bast's, turn it off in `config/app.py` (or with `Bast(auth_actions=...)`) and define yours:
+  `auth_actions = {"login": False, "register": False}`. `True` serves them all, `False` none. The names are
+  `register`, `login`, `refresh`, `logout`, `request_password_reset`, `reset_password`, `change_password`,
+  `sign_out_everywhere`, `create_api_key`, `list_api_keys`, `revoke_api_key`, `rotate_api_key`, `assign_role`,
+  `confirm_email`, `request_email_verification` and `change_email`.
+- Users, sessions, API keys and token verification stay. Your action gets the built-in rate limits of the name it
+  took; if they count by an input it does not take, declare `rate_limits` on it.
+
+See [Turning built-in actions off](docs/features/auth.md#turning-built-in-actions-off).
+
 ### Two default error codes changed, and a setting to rename codes
 
 **Likelihood of impact: medium** for a client that branches on `code`. Two of Bast's default codes changed.
@@ -125,7 +142,7 @@ def upgrade() -> None:
 ```
 
 Copy the type and the constraint's name from your generated migration rather than from here (with
-`organizations` the unique constraint is on `organization_id` and `uid`). Do the same for
+`organizations` the unique constraint is on `uid` alone). Do the same for
 `users` and `organizations` when the setting is app-wide. Clients then change too: every id they stored is
 now a public id, so ship the server and the clients' change together, or give clients a way to look the new
 ids up first.
@@ -135,6 +152,45 @@ The built-in actions change with it: `revoke_api_key`, `rotate_api_key`, `revoke
 id (GraphQL `ID`), their answers carry public ids, `notifications`' `next_before` is a sealed cursor,
 and a search filter on a belongs-to takes the target's public id, with its facets counted by it. A client that sent or stored an integer for any of them
 sends the public id instead.
+
+### Public ids unique across the whole table
+
+**Likelihood of impact: high** for an app with [public ids](docs/models.md#public-ids) on a model that belongs to
+an organization; **none** without `organizations`, or without public ids. A public id used to be unique per
+organization on such a model. It is now unique across the whole table, so a client can quote one without saying
+which organization it belongs to. Other unique fields of the model stay unique per organization.
+
+- Run `panther migration:create` and then `panther migration:run`, with the app's writers stopped, as for any
+  change of key. The migration first checks every affected table, then adds the unique key
+  `uq_<table>_<field>` on the public id and drops `uq_<table>_organization_id_<field>`. On SQL Server, which
+  cannot read unique constraints back, Bast writes the same change itself. A row written between the check and
+  the new key could repeat an id; then the database refuses the key with its own error, which may quote the id.
+- **If two rows already share a public id** (in two organizations), `panther migration:run` stops before it
+  changes anything. It names every table that has repeats, one line each, then says where to look:
+
+  ```text
+  Error: orders: 2 public id(s) in column uid are held by more than one row
+  invoices: 1 public id(s) in column uid are held by more than one row
+  A public id must be unique across the whole table. See 'Public ids unique across the whole table' in UPGRADE.md.
+  ```
+
+  The message never shows an id. List the repeats, then give one row of each pair a new id (a new `uuid4()`, or
+  a new slug) and run the migration again:
+
+```sql
+SELECT uid, COUNT(*) FROM orders GROUP BY uid HAVING COUNT(*) > 1;
+```
+
+- **A slug public id is now unique across organizations.** A slug made in code from what a client sends (a
+  name, a title: `slugify(name)`) can now clash with another organization's record, so the conflict on save
+  (or an "add `-2` and try again" loop) tells a member of one organization that another organization has that
+  slug. Give a slug public id a random value (`uuid4().hex`) or a random suffix, never one made only from
+  what the client sends.
+- **A public id must be `read_only`.** An app whose public id is not now stops at start-up and names the field.
+  Add `read_only=True` (`field(unique=True, read_only=True)`). The generated `uid` already is. Clients cannot
+  send the id, which could never be changed without changing the record's `id`.
+
+See [Public ids](docs/models.md#public-ids).
 
 ### Typed results are GraphQL object types, and every door sends the declared shape
 

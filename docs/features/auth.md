@@ -348,6 +348,122 @@ Registering an address that exists is refused (`An account with this email alrea
 tells a caller the account exists. With the [`rate_limits`](rate-limiting.md) feature on, registration is limited per address; without it, put a limiter
 in front of the app ([reverse proxy](../deployment/reverse-proxy.md)).
 
+### Turning built-in actions off
+
+An app with its own sign-in rules (its own codes, its own lockout, its own password policy) keeps Bast's users,
+sessions and token checks and serves its own `login`, `register` and the rest. It turns Bast's actions of those
+names off with `auth_actions`, in `config/app.py` or as `Bast(auth_actions=...)`. The argument wins over the file.
+
+```python title="config/app.py"
+features = ["database", "auth"]
+
+auth_actions = {
+    "login": False,
+    "register": False,
+    "logout": False,
+    "request_password_reset": False,
+    "reset_password": False,
+}
+```
+
+`auth_actions` takes:
+
+- `True`, or nothing (the default): every built-in auth action is served, as before.
+- `False`: none is.
+- A dict of action names to `True` or `False`: the names set to `False` are off and the rest stay on.
+
+A turned-off action is gone from every door at once: no REST route, no GraphQL field (nor its result type), no MCP
+tool, no realtime call, and `app.specs` and the test client do not have it. `Bast.auth_actions_off` is the set of
+names turned off. `auth_actions` needs the `auth` feature: without it, any value given is refused, `True` too.
+
+| Name | GraphQL field | REST (`POST /api` plus) |
+|---|---|---|
+| `register` (both `Register` and `RegisterWithoutOrganizations`) | `register` | `/auth/register` |
+| `login` | `login` | `/auth/login` |
+| `refresh` | `refresh` | `/auth/refresh` |
+| `logout` | `logout` | `/auth/logout` |
+| `request_password_reset` | `requestPasswordReset` | `/auth/password-reset/request` |
+| `reset_password` | `resetPassword` | `/auth/password-reset/confirm` |
+| `change_password` | `changePassword` | `/auth/change-password` |
+| `sign_out_everywhere` | `signOutEverywhere` | `/auth/sign-out-everywhere` |
+| `create_api_key` | `createApiKey` | `/auth/api-keys` |
+| `list_api_keys` | `listApiKeys` | `/auth/api-keys/list` |
+| `revoke_api_key` | `revokeApiKey` | `/auth/api-keys/revoke` |
+| `rotate_api_key` | `rotateApiKey` | `/auth/api-keys/rotate` |
+| `assign_role` | `assignRole` | `/auth/roles` |
+| `confirm_email` | `confirmEmail` | `/auth/email-verification/confirm` |
+| `request_email_verification` | `requestEmailVerification` | `/auth/email-verification/resend` |
+| `change_email` | `changeEmail` | `/auth/email/change` |
+
+**What stays.** The `User` model, refresh tokens and sessions, access-token and API-key verification (so
+`authenticated` actions still work for the app's own tokens), the roles, and the actions of other features
+(organizations, MCP tokens, the sign-in pages of `views`).
+
+Two of those need care when you replace an action:
+
+- **The `views` sign-in form keeps Bast's rules.** The cookie sign-in (`sign_in`) is not switchable. With `views`
+  on, it still signs in anyone who gives a right email and password, checked by Bast's rules and not your
+  `login`'s. If your `login` adds a lockout, a second factor or other checks of its own, the sign-in form gets
+  around them: keep `views` off, or make sure nothing relies on its form.
+- **Refresh tokens need a `refresh`.** Turning `refresh` off while Bast's `login` stays on leaves `login` issuing
+  refresh tokens that nothing accepts, so sessions cannot be renewed. Turn `login` off too, or serve your own
+  `refresh`.
+
+**Serving your own under the same name.** An action of yours may take a built-in's name. It is accepted when your
+module is imported, and served once Bast's is off:
+
+```python title="myapp/auth.py"
+from bast import Action, Context
+
+
+class Login(Action):
+    """Sign in with the app's own rules."""
+
+    path = "/auth/login"
+    policy = "public"
+
+    async def handle(self, ctx: Context, email: str, password: str) -> dict:
+        ...
+```
+
+While Bast's `login` is still on, both would be served, and the app does not start:
+
+```text
+Action 'login' (myapp.auth.Login) has the name of Bast's built-in 'login' action, which this app serves: turn Bast's off with auth_actions={'login': False} (Bast(auth_actions=...) or auth_actions in config/app.py), or give yours another name
+```
+
+The same goes for `register`, whatever path and GraphQL field yours has: an app without `organizations` serves
+Bast's `register_without_organizations`, and that is Bast's `register` too. Turn it off with
+`auth_actions={'register': False}`.
+
+An action with another name but the same GraphQL field or REST path gets the usual clash error, with one more
+sentence when the other side is a built-in you can turn off: `; Bast's login can be turned off with
+auth_actions={'login': False}`.
+
+**What start-up refuses.** Each of these is a `ConfigurationError` that names where the switch was given
+(`Bast(auth_actions=...)`, or `config/app.py`):
+
+- A bad value, a key that is not a string, a name that is not in the table (the message lists the names), or a
+  value that is not `True` or `False` (`1` and `0` are refused too).
+- `auth_actions` without the `auth` feature.
+- `login` off with nothing else to sign anyone in. One of these is enough: an action of yours named `login`, a
+  credential step of your own in `Bast(credential_steps=[...])`, or the `views` feature (its sign-in form). Turning
+  `register` off alone is fine, as an invite-only app does.
+- `reset_password` off while Bast's `request_password_reset` stays on, since its mail links to it. Turn
+  `request_password_reset` off too, or serve your own `reset_password`.
+- `confirm_email` off while `EMAIL_VERIFICATION` is not `off` and a Bast action that mails the link
+  (`register`, `request_email_verification` or `change_email`) is still on. Turn those off too, serve your own
+  `confirm_email`, or set `EMAIL_VERIFICATION=off`.
+
+**Rate limits and audit.** Your action runs through the same pipeline as any other, so it is audited like one. It
+also gets the built-in limits of the name it took, unless it declares its own `rate_limits` or
+`config/rate_limits.py` has an entry for that name, so your `login` is not left unlimited by accident. If a
+built-in limit counts by an input your action does not take (Bast's `login` counts by `input:email`), start-up
+stops and says so: declare `rate_limits` on it, or set one for the name in `config/rate_limits.py`. The cookie
+sign-in of `views` shares counters with Bast's `login` only, never with yours: beside your `login` it keeps Bast's
+built-in limits and counts them on its own.
+See [the built-in auth limits](rate-limiting.md#the-built-in-auth-limits).
+
 ### Your own credentials
 
 An app that signs callers in with tokens of its own gives Bast its own **credential steps**:
@@ -558,6 +674,12 @@ Also:
 | `Incorrect password` | change email | the current password was wrong |
 | `This is already the account's email` | change email | `new_email` is the account's address |
 | `EMAIL_VERIFICATION is 'required' but the 'mail' feature is off: ...` | start-up | add `mail` to features, or set `EMAIL_VERIFICATION=off` |
+| `auth_actions turns Bast's built-in auth actions on or off: it needs the 'auth' feature` | start-up | add `auth` to features, or remove `auth_actions` |
+| `... auth_actions must be True, False or a dict of action names to True/False, got ...`, `... auth_actions keys must be action names (strings), got ...`, `... auth_actions has no action 'x'; the names are register, login, ...`, `... auth_actions['x'] must be True or False, got ...` | start-up | fix `auth_actions` ([turning built-in actions off](#turning-built-in-actions-off)) |
+| `... turns Bast's login off, and nothing else signs anyone in: define your own `login` action, ...` | start-up | serve a `login` action of your own, add a credential step, turn on `views`, or keep login on |
+| `... turns Bast's reset_password off but serves Bast's request_password_reset, whose mails link to it: ...` | start-up | turn `request_password_reset` off too, or define your own `reset_password` |
+| `... turns Bast's confirm_email off, but EMAIL_VERIFICATION is ... and Bast's ... mail links to it, ...` | start-up | turn the mailing actions off too, define your own `confirm_email`, or set `EMAIL_VERIFICATION=off` |
+| `Action 'login' (...) has the name of Bast's built-in 'login' action, which this app serves: ...` | start-up | turn Bast's off with `auth_actions`, or rename yours |
 | `invalid settings for email_verification_url (values withheld)` | start-up (`panther`) | `EMAIL_VERIFICATION_URL` does not contain `{token}` exactly once, or is not an absolute `https` URL (plain `http` only to `localhost`, `127.0.0.1` or `[::1]`): fix it |
 
 ## Settings

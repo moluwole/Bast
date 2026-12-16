@@ -14,6 +14,18 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Added
 
+- **Turning Bast's built-in auth actions off** (`auth_actions` in `config/app.py`, or `Bast(auth_actions=...)`,
+  17tnw2btzf1). An app with its own sign-in rules serves its own `login`, `register`, `logout`,
+  `request_password_reset` and the rest under the same names: `True` (the default) serves Bast's, `False` serves
+  none, and a dict of names to `True` or `False` turns the names set to `False` off. A turned-off action is gone
+  from REST, GraphQL, MCP, realtime and the test client; users, sessions, API keys and token verification stay.
+  An app action may now take a built-in's name (it was refused when imported), and is served once Bast's is off;
+  while both would be served, start-up refuses with a message naming `auth_actions`. Start-up also refuses an
+  unknown name or value, `auth_actions` without `auth`, `login` off with nothing else to sign anyone in, and a
+  link in Bast's mail (password reset, email verification) that would point at an action the app does not serve.
+  An app action under a built-in's name keeps that name's built-in rate limits, and `sign_in` shares counters
+  with Bast's `login` only. `Bast.auth_actions_off` lists the names turned off. See
+  [turning built-in actions off](https://bast.readthedocs.io/en/latest/features/auth/#turning-built-in-actions-off).
 - **Typed results** (17tnw2btzex). A Pydantic model, dataclass or `TypedDict` in an action's return annotation is a
   named GraphQL object type (`CreateWarehousePayload { warehouse: Warehouse errors: [UserError!]! }`), so a
   client selects into it. A field is non-null unless its type is optional or the key `NotRequired`; a Bast
@@ -122,6 +134,13 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Changed
 
+- **A public id is unique across the whole table** (17tnw2bu6zd). On a model that belongs to an organization it
+  was unique per organization; it is now one key, `uq_<table>_<field>`, so a client can quote an id without its
+  organization. Other unique fields stay per organization. A public id must be `read_only` (a slug too), or the
+  app stops at start-up. `panther migration:create` writes the new key, after checking that no id repeats;
+  `panther migration:run` stops, before any change, naming every table where one does. A slug public id should
+  be random, not made only from client input. See the
+  [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md#public-ids-unique-across-the-whole-table).
 - **Two default error codes changed.** An expired access or MCP token is `session_expired` (it was
   `unauthenticated`), and an organization refusal is `organization_not_found` (it was `not_found`). Map them
   back with `ERROR_CODES`. See the [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).

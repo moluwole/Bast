@@ -1,0 +1,127 @@
+"""`auth_actions`: which of Bast's built-in auth actions an app serves (`Bast(auth_actions=...)`, or `auth_actions`
+in `config/app.py`).
+
+`None` or `True` (the default) serves them all; `False` none; a dict of action names to `True`/`False` turns the
+names mapped to `False` off and leaves the rest on. A turned-off action is not in `Bast.specs`, so no door serves
+it (REST, GraphQL, MCP, realtime, the test client). Users, refresh tokens, API keys and token verification
+(`AuthStep`) stay: an app may serve its own actions under the same names (`class Login(Action)`), which
+`bast.actions` sets Bast's aside for (`actions.displaced`) until the app is built.
+
+At build:
+- `checked_auth_actions` reads the switch;
+- `chosen_specs` picks the specs the app serves, and refuses an app action with a built-in's name (or its switch
+  name) while that built-in is on;
+- `check_switched_off` refuses a switch that leaves no way to sign in, or leaves a Bast action mailing a link to an
+  action the app does not serve.
+"""
+
+from collections.abc import Iterable, Mapping, Sequence
+from typing import Final, cast
+
+from bast.actions import ActionSpec, runs_with
+from bast.errors import ConfigurationError
+from bast.settings import Settings
+
+AUTH_ACTIONS: Final[tuple[str, ...]] = (
+    "register",
+    "login",
+    "refresh",
+    "logout",
+    "request_password_reset",
+    "reset_password",
+    "change_password",
+    "sign_out_everywhere",
+    "create_api_key",
+    "list_api_keys",
+    "revoke_api_key",
+    "rotate_api_key",
+    "assign_role",
+    "confirm_email",
+    "request_email_verification",
+    "change_email",
+)
+"""The names `auth_actions` takes: Bast's switchable built-ins (`register` is both `Register` and
+`RegisterWithoutOrganizations`)."""
+
+_VERIFICATION_MAILERS: Final = ("register", "request_email_verification", "change_email")
+"""Bast's actions that mail a link to `confirm_email` when `EMAIL_VERIFICATION` is on."""
+
+
+def checked_auth_actions(value: object, where: str) -> frozenset[str]:
+    """The names `value` (an `auth_actions` switch, given at `where`) turns off; `ConfigurationError` for anything
+    but `None`, `True`, `False` or a dict of `AUTH_ACTIONS` names to `True`/`False`."""
+    if value is None or value is True:
+        return frozenset()
+    if value is False:
+        return frozenset(AUTH_ACTIONS)
+    if not isinstance(value, Mapping):
+        raise ConfigurationError(
+            f"{where}: auth_actions must be True, False or a dict of action names to True/False, got {value!r}"
+        )
+    off: set[str] = set()
+    for name, on in cast(Mapping[object, object], value).items():
+        if not isinstance(name, str):
+            raise ConfigurationError(f"{where}: auth_actions keys must be action names (strings), got {name!r}")
+        if name not in AUTH_ACTIONS:
+            raise ConfigurationError(
+                f"{where}: auth_actions has no action {name!r}; the names are {', '.join(AUTH_ACTIONS)}"
+            )
+        if not isinstance(on, bool):  # 1 and 0 are refused too: a bool says on or off, nothing else does
+            raise ConfigurationError(f"{where}: auth_actions[{name!r}] must be True or False, got {on!r}")
+        if not on:
+            off.add(name)
+    return frozenset(off)
+
+
+def chosen_specs(candidates: Iterable[ActionSpec], features: frozenset[str], off: frozenset[str]) -> list[ActionSpec]:
+    """The specs an app with `features` runs, in `candidates` order, without the built-ins `off` turns off;
+    `ConfigurationError` when an app action and a built-in that is on both run, and the app's action has the
+    built-in's action name or its switch name (`register` is also `register_without_organizations`'s)."""
+    chosen = [
+        spec for spec in candidates if runs_with(spec, features) and (spec.switch is None or spec.switch not in off)
+    ]
+    apps = {spec.name: spec for spec in chosen if spec.switch is None}
+    for spec in chosen:
+        if spec.switch is None:
+            continue
+        if (mine := apps.get(spec.name) or apps.get(spec.switch)) is not None:
+            raise ConfigurationError(
+                f"Action {mine.name!r} ({mine.action_cls.__module__}.{mine.action_cls.__qualname__}) has the name of Bast's built-in "
+                f"{spec.switch!r} action, which this app serves: turn Bast's off with "
+                f"auth_actions={{{spec.switch!r}: False}} (Bast(auth_actions=...) or auth_actions in config/app.py), "
+                "or give yours another name"
+            )
+    return chosen
+
+
+def check_switched_off(
+    specs: Sequence[ActionSpec],
+    off: frozenset[str],
+    *,
+    features: frozenset[str],
+    settings: Settings,
+    app_credential_steps: bool,
+    where: str,
+) -> None:
+    """`ConfigurationError` when the served `specs`, with `off` turned off, leave nothing that signs anyone in, or
+    serve a Bast action whose mail links to an action the app does not serve."""
+    names = {spec.name for spec in specs}
+    builtins = {spec.switch for spec in specs if spec.switch is not None}
+    if "login" in off and "login" not in names and not app_credential_steps and "views" not in features:
+        raise ConfigurationError(
+            f"{where}: turns Bast's login off, and nothing else signs anyone in: define your own `login` action, "
+            "give Bast(credential_steps=[...]) a step of your own, turn on 'views' (its sign-in form), or keep login on"
+        )
+    if "reset_password" in off and "request_password_reset" in builtins and "reset_password" not in names:
+        raise ConfigurationError(
+            f"{where}: turns Bast's reset_password off but serves Bast's request_password_reset, whose mails link to "
+            "it: turn request_password_reset off too, or define your own `reset_password` action"
+        )
+    mailers = [name for name in _VERIFICATION_MAILERS if name in builtins]
+    if "confirm_email" in off and settings.email_verification != "off" and "confirm_email" not in names and mailers:
+        shown = ", ".join(mailers)
+        raise ConfigurationError(
+            f"{where}: turns Bast's confirm_email off, but EMAIL_VERIFICATION is {settings.email_verification!r} and "
+            f"Bast's {shown} mail links to it, an action this app does not serve: turn {shown} off too, define your "
+            "own `confirm_email` action, or set EMAIL_VERIFICATION=off"
+        )

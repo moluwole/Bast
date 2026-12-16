@@ -26,6 +26,7 @@ from bast.serialization import dumps, to_jsonable
 from bast.organizations import Membership, Organization
 from tests.conftest import ALL_FEATURES
 from tests.support import shop_actions as _shop_actions  # noqa: F401  # registers once, outside any snapshot
+from tests.support.log_output import log_output
 from tests.support.shop_models import Customer, Order
 
 SYSTEM = system("test")
@@ -493,3 +494,11 @@ async def test_rate_limited_is_a_429_with_retry_after(app: Bast) -> None:
         "error": {"code": "rate_limited", "message": "Too many requests", "details": {"retry_after": 7}}
     }
     await rebuilt.database.engine.dispose()
+
+
+async def test_an_unhandled_action_error_is_logged_without_its_message(client: httpx.AsyncClient) -> None:
+    """LOG_EXCEPTION_MESSAGES is off by default: the class and the raising frame are logged, the message is not."""
+    with log_output() as out:
+        response = await client.post("/api/explode", json={})
+    assert response.status_code == 500
+    out.assert_withheld("secret-detail-1234", "RuntimeError", 'minishop.py", line')

@@ -607,24 +607,31 @@ def _unread_indexes(connection: Connection, inspector: Any, table: str) -> dict[
         for index_name, sql in connection.execute(text(_SQLITE_INDEX_SQL), {"table": table}):
             found[str(index_name)] = str(sql)
     else:
-        quoted = connection.dialect.identifier_preparer
-        parts: dict[str, tuple[bool, list[str]]] = {}
-        rows = connection.execute(text(_MYSQL_INDEX_PARTS), {"table": table})
-        for index_name, non_unique, column, expression, sub_part, collation in rows:
-            unique, columns = parts.setdefault(str(index_name), (not int(non_unique), []))
-            part = f"({expression})" if column is None else quoted.quote(str(column))
-            if column is not None and sub_part is not None:
-                part += f"({int(sub_part)})"  # a prefix of the column
-            columns.append(part + (" DESC" if collation == "D" else ""))
-        for index_name, (unique, columns) in parts.items():
-            found[index_name] = (
-                f"CREATE {'UNIQUE ' if unique else ''}INDEX {quoted.quote(index_name)} "
-                f"ON {quoted.quote(table)} ({', '.join(columns)})"
-            )
+        rows = connection.execute(text(_MYSQL_INDEX_PARTS), {"table": table}).all()
+        found = _mysql_index_statements(rows, table, connection.dialect.identifier_preparer)
     return {
         index_name: sql
         for index_name, sql in found.items()
         if index_name not in seen and index_name.startswith(_BAST_INDEX_PREFIXES)
+    }
+
+
+def _mysql_index_statements(rows: Any, table: str, quoted: Any) -> dict[str, str]:
+    """Each index's `CREATE INDEX`, from its `information_schema.STATISTICS` rows (`_MYSQL_INDEX_PARTS`, in key
+    order): a column with its prefix length and order, or an expression."""
+    parts: dict[str, tuple[bool, list[str]]] = {}
+    for index_name, non_unique, column, expression, sub_part, collation in rows:
+        _, columns = parts.setdefault(str(index_name), (not int(non_unique), []))
+        part = f"({expression})" if column is None else quoted.quote(str(column))
+        if column is not None and sub_part is not None:
+            part += f"({int(sub_part)})"  # a prefix of the column
+        columns.append(part + (" DESC" if collation == "D" else ""))
+    return {
+        index_name: (
+            f"CREATE {'UNIQUE ' if unique else ''}INDEX {quoted.quote(index_name)} "
+            f"ON {quoted.quote(table)} ({', '.join(columns)})"
+        )
+        for index_name, (unique, columns) in parts.items()
     }
 
 

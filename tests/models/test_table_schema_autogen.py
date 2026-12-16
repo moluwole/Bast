@@ -208,3 +208,19 @@ def test_an_unread_index_whose_name_is_not_an_identifier_is_left_alone_with_a_wa
     with engine.connect() as conn, pytest.warns(UserWarning, match="not a plain name"):
         found = _ops(conn)
     assert _schema_ops(found) == []
+
+
+def test_mysql_puts_a_dropped_index_back_with_its_prefixes_and_order() -> None:
+    from sqlalchemy.dialects import mysql
+
+    from bast.models.migrate import _mysql_index_statements  # pyright: ignore[reportPrivateUsage]
+
+    rows = [
+        ("uq_dials_lower_code", 0, None, "lower(`code`)", None, "A"),
+        ("uq_dials_lower_code", 0, "level", None, None, "D"),
+        ("ix_dials_code", 1, "code", None, 10, "A"),
+    ]
+    assert _mysql_index_statements(rows, "dials", mysql.dialect().identifier_preparer) == {
+        "uq_dials_lower_code": "CREATE UNIQUE INDEX uq_dials_lower_code ON dials ((lower(`code`)), level DESC)",
+        "ix_dials_code": "CREATE INDEX ix_dials_code ON dials (code(10))",
+    }

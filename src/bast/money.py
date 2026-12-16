@@ -9,7 +9,7 @@ XDR, the XB* bond units, XTS, XXX, XSU, XUA) and the codes ISO has withdrawn (BG
 MRO, STD, BYR, LTL, LVL). `Currencies` is the subset an app supports. Nothing here rounds: an amount with more
 places than its currency has is refused, because a silent round is a silent wrong charge.
 
-Imports only the standard library and `bast.errors`."""
+Imports only the standard library, `bast.errors` and `bast.problems`."""
 
 import re
 from collections.abc import Iterable, Iterator, Mapping
@@ -19,6 +19,7 @@ from types import MappingProxyType
 from typing import Final
 
 from bast.errors import ConfigurationError
+from bast.problems import ErrorCodes, Problem
 
 MINOR_UNITS_MAX: Final = 2**63 - 1
 """The largest amount, in minor units, that fits a signed 64-bit database column (`BIGINT`)."""
@@ -354,6 +355,14 @@ class Currencies:
         if found is None:
             raise ValueError("Unsupported currency")
         return found
+
+    def clean(self, raw: object, *, field: str = "currency") -> tuple[str, list[Problem]]:
+        """Return `(raw, [])` when `raw` is a supported code (exact match), else an `INVALID_INPUT` problem on
+        `field` saying "Choose a supported currency." A value that is not a `str` returns `("", [problem])`."""
+        if isinstance(raw, str) and raw in self._by_code:
+            return raw, []
+        problem = Problem(ErrorCodes.INVALID_INPUT, "Choose a supported currency.", field)
+        return (raw if isinstance(raw, str) else ""), [problem]
 
     def default_for(self, country: str | None) -> Currency:
         """The currency a customer in `country` (a two-letter capital code, matched exactly) starts with,

@@ -343,6 +343,8 @@ sub-selection. A `JSON` result is whole: the client cannot choose its fields.
   (`unit_price` and `unitPrice`).
 - A class with a field that uses `exclude_if`, which REST sends for some values only. The class is `JSON` as a
   whole, so the field is present on GraphQL exactly when REST sends it.
+- A class with no fields (an empty acknowledgement), and a field typed `SerializeAsAny[BaseModel]`: GraphQL has
+  no object type without fields.
 - A union of two or more object classes (`UserError | Count`).
 - A dataclass or `TypedDict` that renames a field by an alias. The key REST sends cannot be known there.
 - A `dict` result, and any other result that is not a model, a page, an object class or a scalar.

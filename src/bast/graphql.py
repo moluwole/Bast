@@ -546,8 +546,8 @@ def _input_fields(cls: type) -> list[_InputField] | None:
                 return None
             fields.append(_InputField(f"f{index}", key, camel(name), info.annotation, not info.is_required(), info.description))
     names = [field.graphql_name for field in fields]
-    if not all(_valid_name(name) for name in names) or len(set(names)) < len(names):
-        return None
+    if not names or not all(_valid_name(name) for name in names) or len(set(names)) < len(names):
+        return None  # (GraphQL has no object type without fields: a class with none stays `JSON`)
     return fields
 
 
@@ -658,7 +658,8 @@ def _strip_qualifiers(tp: Any) -> Any:
 
 def _output_fields(cls: type) -> list[_OutputField] | None:
     """The fields of an object output class, or None when GraphQL cannot follow what REST renders for
-    it (the value stays `JSON`, dumped as REST dumps it): a custom serializer (`model_serializer`,
+    it (the value stays `JSON`, dumped as REST dumps it): no field at all (an empty acknowledgement, or
+    `SerializeAsAny[BaseModel]`, whose type is the empty `BaseModel`), a custom serializer (`model_serializer`,
     `field_serializer`, a `PlainSerializer` or `WrapSerializer` on a field), a field name that is not a
     GraphQL name or that clashes after camelCase, a dataclass or TypedDict whose annotations cannot be
     resolved, or one that renames a field (an alias, an alias generator), whose rendered key Pydantic
@@ -718,8 +719,8 @@ def _output_fields(cls: type) -> list[_OutputField] | None:
                 _OutputField(item.name, item.name, camel(item.name), _strip_qualifiers(item.annotation), item.may_be_missing, description)
             )
     names = [field.graphql_name for field in fields]
-    if not all(_valid_name(name) for name in names) or len(set(names)) < len(names):
-        return None
+    if not names or not all(_valid_name(name) for name in names) or len(set(names)) < len(names):
+        return None  # (GraphQL has no object type without fields: a class with none stays `JSON`)
     return fields
 
 

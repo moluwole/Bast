@@ -3,6 +3,7 @@
 (Shadow LOW); a TypedDict result is a `dict`, not any mapping (Cody L2); the views page path builds its template
 renderer once per action (Vera M2)."""
 
+from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, TypedDict
 
@@ -179,3 +180,50 @@ def test_the_rules_for_trusting_a_class_have_one_copy() -> None:
         assert not hasattr(serialization, name) and not hasattr(output_types, name) and not hasattr(graphql, name), name
     assert graphql.has_serializer is output_types.has_serializer
     assert graphql.serializes_itself is output_types.serializes_itself
+
+
+# --- a class with no fields (Quinn, round 3) ----------------------------------------------------------------
+
+
+def test_a_result_class_with_no_fields_is_json() -> None:
+    """GraphQL has no empty object type: a class with no fields, and `SerializeAsAny[BaseModel]` (whose GraphQL
+    type would be the empty `BaseModel`), stay `JSON`, as REST sends them."""
+    from pydantic import BaseModel, SerializeAsAny
+
+    from tests.test_graphql_outputs import block, sdl_for
+
+    class Empty(BaseModel):
+        pass
+
+    @dataclass
+    class EmptyBox:
+        pass
+
+    class NoKeys(TypedDict):
+        pass
+
+    class Holder(BaseModel):
+        item: SerializeAsAny[BaseModel]
+        empty: Empty
+
+    sdl = sdl_for(
+        action("ShowEmpty", Empty), action("ShowEmptyBox", EmptyBox), action("ShowNoKeys", NoKeys), action("ShowHolder", Holder)
+    )
+    query = block(sdl, "type Query")
+    assert "showEmpty: JSON\n" in query and "showEmptyBox: JSON\n" in query and "showNoKeys: JSON\n" in query
+    assert "item: JSON!" in block(sdl, "type Holder") and "empty: JSON!" in block(sdl, "type Holder")
+
+
+async def test_a_result_class_with_no_fields_is_sent_on_every_door(app_for: Any) -> None:
+    from pydantic import BaseModel
+
+    class Ack(BaseModel):
+        pass
+
+    action("Acknowledge", Ack, Ack())
+    client = await app_for()
+    async with client:
+        body = await gql(client, "{ acknowledge }")
+        assert body == {"data": {"acknowledge": {}}}, body
+        rest = await client.post(f"/api/{kebab('acknowledge')}", json={})
+        assert rest.status_code == 200 and rest.json() == {}

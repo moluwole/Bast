@@ -81,13 +81,23 @@ def _mixin_fields(mixin: type, evaluate: Callable[[type, Any], Any]) -> list[str
     return fields
 
 
-def _same_declaration(first: Entry, second: Entry, evaluate: Callable[[type, Any], Any]) -> bool:
+def _evaluated(
+    cls: type, entry: Entry, evaluate: Callable[[type, Any], Any]
+) -> Any:
+    try:
+        return evaluate(entry.owner, entry.raw)
+    except Exception as exc:
+        raise ConfigurationError(
+            f"{cls.__name__}.{entry.attr}: cannot evaluate annotation {entry.raw!r} ({exc})"
+        ) from exc
+
+
+def _same_declaration(
+    cls: type, first: Entry, second: Entry, evaluate: Callable[[type, Any], Any]
+) -> bool:
     if first.value != second.value:
         return False
-    try:
-        return bool(evaluate(first.owner, first.raw) == evaluate(second.owner, second.raw))
-    except Exception:
-        return False
+    return bool(_evaluated(cls, first, evaluate) == _evaluated(cls, second, evaluate))
 
 
 def collect(
@@ -100,8 +110,12 @@ def collect(
     """Every entry `cls` declares or inherits, base first, each name once.
 
     Raises `ConfigurationError` for a plain class that declares fields, and for a
-    name declared differently by two owners. Concrete model ancestors are not
-    refused here; the caller does that before asking.
+    name declared differently by two owners, or whose annotation cannot be
+    evaluated when two owners declare it. Concrete model ancestors are not
+    refused here; the caller does that before asking, and they contribute
+    nothing. An abstract model's `ClassVar` annotations are passed through as
+    entries like any other (the caller's parse loop decides what to do with
+    them); its private annotations never appear. A plain mixin's `Meta` is not read.
     """
     collected: dict[str, Entry] = {}
     seen: set[type] = set()
@@ -113,7 +127,7 @@ def collect(
                 collected[entry.attr] = entry
             elif existing.owner is entry.owner:
                 continue
-            elif not _same_declaration(existing, entry, evaluate):
+            elif not _same_declaration(cls, existing, entry, evaluate):
                 raise ConfigurationError(
                     f"{cls.__name__}.{entry.attr}: declared differently by "
                     f"{existing.owner.__name__} and {entry.owner.__name__}; "
@@ -144,7 +158,8 @@ def merged_meta(cls: type, own: dict[str, Any]) -> dict[str, Any]:
     """`Meta` options for `cls`: for each option, the nearest class that sets it.
 
     `own` (the class's own `Meta`) is nearest. After it come the abstract
-    ancestors in method resolution order.
+    ancestors in method resolution order. Only abstract records and `own`
+    count: a plain mixin's `Meta` is ignored.
     """
     merged = dict(own)
     for klass in cls.__mro__[1:]:

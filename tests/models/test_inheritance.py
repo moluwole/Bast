@@ -19,6 +19,9 @@ class Model:
     """Stand-in for the real Model root."""
 
 
+CALLS: list[tuple[type, Any]] = []
+
+
 def _is_model(klass: type) -> bool:
     return issubclass(klass, Model)
 
@@ -28,8 +31,9 @@ def _is_abstract(klass: type) -> bool:
 
 
 def _evaluate(owner: type, raw: Any) -> Any:
+    CALLS.append((owner, raw))
     if isinstance(raw, str):
-        return eval(raw, vars(__import__(owner.__module__, fromlist=["x"])))  # noqa: S307
+        return eval(raw, globals())  # noqa: S307
     return raw
 
 
@@ -166,3 +170,71 @@ def test_merged_meta_with_nothing_inherited_is_the_own_options() -> None:
     child = type("Child", (Model,), {})
     assert merged_meta(child, {"a": 1}) == {"a": 1}
     assert merged_meta(child, {}) == {}
+
+
+def test_diamond_shared_base_is_never_compared_with_itself() -> None:
+    root = _abstract("Root", (Model,), annotations={"uid": int})
+    left = _abstract("Left", (root,), annotations={"l": int})
+    right = _abstract("Right", (root,), annotations={"r": int})
+    child = type("Child", (left, right), {})
+    CALLS.clear()
+    entries = _collect(child)
+    assert [e for e in entries if e.attr == "uid"] == [Entry("uid", int, MISSING, root)]
+    assert [c for c in CALLS if c[0] is root] == []
+
+
+def test_unevaluable_annotation_on_redeclaration_is_a_configuration_error() -> None:
+    a = _abstract("A", (Model,), annotations={"uid": "NoSuchName"})
+    b = _abstract("B", (Model,), annotations={"uid": "NoSuchName"})
+    child = type("Child", (a, b), {})
+    with pytest.raises(ConfigurationError) as caught:
+        _collect(child)
+    assert str(caught.value).startswith("Child.uid: cannot evaluate annotation 'NoSuchName' (")
+    assert isinstance(caught.value.__cause__, NameError)
+
+
+def test_string_and_real_annotation_compare_equal_and_keep_one_copy() -> None:
+    a = _abstract("A", (Model,), annotations={"uid": "int"})
+    b = _abstract("B", (Model,), annotations={"uid": int})
+    entries = _collect(type("Child", (a, b), {}))
+    assert [(e.attr, e.owner) for e in entries] == [("uid", b)]
+
+
+def test_mixin_with_string_classvar_annotation_is_allowed() -> None:
+    class Helpful:
+        __annotations__ = {"registry": "ClassVar[int]"}
+
+    child = type("Product", (Helpful, Model), {"__annotations__": {"name": str}})
+    assert _names(_collect(child)) == ["name"]
+
+
+def test_abstract_record_passes_classvar_through_and_drops_private() -> None:
+    base = _abstract(
+        "Base", (Model,), annotations={"tag": ClassVar[int], "_hidden": int, "uid": int}
+    )
+    entries = _collect(type("Child", (base,), {}))
+    assert _names(entries) == ["tag", "uid"]
+
+
+def test_concrete_model_in_the_mro_is_skipped() -> None:
+    concrete = type("Concrete", (Model,), {"__annotations__": {"secret": int}})
+    abstract = _abstract("Base", (Model,), annotations={"uid": int})
+    child = type("Child", (concrete, abstract), {})
+    assert _names(_collect(child)) == ["uid"]
+
+
+def test_child_redeclaring_an_abstract_field_identically_keeps_the_base_entry() -> None:
+    base = _abstract("Base", (Model,), annotations={"uid": int}, uid=3)
+    child = type("Child", (base,), {"__annotations__": {"uid": int}, "uid": 3})
+    entries = _collect(child)
+    assert [(e.attr, e.owner) for e in entries] == [("uid", base)]
+
+
+def test_a_plain_mixins_meta_is_ignored_by_merged_meta() -> None:
+    class Mixin:
+        class Meta:
+            expose = ["list"]
+
+    base = _abstract("Base", (Model,), meta={"cached": True})
+    child = type("Child", (Mixin, base), {})
+    assert merged_meta(child, {}) == {"cached": True}

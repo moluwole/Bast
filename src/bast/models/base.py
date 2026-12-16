@@ -42,6 +42,8 @@ from bast._naming import pluralize, snake_case
 from bast.errors import ConfigurationError, NotFound
 from bast.models import registry
 from bast.modules import FEATURES
+from bast.models.ddl import add_table_schema
+from bast.models.table_schema import TableSchema, Trigger, parse_table_schema
 from bast.models.fields import (
     ID_TYPE,
     MISSING,
@@ -73,7 +75,7 @@ OPERATIONS: Final[frozenset[str]] = frozenset({"list", "get", "create", "update"
 META_OPTIONS: Final[frozenset[str]] = frozenset(
     {
         "table", "global_model", "expose", "tools", "plural", "requires", "excluded_by", "cached", "subscriptions",
-        "search", "public_id",
+        "search", "public_id", "indexes", "checks", "triggers", "external",
     }
 )
 
@@ -119,6 +121,8 @@ class ModelInfo:
     """`Meta.search`: what is searched, filtered and faceted, checked at declaration."""
     declared_public_id: str | None = None
     """`Meta.public_id`: the field that is the model's public id, whatever the app's `public_ids`."""
+    table_schema: TableSchema = dataclass_field(default_factory=TableSchema)
+    """`Meta.indexes`, `checks`, `triggers` and `external` (`bast.models.table_schema`)."""
     public_id: str | None = None
     """The field clients see as `id` instead of the primary key (`Meta.public_id`, else the app's `public_ids`),
     set by `registry.configure()`; None: the primary key is the id clients see. See `bast.models.ids`."""
@@ -139,6 +143,14 @@ class ModelInfo:
     def __post_init__(self) -> None:
         self.fields = dict(self.declared_fields)
         self.relations = dict(self.declared_relations)
+
+    @property
+    def triggers(self) -> tuple[Trigger, ...]:
+        return self.table_schema.triggers
+
+    @property
+    def external(self) -> tuple[str, ...]:
+        return self.table_schema.external
 
     @property
     def attribute_names(self) -> frozenset[str]:
@@ -479,6 +491,8 @@ class _Meta:
     subscriptions: tuple[Literal["created", "updated", "deleted"], ...] = ()
     search: Any = None  # the raw `Meta.search`, parsed once the fields are known
     public_id: str | None = None
+    table_schema: "dict[str, Any]" = dataclass_field(default_factory=lambda: {})
+    """The raw `Meta.indexes`, `checks`, `triggers` and `external`, parsed once the fields are known."""
 
 
 def _subscription_events(
@@ -582,6 +596,7 @@ def _parse_meta(cls: type) -> _Meta:
     return _Meta(
         table, plural, global_model, expose, requires, excluded_by, tools, cached, subscriptions,
         options.get("search"), public_id,
+        {key: options[key] for key in ("indexes", "checks", "triggers", "external") if key in options},
     )
 
 
@@ -730,6 +745,12 @@ def _declare(cls: type[Model]) -> None:
         from bast.search.declaration import parse_search  # lazy: the module stays cheap with search off
 
         search = parse_search(f"{name}.Meta.search", meta.search, fields, relations)
+    table_schema = parse_table_schema(
+        name,
+        meta.table_schema,
+        {column: (None if spec.relation else spec.python_type) for column, spec in fields.items()},
+        global_model=global_model,
+    )
 
     # Everything is validated: record the declaration (`registry.configure()` builds the table).
     for attr in raw_annotations:
@@ -750,6 +771,7 @@ def _declare(cls: type[Model]) -> None:
         subscriptions=meta.subscriptions,
         search=search,
         declared_public_id=meta.public_id,
+        table_schema=table_schema,
     )
     registry.register(cls)
 
@@ -788,8 +810,10 @@ def _utcnow() -> datetime:
 def build_table(model: type[Model], metadata: MetaData) -> Table:
     """The table of `model` as its features left it (`ModelInfo.apply_features`), in `metadata`.
 
-    Foreign keys of belongs-to relations are added by `registry.configure()` once targets resolve.
-    A model may list extra unique column sets in a private `_bast_unique_together` class attribute, extra
+    Foreign keys of belongs-to relations are added by `registry.configure()` once targets resolve. The model's
+    `Meta.indexes`, `checks` and `triggers` are added by `bast.models.ddl.add_table_schema`: the public way.
+    Bast's own models use private class attributes instead, internal and kept because their constraint names are
+    in existing databases: extra unique column sets in `_bast_unique_together`, extra
     indexes in a private `_bast_indexes` one (see `_index`), and database defaults for columns in a private
     `_bast_server_defaults` one (column name to value), so a migration can add a NOT NULL column to rows.
     Only `organization_id`, when the `organizations` feature that its field requires is off, is left out of a set (a set left empty
@@ -828,6 +852,7 @@ def build_table(model: type[Model], metadata: MetaData) -> Table:
         _unique_key(table, columns)
     for columns, null in indexes:
         _index(table, kept(columns, "_bast_indexes"), null)
+    add_table_schema(model.__name__, table, info.table_schema, kept, tenant=info.tenant)
     return table
 
 

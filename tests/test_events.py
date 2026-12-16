@@ -17,6 +17,7 @@ from bast.errors import ConfigurationError, InvalidInput, NotFound
 from bast.events import QUEUED_EVENT, decode_payload, dispatch, encode_payload
 from bast.organizations import Organization
 from bast.testing import captured_events
+from tests.support.log_output import log_output
 from tests.support.shop_models import Customer, Order
 
 
@@ -804,3 +805,28 @@ async def test_a_failing_first_handler_is_logged_and_the_rest_still_run(caplog: 
         events._first_handlers.pop("test.first.broken")  # pyright: ignore[reportPrivateUsage]
     assert ran == ["other:1"]
     assert "failed for 'test.first.broken'" in caplog.text
+
+
+async def test_a_failing_handler_is_logged_without_its_message(settings: Any) -> None:
+    """LOG_EXCEPTION_MESSAGES is off by default: the class and the raising frame are logged, the message is not."""
+    from bast.settings import configure_settings
+
+    configure_settings(settings)
+
+    class HandlerFailed(Exception):
+        pass
+
+    address = "ada" + "@example.com"  # built, so the raising source line does not hold it
+
+    async def failing_handler(payload: Any) -> None:
+        try:
+            raise LookupError(f"row {payload} for {address}")
+        except LookupError as exc:
+            raise HandlerFailed(f"while handling {payload}") from exc
+
+    on("thing")(failing_handler)
+    with log_output() as out:
+        await dispatch([("thing", "secret-row-77")])
+    out.assert_withheld("secret-row-77", "HandlerFailed", 'in failing_handler')
+    assert "ada@example.com" not in out.json.getvalue() + out.text.getvalue()
+    assert "LookupError" in out.text.getvalue()  # the cause is there, as its class

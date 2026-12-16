@@ -28,7 +28,7 @@ if TYPE_CHECKING:
     from bast.jobs import Job, Schedule, daily, every_minutes, hourly, monthly, weekly
     from bast._action_chain import ActionMiddleware, CallNext
     from bast.middleware import ActionCall, Middleware
-    from bast.models import HasMany, Model, field
+    from bast.models import Check, HasMany, Index, Lower, Model, Trigger, field
     from bast.models.query import Page, Query
     from bast.output_types import graphql_name
     from bast.notifications import InAppContent, MailContent, Notification, notify
@@ -52,12 +52,15 @@ _EXPORTS: Final[dict[str, str]] = {
     "Bast": "bast.app",
     "BastError": "bast.errors",
     "CallNext": "bast._action_chain",
+    "Check": "bast.models",
     "ConfigurationError": "bast.errors",
     "Context": "bast._context",
     "HasMany": "bast.models",
     "InAppContent": "bast.notifications",
+    "Index": "bast.models",
     "InvalidInput": "bast.errors",
     "Job": "bast.jobs",
+    "Lower": "bast.models",
     "MailContent": "bast.notifications",
     "Middleware": "bast.middleware",
     "MissingContextError": "bast.errors",
@@ -72,6 +75,7 @@ _EXPORTS: Final[dict[str, str]] = {
     "RelationNotLoaded": "bast.errors",
     "Schedule": "bast.jobs",
     "Settings": "bast.settings",
+    "Trigger": "bast.models",
     "Unauthenticated": "bast.errors",
     "Upload": "bast.uploads",
     "context": "bast._context",
@@ -129,12 +133,15 @@ __all__ = [
     "Bast",
     "BastError",
     "CallNext",
+    "Check",
     "ConfigurationError",
     "Context",
     "HasMany",
     "InAppContent",
+    "Index",
     "InvalidInput",
     "Job",
+    "Lower",
     "MailContent",
     "Middleware",
     "MissingContextError",
@@ -149,6 +156,7 @@ __all__ = [
     "RelationNotLoaded",
     "Schedule",
     "Settings",
+    "Trigger",
     "Unauthenticated",
     "Upload",
     "__version__",

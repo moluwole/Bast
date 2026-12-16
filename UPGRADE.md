@@ -19,6 +19,20 @@ the newest pre-release, uv refuses it unless you pass `--prerelease=allow`).
 
 These changes are on `main` after 2.0.0a1.
 
+### Logged tracebacks leave out exception messages (`LOG_EXCEPTION_MESSAGES`)
+
+**Likelihood of impact: low.** It changes what a log line says, not what the app does. With
+`bast.logging.JsonFormatter`, a `traceback` now has each exception's class and frames (file, line, function)
+but no message and no source lines. A log query or alert that matched an exception's message no longer
+matches: match `exc_type` or the class in the traceback instead.
+
+- To keep messages (in local development, say), set `LOG_EXCEPTION_MESSAGES=true`, or give one formatter
+  `exception_messages=True` in your `dictConfig`.
+- For plain-text logs, put `bast.logging.TextFormatter` on your handlers (`"()": "bast.logging.TextFormatter"`
+  with the same `format`): Python's own formatter still writes messages.
+
+See [Exception messages](docs/deployment/observability.md#exception-messages).
+
 ### Memberships have a status: run a migration
 
 **Likelihood of impact: high** for an app with the `organizations` feature. The `memberships` table has a new

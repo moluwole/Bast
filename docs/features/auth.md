@@ -374,7 +374,7 @@ auth_actions = {
 
 A turned-off action is gone from every door at once: no REST route, no GraphQL field (nor its result type), no MCP
 tool, no realtime call, and `app.specs` and the test client do not have it. `Bast.auth_actions_off` is the set of
-names turned off. `auth_actions` needs the `auth` feature.
+names turned off. `auth_actions` needs the `auth` feature: without it, any value given is refused, `True` too.
 
 | Name | GraphQL field | REST (`POST /api` plus) |
 |---|---|---|

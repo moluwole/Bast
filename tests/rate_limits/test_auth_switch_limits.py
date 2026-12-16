@@ -218,3 +218,17 @@ async def test_guesses_through_the_apps_login_leave_sign_in_alone(
         async with httpx.AsyncClient(transport=transport, base_url=BASE_URL) as browser:
             signed_in = await sign_in(browser, EMAIL, PASSWORD)
         assert signed_in.status_code == 303, signed_in.text
+
+
+def test_override_of_a_turned_off_built_in_is_accepted(
+    settings: Settings, tmp_path: Path, fresh_process: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An override may name any registered action, served or not: one config file works whichever actions are off."""
+    _write_overrides(
+        tmp_path,
+        monkeypatch,
+        "rlcfg_refresh_off",
+        "from bast import RateLimit\nlimits = {'refresh': (RateLimit('3/hour', by='ip'),)}\n",
+    )
+    _app(settings, tmp_path, [], auth_actions={"refresh": False}, config_package="rlcfg_refresh_off")
+    assert "refresh" not in _table()

@@ -184,6 +184,20 @@ async def test_switched_off_vanish_from_every_door(settings: Settings, tmp_path:
         assert (await client.rest.post("/api/auth/logout", json={"refresh_token": "x"})).status_code == 404
 
 
+def _sdl_types(app: Bast) -> set[str]:
+    return set(re.findall(r"^(?:type|input|enum|scalar|union|interface) (\w+)", str(app.graphql_schema), re.M))
+
+
+def test_switched_off_result_types_leave_the_schema(settings: Settings, tmp_path: Path, fresh_process: None) -> None:
+    """A type only turned-off actions used goes with them: Bast's auth actions answer `JSON`, and with all of them off
+    (and `views`, so something still signs in) no mutation is left either."""
+    features = (*FEATURES, "views")
+    served = _sdl_types(_app(settings, tmp_path, features=features))
+    switched_off = _sdl_types(_app(settings, tmp_path, features=features, auth_actions=False))
+    assert served - switched_off == {"JSON", "Mutation"}
+    assert switched_off <= served
+
+
 async def test_all_off_keeps_users_and_tokens(settings: Settings, tmp_path: Path, fresh_process: None) -> None:
     app = _app(settings, tmp_path, modules=[WHO], features=(*FEATURES, "views"), auth_actions=False)
     assert app.auth_actions_off == frozenset(AUTH_ACTIONS)
@@ -476,9 +490,11 @@ def test_confirm_off_with_verification_off(settings: Settings, tmp_path: Path, f
 # --- where the switch is given --------------------------------------------------------------------------
 
 
-def test_switch_needs_auth(settings: Settings, tmp_path: Path, fresh_process: None) -> None:
+@pytest.mark.parametrize("value", [False, True, {}, {"login": True}])
+def test_switch_needs_auth(value: object, settings: Settings, tmp_path: Path, fresh_process: None) -> None:
+    """Any value given is refused without `auth`, `True` (the default) too: the switch means nothing without it."""
     with pytest.raises(ConfigurationError, match="needs the 'auth' feature"):
-        _app(settings, tmp_path, features=("database",), auth_actions=False)
+        _app(settings, tmp_path, features=("database",), auth_actions=value)
 
 
 def test_no_auth_no_switch(settings: Settings, tmp_path: Path, fresh_process: None) -> None:
@@ -517,8 +533,11 @@ def test_bad_config_file_names_the_file(switch_config: Path, settings: Settings,
     assert str(raised.value).startswith("switchconfig/app.py")
 
 
-def test_config_file_switch_needs_auth(switch_config: Path, settings: Settings, fresh_process: None) -> None:
-    (switch_config / "app.py").write_text('features = ["database"]\nauth_actions = False\n')
+@pytest.mark.parametrize("value", ["False", "True"])
+def test_config_file_switch_needs_auth(
+    value: str, switch_config: Path, settings: Settings, fresh_process: None
+) -> None:
+    (switch_config / "app.py").write_text(f'features = ["database"]\nauth_actions = {value}\n')
     with pytest.raises(ConfigurationError, match="needs the 'auth' feature"):
         Bast(settings=settings, config_package="switchconfig")
 

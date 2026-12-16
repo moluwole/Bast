@@ -2,13 +2,14 @@
 
 GraphQL selects the `UserError` type (`retryAfterSeconds`, camelCase, as every GraphQL field); REST, the MCP tool
 door (its structured content and its text item) and the realtime WebSocket send the same four fields with the same
-values, snake_case. A user error's UPPER_CASE code is never renamed by `ERROR_CODES`, and one built by hand with an
-undeclared code is an internal error, never sent.
+values, snake_case, in nested and optional positions too. A user error's UPPER_CASE code is never renamed by
+`ERROR_CODES`, and one with an undeclared code (built by hand, copied, or from a `Problem`) is an internal error, never
+sent.
 """
 
 import json
 import sys
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -31,9 +32,9 @@ ALL_DOORS: tuple[Via, ...] = ("graphql", *SNAKE_DOORS)
 
 SELECTION = "name errors { code field message retryAfterSeconds }"
 
-TAKEN = {"code": "NAME_TAKEN", "field": "name", "message": "Taken.", "retry_after_seconds": 30}
-BARE = {"code": "NAME_TAKEN", "field": None, "message": "Taken.", "retry_after_seconds": None}
-SLOW = {"code": "RATE_LIMITED", "field": None, "message": "Slow down.", "retry_after_seconds": 5}
+TAKEN: dict[str, Any] = {"code": "NAME_TAKEN", "field": "name", "message": "Taken.", "retry_after_seconds": 30}
+BARE: dict[str, Any] = {"code": "NAME_TAKEN", "field": None, "message": "Taken.", "retry_after_seconds": None}
+SLOW: dict[str, Any] = {"code": "RATE_LIMITED", "field": None, "message": "Slow down.", "retry_after_seconds": 5}
 
 type AppFactory = Callable[..., AbstractAsyncContextManager[TestClient]]
 
@@ -43,7 +44,7 @@ def problem_doors(tmp_path: Path, settings: Settings, fresh_process: None) -> Ap
     """Build and run the app: `async with problem_doors(error_codes={...}) as client`."""
 
     @asynccontextmanager
-    async def build(*, error_codes: dict[str, str] | None = None) -> AsyncIterator[TestClient]:
+    async def build(*, error_codes: dict[str, str] | None = None) -> AsyncGenerator[TestClient]:
         sys.modules.pop(APP, None)
         configured = settings.model_copy(
             update={"database_url": test_database_url(tmp_path), "error_codes": error_codes or {}}
@@ -72,12 +73,18 @@ async def client(problem_doors: AppFactory) -> AsyncIterator[TestClient]:
 
 def camel(error: dict[str, Any]) -> dict[str, Any]:
     """A snake_case user error as GraphQL selects it."""
-    return {"code": error["code"], "field": error["field"], "message": error["message"], "retryAfterSeconds": error["retry_after_seconds"]}
+    return {
+        "code": error["code"],
+        "field": error["field"],
+        "message": error["message"],
+        "retryAfterSeconds": error["retry_after_seconds"],
+    }
 
 
 async def graphql_create(client: TestClient, name: str) -> dict[str, Any]:
     """`createThing(name:)` over GraphQL, selecting every field of its errors; the field's value."""
-    body = await client.graphql(f"mutation($name: String!) {{ createThing(name: $name) {{ {SELECTION} }} }}", {"name": name})
+    query = f"mutation($name: String!) {{ createThing(name: $name) {{ {SELECTION} }} }}"
+    body = await client.graphql(query, {"name": name})
     assert "errors" not in body, body
     return body["data"]["createThing"]
 
@@ -196,3 +203,67 @@ async def test_a_user_error_with_an_undeclared_code_is_refused_on_the_other_door
     result.assert_error("internal_error")
     shown = json.dumps([result.message, result.details, result.raw.text if result.raw is not None else None])
     assert "TYPO" not in shown, via
+
+
+def assert_refused(result: Result, code: str, via: Via) -> None:
+    """`result` is an internal error, and `code` appears nowhere in what the client got."""
+    result.assert_error("internal_error")
+    shown = json.dumps([result.message, result.details, result.raw.text if result.raw is not None else None])
+    assert code not in shown, via
+
+
+@pytest.mark.parametrize("via", ALL_DOORS)
+async def test_a_user_error_copied_with_an_undeclared_code_is_an_internal_error(client: TestClient, via: Via) -> None:
+    assert_refused(await client.call("copy_typo", {}, via=via), "TYPO_BY_COPY", via)
+
+
+@pytest.mark.parametrize("via", ALL_DOORS)
+async def test_a_problem_with_an_undeclared_code_is_an_internal_error(client: TestClient, via: Via) -> None:
+    assert_refused(await client.call("problem_typo", {}, via=via), "TYPO_IN_PROBLEM", via)
+
+
+# --- the description is for an API client -------------------------------------------------------------------
+
+
+async def test_the_user_error_type_s_description_names_nothing_in_python(client: TestClient) -> None:
+    schema = graphql.build_schema(client.app.graphql_schema.as_str())
+    user_error = schema.get_type("UserError")
+    assert isinstance(user_error, graphql.GraphQLObjectType)
+    assert user_error.description is not None and "retryAfterSeconds" in user_error.description
+    for name in ("from_problem", "user_errors", "ErrorCodes"):
+        assert name not in user_error.description
+
+
+# --- nested and optional positions --------------------------------------------------------------------------
+
+NESTED_SELECTION = (
+    "maybeErrors { code field message retryAfterSeconds } firstError { code field message retryAfterSeconds } "
+    "lines { sku errors { code field message retryAfterSeconds } }"
+)
+FILLED: dict[str, Any] = {
+    "maybe_errors": [TAKEN, SLOW],
+    "first_error": BARE,
+    "lines": [{"sku": "A-1", "errors": [SLOW]}, {"sku": "B-2", "errors": []}, {"sku": "C-3", "errors": [TAKEN, BARE]}],
+}
+EMPTY: dict[str, Any] = {"maybe_errors": None, "first_error": None, "lines": [{"sku": "A-1", "errors": []}]}
+
+
+@pytest.mark.parametrize(("filled", "expected"), [(True, FILLED), (False, EMPTY)], ids=["filled", "null"])
+@pytest.mark.parametrize("via", ALL_DOORS)
+async def test_user_errors_in_nested_and_optional_positions_are_the_same_on_every_door(
+    client: TestClient, via: Via, filled: bool, expected: dict[str, Any]
+) -> None:
+    result = await client.call("nested", {"filled": filled}, via=via)
+    assert result.ok() == expected, via
+    if via == "tool":
+        assert structured(result) == expected
+    if via == "graphql":
+        body = await client.graphql(
+            f"mutation($filled: Boolean!) {{ nested(filled: $filled) {{ {NESTED_SELECTION} }} }}", {"filled": filled}
+        )
+        assert "errors" not in body, body
+        assert body["data"]["nested"] == {
+            "maybeErrors": None if expected["maybe_errors"] is None else [camel(e) for e in expected["maybe_errors"]],
+            "firstError": None if expected["first_error"] is None else camel(expected["first_error"]),
+            "lines": [{"sku": line["sku"], "errors": [camel(e) for e in line["errors"]]} for line in expected["lines"]],
+        }

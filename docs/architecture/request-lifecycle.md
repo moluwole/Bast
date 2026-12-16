@@ -157,7 +157,7 @@ is never read. Unauthenticated requests with no credentials at all are not audit
 `POST` and `PATCH` take a JSON object body (an empty body is `{}`; anything else that is not a JSON
 object is `422`). `GET` and `DELETE` take query parameters, each at most once. The `{id}` of the URL
 fills the action's first record parameter (`<param>_id`); sending the same field in the body or query
-is `422`. Parsing is orjson. Unknown fields are refused later, at validation, because input models
+is `422`. Parsing is pydantic_core's `from_json`, through `bast._json`. Unknown fields are refused later, at validation, because input models
 forbid extra fields.
 
 ## 7. Run the action
@@ -171,8 +171,8 @@ function. The [action pipeline](action-pipeline.md) validates the input, runs th
 `render` is [`serialization.dumps`](https://github.com/moluwole/Bast/blob/main/src/bast/serialization.py).
 A record, or a page of records of one model, is written straight to JSON bytes by the model's output
 model (Pydantic's Rust-backed `dump_json`). Anything else (a dict, a list, a Pydantic model, a scalar)
-is converted to plain values and encoded with orjson. The bytes are the same as
-`orjson.dumps(to_jsonable(value))`; a test pins that. `Decimal` is a string, datetimes are ISO 8601 with
+is converted to plain values and encoded with pydantic_core's `to_json`, through `bast._json`. The bytes are
+the same as `bast._json.dumps(to_jsonable(value))`; a test pins that. `Decimal` is a string, datetimes are ISO 8601 with
 `Z` for UTC, and a value Bast does not know how to show is a `TypeError`, which fails the action
 rather than guessing with `repr`.
 

@@ -17,8 +17,8 @@ echoing a value back.
 from dataclasses import dataclass, field
 from typing import Any, Final, cast
 
-import orjson
 
+from bast import _json
 from bast.json_depth import too_deep, too_deep_message
 
 MAX_ID_LENGTH: Final = 64
@@ -90,8 +90,8 @@ def parse(text: str | bytes, *, max_depth: int) -> ClientMessage:
     if too_deep(text, max_depth):
         raise ProtocolError(too_deep_message(max_depth))
     try:
-        decoded: object = orjson.loads(text)
-    except orjson.JSONDecodeError:
+        decoded: object = _json.loads(text)
+    except _json.JSONDecodeError:
         raise ProtocolError("The message is not valid JSON") from None
     if not isinstance(decoded, dict):
         raise ProtocolError("A message must be a JSON object")
@@ -193,23 +193,23 @@ def _auth(data: dict[str, object]) -> Auth:
 
 def message(kind: str, **fields: Any) -> bytes:
     """A server message of `kind` with `fields` (plain JSON values)."""
-    return orjson.dumps({"type": kind, **fields})
+    return _json.dumps({"type": kind, **fields})
 
 
 def result(id: str, data: bytes | None) -> bytes:
     """The answer to call `id`: `data` is the action's result already rendered as JSON (REST's body), None
     for an action that answers nothing."""
-    return b'{"type":"result","id":' + orjson.dumps(id) + b',"data":' + (b"null" if data is None else data) + b"}"
+    return b'{"type":"result","id":' + _json.dumps(id) + b',"data":' + (b"null" if data is None else data) + b"}"
 
 
 def error(id: str | None, code: str, text: str, details: Any) -> bytes:
     """The error answering message `id` (None: one whose id could not be read), in REST's error body."""
-    return orjson.dumps({"type": "error", "id": id, "error": {"code": code, "message": text, "details": details}})
+    return _json.dumps({"type": "error", "id": id, "error": {"code": code, "message": text, "details": details}})
 
 
 def push(channel: str, event: str, data: bytes) -> bytes:
     """A publication on `channel`: `data` is already JSON."""
     return (
-        b'{"type":"message","channel":' + orjson.dumps(channel) + b',"event":' + orjson.dumps(event)
+        b'{"type":"message","channel":' + _json.dumps(channel) + b',"event":' + _json.dumps(event)
         + b',"data":' + data + b"}"
     )

@@ -264,7 +264,7 @@ def test_large_integers_and_lone_surrogates_make_a_key() -> None:
 
 
 async def test_awkward_values_through_rest_are_keyed_apart(app: Bast, client: httpx.AsyncClient) -> None:
-    """Values orjson cannot write (an integer past 64 bits, a lone surrogate) or writes as null (infinity, NaN)
+    """Values the JSON codec writes as digits (an integer past 64 bits), refuses (a lone surrogate) or writes as null (infinity, NaN)
     each get their own entry, never a 500 and never another value's result."""
     org, _, auth = await make_member("owner@shop.io")
     url = "/api/reports/cached-echo"

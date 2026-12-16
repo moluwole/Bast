@@ -8,7 +8,6 @@ columns, is a bug in the report: ConfigurationError, never a guess, and the mess
 report, the column and the value's type, never the value.
 """
 
-import json
 import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -16,9 +15,9 @@ from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any, Final, Literal, cast, get_args
 
-import orjson
 from pydantic import BaseModel, ConfigDict, SerializerFunctionWrapHandler, model_serializer
 
+from bast import _json
 from bast._lazy import is_model_instance
 from bast.errors import ConfigurationError
 from bast.serialization import _datetime, to_jsonable  # pyright: ignore[reportPrivateUsage]
@@ -189,18 +188,15 @@ def _pivot(report: str, columns: Sequence[Column], series: Series, values: list[
 
 def _spell(value: Any) -> bytes:
     """A JSON value's spelling, to tell labels and splits apart (`1` and `1.0` and `true` stay distinct).
-    orjson for speed; the standard library for an integer orjson cannot write (past 64 bits)."""
-    try:
-        return orjson.dumps(value)
-    except orjson.JSONEncodeError:
-        return json.dumps(value).encode()
+    An integer past 64 bits is its digits."""
+    return _json.dumps(value)
 
 
 def _split_key(value: Any) -> str:
     """A split value's series key: a string as it is, anything else spelled as JSON (see `Series`)."""
     if isinstance(value, str):
         return value
-    return orjson.dumps(to_jsonable(value)).decode()
+    return _json.dumps(to_jsonable(value)).decode()
 
 
 _ABSENT: Final = object()

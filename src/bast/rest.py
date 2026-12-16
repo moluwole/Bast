@@ -42,12 +42,12 @@ from dataclasses import dataclass, field
 from types import NoneType, UnionType
 from typing import Any, Final, Union, cast, get_args, get_origin
 
-import orjson
 from starlette.exceptions import HTTPException
 from starlette.requests import ClientDisconnect, Request
 from starlette.responses import Response
 from starlette.routing import Route
 
+from bast import _json
 from bast.actions import ActionSpec
 from bast.body_limit import allow_body
 from bast.doors import (
@@ -401,8 +401,8 @@ def _json_object(body: bytes, max_depth: int) -> dict[str, Any]:
     parsed: object = None
     invalid = False
     try:
-        parsed = orjson.loads(body)
-    except orjson.JSONDecodeError:
+        parsed = _json.loads(body)
+    except _json.JSONDecodeError:
         invalid = True
     if invalid:  # raised outside the `except`, so the exception has no __context__ (the body)
         raise InvalidInput("The request body is not valid JSON")
@@ -415,8 +415,8 @@ def _json_object(body: bytes, max_depth: int) -> dict[str, Any]:
 
 
 def json_response(content: Any, status: int = 200, headers: dict[str, str] | None = None) -> Response:
-    """`content` (already plain JSON values) encoded with orjson."""
-    return Response(orjson.dumps(content), status_code=status, headers=headers, media_type="application/json")
+    """`content` (already plain JSON values) encoded as JSON (`bast._json`)."""
+    return Response(_json.dumps(content), status_code=status, headers=headers, media_type="application/json")
 
 
 def error_body(code: str, message: str, details: Any = None) -> dict[str, Any]:

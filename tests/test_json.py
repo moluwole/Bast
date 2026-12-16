@@ -1,0 +1,197 @@
+"""`bast._json`: the one JSON codec every Bast module goes through (`loads`, `dumps`).
+
+The expected bytes and values below are what orjson 3.13 gave before the switch (ticket 17tnw2bu3tw): what
+clients see must not change with the library underneath.
+"""
+
+import enum
+import uuid
+from datetime import UTC, date, datetime, timedelta, timezone
+from decimal import Decimal
+from typing import Any
+
+import pytest
+
+from bast import _json
+from bast.serialization import dumps as serialization_dumps
+
+
+def nested_list(depth: int) -> list[Any]:
+    root: list[Any] = []
+    inner = root
+    for _ in range(depth - 1):
+        child: list[Any] = []
+        inner.append(child)
+        inner = child
+    return root
+
+
+# --- loads: what parses, and to what ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("text", "value"),
+    [
+        (b'{"a":1,"b":[true,false,null],"c":"x"}', {"a": 1, "b": [True, False, None], "c": "x"}),
+        (b'{"a":1,"a":2}', {"a": 2}),  # a repeated key: the last one wins
+        ('{"é":"ü 😀"}'.encode(), {"é": "ü 😀"}),
+        (b'"\\u00e9\\ud83d\\ude00\\u0000"', "é😀\x00"),
+        (b'  {"a": 1}  \n', {"a": 1}),
+        (b"1.0", 1.0),
+        (b"-0", 0),
+        (b"1E2", 100.0),
+        (b"0.1", 0.1),
+        (b"1e-400", 0.0),
+        (b"123456789012345678901234567890.5", 1.2345678901234568e29),
+        (b"18446744073709551615", 18446744073709551615),  # the largest unsigned 64-bit integer stays an int
+        (b"-9223372036854775808", -9223372036854775808),  # the smallest signed one too
+        (b'"12345678901234567890123"', "12345678901234567890123"),  # digits in a string are a string
+    ],
+)
+def test_loads_reads_json_values(text: bytes, value: Any) -> None:
+    assert _json.loads(text) == value
+    assert type(_json.loads(text)) is type(value)
+
+
+@pytest.mark.parametrize(
+    ("text", "value"),
+    [
+        (b"18446744073709551616", 1.8446744073709552e19),
+        (b"-9223372036854775809", -9.223372036854776e18),
+        (b'{"a":[1,{"b":99999999999999999999999}]}', {"a": [1, {"b": 1e23}]}),
+    ],
+)
+def test_loads_reads_an_integer_past_64_bits_as_a_float(text: bytes, value: Any) -> None:
+    assert _json.loads(text) == value
+    found = _json.loads(text)
+    leaf = found if not isinstance(found, dict) else found["a"][1]["b"]  # pyright: ignore[reportUnknownVariableType]
+    assert isinstance(leaf, float)
+
+
+@pytest.mark.parametrize("kind", [bytes, bytearray, memoryview, str])
+def test_loads_takes_bytes_and_text(kind: Any) -> None:
+    text = '{"k":"é"}'
+    data = text if kind is str else kind(text.encode())
+    assert _json.loads(data) == {"k": "é"}
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        b"",
+        b" ",
+        b"NaN",
+        b"[Infinity]",
+        b"[-Infinity]",
+        b"1.5e400",
+        b"-1.5e400",
+        b"[" + b"1" * 400 + b".0]",
+        b"9" * 5000,
+        b"\xef\xbb\xbf{}",  # a UTF-8 byte order mark
+        b"\xff",
+        b'"\xff"',
+        b'"\\ud800"',  # a lone surrogate, escaped
+        b'"\x00"',  # a raw control character in a string
+        b'"\\x"',
+        b"[1,]",
+        b'{"a":1,}',
+        b"1 2",
+        b"{'a': 1}",
+        b'{"a"}',
+    ],
+)
+def test_loads_refuses_what_is_not_json(text: bytes) -> None:
+    with pytest.raises(_json.JSONDecodeError):
+        _json.loads(text)
+
+
+def test_loads_refuses_text_with_a_lone_surrogate() -> None:
+    with pytest.raises(_json.JSONDecodeError):
+        _json.loads('"\ud800"')
+
+
+def test_a_decode_error_is_a_value_error_that_quotes_nothing_of_the_text() -> None:
+    with pytest.raises(ValueError) as caught:
+        _json.loads(b'{"secret": NaN}')
+    assert isinstance(caught.value, _json.JSONDecodeError)
+    assert "secret" not in str(caught.value)
+    assert caught.value.__cause__ is None
+
+
+def test_loads_reads_200_levels() -> None:
+    assert _json.loads(b"[" * 200 + b"]" * 200) == nested_list(200)
+
+
+# --- dumps: the bytes clients see -----------------------------------------------------------------
+
+
+class Colour(enum.Enum):
+    RED = "red"
+
+
+@pytest.mark.parametrize(
+    ("value", "spelled"),
+    [
+        ({"b": 1, "a": [1, 2.5, "x", True, False, None]}, b'{"b":1,"a":[1,2.5,"x",true,false,null]}'),
+        ({"é": "ü <>&'😀"}, '{"é":"ü <>&\'😀"}'.encode()),
+        ("\x00\x1f\x7f\"\\\n", b'"\\u0000\\u001f\x7f\\"\\\\\\n"'),
+        (float("nan"), b"null"),
+        (float("inf"), b"null"),
+        (float("-inf"), b"null"),
+        (1e20, b"1e+20"),
+        (1e16, b"1e+16"),
+        (1e-7, b"1e-7"),
+        (0.1, b"0.1"),
+        (1.0, b"1.0"),
+        (-0.0, b"-0.0"),
+        (123456789.123, b"123456789.123"),
+        (2**63, b"9223372036854775808"),
+        (2**64 - 1, b"18446744073709551615"),
+        (-(2**63), b"-9223372036854775808"),
+        ((1, "a"), b'[1,"a"]'),
+        (datetime(2024, 1, 2, 3, 4, 5, 6), b'"2024-01-02T03:04:05.000006"'),
+        (date(2024, 1, 2), b'"2024-01-02"'),
+        (uuid.UUID(int=1), b'"00000000-0000-0000-0000-000000000001"'),
+        (Colour.RED, b'"red"'),
+        ({}, b"{}"),
+        ([], b"[]"),
+    ],
+)
+def test_dumps_writes_compact_json(value: Any, spelled: bytes) -> None:
+    assert _json.dumps(value) == spelled
+
+
+def test_dumps_writes_254_levels() -> None:
+    assert _json.dumps(nested_list(254)) == b"[" * 254 + b"]" * 254
+
+
+@pytest.mark.parametrize("value", ["\ud800", {"k": object()}, nested_list(300)])
+def test_dumps_raises_an_encode_error_a_type_error(value: Any) -> None:
+    with pytest.raises(TypeError) as caught:
+        _json.dumps(value)
+    assert isinstance(caught.value, _json.JSONEncodeError)
+
+
+def test_dumps_sorts_keys_at_every_level_when_asked() -> None:
+    value = {"b": {"z": 1, "a": [{"y": 1, "x": 2}]}, "a": 1, "é": 2, "B": 3, "aa": 4}
+    assert _json.dumps(value, sort_keys=True) == '{"B":3,"a":1,"aa":4,"b":{"a":[{"x":2,"y":1}],"z":1},"é":2}'.encode()
+    assert _json.dumps(value) == '{"b":{"z":1,"a":[{"y":1,"x":2}]},"a":1,"é":2,"B":3,"aa":4}'.encode()
+
+
+# --- what a response holds (serialization.dumps, on every door) -----------------------------------
+
+
+def test_a_response_spells_decimals_datetimes_and_dates_as_before() -> None:
+    value = {
+        "price": Decimal("12.50"),
+        "at_utc": datetime(2024, 1, 2, 3, 4, 5, tzinfo=UTC),
+        "naive": datetime(2024, 1, 2, 3, 4, 5, 6),
+        "offset": datetime(2024, 1, 2, 3, 4, 5, tzinfo=timezone(timedelta(hours=1))),
+        "day": date(2024, 1, 2),
+        "name": "Café",
+        "items": [1, 2.0, None],
+    }
+    assert serialization_dumps(value) == (
+        '{"price":"12.50","at_utc":"2024-01-02T03:04:05Z","naive":"2024-01-02T03:04:05.000006Z",'
+        '"offset":"2024-01-02T03:04:05+01:00","day":"2024-01-02","name":"Café","items":[1,2.0,null]}'
+    ).encode()

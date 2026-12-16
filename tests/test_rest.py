@@ -13,14 +13,13 @@ import httpx
 import pytest
 from pydantic import BaseModel, SecretStr
 
-from bast import Action, Bast, Context, Settings
+from bast import Action, Bast, Context, Settings, _json
 from bast.database import engine as bast_db
 from bast.auth import User, hash_password, issue_access_token
 from bast._context import context, system
 from bast.errors import ConfigurationError, RateLimited
 from bast.models import registry
 from bast.models.query import Page
-import orjson
 
 from bast.serialization import dumps, to_jsonable
 from bast.organizations import Membership, Organization
@@ -399,7 +398,7 @@ def test_to_jsonable() -> None:
 
 async def test_dumps_writes_the_bytes_to_jsonable_would(app: Bast) -> None:
     """The REST door writes a record or a page of records straight to JSON (one validation, one
-    dump); the bytes are those of `orjson.dumps(to_jsonable(...))`: Decimal as a string, UTC as
+    dump); the bytes are those of `_json.dumps(to_jsonable(...))`: Decimal as a string, UTC as
     `Z`, nulls, non-ASCII text, hidden fields left out."""
     async with context(actor=SYSTEM, org=None):
         organization = Organization(name="Ünïcode Ltd", slug="unicode")
@@ -426,7 +425,7 @@ async def test_dumps_writes_the_bytes_to_jsonable_would(app: Bast) -> None:
             {"plain": [Decimal("1.50"), None]},
         ]
         for value in values:
-            assert dumps(value) == orjson.dumps(to_jsonable(value)), value
+            assert dumps(value) == _json.dumps(to_jsonable(value)), value
         assert b"password" not in dumps(user)
 
 
@@ -435,7 +434,7 @@ def test_page_built_by_hand_is_written_item_by_item() -> None:
     page = Page(items=[{"a": Decimal("1.50")}, {"b": None}], next_cursor="c")  # pyright: ignore[reportArgumentType]
     expected = {"items": [{"a": "1.50"}, {"b": None}], "next_cursor": "c"}
     assert to_jsonable(page) == expected
-    assert dumps(page) == orjson.dumps(expected)
+    assert dumps(page) == _json.dumps(expected)
 
 
 async def test_returned_user_never_includes_its_password_hash(client: httpx.AsyncClient) -> None:

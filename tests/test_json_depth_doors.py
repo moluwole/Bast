@@ -7,10 +7,9 @@ tests/subscriptions/test_protocol.py)."""
 import logging
 from typing import Any, Final
 
-import orjson
 import pytest
 
-from bast import Bast, Settings
+from bast import Bast, Settings, _json
 from bast.mcp import PATH as MCP
 from bast.testing.lifespan import running
 from tests.support.body import drive
@@ -20,7 +19,7 @@ TREE: Final = "tests.apps.jsontree"
 JSON: Final = {"content-type": "application/json"}
 MCP_HEADERS: Final = {"accept": "application/json, text/event-stream", "content-type": "application/json"}
 DEPTHS: Final = [65, 300, 1025, 100_000]
-"""Just past the cap; past orjson's encoder (254); past orjson's decoder (1024); the ticket's (inside 1 MiB)."""
+"""Just past the cap; past the JSON codec's encoder (255) and decoder (about 200); 1025; the ticket's (inside 1 MiB)."""
 TOO_DEEP: Final = "The JSON is nested more deeply than allowed (64 levels)"
 
 
@@ -137,4 +136,4 @@ async def test_mcp_refuses_a_body_nested_past_the_cap(settings: Settings, fresh_
 
 
 def test_the_tree_helpers_agree() -> None:
-    assert orjson.loads(tree(5)) == nested(5)
+    assert _json.loads(tree(5)) == nested(5)

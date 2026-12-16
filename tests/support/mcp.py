@@ -6,12 +6,11 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 import httpx2
-import orjson
 from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
 from mcp.types import CallToolResult, TextContent
 
-from bast import Bast, Settings, policies
+from bast import Bast, Settings, policies, _json
 from bast.mcp import PATH
 from bast.testing.lifespan import running as running  # re-exported: the MCP tests import it from here
 
@@ -38,7 +37,7 @@ def body(result: CallToolResult) -> Any:
     """The JSON in the single text item of a tool result."""
     [item] = result.content
     assert isinstance(item, TextContent)
-    return orjson.loads(item.text)
+    return _json.loads(item.text)
 
 
 def error(result: CallToolResult) -> dict[str, Any]:

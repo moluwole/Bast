@@ -20,9 +20,9 @@ from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any, cast
 
-import orjson
 from pydantic import BaseModel
 
+from bast import _json
 from bast._lazy import is_model_instance, page_class
 
 if TYPE_CHECKING:
@@ -117,7 +117,7 @@ def _models(items: "list[Model]") -> list[Any]:
 
 
 def dumps(value: object) -> bytes:
-    """`value` encoded as JSON bytes: the same bytes as `orjson.dumps(to_jsonable(value))`.
+    """`value` encoded as JSON bytes: the same bytes as `_json.dumps(to_jsonable(value))`.
 
     A record, or a page of records of one model, is written by its output model straight to JSON
     (no intermediate dicts, as `to_jsonable` builds); anything else goes through `to_jsonable`.
@@ -129,8 +129,8 @@ def dumps(value: object) -> bytes:
     if page is not None:
         return page
     if isinstance(value, BaseModel):  # what `to_jsonable` gives one (a record and a page are not BaseModels)
-        return orjson.dumps(value.model_dump(mode="json"))
-    return orjson.dumps(to_jsonable(value))
+        return _json.dumps(value.model_dump(mode="json"))
+    return _json.dumps(to_jsonable(value))
 
 
 def _page_json(value: object) -> bytes | None:
@@ -144,7 +144,7 @@ def _page_json(value: object) -> bytes | None:
         return None
     adapter = model.output_list_adapter()
     items = adapter.dump_json(adapter.validate_python(page.items, from_attributes=True))
-    return b'{"items":' + items + b',"next_cursor":' + orjson.dumps(page.next_cursor) + b"}"
+    return b'{"items":' + items + b',"next_cursor":' + _json.dumps(page.next_cursor) + b"}"
 
 
 def _datetime(value: datetime) -> str:

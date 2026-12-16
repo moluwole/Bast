@@ -35,9 +35,9 @@ from decimal import Decimal
 from enum import Enum
 from typing import Any, Final
 
-import orjson
 from pydantic import BaseModel, SecretBytes, SecretStr, TypeAdapter
 
+from bast import _json
 from bast._context import Context
 from bast._lazy import is_model_class
 from bast.actions import ActionSpec
@@ -81,7 +81,7 @@ def _adapter(spec: ActionSpec) -> TypeAdapter[Any]:
 
 
 def _input_part(value: Any) -> Any:
-    """`orjson` default for the input digest: nothing masked, nothing left out."""
+    """The `default` of the input digest's canonical form (`_json.canonical`): nothing masked, nothing left out."""
     if isinstance(value, SecretStr):
         return {"secret": value.get_secret_value()}
     if isinstance(value, SecretBytes):
@@ -93,7 +93,7 @@ def _input_part(value: Any) -> Any:
     if isinstance(value, Enum):
         return value.value
     if isinstance(value, set | frozenset):
-        return sorted((orjson.dumps(item, default=_input_part) for item in value))  # pyright: ignore[reportUnknownVariableType, reportUnknownArgumentType]
+        return sorted(_json.dumps(_json.canonical(item, _input_part)) for item in value)  # pyright: ignore[reportUnknownVariableType]
     if isinstance(value, bytes):
         return value.hex()
     try:
@@ -104,7 +104,7 @@ def _input_part(value: Any) -> Any:
 
 def input_digest_source(validated: BaseModel) -> str:
     """The validated input as canonical JSON, every field included (see the module docstring)."""
-    return orjson.dumps(_input_part(validated), default=_input_part, option=orjson.OPT_SORT_KEYS).decode()
+    return _json.dumps(_json.canonical(validated, _input_part), sort_keys=True).decode()
 
 
 def holds_records(spec: ActionSpec) -> bool:

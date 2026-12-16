@@ -17,8 +17,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, Literal
 
-import orjson
 
+from bast import _json
 from bast._naming import camel
 from bast.errors import ConfigurationError
 from bast.events import register_builtin
@@ -202,7 +202,7 @@ def publication(ctx: "Context", name: str, payload: Any) -> dict[str, Any] | Non
         from bast.serialization import dumps
 
         try:
-            data = orjson.loads(dumps(payload))
+            data = _json.loads(dumps(payload))
         except Exception:
             raise ConfigurationError(f"The payload of event {name!r}, a subscription, must be JSON") from None
         message = {"kind": "graphql", "organization": ctx.organization_id, "key": f"event/{name}", "data": data}

@@ -49,9 +49,9 @@ from contextlib import aclosing
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, Final, cast
 
-import orjson
 from starlette.websockets import WebSocket
 
+from bast import _json
 from bast.json_depth import too_deep, too_deep_message
 from bast.realtime import CloseCode
 from bast.realtime.connection import BaseConnection, TurnTimedOut, turn
@@ -111,8 +111,8 @@ def parse_message(text: str, *, max_depth: int) -> _Message:
     if too_deep(text, max_depth):
         raise ProtocolError(too_deep_message(max_depth))
     try:
-        decoded: object = orjson.loads(text)
-    except orjson.JSONDecodeError:
+        decoded: object = _json.loads(text)
+    except _json.JSONDecodeError:
         raise ProtocolError("The message is not valid JSON") from None
     if not isinstance(decoded, dict):
         raise ProtocolError("A message must be a JSON object")
@@ -220,8 +220,8 @@ def _header_value(name: str, key: str, value: object) -> object:
 
 def _frame(id: str, kind: str, payload: object = None) -> bytes:
     if payload is None:
-        return orjson.dumps({"id": id, "type": kind})
-    return orjson.dumps({"id": id, "type": kind, "payload": payload})
+        return _json.dumps({"id": id, "type": kind})
+    return _json.dumps({"id": id, "type": kind, "payload": payload})
 
 
 def _refusal(id: str, code: str, message: str) -> bytes:
@@ -271,7 +271,7 @@ class GraphQLConnection(BaseConnection):
         actor = caller.actor
         actor_id, organization = await self._told(caller)
         payload = {"actor": {"type": actor.type, "id": actor_id}, "organization": organization}
-        self.send(orjson.dumps({"type": "connection_ack", "payload": payload}))
+        self.send(_json.dumps({"type": "connection_ack", "payload": payload}))
 
     def _parse(self, text: str) -> _Message:
         try:

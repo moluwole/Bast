@@ -69,7 +69,7 @@ Four changes came from the measurements. They explain behaviour you can see in t
    back, audited `failed`) where before it was committed behind a `500`.
 3. **Serialization writes JSON straight from the model.** A record, or a page of records of one model, is
    written with Pydantic's `dump_json`: one validation and one dump per page. The bytes are the same as
-   `orjson.dumps(to_jsonable(...))`, and a test pins that.
+   `bast._json.dumps(to_jsonable(...))`, and a test pins that.
 4. **The request session pins a connection only with an audit sink.** Without `audit`, the transaction
    takes a connection with its first statement and returns it at the commit. A request still uses at most
    one connection. Other changes: no explicit `BEGIN`, no shielded task when there is no audit sink, a
@@ -167,7 +167,7 @@ What follows is read from the profiles in `RESULTS.md` and the code. It is not a
 | Caller lookup | Every authenticated request | One query (the user, or the user joined to the membership) on the request's own transaction |
 | Audit entry | Every mutating action, with `audit` | A second write after the commit, in a transaction of its own on the pinned connection |
 | Flush checks | Every flush | Write tracking always. Tenancy and reference checks only with `organizations` on |
-| Serialization | Every response | Pydantic `dump_json` for models and pages, orjson for the rest |
+| Serialization | Every response | Pydantic `dump_json` for models and pages, pydantic_core's `to_json` (through `bast._json`) for the rest |
 | Garbage collection | Under load | Rows kept alive across a commit raised it. Rendering before the commit removed that |
 | Start-up | Once | Schema generation, route planning and the checks run at build, not per request |
 

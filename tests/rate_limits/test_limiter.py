@@ -507,7 +507,7 @@ async def test_anonymous_credential_headers_are_ignored(store: RecordingStore, b
 
 
 @pytest.mark.parametrize("value", [2**70, {1: "a"}, {"a": 1, 2: "b"}])
-async def test_input_values_orjson_cannot_encode_are_counted(store: RecordingStore, value: object):
+async def test_input_values_the_canonical_form_cannot_write_are_counted(store: RecordingStore, value: object):
     lim = limiter(store, {"vote": (RateLimit("1/minute", by="input:choice"),)})
     await lim.check(call("vote", input={"choice": value}))
     await refused(lim, call("vote", input={"choice": value}))

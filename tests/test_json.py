@@ -719,3 +719,91 @@ def test_serialization_encode_writes_what_dumps_writes() -> None:
     assert encode([b"ab", 2**70]) == b'["ab",1180591620717411303424]'
     with pytest.raises(TypeError):
         encode(object())
+
+
+def _past_the_cap(numbers: list[bytes], *, among: bytes = b"0") -> bytes:
+    """A text with more numbers that may be past 64 bits than `_careful` looks at one by one, read by `_many`."""
+    count = _json._FEW + 50
+    return b"[" + b",".join(numbers[i % len(numbers)] + b"," + among for i in range(count)) + b"]"
+
+
+def test_many_integers_past_64_bits_are_read_by_pydantic_core_alone(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The bulk path decodes with pydantic_core, as the costliest ordinary body is decoded, so what it costs against
+    that body does not depend on how fast the standard library's decoder is on a given CPU (owner's decision on #180's
+    cost test: CI's x86 runners put that read at about twice what it costs here)."""
+    import json
+
+    def stdlib(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("read by the standard library")
+
+    monkeypatch.setattr(json, "loads", stdlib)
+    text = _past_the_cap([b"-10000000000000000000", b"18446744073709551616", b"18446744073709551615"])
+    found = _json.loads(text)
+    assert found[0] == -1e19 and type(found[0]) is float
+    assert found[2] == float(2**64) and type(found[2]) is float
+    assert found[4] == 2**64 - 1 and type(found[4]) is int
+
+
+@pytest.mark.parametrize(
+    ("number", "value"),
+    [
+        (b"-9223372036854775808", -(2**63)),
+        (b"-9223372036854775809", float(-(2**63) - 1)),
+        (b"18446744073709551615", 2**64 - 1),
+        (b"18446744073709551616", float(2**64)),
+        (b"9999999999999999999", 9999999999999999999),
+        (b"-999999999999999999", -999999999999999999),
+        (b"123456789012345678901234567890", 1.2345678901234568e29),
+        (b"-12345678901234567890", -1.2345678901234567e19),
+        (b"1.00000000000000000000001", 1.0),
+        (b"1e-10000000000000000000", 0.0),
+        (b"1E+00000000000000000000", 1.0),
+        (b"-0.10000000000000000000", -0.1),
+        (b"1" + b"0" * 250, 1e250),
+    ],
+)
+def test_each_number_past_the_cap_is_read_as_orjson_read_it(number: bytes, value: Any) -> None:
+    found = _json.loads(_past_the_cap([number, b"10000000000000000000000"]))
+    assert found[0] == value and type(found[0]) is type(value)
+    assert found[2] == 1e22 and type(found[2]) is float
+
+
+@pytest.mark.parametrize(
+    "string",
+    [
+        rb'"12345678901234567890123"',
+        rb'"a\"12345678901234567890123"',
+        rb'"\\"',
+        rb'"\\\"12345678901234567890123\\"',
+        rb'"x\\\\"',
+        rb'"\u00e9 -10000000000000000000"',
+    ],
+)
+def test_strings_past_the_cap_are_kept_as_they_are(string: bytes) -> None:
+    """Escaped quotes and backslashes too: only the numbers outside strings are read as floats."""
+    found = _json.loads(_past_the_cap([b"-10000000000000000000"], among=string))
+    assert found[1] == _json.loads(string) and found[0] == -1e19
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        b'["\x01"]',
+        b'["\x02\x02"]',
+        b'["a\x03b"]',
+        b"[\x03]",
+        b'["\\ud800"]',
+        b'{"a": "\\udc00", "a": 1}',
+        b'["\\"\x01\x01"]',
+        b"[1.5e999]",
+        b"[-1" + b"0" * 400 + b"]",
+        b"[1,]",
+        b"[" * 300 + b"]" * 300,
+    ],
+)
+def test_what_is_not_json_past_the_cap_is_refused(text: bytes) -> None:
+    """A raw control character, a lone surrogate, a number past a float's range, a text deeper than `dumps` writes."""
+    with pytest.raises(_json.JSONDecodeError) as raised:
+        _json.loads(_past_the_cap([b"-10000000000000000000"], among=text))
+    assert raised.value.__cause__ is None
+    assert raised.value.__suppress_context__ or raised.value.__context__ is None  # as every refusal of `loads`

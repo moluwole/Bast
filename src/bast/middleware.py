@@ -53,6 +53,7 @@ from typing import Any, Final
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from bast._action_chain import ActionCall, ActionMiddleware, CallNext, action_middleware, run_chain
+from bast.doors import ACTION_DOORS, shown_doors
 from bast.errors import ConfigurationError
 from bast.graphql import PATH as GRAPHQL_PATH
 from bast.mcp import PATH as MCP_PATH
@@ -140,6 +141,10 @@ def request_middleware(entries: Iterable[object], served_doors: frozenset[str]) 
                 if door not in DOORS:
                     raise ConfigurationError(
                         f"middleware entry {middleware!r}: unknown door {door!r} (doors are {', '.join(DOORS)})"
+                    )
+                if door not in served_doors and door in ACTION_DOORS:  # an action door is only unserved when turned off
+                    raise ConfigurationError(
+                        f"middleware entry {middleware!r}: door {door!r} is turned off in this app ({shown_doors(served_doors)})"
                     )
                 if door not in served_doors:
                     raise ConfigurationError(

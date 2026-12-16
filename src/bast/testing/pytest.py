@@ -20,7 +20,7 @@ SQLite gets its tables for each test. A server database gets them once per sessi
 each test; it must have `test` in its name (see `bast.testing.database.check_safe_to_empty`). On a
 server database use one app shape per session: the tables are created once per URL, and dropped at
 the session's end from the model registry as last configured. Under pytest-xdist (`-n`) each worker
-gets its own database, `<name>_gw0`, `<name>_gw1`, ... (created when missing; not on SQL Server).
+gets its own database, `<name>_gw0`, `<name>_gw1`, ... (created when missing; on SQL Server with `READ_COMMITTED_SNAPSHOT ON`).
 
 `bast_settings` never reads `.env` and queue, mail, cache and storage are in memory or under `tmp_path`.
 With the `cache` feature every store of `config/cache.py` is a memory store, new for each test, so each test

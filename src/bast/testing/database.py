@@ -346,7 +346,10 @@ def _create_mssql_database(base: "URL", name: str) -> None:
 
     `CREATE DATABASE` and `ALTER DATABASE` cannot run in a transaction, so the connection is in autocommit.
     `WITH NO_WAIT` makes turning snapshot isolation on fail at once, instead of waiting forever, when another
-    connection is using the database (another run on the same worker database)."""
+    connection is using the database (another run on the same worker database, or one that created it a moment
+    before this one and is still turning snapshot isolation on): a clear failure, not retried.
+
+    A new database copies `model` (the server's default collation and compatibility level), not the URL's own."""
     import asyncio
 
     import pytest
@@ -366,7 +369,7 @@ def _create_mssql_database(base: "URL", name: str) -> None:
                     try:
                         await conn.execute(text(f"CREATE DATABASE {quoted}"))
                     except DBAPIError as exc:
-                        if "1801" not in str(exc.orig):  # 1801: created by another process since the check
+                        if "(1801)" not in str(exc.orig):  # 1801: created by another process since the check
                             raise
                     snapshot = (await conn.execute(found, {"name": name})).scalar()
                 if not snapshot:

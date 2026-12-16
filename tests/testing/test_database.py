@@ -306,6 +306,30 @@ def test_worker_database_url_creates_the_worker_database() -> None:
     assert asyncio.run(probe()) == 1
 
 
+@pytest.mark.skipif(
+    not os.environ.get("TEST_DATABASE_URL", "").startswith("mssql"), reason="needs a SQL Server TEST_DATABASE_URL"
+)
+def test_worker_database_url_turns_snapshot_isolation_on_in_an_existing_sql_server_database() -> None:
+    url = make_url(os.environ["TEST_DATABASE_URL"])
+    name = f"{url.database}_gw98"
+    master = create_engine(url.set(database="master"), isolation_level="AUTOCOMMIT")
+    snapshot = text("SELECT is_read_committed_snapshot_on FROM sys.databases WHERE name = :name")
+
+    async def snapshot_on(off: bool) -> bool:
+        try:
+            async with master.connect() as conn:
+                if off:
+                    await conn.execute(text(f"IF DB_ID(N'{name}') IS NULL CREATE DATABASE [{name}]"))
+                    await conn.execute(text(f"ALTER DATABASE [{name}] SET READ_COMMITTED_SNAPSHOT OFF WITH NO_WAIT"))
+                return bool((await conn.execute(snapshot, {"name": name})).scalar_one())
+        finally:
+            await master.dispose()
+
+    assert not asyncio.run(snapshot_on(off=True))
+    worker_database_url(url.render_as_string(hide_password=False), "gw98")
+    assert asyncio.run(snapshot_on(off=False))
+
+
 def test_worker_database_url_reports_a_sql_server_it_cannot_reach() -> None:
     url = "mssql+aioodbc://sa:secret_pw@127.0.0.1:1/bast_test?driver=ODBC+Driver+18+for+SQL+Server&LoginTimeout=1"
     pytest.importorskip("aioodbc", exc_type=ImportError)  # ImportError: no ODBC library here

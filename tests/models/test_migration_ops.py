@@ -537,7 +537,6 @@ def test_every_check_runs_before_any_change(orders: None) -> None:
     ]
 
 
-
 # `compare_sqlserver_public_id_keys`: SQL Server reflects no unique constraints, so Bast compares the public id key.
 
 

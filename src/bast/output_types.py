@@ -74,15 +74,24 @@ def _is_page(tp: Any) -> bool:
 
 def contains_object_output(tp: Any) -> bool:
     """Whether the annotation `tp` mentions an object output class anywhere: at its root, in a union, in
-    `Annotated`, or in the arguments of `list`, `tuple`, `dict` and other generics. A `Page` and a Bast
-    model are not looked into: they render as they always have."""
+    `Annotated`, in a PEP 695 type alias's value, or in the arguments of `list`, `tuple`, `dict` and other
+    generics. A `Page` and a Bast model are not looked into: they render as they always have."""
+    return _contains_object_output(tp, set())
+
+
+def _contains_object_output(tp: Any, aliases: set[int]) -> bool:
     if is_object_output(tp):
         return True
     if is_model_class(tp) or _is_page(tp) or typing.get_origin(tp) is Literal:
         return False
+    if isinstance(tp, typing.TypeAliasType):
+        if id(tp) in aliases:  # a recursive alias: its value is being looked into already
+            return False
+        aliases.add(id(tp))
+        return _contains_object_output(tp.__value__, aliases)
     if typing.get_origin(tp) is typing.Annotated:
-        return contains_object_output(typing.get_args(tp)[0])
-    return any(contains_object_output(arg) for arg in typing.get_args(tp))
+        return _contains_object_output(typing.get_args(tp)[0], aliases)
+    return any(_contains_object_output(arg, aliases) for arg in typing.get_args(tp))
 
 
 @dataclass(frozen=True, slots=True)
@@ -252,14 +261,24 @@ class _Compiler:
         self.root = root
         self.objects: dict[type, Check] = {}
         self.labels: dict[tuple[type, str], str] = {}
+        self.aliases: set[int] = set()
+        """The PEP 695 type aliases whose value is being compiled: one met again inside its own value ends there."""
 
     def compile(self, tp: Any) -> Check | None:  # noqa: C901  (one branch per kind of annotation)
         while typing.get_origin(tp) is Annotated:
             tp = typing.get_args(tp)[0]
-        if tp is Any or tp is object or tp is type(None) or tp is None or isinstance(tp, str | typing.ForwardRef):
+        if tp is Any or tp is object or tp is type(None) or tp is None or isinstance(tp, str | typing.ForwardRef | typing.TypeVar):
             return None
         if isinstance(tp, typing.TypeAliasType):
-            return None  # its value may refer to itself: Pydantic's dump checks it
+            # Checked as its value. A recursive alias is checked as far as it is not recursive: where it meets
+            # itself the check ends (Pydantic's dump still checks the leaves below).
+            if id(tp) in self.aliases:
+                return None
+            self.aliases.add(id(tp))
+            try:
+                return self.compile(tp.__value__)
+            finally:
+                self.aliases.discard(id(tp))
         origin = typing.get_origin(tp)
         args = typing.get_args(tp)
         if origin is typing.Union or origin is types.UnionType:
@@ -461,8 +480,13 @@ def locate_mismatch(output_type: Any, value: Any) -> Any:
 
 
 def _locate(tp: Any, value: Any, seen: set[int]) -> None:  # noqa: C901  (one branch per kind of annotation)
-    while typing.get_origin(tp) is Annotated:
-        tp = typing.get_args(tp)[0]
+    aliases: set[int] = set()
+    while typing.get_origin(tp) is Annotated or (isinstance(tp, typing.TypeAliasType) and id(tp) not in aliases):
+        if isinstance(tp, typing.TypeAliasType):
+            aliases.add(id(tp))  # an alias whose value is itself ends here
+            tp = tp.__value__
+        else:
+            tp = typing.get_args(tp)[0]
     origin = typing.get_origin(tp)
     args = typing.get_args(tp)
     if origin is typing.Union or origin is types.UnionType:

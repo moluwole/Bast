@@ -32,6 +32,16 @@ class PackKeys(TypedDict):
     count: int
 
 
+type CrateErrors = list[CrateError]
+
+
+class PackAliased(TypedDict):
+    """A TypedDict whose field is typed with a PEP 695 type alias: checked as the alias's value."""
+
+    label: str
+    errors: CrateErrors
+
+
 async def _save(label: str) -> None:
     await RollbackCrate(label=label).save()
 
@@ -68,4 +78,16 @@ class PackMissingKey(Action):
     async def handle(self, ctx: Context) -> PackKeys:
         await _save("missing-key")
         value: Any = {"label": "x"}
+        return value
+
+
+class PackNoneInAlias(Action):
+    """Saves a crate, then answers `None` in a field typed with a type alias of a list (not optional)."""
+
+    policy = "public"
+    tool = True
+
+    async def handle(self, ctx: Context) -> PackAliased:
+        await _save("none-in-alias")
+        value: Any = {"label": "x", "errors": None}
         return value

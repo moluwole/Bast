@@ -334,6 +334,39 @@ def _unwrap_optional(tp: Any) -> tuple[Any, bool]:
     return tp, False
 
 
+def _recursive_alias(alias: TypeAliasType) -> bool:
+    """Whether the PEP 695 type alias `alias` refers to itself in its value (through other aliases too)."""
+    pending: list[Any] = [alias.__value__]
+    seen: set[int] = set()
+    while pending:
+        tp = pending.pop()
+        if tp is alias:
+            return True
+        if isinstance(tp, TypeAliasType):
+            if id(tp) in seen:
+                continue
+            seen.add(id(tp))
+            pending.append(tp.__value__)
+        pending.extend(get_args(tp))
+    return False
+
+
+def _output_alias(tp: Any) -> Any:
+    """An output annotation with `Annotated` and every plain PEP 695 type alias (`type Errs = list[Err]`)
+    unwrapped to its value, so the alias is typed as what it names. A generic alias, or one that refers to
+    itself, is kept: it stays `JSON`."""
+    tp = _strip_annotated(tp)
+    while isinstance(tp, TypeAliasType) and not tp.__type_params__ and not _recursive_alias(tp):
+        tp = _strip_annotated(tp.__value__)
+    return tp
+
+
+def _unwrap_output_optional(tp: Any) -> tuple[Any, bool]:
+    """`_unwrap_optional` for an output annotation, through plain type aliases (`_output_alias`)."""
+    inner, nullable = _unwrap_optional(_output_alias(tp))
+    return _output_alias(inner), nullable
+
+
 def _value_type(tp: Any) -> Any:
     """The GraphQL type (as a Strawberry annotation) of a non-model value; JSON when nothing fits."""
     if tp is bool or tp is int or tp is float or tp is str:
@@ -1751,7 +1784,7 @@ class _Builder:
         self.output_presenters[cls] = _object_presenter(cls, presenters)
         annotations: dict[str, Any] = {}
         for field in fields:
-            tp, nullable = _unwrap_optional(field.annotation)
+            tp, nullable = _unwrap_output_optional(field.annotation)
             if isinstance(tp, str | ForwardRef):  # a reference Pydantic could not resolve: JSON, nullable
                 graphql_type, present, nullable = JSON, _leaf(field.annotation), True
             else:
@@ -1770,8 +1803,8 @@ class _Builder:
         """(GraphQL type, presenter) of a non-optional output annotation: an object output class is its
         object type, a Bast model its object type (presented as a `_Row` with the caller, so its public
         ids and relations work as at the top level), a `list` a list, anything else `_value_type`,
-        presented in REST's JSON spelling (`_leaf`)."""
-        bare = _strip_annotated(tp)
+        presented in REST's JSON spelling (`_leaf`). A plain type alias is typed as its value (`_output_alias`)."""
+        bare = _output_alias(tp)
         if is_model_class(bare):
             return self.object_class(bare), _row_presenter(bare)
         if is_object_output(bare):
@@ -1781,7 +1814,7 @@ class _Builder:
             return cls, self.output_presenters[bare]
         args = get_args(bare)
         if get_origin(bare) is list and len(args) == 1:
-            inner, nullable = _unwrap_optional(args[0])
+            inner, nullable = _unwrap_output_optional(args[0])
             item_type, item = self.output_type(inner)
             return list[_nullable(item_type, nullable)], _list_presenter(item)
         return _value_type(bare), _leaf(tp)
@@ -1790,7 +1823,7 @@ class _Builder:
         """(GraphQL type, presenter) for an action's return annotation."""
         if annotation is None or annotation is type(None):
             return bool, _Output("none")
-        tp, nullable = _unwrap_optional(annotation)
+        tp, nullable = _unwrap_output_optional(annotation)
         if is_model_class(tp):
             return _nullable(self.object_class(tp), nullable), _Output("model")
         args = get_args(tp)

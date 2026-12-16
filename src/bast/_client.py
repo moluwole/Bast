@@ -9,6 +9,7 @@ import ipaddress
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import TYPE_CHECKING, Final, Literal
 
 if TYPE_CHECKING:
@@ -27,6 +28,9 @@ MAX_ELEMENT_LENGTH: Final = 256
 """The longest whole `Forwarded` element believed (`for` plus the `by`, `proto` and `host` a proxy adds)."""
 MAX_HOPS: Final = 32
 """The most entries (right to left) one walk examines; at the limit the answer is the last address trusted."""
+PEER_CACHE_SIZE: Final = 4096
+"""How many peers' normal forms `ClientAddresses.resolve` remembers (no trusted proxy): bounded, so a flood of
+addresses costs at most this many short strings."""
 _IPV4_WITH_PORT = re.compile(r"(\d{1,3}(?:\.\d{1,3}){3}):\d+")
 _BRACKETED_IPV6 = re.compile(r"\[([^\]]+)\](?::\d+)?")
 _MAPPED = ipaddress.IPv6Network("::ffff:0:0/96")
@@ -147,6 +151,13 @@ def client_address(
     return str(current)
 
 
+@lru_cache(maxsize=PEER_CACHE_SIZE)
+def _peer_form(peer: str) -> str:
+    """`peer` as `client_address` answers it with no trusted proxy: normalized when it is an IP, else as it is."""
+    parsed = _parse(peer)
+    return peer if parsed is None else str(parsed)
+
+
 @dataclass(frozen=True)
 class ClientAddresses:
     """The resolver an app is configured with: which proxies are trusted and which header they write."""
@@ -155,7 +166,10 @@ class ClientAddresses:
     header: ProxyHeader = FORWARDED_FOR
 
     def resolve(self, peer: str | None, headers: Mapping[str, str]) -> str | None:
-        """`client_address` with this resolver's networks and header."""
+        """`client_address` with this resolver's networks and header. Trusting no proxy (the default), the
+        peer's normal form, remembered: every door resolves every request, so this path must stay cheap."""
+        if not self.trusted:
+            return None if peer is None else _peer_form(peer)
         return client_address(peer, headers, self.trusted, self.header)
 
     @classmethod

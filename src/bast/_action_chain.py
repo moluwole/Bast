@@ -38,8 +38,11 @@ class ActionCall:
     headers: Mapping[str, str] = field(repr=False)
     """The request's headers, read-only, lower-case names (left out of `repr`: they carry credentials)."""
     client: str | None
-    """The client's address as the ASGI server reported it (Bast reads no proxy header; the server may, as
-    configured); None when unknown."""
+    """The peer as the ASGI server reported it (behind a reverse proxy, the proxy); None when unknown. For
+    the client's address use `client_address`."""
+    client_address: str | None
+    """The client's address after `TRUSTED_PROXIES`: `client`, or when that is a trusted proxy the address it
+    forwarded (`TRUSTED_PROXY_HEADER`). What the action sees as `ctx.client_address` and rate limits count."""
     input: Mapping[str, Any] = field(repr=False)
     """The raw input as the door read it, read-only (nested values are not frozen: do not change them); left
     out of `repr`."""

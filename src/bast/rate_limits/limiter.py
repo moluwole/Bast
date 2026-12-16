@@ -19,7 +19,7 @@ from typing import Any, Final
 import orjson
 
 from bast._action_chain import ActionCall, ActionMiddleware, CallNext
-from bast._client import address_bucket, client_address
+from bast._client import address_bucket
 from bast._context import Actor
 from bast._redaction import audit_inputs
 from bast.actions import ActionSpec
@@ -48,8 +48,10 @@ class CallInfo:
     actor: Actor
     organization_id: int | None
     headers: Mapping[str, str] = field(repr=False)
-    """The door's headers as they are: `client_address` needs every `X-Forwarded-For` line."""
+    """The door's headers as they are (the credential is read from them)."""
     client: str | None
+    client_address: str | None
+    """The client's address the door resolved through the trusted proxies: what `by="ip"` counts."""
     input: Mapping[str, Any] = field(repr=False)
     audited: bool
 
@@ -103,7 +105,7 @@ class _Parts:
     def __init__(self, call: CallInfo, config: LimiterConfig) -> None:
         self._call = call
         self._config = config
-        self.address = client_address(call.client, call.headers, config.trusted)
+        self.address = call.client_address
         self._ip = ("ip", address_bucket(self.address))
         self._credential = self._find_credential()
 
@@ -272,6 +274,7 @@ def rate_limit_middleware(limiter: Limiter, specs: Iterable[ActionSpec]) -> Acti
                 organization_id=call.organization_id,
                 headers=call.headers,
                 client=call.client,
+                client_address=call.client_address,
                 input=call.input,
                 audited=audited.get(call.action, True),  # doors run served specs only; unknown: audit
             )

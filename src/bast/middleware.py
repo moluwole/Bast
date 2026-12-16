@@ -14,6 +14,9 @@ listed is the outermost. Feature modules add theirs to `Hooks.middleware`; those
 app, outside its server-error handling (so they see its JSON 500s), and outside the app's own,
 which sit inside it, outside routing.
 
+`client_address(request)` gives a request middleware the client's address as actions see it
+(`ctx.client_address`): the peer, or behind a proxy listed in `TRUSTED_PROXIES` the client it forwarded.
+
 `doors=` limits a middleware to HTTP and WebSocket requests for those doors' paths (`DOORS`); every other scope,
 the lifespan included, bypasses it. Without it a middleware sees every scope, as ASGI middleware does.
 
@@ -50,12 +53,14 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Final
 
+from starlette.requests import HTTPConnection
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from bast._action_chain import ActionCall, ActionMiddleware, CallNext, action_middleware, run_chain
 from bast.doors import ACTION_DOORS, shown_doors
 from bast.errors import ConfigurationError
 from bast.graphql import PATH as GRAPHQL_PATH
+from bast.hooks import get_hooks
 from bast.mcp import PATH as MCP_PATH
 from bast.realtime import PATH as REALTIME_PATH
 
@@ -66,6 +71,7 @@ __all__ = [
     "CallNext",
     "Middleware",
     "action_middleware",
+    "client_address",
     "request_middleware",
     "run_chain",
     "wrap",
@@ -152,6 +158,16 @@ def request_middleware(entries: Iterable[object], served_doors: frozenset[str]) 
                     )
         checked.append(middleware)
     return checked
+
+
+def client_address(connection: HTTPConnection) -> str | None:
+    """The client's address for `connection` (a Starlette `Request` or `WebSocket`), as the doors give actions
+    (`Context.client_address`, `ActionCall.client_address`): the peer, or behind a proxy listed in
+    `TRUSTED_PROXIES` the address it forwarded (`TRUSTED_PROXY_HEADER`). None when the server reported no peer.
+
+    For request middleware; the app must be built (`Bast(...)` installs the trusted proxies)."""
+    peer = connection.client.host if connection.client else None
+    return get_hooks().client_addresses.resolve(peer, connection.headers)
 
 
 def wrap(app: ASGIApp, middleware: Middleware) -> ASGIApp:

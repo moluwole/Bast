@@ -88,6 +88,7 @@ from starlette.routing import BaseRoute, Route
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from bast import actions, policies
+from bast._client import ClientAddresses
 from bast.actions import ActionSpec, ensure_input_complete, runs_with
 from bast.serialization import renderer_of
 from bast.body_limit import RequestBodyLimit, body_limits
@@ -275,6 +276,7 @@ class Bast:
 
         self._hooks = install_modules(self.features, self)
         self._hooks.membership_check = self.membership_check
+        self._hooks.client_addresses = ClientAddresses.from_settings(self.settings)
         if csrf is not None:
             # The cross-site guard covers the doors a browser page could spend ambient trust on (REST, GraphQL,
             # storage's signed links); /mcp has its own Origin check, and /health and routes outside the doors

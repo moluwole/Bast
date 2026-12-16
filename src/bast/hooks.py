@@ -29,7 +29,9 @@ hook here:
 - `middleware`: request middleware (`bast.middleware.Middleware`) wrapping the whole app, outside
   its server-error handling and outside the app's own middleware; the first is the outermost;
 - `action_middleware`: action middleware (`bast.ActionMiddleware`) around each action a
-  door runs, outside the app's own (`Bast(action_middleware=...)`); the first is the outermost.
+  door runs, outside the app's own (`Bast(action_middleware=...)`); the first is the outermost;
+- `client_addresses`: the resolver of the client's address behind trusted proxies, built by the app from
+  `TRUSTED_PROXIES` and `TRUSTED_PROXY_HEADER` (the kernel's, not a module's).
 
 A hook left `None` (or no caller steps) means the feature is off: contexts have no session, actions
 take no record parameters, every request is anonymous in no organization, nothing is audited.
@@ -45,6 +47,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
+from bast._client import ClientAddresses
 from bast._context import ANONYMOUS, Actor, RequestJoin
 from bast.errors import BastError, ConfigurationError, NotFound, PolicyDenied, Unauthenticated
 
@@ -382,6 +385,10 @@ class Hooks:
     middleware: tuple["Middleware", ...] = ()
     action_middleware: tuple["ActionMiddleware", ...] = ()
     membership_check: MembershipCheck | None = None
+    client_addresses: ClientAddresses = field(default_factory=ClientAddresses)
+    """Who the client is behind the trusted proxies (`TRUSTED_PROXIES`, `TRUSTED_PROXY_HEADER`), set by the app
+    from its settings: the doors, follow-ups and `bast.middleware.client_address` read this one resolver. The
+    default trusts no proxy (the peer is the client)."""
 
 
 _hooks: Hooks = Hooks()

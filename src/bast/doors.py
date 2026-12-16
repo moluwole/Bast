@@ -354,12 +354,15 @@ async def run_served(
 ) -> Any:
     """Run `spec` for a door's request: `run_action` inside the installed action middleware
     (`Hooks.action_middleware`, the first the outermost; see `bast.middleware`). With none, exactly
-    `run_action(...)`. `client`: the client's address as the server saw it."""
-    entries = get_hooks().action_middleware
+    `run_action(...)`. `client`: the peer as the server saw it; the client's address is resolved from it and
+    `headers` once, through the trusted proxies (`Hooks.client_addresses`), for the middleware and the action."""
+    hooks = get_hooks()
+    address = hooks.client_addresses.resolve(client, headers)
+    entries = hooks.action_middleware
     if not entries:
         return await run_action(
             spec, raw, actor=caller.actor, organization_id=caller.organization_id, via=via, render=render,
-            credential=caller.credential, credential_id=caller.credential_id,
+            credential=caller.credential, credential_id=caller.credential_id, client_address=address,
         )
     call = ActionCall(
         action=spec.name,
@@ -368,13 +371,14 @@ async def run_served(
         organization_id=caller.organization_id,
         headers=headers,
         client=client,
+        client_address=address,
         input=MappingProxyType(dict(raw)),
     )
 
     def action() -> Any:
         return run_action(
             spec, raw, actor=caller.actor, organization_id=caller.organization_id, via=via, render=render,
-            credential=caller.credential, credential_id=caller.credential_id,
+            credential=caller.credential, credential_id=caller.credential_id, client_address=address,
         )
 
     return await run_chain(entries, call, action, mutates=spec.mutates)

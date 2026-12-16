@@ -10,7 +10,6 @@ from typing import Final
 
 from pydantic import AliasChoices, BaseModel
 
-from bast._client import Network
 from bast.actions import ActionSpec
 from bast.errors import ConfigurationError
 from bast.rate_limits.limits import Fail, RateLimit
@@ -160,11 +159,10 @@ def _input_keys(model: type[BaseModel]) -> set[str]:
 
 @dataclass(frozen=True)
 class LimiterConfig:
-    """What the limiter needs, resolved once at startup: the table, the store, the proxies whose
-    `X-Forwarded-For` is trusted, the app-wide outage behaviour, and the key that digests input values."""
+    """What the limiter needs, resolved once at startup: the table, the store, the app-wide outage behaviour,
+    and the key that digests input values. (The client's address comes resolved with each call: `CallInfo`.)"""
 
     table: Mapping[str, tuple[RateLimit, ...]]
     store: Store
-    trusted: tuple[Network, ...]
     fail: Fail
     digest_key: bytes | None

@@ -320,6 +320,8 @@ class AuditRecord:
     """The credential the call came through when it is not the actor itself: a personal MCP token's name."""
     chunks: int | None = None
     """The chunks a job's `ctx.chunks` loop committed in this attempt; None if it never started one."""
+    client_address: str | None = None
+    """The caller's address after the trusted proxies (`ctx.client_address`); None for a job or a call with no network caller."""
 
 
 class AuditSink(Protocol):

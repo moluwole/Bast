@@ -143,13 +143,13 @@ async def test_re_checks_run_a_bounded_number_at_a_time(client: TestClient, monk
     original = runtime.resolve
     running, most = 0, 0
 
-    async def resolve(*args: Any) -> object:
+    async def resolve(*args: Any, **kwargs: Any) -> object:
         nonlocal running, most
         running += 1
         most = max(most, running)
         await asyncio.sleep(0.05)
         running -= 1
-        return await original(*args)
+        return await original(*args, **kwargs)
 
     async with client.as_user(owner).websocket(), client.as_user(owner).websocket(), client.as_user(owner).websocket():
         monkeypatch.setattr(runtime, "resolve", resolve)

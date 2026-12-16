@@ -246,7 +246,9 @@ async def run_action(
         chunks = None if opened is None else opened.chunks_committed
 
         async def audit_denied() -> None:
-            await record_audit(spec, actor, organization_id, via, record_id, inputs, "denied", name, credential=credential, chunks=chunks)
+            await record_audit(spec, actor, organization_id, via, record_id, inputs, "denied", name, credential=credential, chunks=chunks,
+                client_address=client_address,
+            )
 
         await _finish_failed(exc, spec.name, leaving.follow_ups, via, deadline, audit_denied, client_address)
         raise
@@ -261,7 +263,8 @@ async def run_action(
         async def audit_failed() -> None:
             if audited:
                 await record_audit(
-                    spec, actor, organization_id, via, record_id, inputs, "failed", name, force=attempted, credential=credential, chunks=chunks
+                    spec, actor, organization_id, via, record_id, inputs, "failed", name, force=attempted, credential=credential, chunks=chunks,
+                    client_address=client_address,
                 )
 
         await _finish_failed(exc, spec.name, leaving.follow_ups, via, deadline, audit_failed, client_address)
@@ -278,7 +281,7 @@ async def run_action(
         error = ConfigurationError.__name__ if opened.write_refused else None
         await record_audit(
             spec, actor, organization_id, via, record_id, inputs, outcome, error,
-            force=opened.write_refused, credential=credential, chunks=opened.chunks_committed,
+            force=opened.write_refused, credential=credential, chunks=opened.chunks_committed, client_address=client_address,
         )
     await _release_request()
     if events:
@@ -469,17 +472,17 @@ async def _run_follow_up(
                 own.client_address = client_address
                 await follow_up.work(own)
     except BaseException as failure:
-        await _audit_follow_up(follow_up, via, type(failure).__name__)
+        await _audit_follow_up(follow_up, via, type(failure).__name__, client_address)
         if not isinstance(failure, Exception):
             raise
         logger.exception("Follow-up %r of a failed action failed", follow_up.label)
         return
     emitted.extend(own.pending_events)
     if own.wrote:
-        await _audit_follow_up(follow_up, via, None)
+        await _audit_follow_up(follow_up, via, None, client_address)
 
 
-async def _audit_follow_up(follow_up: FollowUp, via: Via, error: str | None) -> None:
+async def _audit_follow_up(follow_up: FollowUp, via: Via, error: str | None, client_address: str | None) -> None:
     sink = get_hooks().audit
     if sink is None:
         return
@@ -492,6 +495,7 @@ async def _audit_follow_up(follow_up: FollowUp, via: Via, error: str | None) -> 
         inputs=audit_inputs({}),
         outcome="succeeded" if error is None else "failed",
         error=error,
+        client_address=client_address,
     )
     try:
         await asyncio.shield(sink.record(entry))  # a cancellation must not lose the entry
@@ -539,16 +543,18 @@ async def record_audit(
     force: bool = False,
     credential: str | None = None,
     chunks: int | None = None,
+    client_address: str | None = None,
 ) -> None:
     """Framework-internal (the pipeline, and the job runner for attempts stopped before the run):
     hand one entry to the audit hook, if the action mutates, audits its reads, or `force`. Shielded.
-    `chunks` is the committed-chunk count of a job's `ctx.chunks` loop (None without one)."""
+    `chunks` is the committed-chunk count of a job's `ctx.chunks` loop (None without one).
+    `client_address` is the caller's address after the trusted proxies (None for a job)."""
     if not (spec.mutates or spec.audit_reads or force):
         return
     if get_hooks().audit is None:
         return  # nothing would be recorded: no shielded task for it
     # Shielded: cancelling the caller mid-write must not lose the entry.
-    await asyncio.shield(_write_audit(spec, actor, organization_id, via, record_id, inputs, outcome, error, credential, chunks))
+    await asyncio.shield(_write_audit(spec, actor, organization_id, via, record_id, inputs, outcome, error, credential, chunks, client_address))
 
 
 async def _write_audit(
@@ -562,6 +568,7 @@ async def _write_audit(
     error: str | None,
     credential: str | None,
     chunks: int | None,
+    client_address: str | None,
 ) -> None:
     sink = get_hooks().audit
     if sink is None:
@@ -578,5 +585,6 @@ async def _write_audit(
             error=error,
             credential=credential,
             chunks=chunks,
+            client_address=client_address,
         )
     )

@@ -166,10 +166,11 @@ class Realtime:
         """The client's address behind `TRUSTED_PROXIES`, as the rate limiter reads it."""
         return self._addresses.resolve(peer, headers)
 
-    async def resolve(self, headers: Headers, spec: ActionSpec = CONNECT_SPEC) -> Caller:
+    async def resolve(self, headers: Headers, spec: ActionSpec = CONNECT_SPEC, *, client: str | None = None) -> Caller:
         """The caller `headers` stand for, as the doors resolve one for an action that is not public, in a
         request session of its own (with `database`). A refusal is audited under `spec`'s name:
-        `realtime.connect`, or `realtime.recheck` for an open connection's re-check."""
+        `realtime.connect`, or `realtime.recheck` for an open connection's re-check; the entry records the address
+        resolved from `client`, the peer, and `headers`."""
         if has_organization(headers, self.settings) and "organizations" not in get_hooks().features:
             raise organizations_disabled(self.settings)
         hooks = get_hooks()
@@ -181,7 +182,7 @@ class Realtime:
             try:
                 return await run_caller_steps(spec, headers)
             except BastError as exc:
-                await audit_refused_caller(spec, headers, self.settings, exc, "websocket")
+                await audit_refused_caller(spec, headers, self.settings, exc, "websocket", client=client)
                 raise
 
     # --- channels --------------------------------------------------------------------------------------

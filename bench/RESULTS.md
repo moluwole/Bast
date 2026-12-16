@@ -642,6 +642,19 @@ rungs, `--jobs 10000`, an AMD EPYC 7763 runner with 4 CPUs), committed as is: it
 ratios fail the build. That job took **47 minutes** of its 90 (rungs 1 to 5 alone take 21 to 23), so `--jobs 10000`
 stays. Its requests/s ratios are within 4% of the median of the seven CI runs below at every row.
 
+Three rungs have since been re-taken, each a whole measurement group copied as is from a `workflow_dispatch`
+run on main, with the owner's approval. The run's numbers had drifted from what 28 CI runs measured, mostly
+because the first baseline drew high at those rows.
+
+- **Rung 5:** from run [49779904703](https://github.com/moluwole/Bast/actions/runs/49779904703) (2026-12-16,
+  commit `789fc40`).
+- **Rung 2, rung 6 approve and jobs/s at concurrency 4:** from run
+  [49801957491](https://github.com/moluwole/Bast/actions/runs/49801957491) (2026-12-16, commit `a2edb38`).
+- **Jobs/s at concurrency 1:** from run [49808723367](https://github.com/moluwole/Bast/actions/runs/49808723367)
+  (the same commit).
+
+`meta.sources` in the baseline names the run behind each part; the rest of `meta` still describes run 47636681660.
+
 **Why a ratio and not absolute numbers.** Seven bench.yml runs on 2026-12-06 (runs 47628259521, 47629248492,
 47630703962, 47632090645, 47633248200, 47636681660, 47638035812) landed on three CPU models, and the CPU alone moves
 both apps' absolute numbers far past any useful tolerance. Bast's median requests/s:

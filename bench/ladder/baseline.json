@@ -49,7 +49,33 @@
       "Redis": "7.4.12",
       "oha": "1.17.0",
       "Docker": "29.4.2"
-    }
+    },
+    "sources": [
+      {
+        "rows": "rungs 1, 3 and 4 (and meta's settings, machine and versions above)",
+        "run": 47636681660,
+        "date": "2026-12-06",
+        "commit": "253c64c"
+      },
+      {
+        "rows": "rung 5",
+        "run": 49779904703,
+        "date": "2026-12-16",
+        "commit": "789fc40"
+      },
+      {
+        "rows": "rung 2; rung 6 approve; jobs concurrency 4",
+        "run": 49801957491,
+        "date": "2026-12-16",
+        "commit": "a2edb38"
+      },
+      {
+        "rows": "jobs concurrency 1",
+        "run": 49808723367,
+        "date": "2026-12-16",
+        "commit": "a2edb38"
+      }
+    ]
   },
   "results": {
     "1": {

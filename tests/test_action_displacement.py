@@ -156,3 +156,24 @@ def test_is_bast_action() -> None:
     assert not is_bast_action(type("Mine", (), {"__module__": "myapp.auth"}))
     assert not is_bast_action(type("Lookalike", (), {"__module__": "bastion.auth"}))
     assert is_bast_action(type("Top", (), {"__module__": "bast"}))
+
+
+def test_search_suite_isolation_puts_a_displaced_built_in_back() -> None:
+    """The search suite's isolation leaves only Bast's own actions: a built-in an app action displaced is in the
+    registry inside, and the app's action is back on top afterwards."""
+    from bast.testing.search import _isolated  # pyright: ignore[reportPrivateUsage]
+
+    class AppLogin(Action):
+        """The app's own login."""
+
+        name = "login"
+        policy = "public"
+
+        async def handle(self, ctx: Context, email: str) -> dict[str, bool]:
+            return {"ok": True}
+
+    with _isolated():
+        assert actions.registry["login"].action_cls is Login
+        assert "login" not in actions.displaced
+    assert actions.registry["login"].action_cls is AppLogin
+    assert actions.displaced["login"].action_cls is Login

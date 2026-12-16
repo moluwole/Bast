@@ -648,10 +648,12 @@ because the first baseline drew high at those rows.
 
 - **Rung 5:** from run [49779904703](https://github.com/moluwole/Bast/actions/runs/49779904703) (2026-12-16,
   commit `789fc40`).
-- **Rung 2, rung 6 approve and jobs/s at concurrency 4:** from run
+- **Rung 2 and rung 6 approve:** from run
   [49801957491](https://github.com/moluwole/Bast/actions/runs/49801957491) (2026-12-16, commit `a2edb38`).
 - **Jobs/s at concurrency 1:** from run [49808723367](https://github.com/moluwole/Bast/actions/runs/49808723367)
   (the same commit).
+- **Jobs/s at concurrency 4:** kept from run 47636681660 on purpose. Its reading in run 49801957491 (0.880) drew
+  high: the gate it implied would have failed 7 of those 28 CI runs, against none for the kept 0.736.
 
 `meta.sources` in the baseline names the run behind each part; the rest of `meta` still describes run 47636681660.
 

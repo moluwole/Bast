@@ -45,18 +45,41 @@ Know this when you choose what the proxy passes on and what it adds:
   with `organizations` off, refuses a request that has it at all. Do not let the proxy add it.
 - **The URL, method and body**, of course.
 
-Bast reads `X-Forwarded-For` **only** from the proxies you list in `TRUSTED_PROXIES` (comma-separated addresses
-or CIDR ranges), and only to count calls by client address for the [`rate_limits`](../features/rate-limiting.md)
-feature. From any other peer it ignores the header, so a client cannot choose its own address. It does not read
-`X-Forwarded-Proto`, `X-Real-IP`, `Forwarded` or `Host`, and it uses the client's address and the request's scheme
-for nothing else: not for the audit log (an audit entry records the actor, the door, the action and the record, with
-no address) and not for building links. Links to local storage files are built from `APP_URL`,
+Bast reads the client's address from **one** header, and **only** from the proxies you list in `TRUSTED_PROXIES`
+(comma-separated addresses or CIDR ranges). From any other peer it ignores the header, so a client cannot choose
+its own address. The header is `X-Forwarded-For` by default. Set `TRUSTED_PROXY_HEADER=forwarded` if your proxy
+writes the standard `Forwarded` header ([RFC 7239](https://www.rfc-editor.org/rfc/rfc7239)) instead. Only the header
+you name is read, and the other is ignored: a proxy that writes one passes a client's own copy of the other
+through untouched, so reading both would believe the client. It does not read `X-Forwarded-Proto`, `X-Real-IP`
+or `Host`, and it does not use the scheme for anything: links to local storage files are built from `APP_URL`,
 so set `APP_URL` to the public address, such as `https://api.example.com`.
 
-Set `TRUSTED_PROXIES` to the proxy's address (for example `TRUSTED_PROXIES=10.0.0.5`) and make the proxy send
-`X-Forwarded-For`. Without it the app sees the proxy as the client, and with `rate_limits` on, one client can use up an
-address limit for everyone. `X-Forwarded-For` entries with a port (`1.2.3.4:5678`, `[2001:db8::1]:443`) are understood; `TRUSTED_PROXIES` itself takes
-bare addresses or CIDR ranges, with no port.
+The answer is the nearest address that is not itself a trusted proxy. Bast gives it to every action as
+`ctx.client_address`, to [action middleware](../features/middleware.md) as `call.client_address`, to request
+middleware as `bast.middleware.client_address(request)`, and to the [rate limiter](../features/rate-limiting.md#client-addresses-and-trusted-proxies),
+which counts that same value. It is the same on REST, GraphQL over HTTP, MCP, the realtime WebSocket and pages.
+With [`audit`](../features/audit.md) on, every entry records it in `client_address`; that is personal data, so
+decide how long to keep it. It is `None` for a job (even one a request queued), a `bast.context()` block, a system
+actor and a report, because none of them has a network caller. The GraphQL WebSocket (subscriptions) runs no
+actions, so it has no `ctx`; its connection limit uses the same address.
+
+Rules for what Bast will believe:
+
+- **List only the proxies you run.** The walk goes from the right, over the entries the proxies wrote, and stops at
+  the first address that is not a trusted proxy. List a proxy that does not write the header, or a network a client
+  can reach, and the client's own entries are believed.
+- **Make the proxy add to the header, not trust it.** A proxy that forwards a client's `X-Forwarded-For` without
+  appending the peer it saw lets the client choose its address. nginx's `$proxy_add_x_forwarded_for` appends.
+- **A malformed entry ends the walk.** An entry that is not an IP address (`unknown`, an obfuscated `_hidden`),
+  an address value over 64 characters, a `Forwarded` element over 256 characters, a `Forwarded` element with no
+  `for` or with two, all stop the walk at the last address Bast trusted: a proxy's, never one a client wrote.
+  Bast examines at most 32 entries; at that point too it answers the last address it trusted.
+- **Entries with a port** (`1.2.3.4:5678`, `[2001:db8::1]:443`) are understood; the port is dropped, and so is an
+  IPv6 scope id. An IPv4-mapped IPv6 address is written as IPv4. `TRUSTED_PROXIES` itself takes bare addresses or
+  CIDR ranges, with no port.
+
+Without `TRUSTED_PROXIES` the app sees the proxy as the client, and with `rate_limits` on, one client can use up an
+address limit for everyone, and every audit entry holds the proxy's address.
 
 Connect the proxy to the app over TCP (`proxy_pass http://127.0.0.1:8000`), not a unix socket. Over a unix
 socket the app has no peer address at all, so there is no proxy to trust and every client is counted as the

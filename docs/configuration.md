@@ -235,7 +235,8 @@ On by default. See [Refuse cross-site requests (CSRF)](how-to/csrf.md).
 | `CACHE_LOCK_TIMEOUT` | `10` | With `cache`: seconds other processes wait for a `remember` value |
 | `CACHE_MEMORY_MAX_ENTRIES` | `10000` | With `cache`: entries a memory store keeps |
 | `RATE_LIMIT_FAIL` | `open` | With `rate_limits`: let calls through (`open`) or refuse them (`closed`) when the store is down |
-| `TRUSTED_PROXIES` | empty | Reverse proxies whose `X-Forwarded-For` is believed when counting by client address |
+| `TRUSTED_PROXIES` | empty | Reverse proxies whose forwarded header is believed when working out the client address (`ctx.client_address`, the audit log, rate limits) |
+| `TRUSTED_PROXY_HEADER` | `x-forwarded-for` | The one header those proxies write the client's address in: `x-forwarded-for` or `forwarded`. The other is ignored |
 | `JOB_STATUS_RETENTION` | `604800` | Seconds a finished job's status can be read (7 days) |
 | `JOB_VISIBILITY_MARGIN` | `30` | Seconds after a job's time limit before it is handed out again (at least 10) |
 | `JOB_PAYLOAD_MAX_BYTES` | `1048576` | Largest a job's inputs may be as JSON (1 MiB, at least 1024); larger is refused at `dispatch` |

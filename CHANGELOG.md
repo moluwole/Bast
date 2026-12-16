@@ -14,6 +14,19 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Added
 
+- **The client's address behind trusted proxies** (17tnw2bu79a). `ctx.client_address` gives an action, and a policy
+  through `bast.current_context()`, the caller's address after `TRUSTED_PROXIES`: the peer, or behind a trusted proxy the client
+  it forwarded. `ActionCall.client_address` gives action middleware the same value (`ActionCall.client` stays the
+  peer), and `bast.middleware.client_address(request)` gives request middleware. A new setting,
+  `TRUSTED_PROXY_HEADER`, picks the one header the proxies write: `x-forwarded-for` (the default) or `forwarded`
+  ([RFC 7239](https://www.rfc-editor.org/rfc/rfc7239)); only that header is read. An address value over 64
+  characters or a `Forwarded` element over 256 is malformed and ends the walk, and at most 32 entries are
+  examined. It is `None` with no network caller: jobs (even one a request queued), `bast.context()` blocks, system
+  actors and reports. REST, GraphQL over HTTP, MCP, the realtime WebSocket and pages all give the same value, a
+  failing action's follow-ups get the request's, and the rate limiter counts it. With `audit` on, every entry
+  records it in a new nullable column, `bast_audit_entries.client_address` (45 characters): a migration is needed
+  (see the upgrade guide), and the address is personal data. `AuditRecord` gains `client_address`, defaulted to
+  `None`.
 - **Typed results** (17tnw2btzex). A Pydantic model, dataclass or `TypedDict` in an action's return annotation is a
   named GraphQL object type (`CreateWarehousePayload { warehouse: Warehouse errors: [UserError!]! }`), so a
   client selects into it. A field is non-null unless its type is optional or the key `NotRequired`; a Bast

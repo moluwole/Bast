@@ -163,6 +163,36 @@ sends the public id instead.
 
 Testing helpers follow: `client.call(..., via="graphql")` selects a typed result down through its object fields and maps them back to REST's keys, so `data` is the same on every door for a result that does not refer to itself. A recursive result (a class that holds itself, such as a tree) stops at the first repeat with `{"__typename": ...}`: pass `select=` to compare it to REST.
 
+### The client address: an audit column and a new `ActionCall` field
+
+**Likelihood of impact: high for an app with `audit` on, low otherwise.** Actions, policies and middleware can now read
+the client's address after `TRUSTED_PROXIES` (`ctx.client_address`, `ActionCall.client_address`), and
+`TRUSTED_PROXY_HEADER` chooses between `X-Forwarded-For` (the default, as before) and `Forwarded`. See
+[Reverse proxy and HTTPS](../deployment/reverse-proxy.md). Two things change for existing apps:
+
+- **A new nullable column, `bast_audit_entries.client_address`**, with `audit` on. It holds the client's
+  address for each entry; it is empty for existing rows, for jobs and for any call with no network caller. With
+  `audit` on, **until the `client_address` column is migrated, every audited request returns a 500** (requests
+  refused for invalid input still get 422), because the new code writes the column on every audit entry, and a
+  refused call is audited too. That includes sign-in and token refresh, so nobody can sign in, and every job
+  attempt. An audited call's own data change is committed before the audit write fails, so the 500 does not mean
+  the change was rolled back. Generate and apply a migration as for any model change, with the new Bast installed
+  and your `features` as they will run:
+
+    ```sh
+    panther migration:create -m "audit client address"
+    panther migration:run
+    ```
+
+    Read the generated file before you commit it (it should add only this column), and apply it on each
+  deploy before the new version starts serving, as the [deploying guide](../deploying.md#migrations)
+    describes. The address is personal data: decide how long to keep it.
+- **`ActionCall` has a new required field, `client_address`.** Bast builds every `ActionCall` it hands to your
+  action middleware, so **if you only read one there is nothing to do.** Code that constructs one by hand (a test
+  of a middleware, say) must pass `client_address=`. `ActionCall.client` is unchanged: it is still the peer, the
+  proxy when there is one. `AuditRecord` gains `client_address`, defaulted to `None`, so a custom audit sink keeps
+  working and can store it.
+
 ## 2.0.0a1
 
 These changes are between the development snapshots of `main` and 2.0.0a1. A project started on 2.0.0a1

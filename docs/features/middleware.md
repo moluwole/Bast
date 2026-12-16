@@ -260,7 +260,8 @@ them. Build one app per process (as `panther run` does).
 | `actor` | The resolved caller, an `Actor` (`type`, `id`, `roles`) |
 | `organization_id` | The organization the call acts in, or `None` |
 | `headers` | The request's headers, read-only, with lower-case names. Left out of `repr(call)` |
-| `client` | The client's address as the ASGI server reported it, or `None`. Bast reads no proxy header; see [Security considerations](#security-considerations) |
+| `client` | The peer, as the ASGI server reported it, or `None`. Behind a reverse proxy this is the proxy. See [Security considerations](#security-considerations) |
+| `client_address` | The client's address after `TRUSTED_PROXIES`: `client`, or, when that is a trusted proxy, the address it forwarded. `None` when the server reported no peer. The same value as `ctx.client_address` and the one rate limits count |
 | `input` | The raw input as the door read it, read-only. Nested values are not frozen: do not change them. Left out of `repr(call)` |
 
 ### Where it runs, and where it does not
@@ -397,11 +398,13 @@ unless `CSRF_PROTECTION=false` (see [Refuse cross-site requests (CSRF)](../how-t
 
 - Middleware runs before the pipeline, so nothing it does is audited and no policy sees it. Do not move
   permission checks into it: a refusal there leaves no audit entry.
-- `call.client` is the client address the ASGI server put in the request. Bast reads no
-  `X-Forwarded-For` header itself, but the server (or a request middleware) may: if it is set to trust
-  proxy headers, `call.client` is the address those headers name; if not, behind a proxy it is the
-  proxy's address, and a limit keyed on it limits everyone at once. A limit keyed on IP is only as good
-  as that setting: trust forwarded headers from your own proxy only, or a client can choose its address.
+- `call.client` is the peer: the address the ASGI server put in the request. Behind a proxy it is the
+  proxy's address. Use `call.client_address` for the client: Bast works it out from `TRUSTED_PROXIES` and
+  `TRUSTED_PROXY_HEADER` ([Reverse proxy and HTTPS](../deployment/reverse-proxy.md)), so a header from any
+  peer you did not list changes nothing. Do not read `X-Forwarded-For` or `Forwarded` from `call.headers`
+  yourself: the left-most entries are the client's own, and a client can write them. In request middleware,
+  `bast.middleware.client_address(request)` gives the same value.
+- `call.client_address` is personal data. Do not log it where you would not log an IP address.
 - A `doors=` middleware matches the path as the request reaches it. A middleware listed **after** it
   (inside it) that rewrites `scope["path"]` can route around it: rewrite `/old/orders` to `/api/orders`
   and an outer `doors=("rest",)` check saw `/old/orders`, skipped, and the request still reaches the REST

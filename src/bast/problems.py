@@ -291,7 +291,9 @@ class UserError(BaseModel):
     """
 
     # Every key is always sent, so a serialization schema (the MCP outputSchema) marks all four required.
-    model_config = ConfigDict(frozen=True, json_schema_serialization_defaults_required=True)
+    model_config = ConfigDict(
+        frozen=True, json_schema_serialization_defaults_required=True, hide_input_in_errors=True
+    )
 
     code: str
     field: str | None = None
@@ -302,7 +304,7 @@ class UserError(BaseModel):
     @classmethod
     def _declared_code(cls, code: str) -> str:
         if not is_declared(code):
-            raise ValueError(f"{code!r} is not declared by any ErrorCodes class")
+            raise ValueError(f"{str.__str__(code)!r} is not declared by any ErrorCodes class")
         return str.__str__(code)  # a plain str, even from a str subclass such as a StrEnum member
 
     @classmethod

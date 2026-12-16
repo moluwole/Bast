@@ -569,3 +569,14 @@ def test_a_code_that_is_not_a_string_is_named_by_its_type_only(build: str) -> No
             bast.UserError(code="INVALID_INPUT", message="x").model_copy(update={"code": code})
     assert "s3cret" not in str(refused.value)
     assert "dict" in str(refused.value)
+
+
+def test_a_refused_user_error_never_shows_the_input_it_was_given() -> None:
+    """Pydantic quotes each refused input by default; a `UserError` hides them, as the builders do."""
+    code: Any = {"secret": "s3cret"}
+    with pytest.raises(pydantic.ValidationError) as refused:
+        bast.UserError(code=code, message="x")
+    assert "s3cret" not in str(refused.value)
+    with pytest.raises(pydantic.ValidationError) as refused:
+        bast.UserError(code="INVALID_INPUT", message="x", retry_after_seconds=-12345)
+    assert "-12345" not in str(refused.value)

@@ -31,7 +31,7 @@ from tests.support.mcp import body, build_toolbox, mcp_client, running
 
 BARE = "tests.apps.bare"
 QUOTE = {"symbol": "BAST", "quantity": 3}
-QUOTE_QUERY = {"query": 'query { quote(symbol: "BAST", quantity: 3) }'}
+QUOTE_QUERY = {"query": 'query { quote(symbol: "BAST", quantity: 3) { symbol total } }'}
 CROSS_SITE = {"Origin": "https://evil.example", "Sec-Fetch-Site": "cross-site"}
 
 

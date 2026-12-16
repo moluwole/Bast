@@ -298,8 +298,12 @@ What is cached is what the door would have returned, so a hit and a miss look th
   result with a pydantic model, or leave the action uncached. Any other result the cache cannot hold is
   answered uncached, with one warning. In that case, callers waiting on the same computation in the same
   process share the one result object, so do not change it in place.
-- **An entry that does not read back as the return type** (a model with computed or excluded fields, say) is
-  a miss, logged at most once a minute: the action runs, never fails.
+- **A result whose JSON could never read back as the return type** (a required field excluded from the dump,
+  with `Field(exclude=True)` or `exclude_if`, at any depth, or a model that forbids extra fields and has a
+  computed field) runs uncached on GraphQL and from code: it is never stored. Give the excluded field a default
+  (or make the key `NotRequired`) to cache it.
+- **Any other entry that does not read back as the return type** is a miss, logged at most once a minute: the
+  action runs, never fails.
 
 ## HTTP caching
 

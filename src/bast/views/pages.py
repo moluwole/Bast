@@ -20,7 +20,10 @@
 `run_served(..., via="page")`, so action middleware, rate limits, policy, tenancy and audit apply exactly as on
 REST. An internal action is refused. A `page` (GET) handler may not run a mutating action (`ConfigurationError`, a
 500): a GET is not CSRF-checked and must not change anything. The result reaches the template as REST shows it
-(`bast.serialization.to_python`: the model's output fields, never a hidden one), with dates and decimals kept.
+(`bast.serialization.to_python`: the model's output fields, never a hidden one), with dates and decimals kept; a
+typed result (a Pydantic model, dataclass or TypedDict in the return annotation) is checked against its declared
+type and reaches it in that shape only, each record it holds as its output fields
+(`bast.serialization.TemplateRenderer`).
 No context is open in a handler, so a model query there raises, as anywhere outside a context.
 
 **Who is calling.** The session cookie alone (`bast.views.sessions.resolve`): a page never reads
@@ -71,7 +74,7 @@ from bast.errors import (
     Unauthenticated,
 )
 from bast.hooks import Caller, get_hooks
-from bast.serialization import to_python
+from bast.serialization import template_renderer_of, to_python
 from bast.settings import Settings
 from bast.views.engine import TEXT_SUFFIX
 from bast.views.cookies import (
@@ -302,7 +305,7 @@ class Page:
         signed-in user (or anonymously); return its result as its template sees it. Errors are raised as on any
         door (`NotFound`, `PolicyDenied`, `InvalidInput`, ...): a handler may catch them, or let the door answer."""
         spec = self._door.find(action, builtin=False)
-        return await self._run(spec, inputs)
+        return await self._run(spec, inputs, template_renderer_of(spec))
 
     async def _run(
         self, spec: ActionSpec, inputs: Mapping[str, Any], render: Callable[[Any], Any] = to_python

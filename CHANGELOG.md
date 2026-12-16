@@ -14,6 +14,12 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Added
 
+- **Abstract models** (17tnw2bu3a8). `class Base(Model, abstract=True)` shares fields, relations and `Meta`
+  defaults: each concrete subclass is its own table with every inherited column. `Meta` options are
+  inherited one by one (nearest wins), `indexes` and `checks` add up, and `table` and `plural` stay per
+  model. A plain mixin that declares fields is refused rather than dropped. See
+  [Sharing fields](https://bast.readthedocs.io/en/latest/models/#sharing-fields-abstract-models).
+
 - **Indexes, checks and triggers in `Meta`** (17tnw2bu3a6). `Meta.indexes = [Index(...)]` declares composite,
   unique, partial (`where=`, any predicate) and `lower()` (`Lower("name")`) indexes, with `organization_id`
   first on a tenant model; `Meta.checks = [Check(sql, name=...)]` declares CHECK constraints;

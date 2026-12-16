@@ -18,7 +18,7 @@ from bast._context import Actor
 
 
 class Shelf(Model):
-    slug: str = field(max_length=40, unique=True)
+    slug: str = field(max_length=40, unique=True, read_only=True, default=lambda: uuid4().hex)
     label: str = field(max_length=80)
 
     class Meta:

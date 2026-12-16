@@ -585,7 +585,7 @@ def _reflected_index_drop(table_name: str, database: str, name: str, create_sql:
 
 
 _MYSQL_INDEX_PARTS: Final = (
-    "SELECT INDEX_NAME, NON_UNIQUE, COLUMN_NAME, EXPRESSION FROM information_schema.STATISTICS "
+    "SELECT INDEX_NAME, NON_UNIQUE, COLUMN_NAME, EXPRESSION, SUB_PART, COLLATION FROM information_schema.STATISTICS "
     "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = :table ORDER BY INDEX_NAME, SEQ_IN_INDEX"
 )
 _SQLITE_INDEX_SQL: Final = "SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = :table AND sql IS NOT NULL"
@@ -609,9 +609,13 @@ def _unread_indexes(connection: Connection, inspector: Any, table: str) -> dict[
     else:
         quoted = connection.dialect.identifier_preparer
         parts: dict[str, tuple[bool, list[str]]] = {}
-        for index_name, non_unique, column, expression in connection.execute(text(_MYSQL_INDEX_PARTS), {"table": table}):
+        rows = connection.execute(text(_MYSQL_INDEX_PARTS), {"table": table})
+        for index_name, non_unique, column, expression, sub_part, collation in rows:
             unique, columns = parts.setdefault(str(index_name), (not int(non_unique), []))
-            columns.append(quoted.quote(str(column)) if column is not None else f"({expression})")
+            part = f"({expression})" if column is None else quoted.quote(str(column))
+            if column is not None and sub_part is not None:
+                part += f"({int(sub_part)})"  # a prefix of the column
+            columns.append(part + (" DESC" if collation == "D" else ""))
         for index_name, (unique, columns) in parts.items():
             found[index_name] = (
                 f"CREATE {'UNIQUE ' if unique else ''}INDEX {quoted.quote(index_name)} "
@@ -627,16 +631,18 @@ def _unread_indexes(connection: Connection, inspector: Any, table: str) -> dict[
 class SqliteKeepOp(alembic_ops.MigrateOperation):
     """On SQLite, around Alembic's own changes to a model's table: `save` notes the table's indexes and triggers,
     `restore` re-creates those an Alembic batch rebuild lost (expression indexes and triggers), except the ones
-    `skip` names (those Alembic's change drops). A no-op on other databases. `reverse` swaps the two, so the
-    downgrade is kept the same way."""
+    `skip` names (those this direction's change drops: on upgrade what Alembic's change drops, on downgrade what
+    it creates, `reverse_skip`). A no-op on other databases. `reverse` swaps the two phases and the two skip lists,
+    so the downgrade is kept the same way."""
 
-    def __init__(self, table: str, phase: str, skip: tuple[str, ...] = ()) -> None:
+    def __init__(self, table: str, phase: str, skip: tuple[str, ...] = (), reverse_skip: tuple[str, ...] = ()) -> None:
         self.table = table
         self.phase = phase
         self.skip = skip
+        self.reverse_skip = reverse_skip
 
     def reverse(self) -> "SqliteKeepOp":
-        return SqliteKeepOp(self.table, "restore" if self.phase == "save" else "save", self.skip)
+        return SqliteKeepOp(self.table, "restore" if self.phase == "save" else "save", self.reverse_skip, self.skip)
 
     def to_diff_tuple(self) -> tuple[Any, ...]:
         return (f"sqlite_{self.phase}", self.table)
@@ -672,13 +678,28 @@ def _alembic_drops(op: Any) -> set[str]:
     }
 
 
+def _alembic_creates(op: Any) -> set[str]:
+    return {
+        str(name)
+        for inner in op.ops
+        if isinstance(inner, (alembic_ops.CreateIndexOp, alembic_ops.AddConstraintOp))
+        and (name := _op_name(inner)) is not None
+    }
+
+
 def _keep_sqlite_objects(operations: list[Any], tables: set[str]) -> list[Any]:
     """`operations` with each Alembic change to one of `tables` wrapped in a `SqliteKeepOp` save and restore."""
     kept: list[Any] = []
     for op in operations:
         if isinstance(op, alembic_ops.ModifyTableOps) and op.table_name in tables and op.schema is None:
-            skip = tuple(sorted(_alembic_drops(op)))
-            kept.extend([SqliteKeepOp(op.table_name, "save", skip), op, SqliteKeepOp(op.table_name, "restore", skip)])
+            drops, creates = tuple(sorted(_alembic_drops(op))), tuple(sorted(_alembic_creates(op)))
+            kept.extend(
+                [
+                    SqliteKeepOp(op.table_name, "save", drops, creates),
+                    op,
+                    SqliteKeepOp(op.table_name, "restore", drops, creates),
+                ]
+            )
         else:
             kept.append(op)
     return kept
@@ -883,7 +904,17 @@ def compare_table_schema(autogen_context: Any, upgrade_ops: Any, schemas: Any) -
             if index_name in declared_indexes or index_name in schema.external or (name, index_name) in dropped_by_alembic:
                 continue
             if _PLAIN_NAME.fullmatch(index_name) is None:
+                warnings.warn(
+                    f"{name}: the database has an index named {index_name!r}, which is not a plain name "
+                    "(letters, digits and underscores); autogenerate leaves it alone: drop it by hand",
+                    stacklevel=2,
+                )
                 continue
+            warnings.warn(
+                f"{name}: the database has index {index_name!r}, which no model declares and Alembic cannot read: "
+                "this revision drops it (name it in Meta.external to keep it)",
+                stacklevel=2,
+            )
             added.append(_reflected_index_drop(name, database, index_name, create_sql))
         for index in sorted(table.indexes, key=lambda i: str(i.name)):
             if schema_object(index) is not None and str(index.name) not in indexes:

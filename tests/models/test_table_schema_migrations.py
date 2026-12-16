@@ -74,7 +74,7 @@ class Product(Model):
     name: str = field(max_length=200)
     rate: int = 0
     is_deleted: bool = False
-    code: str | None = field(max_length={length}, default=None)
+    code: str | None = field(max_length={length}, default=None){product_extra}
 
     class Meta:
         indexes = [{index}]
@@ -91,10 +91,11 @@ class LedgerEntry(Model):
         checks = [{ledger_checks}]
 """
 
-# The second version of the models: a longer column on each table (on SQLite, a rebuild of each), and a check more
-# on each (on SQLite, Bast's own rebuild of each).
+# The second version of the models: a longer column on each table (on SQLite, a rebuild of each), a check more on
+# each (on SQLite, Bast's own rebuild of each), and a new indexed column (the downgrade drops both).
 SECOND = {
     "length": 40,
+    "product_extra": '\n    batch: str | None = field(max_length=20, default=None, index=True)',
     "product_checks": ', Check("rate <> 50", name="rate_not_fifty")',
     "ledger_checks": 'Check("amount >= 0", name="amount_positive")',
 }
@@ -150,7 +151,7 @@ def _fresh_app_modules() -> None:
 
 
 def _write_models(project: Path, index: str, **version: Any) -> None:
-    values = {"length": 20, "product_checks": "", "ledger_checks": ""} | version
+    values = {"length": 20, "product_checks": "", "ledger_checks": "", "product_extra": ""} | version
     (project / "tsmodels.py").write_text(MODELS.format(index=index, trigger=TRIGGER.strip(), **values))
 
 
@@ -335,8 +336,11 @@ def test_a_later_revision_keeps_the_indexes_and_triggers_and_rolls_back(project:
 
     for path in _revisions(project)[2:]:
         path.unlink()
+    assert "ix_products_batch" in _schema_objects(url)
     ok("migration:rollback")
-    assert kept <= _schema_objects(url)  # and the downgrade's rebuild lost nothing either
+    after = _schema_objects(url)
+    assert kept <= after  # and the downgrade's rebuild lost nothing either
+    assert "ix_products_batch" not in after  # nor put back what the downgrade drops
     ok("migration:rollback")
     assert _left_behind(url) == []
 
@@ -364,15 +368,21 @@ def test_a_trigger_refusal_is_a_client_error_where_the_database_says_so(project:
     ok("migration:create", "-m", "initial")
     ok("migration:run")
 
+    async def add_entry(product: Any, ledger: Any) -> str:
+        await ledger(amount=5).save()
+        return "saved"
+
     async def edit_entry(product: Any, ledger: Any) -> str:
-        entry = ledger(amount=5)
-        await entry.save()
+        [entry] = await ledger.query().get()
         entry.amount = 6
         await entry.save()
         return "saved"
 
-    [found] = _run(edit_entry)
-    assert str(found).startswith("refused: ")
+    async def amounts(product: Any, ledger: Any) -> list[int]:
+        return [entry.amount for entry in await ledger.query().get()]
+
+    found = _run(add_entry, edit_entry, amounts)
+    assert found == ["saved", "refused: This LedgerEntry conflicts with existing data or is missing a required value", [5]]
 
 
 @pytest.mark.parametrize("database", ["mysql", "mariadb"])

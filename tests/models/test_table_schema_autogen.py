@@ -147,6 +147,7 @@ def test_a_retired_check_is_dropped_on_every_database_and_put_back_on_this_one(d
     assert set(put_back.refused) == {"postgresql", "mysql", "mariadb", "mssql"}
 
 
+@pytest.mark.filterwarnings("ignore:Skipped unsupported reflection of expression-based index")
 def test_an_expression_index_the_models_no_longer_declare_is_dropped(dial: Any) -> None:
     # Alembic cannot read an expression index on SQLite (or MySQL), so it would never drop a renamed or removed one.
     engine = sa.create_engine("sqlite://")
@@ -154,8 +155,13 @@ def test_an_expression_index_the_models_no_longer_declare_is_dropped(dial: Any) 
         registry.metadata.create_all(conn, tables=[registry.metadata.tables["dials"]])
         conn.exec_driver_sql("CREATE UNIQUE INDEX uq_dials_lower_code ON dials (lower(code))")
         conn.exec_driver_sql("CREATE INDEX by_hand_lower ON dials (lower(code))")  # not named like Bast's: left alone
-    with engine.connect() as conn, pytest.warns(match="expression-based index"):
+    with engine.connect() as conn, pytest.warns(UserWarning) as warned:
         found = _ops(conn)
+    # Dropping a unique rule nobody declared should not pass unnoticed: autogenerate says so.
+    assert [str(w.message) for w in warned if "drops it" in str(w.message)] == [
+        "dials: the database has index 'uq_dials_lower_code', which no model declares and Alembic cannot read: "
+        "this revision drops it (name it in Meta.external to keep it)"
+    ]
     [drop] = [op for op in found if isinstance(op, SchemaObjectOp)]
     assert (drop.action, drop.kind, drop.name) == ("drop", "index", "uq_dials_lower_code")
     assert drop.sql["sqlite"] == ("DROP INDEX uq_dials_lower_code",)
@@ -191,3 +197,14 @@ def test_a_table_the_apps_include_object_leaves_out_gets_nothing(dial: Any) -> N
         upgrade = produce_migrations(context, registry.metadata).upgrade_ops
     assert upgrade is not None
     assert [op for op in upgrade.ops if isinstance(op, SchemaObjectOp)] == []
+
+
+@pytest.mark.filterwarnings("ignore:Skipped unsupported reflection of expression-based index")
+def test_an_unread_index_whose_name_is_not_an_identifier_is_left_alone_with_a_warning(dial: Any) -> None:
+    engine = sa.create_engine("sqlite://")
+    with engine.begin() as conn:
+        registry.metadata.create_all(conn, tables=[registry.metadata.tables["dials"]])
+        conn.exec_driver_sql('CREATE INDEX "uq_dials-x" ON dials (lower(code))')
+    with engine.connect() as conn, pytest.warns(UserWarning, match="not a plain name"):
+        found = _ops(conn)
+    assert _schema_ops(found) == []

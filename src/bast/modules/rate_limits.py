@@ -4,6 +4,7 @@ Redis (shared by every process) or in memory (one process)."""
 import logging
 from typing import TYPE_CHECKING, Final, override
 
+from bast.doors import ACTION_DOORS
 from bast.errors import ConfigurationError
 from bast.hooks import Hooks
 from bast.modules import Module
@@ -39,7 +40,7 @@ class RateLimitsModule(Module):
         from bast.config import load_rate_limits_config
         from bast.rate_limits.limiter import Limiter, rate_limit_middleware
         from bast.rate_limits.store import MemoryStore, Store
-        from bast.rate_limits.table import LimiterConfig, resolve_table, without_door, without_pages
+        from bast.rate_limits.table import LimiterConfig, resolve_table, unservable, without_door, without_pages
 
         settings = app.settings
         # As mail does: read `config/rate_limits.py` from the app's config package; features given in code
@@ -52,6 +53,14 @@ class RateLimitsModule(Module):
         # The page door's own actions (the cookie sign-in, with `views`) are limited like served ones.
         limited = (*app.specs, *app.page_specs)
         table = resolve_table(registry.values(), limited, default, overrides, where=where)
+        features = hooks.features
+        served = {door for door in ACTION_DOORS if door in app.doors}
+        served |= {door for feature, door in (("mcp", "tool"), ("realtime", "websocket"), ("views", "page")) if feature in features}
+        for name, doors in unservable(table, served, set(ACTION_DOORS) - app.doors):
+            raise ConfigurationError(
+                f"Rate limit on {name!r} counts only on doors {doors!r}, and this app serves none of them "
+                f"(doors={tuple(sorted(app.doors))!r}): add one of those doors, or change the limit's doors"
+            )
         if "views" in hooks.features and (open_to_pages := without_pages(table)):
             logger.warning(
                 "Rate limits with a `doors` list that leaves out \"page\" do not count these actions when a page runs "

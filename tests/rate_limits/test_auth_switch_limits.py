@@ -20,6 +20,7 @@ from bast.errors import ConfigurationError
 from bast.hooks import get_hooks
 from bast.rate_limits.table import BUILT_IN
 from bast.testing.database import create_tables, drop_tables, test_database_url
+from tests.views.support import BASE_URL, SECRET, sign_in
 
 OWN_AUTH = "tests.apps.own_auth"
 OWN_USERNAME = "tests.apps.own_auth_username"
@@ -179,3 +180,41 @@ def test_override_checked_against_the_served_login(
         _app(settings, tmp_path, [], auth_actions=None, config_package="rlcfg_gated_login")
     assert str(raised.value) == "rlcfg_gated_login/rate_limits.py: login has no input field named 'username'"
     del Login
+
+
+def _shared() -> dict[str, str]:
+    limiter = get_hooks().rate_limiter
+    assert limiter is not None
+    return dict(limiter._config.shared)  # pyright: ignore[reportPrivateUsage]
+
+
+def test_sign_in_counts_under_bast_login(settings: Settings, tmp_path: Path, fresh_process: None) -> None:
+    _app(settings, tmp_path, [], features=(*FEATURES, "views"), auth_actions=None)
+    assert _shared() == {"sign_in": "login"}
+
+
+def test_sign_in_counts_on_its_own_beside_the_apps_login(
+    settings: Settings, tmp_path: Path, fresh_process: None
+) -> None:
+    _app(settings, tmp_path, [OWN_AUTH], features=(*FEATURES, "views"))
+    assert _shared() == {}
+
+
+def test_sign_in_counts_on_its_own_without_any_login(settings: Settings, tmp_path: Path, fresh_process: None) -> None:
+    _app(settings, tmp_path, [], features=(*FEATURES, "views"), auth_actions=LOGIN_OFF)
+    assert _shared() == {}
+    assert _table()["sign_in"] == BUILT_IN["sign_in"]
+
+
+async def test_guesses_through_the_apps_login_leave_sign_in_alone(
+    settings: Settings, tmp_path: Path, fresh_process: None
+) -> None:
+    app = _app(settings.model_copy(update={"app_key": SECRET}), tmp_path, [OWN_AUTH], features=(*FEATURES, "views"))
+    async with _serving(app) as client:
+        codes = [(await client.post("/api/auth/login", json=WRONG)).status_code for _ in range(5)]
+        assert codes == [401] * 5
+        assert (await client.post("/api/auth/login", json=WRONG)).status_code == 429
+        transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 50000))
+        async with httpx.AsyncClient(transport=transport, base_url=BASE_URL) as browser:
+            signed_in = await sign_in(browser, EMAIL, PASSWORD)
+        assert signed_in.status_code == 303, signed_in.text

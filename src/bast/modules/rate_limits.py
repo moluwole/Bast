@@ -44,7 +44,14 @@ class RateLimitsModule(Module):
         from bast.rate_limits.limiter import Limiter, rate_limit_middleware
         from bast.rate_limits.store import MemoryStore, Store
         from bast.rate_limits.limits import Door
-        from bast.rate_limits.table import LimiterConfig, resolve_table, unservable, without_door, without_pages
+        from bast.rate_limits.table import (
+            LimiterConfig,
+            resolve_table,
+            shared_counters,
+            unservable,
+            without_door,
+            without_pages,
+        )
 
         settings = app.settings
         # As mail does: read `config/rate_limits.py` from the app's config package; features given in code
@@ -108,6 +115,7 @@ class RateLimitsModule(Module):
                 trusted=parse_trusted(settings.trusted_proxies),
                 fail=settings.rate_limit_fail,
                 digest_key=digest_key,
+                shared=shared_counters(limited),
             )
         )
         hooks.rate_limiter = limiter

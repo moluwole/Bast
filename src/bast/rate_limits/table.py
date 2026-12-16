@@ -5,7 +5,7 @@ startup, so a request costs a dict lookup, not a walk through overrides.
 """
 
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Final
 
 from pydantic import AliasChoices, BaseModel
@@ -44,8 +44,17 @@ BUILT_IN: Final[Mapping[str, tuple[RateLimit, ...]]] = {
 when the store is down an attacker must not get unlimited tries. Keyed by action name."""
 
 SHARED_COUNTERS: Final[Mapping[str, str]] = {"sign_in": "login"}
-"""Actions counted under another action's name: a guess through the sign-in form and one through the login API
-spend one budget (when their limits match, as the built-in ones do)."""
+"""Actions counted under another action's name, when that action is Bast's own and served (`shared_counters`): a
+guess through the sign-in form and one through Bast's login API spend one budget (when their limits match, as the
+built-in ones do)."""
+
+
+def shared_counters(served: Iterable[ActionSpec]) -> dict[str, str]:
+    """The `SHARED_COUNTERS` entries that hold for an app serving `served`: those whose other action is served and
+    is Bast's own. An app's own action that took the name counts on its own, and so does an action whose other one
+    is not served. Decided at start-up: the limiter reads the result (`LimiterConfig.shared`) with one dict lookup."""
+    bast_served = {spec.name for spec in served if is_bast_action(spec.action_cls)}
+    return {name: other for name, other in SHARED_COUNTERS.items() if other in bast_served}
 
 
 def resolve_table(
@@ -174,10 +183,12 @@ def _input_keys(model: type[BaseModel]) -> set[str]:
 @dataclass(frozen=True)
 class LimiterConfig:
     """What the limiter needs, resolved once at startup: the table, the store, the proxies whose
-    `X-Forwarded-For` is trusted, the app-wide outage behaviour, and the key that digests input values."""
+    `X-Forwarded-For` is trusted, the app-wide outage behaviour, the key that digests input values, and which
+    actions count under another's name (`shared_counters`)."""
 
     table: Mapping[str, tuple[RateLimit, ...]]
     store: Store
     trusted: tuple[Network, ...]
     fail: Fail
     digest_key: bytes | None
+    shared: Mapping[str, str] = field(default_factory=lambda: dict(SHARED_COUNTERS))

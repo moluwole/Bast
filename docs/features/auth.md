@@ -450,7 +450,8 @@ also gets the built-in limits of the name it took, unless it declares its own `r
 `config/rate_limits.py` has an entry for that name, so your `login` is not left unlimited by accident. If a
 built-in limit counts by an input your action does not take (Bast's `login` counts by `input:email`), start-up
 stops and says so: declare `rate_limits` on it, or set one for the name in `config/rate_limits.py`. The cookie
-sign-in of `views` shares counters with Bast's `login` only, never with yours.
+sign-in of `views` shares counters with Bast's `login` only, never with yours: beside your `login` it keeps Bast's
+built-in limits and counts them on its own.
 See [the built-in auth limits](rate-limiting.md#the-built-in-auth-limits).
 
 ### Your own credentials

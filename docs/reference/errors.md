@@ -201,8 +201,9 @@ A typo never reaches a client. "Declared" means declared by any `ErrorCodes` cla
 `str` nor `None`, and a `retry_after_seconds` that is not `None` or an `int` in range (`True` is refused),
 with a `ConfigurationError`. `user_errors` refuses anything in its iterable that is not a `Problem` the same
 way. `UserError` checks its code on every way Bast offers to build one: the constructor, `from_problem`,
-`user_errors`, `model_construct` and `model_copy`. Built by hand with an undeclared code, it fails Pydantic's
-validation; `model_construct` and `model_copy(update=...)`, which skip validation, refuse it with a
+`user_errors`, `model_construct`, `model_copy` and Pydantic's deprecated `copy`. Built by hand with an
+undeclared code, it fails Pydantic's validation; `model_construct`, `model_copy(update=...)` and
+`copy(update=...)`, which skip validation, refuse it with a
 `ConfigurationError`. Each is an app bug: the call fails as `internal_error` on every door, and the code is
 never shown.
 

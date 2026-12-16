@@ -22,7 +22,8 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   "SKU_TAKEN"`). A class body is checked at import: a lowercase name, a value that is not the name, an
   inherited code given another value, an annotation without a value and a public function are a
   `ConfigurationError`. A `Problem` with a code no class declares is a `ConfigurationError`, and a `UserError`
-  with one is refused however it is built (`model_construct` and `model_copy` included), so a typo is
+  with one is refused by every builder Bast offers (the constructor, `from_problem`, `user_errors`,
+  `model_construct`, `model_copy` and `copy`), so a typo is
   `internal_error` and never sent. GraphQL has `UserError { code: String! field: String message: String!
   retryAfterSeconds: Int }`; REST, MCP and the WebSocket send the same four fields, snake_case. The action
   succeeds, its transaction commits and it is audited as succeeded. These codes are never renamed by

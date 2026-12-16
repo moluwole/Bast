@@ -43,7 +43,7 @@ from bast.actions import ActionSpec, runs_with
 from bast._context import NOTHING, Actor, Context, Via, open_context, owned_by_job
 from bast.errors import BastError, ConfigurationError, FollowUp, InvalidInput, NotFound, PolicyDenied
 from bast.events import dispatch
-from bast.serialization import declared_check
+from bast.serialization import CHECKING_RENDERERS, declared_check
 from bast.hooks import AuditRecord, OrganizationNotFound, get_hooks
 from bast.uploads.resolve import audit_forms, resolve_uploads, stored_audit_forms
 from bast.uploads.upload import JOB_CONTEXT
@@ -203,7 +203,8 @@ async def run_action(
                     # A typed result must match its declared type, on every door: refused here, before the
                     # commit, so a mismatch rolls back and is audited "failed". A declared-type renderer
                     # checks as it renders; for any other door (GraphQL, code) the check runs on its own.
-                    check = declared_check(spec, render)
+                    # (A renderer that checks as it renders needs no other check: decided here, one call fewer.)
+                    check = None if isinstance(render, CHECKING_RENDERERS) else declared_check(spec, render)
                     if render is not None or check is not None:
                         if ctx.has_session:
                             # What the commit would write is written now, under the same checks, so

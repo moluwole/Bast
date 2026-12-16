@@ -76,7 +76,7 @@ it in the form: a SKU already taken, a password too short, a file too large.
     it decided to return the problem is kept, and the events it emitted are delivered. Check first and
     return the problem before you write. If a write must not be kept, raise instead.
 
-### Your codes: a subclass of `bast.ErrorCodes`
+### Declare your codes: a subclass of `bast.ErrorCodes`
 
 `bast.ErrorCodes` holds Bast's shared codes. Subclass it to add your own. The subclass has every shared
 code and its own:

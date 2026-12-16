@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from typing import Annotated, Any, NotRequired, TypedDict
 
 import pytest
-from pydantic import BaseModel, Field, RootModel, TypeAdapter, ValidationError
+from pydantic import BaseModel, Field, RootModel, SecretStr, TypeAdapter, ValidationError
 
 import bast
 from bast import Action, Context
@@ -279,3 +279,165 @@ def test_is_object_output(store: Any) -> None:
     assert not is_object_output(int)
     assert not is_object_output(dict)
     assert not is_object_output(list[Plain])
+
+
+def test_is_object_output_is_false_for_a_page(store: Any) -> None:
+    from bast.models.query import Page
+
+    assert not is_object_output(Page)
+
+
+def test_contains_object_output(store: Any) -> None:
+    from bast.models.query import Page
+    from bast.output_types import contains_object_output
+
+    class Plain(BaseModel):
+        x: int
+
+    @dataclass
+    class Data:
+        x: int
+
+    class Keys(TypedDict):
+        x: NotRequired[int]
+
+    assert contains_object_output(Plain)
+    assert contains_object_output(Plain | None)
+    assert contains_object_output(list[Data])
+    assert contains_object_output(dict[str, tuple[Annotated[Keys, "meta"], ...]])
+    for untyped in (None, int, str, Any, dict[str, Any], list[int], store, store | None, Page[store], Page, Wrapped()):
+        assert not contains_object_output(untyped), untyped
+
+
+def Wrapped() -> Any:  # a RootModel is not an object output: it dumps as its root
+    class Root(RootModel[list[int]]):
+        pass
+
+    return Root
+
+
+# --- REST renders the declared shape ---------------------------------------------------------------
+
+
+def test_renderer_for_untyped_is_dumps(store: Any) -> None:
+    from bast.models.query import Page
+    from bast.serialization import JsonRenderer, renderer_for
+
+    for untyped in (None, int, Any, dict[str, Any], list[str], store, store | None, Page[store]):
+        assert renderer_for(untyped) is dumps, untyped
+
+    class Payload(BaseModel):
+        warehouse: store | None  # pyright: ignore[reportInvalidTypeForm]
+
+    renderer = renderer_for(Payload | None)
+    assert isinstance(renderer, JsonRenderer)
+    assert renderer(None) == b"null"
+    body = renderer(Payload(warehouse=a_record(store)))
+    assert b"secret_code" not in body and b'"North"' in body
+
+
+def test_typeddict_and_plain_dict_holding_a_record_dump_without_the_hidden_field(store: Any) -> None:
+    class Payload(TypedDict):
+        warehouse: store  # pyright: ignore[reportInvalidTypeForm]
+
+    record = a_record(store)
+    value: Any = {"warehouse": record}
+    for dumped in (to_jsonable(value), to_python(value)):
+        assert "secret_code" not in dumped["warehouse"] and dumped["warehouse"]["name"] == "North"
+    assert b"secret_code" not in dumps(value)
+    assert b"secret_code" not in TypeAdapter(Payload).dump_json(value)
+
+
+async def test_rest_body_is_the_declared_shape(store: Any, tmp_path: Any) -> None:
+    import httpx
+
+    import os
+    import sys
+
+    from bast.database import engine as bast_db
+    from tests.test_rest import APP_MODULE, SECRET
+
+    class Payload(TypedDict):
+        warehouse: store | None  # pyright: ignore[reportInvalidTypeForm]
+        note: NotRequired[str]
+
+    class ShowWarehouse(Action):  # pyright: ignore[reportUnusedClass]
+        """Show a warehouse."""
+
+        policy = "public"
+
+        async def handle(self, ctx: Context) -> Payload:
+            value: Any = {"warehouse": a_record(store), "extra": "never sent"}
+            return value
+
+    sys.modules.pop(APP_MODULE, None)  # the test app imports again, inside this test's registry snapshot
+    url = os.environ.get("TEST_DATABASE_URL") or f"sqlite+aiosqlite:///{tmp_path}/typed.db"
+    app = bast.Bast(modules=[APP_MODULE], features=ALL_FEATURES, settings=bast.Settings(database_url=url, app_key=SECRET))
+    engine = app.database.engine
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(registry.metadata.create_all)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            response = await client.post("/api/show-warehouse", json={})
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert set(body) == {"warehouse"}  # the undeclared key and the missing NotRequired key are both absent
+        assert body["warehouse"]["name"] == "North"
+        assert "secret_code" not in body["warehouse"]
+    finally:
+        async with engine.begin() as conn:
+            await conn.run_sync(registry.metadata.drop_all)
+        await engine.dispose()
+        bast_db.reset()
+
+
+def test_cache_does_not_value_cache_payload_with_record(store: Any) -> None:
+    from bast.actions import spec_for
+    from bast.cache.actions import FORM_JSON, form_for, holds_records, holds_secrets
+    from bast.serialization import JsonRenderer, renderer_for
+
+    class Payload(BaseModel):
+        warehouse: store | None  # pyright: ignore[reportInvalidTypeForm]
+        again: "Payload | None" = None
+
+    class Plain(BaseModel):
+        x: int
+
+    @dataclass
+    class Held:
+        warehouse: store  # pyright: ignore[reportInvalidTypeForm]
+
+    class Keys(TypedDict):
+        held: NotRequired[list[Held]]
+
+    class Hush(TypedDict):
+        token: SecretStr
+
+    @dataclass
+    class Hidden:
+        inner: Hush
+
+    class Returns(Action):
+        """Return something."""
+
+        policy = "public"
+
+        async def handle(self, ctx: Context) -> int:
+            return 1
+
+    def spec_returning(output: Any) -> Any:
+        import dataclasses
+
+        return dataclasses.replace(spec_for(Returns), output_type=output)
+
+    with_record = spec_returning(Payload)
+    assert holds_records(with_record)
+    assert holds_records(spec_returning(Keys | None))
+    assert not holds_records(spec_returning(Plain))
+    assert form_for(with_record, None) is None  # never the value form
+    renderer = renderer_for(Payload)
+    assert isinstance(renderer, JsonRenderer)
+    assert form_for(with_record, renderer) == FORM_JSON
+    assert holds_secrets(spec_returning(Hidden))
+    assert form_for(spec_returning(Hidden), None) is None
+    assert not holds_secrets(spec_returning(Plain))

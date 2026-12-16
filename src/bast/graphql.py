@@ -172,6 +172,7 @@ from bast.doors import (
 from bast.errors import BastError, Busy, ConfigurationError, InvalidInput, TooLarge
 from bast.hooks import Caller, get_hooks
 from bast.json_depth import too_deep, too_deep_message
+from bast.output_types import is_typeddict as _is_typeddict
 from bast.serialization import to_jsonable
 from bast.settings import Settings
 from bast.subscriptions import subscription
@@ -351,12 +352,6 @@ class _InputField:
     annotation: Any
     optional: bool
     description: str | None
-
-
-def _is_typeddict(tp: Any) -> bool:
-    """`typing.is_typeddict`, also for `typing_extensions.TypedDict` classes (a different class on
-    some Pythons): both are `dict` subclasses that know their required keys."""
-    return isinstance(tp, type) and issubclass(tp, dict) and hasattr(cast(object, tp), "__required_keys__")
 
 
 def _is_object_input(tp: Any) -> bool:

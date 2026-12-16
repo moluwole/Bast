@@ -574,8 +574,10 @@ def _referenced_names(text: str) -> set[str]:
 
 
 def _is_typeddict(cls: type) -> bool:
-    """`typing.is_typeddict`, also for `typing_extensions.TypedDict` classes (as the GraphQL door tells them)."""
-    return issubclass(cls, dict) and hasattr(cast(object, cls), "__required_keys__")
+    """`bast.output_types.is_typeddict`, imported on use: the kernel takes no feature module at import."""
+    from bast.output_types import is_typeddict
+
+    return is_typeddict(cls)
 
 
 def _model_fails_like(model: type[BaseModel], error: Exception) -> bool:

@@ -9,12 +9,14 @@ validated input, the organization and the caller (actor type, id and roles):
 
 What is cached is what the door gets, so a hit and a miss answer alike:
 
-- `json`, for a door that renders with `bast.serialization.dumps` (REST, MCP): the rendered bytes;
+- `json`, for a door that renders with `bast.serialization.dumps` or a `JsonRenderer` (REST, MCP): the rendered
+  bytes;
 - `value`, for a door that renders nothing (GraphQL, `run_action` from code) when the result holds no
   records: its JSON form (`to_jsonable`), validated back into the action's declared return type on a hit, so
   the caller gets the same type cached or not (a `Decimal` stays a `Decimal`, a model stays that model; a
   result typed `Any` or `dict` comes back as its JSON). GraphQL builds a record's relation fields from the
-  live record, so a result typed with a Model or Page is not cached there: the action simply runs.
+  live record, so a result typed with a Model or Page is not cached there, nor one whose object classes
+  (Pydantic models, dataclasses, TypedDicts) hold one anywhere in their fields: the action simply runs.
 
 The input digest covers every input field as it was given, a secret's clear value and a field excluded from
 dumps included (only its keyed digest reaches the store), so two calls share an entry only when their input
@@ -43,7 +45,8 @@ from bast._lazy import is_model_class
 from bast.actions import ActionSpec
 from bast.cache.api import encode_value
 from bast.cache.runtime import CacheRuntime, Where
-from bast.serialization import dumps, to_jsonable
+from bast.output_types import is_object_output, object_field_types
+from bast.serialization import JsonRenderer, dumps, to_jsonable
 
 type Produce = Callable[[], Awaitable[Any]]
 
@@ -134,8 +137,8 @@ def _mentions_secrets(tp: Any, seen: set[int]) -> bool:
     seen.add(id(tp))
     if isinstance(tp, type) and issubclass(tp, SecretStr | SecretBytes):
         return True
-    if isinstance(tp, type) and issubclass(tp, BaseModel):
-        return any(_mentions_secrets(info.annotation, seen) for info in tp.model_fields.values())
+    if isinstance(tp, type) and (issubclass(tp, BaseModel) or is_object_output(tp)):
+        return any(_mentions_secrets(field, seen) for field in object_field_types(tp))
     return any(_mentions_secrets(arg, seen) for arg in typing.get_args(tp))
 
 
@@ -150,6 +153,8 @@ def _mentions_records(tp: Any, seen: set[int]) -> bool:
         return True
     if isinstance(tp, type) and tp.__name__ == "Page" and tp.__module__ == "bast.models.query":
         return True
+    if is_object_output(tp):
+        return any(_mentions_records(field, seen) for field in object_field_types(tp))
     return any(_mentions_records(arg, seen) for arg in typing.get_args(tp))
 
 
@@ -171,7 +176,7 @@ def form_for(spec: ActionSpec, render: Callable[[Any], Any] | None) -> str | Non
     """Which form of the result to cache for this call, or None to run it uncached."""
     if spec.audit_reads and not spec.record_params and _returns_a_record(spec):
         return None  # the audit entry's record id comes from the result, which a hit does not have
-    if render is dumps:
+    if render is dumps or isinstance(render, JsonRenderer):
         return FORM_JSON
     if render is None and not holds_records(spec) and not holds_secrets(spec):
         return FORM_VALUE

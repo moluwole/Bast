@@ -18,11 +18,11 @@ model, so never a hidden field, also for a record held in a `BaseModel` or a dat
 `datetime` and `date` stay as they are, for a template to format.
 """
 
+from collections.abc import Callable
 from dataclasses import is_dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any, cast
-from weakref import WeakKeyDictionary
+from typing import TYPE_CHECKING, Any, Final, cast
 
 import orjson
 from pydantic import BaseModel, TypeAdapter
@@ -102,8 +102,9 @@ def to_python(value: object) -> Any:
     raise TypeError(f"Cannot serialize a value of type {type(value).__name__}")
 
 
-# One adapter per dataclass, built on first use; a class that goes away takes its adapter with it.
-_DATACLASS_ADAPTERS: "WeakKeyDictionary[type, TypeAdapter[Any]]" = WeakKeyDictionary()
+# Each dataclass keeps its adapter in its own `__dict__`, built on first use: the class and its adapter
+# go away together (a cache keyed by the class would keep the class alive through the adapter).
+_ADAPTER_ATTR: Final = "__bast_type_adapter__"
 
 
 def _is_dataclass_instance(value: object) -> bool:
@@ -111,10 +112,11 @@ def _is_dataclass_instance(value: object) -> bool:
 
 
 def _dataclass_adapter(cls: type) -> "TypeAdapter[Any]":
-    adapter = _DATACLASS_ADAPTERS.get(cls)
+    adapter = cls.__dict__.get(_ADAPTER_ATTR)  # this class's own, never a base dataclass's
     if adapter is None:
-        adapter = _DATACLASS_ADAPTERS[cls] = TypeAdapter(cls)
-    return adapter
+        adapter = TypeAdapter(cls)
+        setattr(cls, _ADAPTER_ATTR, adapter)
+    return cast("TypeAdapter[Any]", adapter)
 
 
 def _held_records(value: Any) -> Any:
@@ -168,6 +170,36 @@ def dumps(value: object) -> bytes:
     if isinstance(value, BaseModel):  # what `to_jsonable` gives one (a record and a page are not BaseModels)
         return orjson.dumps(value.model_dump(mode="json"))
     return orjson.dumps(to_jsonable(value))
+
+
+class JsonRenderer:
+    """An action result as the JSON of its declared return type: `TypeAdapter(output_type).dump_json`.
+
+    Only the declared fields leave (a TypedDict key the class does not declare is dropped, a missing
+    `NotRequired` key stays missing), and a record held anywhere in it dumps through its output model.
+    Build one per action (see `renderer_for`), not per call."""
+
+    __slots__ = ("adapter", "output_type")
+
+    def __init__(self, output_type: Any) -> None:
+        self.output_type: Any = output_type
+        self.adapter: TypeAdapter[Any] = TypeAdapter(output_type)
+
+    def __call__(self, value: object) -> bytes:
+        return self.adapter.dump_json(value)
+
+    def __repr__(self) -> str:
+        return f"JsonRenderer({self.output_type!r})"
+
+
+def renderer_for(output_type: Any) -> Callable[[object], bytes]:
+    """How a door that sends JSON renders an action declared to return `output_type`: a `JsonRenderer` when
+    the annotation mentions an object output class (a Pydantic model, a dataclass or a TypedDict; see
+    `bast.output_types`), else `dumps` itself, so every other result is sent as it always was. A new
+    `JsonRenderer` is built on each call: call it once per action."""
+    from bast.output_types import contains_object_output  # on use: the kernel takes no feature module at import
+
+    return JsonRenderer(output_type) if contains_object_output(output_type) else dumps
 
 
 def _page_json(value: object) -> bytes | None:

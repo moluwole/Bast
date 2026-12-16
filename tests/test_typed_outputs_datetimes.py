@@ -345,7 +345,7 @@ def test_datetimes_in_containers_are_written_by_the_same_rules() -> None:
 # --- integers beyond 64 bits (Cody L1, round 3) -------------------------------------------------------------
 
 
-@pytest.mark.parametrize("via", ("rest", "tool", "websocket", "internal"))
+@pytest.mark.parametrize("via", ("rest", "tool", "internal"))
 async def test_an_int_beyond_64_bits_is_sent_on_every_door(client: TestClient, via: Any) -> None:
     from tests.apps.typed_datetimes import BIG
 
@@ -354,14 +354,42 @@ async def test_an_int_beyond_64_bits_is_sent_on_every_door(client: TestClient, v
     assert result.data == {"big": BIG, "negative": -BIG, "many": [1, BIG], "anything": {"n": BIG}}, via
 
 
+async def test_an_int_beyond_64_bits_is_exact_on_the_websocket_wire(client: TestClient) -> None:
+    """The bytes the WebSocket sends (the test socket's `receive_json` decodes through a float beyond 64 bits)."""
+    from tests.apps.typed_datetimes import BIG
+
+    async with client.websocket() as socket:
+        await socket.send_json({"type": "call", "id": "big", "action": "big_numbers_result", "input": {}})
+        raw = await socket.receive()
+        while '"id":"big"' not in str(raw):
+            raw = await socket.receive()
+    text = raw.decode() if isinstance(raw, bytes) else raw
+    assert '"type":"result"' in text
+    assert f'"big":{BIG},"negative":-{BIG},"many":[1,{BIG}],"anything":{{"n":{BIG}}}' in text
+
+
+async def test_an_int_beyond_64_bits_is_exact_in_mcp_structured_content(client: TestClient) -> None:
+    """`structuredContent` is the same JSON as the text item, an int beyond 64 bits exact (Quinn L1, round 4)."""
+    from bast.mcp import PATH
+    from bast.testing.doors import MCP_HEADERS
+    from tests.apps.typed_datetimes import BIG
+
+    payload: dict[str, Any] = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "big_numbers_result", "arguments": {}}}
+    response = await client.rest.post(PATH, json=payload, headers=MCP_HEADERS)
+    assert response.status_code == 200, response.text
+    result = json.loads(response.text)["result"]
+    assert result["structuredContent"] == {"big": BIG, "negative": -BIG, "many": [1, BIG], "anything": {"n": BIG}}
+    assert result["structuredContent"] == json.loads(result["content"][0]["text"])
+
+
 def test_an_int_beyond_64_bits_is_written_as_json_mode_writes_it() -> None:
     from tests.apps.typed_datetimes import BIG, BigNumbers
 
     value: BigNumbers = {"big": BIG, "negative": -BIG, "many": [1, BIG], "anything": {"n": BIG, "at": datetime(2026, 1, 2)}}
     assert JsonRenderer(BigNumbers)(value) == (
-        b'{"big":1180591620717411303424,"negative":-1180591620717411303424,"many":[1,1180591620717411303424],'
-        b'"anything":{"n":1180591620717411303424,"at":"2026-01-02T00:00:00Z"}}'
+        b'{"big":1180591620717411303425,"negative":-1180591620717411303425,"many":[1,1180591620717411303425],'
+        b'"anything":{"n":1180591620717411303425,"at":"2026-01-02T00:00:00Z"}}'
     )
-    assert encode({"n": [BIG, 2**64 - 1, -(2**63)]}) == b'{"n":[1180591620717411303424,18446744073709551615,-9223372036854775808]}'
+    assert encode({"n": [BIG, 2**64 - 1, -(2**63)]}) == b'{"n":[1180591620717411303425,18446744073709551615,-9223372036854775808]}'
     with pytest.raises(TypeError):
         encode({"n": object()})  # anything else JSON cannot hold is still refused

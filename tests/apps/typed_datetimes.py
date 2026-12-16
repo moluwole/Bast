@@ -102,7 +102,7 @@ class BigNumbers(TypedDict):
     anything: dict[str, Any]
 
 
-BIG = 2**70
+BIG = 2**70 + 1  # (not a power of two: a float cannot hold it exactly, so a float on the way shows)
 
 
 class BigNumbersResult(Action):

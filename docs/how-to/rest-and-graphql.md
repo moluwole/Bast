@@ -359,7 +359,8 @@ The annotation is the contract, and every door holds the action to it:
   a subclass is fine, and only the declared fields leave.
 - Where a `TypedDict` is declared, the action returns a `dict`. Only the declared keys leave: an undeclared
   key is dropped.
-- A leaf must match its annotation: a `str` for `str`, an `int` for `int`, a `list` for `list[...]`.
+- A leaf must match its annotation: a `str` for `str`, an `int` for `int`, a `list` for `list[...]`, and one
+  of the values for a `Literal` (`"open"` for `Literal["open", "shut"]`, never `"ajar"`).
 - `None` only where the type is optional, and every required key of a `TypedDict`.
 
 Anything else, such as a plain `dict` returned for a model, is refused on every door as `internal_error`: a

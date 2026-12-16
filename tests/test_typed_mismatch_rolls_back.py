@@ -17,7 +17,10 @@ from bast.testing import TestClient, assert_audited, assert_not_audited
 from bast.testing.database import create_tables, drop_tables, test_database_url
 
 MODULE = "tests.apps.typed_rollback"
-ACTIONS = ("pack_dict_for_model", "pack_none_for_list", "pack_missing_key", "pack_none_in_alias")
+ACTIONS = (
+    "pack_dict_for_model", "pack_none_for_list", "pack_missing_key", "pack_none_in_alias", "pack_object_at_literal",
+    "pack_wrong_literal",
+)
 
 
 @pytest.fixture

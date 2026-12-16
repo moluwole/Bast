@@ -267,6 +267,15 @@ class _Stamp:
 
 
 @dataclass(frozen=True, slots=True)
+class _OneOf:
+    """One of a `Literal`'s values (Pydantic's Python-mode dump lets any value through there): equal to one, and
+    of its type (`True` is not `1`)."""
+
+    values: tuple[Any, ...]
+    label: str
+
+
+@dataclass(frozen=True, slots=True)
 class _OrNone:
     """`None`, or a value `inner` accepts."""
 
@@ -306,7 +315,7 @@ class _Object:
     cls: type
 
 
-type _Node = _NotNone | _Stamp | _OrNone | _IsInstance | _Each | _Values | _Object
+type _Node = _NotNone | _Stamp | _OneOf | _OrNone | _IsInstance | _Each | _Values | _Object
 
 
 @dataclass(frozen=True, slots=True)
@@ -431,7 +440,9 @@ class _Compiler:
 
             return None if nullable or Any in rest else _NotNone(type_label(tp))
         if origin is Literal:
-            return None if None in args else _NotNone(type_label(tp))
+            values = tuple(arg for arg in args if arg is not None)
+            check = _OneOf(values, type_label(tp))
+            return _OrNone(check) if None in args else check
         if tp is datetime or tp is date:
             return _Stamp(type_label(tp), tp is date)
         if isinstance(tp, type) and is_object_output(tp):
@@ -491,7 +502,7 @@ def _generate(root: _Node, plans: dict[type, _Plan], scan: bool) -> Callable[[An
     `datetime` (any `datetime` at a `date`). Returns the root's function itself (the root class's, when the
     root is one), so a call is one call."""
     names: dict[type, str] = {cls: f"_o{index}" for index, cls in enumerate(plans)}
-    constants: dict[str, Any] = {"_Failed": _Failed, "_DATETIME": datetime}
+    constants: dict[str, Any] = {"_Failed": _Failed, "_DATETIME": datetime, "_one_of": _one_of}
     lines: list[str] = []
 
     def constant(value: Any) -> str:
@@ -531,6 +542,8 @@ def _generate(root: _Node, plans: dict[type, _Plan], scan: bool) -> Callable[[An
                 emit(inner, var, indent + 1, depth)
             case _IsInstance(cls):
                 lines.append(f"{pad}if not isinstance({var}, {constant(cls)}): raise _Failed")
+            case _OneOf(values):
+                lines.append(f"{pad}if not _one_of({var}, {constant(values)}): raise _Failed")
             case _Each(kind, _, item):
                 lines.append(f"{pad}if not isinstance({var}, {constant(kind)}): raise _Failed")
                 item = item_check(item)
@@ -621,6 +634,8 @@ class _Interpreter:
                 return _or_none(self.check(inner))
             case _IsInstance(cls, label):
                 return _instance(cls, label)
+            case _OneOf(values, label):
+                return _literal(values, label)
             case _Each(kind, label, item):
                 return _collection(label, kind, None if item is None else self.check(item))
             case _Values(label, item):
@@ -687,6 +702,20 @@ def _not_none(label: str) -> Check:
     def check(value: Any) -> None:
         if value is None:
             raise _Refused(label, "NoneType")
+
+    return check
+
+
+def _one_of(value: Any, values: tuple[Any, ...]) -> bool:
+    """Whether `value` is one of a `Literal`'s `values`: equal to one of them and of its type."""
+    kind = type(value)  # pyright: ignore[reportUnknownVariableType]
+    return any(kind is type(item) and value == item for item in values)
+
+
+def _literal(values: tuple[Any, ...], label: str) -> Check:
+    def check(value: Any) -> None:
+        if value is None or not _one_of(value, values):
+            raise _Refused(label, type(value).__qualname__)
 
     return check
 

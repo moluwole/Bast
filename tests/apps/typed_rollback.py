@@ -2,7 +2,7 @@
 that does not match the declared return type: on every door the action fails before its commit, so no row is
 left behind and the audit entry says "failed" (tests/test_typed_mismatch_rolls_back.py)."""
 
-from typing import Any, TypedDict
+from typing import Any, Literal, TypedDict
 
 from pydantic import BaseModel
 
@@ -40,6 +40,13 @@ class PackAliased(TypedDict):
 
     label: str
     errors: CrateErrors
+
+
+class PackStatus(BaseModel):
+    """A field typed with a `Literal`: its value must be one of the literal's."""
+
+    label: str
+    status: Literal["open", "shut"]
 
 
 async def _save(label: str) -> None:
@@ -91,3 +98,25 @@ class PackNoneInAlias(Action):
         await _save("none-in-alias")
         value: Any = {"label": "x", "errors": None}
         return value
+
+
+class PackObjectAtLiteral(Action):
+    """Saves a crate, then answers an object (not one of the literal's values) at a `Literal` field."""
+
+    policy = "public"
+    tool = True
+
+    async def handle(self, ctx: Context) -> PackStatus:
+        await _save("object-at-literal")
+        return PackStatus.model_construct(label="x", status=object())
+
+
+class PackWrongLiteral(Action):
+    """Saves a crate, then answers a string that is not one of the literal's values."""
+
+    policy = "public"
+    tool = True
+
+    async def handle(self, ctx: Context) -> PackStatus:
+        await _save("wrong-literal")
+        return PackStatus.model_construct(label="x", status="ajar")

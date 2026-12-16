@@ -3,7 +3,7 @@ per class (`ShapeCheck.fast`, the predicate every result goes through) and, only
 interpreted walk that says where (`ShapeCheck.slow`). Both run the one plan, so they always agree (Vera L4)."""
 
 from dataclasses import dataclass, field
-from typing import Annotated, Any, NotRequired, TypedDict
+from typing import Annotated, Any, Literal, NotRequired, TypedDict
 
 import pytest
 from pydantic import BaseModel, Field
@@ -62,6 +62,21 @@ def branch(**changes: Any) -> Branch:
     return Branch.model_construct(**(values | changes))
 
 
+@dataclass
+class Statuses:
+    """`Literal` positions: one of the literal's values, of its type (Shadow LOW-1, round 3)."""
+
+    status: Literal["open", "shut"]
+    level: Literal[1, 2]
+    maybe: Literal["x"] | None = None
+    many: list[Literal["open", "shut"]] = field(default_factory=list[Literal["open", "shut"]])
+
+
+def statuses(**changes: Any) -> Statuses:
+    values: dict[str, Any] = {"status": "open", "level": 1, "maybe": None, "many": ["shut"]} | changes
+    return Statuses(**values)
+
+
 CASES: list[tuple[Any, list[Any]]] = [
     (Branch, [
         branch(), branch(title=None), branch(leaves=None), branch(leaves=(leaf(),)), branch(leaves=[None]),
@@ -83,6 +98,10 @@ CASES: list[tuple[Any, list[Any]]] = [
         Plain("t", keys=[{"leaf": leaf()}]), Plain("t", odd={"class": 1, "a-b": []}),  # pyright: ignore[reportArgumentType]
         Plain("t", odd={"class": None, "a-b": []}), Plain("t", odd={"class": 1, "a-b": [leaf(sku=None)]}),  # pyright: ignore[reportArgumentType]
         Plain("t", odd={"class": 1}),  # pyright: ignore[reportArgumentType]
+    ]),
+    (Statuses, [
+        statuses(), statuses(status="ajar"), statuses(status=None), statuses(status=object()), statuses(level=True),
+        statuses(level=None), statuses(maybe=None), statuses(maybe="x"), statuses(maybe="y"), statuses(many=["open", "ajar"]),
     ]),
 ]
 

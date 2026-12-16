@@ -29,9 +29,9 @@ optional or the key `NotRequired` (or `total=False`): `errors: list[UserError]` 
 A nested Bast model is its usual object type (its public `ID`, its relations loaded with the
 caller's policies, as at the top level); a nested object class its type; recursive classes are
 fine. The value is presented from the declared type (`_Builder.output_type`): each object as a
-plain namespace (a `Mapping` read with `.get`, a missing key null; anything else with `getattr`),
+plain namespace (a TypedDict's `dict` read with `.get`, a missing key null; anything else with `getattr`),
 each record as it is at the top level, leaves in REST's JSON spelling. A value that does not match
-its declared type (a dict where a Pydantic model or dataclass is declared, anything but a `Mapping`
+its declared type (a dict where a Pydantic model or dataclass is declared, anything but a `dict`
 for a TypedDict, a leaf of the wrong type) fails its root field as an internal error, logged with
 type names only, as REST refuses it (`serialization.JsonRenderer`). A class GraphQL cannot
 follow stays `JSON` whole, dumped as REST dumps it: a custom serializer, a name that is not a
@@ -881,7 +881,7 @@ _PRESENTING: Final[ContextVar[set[int] | None]] = ContextVar("bast_graphql_prese
 def _object_presenter(cls: type, fields: list[tuple[str, _Present]]) -> _Present:
     """The presenter of the object output class `cls`, whose fields (Python name, presenter) are
     `fields` (filled after it is made, so recursive classes can use it): a `SimpleNamespace` by Python
-    name, which Strawberry reads with `getattr`. A TypedDict's value must be a `Mapping`, read with
+    name, which Strawberry reads with `getattr`. A TypedDict's value must be a `dict`, read with
     `.get` (a missing key is null, an undeclared one never read); a Pydantic model's or dataclass's an
     instance of `cls` (a subclass shows the declared fields only), read with `getattr`. Anything else
     is refused (`ResultMismatch`), as REST refuses it, and so is a value holding itself (a cycle, which
@@ -889,7 +889,7 @@ def _object_presenter(cls: type, fields: list[tuple[str, _Present]]) -> _Present
     mapping_class = _is_typeddict(cls)
 
     def present(value: Any, caller: _Caller) -> Any:
-        if not (isinstance(value, Mapping) if mapping_class else isinstance(value, cls)):
+        if not (isinstance(value, dict) if mapping_class else isinstance(value, cls)):
             raise _mismatch(cls, value)
         path = _PRESENTING.get()
         token = None
@@ -901,7 +901,7 @@ def _object_presenter(cls: type, fields: list[tuple[str, _Present]]) -> _Present
         path.add(id(value))
         try:
             if mapping_class:
-                mapping = cast(Mapping[str, Any], value)
+                mapping = cast(dict[str, Any], value)
                 items = ((name, show, mapping.get(name)) for name, show in fields)
             else:
                 items = ((name, show, getattr(value, name)) for name, show in fields)

@@ -357,7 +357,7 @@ The annotation is the contract, and every door holds the action to it:
 
 - Where a Pydantic model or a dataclass is declared, the action must return an instance of it. An instance of
   a subclass is fine, and only the declared fields leave.
-- Where a `TypedDict` is declared, the action returns a mapping. Only the declared keys leave: an undeclared
+- Where a `TypedDict` is declared, the action returns a `dict`. Only the declared keys leave: an undeclared
   key is dropped.
 - A leaf must match its annotation: a `str` for `str`, an `int` for `int`, a `list` for `list[...]`.
 - `None` only where the type is optional, and every required key of a `TypedDict`.

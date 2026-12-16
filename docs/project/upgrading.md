@@ -58,6 +58,20 @@ the app at start-up. Also new: a policy refuses with its own code by raising a s
 it is on every door. See [Errors](../reference/errors.md#renaming-basts-codes-error_codes) and
 [Refusing with your own code](../policies.md#refusing-with-your-own-code).
 
+### Logged tracebacks leave out exception messages (`LOG_EXCEPTION_MESSAGES`)
+
+**Likelihood of impact: low.** It changes what a log line says, not what the app does. With
+`bast.logging.JsonFormatter`, a `traceback` now has each exception's class and frames (file, line, function)
+but no message and no source lines. A log query or alert that matched an exception's message no longer
+matches: match `exc_type` or the class in the traceback instead.
+
+- To keep messages (in local development, say), set `LOG_EXCEPTION_MESSAGES=true`, or give one formatter
+  `exception_messages=True` in your `dictConfig`.
+- For plain-text logs, put `bast.logging.TextFormatter` on your handlers (`"()": "bast.logging.TextFormatter"`
+  with the same `format`): Python's own formatter still writes messages.
+
+See [Exception messages](../deployment/observability.md#exception-messages).
+
 ### Memberships have a status: run a migration
 
 **Likelihood of impact: high** for an app with the `organizations` feature. The `memberships` table has a new

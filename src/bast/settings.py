@@ -123,6 +123,10 @@ class Settings(BaseSettings):
     app_key_previous: SecretStr | None = None
     """Retired keys (`APP_KEY_PREVIOUS`, comma-separated) that still verify and decrypt; `bast.keys` parses them."""
     debug: bool = False
+    log_exception_messages: bool = False
+    """Whether a log line Bast's formatters write for an exception holds the exception's message
+    (`LOG_EXCEPTION_MESSAGES`): off by default, a traceback has each exception's class and frames but never its
+    text, which can quote a row, an address or a token. `bast.logging.JsonFormatter` and `TextFormatter` read it."""
     database_url: str | None = None
     database_pool_size: int = Field(default=5, ge=1)
     """Connections each server database's pool keeps open (SQLite keeps its own pool)."""

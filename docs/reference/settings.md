@@ -243,6 +243,7 @@ Keys for providers are not settings: read them in `config/ai.py` with `bast.sett
 
 | Variable | Type | Default | Used by | Description |
 |---|---|---|---|---|
+| `LOG_EXCEPTION_MESSAGES` | true or false | `false` | `bast.logging` (no feature) | Whether `JsonFormatter` and `TextFormatter` write an exception's message. Off, a logged traceback has each exception's class and frames (file, line, function) and never its message, notes or source lines. A formatter's own `exception_messages=` wins. See [Exception messages](../deployment/observability.md#exception-messages) |
 | `READY_TIMEOUT` | number above 0 | `2` | `observability` | Seconds `GET /ready` waits for each dependency check (database, Redis) before it answers `503`. `0`, a negative number, `nan` and `inf` are refused at start-up, for every app, with or without the feature |
 
 ## Which settings each feature needs

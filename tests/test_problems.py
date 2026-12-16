@@ -167,6 +167,72 @@ def test_a_method_in_the_body_is_refused() -> None:
         _define({"helper": helper})
 
 
+class _Descriptor:
+    def __get__(self, instance: object, owner: type | None = None) -> str:
+        return "x"
+
+
+def _function() -> None: ...
+
+
+@pytest.mark.parametrize(
+    "value",
+    [_function, classmethod(_function), staticmethod(_function), property(_function), _Descriptor()],
+    ids=["function", "classmethod", "staticmethod", "property", "descriptor"],
+)
+@pytest.mark.parametrize("name", ["helper", "HELPER"])
+def test_a_helper_in_the_body_is_refused_as_not_a_code(name: str, value: Any) -> None:
+    with pytest.raises(ConfigurationError, match=rf"{name}: an ErrorCodes class holds only codes.*leading _") as refused:
+        _define({name: value})
+    assert "request-level" not in str(refused.value)
+
+
+def test_a_method_written_in_a_class_body_is_refused_as_not_a_code() -> None:
+    with pytest.raises(ConfigurationError, match="describe: an ErrorCodes class holds only codes"):
+
+        class WithMethod(bast.ErrorCodes):  # pyright: ignore[reportUnusedClass]
+            METHOD_CLASS_CODE = "METHOD_CLASS_CODE"
+
+            @classmethod
+            def describe(cls) -> str:
+                return "codes"
+
+
+def test_a_private_helper_in_the_body_is_allowed() -> None:
+    class WithHelper(bast.ErrorCodes):
+        PRIVATE_HELPER_CODE = "PRIVATE_HELPER_CODE"
+
+        @classmethod
+        def _describe(cls) -> str:
+            return "codes"
+
+    assert list(WithHelper)[-1] == "PRIVATE_HELPER_CODE"
+    assert "_describe" not in WithHelper
+
+
+def test_an_annotation_without_a_value_is_refused() -> None:
+    with pytest.raises(ConfigurationError, match='ANNOTATED_ONLY: .*ANNOTATED_ONLY = "ANNOTATED_ONLY"'):
+
+        class AnnotatedOnly(bast.ErrorCodes):  # pyright: ignore[reportUnusedClass]
+            ANNOTATED_ONLY: str
+    assert not is_declared("ANNOTATED_ONLY")
+
+
+def test_an_annotation_of_an_undefined_name_without_a_value_is_refused() -> None:
+    with pytest.raises(ConfigurationError, match='ANNOTATED_FORWARD = "ANNOTATED_FORWARD"'):
+
+        class AnnotatedForward(bast.ErrorCodes):  # pyright: ignore[reportUnusedClass]
+            ANNOTATED_FORWARD: "NotDefinedAnywhere"  # noqa: F821  # pyright: ignore[reportUndefinedVariable]
+
+
+def test_an_annotated_code_with_its_value_is_a_code() -> None:
+    class Annotated(bast.ErrorCodes):
+        ANNOTATED_WITH_VALUE: str = "ANNOTATED_WITH_VALUE"
+        _private_note: int
+
+    assert list(Annotated)[-1] == "ANNOTATED_WITH_VALUE"
+
+
 def test_shadowing_an_inherited_code_with_another_value_names_the_base() -> None:
     with pytest.raises(ConfigurationError, match=r"INVALID_INPUT.*ErrorCodes"):
         _define({"INVALID_INPUT": "OTHER"})

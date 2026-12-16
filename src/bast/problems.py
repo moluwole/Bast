@@ -6,9 +6,10 @@ an action's result as a `UserError`, for a form to show next to a field. docs/re
 """
 
 import re
+import sys
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
-from typing import Annotated, Any, Final, NoReturn
+from typing import Annotated, Any, Final, NoReturn, cast
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -52,6 +53,11 @@ class _ErrorCodesMeta(type):
             for code in base.__bast_codes__:
                 inherited.setdefault(code, _origin(base, code))
         own = [key for key in namespace if not key.startswith("_")]
+        for key in _annotated_names(namespace):
+            if not key.startswith("_") and key not in namespace:
+                raise ConfigurationError(
+                    f'{name}.{key}: an annotation alone is not a code: give it its value, {key} = "{key}"'
+                )
         for key in own:
             _check_code(name, key, namespace[key], inherited.get(key))
         codes = (*inherited, *(key for key in own if key not in inherited))
@@ -102,7 +108,33 @@ def _origin(cls: _ErrorCodesMeta, code: str) -> type:
     return cls
 
 
+def _annotated_names(namespace: dict[str, Any]) -> list[str]:
+    """The names a class body annotates, with or without a value. Before Python 3.14 the body's namespace holds
+    them as `__annotations__`; from 3.14 they are lazy, behind the body's annotate function, which is called in
+    the forward-reference format so an annotation naming something not defined yet is no error."""
+    annotations = namespace.get("__annotations__")
+    if isinstance(annotations, dict):
+        return [str(key) for key in cast(dict[object, object], annotations)]
+    if sys.version_info >= (3, 14):
+        import annotationlib
+
+        annotate = annotationlib.get_annotate_from_class_namespace(namespace)
+        if annotate is not None:
+            return list(annotationlib.call_annotate_function(annotate, annotationlib.Format.FORWARDREF))
+    return []
+
+
+def _is_helper(value: object) -> bool:
+    """Whether `value` is a function, method, property or other descriptor (or any callable): never a code."""
+    return callable(value) or hasattr(type(value), "__get__")
+
+
 def _check_code(cls: str, name: str, value: object, inherited_from: type | None) -> None:
+    if _is_helper(value):
+        raise ConfigurationError(
+            f"{cls}.{name}: an ErrorCodes class holds only codes, not functions, methods or properties; name a "
+            f"helper with a leading _, such as _{name}"
+        )
     if not _CODE_NAME.fullmatch(name):
         if name.lower() == name:
             raise ConfigurationError(
@@ -129,7 +161,9 @@ class ErrorCodes(metaclass=_ErrorCodesMeta):
     `ErrorCode` then has every shared code and `SKU_TAKEN`. Iterate it for every code; `"SKU_TAKEN" in ErrorCode`
     and `len(ErrorCode)` work. A code is an UPPER_CASE name whose value is that name; anything else in the class
     body (a lowercase name, another value, a code inherited with a different value) is a `ConfigurationError` when
-    the class is defined. Names starting with `_` are not codes. The class cannot be changed or instantiated.
+    the class is defined, and so is a public function, method or property (name a helper with a leading `_`) or
+    an annotation without its value (`SKU_TAKEN: str`). Names starting with `_` are not codes. The class cannot be
+    changed or instantiated.
     A code is an API contract clients switch on: never rename one.
     """
 

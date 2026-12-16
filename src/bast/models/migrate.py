@@ -949,7 +949,55 @@ def quiet_expression_index_warnings(autogen_context: Any, upgrade_ops: Any, sche
     return PriorityDispatchResult.CONTINUE
 
 
+_NO_ACTION_READ: Final = "bast_no_action_read_as_declared"  # set on an impl whose fix-up is wrapped
+_HELD_ON_DELETE: Final = frozenset({"set null", "cascade", "restrict"})
+
+
+def _foreign_key_target(fk: Any) -> tuple[str, tuple[str, ...], tuple[str, ...]]:
+    """A foreign key by what it joins: its table, its columns, and the table and column each one references
+    (without a schema, which the database may report and the model leave out)."""
+    return (
+        str(fk.parent.name),
+        tuple(str(key) for key in fk.column_keys),
+        tuple(".".join(str(element.target_fullname).split(".")[-2:]) for element in fk.elements),
+    )
+
+
+def read_no_action_as_declared(conn_fks: Any, metadata_fks: Any) -> None:
+    """SQL Server: a reflected key with no ON DELETE (NO ACTION), matched to a model's key that says SET NULL,
+    CASCADE or RESTRICT, takes the model's `ondelete`. Bast's DDL leaves the clause out there (Bast runs the
+    action in the flush), so the database's NO ACTION is what the model asks for. As Alembic's own MySQL fix-up
+    of RESTRICT (`alembic.ddl.mysql`)."""
+    declared = {_foreign_key_target(fk): fk for fk in metadata_fks}
+    for reflected in conn_fks:
+        model_fk = declared.get(_foreign_key_target(reflected))
+        if model_fk is None or reflected.ondelete is not None:
+            continue
+        if model_fk.ondelete is not None and str(model_fk.ondelete).lower() in _HELD_ON_DELETE:
+            reflected.ondelete = model_fk.ondelete
+
+
+def read_sql_server_no_action(autogen_context: Any, upgrade_ops: Any, schemas: Any) -> Any:
+    """Before Alembic compares, on SQL Server: its foreign key fix-up (`correct_for_autogen_foreignkeys`) on this
+    migration context's impl also runs `read_no_action_as_declared`, so a model's `on_delete` is not a change
+    there. Only that impl instance is wrapped, and only once."""
+    migration_context = autogen_context.migration_context
+    impl = getattr(migration_context, "impl", None)
+    if impl is None or impl.dialect.name != "mssql" or getattr(impl, _NO_ACTION_READ, False):
+        return PriorityDispatchResult.CONTINUE
+    alembic_fixup = impl.correct_for_autogen_foreignkeys
+
+    def correct_for_autogen_foreignkeys(conn_fks: Any, metadata_fks: Any) -> None:
+        alembic_fixup(conn_fks, metadata_fks)
+        read_no_action_as_declared(conn_fks, metadata_fks)
+
+    setattr(impl, "correct_for_autogen_foreignkeys", correct_for_autogen_foreignkeys)
+    setattr(impl, _NO_ACTION_READ, True)
+    return PriorityDispatchResult.CONTINUE
+
+
 _PLAIN_NAME: Final = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 comparators.dispatch_for("schema", priority=DispatchPriority.FIRST)(quiet_expression_index_warnings)
+comparators.dispatch_for("schema", priority=DispatchPriority.FIRST)(read_sql_server_no_action)
 comparators.dispatch_for("schema", priority=DispatchPriority.LAST)(compare_table_schema)

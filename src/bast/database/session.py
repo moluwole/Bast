@@ -57,7 +57,7 @@ from weakref import WeakKeyDictionary
 from sqlalchemy import event
 from sqlalchemy.engine import Connection, Engine, ExceptionContext
 from sqlalchemy.engine.default import DefaultExecutionContext
-from sqlalchemy.exc import DataError, DBAPIError, IntegrityError
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 from sqlalchemy.orm import Session, SessionTransaction, UOWTransaction
 from sqlalchemy.pool import ConnectionPoolEntry, Pool
@@ -75,7 +75,7 @@ from bast.database.dialect import (
     _statement_timeout_sql,  # pyright: ignore[reportPrivateUsage]
 )
 from bast.database.engine import BastSession, get_database
-from bast.database.refusal import refusal_of
+from bast.database.refusal import is_refused_value, refusal_of
 from bast.errors import BastError, Busy, InvalidInput
 from bast.hooks import AuditRecord, get_hooks
 
@@ -272,7 +272,7 @@ class DatabaseSessions:
         statement that timed out; else None. The result carries `refusal_of(exc)` as its `database`; the pipeline raises it
         with no `__cause__` or `__context__`, since `exc` holds the statement's bound values."""
         translated: BastError
-        if isinstance(exc, IntegrityError | DataError):
+        if is_refused_value(exc):
             translated = InvalidInput("The request conflicts with existing data or contains an invalid value")
         elif isinstance(exc, DBAPIError) and (is_lock_timeout(exc.orig) or is_statement_timeout(exc.orig)):
             translated = Busy()

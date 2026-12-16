@@ -3,8 +3,8 @@
     # config/app.py
     features = ["database", "auth", "organizations", "audit", "mail"]
 
-`Bast()` reads it when it is not given `features` (and `middleware` and `action_middleware`, each
-when not given, from the same package). Without a `config` package (or without
+`Bast()` reads it when it is not given `features` (and `middleware`, `action_middleware`, `public_ids`
+and `doors`, each when not given, from the same package). Without a `config` package (or without
 `config/app.py`, or without `features` in it) every module is off: a kernel-only app.
 
 Every `config/<name>.py` (app, schedule, mail, storage, rate_limits, cache) is imported through
@@ -59,6 +59,16 @@ def find_public_ids(config_package: str = "config") -> str | None:
     if value is not None and (not isinstance(value, str) or not value.isidentifier()):
         where = f"{config_package.replace('.', '/')}/app.py"
         raise ConfigurationError(f"{where}: public_ids must be the name of a field (such as \"uid\"), got {value!r}")
+    return value
+
+
+def find_doors(config_package: str = "config") -> object | None:
+    """`doors` of `<config_package>.app` as the file has it (checked by `bast.doors.checked_doors` when the app is
+    built): which of the REST and GraphQL doors the app serves. None when it is absent, or there is no such module."""
+    app_config = load_config_module("app", config_package)
+    if app_config is None:
+        return None
+    value: object = getattr(app_config, "doors", None)
     return value
 
 

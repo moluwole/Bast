@@ -936,6 +936,14 @@ def _is_multipart(request: Request) -> bool:
     return media_type(request.headers.get("content-type", "")).startswith("multipart/")
 
 
+def subscription_fields(schema: strawberry.Schema) -> list[str]:
+    """The names of `schema`'s `Subscription` fields, sorted (none without a `Subscription` type)."""
+    from graphql import build_schema as parse_sdl
+
+    root = parse_sdl(schema.as_str()).subscription_type  # graphql-core's public view of the printed schema
+    return sorted(root.fields) if root is not None else []
+
+
 def uploads_served(specs: Iterable[ActionSpec], features: Iterable[str]) -> bool:
     """Whether GraphQL takes multipart requests (the GraphQL multipart request spec): with the
     `storage` feature on and at least one served action taking an `Upload`."""

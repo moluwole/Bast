@@ -7,9 +7,9 @@ instead: SQLAlchemy's class, the driver's code, and the constraint where the dri
 """
 
 import re
-from typing import Final
+from typing import Final, TypeGuard
 
-from sqlalchemy.exc import DBAPIError, StatementError
+from sqlalchemy.exc import DataError, DBAPIError, IntegrityError, OperationalError, StatementError
 
 from bast.errors import DatabaseRefusal, InvalidInput
 
@@ -21,6 +21,29 @@ _SQLSTATE: Final = re.compile(r"[0-9A-Z]{5}")
 
 _NAME: Final = re.compile(r"[\w.$]{1,128}")
 """A code or constraint name kept: identifier characters only, so nothing else ever rides along in it."""
+
+
+MYSQL_CHECK_VIOLATED: Final = 3819
+MARIADB_CONSTRAINT_FAILED: Final = 4025
+"""A row that breaks a CHECK constraint, as MySQL and MariaDB number it. Their drivers raise it as an
+`OperationalError` (it is in neither driver's integrity list), not the `IntegrityError` every other database gives."""
+
+
+def is_constraint_refusal(exc: BaseException) -> TypeGuard[DBAPIError]:
+    """Whether `exc` is the database refusing a row: a unique, foreign-key, not-null or CHECK constraint
+    (`IntegrityError`, and MySQL's and MariaDB's CHECK `OperationalError`)."""
+    if isinstance(exc, IntegrityError):
+        return True
+    if not isinstance(exc, OperationalError):
+        return False
+    args = getattr(exc.orig, "args", ())
+    return bool(args) and args[0] in (MYSQL_CHECK_VIOLATED, MARIADB_CONSTRAINT_FAILED)
+
+
+def is_refused_value(exc: BaseException) -> TypeGuard[DBAPIError]:
+    """Whether `exc` is the database refusing a row or a value: `is_constraint_refusal`, or a `DataError` (a value
+    the column cannot hold)."""
+    return isinstance(exc, DataError) or is_constraint_refusal(exc)
 
 
 def refusal_of(exc: StatementError) -> DatabaseRefusal:

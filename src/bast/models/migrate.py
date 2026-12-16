@@ -9,14 +9,24 @@ a database reflects it under another name (MySQL's `TINYINT(1)` for a boolean, `
 
 import re
 import sys
-from typing import Any, Literal, cast
+import warnings
+from collections.abc import Callable
+from typing import Any, Final, Literal, cast
 
+from alembic.autogenerate import renderers
+from alembic.autogenerate.compare import comparators
 from alembic.operations import ops as alembic_ops
-from sqlalchemy import Boolean, DateTime, DefaultClause, Table, Text, event, text, types
+from alembic.util import DispatchPriority, PriorityDispatchResult
+from sqlalchemy import Boolean, CheckConstraint, DateTime, DefaultClause, Index, Table, Text, event, text, types
+from sqlalchemy import inspect as sa_inspect
+from sqlalchemy.exc import CompileError
+from sqlalchemy.schema import AddConstraint, CreateIndex, DropConstraint, DropIndex
 from sqlalchemy.dialects import mssql, mysql, oracle, postgresql, sqlite
 from sqlalchemy.engine import Connection, Dialect
 
 from bast.database.dialect import _ddl_warning as ddl_warning  # pyright: ignore[reportPrivateUsage]
+from bast.models.ddl import schema_object, table_schema_of
+from bast.models.table_schema import Trigger, statements
 from bast.models.fields import MSSQL_EXACT_COLLATION, MYSQL_COLLATION, UUID_TEXT_LENGTH, PortableUUID, UTCDateTime, server_utc_now
 
 _UTC_DATETIME_CODE = (
@@ -423,3 +433,523 @@ def keep_sqlite_id_counter(target: Table, connection: Connection, **_: Any) -> N
         text(f"INSERT INTO {sequence} (name, seq) SELECT :temp, seq FROM {sequence} WHERE name = :original"),  # noqa: S608
         {"temp": target.name, "original": original},
     )
+
+
+# --- A model's table-level schema in autogenerate (`Meta.indexes`, `checks`, `triggers`, `external`) ---------------
+
+_SCHEMA_DIALECTS: Final = {
+    "postgresql": postgresql.dialect(),
+    "sqlite": sqlite.dialect(),
+    "mysql": mysql.dialect(),
+    "mariadb": mysql.dialect(is_mariadb=True),
+    "mssql": mssql.dialect(),
+}
+_DATABASE_CODE: Final = (
+    "bast_database = 'mariadb' if getattr(op.get_bind().dialect, 'is_mariadb', False) else op.get_bind().dialect.name"
+)
+
+
+class SchemaObjectOp(alembic_ops.MigrateOperation):
+    """Create or drop one index, check or trigger a model declares, written for every database: `sql` holds each
+    database's statements, `refused` why a database cannot have it. On SQLite a check is added or dropped by a batch
+    rebuild (`sqlite_check`: `("add", sql)` or `("drop", None)`), which keeps the table's other indexes and triggers.
+
+    Rendered as code that picks the live database's statements when the revision runs, so a revision written
+    against one database runs on another; on a database it refuses it stops with the reason. `reverse` is the
+    downgrade."""
+
+    def __init__(
+        self,
+        table: str,
+        kind: str,
+        name: str,
+        action: str,
+        sql: dict[str, tuple[str, ...]],
+        refused: dict[str, str],
+        reverse: "SchemaObjectOp | None" = None,
+        sqlite_check: tuple[str, str | None] | None = None,
+    ) -> None:
+        self.table = table
+        self.kind = kind
+        self.name = name
+        self.action = action
+        self.sql = sql
+        self.refused = refused
+        self._reverse = reverse
+        self.sqlite_check = sqlite_check
+
+    def pair(self, other: "SchemaObjectOp") -> None:
+        """Make `other` this operation's reverse, and this one `other`'s."""
+        self._reverse, other._reverse = other, self
+
+    def reverse(self) -> "SchemaObjectOp":
+        if self._reverse is None:
+            raise NotImplementedError(f"{self.action} {self.kind} {self.name} has no reverse")
+        return self._reverse
+
+    def to_diff_tuple(self) -> tuple[Any, ...]:
+        return (f"{self.action}_{self.kind}", self.table, self.name)
+
+
+def _paired(upgrade: SchemaObjectOp, downgrade: SchemaObjectOp) -> SchemaObjectOp:
+    upgrade.pair(downgrade)
+    return upgrade
+
+
+def _compiled(where: str, compile_for: "Callable[[Dialect], Any]") -> tuple[dict[str, tuple[str, ...]], dict[str, str]]:
+    """Each database's statements from `compile_for(dialect)`, or why it refuses them (a `CompileError`)."""
+    sql: dict[str, tuple[str, ...]] = {}
+    refused: dict[str, str] = {}
+    for database, dialect in _SCHEMA_DIALECTS.items():
+        try:
+            sql[database] = (str(compile_for(dialect)).strip(),)
+        except CompileError as exc:
+            refused[database] = str(exc.args[0]) if exc.args else f"{where}: refused on {database}"
+    return sql, refused
+
+
+def _index_ops(table: Table, index: Index) -> SchemaObjectOp:
+    where = f"{table.name}.{index.name}"
+    create, refused = _compiled(where, lambda dialect: CreateIndex(index).compile(dialect=dialect))
+    drop = {database: (str(DropIndex(index).compile(dialect=_SCHEMA_DIALECTS[database])).strip(),) for database in create}
+    name = str(index.name)
+    return _paired(
+        SchemaObjectOp(table.name, "index", name, "create", create, refused),
+        SchemaObjectOp(table.name, "index", name, "drop", drop, refused),
+    )
+
+
+def _check_ops(table: Table, check: CheckConstraint) -> SchemaObjectOp:
+    where = f"{table.name}.{check.name}"
+    add, refused = _compiled(where, lambda dialect: AddConstraint(check).compile(dialect=dialect))
+    drop = {database: (str(DropConstraint(check).compile(dialect=_SCHEMA_DIALECTS[database])).strip(),) for database in add}
+    name = str(check.name)
+    sqlite = None
+    if "sqlite" in add:
+        sqlite = str(check.sqltext.compile(dialect=_SCHEMA_DIALECTS["sqlite"]))
+        del add["sqlite"], drop["sqlite"]
+    return _paired(
+        SchemaObjectOp(table.name, "check", name, "add", add, refused, sqlite_check=None if sqlite is None else ("add", sqlite)),
+        SchemaObjectOp(table.name, "check", name, "drop", drop, refused, sqlite_check=None if sqlite is None else ("drop", None)),
+    )
+
+
+def _written_against(table_name: str, name: str, database: str) -> dict[str, str]:
+    return {
+        other: f"{table_name}.{name}: the downgrade puts back what {database} had, so it runs on {database} only"
+        for other in _SCHEMA_DIALECTS
+        if other != database
+    }
+
+
+def _reflected_check_drop(table_name: str, database: str, name: str, sqltext: str) -> SchemaObjectOp:
+    """Drop a `ck_<table>_*` check the models no longer declare, on every database. The downgrade adds it back as
+    this database reflects it, so it runs on this database only."""
+    drop: dict[str, tuple[str, ...]] = {}
+    for other, dialect in _SCHEMA_DIALECTS.items():
+        if other == "sqlite":
+            continue
+        quoted = dialect.identifier_preparer
+        drop_word = "CHECK" if other == "mysql" else "CONSTRAINT"
+        drop[other] = (f"ALTER TABLE {quoted.quote(table_name)} DROP {drop_word} {quoted.quote(name)}",)
+    refused = _written_against(table_name, name, database)
+    if database == "sqlite":
+        add: dict[str, tuple[str, ...]] = {}
+        sqlite_add: tuple[str, str | None] | None = ("add", sqltext)
+    else:
+        quoted = _SCHEMA_DIALECTS[database].identifier_preparer
+        table_sql, name_sql = quoted.quote(table_name), quoted.quote(name)
+        add = {database: (f"ALTER TABLE {table_sql} ADD CONSTRAINT {name_sql} CHECK ({sqltext})",)}
+        sqlite_add = None
+    return _paired(
+        SchemaObjectOp(table_name, "check", name, "drop", drop, {}, sqlite_check=("drop", None)),
+        SchemaObjectOp(table_name, "check", name, "add", add, refused, sqlite_check=sqlite_add),
+    )
+
+
+def _reflected_index_drop(table_name: str, database: str, name: str, create_sql: str) -> SchemaObjectOp:
+    """Drop an expression index the models no longer declare, which Alembic cannot read on SQLite and MySQL and so
+    would never drop, on every database. The downgrade re-creates it as this database has it, on this database
+    only."""
+    drop: dict[str, tuple[str, ...]] = {}
+    for other, dialect in _SCHEMA_DIALECTS.items():
+        quoted = dialect.identifier_preparer
+        on = f" ON {quoted.quote(table_name)}" if other in ("mysql", "mariadb", "mssql") else ""
+        drop[other] = (f"DROP INDEX {quoted.quote(name)}{on}",)
+    return _paired(
+        SchemaObjectOp(table_name, "index", name, "drop", drop, {}),
+        SchemaObjectOp(
+            table_name, "index", name, "create", {database: (create_sql,)}, _written_against(table_name, name, database)
+        ),
+    )
+
+
+_MYSQL_INDEX_PARTS: Final = (
+    "SELECT INDEX_NAME, NON_UNIQUE, COLUMN_NAME, EXPRESSION, SUB_PART, COLLATION FROM information_schema.STATISTICS "
+    "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = :table ORDER BY INDEX_NAME, SEQ_IN_INDEX"
+)
+_SQLITE_INDEX_SQL: Final = "SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = :table AND sql IS NOT NULL"
+_BAST_INDEX_PREFIXES: Final = ("uq_", "ix_")
+
+
+def _unread_indexes(connection: Connection, inspector: Any, table: str) -> dict[str, str]:
+    """The table's indexes named like Bast's (`uq_`, `ix_`) that Alembic cannot read (expression indexes on SQLite
+    and MySQL, not MariaDB), each with the statement that creates it as the database has it."""
+    name = connection.dialect.name
+    if name not in ("sqlite", "mysql") or getattr(connection.dialect, "is_mariadb", False):
+        return {}  # Alembic reads every index the other databases have (MariaDB has no expression indexes)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        seen = {str(i["name"]) for i in inspector.get_indexes(table)}
+        seen |= {str(u["name"]) for u in inspector.get_unique_constraints(table) if u.get("name")}
+    found: dict[str, str] = {}
+    if name == "sqlite":
+        for index_name, sql in connection.execute(text(_SQLITE_INDEX_SQL), {"table": table}):
+            found[str(index_name)] = str(sql)
+    else:
+        rows = connection.execute(text(_MYSQL_INDEX_PARTS), {"table": table}).all()
+        found = _mysql_index_statements(rows, table, connection.dialect.identifier_preparer)
+    return {
+        index_name: sql
+        for index_name, sql in found.items()
+        if index_name not in seen and index_name.startswith(_BAST_INDEX_PREFIXES)
+    }
+
+
+def _mysql_index_statements(rows: Any, table: str, quoted: Any) -> dict[str, str]:
+    """Each index's `CREATE INDEX`, from its `information_schema.STATISTICS` rows (`_MYSQL_INDEX_PARTS`, in key
+    order): a column with its prefix length and order, or an expression."""
+    parts: dict[str, tuple[bool, list[str]]] = {}
+    for index_name, non_unique, column, expression, sub_part, collation in rows:
+        _, columns = parts.setdefault(str(index_name), (not int(non_unique), []))
+        part = f"({expression})" if column is None else quoted.quote(str(column))
+        if column is not None and sub_part is not None:
+            part += f"({int(sub_part)})"  # a prefix of the column
+        columns.append(part + (" DESC" if collation == "D" else ""))
+    return {
+        index_name: (
+            f"CREATE {'UNIQUE ' if unique else ''}INDEX {quoted.quote(index_name)} "
+            f"ON {quoted.quote(table)} ({', '.join(columns)})"
+        )
+        for index_name, (unique, columns) in parts.items()
+    }
+
+
+class SqliteKeepOp(alembic_ops.MigrateOperation):
+    """On SQLite, around Alembic's own changes to a model's table: `save` notes the table's indexes and triggers,
+    `restore` re-creates those an Alembic batch rebuild lost (expression indexes and triggers), except the ones
+    `skip` names (those this direction's change drops: on upgrade what Alembic's change drops, on downgrade what
+    it creates, `reverse_skip`). A no-op on other databases. `reverse` swaps the two phases and the two skip lists,
+    so the downgrade is kept the same way."""
+
+    def __init__(self, table: str, phase: str, skip: tuple[str, ...] = (), reverse_skip: tuple[str, ...] = ()) -> None:
+        self.table = table
+        self.phase = phase
+        self.skip = skip
+        self.reverse_skip = reverse_skip
+
+    def reverse(self) -> "SqliteKeepOp":
+        return SqliteKeepOp(self.table, "restore" if self.phase == "save" else "save", self.reverse_skip, self.skip)
+
+    def to_diff_tuple(self) -> tuple[Any, ...]:
+        return (f"sqlite_{self.phase}", self.table)
+
+
+@renderers.dispatch_for(SqliteKeepOp)
+def _render_sqlite_keep(autogen_context: Any, op: SqliteKeepOp) -> list[str]:
+    variable = "bast_kept_" + re.sub(r"\W", "_", op.table)
+    comment = f"Bast: on SQLite, {op.phase} the indexes and triggers of {op.table}".encode("unicode_escape").decode("ascii")
+    lines = [f"# {comment}", "if op.get_bind().dialect.name == 'sqlite':"]
+    if op.phase == "save":
+        lines.append(f"{variable} = op.get_bind().exec_driver_sql({_SQLITE_KEPT!r}, ({op.table!r},)).all()")
+    else:
+        lines.append(
+            "bast_present = {row[0] for row in op.get_bind().exec_driver_sql("
+            f"{_SQLITE_NAMES!r}, ({op.table!r},)).all()}}"
+        )
+        lines.append(f"for bast_name, bast_statement in {variable}:")
+        lines.append(f"if bast_name not in bast_present and bast_name not in {op.skip!r}:")
+        lines.append("op.get_bind().exec_driver_sql(bast_statement)")
+        lines.append("")
+        lines.append("")
+    lines.append("")
+    return lines
+
+
+def _alembic_drops(op: Any) -> set[str]:
+    return {
+        str(name)
+        for inner in op.ops
+        if isinstance(inner, (alembic_ops.DropIndexOp, alembic_ops.DropConstraintOp))
+        and (name := _op_name(inner)) is not None
+    }
+
+
+def _alembic_creates(op: Any) -> set[str]:
+    return {
+        str(name)
+        for inner in op.ops
+        if isinstance(inner, (alembic_ops.CreateIndexOp, alembic_ops.AddConstraintOp))
+        and (name := _op_name(inner)) is not None
+    }
+
+
+def _keep_sqlite_objects(operations: list[Any], tables: set[str]) -> list[Any]:
+    """`operations` with each Alembic change to one of `tables` wrapped in a `SqliteKeepOp` save and restore."""
+    kept: list[Any] = []
+    for op in operations:
+        if isinstance(op, alembic_ops.ModifyTableOps) and op.table_name in tables and op.schema is None:
+            drops, creates = tuple(sorted(_alembic_drops(op))), tuple(sorted(_alembic_creates(op)))
+            kept.extend(
+                [
+                    SqliteKeepOp(op.table_name, "save", drops, creates),
+                    op,
+                    SqliteKeepOp(op.table_name, "restore", drops, creates),
+                ]
+            )
+        else:
+            kept.append(op)
+    return kept
+
+
+def _trigger_ops(model: str, table: Table, trigger: Trigger) -> SchemaObjectOp:
+    label = f"{model}.Meta.triggers: {trigger.name}"
+    create = statements(label, trigger.create, "create")
+    drop = statements(label, trigger.drop, "drop")
+    refused = {
+        database: f"{label}: no SQL for {database} (it has SQL for {', '.join(create)})"
+        for database in _SCHEMA_DIALECTS
+        if database not in create
+    }
+    return _paired(
+        SchemaObjectOp(table.name, "trigger", trigger.name, "create", create, refused),
+        SchemaObjectOp(table.name, "trigger", trigger.name, "drop", drop, refused),
+    )
+
+
+@renderers.dispatch_for(SchemaObjectOp)
+def _render_schema_object(autogen_context: Any, op: SchemaObjectOp) -> list[str]:
+    """The revision's code for `op`: the live database's statements, run as written (no bind parameters), or the
+    reason it refuses them."""
+    known: set[str] = set(op.sql) | ({"sqlite"} if op.sqlite_check else set())
+    comment = f"Bast: {op.action} {op.kind} {op.name} on {op.table}".encode("unicode_escape").decode("ascii")
+    lines = [f"# {comment}", _DATABASE_CODE]
+    lines.append(f"if bast_database not in {sorted(known)!r}:")
+    fallback = f"{op.table}.{op.name}: no SQL for "
+    lines.append(f"raise NotImplementedError({op.refused!r}.get(bast_database, {fallback!r} + bast_database))")
+    lines.append("")
+    if op.sql:
+        lines.append(f"for bast_statement in {op.sql!r}.get(bast_database, ()):")
+        lines.append("op.get_bind().exec_driver_sql(bast_statement)")
+        lines.append("")
+    if op.sqlite_check is not None:
+        action, sql = op.sqlite_check
+        lines.append("if bast_database == 'sqlite':")
+        lines.append(
+            "bast_kept = op.get_bind().exec_driver_sql("
+            f"{_SQLITE_KEPT!r}, ({op.table!r},)).all()"
+        )
+        lines.append(f"with op.batch_alter_table({op.table!r}, recreate='always') as batch_op:")
+        if action == "add":
+            lines.append(f"batch_op.create_check_constraint(op.f({op.name!r}), {sql!r})")
+        else:
+            lines.append(f"batch_op.drop_constraint(op.f({op.name!r}), type_='check')")
+        lines.append("")
+        lines.append(
+            "bast_present = {row[0] for row in op.get_bind().exec_driver_sql("
+            f"{_SQLITE_NAMES!r}, ({op.table!r},)).all()}}"
+        )
+        lines.append("for bast_name, bast_statement in bast_kept:")
+        lines.append("if bast_name not in bast_present:")
+        lines.append("op.get_bind().exec_driver_sql(bast_statement)")
+        lines.append("")
+        lines.append("")
+        lines.append("")
+    return lines
+
+
+_SQLITE_KEPT: Final = "SELECT name, sql FROM sqlite_master WHERE tbl_name = ? AND type IN ('index', 'trigger') AND sql IS NOT NULL"
+_SQLITE_NAMES: Final = "SELECT name FROM sqlite_master WHERE tbl_name = ?"
+"""A batch rebuild re-creates the indexes SQLite reflects; these find, and re-create, the expression indexes and
+triggers it loses."""
+
+_INDEX_NAMES: Final = {
+    "postgresql": "SELECT indexname FROM pg_indexes WHERE schemaname = current_schema() AND tablename = :table",
+    "sqlite": "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = :table",
+    "mysql": "SELECT DISTINCT INDEX_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = :table",
+    "mssql": "SELECT name FROM sys.indexes WHERE object_id = OBJECT_ID(:table) AND name IS NOT NULL",
+}
+_TRIGGER_NAMES: Final = {
+    "postgresql": (
+        "SELECT t.tgname FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid "
+        "JOIN pg_namespace n ON n.oid = c.relnamespace "
+        "WHERE NOT t.tgisinternal AND c.relname = :table AND n.nspname = current_schema()"
+    ),
+    "sqlite": "SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = :table",
+    "mysql": (
+        "SELECT TRIGGER_NAME FROM information_schema.TRIGGERS "
+        "WHERE TRIGGER_SCHEMA = DATABASE() AND EVENT_OBJECT_TABLE = :table"
+    ),
+    "mssql": "SELECT name FROM sys.triggers WHERE parent_id = OBJECT_ID(:table)",
+}
+"""The names the database has for a table's indexes (expression indexes too, which reflection skips on some
+databases) and triggers. MariaDB reads MySQL's."""
+
+
+def _names(connection: Connection, queries: dict[str, str], table: str) -> set[str]:
+    name = connection.dialect.name
+    query = queries.get("mysql" if name == "mariadb" else name)
+    if query is None:
+        return set()
+    return {str(row[0]) for row in connection.execute(text(query), {"table": table})}
+
+
+def _check_constraints(connection: Connection, inspector: Any, table: str) -> dict[str, str]:
+    """The table's named CHECK constraints and their SQL, as the database has them. SQLAlchemy does not reflect
+    them on SQL Server, so that one is read from its catalog."""
+    if connection.dialect.name == "mssql":
+        query = text("SELECT name, definition FROM sys.check_constraints WHERE parent_object_id = OBJECT_ID(:table)")
+        return {str(row[0]): str(row[1]) for row in connection.execute(query, {"table": table})}
+    return {
+        str(c["name"]): str(c["sqltext"]) for c in inspector.get_check_constraints(table) if c.get("name")
+    }
+
+
+def _op_name(op: Any) -> str | None:
+    name = getattr(op, "index_name", None) or getattr(op, "constraint_name", None)
+    return None if name is None else str(name)
+
+
+def _strip(operations: list[Any], tables: dict[str, set[str]]) -> list[Any]:
+    """`operations` without the index and constraint changes Alembic wrote for names Bast manages (`tables`: by
+    table, a model's declared index and check names and its `external` names), and without a declared check in a
+    `create_table` (Bast adds it after the table, for every database)."""
+    kept: list[Any] = []
+    for op in operations:
+        if isinstance(op, alembic_ops.ModifyTableOps) and op.table_name in tables:
+            managed = tables[op.table_name]
+            op.ops = [inner for inner in op.ops if _op_name(inner) not in managed]
+            if not op.ops:
+                continue
+        elif isinstance(op, alembic_ops.CreateTableOp) and op.table_name in tables:
+            managed = tables[op.table_name]
+            op.columns = [
+                item for item in op.columns if not (isinstance(item, CheckConstraint) and str(item.name) in managed)
+            ]
+        kept.append(op)
+    return kept
+
+
+def compare_table_schema(autogen_context: Any, upgrade_ops: Any, schemas: Any) -> Any:
+    """The autogenerate step for a model's table-level schema, run after Alembic's own (`DispatchPriority.LAST`).
+
+    Alembic's own changes to names Bast manages are taken out; then, by name, against the database's catalog:
+    a declared index, check or trigger the table lacks is created (on a table this revision creates, all of them);
+    a `ck_<table>_*` check the models no longer declare is dropped; nothing else is dropped, and a trigger never is.
+    `external` names are left alone. Definitions are compared by name only: to change one, rename it.
+
+    Registered on Alembic's shared comparators when this module is imported, which every project's `env.py` does,
+    so no `env.py` needs changing."""
+    connection = autogen_context.connection
+    metadata = autogen_context.metadata
+    if connection is None or metadata is None:
+        return PriorityDispatchResult.CONTINUE
+    database = "mariadb" if getattr(connection.dialect, "is_mariadb", False) else connection.dialect.name
+    tables: dict[str, tuple[Table, str, Any]] = {}
+    for table in autogen_context.sorted_tables:
+        found = table_schema_of(table)
+        if found is not None and table.schema is None:
+            tables[table.name] = (table, found[0], found[1])
+    if not tables:
+        return PriorityDispatchResult.CONTINUE
+    managed = {
+        name: {str(index.name) for index in table.indexes if schema_object(index) is not None}
+        | {str(c.name) for c in table.constraints if schema_object(c) is not None}
+        | set(schema.external)
+        for name, (table, _, schema) in tables.items()
+    }
+    upgrade_ops.ops = _strip(upgrade_ops.ops, managed)
+    if database == "sqlite":
+        upgrade_ops.ops = _keep_sqlite_objects(upgrade_ops.ops, set(tables))
+    created = {op.table_name for op in upgrade_ops.ops if isinstance(op, alembic_ops.CreateTableOp)}
+    dropped_by_alembic = {
+        (op.table_name, name)
+        for op in upgrade_ops.ops
+        if isinstance(op, alembic_ops.ModifyTableOps)
+        for name in _alembic_drops(op)
+    }
+    inspector = sa_inspect(connection)
+    existing = set(inspector.get_table_names())
+    added: list[Any] = []
+    for name, (table, model, schema) in tables.items():
+        if name not in created and name not in existing:
+            continue  # left out by the app's include_object
+        if not autogen_context.run_object_filters(table, name, "table", False, None):
+            continue  # the app's include_object leaves this table alone
+        new = name in created
+        indexes: set[str] = set() if new else _names(connection, _INDEX_NAMES, name)
+        triggers: set[str] = set() if new or not schema.triggers else _names(connection, _TRIGGER_NAMES, name)
+        reflected_checks = {} if new else _check_constraints(connection, inspector, name)
+        for check in table.constraints:
+            if isinstance(check, CheckConstraint) and schema_object(check) is not None:
+                if str(check.name) not in reflected_checks:
+                    added.append(_check_ops(table, check))
+        declared_checks = {str(c.name) for c in table.constraints if isinstance(c, CheckConstraint)}
+        for check_name, sqltext in sorted(reflected_checks.items()):
+            if check_name.startswith(f"ck_{name}_") and check_name not in declared_checks and check_name not in schema.external:
+                if _PLAIN_NAME.fullmatch(check_name) is None:
+                    warnings.warn(
+                        f"{name}: the database has a check named {check_name!r}, which is not a plain name "
+                        "(letters, digits and underscores); autogenerate leaves it alone: drop it by hand",
+                        stacklevel=2,
+                    )
+                    continue
+                added.append(_reflected_check_drop(name, database, check_name, sqltext))
+        declared_indexes = {str(index.name) for index in table.indexes}
+        unread = {} if new else _unread_indexes(connection, inspector, name)
+        for index_name, create_sql in sorted(unread.items()):
+            if index_name in declared_indexes or index_name in schema.external or (name, index_name) in dropped_by_alembic:
+                continue
+            if _PLAIN_NAME.fullmatch(index_name) is None:
+                warnings.warn(
+                    f"{name}: the database has an index named {index_name!r}, which is not a plain name "
+                    "(letters, digits and underscores); autogenerate leaves it alone: drop it by hand",
+                    stacklevel=2,
+                )
+                continue
+            warnings.warn(
+                f"{name}: the database has index {index_name!r}, which no model declares and Alembic cannot read: "
+                "this revision drops it (name it in Meta.external to keep it)",
+                stacklevel=2,
+            )
+            added.append(_reflected_index_drop(name, database, index_name, create_sql))
+        for index in sorted(table.indexes, key=lambda i: str(i.name)):
+            if schema_object(index) is not None and str(index.name) not in indexes:
+                if autogen_context.run_object_filters(index, index.name, "index", False, None):
+                    added.append(_index_ops(table, index))
+        for trigger in schema.triggers:
+            if trigger.name not in triggers:
+                added.append(_trigger_ops(model, table, trigger))
+    upgrade_ops.ops.extend(added)
+    return PriorityDispatchResult.CONTINUE
+
+
+def quiet_expression_index_warnings(autogen_context: Any, upgrade_ops: Any, schemas: Any) -> Any:
+    """Before Alembic compares, silence its warnings that it cannot reflect a model's declared expression index
+    (SQLite, MySQL): Bast compares those by name (`compare_table_schema`). Only those indexes' names are
+    silenced; any other index still warns."""
+    for table in autogen_context.sorted_tables:
+        for index in table.indexes:
+            found = schema_object(index)
+            if found is not None and found.expression:
+                # One filter per name: `filterwarnings` replaces an identical filter rather than adding another,
+                # so the list does not grow from one autogenerate to the next.
+                pattern = rf".*expression-based index '?{re.escape(str(index.name))}'?\b.*"
+                warnings.filterwarnings("ignore", message=pattern)
+    return PriorityDispatchResult.CONTINUE
+
+
+_PLAIN_NAME: Final = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+comparators.dispatch_for("schema", priority=DispatchPriority.FIRST)(quiet_expression_index_warnings)
+comparators.dispatch_for("schema", priority=DispatchPriority.LAST)(compare_table_schema)

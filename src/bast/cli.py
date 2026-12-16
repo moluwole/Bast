@@ -2353,7 +2353,7 @@ def run(ctx: click.Context, host: str, port: int, reload: bool) -> None:
                 await app.database.engine.dispose()
 
         asyncio.run(check())
-    if app.settings.graphql_ide_enabled:
+    if app.settings.graphql_ide_enabled and "graphql" in app.doors:  # no playground with the GraphQL door off
         click.echo(f"GraphiQL playground: {_playground_url(host, port)}")
     Granian(
         spec,

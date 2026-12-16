@@ -647,3 +647,14 @@ def test_a_long_number_with_a_short_exponent_is_refused_in_a_body_past_the_cap(p
             _json.loads(text.encode())
     found = _json.loads(("[" + many + ", " + "9" * 209 + "e99]").encode())
     assert found[-1] == float("9" * 209 + "e99") and type(found[-1]) is float
+
+
+@pytest.mark.parametrize("count", [3, 300])
+@pytest.mark.parametrize("escape", ["\\ud800", "\\uD800", "\\udc00", "\\uDC00"])
+def test_a_lone_surrogate_under_a_repeated_key_beside_many_integers_is_refused(count: int, escape: str) -> None:
+    """Review round 5b (Cody, Low): the value does not keep the string, so only the check of every string refuses it,
+    in either case of the escape."""
+    text = '{"n": [' + ", ".join(["18446744073709551616"] * count) + '], "b": "' + escape + '", "b": 1}'
+    for form in (text.encode(), text):
+        with pytest.raises(_json.JSONDecodeError):
+            _json.loads(form)

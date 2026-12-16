@@ -36,6 +36,7 @@ def _ratio(run: Callable[[], object], against: Callable[[], object]) -> float:
     already is frozen first, so that the collector walks what the decode makes and not what other tests left."""
     ours: list[float] = []
     theirs: list[float] = []
+    enabled = gc.isenabled()
     gc.collect()
     gc.freeze()
     try:
@@ -44,6 +45,8 @@ def _ratio(run: Callable[[], object], against: Callable[[], object]) -> float:
             theirs.append(timeit.Timer(against, "gc.enable()", timer=time.process_time).timeit(number=1))
     finally:
         gc.unfreeze()
+        if not enabled:
+            gc.disable()
     return min(ours) / min(theirs)
 
 

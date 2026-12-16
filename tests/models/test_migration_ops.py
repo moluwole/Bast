@@ -9,7 +9,11 @@ table's AUTOINCREMENT and its id counter, finds the table it copies only when it
 is, and warns when it cannot.
 """
 
+import itertools
+import textwrap
+from collections.abc import Iterator
 from typing import Any
+from uuid import UUID, uuid4
 
 import pytest
 from alembic.migration import MigrationContext
@@ -254,3 +258,194 @@ def test_an_attached_schema_does_not_take_main_s_setting() -> None:
                 batch.add_column(Column("b", String))
         sql = conn.execute(text("SELECT sql FROM aux.sqlite_master WHERE name = 'x'")).scalar_one()
         assert "AUTOINCREMENT" not in sql.upper()
+
+
+# `check_public_id_repeats`: a revision that moves a tenant model's public id to a key across the whole table first
+# checks no id is held twice (ticket 17tnw2bu6zd).
+
+
+_ORDER_NAMES = itertools.count()
+
+
+@pytest.fixture
+def orders(fresh_process: None) -> Iterator[None]:
+    """A tenant model `Order` (table `orders`) whose public id is `uid`."""
+    from bast import Model, field
+    from bast.models import registry
+    from tests.conftest import ALL_FEATURES
+
+    class Meta:
+        table = "orders"
+        public_id = "uid"
+
+    body = {
+        "__module__": __name__,
+        "__annotations__": {"uid": UUID, "code": str},
+        "uid": field(unique=True, default=uuid4, read_only=True),
+        "code": field(max_length=20, unique=True),
+        "Meta": Meta,
+    }
+    with registry._registry_snapshot():  # pyright: ignore[reportPrivateUsage]
+        # A class name of its own each time: the ORM's string lookup table keeps every name it has mapped.
+        Order: Any = type(f"Order{next(_ORDER_NAMES)}", (Model,), body)
+        registry.configure(features=frozenset(ALL_FEATURES))
+        try:
+            assert Order.__table__.name == "orders"
+            yield
+        finally:
+            registry.configure(features=frozenset(ALL_FEATURES))
+
+
+def _tablewide_script() -> ops.MigrationScript:
+    return ops.MigrationScript(
+        "rev",
+        ops.UpgradeOps(
+            ops=[
+                ops.ModifyTableOps(
+                    "orders",
+                    [
+                        ops.DropConstraintOp("uq_orders_organization_id_uid", "orders", type_="unique"),
+                        ops.CreateUniqueConstraintOp("uq_orders_uid", "orders", ["uid"]),
+                    ],
+                )
+            ]
+        ),
+        ops.DowngradeOps(
+            ops=[
+                ops.ModifyTableOps(
+                    "orders",
+                    [
+                        ops.DropConstraintOp("uq_orders_uid", "orders", type_="unique"),
+                        ops.CreateUniqueConstraintOp("uq_orders_organization_id_uid", "orders", ["organization_id", "uid"]),
+                    ],
+                )
+            ]
+        ),
+    )
+
+
+def _shape(operations: list[Any]) -> list[Any]:
+    return [
+        (type(op).__name__, getattr(op, "table", None) or getattr(op, "table_name", None), [_op_name(inner) for inner in getattr(op, "ops", [])])
+        for op in operations
+    ]
+
+
+def _op_name(op: Any) -> str | None:
+    return getattr(op, "constraint_name", None) or getattr(op, "index_name", None)
+
+
+def test_a_tablewide_public_id_key_is_checked_before_it_is_added(orders: None) -> None:
+    from bast.models.migrate import PublicIdRepeatsCheckOp, check_public_id_repeats
+
+    script = _tablewide_script()
+    downgrade = _shape(script.downgrade_ops_list[0].ops)
+    check_public_id_repeats(script)
+    upgrade = script.upgrade_ops_list[0].ops
+    assert _shape(upgrade) == [
+        ("PublicIdRepeatsCheckOp", "orders", []),
+        ("ModifyTableOps", "orders", ["uq_orders_uid", "uq_orders_organization_id_uid"]),
+    ]
+    assert isinstance(upgrade[0], PublicIdRepeatsCheckOp) and upgrade[0].column == "uid"
+    assert _shape(script.downgrade_ops_list[0].ops) == downgrade
+
+
+def test_drop_tables_whole_runs_the_check(orders: None) -> None:
+    """Every project's env.py calls `drop_tables_whole`: the step reaches existing projects through it."""
+    script = _tablewide_script()
+    drop_tables_whole(script)
+    assert _shape(script.upgrade_ops_list[0].ops)[0] == ("PublicIdRepeatsCheckOp", "orders", [])
+
+
+def test_a_unique_index_on_the_public_id_is_checked_too(orders: None) -> None:
+    from bast.models.migrate import check_public_id_repeats
+
+    script = ops.MigrationScript(
+        "rev",
+        ops.UpgradeOps(
+            ops=[
+                ops.ModifyTableOps(
+                    "orders",
+                    [
+                        ops.DropIndexOp("uq_orders_organization_id_uid", "orders"),
+                        ops.CreateIndexOp("uq_orders_uid", "orders", ["uid"], unique=True),
+                    ],
+                )
+            ]
+        ),
+        ops.DowngradeOps(ops=[]),
+    )
+    check_public_id_repeats(script)
+    assert _shape(script.upgrade_ops_list[0].ops) == [
+        ("PublicIdRepeatsCheckOp", "orders", []),
+        ("ModifyTableOps", "orders", ["uq_orders_uid", "uq_orders_organization_id_uid"]),
+    ]
+
+
+def test_other_unique_keys_and_new_tables_are_left_alone(orders: None) -> None:
+    from bast.models.migrate import check_public_id_repeats
+
+    script = ops.MigrationScript(
+        "rev",
+        ops.UpgradeOps(
+            ops=[
+                ops.ModifyTableOps(
+                    "orders",
+                    [
+                        ops.DropConstraintOp("uq_orders_organization_id_code", "orders", type_="unique"),
+                        ops.CreateUniqueConstraintOp("uq_orders_code", "orders", ["code"]),
+                        ops.CreateIndexOp("ix_orders_uid", "orders", ["uid"]),  # not unique
+                        ops.CreateUniqueConstraintOp("uq_orders_uid_code", "orders", ["uid", "code"]),
+                    ],
+                ),
+                ops.ModifyTableOps(  # a table no model has
+                    "elsewhere", [ops.CreateUniqueConstraintOp("uq_elsewhere_uid", "elsewhere", ["uid"])]
+                ),
+                ops.CreateTableOp("orders_new", [Column("uid", String(36), unique=True)]),
+            ]
+        ),
+        ops.DowngradeOps(ops=[]),
+    )
+    before = _shape(script.upgrade_ops_list[0].ops)
+    check_public_id_repeats(script)
+    assert _shape(script.upgrade_ops_list[0].ops) == before
+
+
+def _rendered_check() -> str:
+    from alembic.autogenerate import render_python_code
+
+    from bast.models.migrate import PublicIdRepeatsCheckOp
+
+    return render_python_code(ops.UpgradeOps(ops=[PublicIdRepeatsCheckOp("orders", "uid")]))
+
+
+def test_the_check_renders_plain_alembic_code() -> None:
+    code = _rendered_check()
+    assert "bast" not in code.replace("bast_", "")  # no `bast` import: a revision imports nothing from Bast
+    for part in ("GROUP BY", "HAVING COUNT(*) > 1", "raise RuntimeError(", "'orders'", "'uid'", "UPGRADE.md"):
+        assert part in code, (part, code)
+    assert "op.get_bind().dialect.identifier_preparer" in code
+
+
+def _run_check(conn: Connection) -> None:
+    from alembic import op
+
+    # `render_python_code` indents the body as in `upgrade()`, between its two marker comments.
+    code = textwrap.dedent("\n".join(line for line in _rendered_check().splitlines() if not line.startswith("# ###")))
+    with Operations.context(MigrationContext.configure(conn)):
+        exec(compile(code, "<revision>", "exec"), {"op": op, "sa": __import__("sqlalchemy")})  # noqa: S102
+
+
+def test_the_rendered_check_passes_unique_ids_and_stops_repeated_ones_without_the_value() -> None:
+    with create_engine("sqlite://").begin() as conn:
+        conn.execute(text("CREATE TABLE orders (id INTEGER PRIMARY KEY, organization_id INTEGER, uid VARCHAR)"))
+        conn.execute(text("INSERT INTO orders (organization_id, uid) VALUES (1, 'secret-a'), (2, 'secret-b')"))
+        _run_check(conn)
+        conn.execute(text("INSERT INTO orders (organization_id, uid) VALUES (2, 'secret-a'), (3, 'secret-a')"))
+        conn.execute(text("INSERT INTO orders (organization_id, uid) VALUES (1, 'secret-c'), (3, 'secret-c')"))
+        with pytest.raises(RuntimeError) as raised:
+            _run_check(conn)
+    message = str(raised.value)
+    assert message.startswith("orders: 2 public id(s) in column uid are held by more than one row"), message
+    assert "Public ids unique across the whole table" in message and "UPGRADE.md" in message
+    assert "secret" not in message

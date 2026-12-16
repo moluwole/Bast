@@ -98,12 +98,13 @@ def test_every_public_id_is_unique_across_the_table() -> None:
             checked = 0
             for model in registry.models.values():
                 public = model.__bast__.public_id
-                if public is None:
+                if public is None or not hasattr(model, "__table__"):  # unmapped: its feature is off
                     continue
                 checked += 1
                 keys = _key_columns(model.__table__.name)
                 assert [public] in keys, model
                 assert not any(public in key and len(key) > 1 for key in keys), model
+                assert f"uq_{model.__table__.name}_{public}" in {item.name for item in model.__table__.constraints}
             assert checked > 5
             assert Inherited.__bast__.tenant and Slugged.__bast__.tenant
             assert Slugged.__bast__.public_id == "slug" and Inherited.__bast__.public_id == "uid"

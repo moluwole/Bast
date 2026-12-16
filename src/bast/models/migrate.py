@@ -17,7 +17,21 @@ from alembic.autogenerate import renderers
 from alembic.autogenerate.compare import comparators
 from alembic.operations import ops as alembic_ops
 from alembic.util import DispatchPriority, PriorityDispatchResult
-from sqlalchemy import Boolean, CheckConstraint, DateTime, DefaultClause, Index, Table, Text, event, text, types
+from sqlalchemy import (
+    Boolean,
+    CheckConstraint,
+    Column,
+    DateTime,
+    DefaultClause,
+    Index,
+    MetaData,
+    Table,
+    Text,
+    UniqueConstraint,
+    event,
+    text,
+    types,
+)
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.exc import CompileError
 from sqlalchemy.schema import AddConstraint, CreateIndex, DropConstraint, DropIndex
@@ -199,13 +213,130 @@ def drop_tables_whole(script: Any) -> None:
     index a foreign key still needs (error 1553), so an initial migration could not be rolled back there.
     `script` is the `MigrationScript` Alembic hands `process_revision_directives`; it is changed in place.
 
-    It also runs `key_app_wide_ai_limits`, Bast's other rewrite of a revision: every project's `env.py` calls this
-    function (it is written once, from the template, and never overwritten), so a step added here reaches the
-    projects that exist already.
+    It also runs Bast's other rewrites of a revision: every project's `env.py` calls this function (it is written
+    once, from the template, and never overwritten), so a step added here reaches the projects that exist already.
+
+    - `key_app_wide_ai_limits`: the app-wide `bast_ai_limits` rows merged into one keyed 0;
+    - `check_public_id_repeats`: a check for public ids held by more than one row, before a public id's key across
+      the whole table is added.
     """
     for container in (*script.upgrade_ops_list, *script.downgrade_ops_list):
         container.ops = _without_index_drops_of_dropped_tables(container.ops)
     key_app_wide_ai_limits(script)
+    check_public_id_repeats(script)
+
+
+class PublicIdRepeatsCheckOp(alembic_ops.MigrateOperation):
+    """Stop the upgrade, before a model's public id gets its key across the whole table, if any id in `column` of
+    `table` is held by more than one row (rows of different organizations: the old key was per organization).
+    The error names the table, the column and how many ids repeat, never an id (migration output ends up in CI
+    and deploy logs), and points to UPGRADE.md, which gives the query that lists them. Rendered as plain Alembic
+    code (`_render_public_id_repeats_check`): a revision imports nothing from Bast."""
+
+    def __init__(self, table: str, column: str, schema: str | None = None) -> None:
+        self.table = table
+        self.column = column
+        self.schema = schema
+
+    def reverse(self) -> alembic_ops.MigrateOperation:
+        # `check_public_id_repeats` adds it to an upgrade after autogenerate has made the downgrade from the
+        # upgrade's reverse, so nothing reverses it; a downgrade needs no check (the per-organization key is looser).
+        raise NotImplementedError("a public id repeats check has no reverse: the downgrade needs none")
+
+    def to_diff_tuple(self) -> tuple[Any, ...]:
+        return ("check_public_id_repeats", self.schema, self.table, self.column)
+
+
+_REPEATS_GUIDE = "See 'Public ids unique across the whole table' in UPGRADE.md."
+
+
+@renderers.dispatch_for(PublicIdRepeatsCheckOp)
+def _render_public_id_repeats_check(autogen_context: Any, op: PublicIdRepeatsCheckOp) -> list[str]:
+    table, column = op.table, op.column
+    comment = f"Bast: stop if a public id in {table}.{column} is held by more than one row"
+    message = (
+        f"{table}: {{bast_repeated}} public id(s) in column {column} are held by more than one row (in different "
+        f"organizations); a public id must be unique across the whole table. {_REPEATS_GUIDE}"
+    )
+    return [
+        f"# {comment.encode('unicode_escape').decode('ascii')}",
+        "bast_quote = op.get_bind().dialect.identifier_preparer.quote",
+        "bast_repeated = op.get_bind().exec_driver_sql(",
+        f"    'SELECT COUNT(*) FROM (SELECT ' + bast_quote({column!r}) + ' FROM ' + bast_quote({table!r})",
+        f"    + ' GROUP BY ' + bast_quote({column!r}) + ' HAVING COUNT(*) > 1) bast_repeated'",
+        ").scalar()",
+        "if bast_repeated:",
+        f"raise RuntimeError(f{message!r})",
+        "",
+        "",
+    ]
+
+
+def check_public_id_repeats(script: Any) -> None:
+    """Check for repeated public ids before a revision's upgrade adds a public id's key across the whole table.
+
+    A tenant model's public id was unique per organization (`uq_<table>_organization_id_<field>`); it is now unique
+    across the whole table (`uq_<table>_<field>`, ticket 17tnw2bu6zd). For an existing table autogenerate writes
+    the key's change in a `ModifyTableOps`; in each one (main schema) that adds a unique constraint or unique index
+    over exactly a model's public id column (the registry's models), this puts a `PublicIdRepeatsCheckOp` before
+    it and moves the adds before the operations' drops, so on a database whose DDL is not transactional (MySQL,
+    MariaDB) an add that fails leaves the old key in place. A new table (`CreateTableOp`) has no rows: no check.
+    A `ModifyTableOps` that adds the column itself is left alone too (the column has no ids yet).
+
+    The downgrade is left as it is: it puts back the per-organization key, which is looser. Not idempotent (a
+    second run adds a second check), so it has one caller, `drop_tables_whole`. `script` is the `MigrationScript`
+    Alembic hands `process_revision_directives`; it is changed in place.
+    """
+    from bast.models import registry  # here: the registry imports the models, which this module's callers load
+
+    public_ids = {
+        model.__bast__.table_name: public_id  # a model whose feature is off has no table: none of its ops are here
+        for model in registry.models.values()
+        if (public_id := model.__bast__.public_id) is not None
+    }
+    for container in script.upgrade_ops_list:
+        checked: list[Any] = []
+        for op in container.ops:
+            column = _tablewide_public_id(op, public_ids)
+            if column is not None:
+                checked.append(PublicIdRepeatsCheckOp(op.table_name, column))
+                op.ops = _adds_before_drops(op.ops, column)
+            checked.append(op)
+        container.ops = checked
+
+
+def _tablewide_public_id(op: Any, public_ids: dict[str, str]) -> str | None:
+    """The public id column whose key across the table `op` adds to an existing table, if it adds one."""
+    if not isinstance(op, alembic_ops.ModifyTableOps) or op.schema is not None:
+        return None
+    column = public_ids.get(op.table_name)
+    if column is None:
+        return None
+    if any(isinstance(inner, alembic_ops.AddColumnOp) and inner.column.name == column for inner in op.ops):
+        return None
+    return column if any(_adds_key_over(inner, column) for inner in op.ops) else None
+
+
+def _adds_key_over(op: Any, column: str) -> bool:
+    if isinstance(op, alembic_ops.CreateIndexOp):
+        return bool(op.unique) and _column_names(op.columns) == [column]
+    if isinstance(op, alembic_ops.CreateUniqueConstraintOp):
+        return _column_names(op.columns) == [column]
+    return False
+
+
+def _column_names(columns: Any) -> list[str]:
+    return [str(getattr(item, "name", item)) for item in columns]
+
+
+def _adds_before_drops(operations: list[Any], column: str) -> list[Any]:
+    adds = [inner for inner in operations if _adds_key_over(inner, column)]
+    rest = [inner for inner in operations if not _adds_key_over(inner, column)]
+    drops = (alembic_ops.DropConstraintOp, alembic_ops.DropIndexOp)
+    first_drop = next((at for at, inner in enumerate(rest) if isinstance(inner, drops)), None)
+    if first_drop is None:
+        return operations
+    return [*rest[:first_drop], *adds, *rest[first_drop:]]
 
 
 _AI_LIMITS = "bast_ai_limits"
@@ -949,7 +1080,89 @@ def quiet_expression_index_warnings(autogen_context: Any, upgrade_ops: Any, sche
     return PriorityDispatchResult.CONTINUE
 
 
+
+def compare_sqlserver_public_id_keys(autogen_context: Any, upgrade_ops: Any, schemas: Any) -> Any:
+    """On SQL Server, the change of a model's public id key from per organization to across the whole table
+    (ticket 17tnw2bu6zd), which Alembic cannot see there: SQL Server's dialect does not reflect unique constraints
+    (`get_unique_constraints` is not implemented), so Alembic compares none, and never adds or drops one.
+
+    For each existing table (main schema) of a model with a public id whose declared key over exactly that column
+    (`uq_<table>_<field>`) the table lacks, this adds it and drops the per-organization key an earlier Bast made
+    (`uq_<table>_organization_id_<field>`, over `organization_id` and the field), if the table has it: one
+    `ModifyTableOps`, which `check_public_id_repeats` then puts its check before. Nothing else is compared: once the
+    key is there, the next autogenerate finds nothing. Registered on Alembic's shared comparators, after Alembic's
+    own (`DispatchPriority.LAST`), as `compare_table_schema` is."""
+    connection = autogen_context.connection
+    if connection is None or autogen_context.metadata is None or connection.dialect.name != "mssql":
+        return PriorityDispatchResult.CONTINUE
+    from bast.models import registry  # here: the registry imports the models, which this module's callers load
+
+    public_ids = {
+        model.__bast__.table_name: public_id
+        for model in registry.models.values()
+        if (public_id := model.__bast__.public_id) is not None
+    }
+    inspector = sa_inspect(connection)
+    existing = set(inspector.get_table_names())
+    for table in autogen_context.sorted_tables:
+        column = public_ids.get(table.name)
+        if column is None or table.schema is not None or table.name not in existing:
+            continue
+        key = next(
+            (
+                item
+                for item in table.constraints
+                if isinstance(item, UniqueConstraint) and [c.name for c in item.columns] == [column]
+            ),
+            None,
+        )
+        if key is None or not autogen_context.run_object_filters(table, table.name, "table", False, None):
+            continue
+        if column not in {item["name"] for item in inspector.get_columns(table.name)}:
+            continue  # the column is new: Alembic adds it, with its key
+        reflected = _sqlserver_unique_keys(connection, table.name)
+        if str(key.name) in reflected:
+            continue
+        operations: list[Any] = [alembic_ops.CreateUniqueConstraintOp.from_constraint(key)]
+        old = f"uq_{table.name}_organization_id_{column}"
+        declared = {str(item.name) for item in table.constraints} | {str(index.name) for index in table.indexes}
+        if old not in declared and old in reflected and reflected[old][0] == ("organization_id", column):
+            operations.append(_old_public_id_key_drop(table.name, old, column, is_constraint=reflected[old][1]))
+        upgrade_ops.ops.append(alembic_ops.ModifyTableOps(table.name, operations))
+    return PriorityDispatchResult.CONTINUE
+
+
+_SQLSERVER_UNIQUE_KEYS: Final = (
+    "SELECT i.name, i.is_unique_constraint, c.name FROM sys.indexes i "
+    "JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id "
+    "JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id "
+    "WHERE i.object_id = OBJECT_ID(:table) AND i.is_unique = 1 AND i.is_primary_key = 0 AND ic.is_included_column = 0 "
+    "ORDER BY i.name, ic.key_ordinal"
+)
+
+
+def _sqlserver_unique_keys(connection: Connection, table: str) -> dict[str, tuple[tuple[str, ...], bool]]:
+    """`table`'s unique keys on SQL Server: name -> (columns in order, whether it is a constraint, not an index)."""
+    found: dict[str, tuple[tuple[str, ...], bool]] = {}
+    quoted = connection.dialect.identifier_preparer.quote(table)
+    for name, is_constraint, column in connection.execute(text(_SQLSERVER_UNIQUE_KEYS), {"table": quoted}):
+        columns, _ = found.get(str(name), ((), bool(is_constraint)))
+        found[str(name)] = ((*columns, str(column)), bool(is_constraint))
+    return found
+
+
+def _old_public_id_key_drop(table: str, name: str, column: str, *, is_constraint: bool) -> Any:
+    """The drop of an earlier Bast's per-organization public id key, made from its definition so the downgrade
+    can create it again."""
+    scratch = Table(table, MetaData(), Column("organization_id", types.Integer()), Column(column, types.String()))
+    if is_constraint:
+        return alembic_ops.DropConstraintOp.from_constraint(
+            UniqueConstraint(scratch.c.organization_id, scratch.c[column], name=name)
+        )
+    return alembic_ops.DropIndexOp.from_index(Index(name, scratch.c.organization_id, scratch.c[column], unique=True))
+
 _PLAIN_NAME: Final = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 comparators.dispatch_for("schema", priority=DispatchPriority.FIRST)(quiet_expression_index_warnings)
 comparators.dispatch_for("schema", priority=DispatchPriority.LAST)(compare_table_schema)
+comparators.dispatch_for("schema", priority=DispatchPriority.LAST)(compare_sqlserver_public_id_keys)

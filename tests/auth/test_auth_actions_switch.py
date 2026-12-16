@@ -21,6 +21,7 @@ from bast.database import engine as bast_db
 from bast.errors import ConfigurationError
 from bast.testing import TestClient
 from bast.testing.database import create_tables, drop_tables, test_database_url
+from tests.support.mcp import error, mcp_client, running
 
 OWN_AUTH = "tests.apps.own_auth"
 WHO = "tests.apps.testing_auth_app"
@@ -244,7 +245,7 @@ def test_app_login_refused_while_builtin_on(settings: Settings, tmp_path: Path, 
         _app(settings, tmp_path, modules=[OWN_AUTH])
     message = str(raised.value)
     assert "auth_actions={'login': False}" in message
-    assert "Login" in message
+    assert "(tests.apps.own_auth.Login)" in message  # the app's class, never to be confused with Bast's `Login`
     assert "has the name of Bast's built-in 'login' action" in message
 
 
@@ -435,3 +436,44 @@ def test_config_file_switch_needs_auth(switch_config: Path, settings: Settings, 
     (switch_config / "app.py").write_text('features = ["database"]\nauth_actions = False\n')
     with pytest.raises(ConfigurationError, match="needs the 'auth' feature"):
         Bast(settings=settings, config_package="switchconfig")
+
+
+# --- the MCP door ---------------------------------------------------------------------------------------
+
+
+def _fake_switchable_tool() -> None:
+    """Declare a built-in-looking (module `bast.`) tool that `logout` switches off: no built-in is a tool today."""
+
+    class FakeBuiltinTool(Action):
+        """A switchable built-in offered as an MCP tool."""
+
+        __module__ = "bast.auth.fake"
+        __bast_switch__ = "logout"
+        name = "fake_builtin_tool"
+        policy = "public"
+        tool = True
+        mutates = False
+
+        async def handle(self, ctx: Context) -> str:
+            return "served"
+
+    del FakeBuiltinTool
+
+
+async def _tools(app: Bast) -> set[str]:
+    async with running(app), mcp_client(app) as client:
+        return {tool.name for tool in (await client.list_tools()).tools}
+
+
+async def test_switched_off_tool_not_offered(settings: Settings, tmp_path: Path, fresh_process: None) -> None:
+    _fake_switchable_tool()
+    app = _app(settings, tmp_path, features=(*FEATURES, "mcp"), auth_actions={"logout": False})
+    assert "fake_builtin_tool" not in await _tools(app)
+    async with running(app), mcp_client(app) as client:
+        assert error(await client.call_tool("fake_builtin_tool", {}))["code"] == "not_found"
+
+
+async def test_switchable_tool_offered_while_on(settings: Settings, tmp_path: Path, fresh_process: None) -> None:
+    _fake_switchable_tool()
+    app = _app(settings, tmp_path, features=(*FEATURES, "mcp"))
+    assert "fake_builtin_tool" in await _tools(app)

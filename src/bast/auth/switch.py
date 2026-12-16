@@ -83,7 +83,7 @@ def chosen_specs(candidates: Iterable[ActionSpec], features: frozenset[str], off
     for spec in chosen:
         if spec.switch is not None and (mine := apps.get(spec.name)) is not None:
             raise ConfigurationError(
-                f"Action {spec.name!r} ({mine.action_cls.__qualname__}) has the name of Bast's built-in "
+                f"Action {spec.name!r} ({mine.action_cls.__module__}.{mine.action_cls.__qualname__}) has the name of Bast's built-in "
                 f"{spec.name!r} action, which this app serves: turn Bast's off with "
                 f"auth_actions={{{spec.switch!r}: False}} (Bast(auth_actions=...) or auth_actions in config/app.py), "
                 "or give yours another name"

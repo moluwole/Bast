@@ -463,10 +463,10 @@ class _Converter:
         return _ANY
 
     def compile(self, tp: Any) -> _ConvertNode | None:  # noqa: C901, PLR0911, PLR0912  (one branch per kind of annotation)
-        from bast.output_types import is_object_output
+        from bast.output_types import bare, is_object_output, reshapes
 
         while typing.get_origin(tp) is Annotated:
-            if any(_reshapes(item) for item in tp.__metadata__):
+            if any(reshapes(item) for item in tp.__metadata__):
                 return self.any()
             tp = typing.get_args(tp)[0]
         if isinstance(tp, typing.TypeAliasType):
@@ -511,7 +511,7 @@ class _Converter:
         if origin in (set, frozenset) or (origin is tuple and len(args) == 2 and args[1] is Ellipsis):
             item = self.compile(args[0])
             return None if item is None and self.verify else _AsList(item)
-        if origin is dict and len(args) == 2 and _bare(args[0]) is str:
+        if origin is dict and len(args) == 2 and bare(args[0]) is str:
             value = self.compile(args[1])
             return None if value is None else _DictValues(value)
         return self.any()
@@ -649,33 +649,15 @@ def _generate_converter(root: _ConvertNode, objects: dict[type, list[tuple[str, 
     return cast(Callable[[Any], Any], namespace["_root"])
 
 
-def _bare(tp: Any) -> Any:
-    while typing.get_origin(tp) is Annotated:
-        tp = typing.get_args(tp)[0]
-    return tp
-
-
-def _reshapes(metadata: Any) -> bool:
-    """Whether an `Annotated` item makes a dump differ from what its type foretells (a serializer of its own,
-    `SerializeAsAny`)."""
-    from pydantic import PlainSerializer, SerializeAsAny, WrapSerializer
-
-    reshaping = cast(tuple[type, ...], (PlainSerializer, WrapSerializer, SerializeAsAny))
-    return isinstance(metadata, reshaping)
-
-
 def _dump_fields(cls: type) -> list[tuple[str, Any]] | None:
     """The (key, annotation) of each field the Python-mode dump of the object class `cls` holds, or None when the
     declared fields cannot foretell its dump: a custom serializer, extra fields (`extra="allow"`), keys renamed by
     an alias (a dataclass or TypedDict), or annotations that cannot be resolved."""
-    from bast.output_types import object_fields
+    from bast.output_types import dump_unforeseen, object_fields, reshapes
 
-    decorators = getattr(cls, "__pydantic_decorators__", None)
-    if decorators is not None and (decorators.model_serializers or decorators.field_serializers):
+    if dump_unforeseen(cls):
         return None
     config = cast(dict[str, Any], getattr(cls, "model_config", None) or getattr(cls, "__pydantic_config__", None) or {})
-    if config.get("extra") == "allow":
-        return None
     by_alias = config.get("serialize_by_alias") is True
     if not issubclass(cls, BaseModel) and (by_alias or config.get("alias_generator") is not None):
         return None
@@ -692,7 +674,7 @@ def _dump_fields(cls: type) -> list[tuple[str, Any]] | None:
             return None
         key = (alias or item.name) if by_alias else item.name
         metadata = cast(list[Any], getattr(info, "metadata", None) or [])
-        fields.append((key, Any if any(_reshapes(entry) for entry in metadata) else item.annotation))
+        fields.append((key, Any if any(reshapes(entry) for entry in metadata) else item.annotation))
     return fields
 
 

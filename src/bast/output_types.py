@@ -462,7 +462,7 @@ class _Compiler:
                 inner = None  # "not None" is the field's own check
             elif isinstance(inner, _OrNone):
                 inner = inner.inner
-            label = type_label(_bare(field.annotation))
+            label = type_label(bare(field.annotation))
             if mapping and not field.may_be_missing:
                 required.add(field.name)
             if nullable and inner is None:
@@ -475,7 +475,8 @@ class _Compiler:
         return _Object(cls)
 
 
-def _bare(tp: Any) -> Any:
+def bare(tp: Any) -> Any:
+    """`tp` without its `Annotated` wrappers."""
     while typing.get_origin(tp) is Annotated:
         tp = typing.get_args(tp)[0]
     return tp
@@ -874,20 +875,32 @@ def annotation_may_hold_records(tp: Any) -> bool:
 _CONTAINERS: Final = (list, tuple, set, frozenset, dict)
 
 
-def _reshapes(metadata: Any) -> bool:
+def has_serializer(metadata: Any) -> bool:
+    """Whether an `Annotated` item is a serializer of its own (`PlainSerializer`, `WrapSerializer`)."""
+    from pydantic import PlainSerializer, WrapSerializer
+
+    return isinstance(metadata, PlainSerializer | WrapSerializer)
+
+
+def reshapes(metadata: Any) -> bool:
     """Whether an `Annotated` item makes a dump differ from what its type foretells: a serializer of its own,
-    `SerializeAsAny`."""
-    from pydantic import PlainSerializer, SerializeAsAny, WrapSerializer
+    `SerializeAsAny` (a subclass's own fields). The one statement of it: `may_hold_records`, the JSON conversion
+    (`serialization._Converter`) and the shape scan's reach all follow it."""
+    from pydantic import SerializeAsAny
 
-    reshaping = cast(tuple[type, ...], (PlainSerializer, WrapSerializer, SerializeAsAny))
-    return isinstance(metadata, reshaping)
+    return has_serializer(metadata) or isinstance(metadata, cast(type, SerializeAsAny))
 
 
-def _dump_unforeseen(cls: type) -> bool:
-    """Whether the dump of the object class `cls` can hold what its fields' types do not say: extra fields
-    (`extra="allow"`) or a custom serializer's output."""
+def serializes_itself(cls: type) -> bool:
+    """Whether the class `cls` has a `model_serializer` or a `field_serializer`: its dump is that code's."""
     decorators = getattr(cls, "__pydantic_decorators__", None)
-    if decorators is not None and (decorators.model_serializers or decorators.field_serializers):
+    return decorators is not None and bool(decorators.model_serializers or decorators.field_serializers)
+
+
+def dump_unforeseen(cls: type) -> bool:
+    """Whether the dump of the object class `cls` can hold what its fields' types do not say: a custom serializer's
+    output (`serializes_itself`) or extra fields (`extra="allow"`)."""
+    if serializes_itself(cls):
         return True
     config = cast(dict[str, Any], getattr(cls, "model_config", None) or getattr(cls, "__pydantic_config__", None) or {})
     return config.get("extra") == "allow"
@@ -895,7 +908,7 @@ def _dump_unforeseen(cls: type) -> bool:
 
 def _holds(tp: Any, seen: set[int]) -> bool:  # noqa: C901  (one branch per kind of annotation)
     while typing.get_origin(tp) is Annotated:
-        if any(_reshapes(item) for item in tp.__metadata__):
+        if any(reshapes(item) for item in tp.__metadata__):
             return True
         tp = typing.get_args(tp)[0]
     if tp is Any or tp is object or isinstance(tp, str | typing.ForwardRef | typing.TypeVar | typing.TypeAliasType):
@@ -911,14 +924,14 @@ def _holds(tp: Any, seen: set[int]) -> bool:  # noqa: C901  (one branch per kind
         if id(tp) in seen:
             return False
         seen.add(id(tp))
-        if _dump_unforeseen(tp):
+        if dump_unforeseen(tp):
             return True
         found = object_fields(tp)
         if found is None:
             return True
         for field in found:
             metadata = cast(list[Any], getattr(field.info, "metadata", None) or [])
-            if any(_reshapes(item) for item in metadata) or _holds(field.annotation, seen):
+            if any(reshapes(item) for item in metadata) or _holds(field.annotation, seen):
                 return True
         return False
     if _is_page(tp):

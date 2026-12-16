@@ -168,3 +168,14 @@ def test_the_graphql_presenter_takes_a_dict_only() -> None:
     assert present({"name": "x"}, caller) is not None
     with pytest.raises(ResultMismatch, match="got mappingproxy"):
         present(MappingProxyType({"name": "x"}), caller)
+
+
+def test_the_rules_for_trusting_a_class_have_one_copy() -> None:
+    """Which classes and fields a dump does not follow from (custom serializers, `SerializeAsAny`, extra fields)
+    is said once, in `output_types`: the JSON conversion, the record walk and GraphQL import it (Cody L2, round 3)."""
+    from bast import graphql, output_types
+
+    for name in ("_reshapes", "_bare", "_dump_unforeseen"):
+        assert not hasattr(serialization, name) and not hasattr(output_types, name) and not hasattr(graphql, name), name
+    assert graphql.has_serializer is output_types.has_serializer
+    assert graphql.serializes_itself is output_types.serializes_itself

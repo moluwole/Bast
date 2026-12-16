@@ -195,7 +195,8 @@ from bast.doors import (
 from bast.errors import BastError, Busy, ConfigurationError, InvalidInput, TooLarge
 from bast.hooks import Caller, get_hooks
 from bast.json_depth import too_deep, too_deep_message
-from bast.output_types import contains_object_output, is_object_output, object_fields, typeddict_required_keys, valid_graphql_name
+from bast.output_types import bare, contains_object_output, has_serializer, is_object_output, object_fields, serializes_itself
+from bast.output_types import typeddict_required_keys, valid_graphql_name
 from bast.output_types import is_typeddict as _is_typeddict
 from bast.serialization import ResultMismatch, json_values, result_mismatch, to_jsonable
 from bast.settings import Settings
@@ -317,10 +318,7 @@ _SCALARS: Final[dict[object, ScalarDefinition]] = {
 UPLOAD_TYPE_NAME: Final = "Upload"
 
 
-def _strip_annotated(tp: Any) -> Any:
-    while get_origin(tp) is Annotated:
-        tp = get_args(tp)[0]
-    return tp
+_strip_annotated: Final = bare
 
 
 def _unwrap_optional(tp: Any) -> tuple[Any, bool]:
@@ -646,9 +644,7 @@ class _OutputField:
 
 def _custom_serializer(tp: Any) -> bool:
     """Whether a `PlainSerializer` or `WrapSerializer` sits anywhere inside the annotation `tp`."""
-    from pydantic import PlainSerializer, WrapSerializer
-
-    if get_origin(tp) is Annotated and any(isinstance(item, PlainSerializer | WrapSerializer) for item in tp.__metadata__):
+    if get_origin(tp) is Annotated and any(has_serializer(item) for item in tp.__metadata__):
         return True
     return any(_custom_serializer(arg) for arg in get_args(tp))
 
@@ -678,10 +674,9 @@ def _output_fields(cls: type) -> list[_OutputField] | None:
     dataclass default or in `Annotated`); a key that is not required (`NotRequired`, or every key with
     `total=False`, read from the resolved annotations: `output_types.typeddict_required_keys`) may be
     missing."""
-    from pydantic import BaseModel, PlainSerializer, WrapSerializer
+    from pydantic import BaseModel
 
-    decorators = getattr(cls, "__pydantic_decorators__", None)
-    if decorators is not None and (decorators.model_serializers or decorators.field_serializers):
+    if serializes_itself(cls):
         return None
     fields: list[_OutputField] = []
     if issubclass(cls, BaseModel):
@@ -691,7 +686,7 @@ def _output_fields(cls: type) -> list[_OutputField] | None:
                 continue
             if getattr(info, "exclude_if", None) is not None:  # left out per value: no static field can follow
                 return None
-            if any(isinstance(item, PlainSerializer | WrapSerializer) for item in info.metadata):
+            if any(has_serializer(item) for item in info.metadata):
                 return None
             if _custom_serializer(info.annotation):
                 return None

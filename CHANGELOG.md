@@ -135,6 +135,10 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Fixed
 
+- **A slowdown on organization-scoped requests**: the organization step's membership query is built once. Each
+  organization-scoped request built and hashed that statement anew, about 75 microseconds of Python a request;
+  it is now built once per configuration and run with the request's user and organization as bound values.
+  The query, its results and every refusal are unchanged.
 - **A broken CHECK constraint on MySQL and MariaDB** (errors 3819 and 4025, which their driver raises as an
   `OperationalError`) is now `InvalidInput` (REST 422) on every door, as on the other databases, instead of
   `internal_error`.

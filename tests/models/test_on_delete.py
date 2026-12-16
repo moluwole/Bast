@@ -7,12 +7,20 @@ values are accepted, and only a belongs-to takes the option.
 from collections.abc import Iterator
 
 import pytest
+import sqlalchemy as sa
+from sqlalchemy.dialects import mssql, mysql, oracle, postgresql
+from sqlalchemy.schema import AddConstraint, CreateTable
 
 from bast import HasMany, Model, field
+from bast.database import Database
 from bast.errors import ConfigurationError
 from bast.models import registry
+from bast.models.on_delete import Referrer
+from tests.conftest import ALL_FEATURES
 
 pytestmark = pytest.mark.filterwarnings("ignore:This declarative base already contains a class")
+
+ALL = frozenset(ALL_FEATURES)
 
 
 @pytest.fixture(autouse=True)
@@ -117,3 +125,174 @@ def test_an_abstract_base_passes_it_to_each_child() -> None:
 
     for child in (OdProduct, OdOrder):
         assert child.__bast__.declared_relations["created_by"].on_delete == "set_null"
+
+
+# --- The foreign key and its DDL (Task 2) ---
+
+
+def _stamped() -> dict[str, type[Model]]:
+    """Mayventory's shape: two set_null stamps to one table, plus a set_null self-reference."""
+
+    class OdAuthor(Model):
+        name: str
+
+        class Meta:
+            global_model = True
+
+    class OdEntry(Model):
+        title: str
+        created_by: OdAuthor | None = field(on_delete="set_null")
+        updated_by: OdAuthor | None = field(on_delete="set_null")
+        parent: "OdEntry | None" = field(on_delete="set_null")
+
+        class Meta:
+            global_model = True
+
+    registry.configure(features=ALL)
+    return {"author": OdAuthor, "entry": OdEntry}
+
+
+def _foreign_key(model: type[Model], column: str) -> sa.ForeignKeyConstraint:
+    [constraint] = [
+        constraint
+        for constraint in model.__table__.constraints
+        if isinstance(constraint, sa.ForeignKeyConstraint) and constraint.column_keys == [column]
+    ]
+    return constraint
+
+
+@pytest.mark.parametrize(
+    ("action", "clause"), [("set_null", "SET NULL"), ("cascade", "CASCADE"), ("restrict", "RESTRICT"), (None, None)]
+)
+def test_the_foreign_key_carries_the_clause(action: str | None, clause: str | None) -> None:
+    class OdShelf(Model):
+        title: str
+
+        class Meta:
+            global_model = True
+
+    class OdBook(Model):
+        shelf: OdShelf | None = field(on_delete=action)  # pyright: ignore[reportArgumentType]
+
+        class Meta:
+            global_model = True
+
+    registry.configure(features=ALL)
+    assert _foreign_key(OdBook, "shelf_id").ondelete == clause
+
+
+def test_sql_server_ddl_leaves_it_out_and_postgres_keeps_it() -> None:
+    entry = _stamped()["entry"]
+    table = entry.__table__
+    assert "ON DELETE" not in str(CreateTable(table).compile(dialect=mssql.dialect()))
+    assert str(CreateTable(table).compile(dialect=postgresql.dialect())).count("ON DELETE SET NULL") == 3
+    fk = _foreign_key(entry, "created_by_id")
+    assert "ON DELETE" not in str(AddConstraint(fk).compile(dialect=mssql.dialect()))
+    assert "ON DELETE SET NULL" in str(AddConstraint(fk).compile(dialect=mysql.dialect()))
+    assert fk.ondelete == "SET NULL"  # the metadata's own constraint is unchanged
+
+
+@pytest.mark.parametrize(("action", "kept"), [("restrict", False), ("cascade", True), ("set_null", True)])
+def test_oracle_drops_only_restrict(action: str, kept: bool) -> None:
+    class OdShelf(Model):
+        title: str
+
+        class Meta:
+            global_model = True
+
+    class OdBook(Model):
+        shelf: OdShelf | None = field(on_delete=action)  # pyright: ignore[reportArgumentType]
+
+        class Meta:
+            global_model = True
+
+    registry.configure(features=ALL)
+    ddl = str(CreateTable(OdBook.__table__).compile(dialect=oracle.dialect()))
+    assert ("ON DELETE" in ddl) is kept
+    assert _foreign_key(OdBook, "shelf_id").ondelete is not None
+
+
+def test_referrers_are_indexed_on_the_target() -> None:
+    shapes = _stamped()
+    author, entry = shapes["author"], shapes["entry"]
+    assert author.__bast__.referrers == (
+        Referrer(model=entry, column="created_by_id", action="set_null"),
+        Referrer(model=entry, column="updated_by_id", action="set_null"),
+    )
+    assert entry.__bast__.referrers == (Referrer(model=entry, column="parent_id", action="set_null"),)
+
+
+def test_a_relation_without_on_delete_is_not_a_referrer() -> None:
+    class OdShelf(Model):
+        title: str
+
+        class Meta:
+            global_model = True
+
+    class OdBook(Model):  # pyright: ignore[reportUnusedClass]
+        shelf: OdShelf | None
+
+        class Meta:
+            global_model = True
+
+    registry.configure(features=ALL)
+    assert OdShelf.__bast__.referrers == ()
+
+
+def test_a_target_configured_earlier_gets_its_referrers() -> None:
+    class OdShelf(Model):
+        title: str
+
+        class Meta:
+            global_model = True
+
+    registry.configure(features=ALL)
+    assert OdShelf.__bast__.referrers == ()
+
+    class OdBook(Model):
+        shelf: OdShelf | None = field(on_delete="cascade")
+
+        class Meta:
+            global_model = True
+
+    registry.configure(features=ALL)
+    assert OdShelf.__bast__.referrers == (Referrer(model=OdBook, column="shelf_id", action="cascade"),)
+
+
+def test_a_relation_whose_feature_is_off_is_not_a_referrer() -> None:
+    class OdShelf(Model):
+        title: str
+
+        class Meta:
+            global_model = True
+
+    class OdBook(Model):
+        shelf: OdShelf | None = field(on_delete="set_null", requires="audit")
+
+        class Meta:
+            global_model = True
+
+    registry.configure(features=ALL)
+    assert OdShelf.__bast__.referrers == (Referrer(model=OdBook, column="shelf_id", action="set_null"),)
+    registry.configure(features=ALL - {"audit"})
+    try:
+        assert OdShelf.__bast__.referrers == ()
+        assert "shelf_id" not in OdBook.__table__.c
+    finally:
+        registry.configure(features=ALL)
+
+
+async def test_created_tables_on_the_test_database(database: Database) -> None:
+    """`create_all` takes two set_null stamps to one table and a self-reference: on SQL Server too, where the
+    clause would be error 1785 ("may cause cycles or multiple cascade paths")."""
+    shapes = _stamped()
+    tables = [shapes["author"].__table__, shapes["entry"].__table__]
+    async with database.engine.begin() as conn:
+        await conn.run_sync(lambda sync: registry.metadata.create_all(sync, tables=tables))
+    try:
+        async with database.engine.connect() as conn:
+            names = await conn.run_sync(lambda sync: sa.inspect(sync).get_table_names())
+        assert {"od_authors", "od_entries"} <= set(names)
+    finally:
+        async with database.engine.begin() as conn:
+            await conn.run_sync(lambda sync: registry.metadata.drop_all(sync, tables=tables))

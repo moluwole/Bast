@@ -24,6 +24,7 @@ from sqlalchemy.orm import column_property, relationship, strategies
 from sqlalchemy.orm.relationships import RelationshipProperty
 
 from bast.errors import ConfigurationError, RelationNotLoaded
+from bast.models.on_delete import SQL_ON_DELETE, Referrer  # also registers the foreign key DDL hooks
 
 if TYPE_CHECKING:
     from bast.models.base import Model, Relation
@@ -190,14 +191,33 @@ def configure(*, features: frozenset[str], public_ids: str | None = None) -> Non
             relation.remote_column = remote_column
             if relation.kind == "belongs_to":
                 assert relation.column is not None
+                ondelete = None if relation.on_delete is None else SQL_ON_DELETE[relation.on_delete]
                 model.__table__.append_constraint(
-                    ForeignKeyConstraint([relation.column], [f"{target.__table__.name}.id"])
+                    ForeignKeyConstraint([relation.column], [f"{target.__table__.name}.id"], ondelete=ondelete)
                 )
 
     for model, _ in resolved:
         _map(model)
     _orm.configure()
+    _index_referrers()
     _configured = (features, public_ids)
+
+
+def _index_referrers() -> None:
+    """Set every mapped model's `ModelInfo.referrers`, over all mapped models (a target configured earlier
+    gains the referrers declared since)."""
+    sources = sorted((model for model in models.values() if model.__bast__.mapped), key=lambda model: model.__name__)
+    found: dict[type[Model], list[Referrer]] = {}
+    for model in sources:
+        for relation in sorted(model.__bast__.relations.values(), key=lambda relation: relation.column or ""):
+            if relation.kind != "belongs_to" or relation.on_delete is None:
+                continue
+            assert relation.target is not None and relation.column is not None
+            found.setdefault(relation.target, []).append(
+                Referrer(model=model, column=relation.column, action=relation.on_delete)
+            )
+    for model in _built:
+        model.__bast__.referrers = tuple(found.get(model, ()))
 
 
 def _start_over() -> None:
@@ -208,6 +228,7 @@ def _start_over() -> None:
         model.__bast__.mapped = False
         model.__bast__.schemas.clear()
         model.__bast__.adapters.clear()
+        model.__bast__.referrers = ()
         if "__table__" in model.__dict__:
             delattr(model, "__table__")
     _built.clear()

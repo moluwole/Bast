@@ -235,9 +235,10 @@ class Product(TenantBase, AuditStamps):
     name: str = field(max_length=100)
 ```
 
-`Product` has `uid`, `is_deleted`, `is_test`, `created_by_id`, `updated_by_id` and `name`, plus the columns
-every model gets. Inherited fields come first, in the order Python's dataclasses use: along the bases from
-the last to the first, so here the stamps come before the fields of `TenantBase`, and then the class's own
+`Product` has these columns: `uid`, `is_deleted`, `is_test`, `created_by_id`, `updated_by_id` and `name`, plus the
+columns every model gets. Inherited fields come first, in the order Python's dataclasses use: along the bases from
+the last to the first, so here the stamps come before the fields of `SoftDeleteBase` (`TenantBase` adds only a typing
+annotation), and then the class's own
 fields. Each child has its own columns: two models that share a base share no table and no row.
 
 An abstract model is checked when you declare it, so a mistake is reported on the base. It is not
@@ -250,7 +251,7 @@ subclass`. A relation that points at an abstract model, `HasMany` included, is r
 - **Subclassing a concrete model is refused.** An abstract base may extend other abstract bases, and a
   concrete model may use several.
 - **A plain mixin cannot declare fields.** A class that is not a `Model` and has annotated fields would
-  have them silently dropped, so Bast refuses it: `mixin Stamps declares field(s) created_by, which
+  have them silently dropped, so Bast refuses it: `Product: mixin Stamps declares field(s) created_by, which
   would not become columns: declare it as class Stamps(Model, abstract=True)`. A mixin with only
   methods, private names or `ClassVar`s is fine.
 - **A field is declared once.** Declaring an inherited field again, with the same type and options, is
@@ -282,10 +283,6 @@ An option Bast does not know is refused.
 A belongs-to on an abstract base, like `created_by: Staff | None` above, gives each concrete child its own
 `created_by_id` column and foreign key. A `HasMany` on a base is resolved for each child, and each child
 needs its own back-reference.
-
-**Known limit:** a base whose relation names the base itself, such as `parent: "Tree | None"` on an
-abstract `Tree`, is not refused when declared but fails at start-up with `No model named ...`. Point
-it at a concrete model.
 
 ### Public ids
 

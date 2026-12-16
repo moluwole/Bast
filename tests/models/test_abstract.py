@@ -381,6 +381,23 @@ def test_a_relation_to_an_abstract_model_is_refused() -> None:
     assert not {"AbPointer", "AbManyPointer"} & set(registry.models)
 
 
+class AbTree(Model, abstract=True):
+    parent: "AbTree | None"
+
+
+def test_a_child_of_a_base_whose_relation_names_the_base_is_refused() -> None:
+    with pytest.raises(
+        ConfigurationError,
+        match=r"^AbLeaf\.parent \(inherited from AbTree\): AbTree is an abstract model, which has no table; "
+        r"point the relation at a concrete model",
+    ):
+
+        class AbLeaf(AbTree):
+            name: str = field(max_length=10)
+
+    assert "AbLeaf" not in registry.models
+
+
 def test_an_abstract_base_is_validated_when_declared() -> None:
     with pytest.raises(ConfigurationError, match=r"AbBadBase\.x"):
 

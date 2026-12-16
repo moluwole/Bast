@@ -311,6 +311,34 @@ async def read_only_switch(call: ActionCall, call_next):
     return await call_next()
 ```
 
+A policy gets the actor and the record only, never the request, so a check on the caller's address belongs
+here. `call.client_address` is the address after `TRUSTED_PROXIES` (`None` with no network caller; a peer that
+is not an IP, such as a test client's, is not one either):
+
+```python
+import ipaddress
+
+from bast import ActionCall, PolicyDenied
+
+OFFICE = ipaddress.ip_network("203.0.113.0/24")
+
+
+def from_the_office(address: str | None) -> bool:
+    try:
+        return address is not None and ipaddress.ip_address(address) in OFFICE
+    except ValueError:  # not an IP address
+        return False
+
+
+async def admin_from_the_office(call: ActionCall, call_next):
+    """Refuses the admin actions to a caller outside the office network."""
+    if call.action.startswith("admin_") and not from_the_office(call.client_address):
+        raise PolicyDenied("Admin actions are only available from the office")
+    return await call_next()
+```
+
+As with every refusal from action middleware, this one is not audited.
+
 ### When the rules are broken
 
 Bast enforces the rules so that a committed write is never answered as a failure. The error log line

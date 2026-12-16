@@ -165,9 +165,9 @@ Testing helpers follow: `client.call(..., via="graphql")` selects a typed result
 
 ### The client address: an audit column and a new `ActionCall` field
 
-**Likelihood of impact: high for an app with `audit` on, low otherwise.** Actions, policies and middleware can now read
-the client's address after `TRUSTED_PROXIES` (`ctx.client_address`, `ActionCall.client_address`), and
-`TRUSTED_PROXY_HEADER` chooses between `X-Forwarded-For` (the default, as before) and `Forwarded`. See
+**Likelihood of impact: high for an app with `audit` on, low otherwise.** Actions and middleware can now read
+the client's address after `TRUSTED_PROXIES` (`ctx.client_address`, `ActionCall.client_address`); a policy does
+not see it, so allow or deny by address in action middleware. `TRUSTED_PROXY_HEADER` chooses between `X-Forwarded-For` (the default, as before) and `Forwarded`. See
 [Reverse proxy and HTTPS](../deployment/reverse-proxy.md). Two things change for existing apps:
 
 - **A new nullable column, `bast_audit_entries.client_address`**, with `audit` on. It holds the client's
@@ -185,7 +185,7 @@ the client's address after `TRUSTED_PROXIES` (`ctx.client_address`, `ActionCall.
     ```
 
     Read the generated file before you commit it (it should add only this column), and apply it on each
-  deploy before the new version starts serving, as the [deploying guide](../deploying.md#migrations)
+    deploy before the new version starts serving, as the [deploying guide](../deploying.md#migrations)
     describes. The address is personal data: decide how long to keep it.
 - **`ActionCall` has a new required field, `client_address`.** Bast builds every `ActionCall` it hands to your
   action middleware, so **if you only read one there is nothing to do.** Code that constructs one by hand (a test

@@ -352,7 +352,7 @@ class NoteAction(Action, abstract=True):
 | `ctx.organization_id` | The organization the call acts in, or `None` without the `organizations` feature |
 | `ctx.via` | How the call arrived: `"rest"`, `"graphql"`, `"job"`, `"internal"`, `"tool"` or `"websocket"` |
 | `ctx.label` | The action's name |
-| `ctx.client_address` | The caller's address after `TRUSTED_PROXIES`: the peer, or behind a trusted proxy the client it forwarded. `None` when there is no network caller: a job (even one a request queued), a `bast.context()` block, a system actor, a report. Policies read it through `bast.current_context()`. It is personal data. See [Reverse proxy and HTTPS](deployment/reverse-proxy.md) |
+| `ctx.client_address` | The caller's address after `TRUSTED_PROXIES`: the peer, or behind a trusted proxy the client it forwarded. `None` when there is no network caller: a job (even one a request queued), a `bast.context()` block, a system actor, a report. A policy does not see it (a policy gets the actor and the record only): to allow or deny by address, use [action middleware](features/middleware.md#the-rules) (`call.client_address`). It is personal data. See [Reverse proxy and HTTPS](deployment/reverse-proxy.md) |
 | `ctx.features` | The features that are on |
 | `ctx.emit(name, payload)` | Queue an event, delivered after the commit |
 | `ctx.session` | The SQLAlchemy `AsyncSession`, for queries the model API cannot express |

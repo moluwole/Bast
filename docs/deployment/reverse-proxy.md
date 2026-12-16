@@ -71,12 +71,25 @@ Rules for what Bast will believe:
 - **Make the proxy add to the header, not trust it.** A proxy that forwards a client's `X-Forwarded-For` without
   appending the peer it saw lets the client choose its address. nginx's `$proxy_add_x_forwarded_for` appends.
 - **A malformed entry ends the walk.** An entry that is not an IP address (`unknown`, an obfuscated `_hidden`),
-  an address value over 64 characters, a `Forwarded` element over 256 characters, a `Forwarded` element with no
-  `for` or with two, all stop the walk at the last address Bast trusted: a proxy's, never one a client wrote.
-  Bast examines at most 32 entries; at that point too it answers the last address it trusted.
+  an address value over 64 characters, an empty entry (a trailing comma), a `Forwarded` element with no `for` or
+  with two, or one left inside an unclosed quote, all stop the walk at the last address Bast trusted: a proxy's,
+  never one a client wrote. Bast examines at most 32 entries; at that point too it answers the last address it
+  trusted.
 - **Entries with a port** (`1.2.3.4:5678`, `[2001:db8::1]:443`) are understood; the port is dropped, and so is an
   IPv6 scope id. An IPv4-mapped IPv6 address is written as IPv4. `TRUSTED_PROXIES` itself takes bare addresses or
   CIDR ranges, with no port.
+- **A proxy that adds a port to an IPv6 address must bracket it** (`[2001:db8::1]:443`). Unbracketed,
+  `2001:db8::1:443` is itself a valid IPv6 address, so Bast reads it as that address, not as `2001:db8::1` with a
+  port.
+- **With `TRUSTED_PROXY_HEADER=forwarded`, the proxy must quote every value as RFC 7239 requires, or write `for`
+  only.** Bast reads each `Forwarded` line from the right, understands quoted strings (with `\` escapes), and reads
+  only the `for` parameter of each element; `by`, `proto` and `host` are ignored, whatever their length. So a
+  proxy's own `host="a,b"` stays inside its element. A proxy that writes `host` **unquoted** copies a client's
+  `Host: x,for=6.6.6.6` into the header as `host=x,for=6.6.6.6`, which reads as an element of its own that nothing
+  can tell apart from one a proxy wrote: the client then chooses its address. That configuration is not supported.
+  With HAProxy, `option forwarded for` writes `for` only; if you also want `host`, check that your version quotes
+  it. nginx has no variable that appends to `Forwarded`, so with nginx use `X-Forwarded-For` (the default) and
+  `$proxy_add_x_forwarded_for`, as below.
 
 Without `TRUSTED_PROXIES` the app sees the proxy as the client, and with `rate_limits` on, one client can use up an
 address limit for everyone, and every audit entry holds the proxy's address.
@@ -137,9 +150,15 @@ server {
 proxy_http_version 1.1;
 proxy_set_header Connection "";
 proxy_set_header Host $host;
-proxy_set_header X-Forwarded-For $remote_addr;
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
 proxy_set_header X-Forwarded-Proto $scheme;
 ```
+
+`$proxy_add_x_forwarded_for` is the client's own `X-Forwarded-For` with the peer nginx saw (`$remote_addr`)
+appended. Bast walks from the right, so the client's entries are never reached unless every entry after them is
+a proxy you listed. With nginx as the only proxy, `$remote_addr` alone (replacing the header) gives the same
+answer; use `$proxy_add_x_forwarded_for` when another proxy or load balancer may sit in front of nginx, so its
+entry survives, and list that proxy in `TRUSTED_PROXIES` too.
 
 nginx passes the `Authorization` and `X-Organization` headers through by default.
 

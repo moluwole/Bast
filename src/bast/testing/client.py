@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 from starlette.datastructures import Headers
 
 from bast._context import Actor, system
-from bast.doors import audit_refused_caller
+from bast.doors import audit_refused_caller, shown_doors
 from bast.errors import BastError, ConfigurationError
 from bast.testing.acting import (
     CLIENT,
@@ -199,10 +199,11 @@ class TestClient:
             raise ValueError(SYSTEM_ONLY_INTERNAL)
 
     async def call(
-        self, action: str, inputs: Mapping[str, Any] | None = None, *, via: Via = "rest", select: str | None = None
+        self, action: str, inputs: Mapping[str, Any] | None = None, *, via: Via | None = None, select: str | None = None
     ) -> Result:
         """Run `action` with `inputs` (snake_case, records as `<param>_id`, as REST takes them) through the
-        `via` door and answer its `Result`: the same `data` through every door.
+        `via` door and answer its `Result`: the same `data` through every door. Without `via`, the REST door
+        when the app serves it, else the GraphQL door; with neither on (`Bast(doors=...)`), give `via=`.
 
         `LookupError` when the app has no such action or the door does not serve it (internal-only, not a
         tool, not served): a mistake in the test, not an outcome. `select` is the GraphQL selection, for
@@ -212,6 +213,16 @@ class TestClient:
         `REALTIME_MAX_CONNECTIONS_PER_USER` only while the call runs; hold one with `websocket()` to make
         many calls on one connection.
         """
+        if via is None:
+            if "rest" in self.app.doors:
+                via = "rest"
+            elif "graphql" in self.app.doors:
+                via = "graphql"
+            else:
+                raise LookupError(
+                    f"This app serves neither the REST nor the GraphQL door ({shown_doors(self.app.doors)}), so give via= "
+                    "('tool', 'websocket' or 'internal')"
+                )
         if via not in ALL_DOORS:
             raise ValueError(f"via must be one of {', '.join(ALL_DOORS)}; got {via!r}")
         if select is not None and via != "graphql":
@@ -255,8 +266,10 @@ class TestClient:
 
     async def graphql(self, document: str, variables: Mapping[str, Any] | None = None) -> dict[str, Any]:
         """POST `document` with `variables` (sent as given: camelCase, JSON values) to the GraphQL door
-        and answer the raw response body (`data`, and `errors` when there are any)."""
+        and answer the raw response body (`data`, and `errors` when there are any). `LookupError` when the app
+        turns the GraphQL door off (`Bast(doors=...)`)."""
         self._refuse_system()
+        self._require_graphql()
         return await post_graphql(self.rest, document, variables)
 
     async def tool(self, name: str, arguments: Mapping[str, Any]) -> Result:
@@ -323,8 +336,14 @@ class TestClient:
                     raise AssertionError(f"The realtime door refused the connection: {answer!r}")
             yield socket
 
+    def _require_graphql(self) -> None:
+        """`LookupError` when the app turns the GraphQL door off (`Bast(doors=...)`): a mistake in the test."""
+        if "graphql" not in self.app.doors:
+            raise LookupError(f"The GraphQL door is not served: this app turns the GraphQL door off ({shown_doors(self.app.doors)})")
+
     def _require_subscriptions(self) -> None:
         self._refuse_system()
+        self._require_graphql()
         self._root._require_running()
         schema = getattr(self.app, "graphql_schema", None)
         if "realtime" not in self.app.features or schema is None or schema.get_type_by_name("Subscription") is None:
@@ -344,7 +363,7 @@ class TestClient:
         `authenticate` the view's credential and organization are sent as `connection_init` and the ack is
         waited for (AssertionError if the server refuses); without, the test sends its own with
         `socket.init(payload)`, which answers the ack or, if the server closed, its close code.
-        `LookupError` when the app has no `realtime` feature or no Subscription type."""
+        `LookupError` when the app has no `realtime` feature or no Subscription type, or turns the GraphQL door off."""
         self._require_subscriptions()
         from bast.graphql import PATH
         from bast.testing.websocket import connect_graphql
@@ -369,7 +388,7 @@ class TestClient:
                 await place_order()
                 assert (await orders.next())["data"]["orderCreated"]["id"]
 
-        For several subscriptions on one connection use `graphql_socket()`."""
+        For several subscriptions on one connection use `graphql_socket()`. `LookupError` as `graphql_socket()`."""
         async with self.graphql_socket() as socket:
             subscription = await socket.subscribe(document, variables, operation_name=operation_name)
             yield subscription

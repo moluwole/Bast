@@ -272,10 +272,12 @@ pipeline that stops them:
 
 | Situation | Status | `code` | Audited (with `audit` on) |
 |---|---|---|---|
-| Credentials present but invalid or expired | 401 | `unauthenticated` | yes, as denied |
+| Credentials present but invalid | 401 | `unauthenticated` | yes, as denied |
+| A token that was valid and has expired | 401 | `session_expired` | yes, as denied |
 | The record does not exist, is in another organization, or a scope hides it from this caller | 404 | `not_found` | no (nothing was attempted) |
 | The policy returned `False` | 403 | `forbidden` | yes, as denied |
 | Your code raised `PolicyDenied` | 403 | `forbidden` | yes, as denied |
+| Your policy raised a subclass of `PolicyDenied` with its own `code` | its own (403 unless the class sets `status`) | its own | yes, as denied, with the class name |
 
 "Audited" applies to actions that change data, and to read-only ones that set `audit_reads = True`.
 A refused call writes nothing and delivers no events.
@@ -289,7 +291,35 @@ not exist"**, and **403 means "you can see it, but you may not do this"**. In th
 | Bob (another user) | 404: the scope hides it, so `owns` never runs | 200 (he sees only his own) |
 | An API key (even one whose id is `"1"`) | 404: the scope hides every note from non-users | 200 with no notes for list and count; 403 for create (`is_user` refuses) |
 | No token | 404: the scope hides every note | 403: `signed_in` refuses list and count, `is_user` refuses create (404 if the notebook does not exist, because it is loaded first) |
-| An expired or invalid token | 401 | 401 |
+| An expired or invalid token | 401 | 401 (`session_expired` for an expired one) |
+
+### Refusing with your own code
+
+A policy that returns `False` is a `403` `forbidden`. To tell a client why, raise a subclass of
+`PolicyDenied` with a `code` and a `default_message` of your own:
+
+```python
+from bast import Actor, policy
+from bast.errors import PolicyDenied
+
+
+class EmailNotVerified(PolicyDenied):
+    code = "EMAIL_NOT_VERIFIED"
+    default_message = "Verify your email address first"
+
+
+@policy("billing.verified")
+def verified(actor: Actor, record: object | None) -> bool:
+    if "verified" not in actor.roles:
+        raise EmailNotVerified()
+    return True
+```
+
+Every door sends the status, the code and the message as they are: a `403` with `EMAIL_NOT_VERIFIED` over
+REST, GraphQL and MCP, and the same code in a realtime error frame. The call is audited as `denied`, with
+the class name. A job guarded by the policy is parked as `denied` and not retried, and a
+[GraphQL subscription](features/graphql-subscriptions.md) push guarded by it is not delivered. Any other
+exception a policy raises is still an error, not a refusal. See [Errors](reference/errors.md#your-own-codes).
 
 ### Checking a policy yourself
 
@@ -379,7 +409,8 @@ in an existing app.
 | A configuration error about the return value | The policy returned something other than `True` or `False`. Return a `bool` |
 | 404 where you expected 403 | A scope (or the organization) hides the record. That is intended: the caller cannot see it |
 | 403 on lists, creates and counts, 404 on every note | No token was sent, so the caller is anonymous. Send `Authorization: Bearer <token>` |
-| `401` `Invalid or expired access token` | Access tokens last 15 minutes. Log in again ([Configuration](configuration.md#turning-on-the-database-and-sign-in)) |
+| `401` `Invalid or expired access token` | The access token is wrong. Log in again ([Configuration](configuration.md#turning-on-the-database-and-sign-in)) |
+| `401` `session_expired`, "Your session has expired; sign in again" | Access tokens last 15 minutes. Log in again, or use the refresh token |
 
 ## The notes app so far
 

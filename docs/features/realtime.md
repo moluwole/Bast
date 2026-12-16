@@ -366,7 +366,7 @@ The server ends a connection with a close code. A client should read it to decid
 | `1011` | internal error | an unexpected error in the door, or the database was unavailable at `auth` | yes, after a pause |
 | `1013` | try again later | the client read too slowly: `REALTIME_SEND_QUEUE` messages were waiting | yes, and keep up |
 | `4400` | bad message | a binary frame, a first message that is not `auth`, a second `auth`, or an `auth` the door cannot use | fix the client |
-| `4401` | unauthenticated | the credential in `auth` is refused | sign in again |
+| `4401` | unauthenticated | the credential in `auth` is refused, an expired one included (the error frame's code is then `session_expired`) | sign in again |
 | `4403` | forbidden | the caller may not act in the organization `auth` named | no |
 | `4408` | timeout | no `auth` within `REALTIME_AUTH_TIMEOUT`, or nothing sent for `REALTIME_IDLE_TIMEOUT` | yes |
 | `4429` | too many connections | the caller holds `REALTIME_MAX_CONNECTIONS_PER_USER` already | close one first |

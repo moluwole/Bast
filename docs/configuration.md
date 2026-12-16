@@ -123,10 +123,17 @@ AUTH=(-H "Authorization: Bearer $TOKEN" -H 'content-type: application/json')
 An access token lasts 15 minutes (`ACCESS_TOKEN_TTL`), which is shorter than reading the next
 pages. When a call answers `401`, run the two lines above again to get a fresh token, or exchange
 the refresh token at `POST /api/auth/refresh`. A token that is wrong or expired is refused before
-any of your code runs:
+any of your code runs. A wrong one is `unauthenticated`:
 
 ```text
 {"error":{"code":"unauthenticated","message":"Invalid or expired access token","details":null}} [401]
+```
+
+A token that was valid and has expired is `session_expired`, so a client can tell "sign in again" from
+"never signed in":
+
+```text
+{"error":{"code":"session_expired","message":"Your session has expired; sign in again","details":null}} [401]
 ```
 
 ## Settings
@@ -173,7 +180,8 @@ and `SPACES_PATH_STYLE` are not in it). The tables below explain them all.
 | `MCP_TOKEN_DEFAULT_TTL_DAYS` | `90` | Days a personal MCP token lasts when created without `expires_in_days` (`mcp` with `auth`). Must be 1 to 3650; every token expires |
 | `MCP_TOKEN_MAX_PER_USER` | `25` | Live personal MCP tokens one user may hold, per organization with `organizations` (`mcp` with `auth`). Must be 1 to 1000 |
 | `ORGANIZATION_HEADER` | `X-Organization` | The request header that names the organization (`organizations` feature) |
-| `ORGANIZATION_REFUSAL` | `forbidden` | How the header refuses an organization that is not the caller's: `forbidden` (the default) keeps 403 "You are not a member of this organization"; `not_found` answers 404 "Organization not found". An organization argument always answers 404 |
+| `ORGANIZATION_REFUSAL` | `forbidden` | How the header refuses an organization that is not the caller's: `forbidden` (the default) keeps 403 "You are not a member of this organization"; `not_found` answers 404 `organization_not_found`, "Organization not found". An organization argument always answers 404 |
+| `ERROR_CODES` | `{}` | The code clients see for each of Bast's own error codes, as a JSON object: `{"validation_error":"BAD_USER_INPUT"}`. See [Errors](reference/errors.md#renaming-basts-codes-error_codes) |
 | `DEFAULT_PAGE_SIZE` | `25` | Items per page when a list call does not say |
 | `MAX_PAGE_SIZE` | `100` | The most items one page may hold |
 

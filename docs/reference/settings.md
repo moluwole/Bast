@@ -82,6 +82,7 @@ nothing is written. See [`worker`](../cli/commands.md#worker) and
 |---|---|---|---|---|
 | `DEFAULT_PAGE_SIZE` | integer | `25` | Kernel (lists) | Page size when `first` is not given |
 | `MAX_PAGE_SIZE` | integer | `100` | Kernel (lists, GraphQL relations) | The largest page. A larger `first` is capped. A GraphQL has-many relation returns at most this many records |
+| `ERROR_CODES` | JSON object of text to text | `{}` | every app | The code clients see for each of Bast's own error codes: `{"validation_error":"BAD_USER_INPUT"}`. Keys must be Bast's codes (see [Errors](errors.md#renaming-basts-codes-error_codes)); an unknown key stops the app at start-up. Values are 1 to 64 characters: a letter, then letters, digits and `_ . : -`. Codes of your own are never mapped. Statuses, messages and audit entries do not change. In the environment, give it as JSON: `ERROR_CODES='{"forbidden":"FORBIDDEN"}'` |
 | `GRAPHQL_MAX_DEPTH` | integer | `10` | GraphQL | Deepest selection nesting. Deeper queries are refused before they run |
 | `GRAPHQL_MAX_ROOT_FIELDS` | integer | `20` | GraphQL | Most root fields (aliases and fragments counted) in one operation; a larger operation is refused before it runs, as `bad_request` |
 | `GRAPHQL_MAX_DOCUMENT_BYTES` | integer, at least 1 | `65536` | GraphQL (HTTP) | The largest document (the `query` string, counted in UTF-8 bytes) one HTTP request to `/graphql` may carry; variables are not counted. A larger one is answered `bad_request` before it is parsed. A subscribe has its own cap, `GRAPHQL_MAX_SUBSCRIPTION_DOCUMENT_BYTES` |

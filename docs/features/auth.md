@@ -63,6 +63,14 @@ curl -s localhost:8000/api/customers -H "Authorization: Bearer $ACCESS_TOKEN" -H
 A wrong password is `401 unauthenticated` with the message `Invalid email or password`, the same for an
 unknown address.
 
+An access token that was valid and has expired is `401 session_expired` ("Your session has expired; sign in
+again"), so a client can tell "sign in again" from "never signed in". `CredentialExpired` is an
+`Unauthenticated`, so anything that catches that catches it too. A token that is wrong in any other way, or
+whose `exp` is not a finite number, stays `unauthenticated` ("Invalid or expired access token"). Expiry is
+checked before the account: an expired token of a signed-out or deactivated account is `session_expired` too.
+A token whose session was signed out (its generation moved) but has not expired is `unauthenticated`. Refresh
+tokens are unchanged: a bad or expired one is `unauthenticated`.
+
 ## How it works
 
 - **Access tokens** are signed JWTs (HS256, signed with `APP_KEY`), valid for `ACCESS_TOKEN_TTL`
@@ -360,17 +368,12 @@ from datetime import UTC, datetime
 
 from bast import Action, Bast, Context
 from bast.auth import Credential
-from bast.errors import Unauthenticated
+from bast.errors import CredentialExpired, Unauthenticated
 from bast.events import CREDENTIALS_CHANGED
 
 # Your own table, a global model: token_hash, uid, user_id, generation, expires_at.
 # At sign-in, store generation=user.session_generation or 0.
 from myapp.models import Session
-
-
-class SessionExpired(Unauthenticated):
-    code = "SESSION_EXPIRED"  # its own code, on every door
-    default_message = "Your session has expired"
 
 
 class Sessions:  # a bast.auth.CredentialStep
@@ -383,7 +386,7 @@ class Sessions:  # a bast.auth.CredentialStep
         if session is None:
             raise Unauthenticated("Invalid session")
         if session.expires_at <= datetime.now(UTC):
-            raise SessionExpired()
+            raise CredentialExpired()  # 401, session_expired: sign in again
         return Credential(user_id=session.user_id, generation=session.generation, id=session.uid)
 
 
@@ -409,8 +412,11 @@ What a step answers:
 - **A `Credential` or None.** `Credential(user_id=..., generation=..., id=...)` names a `User` row, the
   user's `session_generation` when the credential was issued, and optionally the credential itself. None
   means "not mine", and the next step is asked.
-- **A refusal.** A step raises `Unauthenticated` for a credential it recognises and refuses, or a subclass
-  with a code of the app's (`SESSION_EXPIRED` above). Every door answers that with the code and a 401. An
+- **A refusal.** A step raises `Unauthenticated` for a credential it recognises and refuses, or
+  `CredentialExpired` (`session_expired`, "Your session has expired; sign in again") for a session of the app's
+  that was valid and has run out, or a subclass with a code of the app's. Every door answers that with the code and a 401.
+  Raise `CredentialExpired` only once the credential checked out (the secret matched): for a token the caller
+  may never have held, `Unauthenticated` tells them nothing. An
   exception that is not a Bast error is a 500 `internal_error`, and its message is never shown.
 
 What Bast guarantees:
@@ -538,6 +544,7 @@ Also:
 | `'auth' needs 'database': add it to features in config/app.py` | start-up | add `database` before `auth` is useful |
 | `'auth' needs: pip install 'Bast[auth]'` | start-up | install the extra |
 | `401 unauthenticated`: `Invalid email or password` | login | wrong address or password (or an inactive account) |
+| `401 session_expired`: `Your session has expired; sign in again` | any door | the access token was valid and has expired: refresh it or sign in again |
 | `401 unauthenticated`: `Invalid or expired refresh token` | refresh | the token was used, logged out, expired, or from before a sign-out; sign in again |
 | `credential_steps needs the 'auth' feature: ...`, `... needs at least one step ...`, `... needs an async def authenticate(self, headers) method`, `credential_steps takes an instance of each step ...`, `BUILTIN_CREDENTIALS may appear only once ...`, `BUILTIN_CREDENTIALS must be last ...` | start-up | fix `Bast(credential_steps=...)` ([your own credentials](#your-own-credentials)) |
 | `401 unauthenticated`: `Invalid credentials` | any door | with `credential_steps`, no step recognised the `Authorization` or `X-API-Key` header (Bast's own tokens are off unless `BUILTIN_CREDENTIALS` is listed) |

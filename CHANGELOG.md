@@ -69,6 +69,21 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   a `500`, never a pass. See
   [your own membership check](https://bast.readthedocs.io/en/latest/features/organizations/#your-own-membership-check).
 
+- **Error codes of your own, and `ERROR_CODES`.** A policy refuses with its own code by raising a
+  `PolicyDenied` subclass (`code = "EMAIL_NOT_VERIFIED"`): every door sends it as it is, the call is audited
+  as denied, a job is parked denied and a subscription push is not delivered. The `ERROR_CODES` setting (a
+  JSON object) maps each of Bast's own codes (`bast.errors.BAST_ERROR_CODES`) to the code clients see, once,
+  where each door writes it. Statuses, messages and audit entries do not change. New
+  `bast.errors.CredentialExpired` (401, `session_expired`) for an expired access token, an expired personal
+  MCP token and an expired session of an app's own credential step. See
+  [Errors](https://bast.readthedocs.io/en/latest/reference/errors/#your-own-codes).
+
+### Changed
+
+- **Two default error codes changed.** An expired access or MCP token is `session_expired` (it was
+  `unauthenticated`), and an organization refusal is `organization_not_found` (it was `not_found`). Map them
+  back with `ERROR_CODES`. See the [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).
+
 ### Security
 
 - **The realtime handshake's cookies are never given to caller steps** (17tnw2btzf0). A connection's

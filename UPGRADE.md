@@ -19,6 +19,33 @@ the newest pre-release, uv refuses it unless you pass `--prerelease=allow`).
 
 These changes are on `main` after 2.0.0a1.
 
+### Two default error codes changed, and a setting to rename codes
+
+**Likelihood of impact: medium** for a client that branches on `code`. Two of Bast's default codes changed.
+Statuses and the audit log did not.
+
+- **An expired access token or personal MCP token is `session_expired`** (401), not `unauthenticated`. The
+  message is "Your session has expired; sign in again" ("Your MCP token has expired" for an MCP token). A token
+  that is wrong in any other way, and a token of a session that was signed out but has not expired, stay
+  `unauthenticated`. A credential step of your own can raise the new `bast.errors.CredentialExpired` for an
+  expired session of its own. Refresh tokens are unchanged. A realtime connection still closes `4401`.
+- **An organization refusal is `organization_not_found`** (404), not `not_found`: an organization argument, and
+  the header with `ORGANIZATION_REFUSAL=not_found`. The message stays "Organization not found". Another
+  organization's *record* is still `not_found`.
+
+To keep the old answers, map the new codes back with the new `ERROR_CODES` setting. The messages stay the new ones:
+
+```sh
+ERROR_CODES='{"session_expired":"unauthenticated","organization_not_found":"not_found"}'
+```
+
+`ERROR_CODES` is a JSON object of Bast's own code to the code clients see. It applies on every door (REST and MCP
+bodies, GraphQL `extensions.code`, realtime and `graphql-ws` error frames, and refusals outside the pipeline such
+as an unknown route or a body over the cap) and changes nothing else. A key that is not one of Bast's codes stops
+the app at start-up. Also new: a policy refuses with its own code by raising a subclass of `PolicyDenied`, sent as
+it is on every door. See [Errors](docs/reference/errors.md#renaming-basts-codes-error_codes) and
+[Refusing with your own code](docs/policies.md#refusing-with-your-own-code).
+
 ### Memberships have a status: run a migration
 
 **Likelihood of impact: high** for an app with the `organizations` feature. The `memberships` table has a new

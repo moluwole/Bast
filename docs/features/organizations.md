@@ -3,7 +3,7 @@
 The `organizations` feature gives you **tenancy**: many customers (organizations; elsewhere called
 tenants) share one app and one database, and none can see another's data. Every tenant model gets an
 `organization_id` column, every query and save is confined to the caller's organization, and another
-organization's record is `not_found`, never `forbidden`, so its existence is not revealed.
+organization's record is `not_found`, never `forbidden`, so its existence is not revealed. Naming an organization that is not yours is `organization_not_found`.
 Registering creates an organization and makes the registrant its owner; roles are per organization,
 and invitations bring in others.
 
@@ -134,7 +134,7 @@ curl -s localhost:8000/api/list-customers -H "Authorization: Bearer $TOKEN" \
   GraphQL, MCP, WebSocket calls and pages. Tenancy, the policy and the audit entry then use that
   organization. Your code never opens a context from the value.
 - **One answer for "not yours".** An organization that does not exist, one the user is not a member of,
-  and another organization than an API key's or token's all get `404 not_found` "Organization not
+  and another organization than an API key's or token's all get `404 organization_not_found` "Organization not
   found", after the same single query: a client cannot learn which organizations exist or who belongs
   to them. The refusal is audited as `denied` with the claimed organization, as for the header.
 - **The header, if sent too, must agree.** A header naming exactly that id (once, with no padding:
@@ -180,11 +180,11 @@ record, and the realtime `ready` and `connection_ack` messages). The `organizati
 The header's answer does not change by default: `ORGANIZATION_REFUSAL` is `forbidden`, so a non-member
 still gets `403` "You are not a member of this organization" (an organization that does not exist
 answers the same). Only an organization argument always answers not-found. Set
-`ORGANIZATION_REFUSAL=not_found` to give header callers the argument's answer as well: `404 not_found`
-"Organization not found" for an unknown organization, a non-member and an API key or token of another
+`ORGANIZATION_REFUSAL=not_found` to give header callers the argument's answer as well: `404
+organization_not_found`, "Organization not found" for an unknown organization, a non-member and an API key or token of another
 organization alike. On the [realtime door](realtime.md) a connection refused this way still closes
 `4403`, and an open one whose member was removed still closes `4442`; the refusal's body says
-`not_found`.
+`organization_not_found`.
 
 A [suspended member](#suspending-members), and one your [membership check](#your-own-membership-check)
 refuses, get exactly this answer too, whichever setting you choose: the same status, code, message and
@@ -486,9 +486,9 @@ app = Bast(membership_check=membership_check)
   call `disk(unscoped=True).for_organization(id)`. The header on a request is checked against the
   caller's memberships; an id you read from a body is not. To take the organization from an argument,
   declare `organization_argument`: the pipeline then checks it as it checks the header.
-- **`not_found`, not `forbidden`,** for another organization's record: nothing reveals that the id
+- **`not_found`, not `forbidden`,** for another organization's record (and `organization_not_found` for an organization that is not the caller's): nothing reveals that the id
   exists. A `403` appears only for naming, in the header, an organization the caller is not a member
-  of, which the caller already knows; `ORGANIZATION_REFUSAL=not_found` makes that a `404` too.
+  of, which the caller already knows; `ORGANIZATION_REFUSAL=not_found` makes that a `404` (`organization_not_found`) too.
 - **A system actor holds every role.** Code that opens a context with a system actor in an
   organization bypasses role checks (not the organization scope). Keep those contexts small.
 - **Roles are per organization.** A user can be an owner of one and a clerk of another; the header
@@ -529,7 +529,7 @@ app = Bast(membership_check=membership_check)
 | Message | Status | Cause and fix |
 |---|---|---|
 | `You are not a member of this organization` | 403 | the header names an organization the user is not in, is suspended in, or that your membership check refuses |
-| `Organization not found` | 404 | an organization argument (or, with `ORGANIZATION_REFUSAL=not_found`, the header) names an organization that does not exist or is not the caller's |
+| `Organization not found` (`organization_not_found`) | 404 | an organization argument (or, with `ORGANIZATION_REFUSAL=not_found`, the header) names an organization that does not exist or is not the caller's |
 | `X-Organization and organization_id name different organizations` | 422 | the header and the organization argument disagree |
 | `organization_id must be an organization id` | 422 | the organization argument is missing or not an integer |
 | `Action ...: organization_argument: ...` | start-up | the declared field is not a required `int` input, or the action is `public` |

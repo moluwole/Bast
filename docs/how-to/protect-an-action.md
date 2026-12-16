@@ -147,7 +147,8 @@ as code.
 | An error about the policy's return value | The policy returned something other than `True` or `False`. Return a `bool` |
 | 404 where you expected 403 | A scope or the organization hides the record. That is intended |
 | 403 on every call, even for you | No token was sent, so you are anonymous. Send `Authorization: Bearer <token>` |
-| 401 `Invalid or expired access token` | Access tokens last 15 minutes. Log in again |
+| 401 `Invalid or expired access token` | The access token is wrong. Log in again |
+| 401 `session_expired` | Access tokens last 15 minutes. Log in again, or use the refresh token |
 
 ## Related
 

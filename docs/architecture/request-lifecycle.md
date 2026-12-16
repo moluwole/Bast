@@ -128,7 +128,7 @@ reads the organization header:
 - **An action with `organization_argument`:** the door reads the input first and the step reads that
   argument as the header (a header that names another organization is `422`). A non-member, an
   organization that does not exist and another organization's API key are all `404`
-  "Organization not found" (`OrganizationNotFound`); with `ORGANIZATION_REFUSAL=not_found` the header's
+  "Organization not found" (`OrganizationNotFound`, code `organization_not_found`); with `ORGANIZATION_REFUSAL=not_found` the header's
   refusals are too. See [the organization as an argument](../features/organizations.md#the-organization-as-an-argument).
 
 **A deferred check is never lost.** The fold remembers every user a step left unchecked, with the

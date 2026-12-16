@@ -24,7 +24,8 @@ apart:
 
 | Step | Refuses when | Status | `code` |
 |---|---|---|---|
-| Caller | A token is present but invalid or expired | 401 | `unauthenticated` |
+| Caller | A token is present but invalid | 401 | `unauthenticated` |
+| Caller | A token was valid and has expired | 401 | `session_expired` |
 | Input | The body is not JSON, a type is wrong, a field is missing, or an unknown field is sent | 422 | `validation_error` |
 | Records | An id names a row that does not exist, or that this caller cannot see | 404 | `not_found` |
 | Policy | The action's policy returns `False` | 403 | `forbidden` |

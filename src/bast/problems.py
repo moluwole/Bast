@@ -211,10 +211,12 @@ def _is_retry(value: object) -> bool:
 
 
 def _check_declared(owner: str, code: object) -> None:
-    """Refuse `code` unless some `ErrorCodes` class declares it: `owner` (`Problem`, `UserError`) names the builder."""
+    """Refuse `code` unless some `ErrorCodes` class declares it: `owner` (`Problem`, `UserError`) names the builder.
+    A string is quoted (codes are constants); anything else is named by its type only, never shown."""
     if not is_declared(code):
+        shown = repr(code) if isinstance(code, str) else f"of type {type(code).__name__}"
         raise ConfigurationError(
-            f"{owner} code {code!r} is not declared by any ErrorCodes class: add it to your subclass of bast.ErrorCodes"
+            f"{owner} code {shown} is not declared by any ErrorCodes class: add it to your subclass of bast.ErrorCodes"
         )
 
 

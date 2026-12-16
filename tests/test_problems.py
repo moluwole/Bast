@@ -556,3 +556,16 @@ def test_the_serialization_schema_requires_all_four_keys() -> None:
     """They are always sent, so the MCP outputSchema marks them required."""
     schema = bast.UserError.model_json_schema(mode="serialization")
     assert set(schema["required"]) == {"code", "field", "message", "retry_after_seconds"}
+
+
+@pytest.mark.parametrize("build", ["construct", "copy_update"])
+def test_a_code_that_is_not_a_string_is_named_by_its_type_only(build: str) -> None:
+    """A refused code that is not a string is not quoted: it could be anything, a request's data included."""
+    code: Any = {"secret": "s3cret"}
+    with pytest.raises(ConfigurationError) as refused:
+        if build == "construct":
+            bast.UserError.model_construct(code=code, message="x")
+        else:
+            bast.UserError(code="INVALID_INPUT", message="x").model_copy(update={"code": code})
+    assert "s3cret" not in str(refused.value)
+    assert "dict" in str(refused.value)

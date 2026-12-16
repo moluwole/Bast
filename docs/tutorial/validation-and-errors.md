@@ -294,7 +294,8 @@ Three things change when you return rather than raise:
   GraphQL the problems are in `data`, and the body has no `errors` array of its own.
 - **A typo in a code fails loudly.** `Problem("TITLE_TAKN", ...)` is a `ConfigurationError`, and the call
   fails as `internal_error`. A code no `ErrorCodes` class declares is never sent, whichever builder Bast
-  offers makes the `UserError` (the constructor, `from_problem`, `user_errors`, `model_construct`, `model_copy`, `copy`).
+  offers makes the `UserError` (the constructor, `from_problem`, `user_errors`, `model_construct`,
+  `model_copy`, `copy`).
 
 Raise when the call cannot go on (a missing note, a policy that says no). Return when a person can fix it in
 the form. [Two kinds of error](../reference/errors.md#two-kinds-of-error-raise-or-return) has the full

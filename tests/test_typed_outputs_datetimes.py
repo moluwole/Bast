@@ -7,6 +7,7 @@ serializer that runs only in JSON mode would silently stop applying: such a retu
 starts, naming the action and the class."""
 
 import json
+import logging
 import sys
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
@@ -24,7 +25,7 @@ from bast import Bast
 from bast.actions import spec_for
 from bast.database import engine as bast_db
 from bast.errors import ConfigurationError
-from bast.serialization import JsonRenderer, encode, json_values, renderer_for, renderer_of, to_jsonable
+from bast.serialization import JsonRenderer, ResultMismatch, encode, json_values, renderer_for, renderer_of, to_jsonable
 from bast.testing import TestClient
 from bast.testing.database import create_tables, drop_tables, test_database_url
 from tests.test_graphql_outputs import action
@@ -393,3 +394,37 @@ def test_an_int_beyond_64_bits_is_written_as_json_mode_writes_it() -> None:
     assert encode({"n": [BIG, 2**64 - 1, -(2**63)]}) == b'{"n":[1180591620717411303425,18446744073709551615,-9223372036854775808]}'
     with pytest.raises(TypeError):
         encode({"n": object()})  # anything else JSON cannot hold is still refused
+
+
+# --- bytes that are not UTF-8 (Cody L1, round 5) ------------------------------------------------------------
+
+
+@pytest.mark.parametrize("via", ("rest", "graphql", "tool", "websocket"))
+async def test_bytes_that_are_not_utf8_are_an_internal_error_naming_no_byte(
+    client: TestClient, via: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level(logging.DEBUG):
+        result = await client.call("bad_blob_result", {}, via=via)
+    assert result.failed_with("internal_error"), (via, result)
+    assert "xff" not in str(result.raw.text if result.raw is not None else result.message), via
+    logged = caplog.text + "".join(str(record.exc_info[1]) for record in caplog.records if record.exc_info)
+    assert "a bytes value in it is not UTF-8" in logged, via
+    for leak in ("0xff", "\\xff", "\xff", "0xfe"):
+        assert leak not in logged, (via, leak)
+
+
+def test_bytes_that_are_not_utf8_are_a_mismatch_holding_no_value() -> None:
+    from tests.apps.typed_datetimes import Blob
+
+    render = JsonRenderer(Blob)
+    for attempt in (render, render.values):  # (`verify` leaves the spelling to the door: GraphQL's presenter)
+        with pytest.raises(ResultMismatch, match=r"a bytes value in it is not UTF-8 \(declared Blob\)") as raised:
+            attempt(Blob(data=b"\xff"))
+        assert raised.value.__cause__ is None and raised.value.__suppress_context__
+        assert "xff" not in str(raised.value)
+
+
+async def test_bytes_that_are_not_utf8_from_code_are_a_mismatch(client: TestClient) -> None:
+    with pytest.raises(ResultMismatch) as raised:
+        await client.call("bad_blob_result", {}, via="internal")
+    assert "xff" not in str(raised.value) and raised.value.__cause__ is None

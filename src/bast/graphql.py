@@ -198,7 +198,7 @@ from bast.json_depth import too_deep, too_deep_message
 from bast.output_types import bare, contains_object_output, has_serializer, is_object_output, object_fields, reshapes, serializes_itself
 from bast.output_types import typeddict_required_keys, valid_graphql_name
 from bast.output_types import is_typeddict as _is_typeddict
-from bast.serialization import ResultMismatch, json_values, result_mismatch, to_jsonable
+from bast.serialization import ResultMismatch, json_values, not_utf8, result_mismatch, to_jsonable
 from bast.settings import Settings
 from bast.subscriptions import subscription
 from bast.uploads.multipart import (
@@ -883,6 +883,8 @@ def _leaf(tp: Any) -> _Present:
             return json_values(adapter.dump_python(value, mode="python", warnings="error"))
         except PydanticSerializationError:
             raise result_mismatch(tp, value) from None
+        except UnicodeDecodeError:  # (its message names the byte, and it holds the value)
+            raise not_utf8(tp) from None
 
     return present
 

@@ -114,3 +114,20 @@ class BigNumbersResult(Action):
 
     async def handle(self, ctx: Context) -> BigNumbers:
         return {"big": BIG, "negative": -BIG, "many": [1, BIG], "anything": {"n": BIG}}
+
+
+class Blob(BaseModel):
+    """A `bytes` field: REST writes it as UTF-8 text."""
+
+    data: bytes
+
+
+class BadBlobResult(Action):
+    """A `bytes` field holding bytes that are not UTF-8: no JSON spelling."""
+
+    policy = "public"
+    tool = True
+    mutates = False
+
+    async def handle(self, ctx: Context) -> Blob:
+        return Blob(data=b"\xff\xfe")

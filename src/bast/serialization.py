@@ -712,6 +712,16 @@ def result_mismatch(output_type: Any, value: object) -> ResultMismatch:
     return cast(ResultMismatch, locate_mismatch(output_type, value))
 
 
+def not_utf8(output_type: Any) -> ResultMismatch:
+    """The `ResultMismatch` for a `bytes` value that is not UTF-8, which JSON cannot spell: it names the declared
+    type only, never the bytes (a `UnicodeDecodeError` names the bad byte and holds the whole value)."""
+    from bast.output_types import type_label  # on use: the kernel takes no feature module at import
+
+    return ResultMismatch(
+        f"The result cannot be written as JSON: a bytes value in it is not UTF-8 (declared {type_label(output_type)})"
+    )
+
+
 class JsonRenderer:
     """An action result as the JSON of its declared return type, and the one check that the result matches that
     type, made on every door (REST, MCP and the WebSocket render with it; the pipeline runs `verify` for GraphQL
@@ -809,6 +819,8 @@ class JsonRenderer:
             return self.convert(dumped)
         except PydanticSerializationError:
             raise result_mismatch(self.output_type, value) from None
+        except UnicodeDecodeError:  # (its message names the byte, and it holds the value)
+            raise not_utf8(self.output_type) from None
 
     def verify(self, value: object) -> None:
         """The check alone, for a door that does not render with this (GraphQL, calls from code): the dump, the
@@ -819,6 +831,8 @@ class JsonRenderer:
                 self.verified(dumped)
             except PydanticSerializationError:
                 raise result_mismatch(self.output_type, value) from None
+            except UnicodeDecodeError:
+                raise not_utf8(self.output_type) from None
 
     def __repr__(self) -> str:
         return f"JsonRenderer({self.output_type!r})"

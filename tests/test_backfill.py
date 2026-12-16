@@ -333,6 +333,33 @@ def test_backfill_moves_existing_rows_into_one_organization(project_db: Path) ->
     _http(use)
 
 
+def test_turning_organizations_on_keeps_the_tablewide_public_id_key(project_db: Path) -> None:
+    """With `public_ids = "uid"` the public id is unique across the whole table, organizations or not: the
+    backfill revision neither drops nor adds `uq_customers_uid`, and adds no per-organization key for it (ticket
+    17tnw2bu6zd). The email, a plain unique column, still moves to its per-organization key. Only the revision's
+    text is checked: running it with public ids is ticket 17tnw2bu8ke."""
+    app_config = project_db / "config" / "app.py"
+
+    def configure(features: list[str]) -> None:
+        app_config.write_text(f"features = {features!r}\npublic_ids = 'uid'\n")
+        for name in ("bfapp", "config", "config.app"):
+            sys.modules.pop(name, None)
+
+    configure(WITHOUT)
+    _ok("migration:create", "-m", "initial")
+    _ok("migration:run")
+    assert {"uq_customers_uid", "uq_customers_email"} <= _uniques("customers")
+
+    configure(WITH)
+    before = set(_revisions(project_db))
+    _ok("organizations:backfill", "--name", "Acme")
+    (written,) = set(_revisions(project_db)) - before
+    revision = written.read_text()
+    assert "uq_customers_email" in revision  # the file is the backfill: it moves the email's key
+    assert "uq_customers_uid" not in revision
+    assert "uq_customers_organization_id_uid" not in revision
+
+
 def test_backfill_downgrade_restores_global_state(project_db: Path) -> None:
     _project_with_rows(project_db)
     _backfilled(project_db)

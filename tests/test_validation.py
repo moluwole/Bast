@@ -1,5 +1,8 @@
 """`bast.validation` and `Currencies.clean`: the shared input rules, pure functions that return problems."""
 
+import unicodedata
+from pathlib import Path
+
 import pytest
 
 from bast.money import Currencies
@@ -23,7 +26,7 @@ def test_clean_text_strips_and_accepts_a_name() -> None:
 
 
 def test_clean_text_accepts_joiners_inside_a_real_name() -> None:
-    assert clean("می‌خواهم")[1] == []  # ZWNJ between letters
+    assert clean("\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645")[1] == []  # ZWNJ between letters
 
 
 @pytest.mark.parametrize(
@@ -36,11 +39,11 @@ def test_clean_text_accepts_joiners_inside_a_real_name() -> None:
         "tab\there",
         "nul\x00byte",
         "lone\ud800surrogate",
-        "line sep here",
-        "para sep here",
-        "‮evil",
-        "⁦isolate",
-        "​​",  # invisible only
+        "line sep\u2028here",
+        "para sep\u2029here",
+        "\u202eevil",
+        "\u2066isolate",
+        "\u200b\u200b",  # invisible only
         "!!!",  # punctuation only
     ],
 )
@@ -111,9 +114,9 @@ def test_clean_phone_number_returns_e164_without_separators(raw: str, expected: 
         "+1234567890123456",
         "+23480abc5678",
         "2348012345678",
-        "＋２３４８０１２３４５６７８",  # full-width
-        "+٢٣٤٨٠١٢٣٤٥٦٧٨",  # Arabic-Indic
-        "+234801٢345678",  # one Arabic-Indic digit among ASCII ones
+        "\uff0b\uff12\uff13\uff14\uff18\uff10\uff11\uff12\uff13\uff14\uff15\uff16\uff17\uff18",  # full-width
+        "+\u0662\u0663\u0664\u0668\u0660\u0661\u0662\u0663\u0664\u0665\u0666\u0667\u0668",  # Arabic-Indic
+        "+234801\u0662345678",  # one Arabic-Indic digit among ASCII ones
     ],
 )
 def test_clean_phone_number_refuses_what_is_not_e164(raw: str) -> None:
@@ -171,3 +174,22 @@ def test_currencies_clean_answers_a_value_that_is_not_text_with_a_problem(raw: o
 
 def test_currencies_clean_names_the_field_the_caller_gives() -> None:
     assert CURRENCIES.clean("GBP", field="price_currency")[1][0].field == "price_currency"
+
+
+# --- the sources hold no invisible characters ----------------------------------------------------------------
+
+REPO = Path(__file__).resolve().parents[1]
+
+
+def test_the_sources_hold_no_invisible_characters() -> None:
+    found = [
+        f"{path.name}: U+{ord(char):04X}"
+        for path in (REPO / "src/bast/validation.py", Path(__file__))
+        for char in path.read_text(encoding="utf-8")
+        if unicodedata.category(char) in ("Cf", "Zl", "Zp", "Cc") and char != "\n"
+    ]
+    assert found == []
+
+
+def test_clean_phone_number_strips_a_no_break_space_and_a_crlf_as_separators() -> None:
+    assert clean_phone_number("+234\u00a0801\u00a02345678\r\n") == ("+2348012345678", [])

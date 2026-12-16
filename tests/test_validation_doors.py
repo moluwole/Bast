@@ -2,7 +2,6 @@
 
 import sys
 from collections.abc import AsyncIterator
-from pathlib import Path
 from typing import Any
 
 import pytest
@@ -29,7 +28,7 @@ PHONE_PROBLEM: dict[str, Any] = {
 
 
 @pytest.fixture
-async def client(tmp_path: Path, settings: Settings, fresh_process: None) -> AsyncIterator[TestClient]:
+async def client(settings: Settings, fresh_process: None) -> AsyncIterator[TestClient]:
     sys.modules.pop(APP, None)
     app = Bast(modules=[APP], features=("mcp",), settings=settings)
     async with TestClient(app) as running:

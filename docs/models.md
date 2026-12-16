@@ -172,7 +172,8 @@ organization. See [A unique or indexed string needs
 `id`, `created_at`, `updated_at` and `organization_id` are Bast's. So is any name `Model` already
 has, such as `save`, `delete`, `query` or `where`. You may *annotate* a generated column to help
 your type checker, for example `notebook_id: int` next to `notebook: Notebook`, as long as the type
-matches. A model cannot subclass another model.
+matches. A model cannot subclass another model; to share fields, use an
+[abstract model](#sharing-fields-abstract-models).
 
 ### Table names and `class Meta`
 
@@ -195,6 +196,108 @@ becomes `order_items`, and `Category` becomes `categories`. `class Meta` changes
 | `checks` | CHECK constraints, as `Check(sql, name=...)`: rules every row must meet, kept by the database |
 | `triggers` | Triggers, as `Trigger(name, create=..., drop=...)`: raw DDL that migrations create once and never drop |
 | `external` | Names of indexes, constraints and triggers on the table that you made by hand in a migration: autogenerate leaves them alone |
+
+## Sharing fields: abstract models
+
+Models that repeat the same fields can inherit them from an **abstract model**: a class declared with
+`abstract=True`. It holds fields, relations and `Meta` defaults. It has no table and no API of its own.
+Every concrete model that subclasses it is its own table with all of those columns.
+
+```python
+import uuid
+
+from bast import Model, field
+
+
+class Staff(Model):
+    name: str = field(max_length=50)
+
+    class Meta:
+        global_model = True
+
+
+class SoftDeleteBase(Model, abstract=True):
+    uid: uuid.UUID = field(unique=True, default=uuid.uuid4, read_only=True)
+    is_deleted: bool = False
+    is_test: bool = False
+
+
+class TenantBase(SoftDeleteBase, abstract=True):
+    organization_id: int  # typing only: Bast generates this column
+
+
+class AuditStamps(Model, abstract=True):
+    created_by: Staff | None
+    updated_by: Staff | None
+
+
+class Product(TenantBase, AuditStamps):
+    name: str = field(max_length=100)
+```
+
+`Product` has these columns: `uid`, `is_deleted`, `is_test`, `created_by_id`, `updated_by_id` and `name`, plus the
+columns every model gets. Inherited fields come first, in the order Python's dataclasses use: along the bases from
+the last to the first, so here the stamps come before the fields of `SoftDeleteBase` (`TenantBase` adds only a typing
+annotation), and then the class's own
+fields. Each child has its own columns: two models that share a base share no table and no row.
+
+An abstract model is checked when you declare it, so a mistake is reported on the base. It is not
+registered, is on no door, and cannot be used as a model: `Base.query()`, `Base()` and `Base.output_model()`
+raise `ConfigurationError: SoftDeleteBase is an abstract model: it has no table; declare a concrete
+subclass`. A relation that points at an abstract model, `HasMany` included, is refused: point it at a concrete one.
+
+### The rules
+
+- **Subclassing a concrete model is refused.** An abstract base may extend other abstract bases, and a
+  concrete model may use several.
+- **A plain mixin cannot declare fields.** A class that is not a `Model` and has annotated fields would
+  have them silently dropped, so Bast refuses it: `Product: mixin Stamps declares field(s) created_by, which
+  would not become columns: declare it as class Stamps(Model, abstract=True)`. A mixin with only
+  methods, private names or `ClassVar`s is fine. A `Meta` on a plain mixin is refused too, because it would
+  not be read: declare the mixin as an abstract model instead.
+- **A field is declared once.** Declaring an inherited field again, with the same type and options, is
+  allowed. A different type or option is refused: `Product.uid: declared differently by SoftDeleteBase
+  and Product; a field is declared once`. There is no overriding.
+- **Bast's own names stay Bast's.** `id`, `created_at` and `updated_at` cannot be declared on a base, and
+  `organization_id` only as the typing annotation shown above. A global model cannot inherit it:
+  `Country.organization_id (inherited from TenantBase): only a tenant model has organization_id`. A global
+  abstract base cannot declare it at all. A message about an inherited field names the base it came from.
+
+### `Meta` on an abstract model
+
+Each `Meta` option is inherited on its own, and the nearest class that sets it wins, the model's own
+`Meta` first. So a base can set `global_model`, `expose`, `tools`, `requires`, `excluded_by`, `cached`,
+`subscriptions`, `search` and `public_id` once for every child, and a child changes only what it names.
+An option Bast does not know is refused.
+
+!!! warning
+    `global_model` is inherited like any option. A base that sets `global_model = True` makes every child
+    global: no `organization_id`, and rows shared across organizations. That includes multiple inheritance.
+    A child that mixes in such a base and should stay a tenant model sets `global_model = False` in its own
+    `Meta`.
+
+- `table` and `plural` are per model. On an abstract `Meta` they are refused, because two children would
+  share a table: `SoftDeleteBase.Meta.table: a table name is per model; set it on each concrete model`.
+- `indexes` and `checks` **add up**, base first: a child cannot drop a constraint its base promises. Their
+  names are made per table (`ck_products_rate_positive`, `ix_products_organization_id_rate`), so
+  siblings never collide. Two checks that end up with one name are refused. An abstract base's indexes,
+  checks and `search` can name only fields the base itself has.
+- An `Index` with an explicit `name=`, `triggers` and `external` name objects on one table, so they are
+  refused on an abstract `Meta`. Set them on each concrete model.
+
+### Relations on a base
+
+A belongs-to on an abstract base, like `created_by: Staff | None` above, gives each concrete child its own
+`created_by_id` column and foreign key. A `HasMany` on a base is resolved for each child, and each child
+needs its own back-reference.
+
+### Public ids
+
+A public id declared on a base is inherited like any field: declare
+`uid: UUID = field(unique=True, default=uuid.uuid4, read_only=True)` and, to name it for every child,
+`Meta.public_id = "uid"` on the same base. With the app-wide `public_ids="uid"`, Bast uses the inherited
+`uid` instead of generating one. As for any unique field, a public id on a tenant model is unique per
+organization; see [Public ids](#public-ids).
 
 ## Exposing a model over the API
 

@@ -5,6 +5,7 @@ A test is serial when it measures time or flakes when it shares the CPU: run bes
 for reasons that are not bugs. CI runs `pytest -n auto -m "not serial"` and then `pytest -m serial`, so
 these tests still run, on every database, just one at a time."""
 
+import os
 import re
 import subprocess
 import sys
@@ -14,7 +15,7 @@ from typing import Any, cast
 import pytest
 import yaml
 
-from tests.support.selection import SERIAL, is_serial, parse_shard, shard_of
+from tests.support.selection import AWAITED, SERIAL, is_serial, parse_shard, shard_of
 
 ROOT = Path(__file__).resolve().parents[1]
 CI = ROOT / ".github" / "workflows" / "ci.yml"
@@ -53,6 +54,14 @@ def test_every_serial_entry_says_why() -> None:
         assert path.startswith("tests/") and reason.strip(), path
 
 
+def test_every_serial_file_exists_or_is_awaited() -> None:
+    """A renamed or deleted file would leave its entry matching nothing, and its tests, under the new name, in the
+    parallel run. A file still on its way (another pull request adds it) is listed in AWAITED."""
+    assert set(AWAITED) <= set(SERIAL)
+    missing = [path for path in SERIAL if path not in AWAITED and not (ROOT / path).is_file()]
+    assert missing == [], "update tests/support/selection.py: these serial files do not exist"
+
+
 @pytest.mark.parametrize("value, expected", [("1/2", (1, 2)), ("2/2", (2, 2)), ("3/3", (3, 3)), (" 1/1 ", (1, 1))])
 def test_parse_shard(value: str, expected: tuple[int, int]) -> None:
     assert parse_shard(value) == expected
@@ -81,6 +90,10 @@ def test_a_test_stays_in_its_shard() -> None:
 
 
 def _collected(*args: str) -> set[str]:
+    # Not as an xdist worker: the child would rewrite the database and Redis URLs once more, for itself.
+    env = {key: value for key, value in os.environ.items() if not key.startswith("PYTEST_XDIST_")}
+    for name in ("TEST_DATABASE_URL", "BAST_TEST_DATABASE_URL", "TEST_REDIS_URL"):
+        env.pop(name, None)  # collecting needs no database or Redis
     result = subprocess.run(
         [sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider", *args],
         cwd=ROOT,
@@ -88,6 +101,7 @@ def _collected(*args: str) -> set[str]:
         text=True,
         timeout=300,
         check=False,
+        env=env,
     )
     assert result.returncode == 0, result.stdout[-2000:] + result.stderr[-2000:]
     return {line for line in result.stdout.splitlines() if "::" in line}
@@ -149,3 +163,15 @@ def test_each_database_job_keeps_its_check_name_and_fails_unless_every_shard_pas
     for result, code in (("success", 0), ("failure", 1), ("cancelled", 1), ("skipped", 1)):
         ran = subprocess.run(["bash", "-c", step["run"]], env={"RESULT": result}, capture_output=True, check=False)
         assert ran.returncode == code, result
+
+
+def test_the_sql_server_proofs_run_once_each_and_on_their_own() -> None:
+    """The live proofs step runs `SQL_SERVER_PROOFS` one at a time and fails on a skip; the shard's parallel and
+    serial steps deselect the same list, so no proof runs twice or beside other workers."""
+    job = _ci_jobs()["test-mssql-shards"]
+    assert job["env"]["SQL_SERVER_PROOFS"].split()
+    runs = [" ".join(run.split()) for run in _pytest_runs(job)]
+    proofs = [run for run in runs if "grep -q SKIPPED" in run]
+    assert len(proofs) == 1 and "$SQL_SERVER_PROOFS" in proofs[0] and "-n " not in proofs[0], runs
+    others = [run for run in runs if run not in proofs]
+    assert len(others) == 2 and all("--deselect=%s ' $SQL_SERVER_PROOFS" in run for run in others), runs

@@ -373,6 +373,13 @@ jobs:
       # ubuntu-24.04 ships CPython 3.12.3, whose email parser has a bug the other jobs' newer, uv-managed
       # Python does not: never let uv pick the system interpreter.
       UV_PYTHON_PREFERENCE: only-managed
+      # The live SQL Server proofs: they run one at a time in their own step (none may be skipped), so the shard's
+      # parallel and serial steps leave them out. Several race real connections (the refresh-token row lock and
+      # burst, revoking thousands of tokens): beside other workers they would wait on the CPU, not on SQL Server.
+      SQL_SERVER_PROOFS: >-
+        tests/auth/test_refresh_concurrency.py tests/auth/test_refresh_burst.py tests/auth/test_email_identity.py
+        tests/auth/test_many_tokens.py tests/models/test_nullable_unique.py
+        tests/models/test_portable_ordering.py::test_contains_treats_brackets_literally tests/search
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
       - name: Install the Microsoft ODBC Driver 18 for SQL Server
@@ -425,20 +432,20 @@ jobs:
       - name: Live SQL Server proofs (refresh-token row lock and burst, literal [ in contains, exact emails, revoking thousands of tokens, search), never skipped
         shell: bash
         run: |
-          uv run pytest -v -rs --shard ${{ matrix.shard }}/2 tests/auth/test_refresh_concurrency.py tests/auth/test_refresh_burst.py \
-            tests/auth/test_email_identity.py tests/auth/test_many_tokens.py tests/models/test_nullable_unique.py \
-            "tests/models/test_portable_ordering.py::test_contains_treats_brackets_literally" \
-            tests/search \
+          # shellcheck disable=SC2086  # the list splits into its paths
+          uv run pytest -v -rs --shard ${{ matrix.shard }}/2 $SQL_SERVER_PROOFS \
             --deselect tests/search/test_tables.py::test_sqlite_triggers_keep_the_index_in_step \
             --deselect tests/search/test_tables.py::test_mysql_text_is_case_insensitive | tee proofs.txt
           if grep -q SKIPPED proofs.txt; then echo "a live SQL Server proof was skipped" >&2; exit 1; fi
-      # tests/search already ran in the proofs step, with every SQL Server test required to run: not twice.
+      # The proofs (tests/search among them) already ran, each required to run: not twice.
       # This shard's tests across every CPU (tests/conftest.py gives each worker its own database, `<name>_gw<n>`,
       # and Redis db), then its `serial` tests one at a time: they measure time or wait on deadlines.
       - name: This shard's tests, in parallel
-        run: uv run pytest -n auto -m "not serial" --shard ${{ matrix.shard }}/2 --ignore=tests/search
+        shell: bash
+        run: uv run pytest -n auto -m "not serial" --shard ${{ matrix.shard }}/2 $(printf -- '--deselect=%s ' $SQL_SERVER_PROOFS)
       - name: This shard's timing-sensitive tests, one at a time
-        run: uv run pytest -m serial --shard ${{ matrix.shard }}/2 --ignore=tests/search
+        shell: bash
+        run: uv run pytest -m serial --shard ${{ matrix.shard }}/2 $(printf -- '--deselect=%s ' $SQL_SERVER_PROOFS)
 
   # The check branch protection requires by name: green only when every shard of test-mssql-shards passed. It runs
   # even when a shard failed or was cancelled (a skipped required check would count as passing) and fails then.

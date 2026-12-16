@@ -21,6 +21,11 @@ single test `@pytest.mark.serial`, only when it measures time or waits on a dead
 the parallel run."""
 
 
+AWAITED: Final = frozenset({"tests/test_json_cost.py"})
+"""`SERIAL` files not in the repository yet: the pull request that adds them (#180 for the JSON cost gates) is open.
+Remove a path from here once it lands (tests/test_test_selection.py checks every other `SERIAL` file exists)."""
+
+
 def is_serial(nodeid: str) -> bool:
     """Whether the test `nodeid` (`path::name[params]`) is in a `SERIAL` file."""
     return nodeid.split("::", 1)[0] in SERIAL

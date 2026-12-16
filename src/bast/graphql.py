@@ -118,6 +118,7 @@ import logging
 import re
 import types
 from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
@@ -225,10 +226,10 @@ DEFAULT_MAX_TOKENS: Final = 1000
 DEFAULT_MAX_SELECTIONS: Final = 600
 DEFAULT_MAX_OVERLAPS: Final = 1000
 INPUT_KEY: Final = "bast.input_key"
-OUTPUT_KEY: Final = "bast.output_key"
-"""The metadata key, on each field of a generated output type, holding the key REST renders for it."""
 """The `metadata` key of each field of a generated input type holding the key REST accepts for it
 (what the resolver passes on): read by clients that build variables from REST-shaped values."""
+OUTPUT_KEY: Final = "bast.output_key"
+"""The metadata key, on each field of a generated output type, holding the key REST renders for it."""
 _INTERNAL_MESSAGE: Final = "Internal server error"
 _NAME_RE: Final = re.compile(r"[_A-Za-z][_0-9A-Za-z]*")
 _RESERVED_TYPE_NAMES: Final = frozenset(
@@ -765,8 +766,20 @@ class _PageRow:
     next_cursor: str | None
 
 
-def _as_is(value: Any, caller: _Caller) -> Any:
-    return value
+def _plain_leaf(tp: type) -> _Present:
+    """The presenter of a `str`, `int`, `bool` or `float` leaf: what Pydantic's serializer for `tp` takes
+    without a warning, as REST's adapter (`warnings="error"`) takes it, spelled as REST spells it. So a
+    `str` takes a `str` (a subclass too), an `int` an `int` (a `bool` too: REST sends it as `1` or `0`),
+    a `float` an `int` or a `float` (sent as a float), a `bool` a `bool`; anything else is refused
+    (`ResultMismatch`) rather than coerced by GraphQL, which REST would not do."""
+    accepted: tuple[type, ...] = (int, float) if tp is float else (tp,)
+
+    def present(value: Any, caller: _Caller) -> Any:
+        if not isinstance(value, accepted):
+            raise _mismatch(tp, value)
+        return value if tp is str or tp is bool else tp(value)
+
+    return present
 
 
 def _mismatch(declared: type, value: object) -> ResultMismatch:
@@ -789,18 +802,28 @@ def _row_presenter(model: "type[Model]") -> _Present:
 
 def _leaf(tp: Any) -> _Present:
     """The presenter of a value GraphQL shows as a scalar (`JSON` included): its JSON spelling as REST
-    renders it, by a `TypeAdapter` of its annotation built once (`str`, `int`, `bool` and `float` as
-    they are; `to_jsonable` for an annotation Pydantic cannot build an adapter for). A value that does
-    not match the annotation is refused (`ResultMismatch`, naming types only), as REST refuses it."""
+    renders it, by a `TypeAdapter` of its annotation built once (`str`, `int`, `bool` and `float` by
+    `_plain_leaf`). An annotation Pydantic builds no adapter for alone (an arbitrary class, which the
+    enclosing model allows with `arbitrary_types_allowed`) is built with arbitrary types allowed, as
+    REST's adapter of the enclosing class builds it; one it cannot build even so refuses every value. A
+    value that does not match the annotation is refused (`ResultMismatch`, naming types only), as REST
+    refuses it."""
     if tp is str or tp is int or tp is bool or tp is float:
-        return _as_is
-    from pydantic import TypeAdapter
+        return _plain_leaf(tp)
+    from pydantic import ConfigDict, TypeAdapter
 
     try:
         adapter: Any = TypeAdapter(tp)
-    except Exception:  # noqa: BLE001  (any annotation Pydantic cannot build: REST could not render it either)
-        logger.debug("No TypeAdapter for %r: shown through to_jsonable", tp, exc_info=True)
-        return lambda value, caller: to_jsonable(value)
+    except Exception:  # noqa: BLE001  (any annotation Pydantic cannot build alone)
+        try:
+            adapter = TypeAdapter(tp, config=ConfigDict(arbitrary_types_allowed=True))
+        except Exception:  # noqa: BLE001  (REST cannot render it either: refuse rather than guess a spelling)
+            logger.debug("No TypeAdapter for %r: every value is refused", tp, exc_info=True)
+
+            def refuse(value: Any, caller: _Caller) -> Any:
+                raise ResultMismatch(f"The result has a value of a type with no serializer: {type(value).__qualname__}")
+
+            return refuse
 
     def present(value: Any, caller: _Caller) -> Any:
         try:
@@ -817,20 +840,38 @@ def _object_presenter(cls: type, fields: list[tuple[str, _Present]]) -> _Present
     name, which Strawberry reads with `getattr`. A TypedDict's value must be a `Mapping`, read with
     `.get` (a missing key is null, an undeclared one never read); a Pydantic model's or dataclass's an
     instance of `cls` (a subclass shows the declared fields only), read with `getattr`. Anything else
-    is refused (`ResultMismatch`), as REST refuses it."""
+    is refused (`ResultMismatch`), as REST refuses it, and so is a value holding itself (a cycle, which
+    REST's dump refuses too), found by the ids of the objects being presented (`_PRESENTING`)."""
     mapping_class = _is_typeddict(cls)
 
     def present(value: Any, caller: _Caller) -> Any:
         if not (isinstance(value, Mapping) if mapping_class else isinstance(value, cls)):
             raise _mismatch(cls, value)
-        if mapping_class:
-            mapping = cast(Mapping[str, Any], value)
-            items = ((name, show, mapping.get(name)) for name, show in fields)
-        else:
-            items = ((name, show, getattr(value, name)) for name, show in fields)
-        return types.SimpleNamespace(**{name: None if item is None else show(item, caller) for name, show, item in items})
+        path = _PRESENTING.get()
+        token = None
+        if path is None:
+            path = set[int]()
+            token = _PRESENTING.set(path)
+        if id(value) in path:
+            raise ResultMismatch(f"The result holds itself: a {type(value).__qualname__} inside itself")
+        path.add(id(value))
+        try:
+            if mapping_class:
+                mapping = cast(Mapping[str, Any], value)
+                items = ((name, show, mapping.get(name)) for name, show in fields)
+            else:
+                items = ((name, show, getattr(value, name)) for name, show in fields)
+            return types.SimpleNamespace(**{name: None if item is None else show(item, caller) for name, show, item in items})
+        finally:
+            path.discard(id(value))
+            if token is not None:
+                _PRESENTING.reset(token)
 
     return present
+
+
+_PRESENTING: Final[ContextVar[set[int] | None]] = ContextVar("bast_graphql_presenting", default=None)
+"""The ids of the objects of a typed result being presented, from the root to the one at hand."""
 
 
 def _list_presenter(item: _Present) -> _Present:

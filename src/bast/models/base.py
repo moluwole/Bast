@@ -388,8 +388,16 @@ class Model:
         a public id is `id`), and in Python mode as the record itself."""
         from pydantic_core import core_schema
 
+        def record_json(record: object) -> Any:
+            """A record held by a result class, in JSON mode: its output model's dump (`to_jsonable`). Anything
+            but a `cls` record (a dict built by hand, say) is refused, naming types only, never dumped by
+            inference, which would send its keys."""
+            if not isinstance(record, cls):
+                raise TypeError(f"Expected `{cls.__name__}`, got input_type={type(record).__name__}")
+            return _record_json(record)
+
         return core_schema.is_instance_schema(
-            cls, serialization=core_schema.plain_serializer_function_ser_schema(_record_json, when_used="json")
+            cls, serialization=core_schema.plain_serializer_function_ser_schema(record_json, when_used="json")
         )
 
     @classmethod

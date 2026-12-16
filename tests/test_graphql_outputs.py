@@ -130,6 +130,25 @@ class Right(BaseModel):
     left: Left
 
 
+class Leaves(BaseModel):
+    s: str
+    i: int
+    f: float
+    b: bool
+
+
+LEAVES = "{ s i f b }"
+
+
+class Linked(BaseModel):
+    label: str
+    nxt: "Linked | None" = None
+
+
+def kebab(name: str) -> str:
+    return "".join(f"-{c.lower()}" if c.isupper() else c for c in name)
+
+
 def sdl_for(*actions: type[Action]) -> str:
     return str(graphql_door.build_schema([spec_for(action) for action in actions]))
 
@@ -529,17 +548,38 @@ async def test_an_undeclared_key_never_reaches_graphql(app_for: Any, caplog: pyt
     action("DictForDataclass", Count, {"total": 1})
     action("RecordForDict", OrderPayload, OrderPayload.model_construct(order={"id": 1, "secret": "undeclared"}))  # pyright: ignore[reportArgumentType]
     action("WrongLeaf", Count, Count(total="many"))  # pyright: ignore[reportArgumentType]
+    action("IntAtStr", Leaves, Leaves.model_construct(s=5, i=1, f=1.5, b=True))
+    action("BoolAtInt", Leaves, Leaves.model_construct(s="x", i=True, f=1.5, b=True))
+    action("StrAtInt", Leaves, Leaves.model_construct(s="x", i="1", f=1.5, b=True))
+    action("StrAtFloat", Leaves, Leaves.model_construct(s="x", i=1, f="1.5", b=True))
+    action("IntAtBool", Leaves, Leaves.model_construct(s="x", i=1, f=1.5, b=1))
+    action("IntAtFloat", Leaves, Leaves.model_construct(s="x", i=1, f=2, b=True))
+    looped = Linked(label="a")
+    looped.nxt = looped
+    action("Looped", Linked, looped)
     action("Boxed", Box, {"item": Wider(name="North", secret="undeclared"), "extra": "undeclared"})
     client = await app_for()
     async with client:
         for name, selection in (
             ("dictForModel", "{ code }"), ("dictForDataclass", "{ total }"), ("recordForDict", "{ order { id } }"),
-            ("wrongLeaf", "{ total }"),
+            ("wrongLeaf", "{ total }"), ("intAtStr", LEAVES), ("strAtInt", LEAVES), ("strAtFloat", LEAVES),
+            ("intAtBool", LEAVES), ("looped", "{ label nxt { label } }"),
         ):
             body = await gql(client, f"{{ {name} {selection} }}")
             assert body["data"] == {name: None}, body
             assert codes(body) == ["internal_error"], body
             assert "undeclared" not in str(body) and "many" not in str(body)
+            rest = await client.post(f"/api/{kebab(name)}", json={})
+            assert rest.status_code == 500 and rest.json()["error"]["code"] == "internal_error", (name, rest.text)
+            assert "undeclared" not in rest.text and "many" not in rest.text
+        # What Pydantic's serializer takes without a warning, both doors take, and answer alike: a bool at an int
+        # is 1, an int at a float a float.
+        for name, expected in (("boolAtInt", {"s": "x", "i": 1, "f": 1.5, "b": True}), ("intAtFloat", {"s": "x", "i": 1, "f": 2.0, "b": True})):
+            body = await gql(client, f"{{ {name} {LEAVES} }}")
+            assert body == {"data": {name: expected}}, body
+            rest = await client.post(f"/api/{kebab(name)}", json={})
+            assert rest.status_code == 200 and rest.json() == expected, rest.text
+            assert type(rest.json()["f"]) is type(body["data"][name]["f"]) is float
         boxed = await gql(client, "{ boxed { item { name } } }")
         assert boxed == {"data": {"boxed": {"item": {"name": "North"}}}}
         introspected = await gql(client, '{ __type(name: "Base") { fields { name } } }')
@@ -547,3 +587,30 @@ async def test_an_undeclared_key_never_reaches_graphql(app_for: Any, caplog: pyt
     logged = "\n".join(f"{r.getMessage()} {r.exc_info[1] if r.exc_info else ''}" for r in caplog.records)
     assert "action dict_for_model" in logged and "expected UserError, got dict" in logged
     assert "undeclared" not in logged and "many" not in logged
+
+
+class Thing:
+    """A plain class: Pydantic builds no adapter for it alone."""
+
+
+class Holding(BaseModel):
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
+    thing: Thing
+
+
+async def test_a_leaf_of_an_arbitrary_type_answers_as_rest_does(app_for: Any) -> None:
+    assert "  thing: JSON!\n" in block(sdl_for(action("Held", Holding)), "type Holding") + "\n"
+    action("HeldThing", Holding, Holding(thing=Thing()))
+    action("HeldDict", Holding, Holding.model_construct(thing={"secret": "undeclared"}))  # pyright: ignore[reportArgumentType]
+    client = await app_for()
+    async with client:
+        # A value Pydantic cannot serialize: refused on both doors.
+        body = await gql(client, "{ heldThing { thing } }")
+        assert body["data"] == {"heldThing": None} and codes(body) == ["internal_error"], body
+        assert (await client.post("/api/held-thing", json={})).status_code == 500
+        # Pydantic's serializer for an arbitrary type checks no instance and dumps by inference, on REST as here:
+        # both doors answer alike (a field of an arbitrary type is the app's own to fill).
+        body = await gql(client, "{ heldDict { thing } }")
+        rest = await client.post("/api/held-dict", json={})
+        assert rest.status_code == 200 and body == {"data": {"heldDict": rest.json()}}, (body, rest.text)

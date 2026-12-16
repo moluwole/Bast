@@ -15,7 +15,7 @@ from typing import Any
 import httpx
 import pytest
 from pydantic import SecretStr
-from sqlalchemy import event, select, update
+from sqlalchemy import select, update
 from starlette.datastructures import Headers
 
 from bast import Bast, Settings
@@ -37,6 +37,7 @@ from bast.organizations import Membership, Organization
 from tests.conftest import ALL_FEATURES
 from tests.support import shop_actions as _shop_actions  # noqa: F401  # registers once, outside any snapshot
 from tests.support.caller_counts import CallerCounts, count_caller_queries
+from tests.support.membership_statements import caller_executions
 
 SYSTEM = system("test")
 SECRET = SecretStr("caller-queries-tests-secret-key-at-least-32-bytes")
@@ -218,25 +219,11 @@ async def test_the_membership_query_is_built_once_and_bound_per_request(app_all:
     it (and hashing it for the compiled cache) per request was most of what the step cost in Python."""
     async with context(actor=SYSTEM, org=None):
         await Membership(user_id=world.outsider, organization_id=world.other_org, role="viewer").save()
-    executed: list[tuple[Any, Any]] = []
-
-    def on_execute(_conn: Any, clause: Any, multiparams: Any, params: Any, _options: Any) -> None:
-        try:
-            label = current_context().label
-        except MissingContextError:
-            return
-        if label == "caller.resolve":
-            executed.append((clause, multiparams or params))
-
-    sync_engine = app_all.database.engine.sync_engine
-    event.listen(sync_engine, "before_execute", on_execute)
-    try:
+    with caller_executions(app_all.database.engine) as executed:
         callers = [
             await resolve_caller(spec("list_orders"), Headers({**bearer(user), "X-Organization": str(org)}), app_all.settings)
             for user, org in ((world.member, world.org), (world.outsider, world.other_org))
         ]
-    finally:
-        event.remove(sync_engine, "before_execute", on_execute)
     assert [(caller.actor.id, caller.actor.roles, caller.organization_id) for caller in callers] == [
         (str(world.member), frozenset({"owner"}), world.org),
         (str(world.outsider), frozenset({"viewer"}), world.other_org),
@@ -244,7 +231,10 @@ async def test_the_membership_query_is_built_once_and_bound_per_request(app_all:
     assert len(executed) == 2
     (first, first_values), (second, second_values) = executed
     assert first is second
-    assert first_values != second_values
+    assert (first_values, second_values) == (
+        {"user_id": world.member, "organization": world.org},
+        {"user_id": world.outsider, "organization": world.other_org},
+    )
 
 
 async def test_member_of_another_org_is_denied(app_all: Bast, world: World) -> None:

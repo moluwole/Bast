@@ -240,7 +240,8 @@ async def allowed_role(user_id: int, org_id: int, role: str | None) -> str | Non
 # Building a statement and hashing it for SQLAlchemy's compiled cache cost far more than running it does
 # (tens of microseconds a request, on the hot path of every organization-scoped call); a statement built
 # once with bound parameters is hashed once. Each is rebuilt when the tables it reads are not the ones it
-# was built from (a new `registry.configure()`), or the organization's public id changes.
+# was built from (a new `registry.configure()`), or the organization's public id changes. The check is by
+# identity: `configure()` always builds new tables, and the entry holds the old ones, so an id is never reused.
 
 _STATEMENTS: dict[tuple[str, bool], tuple[tuple[Any, ...], Executable]] = {}
 

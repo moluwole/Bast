@@ -112,7 +112,7 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Fixed
 
-- **The organization step's membership query is built once** (rung 5 bench regression after public ids). Each
+- **A slowdown on organization-scoped requests**: the organization step's membership query is built once. Each
   organization-scoped request built and hashed that statement anew, about 75 microseconds of Python a request;
   it is now built once per configuration and run with the request's user and organization as bound values.
   The query, its results and every refusal are unchanged.

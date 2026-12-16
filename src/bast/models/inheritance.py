@@ -169,3 +169,26 @@ def merged_meta(cls: type, own: dict[str, Any]) -> dict[str, Any]:
         for option, value in record.meta.items():
             merged.setdefault(option, value)
     return merged
+
+
+def accumulated(cls: type, own: dict[str, Any], option: str) -> list[Any]:
+    """A list option that adds up along the hierarchy instead of being replaced.
+
+    Each abstract ancestor's own list, base first in the same order as the
+    fields (reversed method resolution order, each ancestor once), then the
+    class's own list (from `own`). Used for table-level schema such as
+    `Meta.indexes` and `Meta.checks`, which a child may add to but never drop.
+    A value that is not a list or tuple is passed through unchanged, so the
+    caller's own validation reports it.
+    """
+    items: list[Any] = []
+    for klass in reversed(cls.__mro__[1:]):
+        record = vars(klass).get("__bast_abstract__")
+        if record is not None and option in record.meta:
+            items.extend(record.meta[option])
+    if option in own:
+        value = own[option]
+        if not isinstance(value, list | tuple):
+            return value
+        items.extend(value)  # pyright: ignore[reportUnknownArgumentType]
+    return items

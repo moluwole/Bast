@@ -9,6 +9,7 @@ from bast.models.fields import MISSING
 from bast.models.inheritance import (
     AbstractDeclaration,
     Entry,
+    accumulated,
     collect,
     merged_meta,
     own_entries,
@@ -238,3 +239,28 @@ def test_a_plain_mixins_meta_is_ignored_by_merged_meta() -> None:
     base = _abstract("Base", (Model,), meta={"cached": True})
     child = type("Child", (Mixin, base), {})
     assert merged_meta(child, {}) == {"cached": True}
+
+
+def test_accumulated_adds_up_base_first_then_own() -> None:
+    a = _abstract("A", (Model,), meta={"checks": ["a"]})
+    b = _abstract("B", (Model,), meta={"checks": ["b1", "b2"], "expose": ["list"]})
+    c = _abstract("C", (a,), meta={})
+    child = type("Child", (c, b), {})
+    # dataclass order: the reversed MRO (B before A, as later bases' fields come first)
+    assert accumulated(child, {"checks": ["own"]}, "checks") == ["b1", "b2", "a", "own"]
+    assert accumulated(child, {}, "checks") == ["b1", "b2", "a"]
+    assert accumulated(child, {}, "indexes") == []
+
+
+def test_accumulated_counts_a_diamond_base_once() -> None:
+    root = _abstract("Root", (Model,), meta={"checks": ["root"]})
+    left = _abstract("Left", (root,), meta={"checks": ["left"]})
+    right = _abstract("Right", (root,), meta={})
+    child = type("Child", (left, right), {})
+    assert accumulated(child, {}, "checks") == ["root", "left"]
+
+
+def test_accumulated_passes_a_non_list_through() -> None:
+    a = _abstract("A", (Model,), meta={"checks": ["a"]})
+    child = type("Child", (a,), {})
+    assert accumulated(child, {"checks": "oops"}, "checks") == "oops"

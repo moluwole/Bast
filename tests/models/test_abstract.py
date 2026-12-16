@@ -17,7 +17,7 @@ import sqlalchemy as sa
 from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
 
-from bast import Model, field
+from bast import Check, Index, Model, Trigger, field
 from bast.errors import ConfigurationError
 from bast.models import registry
 from tests.conftest import ALL_FEATURES
@@ -52,8 +52,8 @@ def _shapes() -> dict[str, type[Model]]:
         organization_id: int  # typing only: the generated tenant column
 
     class AbAuditStamps(Model, abstract=True):
-        created_by: AbStaff | None = None
-        updated_by: AbStaff | None = None
+        created_by: AbStaff | None
+        updated_by: AbStaff | None
 
     class AbProduct(AbTenantBase, AbAuditStamps):
         name: str = field(max_length=100)
@@ -158,7 +158,7 @@ def test_two_siblings_get_two_independent_tables() -> None:
 def test_autogenerate_creates_every_inherited_column() -> None:
     shapes = _shapes()
     registry.configure(features=ALL)
-    ours = {model.__bast__.table_name for model in shapes.values() if "__bast__" in vars(model)}
+    ours = {model.__bast__.table_name for model in shapes.values() if "__bast_abstract__" not in vars(model)}
 
     def include(obj: Any, name: str | None, type_: str, reflected: bool, compare_to: Any) -> bool:
         table = obj if type_ == "table" else getattr(obj, "table", None)
@@ -187,6 +187,18 @@ def test_an_abstract_model_is_not_registered_and_has_no_table() -> None:
     assert not {"ab_soft_delete_bases", "ab_tenant_bases", "ab_audit_stamps", "ab_one_time_codes"} & set(
         registry.metadata.tables
     )
+
+
+def test_a_registry_snapshot_restore_leaves_abstract_bases_out() -> None:
+    """Restoring the registry neither brings an abstract base in nor leaves a child with its base's sentinel."""
+    from bast.models.base import ModelInfo
+
+    with registry._registry_snapshot():  # pyright: ignore[reportPrivateUsage]
+        shapes = _shapes()
+        registry.configure(features=ALL)
+    assert not {"AbSoftDeleteBase", "AbTenantBase", "AbAuditStamps", "AbProduct"} & set(registry.models)
+    assert isinstance(vars(shapes["product"])["__bast__"], ModelInfo)
+    assert shapes["product"].__bast__.table_name == "ab_products"
 
 
 def test_an_abstract_model_cannot_be_queried_or_built() -> None:
@@ -302,7 +314,7 @@ def test_two_bases_declaring_one_field_differently_are_refused() -> None:
     class AbRight(Model, abstract=True):
         note: int = 0
 
-    with pytest.raises(ConfigurationError, match=r"note.*declared differently.*AbLeft.*AbRight"):
+    with pytest.raises(ConfigurationError, match=r"AbBoth\.note: declared differently by AbRight and AbLeft"):
 
         class AbBoth(AbLeft, AbRight):
             pass
@@ -403,3 +415,193 @@ def test_the_apps_public_ids_use_an_inherited_uid_rather_than_generating_one() -
     product = shapes["product"].__bast__
     assert product.public_id == "uid"
     assert product.fields["uid"] is product.declared_fields["uid"]
+
+
+# --- inherited annotations, features and generated columns ---------------------------------------
+
+
+def test_inherited_string_annotation_resolves_in_the_bases_module() -> None:
+    """`Moment` exists only in the base's module: evaluated in this module it would be taken for a model
+    name and turn `reviewed_at` into a relation."""
+    from tests.support.abstract_bases import AbModuleAuditBase
+
+    assert "Moment" not in globals()
+
+    class AbModuleStaff(Model):
+        name: str = field(max_length=50)
+
+        class Meta:
+            global_model = True
+
+    class AbModuleNote(AbModuleAuditBase):
+        body: str = field(max_length=100)
+
+    registry.configure(features=ALL)
+    info = AbModuleNote.__bast__
+    assert info.fields["reviewed_at"].python_type is datetime and info.fields["reviewed_at"].nullable
+    assert set(info.relations) == {"created_by"}
+    assert info.relations["created_by"].target is AbModuleStaff
+    assert {fk.parent.name for fk in AbModuleNote.__table__.foreign_keys} == {"organization_id", "created_by_id"}
+
+
+def test_an_inherited_requires_field_drops_with_its_feature() -> None:
+    class AbAuditedBase(Model, abstract=True):
+        audit_note: str | None = field(requires="audit", default=None, max_length=50)
+
+    class AbAuditedOne(AbAuditedBase):
+        name: str = field(max_length=10)
+
+    class AbAuditedTwo(AbAuditedBase):
+        pass
+
+    registry.configure(features=frozenset({"database"}))
+    for model in (AbAuditedOne, AbAuditedTwo):
+        assert "audit_note" not in model.__bast__.fields
+        assert "audit_note" not in model.__table__.c
+        assert "audit_note" not in model.input_model().model_fields
+    registry.configure(features=ALL)
+    for model in (AbAuditedOne, AbAuditedTwo):
+        assert "audit_note" in model.__table__.c
+
+
+def test_an_inherited_relations_id_column_may_be_annotated_on_the_child() -> None:
+    class AbOwner(Model):
+        name: str = field(max_length=10)
+
+    class AbOwnedBase(Model, abstract=True):
+        owner: AbOwner | None = field(requires="audit")
+
+    class AbOwned(AbOwnedBase):
+        owner_id: int | None  # typing only, for the inherited `owner`
+
+    relation = AbOwned.__bast__.declared_relations["owner"]
+    assert relation.keeps_column  # annotated: the column stays when `audit` is off
+    assert list(AbOwned.__bast__.declared_fields) == ["owner_id"]
+    registry.configure(features=frozenset({"database"}))
+    assert "owner_id" in AbOwned.__table__.c and "owner" not in AbOwned.__bast__.relations
+
+    with pytest.raises(ConfigurationError, match=r"AbMistyped\.owner_id: a generated id column must be annotated `int \| None`"):
+
+        class AbMistyped(AbOwnedBase):
+            owner_id: int
+
+    assert "AbMistyped" not in registry.models
+
+
+def test_a_global_child_of_the_tenant_base_is_refused() -> None:
+    shapes = _shapes()
+    with pytest.raises(
+        ConfigurationError,
+        match=r"^AbGlobalChild\.organization_id \(inherited from AbTenantBase\): only a tenant model has organization_id",
+    ):
+
+        class AbGlobalChild(shapes["tenant"]):
+            class Meta:
+                global_model = True
+
+    assert "AbGlobalChild" not in registry.models
+
+
+def test_an_inherited_error_names_the_owner() -> None:
+    class AbStrictBase(Model, abstract=True):
+        code: str = field(max_length=767, unique=True)  # fits a global key, not a tenant one
+
+        class Meta:
+            global_model = True
+
+    with pytest.raises(ConfigurationError, match=r"^AbTenantStrict\.code \(inherited from AbStrictBase\)"):
+
+        class AbTenantStrict(AbStrictBase):
+            class Meta:
+                global_model = False
+
+
+# --- table-level schema (17tnw2bu3a6) -------------------------------------------------------------
+
+
+def test_a_check_and_index_on_an_abstract_base_reach_each_child() -> None:
+    class AbRatedBase(Model, abstract=True):
+        rate: int = 0
+
+        class Meta:
+            checks = [Check("rate >= 0", name="rate_positive")]
+            indexes = [Index("rate")]
+
+    class AbRatedOne(AbRatedBase):
+        label: str = field(max_length=10)
+
+        class Meta:
+            checks = [Check("rate <= 100", name="rate_max")]
+            indexes = [Index("label")]
+
+    class AbRatedTwo(AbRatedBase):
+        pass
+
+    assert [check.name for check in AbRatedOne.__bast__.table_schema.checks] == ["rate_positive", "rate_max"]
+    registry.configure(features=ALL)
+
+    def checks(table: sa.Table) -> set[str]:
+        return {str(c.name) for c in table.constraints if isinstance(c, sa.CheckConstraint)}
+
+    one, two = AbRatedOne.__table__, AbRatedTwo.__table__
+    assert checks(one) == {"ck_ab_rated_ones_rate_positive", "ck_ab_rated_ones_rate_max"}
+    assert checks(two) == {"ck_ab_rated_twos_rate_positive"}
+    assert {"ix_ab_rated_ones_organization_id_rate", "ix_ab_rated_ones_organization_id_label"} <= {
+        str(index.name) for index in one.indexes
+    }
+    assert "ix_ab_rated_twos_organization_id_rate" in {str(index.name) for index in two.indexes}
+
+
+def test_a_child_check_named_as_its_bases_is_refused() -> None:
+    class AbCheckedBase(Model, abstract=True):
+        rate: int = 0
+
+        class Meta:
+            checks = [Check("rate >= 0", name="rate_ok")]
+
+    with pytest.raises(ConfigurationError, match=r"AbCheckedTwice\.Meta\.checks: two checks named rate_ok"):
+
+        class AbCheckedTwice(AbCheckedBase):
+            class Meta:
+                checks = [Check("rate < 10", name="rate_ok")]
+
+    assert "AbCheckedTwice" not in registry.models
+
+
+def test_an_abstract_bases_index_is_checked_against_its_fields() -> None:
+    with pytest.raises(ConfigurationError, match=r"AbBadIndexBase\.Meta\.indexes: unknown field 'nope'"):
+
+        class AbBadIndexBase(Model, abstract=True):
+            rate: int = 0
+
+            class Meta:
+                indexes = [Index("nope")]
+
+
+def test_an_abstract_meta_cannot_name_an_index() -> None:
+    with pytest.raises(
+        ConfigurationError,
+        match=r"AbNamedIndexBase\.Meta\.indexes: an index on an abstract model cannot set name; its name is made per table",
+    ):
+
+        class AbNamedIndexBase(Model, abstract=True):
+            rate: int = 0
+
+            class Meta:
+                indexes = [Index("rate", name="ix_rate")]
+
+
+@pytest.mark.parametrize(
+    "option, value",
+    [
+        ("triggers", [Trigger("ab_append_only", create="SELECT 1", drop="SELECT 1")]),
+        ("external", ["ix_by_hand"]),
+    ],
+)
+def test_an_abstract_meta_cannot_set_triggers_or_external(option: str, value: Any) -> None:
+    meta = type("Meta", (), {option: value})
+    with pytest.raises(
+        ConfigurationError,
+        match=rf"^AbOneTableBase\.Meta\.{option}: names objects on one table; set it on each concrete model",
+    ):
+        type("AbOneTableBase", (Model,), {"__module__": __name__, "Meta": meta}, abstract=True)

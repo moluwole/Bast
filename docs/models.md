@@ -191,6 +191,10 @@ becomes `order_items`, and `Category` becomes `categories`. `class Meta` changes
 | `global_model` | `True` to skip `organization_id`: one shared table for every organization |
 | `requires` | Features the model needs; without them it does not exist |
 | `excluded_by` | Features that remove the model |
+| `indexes` | Extra indexes: composite, unique, partial (`where`) and over `lower(...)`, as `Index(...)`. On a tenant model `organization_id` comes first. See [Indexes, checks and triggers](features/database.md#indexes-checks-and-triggers) |
+| `checks` | CHECK constraints, as `Check(sql, name=...)`: rules every row must meet, kept by the database |
+| `triggers` | Triggers, as `Trigger(name, create=..., drop=...)`: raw DDL that migrations create once and never drop |
+| `external` | Names of indexes, constraints and triggers on the table that you made by hand in a migration: autogenerate leaves them alone |
 
 ## Exposing a model over the API
 

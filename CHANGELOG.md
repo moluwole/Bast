@@ -14,6 +14,16 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Added
 
+- **Indexes, checks and triggers in `Meta`** (17tnw2bu3a6). `Meta.indexes = [Index(...)]` declares composite,
+  unique, partial (`where=`, any predicate) and `lower()` (`Lower("name")`) indexes, with `organization_id`
+  first on a tenant model; `Meta.checks = [Check(sql, name=...)]` declares CHECK constraints;
+  `Meta.triggers = [Trigger(name, create=..., drop=...)]` declares triggers (an append-only ledger, say);
+  `Meta.external` names objects a migration made by hand. `migration:create` writes what the database
+  lacks, by name, once: a second run with no model change finds nothing, and it never drops a trigger or an
+  `external` name. No `env.py` change is needed. SQL can be written per database; a form a database
+  cannot have (a partial unique index on MySQL and MariaDB, `Lower` on MariaDB and SQL Server) is refused
+  with the reason. See [Indexes, checks and triggers](https://bast.readthedocs.io/en/latest/features/database/#indexes-checks-and-triggers).
+
 - **Your own credentials** (`Bast(credential_steps=[...])`, 17tnw2btzf0). An app with sign-in tokens of its
   own (opaque session tokens in its own table, an expiry per sign-in, a sign-out that ends one session)
   gives Bast `bast.auth.CredentialStep`s. Each answers a `bast.auth.Credential` (a user id, the user's
@@ -68,6 +78,12 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   Bast resolves one. Only `True` lets the member act; a refusal is a non-member's answer, and an exception is
   a `500`, never a pass. See
   [your own membership check](https://bast.readthedocs.io/en/latest/features/organizations/#your-own-membership-check).
+
+### Fixed
+
+- **A broken CHECK constraint on MySQL and MariaDB** (errors 3819 and 4025, which their driver raises as an
+  `OperationalError`) is now `InvalidInput` (REST 422) on every door, as on the other databases, instead of
+  `internal_error`.
 
 ### Security
 

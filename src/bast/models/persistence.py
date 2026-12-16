@@ -25,7 +25,7 @@ from typing import Any, Final, cast
 
 from sqlalchemy import ColumnElement, column, event, select, union_all
 from sqlalchemy import inspect as sa_inspect
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import InstanceState, Session, UOWTransaction
 from sqlalchemy.orm.attributes import set_committed_value
@@ -35,7 +35,7 @@ from sqlalchemy.sql.elements import BindParameter, ColumnClause
 from bast._context import Context, current_context
 from bast.database.dialect import dialect_name
 from bast.database.engine import BastSession
-from bast.database.refusal import refused_input, refusal_of
+from bast.database.refusal import is_constraint_refusal, refused_input, refusal_of
 from bast.database.session import SESSION_CONTEXT_KEY
 from bast.errors import BastError, ConfigurationError, DatabaseRefusal, InvalidInput, MissingContextError, PolicyDenied
 from bast.models import registry
@@ -110,7 +110,9 @@ async def save(obj: Model) -> None:
     except BastError:
         await _undo_save(session, obj, was_attached)
         raise
-    except IntegrityError as exc:  # the transaction is rolled back; the context fails as a whole
+    except DBAPIError as exc:  # a refused row: the transaction is rolled back; the context fails as a whole
+        if not is_constraint_refusal(exc):
+            raise
         refused = refusal_of(exc)
     if refused is not None:  # raised outside the `except`: no __cause__ or __context__ (the row's values)
         raise refused_input(f"This {type(obj).__name__} conflicts with existing data or is missing a required value", refused)
@@ -150,7 +152,9 @@ async def delete(obj: Model) -> None:
         if not was_attached and obj in session:
             session.expunge(obj)
         raise
-    except IntegrityError as exc:
+    except DBAPIError as exc:
+        if not is_constraint_refusal(exc):
+            raise
         refused = refusal_of(exc)
     if refused is not None:  # raised outside the `except`: no __cause__ or __context__ (the row's values)
         raise refused_input(f"This {type(obj).__name__} is still referenced by other records", refused)

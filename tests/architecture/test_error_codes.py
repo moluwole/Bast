@@ -393,22 +393,29 @@ def test_the_scan_reads_bast() -> None:
     assert sum(1 for path in files for entry in code_entries(path) if _through_public_code(entry.value)) > 10
 
 
+# Run in a child process: importing every module declares models (the search suite's `SuiteNote`, say) and
+# actions in this process's registries, which other tests expect to declare themselves.
+_DECLARED_ERRORS = """
+import importlib, pkgutil, bast
+from bast.errors import BastError
+for module in pkgutil.walk_packages(bast.__path__, "bast."):
+    importlib.import_module(module.name)
+def below(cls):
+    for sub in cls.__subclasses__():
+        yield sub
+        yield from below(sub)
+print("\\n".join(sorted({c.__name__ for c in below(BastError) if c.__module__.startswith("bast.")})))
+"""
+
+
 def test_the_error_classes_read_statically_are_bast_s() -> None:
-    """Every `BastError` subclass Bast declares, in any of its modules, is found by name, unimported."""
-    import importlib
-    import pkgutil
+    """Every `BastError` subclass Bast declares, in any of its modules, is found by name, unimported. The modules
+    are imported in a child process, so this process's model and action registries stay as they were."""
+    import subprocess
+    import sys
 
-    import bast
-
-    for module in pkgutil.walk_packages(bast.__path__, "bast."):
-        importlib.import_module(module.name)
-
-    def below(cls: type[BastError]) -> Iterator[type[BastError]]:
-        for sub in cls.__subclasses__():
-            yield sub
-            yield from below(sub)
-
-    declared = {cls.__name__ for cls in below(BastError) if cls.__module__.startswith("bast.")}
+    found = subprocess.run([sys.executable, "-c", _DECLARED_ERRORS], capture_output=True, text=True, check=True)
+    declared = set(found.stdout.split())
     assert len(declared) > 20
     assert declared <= error_classes([])
 

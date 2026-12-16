@@ -422,6 +422,10 @@ While Bast's `login` is still on, both would be served, and the app does not sta
 Action 'login' (myapp.auth.Login) has the name of Bast's built-in 'login' action, which this app serves: turn Bast's off with auth_actions={'login': False} (Bast(auth_actions=...) or auth_actions in config/app.py), or give yours another name
 ```
 
+The same goes for `register`, whatever path and GraphQL field yours has: an app without `organizations` serves
+Bast's `register_without_organizations`, and that is Bast's `register` too. Turn it off with
+`auth_actions={'register': False}`.
+
 An action with another name but the same GraphQL field or REST path gets the usual clash error, with one more
 sentence when the other side is a built-in you can turn off: `; Bast's login can be turned off with
 auth_actions={'login': False}`.

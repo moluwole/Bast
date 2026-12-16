@@ -241,12 +241,97 @@ async def test_app_login_served_when_builtin_off(settings: Settings, tmp_path: P
 
 
 def test_app_login_refused_while_builtin_on(settings: Settings, tmp_path: Path, fresh_process: None) -> None:
-    with pytest.raises(ConfigurationError) as raised:
-        _app(settings, tmp_path, modules=[OWN_AUTH])
+    with pytest.raises(ConfigurationError) as raised:  # its `register` and `logout` are served: only `login` clashes
+        _app(settings, tmp_path, modules=[OWN_AUTH], auth_actions={"register": False, "logout": False})
     message = str(raised.value)
     assert "auth_actions={'login': False}" in message
     assert "(tests.apps.own_auth.Login)" in message  # the app's class, never to be confused with Bast's `Login`
     assert "has the name of Bast's built-in 'login' action" in message
+
+
+def _own_register() -> None:
+    """Declare an app `register` on a path and GraphQL field of its own (as an invite-only sign-up would be)."""
+
+    class Register(Action):
+        """Sign up the app's own way."""
+
+        policy = "public"
+        path = "/accounts/sign-up"
+        graphql_name = "signUp"
+
+        async def handle(self, ctx: Context, email: str) -> str:
+            return email
+
+    del Register
+
+
+def test_app_register_refused_while_builtin_on_without_organizations(
+    settings: Settings, tmp_path: Path, fresh_process: None
+) -> None:
+    _own_register()
+    with pytest.raises(ConfigurationError) as raised:
+        _app(settings, tmp_path)
+    message = str(raised.value)
+    assert "has the name of Bast's built-in 'register' action" in message
+    assert "auth_actions={'register': False}" in message
+    assert "(tests.auth.test_auth_actions_switch." in message
+
+
+def test_app_register_served_when_builtin_off_without_organizations(
+    settings: Settings, tmp_path: Path, fresh_process: None
+) -> None:
+    _own_register()
+    app = _app(settings, tmp_path, auth_actions={"register": False})
+    register = next(spec for spec in app.specs if spec.name == "register")
+    assert register.switch is None
+    assert "register_without_organizations" not in _names(app)
+    paths = _rest_paths(app)
+    assert "/api/accounts/sign-up" in paths and "/api/auth/register" not in paths
+    assert "register" not in _mutations(app) and "signUp" in _mutations(app)
+
+
+ORGANIZATIONS = (*FEATURES, "organizations")
+
+
+def test_app_register_refused_while_builtin_on_with_organizations(
+    settings: Settings, tmp_path: Path, fresh_process: None
+) -> None:
+    _own_register()
+    with pytest.raises(ConfigurationError) as raised:
+        _app(settings, tmp_path, features=ORGANIZATIONS)
+    message = str(raised.value)
+    assert "has the name of Bast's built-in 'register' action" in message
+    assert "auth_actions={'register': False}" in message
+
+
+def test_app_register_served_when_builtin_off_with_organizations(
+    settings: Settings, tmp_path: Path, fresh_process: None
+) -> None:
+    _own_register()
+    app = _app(settings, tmp_path, features=ORGANIZATIONS, auth_actions={"register": False})
+    register = next(spec for spec in app.specs if spec.name == "register")
+    assert register.switch is None
+    assert "register_without_organizations" not in _names(app)
+    assert "/api/auth/register" not in _rest_paths(app)
+
+
+def test_clash_hint_names_the_switch(settings: Settings, tmp_path: Path, fresh_process: None) -> None:
+    class SignUp(Action):
+        """Another sign-up, on Bast's GraphQL field."""
+
+        graphql_name = "register"
+        path = "/accounts/sign-up"
+        policy = "public"
+
+        async def handle(self, ctx: Context, code: str) -> str:
+            return code
+
+    with pytest.raises(ConfigurationError) as raised:
+        _app(settings, tmp_path)
+    message = str(raised.value)
+    assert "GraphQL field name clash" in message
+    assert "; Bast's register can be turned off with auth_actions={'register': False}" in message
+    del SignUp
 
 
 def test_graphql_clash_hint(settings: Settings, tmp_path: Path, fresh_process: None) -> None:

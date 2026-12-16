@@ -9,8 +9,8 @@ it (REST, GraphQL, MCP, realtime, the test client). Users, refresh tokens, API k
 
 At build:
 - `checked_auth_actions` reads the switch;
-- `chosen_specs` picks the specs the app serves, and refuses an app action with a built-in's name while that
-  built-in is on;
+- `chosen_specs` picks the specs the app serves, and refuses an app action with a built-in's name (or its switch
+  name) while that built-in is on;
 - `check_switched_off` refuses a switch that leaves no way to sign in, or leaves a Bast action mailing a link to an
   action the app does not serve.
 """
@@ -75,16 +75,19 @@ def checked_auth_actions(value: object, where: str) -> frozenset[str]:
 
 def chosen_specs(candidates: Iterable[ActionSpec], features: frozenset[str], off: frozenset[str]) -> list[ActionSpec]:
     """The specs an app with `features` runs, in `candidates` order, without the built-ins `off` turns off;
-    `ConfigurationError` when an app action and a built-in that is on, both run, have one action name."""
+    `ConfigurationError` when an app action and a built-in that is on both run, and the app's action has the
+    built-in's action name or its switch name (`register` is also `register_without_organizations`'s)."""
     chosen = [
         spec for spec in candidates if runs_with(spec, features) and (spec.switch is None or spec.switch not in off)
     ]
     apps = {spec.name: spec for spec in chosen if spec.switch is None}
     for spec in chosen:
-        if spec.switch is not None and (mine := apps.get(spec.name)) is not None:
+        if spec.switch is None:
+            continue
+        if (mine := apps.get(spec.name) or apps.get(spec.switch)) is not None:
             raise ConfigurationError(
-                f"Action {spec.name!r} ({mine.action_cls.__module__}.{mine.action_cls.__qualname__}) has the name of Bast's built-in "
-                f"{spec.name!r} action, which this app serves: turn Bast's off with "
+                f"Action {mine.name!r} ({mine.action_cls.__module__}.{mine.action_cls.__qualname__}) has the name of Bast's built-in "
+                f"{spec.switch!r} action, which this app serves: turn Bast's off with "
                 f"auth_actions={{{spec.switch!r}: False}} (Bast(auth_actions=...) or auth_actions in config/app.py), "
                 "or give yours another name"
             )

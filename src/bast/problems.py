@@ -3,13 +3,21 @@
 Bast has two kinds of error: a request-level error (`bast.errors`, lowercase codes such as `rate_limited`) is
 raised and ends the request, while a problem (`Problem`, an UPPER_CASE code such as `SKU_TAKEN`) is returned in
 an action's result as a `UserError`, for a form to show next to a field. docs/reference/errors.md has both.
+
+An app declares its codes in a subclass of `ErrorCodes`, builds a `Problem` for each thing wrong with the input, and
+returns `user_errors(problems)` in its result's field. Every way Bast offers to build a `UserError` (the
+constructor, `UserError.from_problem`, `user_errors`, `UserError.model_construct`, `UserError.model_copy`) refuses
+a code no `ErrorCodes` class declares, so a typo is an app bug (`internal_error`), never sent to a client.
+`UserError`'s own docstring is its description in the GraphQL schema and the MCP outputSchema, so it is written for
+an API client and names nothing in Python.
 """
 
 import re
 import sys
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
-from typing import Annotated, Any, Final, NoReturn, cast
+from collections.abc import Mapping
+from typing import Annotated, Any, Final, NoReturn, Self, cast
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -202,6 +210,24 @@ def _is_retry(value: object) -> bool:
     return value is None or (isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= _INT_MAX)
 
 
+def _check_declared(owner: str, code: object) -> None:
+    """Refuse `code` unless some `ErrorCodes` class declares it: `owner` (`Problem`, `UserError`) names the builder."""
+    if not is_declared(code):
+        raise ConfigurationError(
+            f"{owner} code {code!r} is not declared by any ErrorCodes class: add it to your subclass of bast.ErrorCodes"
+        )
+
+
+def _check_retry(owner: str, value: object) -> None:
+    """Refuse a `retry_after_seconds` that is not `None` or an int from 0 to the largest GraphQL `Int`. An int out
+    of range is shown; for anything else only its type is."""
+    if not _is_retry(value):
+        shown = repr(value) if isinstance(value, int) and not isinstance(value, bool) else type(value).__name__
+        raise ConfigurationError(
+            f"{owner} retry_after_seconds must be None or an int from 0 to {_INT_MAX}, got {shown}"
+        )
+
+
 @dataclass(frozen=True)
 class Problem:
     """An expected problem an action returns rather than raises, such as a SKU already taken.
@@ -220,33 +246,27 @@ class Problem:
     def __post_init__(self) -> None:
         if not isinstance(self.code, str):  # pyright: ignore[reportUnnecessaryIsInstance]  (for untyped callers)
             raise ConfigurationError(f"Problem code must be a string, got {type(self.code).__name__}")
-        if not is_declared(self.code):
-            raise ConfigurationError(
-                f"Problem code {self.code!r} is not declared by any ErrorCodes class: add it to your subclass of "
-                f"bast.ErrorCodes"
-            )
+        _check_declared("Problem", self.code)
         if not isinstance(self.message, str):  # pyright: ignore[reportUnnecessaryIsInstance]
             raise ConfigurationError(f"Problem {self.code} message must be a string, got {type(self.message).__name__}")
         if self.field is not None and not isinstance(self.field, str):  # pyright: ignore[reportUnnecessaryIsInstance]
             raise ConfigurationError(
                 f"Problem {self.code} field must be a string or None, got {type(self.field).__name__}"
             )
-        if not _is_retry(self.retry_after_seconds):
-            raise ConfigurationError(
-                f"Problem {self.code} retry_after_seconds must be None or an int from 0 to {_INT_MAX}, got "
-                f"{type(self.retry_after_seconds).__name__}"
-            )
+        _check_retry(f"Problem {self.code}", self.retry_after_seconds)
 
 
 @graphql_name("UserError")
 class UserError(BaseModel):
-    """A problem as an action's result carries it, on every door: GraphQL's
-    `UserError { code: String! field: String message: String! retryAfterSeconds: Int }`, and the same four fields
-    (snake_case) on REST, MCP and the WebSocket. Build one with `UserError.from_problem` or `user_errors`; a code no
-    `ErrorCodes` class declares fails validation, so a typo is never sent.
+    """A problem with the input that stopped an action, returned in its result for a form to show; the request
+    itself succeeded. `code` is a stable UPPER_CASE code to switch on, such as `SKU_TAKEN`. `field` is the input the
+    problem is about, by its name in this API, or null when it is about the request as a whole. `message` is for a
+    person to read; it may change, so never switch on it. `retryAfterSeconds` is how many seconds to wait before
+    trying again may work, or null.
     """
 
-    model_config = ConfigDict(frozen=True)
+    # Every key is always sent, so a serialization schema (the MCP outputSchema) marks all four required.
+    model_config = ConfigDict(frozen=True, json_schema_serialization_defaults_required=True)
 
     code: str
     field: str | None = None
@@ -261,8 +281,32 @@ class UserError(BaseModel):
         return str.__str__(code)  # a plain str, even from a str subclass such as a StrEnum member
 
     @classmethod
+    def model_construct(cls, _fields_set: set[str] | None = None, **values: Any) -> Self:
+        """Pydantic's build without validation, which still refuses an undeclared code or an out-of-range
+        `retry_after_seconds` (`ConfigurationError`), so a `UserError` built this way cannot send a typo either."""
+        code: object = values.get("code")
+        _check_declared("UserError", code)
+        _check_retry("UserError", values.get("retry_after_seconds"))
+        return super().model_construct(_fields_set, **{**values, "code": str.__str__(cast(str, code))})
+
+    def model_copy(self, *, update: Mapping[str, Any] | None = None, deep: bool = False) -> Self:
+        """Pydantic's copy, which does not validate `update`; an undeclared code or an out-of-range
+        `retry_after_seconds` in it is still refused (`ConfigurationError`)."""
+        if update:
+            if "code" in update:
+                code: object = update["code"]
+                _check_declared("UserError", code)
+                update = {**update, "code": str.__str__(cast(str, code))}
+            if "retry_after_seconds" in update:
+                _check_retry("UserError", update["retry_after_seconds"])
+        return super().model_copy(update=update, deep=deep)
+
+    @classmethod
     def from_problem(cls, problem: Problem) -> "UserError":
-        """The `UserError` for `problem`, field for field."""
+        """The `UserError` for `problem`, field for field: what `user_errors` builds for each problem. GraphQL
+        selects it as `UserError { code field message retryAfterSeconds }`; REST, MCP and the WebSocket send the
+        same four fields snake_case. A code no `ErrorCodes` class declares fails validation, so a typo is never sent.
+        """
         return cls(
             code=problem.code,
             field=problem.field,

@@ -175,14 +175,21 @@ class _Descriptor:
 def _function() -> None: ...
 
 
+def _accessor(owner: Any) -> None: ...
+
+
+HELPERS: list[object] = [_function, classmethod(_accessor), staticmethod(_function), property(_accessor), _Descriptor()]
+
+
 @pytest.mark.parametrize(
     "value",
-    [_function, classmethod(_function), staticmethod(_function), property(_function), _Descriptor()],
+    HELPERS,
     ids=["function", "classmethod", "staticmethod", "property", "descriptor"],
 )
 @pytest.mark.parametrize("name", ["helper", "HELPER"])
 def test_a_helper_in_the_body_is_refused_as_not_a_code(name: str, value: Any) -> None:
-    with pytest.raises(ConfigurationError, match=rf"{name}: an ErrorCodes class holds only codes.*leading _") as refused:
+    refusal = rf"{name}: an ErrorCodes class holds only codes.*leading _"
+    with pytest.raises(ConfigurationError, match=refusal) as refused:
         _define({name: value})
     assert "request-level" not in str(refused.value)
 
@@ -378,7 +385,8 @@ def test_user_errors_takes_any_iterable_of_problems() -> None:
 
 def test_user_errors_refuses_anything_but_a_problem() -> None:
     with pytest.raises(ConfigurationError, match="Problem"):
-        bast.user_errors([{"code": "INVALID_INPUT", "message": "x"}])  # type: ignore[list-item]  # pyright: ignore[reportArgumentType]
+        not_a_problem: Any = {"code": "INVALID_INPUT", "message": "x"}
+        bast.user_errors([not_a_problem])
 
 
 def test_from_problem_keeps_a_plain_string_code() -> None:
@@ -414,3 +422,66 @@ def test_a_user_error_is_the_graphql_type_user_error() -> None:
 def test_exported_from_bast(name: str) -> None:
     assert getattr(bast, name) is getattr(bast.problems, name)
     assert name in bast.__all__
+
+
+# --- every way to build a UserError checks its code -------------------------------------------------------------
+
+PYTHON_NAMES = ("from_problem", "user_errors", "ErrorCodes")
+
+
+def test_the_user_error_description_is_for_an_api_client() -> None:
+    """The class docstring is the GraphQL type's and the MCP outputSchema's description: no Python names."""
+    description = bast.UserError.model_json_schema()["description"]
+    for word in ("code", "field", "message", "retryAfterSeconds"):
+        assert word in description
+    for name in PYTHON_NAMES:
+        assert name not in description
+
+
+def test_model_construct_refuses_an_undeclared_code() -> None:
+    with pytest.raises(ConfigurationError, match="'NOT_A_DECLARED_CODE_C' is not declared by any ErrorCodes class"):
+        bast.UserError.model_construct(code="NOT_A_DECLARED_CODE_C", message="x")
+
+
+@pytest.mark.parametrize("retry", [True, -1, 2**31, 1.5, "30"])
+def test_model_construct_refuses_a_retry_out_of_range(retry: Any) -> None:
+    with pytest.raises(ConfigurationError, match="retry_after_seconds must be None or an int from 0 to 2147483647"):
+        bast.UserError.model_construct(code="RATE_LIMITED", message="x", retry_after_seconds=retry)
+
+
+def test_model_construct_still_builds_a_declared_user_error() -> None:
+    error = bast.UserError.model_construct(code="RATE_LIMITED", message="x", retry_after_seconds=3)
+    assert (error.code, error.field, error.message, error.retry_after_seconds) == ("RATE_LIMITED", None, "x", 3)
+
+
+def test_model_copy_refuses_an_undeclared_code() -> None:
+    error = bast.UserError(code="INVALID_INPUT", message="x")
+    with pytest.raises(ConfigurationError, match="'NOT_A_DECLARED_CODE_D' is not declared by any ErrorCodes class"):
+        error.model_copy(update={"code": "NOT_A_DECLARED_CODE_D"})
+
+
+def test_model_copy_refuses_a_retry_out_of_range() -> None:
+    error = bast.UserError(code="RATE_LIMITED", message="x")
+    with pytest.raises(ConfigurationError, match="retry_after_seconds"):
+        error.model_copy(update={"retry_after_seconds": -1})
+
+
+def test_model_copy_still_copies_with_a_declared_code() -> None:
+    error = bast.UserError(code="INVALID_INPUT", message="x", field="name")
+    assert error.model_copy(update={"code": "RATE_LIMITED"}) == bast.UserError(
+        code="RATE_LIMITED", message="x", field="name"
+    )
+    assert error.model_copy() == error
+    assert error.model_copy(deep=True) == error
+
+
+@pytest.mark.parametrize(("retry", "shown"), [(-1, "got -1"), (2**31, "got 2147483648"), (True, "got bool")])
+def test_an_out_of_range_retry_shows_an_int_and_the_type_of_anything_else(retry: Any, shown: str) -> None:
+    with pytest.raises(ConfigurationError, match=shown):
+        bast.Problem("RATE_LIMITED", "x", retry_after_seconds=retry)
+
+
+def test_the_serialization_schema_requires_all_four_keys() -> None:
+    """They are always sent, so the MCP outputSchema marks them required."""
+    schema = bast.UserError.model_json_schema(mode="serialization")
+    assert set(schema["required"]) == {"code", "field", "message", "retry_after_seconds"}

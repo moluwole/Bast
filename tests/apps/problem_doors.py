@@ -3,6 +3,7 @@ typed result: the same four fields with the same values on every door (tests/tes
 
 - `create_thing` takes a `name`: `"taken"` answers `NAME_TAKEN` with its field and a retry, `"bare"` the same code
   with neither, `"slow"` Bast's shared `RATE_LIMITED`; any other name succeeds with no errors;
+- `throttle` raises Bast's request-level `RateLimited` (`rate_limited`), which `ERROR_CODES` renames;
 - `create_typo` builds a `UserError` by hand with a code no `ErrorCodes` class declares, which is refused.
 """
 
@@ -10,6 +11,7 @@ from pydantic import BaseModel
 
 import bast
 from bast import Action, Context, Problem, UserError, user_errors
+from bast.errors import RateLimited
 
 
 class AppCode(bast.ErrorCodes):
@@ -43,6 +45,16 @@ class CreateThing(Action):
         if problem is not None:
             return CreateThingPayload(name=None, errors=user_errors([problem]))
         return CreateThingPayload(name=name, errors=[])
+
+
+class Throttle(Action):
+    """Raise Bast's request-level `rate_limited`: the code `ERROR_CODES` renames, unlike a user error's."""
+
+    policy = "public"
+    tool = True
+
+    async def handle(self, ctx: Context) -> CreateThingPayload:
+        raise RateLimited(retry_after=5)
 
 
 class CreateTypo(Action):

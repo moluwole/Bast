@@ -164,17 +164,19 @@ async def test_every_other_door_sends_null_for_a_problem_with_no_field_or_retry(
 # --- ERROR_CODES never renames a user error ----------------------------------------------------------------
 
 
-async def test_error_codes_does_not_rename_a_user_error_s_code(problem_doors: AppFactory) -> None:
+@pytest.mark.parametrize("via", ALL_DOORS)
+async def test_error_codes_renames_a_raised_code_but_never_a_user_error_s(problem_doors: AppFactory, via: Via) -> None:
     async with problem_doors(error_codes={"rate_limited": "RATE_LIMITED_X"}) as client:
-        assert (await graphql_create(client, "slow"))["errors"] == [camel(SLOW)]
-        for via in SNAKE_DOORS:
-            result = await client.call("create_thing", {"name": "slow"}, via=via)
-            assert result.ok() == {"name": None, "errors": [SLOW]}, via
-            if via == "tool":
-                assert structured(result)["errors"] == [SLOW]
-                assert result.raw is not None and "RATE_LIMITED_X" not in result.raw.text
-            if via == "rest":
-                assert result.raw is not None and "RATE_LIMITED_X" not in result.raw.text
+        raised = await client.call("throttle", {}, via=via)
+        raised.assert_error("RATE_LIMITED_X")  # the positive control: the setting is in force on this door
+        returned = await client.call("create_thing", {"name": "slow"}, via=via)
+        assert returned.ok() == {"name": None, "errors": [SLOW]}, via  # GraphQL's `data` in REST's shape
+        if via == "graphql":
+            assert (await graphql_create(client, "slow"))["errors"] == [camel(SLOW)]
+        if via == "tool":
+            assert structured(returned)["errors"] == [SLOW]
+        if returned.raw is not None:
+            assert "RATE_LIMITED_X" not in returned.raw.text, via
 
 
 # --- a user error with an undeclared code is never sent -----------------------------------------------------

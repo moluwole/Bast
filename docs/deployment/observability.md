@@ -93,8 +93,10 @@ The clients never see these details. A server error is answered with the fixed m
     A logged traceback can name your tables, paths and values. A database integrity error can echo
     the value that conflicted, such as a customer's email address. A driver or HTTP client error can
     echo a URL that carries credentials or a token. JSON logs are often shipped to a third-party
-    log service. Keep application logs somewhere only your team can read, and send them to a third
-    party only after you have thought about what is in them.
+    log service. Bast's own formatters leave every exception's message out by default (see
+    [Exception messages](#exception-messages)), but a traceback still names your files and functions,
+    and a formatter that is not Bast's writes the message. Keep application logs somewhere only your
+    team can read, and send them to a third party only after you have thought about what is in them.
 
 ### Error reporters and frame locals
 
@@ -172,7 +174,10 @@ logging.config.dictConfig(
         # Keep Granian's own loggers: it prints the "[INFO] Listening at" lines.
         "disable_existing_loggers": False,
         "formatters": {
-            "plain": {"format": "%(asctime)s %(levelname)s %(name)s %(message)s"},
+            "plain": {
+                "()": "bast.logging.TextFormatter",
+                "format": "%(asctime)s %(levelname)s %(name)s %(message)s",
+            },
         },
         "handlers": {
             "stderr": {"class": "logging.StreamHandler", "formatter": "plain"},
@@ -186,13 +191,18 @@ logging.config.dictConfig(
 app = Bast(modules=["models", "policies", "actions"])
 ```
 
-With that in place, a server error looks like this in the output of `panther run` (the traceback that
-follows the first line is cut here):
+`bast.logging.TextFormatter` is the standard `logging.Formatter`, with the same arguments and the same
+output, except that it writes an exception without its message (see
+[Exception messages](#exception-messages)). With that in place, a server error looks like this in the
+output of `panther run` (the frames between are cut here):
 
 ```text
 2026-12-05 00:47:42,780 ERROR bast.rest Unhandled error in action login
 Traceback (most recent call last):
+  File ".../bast/rest.py", line 197, in endpoint
   ...
+  File ".../app/actions/login.py", line 31, in handle
+RuntimeError
 ```
 
 The client received `{"error":{"code":"internal_error","message":"Internal server error","details":null}}`
@@ -275,7 +285,9 @@ On a line logged inside a span, with an SDK set up, the last two look like this:
 {"time": "2026-12-05T10:44:08.707Z", "level": "INFO", "logger": "bast.demo", "message": "inside a span", "trace_id": "9b738d22b7429ccf28d8277fec2b2b9b", "span_id": "3c81fa9663122f59"}
 ```
 
-A record logged with an exception also gets `exc_type` (the exception's class name) and `traceback`.
+A record logged with an exception also gets `exc_type` (the exception's class name) and `traceback`
+(without the exception's message unless you turn messages on; see
+[Exception messages](#exception-messages)).
 A record logged with `stack_info=True` gets a `stack` field with the stack text.
 Any other key you pass in `extra=` is written as given; a value JSON cannot hold is written as its
 `str()`. Newlines in values are escaped, so a line is always one line. If a record cannot be
@@ -289,9 +301,9 @@ contents, exception messages or URLs with credentials. The `ERROR` lines Bast wr
 class, and `/ready` failures log only the check's name and the class. Three things are yours to keep
 safe:
 
-- **`traceback` and `stack` are standard Python text**, and they can include exception messages and
-  values. They are as sensitive as the tracebacks in the "Tracebacks are sensitive" warning above.
-  Keep these logs private.
+- **`traceback` and `stack` name your files and functions.** `traceback` holds no exception message
+  while `LOG_EXCEPTION_MESSAGES` is off (the default), but turned on it holds every message in the
+  chain, which can quote values. Keep these logs private.
 - **Values you pass in `extra=` are written as given.** Never pass inputs, headers, tokens or emails
   there.
 - **`actor_id` is `Actor.id` as it is.** Anything that builds an `Actor` (your caller steps, an actor
@@ -306,6 +318,109 @@ is kept only when the context has no value for it, so do not use them in `extra=
 the worker prints one line to standard output for each job it finishes
 (`<name> <id> <state> attempts=<n>`, never the inputs) and the scheduler one line for each job it
 queues. Keep that output; it is your record of what ran.
+
+## Exception messages
+
+An exception's message can hold what the code was handling: a database error quotes the row that
+failed, an SMTP error the recipient's address, an HTTP client error a URL with a token in it. So by
+default Bast's two formatters, `JsonFormatter` and `TextFormatter`, write each exception as its
+qualified class and its frames, and never its message. This holds for every record they format: the
+REST, GraphQL, MCP, views and realtime doors, the job runner, event handlers, mail and your own
+`log.exception(...)` calls alike, because it is done in the formatter, not where the record is logged.
+
+The setting is `LOG_EXCEPTION_MESSAGES` (`false` by default). With it off, a traceback:
+
+- keeps every frame as its file, line and function (`File "app/actions/login.py", line 31, in handle`),
+  but not the frame's source line, since a literal in the code can be a value too;
+- writes each exception's line as its class alone, with its module (`RuntimeError`,
+  `sqlalchemy.exc.IntegrityError`, `app.errors.QuotaExceeded`), with no message and no notes
+  (`add_note`); a `SyntaxError` loses the source text it quotes;
+- keeps the chain: a `raise ... from` cause, an exception raised while another was handled, and the
+  members of an exception group, each written the same way, with Python's own sentences between them
+  ("The above exception was the direct cause of the following exception:").
+
+A failed attempt of a job whose `handle` raised `RuntimeError("card declined for ada@example.com")` is
+logged as this JSON line (the paths are shortened):
+
+```text
+{"time": "2026-12-16T03:09:32.341Z", "level": "ERROR", "logger": "bast.jobs", "message": "Job charge_card (id 3GFvNvhgzg3amTJK8DH6lw) attempt 1 failed: RuntimeError", "exc_type": "RuntimeError", "traceback": "Traceback (most recent call last):\n  File \".../bast/jobs/runner.py\", line 139, in run_one\n  File \".../bast/pipeline.py\", line 195, in run_action\n  File \".../app/jobs/charge.py\", line 18, in handle\nRuntimeError"}
+```
+
+Set `LOG_EXCEPTION_MESSAGES=true` for local development, where the message is usually what you need
+and the data is your own. In production, keep it off and find the values another way: the action's
+[audit entry](../features/audit.md), the frame that raised, or a reproduction.
+
+To decide per handler instead, give the formatter `exception_messages`: `True` keeps messages and
+`False` leaves them out, whatever the setting says. Left out (`None`), the formatter follows the setting,
+read each time it formats a record with an exception (so `Bast(settings=...)` counts, even though logging
+was set up first). If the settings cannot be read, the message is left out. For example, a file only your
+team can read that keeps messages, beside standard error, which does not:
+
+<!-- skip: next "replaces the process's logging setup and writes to /var/log/app" -->
+```python
+logging.config.dictConfig(
+    {
+        "version": 1,
+        "disable_existing_loggers": False,
+        "formatters": {
+            "json": {"()": "bast.logging.JsonFormatter"},
+            "json_with_messages": {"()": "bast.logging.JsonFormatter", "exception_messages": True},
+        },
+        "handlers": {
+            "stderr": {"class": "logging.StreamHandler", "formatter": "json"},
+            "private": {"class": "logging.FileHandler", "filename": "/var/log/app/errors.log",
+                        "formatter": "json_with_messages", "level": "ERROR"},
+        },
+        "loggers": {"bast": {"level": "INFO", "handlers": ["stderr", "private"], "propagate": False}},
+    }
+)
+```
+
+### What the setting does not cover
+
+It changes what Bast's formatters write, and nothing else. The record itself still carries the
+exception, message and all, for anything else that reads it.
+
+**A formatter that is not Bast's.** Python's `logging.Formatter` (the default when a handler has none,
+and the one `logging.basicConfig` uses) and formatters from other libraries write the message. Put
+`TextFormatter` or `JsonFormatter` on every handler. `TextFormatter` does not reuse the traceback text that
+a standard formatter on another handler caches on the record (`exc_text`), and does not leave its own.
+
+**Messages Bast writes itself.** The `message` field is the log call's own text. Bast's log calls never
+put an exception's message there (the job runner writes `failed: RuntimeError`). Your own
+`log.error("failed: %s", exc)` writes `str(exc)` into it, and the setting cannot see that: log the class
+(`type(exc).__qualname__`) and pass `exc_info=exc` instead.
+
+**Sentry.** Its logging integration turns each `ERROR` record into an event built from the exception
+itself, so the event's exception value is the message, whatever the formatter does. The same goes for
+the exceptions Sentry captures on its own, such as an error that escapes the app. To leave messages out
+of Sentry too, clear them in `before_send`, alongside the [frame locals](#error-reporters-and-frame-locals):
+
+<!-- skip: next "needs sentry-sdk" -->
+```python
+import sentry_sdk
+
+
+def without_messages(event, hint):
+    for value in event.get("exception", {}).get("values", []):
+        value["value"] = ""  # the exception's message; its class stays in "type"
+    return event
+
+
+sentry_sdk.init(dsn="...", before_send=without_messages)
+```
+
+**OpenTelemetry.** Bast's own spans never record an exception (see [Spans](#spans)), so they carry no
+message. Two other things can:
+
+- The SDK's log bridge (`opentelemetry.sdk._logs.LoggingHandler`, which
+  `OTEL_PYTHON_LOGGING_AUTO_INSTRUMENTATION_ENABLED` also installs) reads the record's exception itself and
+  sends `exception.message` and an `exception.stacktrace` that ends with it. It does not use your
+  formatter. To send logs to an OpenTelemetry backend without messages, write JSON lines with
+  `JsonFormatter` and have the collector read them (its `filelog` receiver) instead.
+- Instrumentation you add yourself (an ASGI, HTTP client or database instrumentor) may call
+  `record_exception`, which puts the message in the span event's `exception.message` attribute. Remove
+  it before export, in the collector (its `attributes` or `transform` processor).
 
 ## Where the middleware sits
 

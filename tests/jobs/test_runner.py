@@ -22,6 +22,7 @@ from bast.jobs.runtime import runtime
 from bast.organizations import Membership, Organization
 from bast.pipeline import run_action
 from bast.settings import configure_settings, get_settings
+from tests.support.log_output import log_output
 from tests.jobs.conftest import SYSTEM, Build, Clock, audit_entries, both_drivers, make_user, queued, shop, tamper
 
 
@@ -851,3 +852,14 @@ async def test_concurrent_progress_leaves_the_ack_with_the_stored_progress(build
     status = await status_of(job_id)
     last = wrapped.stored[-1]  # what was stored when the job finished
     assert (status.state, status.done, status.note) == ("succeeded", last.done, last.note)
+
+
+@both_drivers
+async def test_a_failing_job_is_logged_without_its_message(build: Build) -> None:
+    """LOG_EXCEPTION_MESSAGES is off by default: the class and the raising frame are logged, the message is not."""
+    await build()
+    await shop().AlwaysFails.dispatch()
+    with log_output() as out:
+        await run_pending()
+    assert len(out.tracebacks()) == 3  # every failed attempt
+    out.assert_withheld("secret detail of a failure", "RuntimeError", 'jobshop.py", line')

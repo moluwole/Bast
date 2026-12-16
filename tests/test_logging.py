@@ -231,3 +231,156 @@ def test_filter_never_raises_without_app() -> None:
         [sys.executable, "-c", code], check=False, capture_output=True, text=True, cwd=REPO, env=env
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+# --- LOG_EXCEPTION_MESSAGES: an exception's class and frames, never its message -------------------------
+
+SECRET = "marker-ada@example.com-tok_123"
+
+
+class Withheld(Exception):
+    """An app exception: logged as `tests.test_logging.Withheld`."""
+
+
+def _raise_chained() -> None:
+    try:
+        try:
+            raise KeyError(SECRET + "-inner")
+        except KeyError as exc:
+            raise ValueError(SECRET + "-context") from exc
+    except ValueError:
+        raise Withheld(SECRET + "-outer")  # noqa: B904  # an implicit __context__, on purpose
+
+
+def _exc_info(fn: Any) -> Any:
+    try:
+        fn()
+    except BaseException:  # noqa: BLE001
+        return sys.exc_info()
+    raise AssertionError("did not raise")
+
+
+def _record(exc_info: Any) -> logging.LogRecord:
+    return logging.LogRecord("bast.rest", logging.ERROR, __file__, 1, "Unhandled error", None, exc_info)
+
+
+@pytest.fixture
+def settings_messages() -> Iterator[Any]:
+    """Set `LOG_EXCEPTION_MESSAGES` for one test, putting the settings back after."""
+    from bast.settings import Settings, configure_settings
+    import bast.settings as module
+
+    before = module._settings  # pyright: ignore[reportPrivateUsage]
+
+    def set_(on: bool) -> None:
+        configure_settings(Settings(log_exception_messages=on))
+
+    yield set_
+    module._settings = before  # pyright: ignore[reportPrivateUsage]
+
+
+def test_the_setting_defaults_to_withholding_messages(monkeypatch: pytest.MonkeyPatch) -> None:
+    from bast.settings import Settings
+
+    monkeypatch.delenv("LOG_EXCEPTION_MESSAGES", raising=False)
+    assert Settings(_env_file=None).log_exception_messages is False  # pyright: ignore[reportCallIssue]
+    monkeypatch.setenv("LOG_EXCEPTION_MESSAGES", "true")
+    assert Settings(_env_file=None).log_exception_messages is True  # pyright: ignore[reportCallIssue]
+
+
+@pytest.mark.parametrize("formatter", ["json", "text"])
+def test_withheld_exception_keeps_class_and_frames_but_no_message(formatter: str, settings_messages: Any) -> None:
+    from bast.logging import TextFormatter
+
+    settings_messages(False)
+    record = _record(_exc_info(_raise_chained))
+    out = JsonFormatter().format(record) if formatter == "json" else TextFormatter().format(record)
+    assert SECRET not in out
+    text = json.loads(out)["traceback"] if formatter == "json" else out
+    assert "tests.test_logging.Withheld" in text  # the qualified class
+    assert "ValueError" in text and "KeyError" in text  # the chain, both links
+    assert "The above exception was the direct cause of the following exception:" in text
+    assert "During handling of the above exception, another exception occurred:" in text
+    assert "_raise_chained" in text and 'File "' in text and "line " in text  # the raising frame
+    assert text.startswith("Traceback (most recent call last):") or "\nTraceback (most recent call last):" in text
+    if formatter == "json":
+        assert json.loads(out)["exc_type"] == "Withheld"
+
+
+@pytest.mark.parametrize("formatter", ["json", "text"])
+def test_messages_are_kept_when_the_setting_is_on(formatter: str, settings_messages: Any) -> None:
+    from bast.logging import TextFormatter
+
+    settings_messages(True)
+    record = _record(_exc_info(_raise_chained))
+    out = JsonFormatter().format(record) if formatter == "json" else TextFormatter().format(record)
+    assert SECRET + "-outer" in out and SECRET + "-inner" in out
+
+
+def test_formatter_argument_overrides_the_setting(settings_messages: Any) -> None:
+    from bast.logging import TextFormatter
+
+    settings_messages(True)
+    record = _record(_exc_info(_raise_chained))
+    assert SECRET not in JsonFormatter(exception_messages=False).format(record)
+    assert SECRET not in TextFormatter(exception_messages=False).format(record)
+    settings_messages(False)
+    assert SECRET in JsonFormatter(exception_messages=True).format(record)
+    assert SECRET in TextFormatter(exception_messages=True).format(record)
+
+
+def test_text_formatter_ignores_a_cached_traceback_with_the_message(settings_messages: Any) -> None:
+    """A stdlib formatter on another handler caches `exc_text` (message included) on the record first."""
+    from bast.logging import TextFormatter
+
+    settings_messages(False)
+    record = _record(_exc_info(_raise_chained))
+    assert SECRET in logging.Formatter().format(record)  # fills record.exc_text
+    cached = record.exc_text
+    out = TextFormatter("%(levelname)s %(name)s %(message)s").format(record)
+    assert SECRET not in out
+    assert out.startswith("ERROR bast.rest Unhandled error\nTraceback (most recent call last):")
+    assert record.exc_text == cached  # the other handler's cache is left as it was
+
+
+def test_notes_groups_and_syntax_errors_are_withheld(settings_messages: Any) -> None:
+    from bast.logging import TextFormatter
+
+    settings_messages(False)
+
+    def group() -> None:
+        noted = RuntimeError(SECRET + "-member")
+        noted.add_note(SECRET + "-note")
+        raise ExceptionGroup(SECRET + "-group", [noted, ExceptionGroup("nested", [OSError(SECRET + "-os")])])
+
+    def syntax() -> None:
+        compile(f"x = '{SECRET}' +", "<input>", "exec")
+
+    for fn, expected in ((group, ("ExceptionGroup", "RuntimeError", "OSError")), (syntax, ("SyntaxError",))):
+        record = _record(_exc_info(fn))
+        for out in (json.loads(JsonFormatter().format(record))["traceback"], TextFormatter().format(record)):
+            assert SECRET not in out
+            for name in expected:
+                assert name in out, out
+
+
+def test_a_cycle_in_the_chain_is_rendered_once(settings_messages: Any) -> None:
+    settings_messages(False)
+    a, b = ValueError(SECRET), KeyError(SECRET)
+    a.__context__, b.__context__ = b, a
+    out = JsonFormatter().format(_record((ValueError, a, None)))
+    assert SECRET not in out
+    assert json.loads(out)["traceback"].count("KeyError") == 1
+
+
+def test_unreadable_settings_withhold_the_message(monkeypatch: pytest.MonkeyPatch) -> None:
+    import bast.logging as module
+    import bast.settings
+
+    def broken() -> Any:
+        raise RuntimeError("settings unreadable")
+
+    monkeypatch.setattr(bast.settings, "get_settings", broken)
+    record = _record(_exc_info(_raise_chained))
+    assert SECRET not in JsonFormatter().format(record)
+    assert SECRET not in module.TextFormatter().format(record)

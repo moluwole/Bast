@@ -47,6 +47,7 @@ environment variable or pass `--app`. See [The Panther CLI](../cli/index.md#how-
 | `CSRF_PROTECTION`, `CSRF_TRUSTED_ORIGINS` | Leave `CSRF_PROTECTION` on (the default). If a page on another origin (a sibling subdomain included) calls public actions without credentials, list its origin in `CSRF_TRUSTED_ORIGINS`. Set `APP_URL` to the address the app is served at: its origin is trusted. See [Refuse cross-site requests (CSRF)](../how-to/csrf.md). |
 | `MAIL_MAILER`, `MAIL_FROM_ADDRESS` | With `mail`: a real mailer. The default, `console`, only logs messages. |
 | `READY_TIMEOUT` | With `observability`: seconds `GET /ready` waits for each check, `2` by default. Raise it if a healthy database sometimes answers slower than that; see [`READY_TIMEOUT`](#ready_timeout). |
+| `LOG_EXCEPTION_MESSAGES` | Leave it unset (`false`): Bast's log formatters then write an exception's class and frames, never its message, which can quote a row, an address or a token. See [Exception messages](observability.md#exception-messages). |
 | `DEBUG`, `GRAPHQL_IDE` | Leave `DEBUG` unset and `GRAPHQL_IDE` unset or `false`. See [`DEBUG`](#debug) and [`GRAPHQL_IDE`](#graphql_ide). |
 
 Everything else (pool sizes, token lifetimes, page sizes, GraphQL limits, upload size) has a default

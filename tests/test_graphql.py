@@ -28,6 +28,7 @@ from bast.errors import Busy, ConfigurationError, RateLimited
 from bast.models import registry
 from bast.models.query import Query
 from bast.organizations import Membership, Organization
+from tests.support.log_output import log_output
 from tests.conftest import ALL_FEATURES
 from tests.support import shop_actions as _shop_actions  # noqa: F401  # registers once, outside any snapshot
 from tests.support.caller_counts import RequestCounts, count_caller_queries, count_request_queries
@@ -1455,3 +1456,11 @@ async def test_nested_has_many_values_are_formatted_like_top_level(client: httpx
     assert all(item["createdAt"].endswith("Z") and item["unitPrice"] == "1.50" for item in expected), expected
     assert [i for o in nested["data"]["orders"]["items"] for i in o["items"]] == expected
     assert single["data"]["order"]["items"] == expected[1:]
+
+
+async def test_an_unhandled_resolver_error_is_logged_without_its_message(client: httpx.AsyncClient) -> None:
+    """LOG_EXCEPTION_MESSAGES is off by default: the class and the raising frame are logged, the message is not."""
+    with log_output() as out:
+        body = await gql(client, "{ explode }")
+    assert body["errors"][0]["extensions"]["code"] == "internal_error"
+    out.assert_withheld("secret-detail-1234", "RuntimeError", 'minishop.py", line')

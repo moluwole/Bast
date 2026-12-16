@@ -49,7 +49,7 @@ that serves its actions only over MCP or the WebSocket door.
 
 What changes when a door is off:
 
-- **It has no route at all.** With REST off none of its routes is mounted under `/api`, so every
+- **None of its routes is served.** With REST off none of its routes is mounted under `/api`, so every
   `/api/...` path, with any method and any query string, is the app's plain `404 not_found`, never a
   `405`, `401` or `403`. With GraphQL off, `/graphql` is a `404` (`GET` too, with the GraphiQL playground
   on, and `bast run` prints no playground URL), and the GraphQL subscriptions WebSocket at `/graphql` is

@@ -423,3 +423,31 @@ def test_graphql_off_warns_once_naming_the_subscriptions(
     assert len(warnings) == 1
     assert "orderCreated" in warnings[0] and "not served" in warnings[0]
     bast_db.reset()
+
+
+class _SeeRoute:
+    """A middleware recording the route the router matched (what observability names a span by)."""
+
+    seen: list[object] = []
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            if scope["type"] == "http":
+                _SeeRoute.seen.append(getattr(scope.get("route"), "path", None))
+
+
+@pytest.mark.parametrize(("doors", "path"), [(["graphql"], "/api/quote"), (["graphql"], "/api"), (["rest"], "/graphql")])
+async def test_a_closed_door_is_no_matched_route(doors: list[str], path: str) -> None:
+    """A path of a door turned off is reported like any unknown path: no route template for telemetry."""
+    _SeeRoute.seen = []
+    app = _bare(doors=doors, middleware=[_SeeRoute])
+    async with _client(app) as client:
+        unknown = await client.get("/nope")
+        closed = await client.post(path)
+    assert unknown.status_code == closed.status_code == 404
+    assert _SeeRoute.seen == [None, None]

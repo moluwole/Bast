@@ -39,8 +39,8 @@ the app for migrations):
    action pipeline (`Hooks.routes`: the storage feature's signed links, the MCP door at `/mcp`).
    `doors` (given, else in `config/app.py`, read like `middleware`; default both) says which of the
    action doors, `"rest"` and `"graphql"`, are served (`Bast.doors`, checked by
-   `bast.doors.checked_doors` before anything is imported): a door turned off has no route at all, so
-   its paths are the app's plain 404 (`/api/...` a `not_found`, never a 405 or 401), and the GraphQL
+   `bast.doors.checked_doors` before anything is imported): a door turned off has none of its
+   routes, only a closed door over its paths, so they are the app's plain 404 (`/api/...` a `not_found`, never a 405 or 401), and the GraphQL
    door off takes the subscriptions WebSocket at `/graphql` with it. The schema is still built (and its
    names checked). `/health` is always served; `mcp`, `storage` and `realtime` follow their features.
    `Bast.served_doors` is every door served, the names `Middleware(doors=...)` takes.
@@ -176,7 +176,7 @@ class Bast:
     no schedule is read."""
     doors: frozenset[str]
     """The action doors this app serves (`bast.doors.ACTION_DOORS`: "rest", "graphql"): `Bast(doors=...)`, else `doors`
-    in `config/app.py`, else both. A door turned off has no route at all: its paths are the app's plain 404."""
+    in `config/app.py`, else both. A door turned off has none of its routes, only a closed door over its paths: the app's plain 404."""
     served_doors: frozenset[str]
     """Every door this app serves (`bast.middleware.DOORS`, the names `Middleware(doors=...)` takes): its action doors,
     `health` always, and `mcp`, `storage` and `realtime` with their features."""
@@ -404,6 +404,8 @@ class _ClosedDoor:
     it does not serve (an ASGI app, not a function endpoint, so Starlette matches every method, not only GET)."""
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        # Reported like any unknown path: no route template for observability's span name and `http.route`.
+        scope.pop("route", None)
         raise HTTPException(status_code=404)
 
 

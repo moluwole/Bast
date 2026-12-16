@@ -12,6 +12,7 @@ from sqlalchemy.schema import CreateIndex, CreateTable
 from bast import Check, Index, Lower, Model, Trigger, field
 from bast.errors import ConfigurationError
 from bast.models import registry
+from bast.models.ddl import schema_object
 from tests.conftest import ALL_FEATURES
 
 pytestmark = pytest.mark.filterwarnings("ignore:This declarative base already contains a class")
@@ -138,7 +139,7 @@ def test_a_check_constraint_is_named_by_its_table(snapshot: Any) -> None:
         assert "CONSTRAINT ck_products_rate_range CHECK (rate >= 0 AND rate <= 100)" in str(
             CreateTable(table).compile(dialect=DIALECTS[dialect])
         )
-    assert check.info["bast"] is not None
+    assert schema_object(check) is not None
 
 
 def test_a_check_written_per_database_compiles_per_database(snapshot: Any) -> None:

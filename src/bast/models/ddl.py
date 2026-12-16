@@ -11,10 +11,11 @@ where a database cannot have the form.
 
 A refusal is a `CompileError` naming the model, the object and the reason, raised when the DDL is compiled for
 that database: by `create_all`, and by a revision that runs there (`bast.models.migrate` compiles every
-database's DDL when it writes one). Each object's `info["bast"]` is its `SchemaObject`.
+database's DDL when it writes one). `schema_object(...)` is each object's `SchemaObject`.
 """
 
 from collections.abc import Callable
+from weakref import WeakKeyDictionary
 from dataclasses import dataclass
 from typing import Any, Final
 
@@ -29,7 +30,20 @@ from sqlalchemy.sql.compiler import DDLCompiler, SQLCompiler
 from bast.errors import ConfigurationError
 from bast.models.table_schema import Lower, TableSchema, check_name_length, sql_text, statements
 
-INFO_KEY: Final = "bast"
+_OBJECTS: Final["WeakKeyDictionary[Any, SchemaObject]"] = WeakKeyDictionary()
+_TABLES: Final["WeakKeyDictionary[Table, tuple[str, TableSchema]]"] = WeakKeyDictionary()
+"""What Bast knows about the indexes, checks and tables it made from a model's `Meta`. Kept beside the objects, not
+in their `info`, which Alembic writes into a revision."""
+
+
+def schema_object(item: Any) -> "SchemaObject | None":
+    """The `SchemaObject` of an index or check a model declared, or None for any other."""
+    return _OBJECTS.get(item)
+
+
+def table_schema_of(table: Table) -> "tuple[str, TableSchema] | None":
+    """`(model name, TableSchema)` of a table built with a model's table-level schema, or None."""
+    return _TABLES.get(table)
 
 _DATABASE_NAMES: Final = {
     "postgresql": "PostgreSQL",
@@ -49,7 +63,7 @@ def database_of(dialect: Dialect) -> str:
 
 @dataclass(frozen=True, slots=True)
 class SchemaObject:
-    """What `info["bast"]` says about an index or check a model declared: where (`Product.Meta.indexes`), whether
+    """What `schema_object` says about an index or check a model declared: where (`Product.Meta.indexes`), whether
     it is unique, partial or over an expression."""
 
     where: str
@@ -109,8 +123,8 @@ def _refusing(
 ) -> Callable[..., str]:
     def compile_create_index(element: CreateIndex, compiler: DDLCompiler, **kw: Any) -> str:
         index = element.element
-        info = index.info.get(INFO_KEY) if isinstance(index, Index) else None
-        if isinstance(info, SchemaObject):
+        info = schema_object(index)
+        if info is not None:
             reason = refusal(info, str(index.name), database_of(compiler.dialect))
             if reason is not None:
                 raise CompileError(reason)
@@ -129,6 +143,7 @@ def add_table_schema(model: str, table: Table, schema: TableSchema, kept: Callab
     `kept` leaves out of a column list what the app's features drop (`organization_id` without the
     `organizations` feature on a model with an optional organization); on a tenant model `organization_id`
     is put first."""
+    _TABLES[table] = (model, schema)
     where = f"{model}.Meta.indexes"
     names: list[str] = []
     for declared in schema.indexes:
@@ -160,7 +175,7 @@ def add_table_schema(model: str, table: Table, schema: TableSchema, kept: Callab
 
             options["mssql_where"] = SqlServerPresent(nullable)
         index = Index(name, *expressions, unique=declared.unique, **options)
-        index.info[INFO_KEY] = SchemaObject(
+        _OBJECTS[index] = SchemaObject(
             where, "index", unique=declared.unique, partial=declared.where is not None, expression=bool(lowered)
         )
     for check in schema.checks:
@@ -168,7 +183,7 @@ def add_table_schema(model: str, table: Table, schema: TableSchema, kept: Callab
         check_name_length(f"{model}.Meta.checks", name)
         label = f"{model}.Meta.checks: {name}"
         constraint = CheckConstraint(PortableSQL(label, sql_text(label, check.sql, "sql")), name=check.name)  # the convention: ck_<table>_<name>
-        constraint.info[INFO_KEY] = SchemaObject(f"{model}.Meta.checks", "check")
+        _OBJECTS[constraint] = SchemaObject(f"{model}.Meta.checks", "check")
         table.append_constraint(constraint)
     declared = {*names, *(f"ck_{table.name}_{check.name}" for check in schema.checks), *(t.name for t in schema.triggers)}
     for name in schema.external:

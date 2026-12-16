@@ -302,3 +302,38 @@ class InnerOnlyText(BaseModel):
     name: str
     tags: list[str]
     flag: bool | None
+
+
+def test_many_datetimes_are_written_as_one_is() -> None:
+    """The converter writes a result's datetimes together (`_datetimes`), by `_datetime`'s rules, in order."""
+    from datetime import timezone
+    from zoneinfo import ZoneInfo
+
+    from bast.serialization import _datetime, _datetimes  # pyright: ignore[reportPrivateUsage]
+
+    values = [
+        datetime(2026, 1, 2, 3, 4, 5), datetime(2026, 1, 2, 3, 4, 5, 6, tzinfo=UTC),
+        datetime(2026, 1, 2, tzinfo=timezone(timedelta(hours=2))), datetime(1, 1, 1), datetime.max,
+        datetime(2026, 6, 1, 12, tzinfo=ZoneInfo("UTC")), datetime(2026, 6, 1, 12, tzinfo=ZoneInfo("Europe/Paris")),
+        datetime(2026, 1, 2, tzinfo=timezone(timedelta(seconds=30))), datetime(999, 12, 31, 23, 59, 59, 999999),
+    ]
+    assert _datetimes(values) == [_datetime(value) for value in values]
+    assert _datetimes(values)[:2] == ["2026-01-02T03:04:05Z", "2026-01-02T03:04:05.000006Z"]
+    assert _datetimes([]) == []
+
+
+class Timeline(TypedDict):
+    stamps: list[datetime]
+    by_name: dict[str, datetime | None]
+    pairs: tuple[datetime, ...]
+
+
+def test_datetimes_in_containers_are_written_by_the_same_rules() -> None:
+    naive = datetime(2026, 1, 2, 3, 4, 5)
+    render = JsonRenderer(Timeline)
+    body = json.loads(render(Timeline(stamps=[naive, AT], by_name={"a": naive, "b": None}, pairs=(naive,))))
+    assert body == {
+        "stamps": ["2026-01-02T03:04:05Z", "2026-01-02T03:04:05.000006Z"],
+        "by_name": {"a": "2026-01-02T03:04:05Z", "b": None},
+        "pairs": ["2026-01-02T03:04:05Z"],
+    }

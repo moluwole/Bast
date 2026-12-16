@@ -174,16 +174,18 @@ def _no_live_record(dumped: Any) -> Any:
 
 
 def _live_record(value: Any) -> bool:
-    kind = type(value)  # pyright: ignore[reportUnknownVariableType]
+    """Whether a Python-mode dump holds a record anywhere (exact-type skip of the leaves a dump is made of)."""
+    kind = value.__class__
     if kind is dict:
         items: Any = cast(dict[Any, Any], value).values()
     elif kind is list or kind is tuple or kind is set or kind is frozenset:
         items = value
     else:
         return is_model_instance(value) or (isinstance(value, dict | list | tuple | set | frozenset) and _holds_a_record(value))
-    if _NO_RECORD.issuperset(map(type, items)):
-        return False
-    return any(_live_record(item) for item in items if type(item) not in _NO_RECORD)  # pyright: ignore[reportUnknownVariableType, reportUnknownArgumentType]
+    for item in items:
+        if item.__class__ not in _NO_RECORD and _live_record(item):
+            return True
+    return False
 
 
 def _holds_a_record(value: Any) -> bool:
@@ -495,23 +497,32 @@ class _Converter:
         return _Fields(cls) if converts else None
 
 
-_INLINE: Final = {"datetime": ("_DATETIME", "_datetime"), "date": ("_DATE", "_date"), "Decimal": ("_DECIMAL", "str")}
+_INLINE: Final = {"date": ("_DATE", "_date"), "Decimal": ("_DECIMAL", "str")}
 
 
 def _generate_converter(root: _ConvertNode, objects: dict[type, list[tuple[str, _ConvertNode]]]) -> Callable[[Any], Any]:
     """The plan as Python source, compiled once: one function per object class (its fields' conversions inlined,
-    `if x.__class__ is datetime: d["at"] = _datetime(x)`) and per container, and one for the root."""
+    `if x.__class__ is Decimal: d["price"] = str(x)`) and per container, and one for the root. Each takes `p`, the
+    datetimes met so far (container, key, value, flat): the root writes them all at once (`_datetimes`), as
+    `_datetime` writes each."""
     namespace: dict[str, Any] = {
         "_json_values": json_values, "_record": to_jsonable, "_datetime": _datetime, "_date": date.isoformat,
         "_DATETIME": datetime, "_DATE": date, "_DECIMAL": Decimal, "_bool": bool, "_int": int, "_float": float,
         "_list": list, "_dict": dict, "_sequences": (list, tuple, set, frozenset), "_enumerate": enumerate,
+        "_datetimes": _datetimes, "_zip": zip,
     }
     lines: list[str] = []
     names: dict[type, str] = {cls: f"_object{index}" for index, cls in enumerate(objects)}
     containers: list[str] = []
 
+    def call(node: _ConvertNode, var: str) -> str:
+        """A call that converts the non-`None` value `var` of `node` and returns it."""
+        name = function(node)
+        return f"{name}({var}, p)" if name.startswith(("_object", "_container")) else f"{name}({var})"
+
     def function(node: _ConvertNode) -> str:
-        """The name of a function that converts a non-`None` value of `node` and returns it."""
+        """The name of a function that converts a non-`None` value of `node` and returns it (taking `p` too when
+        it is generated here)."""
         match node:
             case _Fields(cls):
                 return names[cls]
@@ -532,36 +543,41 @@ def _generate_converter(root: _ConvertNode, objects: dict[type, list[tuple[str, 
             case _List(item):
                 name = f"_container{len(containers)}"
                 containers.append(name)
-                body = [f"def {name}(v):", "    if v.__class__ is not _list: return _json_values(v)",
+                body = [f"def {name}(v, p):", "    if v.__class__ is not _list: return _json_values(v)",
                         "    for _i, _e in _enumerate(v):"]
-                body += assign(item, "_e", "v[_i]", 2)
+                body += assign(item, "_e", "v[_i]", 2, ("v", "_i"))
                 body.append("    return v")
                 lines.extend(body)
                 return name
             case _DictValues(item):
                 name = f"_container{len(containers)}"
                 containers.append(name)
-                body = [f"def {name}(v):", "    if v.__class__ is not _dict: return _json_values(v)",
+                body = [f"def {name}(v, p):", "    if v.__class__ is not _dict: return _json_values(v)",
                         "    for _k, _e in v.items():"]
-                body += assign(item, "_e", "v[_k]", 2)
+                body += assign(item, "_e", "v[_k]", 2, ("v", "_k"))
                 body.append("    return v")
                 lines.extend(body)
                 return name
             case _AsList(item):
                 name = f"_container{len(containers)}"
                 containers.append(name)
-                body = [f"def {name}(v):", "    if not isinstance(v, _sequences): return _json_values(v)"]
+                body = [f"def {name}(v, p):", "    if not isinstance(v, _sequences): return _json_values(v)"]
                 if item is None:
                     body.append("    return _list(v)")
                 else:
-                    body.append(f"    return [None if _e is None else {function(item)}(_e) for _e in v]")
+                    body.append(f"    return [None if _e is None else {call(item, '_e')} for _e in v]")
                 lines.extend(body)
                 return name
 
-    def assign(node: _ConvertNode, var: str, target: str, indent: int) -> list[str]:
-        """Statements that convert `var` (any value, `None` included) of `node` into `target`."""
+    def assign(node: _ConvertNode, var: str, target: str, indent: int, where: tuple[str, str]) -> list[str]:
+        """Statements that convert `var` (any value, `None` included) of `node` into `target`, which is
+        `where` (container, key): a datetime is kept in `p`, written by the root."""
         pad = "    " * indent
         match node:
+            case _Leaf("datetime"):
+                container, key = where
+                return [f"{pad}if {var}.__class__ is _DATETIME: p += ({container}, {key}, {var})",
+                        f"{pad}elif {var} is not None: {target} = _datetime_value({var})"]
             case _Leaf("int"):
                 return [f"{pad}if {var}.__class__ is _bool: {target} = _int({var})"]
             case _Leaf("float"):
@@ -571,16 +587,23 @@ def _generate_converter(root: _ConvertNode, objects: dict[type, list[tuple[str, 
                 return [f"{pad}if {var}.__class__ is {cls}: {target} = {convert}({var})",
                         f"{pad}elif {var} is not None: {target} = _json_values({var})"]
             case _:
-                return [f"{pad}if {var} is not None: {target} = {function(node)}({var})"]
+                return [f"{pad}if {var} is not None: {target} = {call(node, var)}"]
 
     for cls, fields in objects.items():
-        body = [f"def {names[cls]}(d):", "    if d.__class__ is not _dict: return _json_values(d)"]
+        body = [f"def {names[cls]}(d, p):", "    if d.__class__ is not _dict: return _json_values(d)"]
         for key, node in fields:
             body.append(f"    x = d.get({key!r})")
-            body += assign(node, "x", f"d[{key!r}]", 1)
+            body += assign(node, "x", f"d[{key!r}]", 1, ("d", repr(key)))
         body.append("    return d")
         lines.extend(body)
-    lines += ["def _root(v):", f"    return {function(root)}(v)"]
+    lines += [
+        "def _root(v):",
+        "    p = []",
+        f"    v = {call(root, 'v')}",
+        "    if p:",
+        "        for _c, _k, _s in _zip(p[0::3], p[1::3], _datetimes(p[2::3])): _c[_k] = _s",
+        "    return v",
+    ]
     namespace.update(
         _int_value=_int_value, _float_value=_float_value, _datetime_value=_datetime_value, _date_value=_date_value,
         _decimal_value=_decimal_value,
@@ -861,9 +884,30 @@ def _page_json(value: object) -> bytes | None:
     return b'{"items":' + items + b',"next_cursor":' + encode(page.next_cursor) + b"}"
 
 
+def _datetimes(values: list[datetime]) -> list[str]:
+    """Many datetimes, each written as `_datetime` writes it, in one pass: naive and UTC ones formatted together
+    by pydantic-core, whose naive ISO 8601 is `isoformat`'s, then `Z`; any other offset by `_datetime`."""
+    plain: list[datetime | None] = []
+    others: list[int] = []
+    for index, value in enumerate(values):
+        zone = value.tzinfo
+        if zone is None:
+            plain.append(value)
+        elif zone is UTC:
+            plain.append(value.replace(tzinfo=None))
+        else:
+            plain.append(None)
+            others.append(index)
+    texts = [text + "Z" for text in cast(list[str], to_jsonable_python([value for value in plain if value is not None]))]
+    for index in others:
+        texts.insert(index, _datetime(values[index]))
+    return texts
+
+
 def _datetime(value: datetime) -> str:
     """A `datetime` as every door writes it, the one place that decides it: ISO 8601 with its offset, a naive one
-    taken as UTC, UTC written `Z` (the spelling Pydantic uses for an aware UTC value)."""
+    taken as UTC, UTC written `Z` (the spelling Pydantic uses for an aware UTC value). `_datetimes` writes many
+    at once by the same rules."""
     zone = value.tzinfo
     if zone is None:
         return value.isoformat() + "Z"

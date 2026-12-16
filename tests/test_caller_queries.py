@@ -26,7 +26,7 @@ from bast.actions import ActionSpec
 from bast.actions import registry as action_registry
 from bast.auth import ApiKey, User, hash_password, issue_access_token, new_api_key, resolve_request
 from bast.auth.models import UserRole
-from bast.auth.request import AuthStep, lookup
+from bast.auth.request import STORED_ACTOR_LOOKUP_LABEL, AuthStep, lookup
 from bast.database import Database
 from bast.database import engine as bast_db
 from bast.doors import resolve_caller, run_caller_steps, user_check_deferred
@@ -34,9 +34,12 @@ from bast.errors import ConfigurationError, InvalidInput, MissingContextError, U
 from bast.hooks import Caller, get_hooks
 from bast.models import registry
 from bast.organizations import Membership, Organization
+from bast.organizations import request as organization_request
+from bast.organizations.request import resolve_stored_member
 from tests.conftest import ALL_FEATURES
 from tests.support import shop_actions as _shop_actions  # noqa: F401  # registers once, outside any snapshot
 from tests.support.caller_counts import CallerCounts, count_caller_queries
+from tests.support.membership_statements import caller_executions
 
 SYSTEM = system("test")
 SECRET = SecretStr("caller-queries-tests-secret-key-at-least-32-bytes")
@@ -211,6 +214,54 @@ async def test_non_member_is_denied_after_one_query(app_all: Bast, world: World)
         response, counts = await count_during(app_all, lambda: client.get("/api/orders", headers=headers))
     assert response.status_code == 403
     assert (counts.caller_checkouts, counts.caller_statements) == (1, 1)
+
+
+async def test_the_membership_query_is_built_once_and_bound_per_request(app_all: Bast, world: World) -> None:
+    """The organization step's query is one statement, built once and run with each request's values: building
+    it (and hashing it for the compiled cache) per request was most of what the step cost in Python."""
+    async with context(actor=SYSTEM, org=None):
+        await Membership(user_id=world.outsider, organization_id=world.other_org, role="viewer").save()
+    with caller_executions(app_all.database.engine) as executed:
+        callers = [
+            await resolve_caller(spec("list_orders"), Headers({**bearer(user), "X-Organization": str(org)}), app_all.settings)
+            for user, org in ((world.member, world.org), (world.outsider, world.other_org))
+        ]
+    assert [(caller.actor.id, caller.actor.roles, caller.organization_id) for caller in callers] == [
+        (str(world.member), frozenset({"owner"}), world.org),
+        (str(world.outsider), frozenset({"viewer"}), world.other_org),
+    ]
+    assert len(executed) == 2
+    (first, first_values), (second, second_values) = executed
+    assert first is second
+    assert (first_values, second_values) == (
+        {"user_id": world.member, "organization": world.org},
+        {"user_id": world.outsider, "organization": world.other_org},
+    )
+
+
+@pytest.mark.parametrize(("kind", "by_key"), [("account", False), ("account", True), ("member", False)])
+def test_every_membership_statement_is_built_once(app_all: Bast, kind: str, by_key: bool) -> None:
+    """A bearer user's header claim (`account`), a caller already bound to an organization or a stored actor
+    (`account` by key), and a user the `auth` step already checked (`member`)."""
+    statement = organization_request._statement(kind, by_key)  # pyright: ignore[reportPrivateUsage]
+    assert organization_request._statement(kind, by_key) is statement  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_a_stored_member_binds_its_values_to_one_statement(app_all: Bast, world: World) -> None:
+    async with context(actor=SYSTEM, org=None):
+        await Membership(user_id=world.outsider, organization_id=world.other_org, role="viewer").save()
+    with caller_executions(app_all.database.engine, label=STORED_ACTOR_LOOKUP_LABEL) as executed:
+        actors = [
+            await resolve_stored_member(world.member, world.org),
+            await resolve_stored_member(world.outsider, world.other_org),
+        ]
+    assert [actor.roles for actor in actors] == [frozenset({"owner"}), frozenset({"viewer"})]
+    (first, first_values), (second, second_values) = executed
+    assert first is second
+    assert (first_values, second_values) == (
+        {"user_id": world.member, "organization": world.org},
+        {"user_id": world.outsider, "organization": world.other_org},
+    )
 
 
 async def test_member_of_another_org_is_denied(app_all: Bast, world: World) -> None:

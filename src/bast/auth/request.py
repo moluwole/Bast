@@ -218,10 +218,10 @@ def invalid_access_token() -> Unauthenticated:
     return Unauthenticated("Invalid or expired access token")
 
 
-async def lookup_rows(statement: Executable) -> Sequence[Row[Any]]:
-    """The rows `statement` returns in the current lookup, with the query API's error translation
-    (a value the database rejects is InvalidInput)."""
-    return (await _execute(current_context().session, statement)).all()
+async def lookup_rows(statement: Executable, params: Mapping[str, Any] | None = None) -> Sequence[Row[Any]]:
+    """The rows `statement` returns (with `params` for its bound parameters) in the current lookup, with the
+    query API's error translation (a value the database rejects is InvalidInput)."""
+    return (await _execute(current_context().session, statement, params)).all()
 
 
 async def _resolve_api_key(value: str) -> Caller:

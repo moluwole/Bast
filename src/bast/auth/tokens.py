@@ -1,6 +1,7 @@
 """Access tokens (HS256 JWT), opaque tokens and API key material."""
 
 import hashlib
+import math
 import re
 import secrets
 import string
@@ -90,8 +91,9 @@ def decode_access_claims(token: str) -> tuple[int, int]:
     `decode_access_token`, it does not look at the account: compare the generation with the user row's.
 
     A token valid in every other way (signature, `typ`, `sub`, generation, `iat`/`nbf`) whose `exp` has come
-    (`exp <= now`, no leeway) is `CredentialExpired`: only a token Bast issued may be called expired, so it tells
-    a caller nothing about a token they never held. Both refusals are raised outside any `except`."""
+    (a finite number `<= now`, no leeway; a non-finite one is invalid) is `CredentialExpired`: only a token Bast
+    issued may be called expired, so it tells a caller nothing about a token they never held. Both refusals are
+    raised outside any `except`."""
     keys = candidate_keys(AUTH_KEY_LABEL)
     if not keys:
         raise ConfigurationError("APP_KEY is not set: it signs access tokens")
@@ -123,7 +125,8 @@ def decode_access_claims(token: str) -> tuple[int, int]:
     ):
         raise Unauthenticated("Invalid or expired access token")
     exp = claims.get("exp")
-    if isinstance(exp, bool) or not isinstance(exp, int | float):
+    # Python's JSON parser reads bare NaN and Infinity as floats: a non-finite `exp` is invalid, never expired.
+    if isinstance(exp, bool) or not isinstance(exp, int | float) or not math.isfinite(exp):
         raise Unauthenticated("Invalid or expired access token")
     if exp <= time.time():
         raise CredentialExpired()

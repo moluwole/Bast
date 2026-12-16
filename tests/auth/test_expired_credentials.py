@@ -3,6 +3,10 @@ token past its `exp`, and a personal MCP token past its `expires_at`. Only a cre
 be called expired: anything forged, malformed or never issued stays `unauthenticated` (no probing), and so does a
 token of a session signed out of. The app is tests/apps/errorcodes.py."""
 
+import base64
+import hashlib
+import hmac
+import json
 import sys
 import time
 from collections.abc import AsyncIterator, Callable
@@ -109,6 +113,21 @@ def _crafted(user: User, *, key: bytes | None = None, **changes: Any) -> str:
     )
 
 
+def _hand_signed(user: User, exp_literal: str) -> str:
+    """A token signed with the app's key whose `exp` is the bare JSON literal `exp_literal` (NaN, Infinity: what
+    `jwt.encode` cannot write, and Python's JSON parser reads as floats), otherwise a valid access token."""
+
+    def part(raw: bytes) -> str:
+        return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+    claims = {"sub": str(user.id), "iat": int(time.time()) - 60, "typ": ACCESS_TOKEN_TYPE}
+    claims[GENERATION_CLAIM] = user.session_generation or 0
+    payload = json.dumps(claims)[:-1] + f', "exp": {exp_literal}}}'
+    signing_input = f"{part(json.dumps({'alg': ALGORITHM, 'typ': 'JWT'}).encode())}.{part(payload.encode())}"
+    signature = hmac.new(_signing_key(), signing_input.encode(), hashlib.sha256).digest()
+    return f"{signing_input}.{part(signature)}"
+
+
 async def _call(client: TestClient, token: str, via: Via, action: str = "who_am_i") -> Result:
     return await client.with_headers({"Authorization": f"Bearer {token}"}).call(action, via=via)
 
@@ -175,6 +194,50 @@ async def test_an_expired_token_otherwise_invalid_is_unauthenticated(
     _refused(await _call(client, _crafted(ada, **changes), via), "unauthenticated", via, INVALID_MESSAGE)
 
 
+@pytest.mark.parametrize("literal", ["NaN", "Infinity", "-Infinity"])
+@pytest.mark.parametrize("via", DOORS)
+async def test_a_token_with_a_non_finite_exp_is_unauthenticated(client: TestClient, via: Via, literal: str) -> None:
+    """A non-finite `exp` never comes (NaN, Infinity) or is not a time (-Infinity): invalid, never expired."""
+    _, ada = await _ada(client)
+    _refused(await _call(client, _hand_signed(ada, literal), via), "unauthenticated", via, INVALID_MESSAGE)
+
+
+@pytest.mark.parametrize("via", DOORS)
+async def test_the_hand_signed_token_is_accepted_with_a_finite_exp(client: TestClient, via: Via) -> None:
+    """The NaN/Infinity tokens above are refused for their `exp` alone."""
+    acme, ada = await _ada(client)
+    token = _hand_signed(ada, str(int(time.time()) + 60))
+    result = await client.with_headers({"Authorization": f"Bearer {token}", "X-Organization": str(acme.id)}).call(
+        "who_am_i", via=via
+    )
+    assert result.data == {"type": "user", "id": str(ada.id)}, (via, result)
+
+
+@pytest.mark.parametrize("via", DOORS)
+async def test_a_float_exp_is_honoured(client: TestClient, via: Via) -> None:
+    acme, ada = await _ada(client)
+    now = time.time()
+    _refused(await _call(client, _crafted(ada, exp=now - 5.5), via), "session_expired", via, EXPIRED_MESSAGE)
+    live = _crafted(ada, exp=now + 60.5)
+    result = await client.with_headers({"Authorization": f"Bearer {live}", "X-Organization": str(acme.id)}).call(
+        "who_am_i", via=via
+    )
+    assert result.data == {"type": "user", "id": str(ada.id)}, (via, result)
+
+
+@pytest.mark.parametrize("via", DOORS)
+async def test_an_expired_token_of_a_session_signed_out_of_is_session_expired(client: TestClient, via: Via) -> None:
+    """Deliberate: expiry is checked before the account, so a token Bast issued that has run out is answered
+    `session_expired` even if its session was also signed out of since (it was validly held: nothing to probe)."""
+    _, ada = await _ada(client)
+    token = _expired(ada)
+    async with context(actor=SEED, org=None):
+        user = await User.find_or_fail(ada.id)
+        user.session_generation = (user.session_generation or 0) + 1
+        await user.save()
+    _refused(await _call(client, token, via), "session_expired", via, EXPIRED_MESSAGE)
+
+
 @pytest.mark.parametrize("via", DOORS)
 async def test_an_expired_token_without_exp_is_unauthenticated(client: TestClient, via: Via) -> None:
     _, ada = await _ada(client)
@@ -237,6 +300,18 @@ async def test_an_expired_mcp_token_is_session_expired_and_audited_with_its_name
     write = await _call(client, token, "tool", "owner_only")
     _refused(write, "session_expired", "tool", "Your MCP token has expired")
     assert await _entries("owner_only") == [("denied", "Unauthenticated", TOKEN_NAME)]
+
+
+async def test_an_expired_mcp_token_of_an_inactive_user_is_session_expired(client: TestClient) -> None:
+    """Deliberate: the expiry is checked before the account, once the secret matched."""
+    acme, ada = await _ada(client)
+    gone = datetime.now(UTC) - timedelta(microseconds=1)
+    token = await make_token(ada.id, acme.id, name=TOKEN_NAME, expires_at=gone)
+    async with context(actor=SEED, org=None):
+        user = await User.find_or_fail(ada.id)
+        user.is_active = False
+        await user.save()
+    _refused(await _call(client, token, "tool"), "session_expired", "tool", "Your MCP token has expired")
 
 
 async def test_an_unknown_or_wrong_mcp_token_is_unauthenticated(client: TestClient) -> None:

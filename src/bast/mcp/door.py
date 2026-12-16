@@ -55,9 +55,9 @@ from bast.doors import audit_refused_caller, error_details, resolve_caller, retr
 from bast.errors import AiUnavailable, BastError, Busy, RateLimitUnavailable, TooLarge
 from bast.hooks import get_hooks
 from bast.json_depth import too_deep
-from bast.mcp.tools import tool_definitions
+from bast.mcp.tools import declares_output_schema, tool_definitions
 from bast.rest import error_body, json_response
-from bast.serialization import dumps
+from bast.serialization import renderer_of
 from bast.settings import Settings
 
 logger = logging.getLogger("bast.mcp")
@@ -241,9 +241,10 @@ async def _call(
             await audit_refused_caller(spec, headers, settings, exc, "tool", raw_input=arguments)
             raise
         body: bytes = await run_served(
-            spec, arguments or {}, caller, via="tool", headers=headers, client=client, render=dumps
+            spec, arguments or {}, caller, via="tool", headers=headers, client=client, render=renderer_of(spec)
         )
-        return CallToolResult(content=[TextContent(type="text", text=body.decode())])
+        structured = orjson.loads(body) if declares_output_schema(spec) else None
+        return CallToolResult(content=[TextContent(type="text", text=body.decode())], structured_content=structured)
     except BastError as exc:
         return _bast_error(exc, spec.name)
     except Exception:

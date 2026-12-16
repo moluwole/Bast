@@ -2,12 +2,15 @@
 
 import re
 from collections.abc import Iterable, Sequence
-from typing import Final
+import typing
+from typing import Any, Final
 
 from mcp.types import Tool, ToolAnnotations
+from pydantic import TypeAdapter
 
 from bast.actions import ActionSpec, runs_with
 from bast.errors import ConfigurationError
+from bast.output_types import is_object_output
 
 TOOL_NAME_RE: Final = re.compile(r"[A-Za-z0-9_.-]{1,128}")
 """What MCP allows in a tool name."""
@@ -53,11 +56,32 @@ def tool_definitions(specs: Sequence[ActionSpec]) -> list[Tool]:
             name=spec.name,
             description=spec.tool_description or spec.description,
             input_schema=spec.input_model.model_json_schema(),
+            output_schema=_output_schema(spec),
             annotations=_hints(spec),
         )
         for spec in specs
         if spec.tool
     ]
+
+
+def declares_output_schema(spec: ActionSpec) -> bool:
+    """Whether the tool declares an output schema, so its result carries structured content: only when the
+    action is declared to return one object class (a Pydantic model, a dataclass or a TypedDict), not an
+    optional one nor a list of them (MCP wants an object at the root of the schema)."""
+    return is_object_output(_root(spec.output_type))
+
+
+def _root(tp: Any) -> Any:
+    while typing.get_origin(tp) is typing.Annotated:
+        tp = typing.get_args(tp)[0]
+    return tp
+
+
+def _output_schema(spec: ActionSpec) -> dict[str, Any] | None:
+    """The JSON Schema of what the tool returns (its serialization shape), when it declares one."""
+    if not declares_output_schema(spec):
+        return None
+    return TypeAdapter(_root(spec.output_type)).json_schema(mode="serialization")
 
 
 def _hints(spec: ActionSpec) -> ToolAnnotations | None:

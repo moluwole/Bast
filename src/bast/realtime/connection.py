@@ -48,7 +48,7 @@ from bast.realtime import CloseCode
 from bast._client import address_bucket
 from bast.realtime.hub import ActorKey
 from bast.realtime.protocol import Auth, Call, Ping, ProtocolError, Subscribe, error, message, parse, result
-from bast.serialization import dumps
+from bast.serialization import renderer_of
 
 if TYPE_CHECKING:
     from bast.realtime.runtime import Realtime
@@ -706,7 +706,7 @@ class Connection(BaseConnection):
                     await audit_refused_caller(spec, self.headers, self._settings, exc, "websocket", raw_input=call.input)
                     raise
                 body = await run_served(
-                    spec, call.input, caller, via="websocket", headers=self.headers, client=self.client, render=dumps
+                    spec, call.input, caller, via="websocket", headers=self.headers, client=self.client, render=renderer_of(spec)
                 )
         except BastError as exc:
             self._send_error(call.id, exc, spec.name)

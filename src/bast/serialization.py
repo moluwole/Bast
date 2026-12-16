@@ -32,6 +32,7 @@ from pydantic_core import PydanticSerializationError
 from bast._lazy import is_model_instance, page_class
 
 if TYPE_CHECKING:
+    from bast.actions import ActionSpec
     from bast.models.base import Model
     from bast.models.query import Page
 
@@ -230,6 +231,21 @@ def renderer_for(output_type: Any) -> Callable[[object], bytes]:
     from bast.output_types import contains_object_output  # on use: the kernel takes no feature module at import
 
     return JsonRenderer(output_type) if contains_object_output(output_type) else dumps
+
+
+_renderers: dict[str, tuple["ActionSpec", Callable[[object], bytes]]] = {}
+
+
+def renderer_of(spec: "ActionSpec") -> Callable[[object], bytes]:
+    """The renderer (see `renderer_for`) of `spec`'s declared return type, built once per spec: for the doors
+    that hold no route of their own (tools, WebSocket). Kept by action name, so it never outgrows the
+    registry; a name declared again (a test's registry reset) builds a new one."""
+    held = _renderers.get(spec.name)
+    if held is not None and held[0] is spec:
+        return held[1]
+    render = renderer_for(spec.output_type)
+    _renderers[spec.name] = (spec, render)
+    return render
 
 
 def _page_json(value: object) -> bytes | None:

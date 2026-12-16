@@ -16,8 +16,25 @@ Types: a model is an object type named after it, with its output fields (`Decima
 datetimes as `DateTime` in the REST spelling, JSON dicts as `JSON`, `Literal` as `String`), plus a
 field per relation whose target model is itself served through `get` or `list`: belongs-to as a
 nullable object, has-many as a nullable list (at most `max_page_size` records, by id). Every
-root field is nullable, so one failing field never erases its siblings' data. An action returning `None` answers `true`; results that are
-not models, pages or scalars are `JSON`.
+root field is nullable, so one failing field never erases its siblings' data. An action returning `None` answers `true`.
+
+Typed results: a Pydantic model (not a Bast model, not a `RootModel`), dataclass or TypedDict in a
+return annotation, at the root, behind `| None`, in `list[...]` or nested in another one, is an
+object type named after the class (or `bast.graphql_name`), its own docstring the description, one
+per class however many actions use it (`UserError` -> `UserError`, `list[P]` -> `[P!]`; a class also
+taken as an input is `UserErrorInput` there). Its fields are camelCase: a model's fields (not
+`exclude=True`) and computed fields, a dataclass's fields, a TypedDict's keys; each field's
+metadata holds the key REST renders under `OUTPUT_KEY`. A field is non-null unless its type is
+optional or the key `NotRequired` (or `total=False`): `errors: list[UserError]` is `[UserError!]!`.
+A nested Bast model is its usual object type (its public `ID`, its relations loaded with the
+caller's policies, as at the top level); a nested object class its type; recursive classes are
+fine. The value is presented from the declared type (`_Builder.output_type`): each object as a
+plain namespace (a `Mapping` read with `.get`, a missing key null; anything else with `getattr`),
+each record as it is at the top level, leaves in REST's JSON spelling. A class GraphQL cannot
+follow stays `JSON` whole, dumped as REST dumps it: a custom serializer, a name that is not a
+GraphQL name, a camelCase clash, a renamed dataclass or TypedDict field. So do unions of several
+classes, and every other result that is not a model, a page or a scalar. A type name taken twice
+is a `ConfigurationError`.
 
 Input types: an argument annotated with a Pydantic model (not a Bast model, not a `RootModel`) or a
 `TypedDict` is an input object type named `<ClassName>Input` (`list[CheckoutItem]` ->
@@ -108,6 +125,7 @@ from typing import (
     Annotated,
     Any,
     Final,
+    ForwardRef,
     Literal,
     NewType,
     NoReturn,
@@ -172,6 +190,7 @@ from bast.doors import (
 from bast.errors import BastError, Busy, ConfigurationError, InvalidInput, TooLarge
 from bast.hooks import Caller, get_hooks
 from bast.json_depth import too_deep, too_deep_message
+from bast.output_types import contains_object_output, is_object_output
 from bast.output_types import is_typeddict as _is_typeddict
 from bast.serialization import to_jsonable
 from bast.settings import Settings
@@ -202,6 +221,8 @@ DEFAULT_MAX_TOKENS: Final = 1000
 DEFAULT_MAX_SELECTIONS: Final = 600
 DEFAULT_MAX_OVERLAPS: Final = 1000
 INPUT_KEY: Final = "bast.input_key"
+OUTPUT_KEY: Final = "bast.output_key"
+"""The metadata key, on each field of a generated output type, holding the key REST renders for it."""
 """The `metadata` key of each field of a generated input type holding the key REST accepts for it
 (what the resolver passes on): read by clients that build variables from REST-shaped values."""
 _INTERNAL_MESSAGE: Final = "Internal server error"
@@ -571,6 +592,108 @@ def _inheriting_typeddicts(config: Mapping[str, Any], annotations: Iterable[Any]
     return frozenset(found)
 
 
+@dataclass(frozen=True)
+class _OutputField:
+    """One field of an object output class: its Python name (where its value is read, and the attribute
+    of the presented object), the key REST renders for it, its GraphQL name, its annotation, whether it
+    may be missing (a `NotRequired` key) and its description."""
+
+    name: str
+    key: str
+    graphql_name: str
+    annotation: Any
+    optional: bool
+    description: str | None
+
+
+def _custom_serializer(tp: Any) -> bool:
+    """Whether a `PlainSerializer` or `WrapSerializer` sits anywhere inside the annotation `tp`."""
+    from pydantic import PlainSerializer, WrapSerializer
+
+    if get_origin(tp) is Annotated and any(isinstance(item, PlainSerializer | WrapSerializer) for item in tp.__metadata__):
+        return True
+    return any(_custom_serializer(arg) for arg in get_args(tp))
+
+
+def _strip_qualifiers(tp: Any) -> Any:
+    """`tp` without `Required` / `NotRequired` / `ReadOnly`."""
+    while getattr(get_origin(tp), "_name", None) in ("Required", "NotRequired", "ReadOnly"):
+        tp = get_args(tp)[0]
+    return tp
+
+
+def _output_fields(cls: type) -> list[_OutputField] | None:
+    """The fields of an object output class, or None when GraphQL cannot follow what REST renders for
+    it (the value stays `JSON`, dumped as REST dumps it): a custom serializer (`model_serializer`,
+    `field_serializer`, a `PlainSerializer` or `WrapSerializer` on a field), a field name that is not a
+    GraphQL name or that clashes after camelCase, a dataclass or TypedDict whose annotations cannot be
+    resolved, or one that renames a field (an alias, an alias generator), whose rendered key Pydantic
+    takes from the class's config or the enclosing one.
+
+    A Pydantic model's fields are its `model_fields` (not `exclude=True`) then its computed fields,
+    each rendered under its serialization alias when the model serializes by alias, else its name.
+    A dataclass's are its fields, a TypedDict's its keys (a `NotRequired` key, or every key with
+    `total=False`, may be missing)."""
+    from pydantic import BaseModel, PlainSerializer, WrapSerializer
+    from pydantic.fields import FieldInfo
+
+    decorators = getattr(cls, "__pydantic_decorators__", None)
+    if decorators is not None and (decorators.model_serializers or decorators.field_serializers):
+        return None
+    fields: list[_OutputField] = []
+    if issubclass(cls, BaseModel):
+        by_alias = cls.model_config.get("serialize_by_alias") is True
+        for name, info in _model_fields(cls).items():
+            if info.exclude is True:
+                continue
+            if any(isinstance(item, PlainSerializer | WrapSerializer) for item in info.metadata):
+                return None
+            if _custom_serializer(info.annotation):
+                return None
+            key = (info.serialization_alias or info.alias or name) if by_alias else name
+            fields.append(_OutputField(name, key, camel(name), info.annotation, False, info.description))
+        for name, computed in cls.model_computed_fields.items():
+            key = (computed.alias or name) if by_alias else name
+            fields.append(_OutputField(name, key, camel(name), computed.return_type, False, computed.description))
+    else:
+        plain = cast(type[object], cls)
+        config = _own_config(plain) or {}
+        if config.get("alias_generator") is not None:
+            return None
+        try:
+            hints = get_type_hints(plain, include_extras=True)
+        except (NameError, TypeError):  # an unresolvable forward reference: GraphQL cannot type it
+            return None
+        if _is_typeddict(plain):
+            required: frozenset[str] = getattr(plain, "__required_keys__", frozenset(hints))
+            items = [(name, annotation, name not in required, None) for name, annotation in hints.items()]
+        else:
+            items = [
+                (item.name, hints.get(item.name, item.type), False, item.default if isinstance(item.default, FieldInfo) else None)
+                for item in dataclasses.fields(cast(Any, plain))
+            ]
+        for name, annotation, optional, default in items:
+            info = _typeddict_field_info(annotation) or default
+            if _custom_serializer(annotation) or (info is not None and (info.serialization_alias or info.alias) not in (None, name)):
+                return None
+            description = None if info is None else info.description
+            fields.append(_OutputField(name, name, camel(name), _strip_qualifiers(annotation), optional, description))
+    names = [field.graphql_name for field in fields]
+    if not all(_valid_name(name) for name in names) or len(set(names)) < len(names):
+        return None
+    return fields
+
+
+def _own_doc(cls: type) -> str | None:
+    """The class's own docstring, cleaned; None without one (a dataclass's generated signature is none)."""
+    doc = cls.__dict__.get("__doc__")
+    if not isinstance(doc, str) or not doc.strip():
+        return None
+    if dataclasses.is_dataclass(cls) and doc.startswith(f"{cls.__name__}("):
+        return None
+    return inspect.cleandoc(doc)
+
+
 # --- runtime values -------------------------------------------------------------------------------
 
 
@@ -599,6 +722,10 @@ class _EventLoads:
         """Each load by (id of the parent row, relation name), with the row (kept, so the id stays its own)."""
         self.executions: dict[Hashable, asyncio.Future[Any]] = {}
         """Each execution of the event's selection for `caller`, by (caller, document key)."""
+
+
+type _Present = Callable[[Any, _Caller], Any]
+"""Turns one non-null value of a declared output type into what GraphQL reads (`_Builder.output_type`)."""
 
 
 def _retrieved(future: "asyncio.Future[Any]") -> None:
@@ -634,17 +761,70 @@ class _PageRow:
     next_cursor: str | None
 
 
+def _as_is(value: Any, caller: _Caller) -> Any:
+    return value
+
+
+def _present_row(value: Any, caller: _Caller) -> Any:
+    return _Row(cast("Model", value), caller)
+
+
+def _leaf(tp: Any) -> _Present:
+    """The presenter of a value GraphQL shows as a scalar (`JSON` included): its JSON spelling as REST
+    renders it, by a `TypeAdapter` of its annotation built once (`str`, `int`, `bool` and `float` as
+    they are; `to_jsonable` for an annotation Pydantic cannot build an adapter for)."""
+    if tp is str or tp is int or tp is bool or tp is float:
+        return _as_is
+    from pydantic import TypeAdapter
+
+    try:
+        adapter: Any = TypeAdapter(tp)
+    except Exception:  # noqa: BLE001  (any annotation Pydantic cannot build: REST could not render it either)
+        logger.debug("No TypeAdapter for %r: shown through to_jsonable", tp, exc_info=True)
+        return lambda value, caller: to_jsonable(value)
+    return lambda value, caller: adapter.dump_python(value, mode="json")
+
+
+def _object_presenter(fields: list[tuple[str, _Present]]) -> _Present:
+    """The presenter of an object output class whose fields (Python name, presenter) are `fields`
+    (filled after it is made, so recursive classes can use it): a `SimpleNamespace` by Python name,
+    which Strawberry reads with `getattr`. A `Mapping` is read with `.get` (a missing key is null),
+    anything else with `getattr`."""
+
+    def present(value: Any, caller: _Caller) -> Any:
+        if isinstance(value, Mapping):
+            mapping = cast(Mapping[str, Any], value)
+            items = ((name, show, mapping.get(name)) for name, show in fields)
+        else:
+            items = ((name, show, getattr(value, name)) for name, show in fields)
+        return types.SimpleNamespace(**{name: None if item is None else show(item, caller) for name, show, item in items})
+
+    return present
+
+
+def _list_presenter(item: _Present) -> _Present:
+    def present(value: Any, caller: _Caller) -> Any:
+        return [None if each is None else item(each, caller) for each in cast(Iterable[Any], value)]
+
+    return present
+
+
 @dataclass(frozen=True)
 class _Output:
-    """How an action's result becomes a GraphQL value."""
+    """How an action's result becomes a GraphQL value (`typed`: through `presenter`, compiled from the
+    declared type)."""
 
-    kind: Literal["model", "page", "models", "none", "value"]
+    kind: Literal["model", "page", "models", "none", "value", "typed"]
+    presenter: _Present | None = None
 
     def present(self, value: Any, caller: _Caller) -> Any:
         if self.kind == "none":
             return True
         if value is None:
             return None
+        if self.kind == "typed":
+            assert self.presenter is not None
+            return self.presenter(value, caller)
         if self.kind == "model":
             return _Row(cast("Model", value), caller)
         if self.kind == "page":
@@ -1334,6 +1514,10 @@ class _Builder:
         """Generated input type -> the class it describes."""
         self.input_children: dict[type, set[type]] = {}
         """Generated input type -> the generated input types its fields use."""
+        self.output_classes: dict[type, type | None] = {}
+        """Object output class -> its generated object type (None: it stays `JSON`)."""
+        self.output_presenters: dict[type, _Present] = {}
+        """Object output class with a generated type -> its presenter."""
         self.type_names: dict[str, str] = {}
         if any(spec.upload_params for spec in specs):
             # The Upload scalar is in the schema whenever a served action takes an Upload, with the
@@ -1456,6 +1640,64 @@ class _Builder:
             return [self.plain(item) for item in cast(list[Any], value)]
         return value
 
+    def output_class(self, cls: type) -> type | None:
+        """The object type of an object output class, or None when it cannot have one (`_output_fields`,
+        or a type name that is not a GraphQL name: the value stays `JSON`). It is named after the class,
+        or the name `bast.graphql_name` gave the class itself (never a base's); its description is the
+        class's own docstring.
+
+        The type is registered before its fields are built, so self-referencing and mutually recursive
+        classes terminate; `finish_types` hands it to Strawberry."""
+        if cls in self.output_classes:
+            return self.output_classes[cls]
+        own = cls.__dict__.get("__bast_graphql_name__")
+        name = own if isinstance(own, str) else cls.__name__
+        fields = _output_fields(cls)
+        if fields is None or not _valid_name(name):
+            self.output_classes[cls] = None
+            return None
+        self._claim_type_name(name, f"the output class {cls.__module__}.{cls.__qualname__}")
+        output_cls = type(name, (), {"__doc__": _own_doc(cls), "__bast_output__": True})
+        self.output_classes[cls] = output_cls
+        presenters: list[tuple[str, _Present]] = []
+        self.output_presenters[cls] = _object_presenter(presenters)
+        annotations: dict[str, Any] = {}
+        for field in fields:
+            tp, nullable = _unwrap_optional(field.annotation)
+            if isinstance(tp, str | ForwardRef):  # a reference Pydantic could not resolve: JSON, nullable
+                graphql_type, present, nullable = JSON, _leaf(field.annotation), True
+            else:
+                graphql_type, present = self.output_type(tp)
+            annotations[field.name] = _nullable(graphql_type, nullable or field.optional)
+            setattr(
+                output_cls,
+                field.name,
+                strawberry.field(name=field.graphql_name, description=field.description, metadata={OUTPUT_KEY: field.key}),
+            )
+            presenters.append((field.name, present))
+        output_cls.__annotations__ = annotations
+        return output_cls
+
+    def output_type(self, tp: Any) -> tuple[Any, _Present]:
+        """(GraphQL type, presenter) of a non-optional output annotation: an object output class is its
+        object type, a Bast model its object type (presented as a `_Row` with the caller, so its public
+        ids and relations work as at the top level), a `list` a list, anything else `_value_type`,
+        presented in REST's JSON spelling (`_leaf`)."""
+        bare = _strip_annotated(tp)
+        if is_model_class(bare):
+            return self.object_class(bare), _present_row
+        if is_object_output(bare):
+            cls = self.output_class(bare)
+            if cls is None:
+                return JSON, _leaf(tp)
+            return cls, self.output_presenters[bare]
+        args = get_args(bare)
+        if get_origin(bare) is list and len(args) == 1:
+            inner, nullable = _unwrap_optional(args[0])
+            item_type, item = self.output_type(inner)
+            return list[_nullable(item_type, nullable)], _list_presenter(item)
+        return _value_type(bare), _leaf(tp)
+
     def output(self, annotation: Any) -> tuple[Any, _Output]:
         """(GraphQL type, presenter) for an action's return annotation."""
         if annotation is None or annotation is type(None):
@@ -1469,6 +1711,9 @@ class _Builder:
             return _nullable(self.page_class(args[0]), nullable), _Output("page")
         if origin is list and len(args) == 1 and is_model_class(args[0]):
             return _nullable(list[self.object_class(args[0])], nullable), _Output("models")
+        if contains_object_output(tp):
+            graphql_type, present = self.output_type(tp)
+            return _nullable(graphql_type, nullable), _Output("typed", present)
         return _nullable(_value_type(tp), nullable), _Output("value")
 
     def finish_types(self) -> None:
@@ -1479,7 +1724,8 @@ class _Builder:
             item = self.object_class(model)
             cls.__annotations__ = {"items": list[item], "next_cursor": Optional[str]}  # noqa: UP045
             cls.next_cursor = strawberry.field(name="nextCursor")  # pyright: ignore[reportAttributeAccessIssue]
-        for cls in [*self.object_classes.values(), *self.page_classes.values()]:
+        outputs = [cls for cls in self.output_classes.values() if cls is not None]
+        for cls in [*self.object_classes.values(), *self.page_classes.values(), *outputs]:
             strawberry.type(cls, name=cls.__name__, description=cls.__doc__)
         self._close_required_cycles()
         for cls in self.input_fields:
@@ -1904,5 +2150,5 @@ def build_app(specs: Iterable[ActionSpec], settings: Settings, features: Iterabl
 
 
 __all__: list[str] = [
-    "INPUT_KEY", "PATH", "GraphQLApp", "RootField", "build_app", "build_schema", "camel", "root_field", "subscription", "uploads_served",
+    "INPUT_KEY", "OUTPUT_KEY", "PATH", "GraphQLApp", "RootField", "build_app", "build_schema", "camel", "root_field", "subscription", "uploads_served",
 ]

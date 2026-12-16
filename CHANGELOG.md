@@ -30,8 +30,8 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   failing action's follow-ups get the request's, and the rate limiter counts it. With `audit` on, every entry
   records it in a new nullable column, `bast_audit_entries.client_address` (45 characters), the rate limiter's
   `RateLimited` entry included: a migration is needed (see the upgrade guide), and the address is personal data.
-  `AuditRecord` gains `client_address`, defaulted to `None`. `ActionCall`, `AuditRecord` and the limiter's call
-  leave `client` and `client_address` out of `repr`.
+  `AuditRecord` gains `client_address`, defaulted to `None`. `ActionCall` and the limiter's call leave `client`
+  and `client_address` out of `repr`, and `AuditRecord` leaves out `client_address`.
 - **Typed results** (17tnw2btzex). A Pydantic model, dataclass or `TypedDict` in an action's return annotation is a
   named GraphQL object type (`CreateWarehousePayload { warehouse: Warehouse errors: [UserError!]! }`), so a
   client selects into it. A field is non-null unless its type is optional or the key `NotRequired`; a Bast

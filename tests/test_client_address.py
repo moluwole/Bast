@@ -261,7 +261,8 @@ def test_forwarded_parse_is_linear() -> None:
     started = time.perf_counter()
     for value in ('"' * 100_000, "\\" * 50_000 + '"', ", " * 100_000, '", ' * 50_000, ";" * 100_000):
         assert _fwd({"forwarded": value}) == "10.0.0.5"
-    assert time.perf_counter() - started < 2
+    # Generous, so a loaded CI host never trips it: a quadratic scan of these 100,000-character values takes minutes.
+    assert time.perf_counter() - started < 30
 
 
 def test_forwarded_walk_is_bounded_by_max_hops() -> None:

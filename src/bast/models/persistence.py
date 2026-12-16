@@ -15,8 +15,8 @@ with the `organizations` feature; without it only the read-only rule applies.
   organization (else InvalidInput naming the field); with no organization in the context such a
   reference is PolicyDenied, whichever model holds it.
 
-After the delete checks the flush runs the deleted models' `on_delete` actions where the database does not
-(`bast.models.on_delete.run_delete_actions`), and fixes up the children already loaded in the session.
+Once every check passed, the flush records the deleted models' `on_delete` actions (`bast.models.on_delete`):
+they run where the database does not, and the instances in the session are fixed up after the flush succeeds.
 
 `save()` and `delete()` are thin: add (or delete) and flush (they only pre-check the same
 organization rule without I/O, so a foreign instance is refused even when it has no changes). If the flush is refused they take
@@ -52,7 +52,7 @@ from bast.errors import (
 )
 from bast.models import registry
 from bast.models.base import Model
-from bast.models.on_delete import emulate_delete_actions, expunge_cascaded, run_delete_actions
+from bast.models.on_delete import emulate_delete_actions, fix_up_after_flush, run_delete_actions
 from bast.models.query import _execute  # pyright: ignore[reportPrivateUsage]
 from bast.settings import get_settings
 from bast.subscriptions import record_change
@@ -107,8 +107,9 @@ def _parameter_count(conditions: Iterable[ColumnElement[Any]]) -> int:
 async def save(obj: Model) -> None:
     """Insert or update `obj` and flush it, so generated values (`id`, timestamps) are set.
 
-    NotFound when its row is gone (the UPDATE matched nothing: a StaleDataError), e.g. a child an ON DELETE
-    cascade deleted after it was loaded."""
+    NotFound when a row it writes is gone (an UPDATE matched nothing: a StaleDataError), e.g. a child an ON
+    DELETE cascade deleted after it was loaded. The flush writes every pending change of the session, so the
+    message does not name a model: the gone row may be another record's."""
     ctx = current_context()
     session = ctx.session
     was_attached = obj in session
@@ -131,10 +132,10 @@ async def save(obj: Model) -> None:
         if not is_constraint_refusal(exc):
             raise
         refused = refusal_of(exc)
-    except StaleDataError:  # its row is gone: deleted since it was loaded (an ON DELETE cascade, say)
+    except StaleDataError:  # a row it writes is gone: deleted since it was loaded (an ON DELETE cascade, say)
         gone = True
     if gone:
-        raise NotFound(f"This {type(obj).__name__} no longer exists")
+        raise NotFound("A record this save writes no longer exists")
     if refused is not None:  # raised outside the `except`: no __cause__ or __context__ (the row's values)
         raise refused_input(f"This {type(obj).__name__} conflicts with existing data or is missing a required value", refused)
     if watched:
@@ -340,22 +341,21 @@ def _before_flush(session: Session, flush_context: UOWTransaction, instances: It
         for obj in deleted:  # a foreign parent is refused before any delete action writes
             if isinstance(obj, Model) and type(obj).__bast__.tenant:
                 _check_organization(ctx, obj, sa_inspect(obj))
-    run_delete_actions(session)
-    if not tenants:
-        return  # no tenant model, so no organization or reference check can apply
-    for obj in [*session.new, *session.dirty]:
-        if not isinstance(obj, Model) or obj in deleted:
-            continue
-        state: InstanceState[Any] = sa_inspect(obj)
-        if type(obj).__bast__.tenant:
-            org = _check_organization(ctx, obj, state)
-            if state.key is None and state.dict.get("organization_id") is None:
-                setattr(obj, "organization_id", org)  # noqa: B010  (not declared on every model)
-        _check_references(session, ctx, obj, state)
+    if tenants:  # without a tenant model no organization or reference check can apply
+        for obj in [*session.new, *session.dirty]:
+            if not isinstance(obj, Model) or obj in deleted:
+                continue
+            state: InstanceState[Any] = sa_inspect(obj)
+            if type(obj).__bast__.tenant:
+                org = _check_organization(ctx, obj, state)
+                if state.key is None and state.dict.get("organization_id") is None:
+                    setattr(obj, "organization_id", org)  # noqa: B010  (not declared on every model)
+            _check_references(session, ctx, obj, state)
+    run_delete_actions(session)  # last: only a flush every check let through records its delete actions
 
 
 event.listen(BastSession, "before_flush", _before_flush)
-event.listen(BastSession, "after_flush_postexec", expunge_cascaded)
+event.listen(BastSession, "after_flush_postexec", fix_up_after_flush)
 event.listen(Model, "before_delete", emulate_delete_actions, propagate=True)
 
 

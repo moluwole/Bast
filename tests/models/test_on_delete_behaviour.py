@@ -17,7 +17,7 @@ from sqlalchemy.exc import PendingRollbackError
 from bast import Model, field
 from bast._context import context, system
 from bast.database import Database
-from bast.errors import BastError, InvalidInput, PolicyDenied
+from bast.errors import InvalidInput, NotFound, PolicyDenied
 from bast.models import on_delete, registry
 from bast.organizations import Organization
 from tests.conftest import ALL_FEATURES
@@ -84,11 +84,15 @@ class Shapes:
             name: str
             project: OdbProject | None = field(on_delete="set_null")
 
+        class OdbStep(Model):  # a tenant cascade child of the tenant parent
+            title: str
+            project: OdbProject | None = field(on_delete="cascade")
+
         registry.configure(features=ALL)
-        self.Project, self.Task = OdbProject, OdbTask
+        self.Project, self.Task, self.Step = OdbProject, OdbTask, OdbStep
         self.User, self.Folder, self.Doc = OdbUser, OdbFolder, OdbDoc
         self.Pin, self.Remark, self.Lone = OdbPin, OdbRemark, OdbLone
-        self.all: list[type[Model]] = [OdbUser, OdbFolder, OdbDoc, OdbPin, OdbRemark, OdbLone, OdbProject, OdbTask]
+        self.all: list[type[Model]] = [OdbUser, OdbFolder, OdbDoc, OdbPin, OdbRemark, OdbLone, OdbProject, OdbTask, OdbStep]
 
 
 @pytest.fixture
@@ -302,7 +306,7 @@ async def test_loaded_children_are_fixed_up(m: Shapes) -> None:
         assert child is not None and found_folder is not None
         await found_folder.delete()
         assert child not in ctx.session
-    with pytest.raises(BastError):
+    with pytest.raises(NotFound, match="A record this save writes no longer exists"):
         async with context(actor=SYSTEM, org=None):
             setattr(child, "title", "changed")
             await child.save()
@@ -403,3 +407,89 @@ async def test_a_foreign_parent_is_refused_before_any_action(database: Database,
     async with context(actor=SYSTEM, org=acme.id):
         kept = await m.Task.find(task.id)
         assert kept is not None and getattr(kept, "project_id") == project.id
+
+
+def _emulated(database: Database) -> bool:
+    return database.engine.dialect.name in on_delete.EMULATED_ON_DELETE
+
+
+async def test_a_delete_refused_by_a_flush_check_leaves_loaded_children_unchanged(m: Shapes) -> None:
+    """A delete refused by a later check of the same flush (here a reference to another organization's record)
+    leaves the session as it was: no set_null child reads None, no edited cascade child is taken out."""
+    async with context(actor=SYSTEM, org=None) as ctx:
+        acme, other = Organization(name="Acme", slug="acme"), Organization(name="Other", slug="other")
+        ctx.session.add_all([acme, other])
+    async with context(actor=SYSTEM, org=other.id) as ctx:
+        foreign = m.Project(name="q")
+        ctx.session.add(foreign)
+    async with context(actor=SYSTEM, org=acme.id) as ctx:
+        project = m.Project(name="p")
+        ctx.session.add(project)
+        await ctx.session.flush()
+        task, step = m.Task(name="t", project_id=project.id), m.Step(title="old", project_id=project.id)
+        ctx.session.add_all([task, step])
+    with pytest.raises(InvalidInput):  # the context's commit flushes the bad task again
+        async with context(actor=SYSTEM, org=acme.id) as ctx:
+            loaded_task, loaded_step = await m.Task.find(task.id), await m.Step.find(step.id)
+            found = await m.Project.find(project.id)
+            assert loaded_task is not None and loaded_step is not None and found is not None
+            setattr(loaded_step, "title", "edited")
+            ctx.session.add(m.Task(name="bad", project_id=foreign.id))
+            with pytest.raises(InvalidInput, match="no OdbProject"):
+                await found.delete()
+            assert getattr(loaded_task, "project_id") == project.id
+            assert loaded_step in ctx.session and getattr(loaded_step, "title") == "edited"
+
+
+async def test_a_loaded_grandchild_under_an_unloaded_child_is_taken_out(database: Database, m: Shapes) -> None:
+    if not _emulated(database):
+        pytest.skip("the database runs the cascade: Bast fixes up only what it reaches through loaded instances")
+    async with context(actor=SYSTEM, org=None) as ctx:
+        top = m.Folder(name="top")
+        ctx.session.add(top)
+        await ctx.session.flush()
+        sub = m.Folder(name="sub", parent_id=top.id)
+        ctx.session.add(sub)
+        await ctx.session.flush()
+        deep = m.Doc(title="deep", folder_id=sub.id)
+        ctx.session.add(deep)
+    async with context(actor=SYSTEM, org=None) as ctx:
+        loaded = await m.Doc.find(deep.id)
+        found = await m.Folder.find(top.id)
+        assert loaded is not None and found is not None
+        await found.delete()
+        assert loaded not in ctx.session
+
+
+async def test_repointing_a_child_then_deleting_the_target_ends_with_none(m: Shapes) -> None:
+    async with context(actor=SYSTEM, org=None) as ctx:
+        a, b = m.User(name="a"), m.User(name="b")
+        ctx.session.add_all([a, b])
+        await ctx.session.flush()
+        doc = m.Doc(title="d", created_by_id=b.id)
+        ctx.session.add(doc)
+    async with context(actor=SYSTEM, org=None):
+        loaded, target = await m.Doc.find(doc.id), await m.User.find(a.id)
+        assert loaded is not None and target is not None
+        setattr(loaded, "created_by_id", a.id)
+        await target.delete()
+        assert getattr(loaded, "created_by_id") is None
+    async with context(actor=SYSTEM, org=None):
+        stored = await m.Doc.find(doc.id)
+        assert stored is not None and getattr(stored, "created_by_id") is None
+
+
+async def test_a_new_child_flushed_with_the_delete_reads_none(m: Shapes) -> None:
+    async with context(actor=SYSTEM, org=None) as ctx:
+        a = m.User(name="a")
+        ctx.session.add(a)
+    async with context(actor=SYSTEM, org=None) as ctx:
+        target = await m.User.find(a.id)
+        assert target is not None
+        fresh = m.Doc(title="new", created_by_id=a.id)
+        ctx.session.add(fresh)
+        await target.delete()
+        assert getattr(fresh, "created_by_id") is None
+    async with context(actor=SYSTEM, org=None):
+        stored = await m.Doc.find(fresh.id)
+        assert stored is not None and getattr(stored, "created_by_id") is None

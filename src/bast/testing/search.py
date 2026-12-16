@@ -79,8 +79,10 @@ def _isolated() -> Generator[None]:
             ):
                 for name, spec in list(actions.registry.items()):
                     owner: Any = getattr(spec.action_cls, "__bast_crud_model__", None) or spec.action_cls
-                    if not _framework(owner.__module__):
+                    if not actions.is_bast_action(owner):
                         del actions.registry[name]
+                        if (builtin := actions.displaced.pop(name, None)) is not None:
+                            actions.registry[name] = builtin  # the built-in the app's action set aside is back
                 yield
         finally:
             sys.modules.pop(SUITE_MODELS, None)

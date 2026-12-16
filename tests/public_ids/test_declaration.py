@@ -81,7 +81,7 @@ def test_a_slug_can_be_the_public_id() -> None:
     with registry._registry_snapshot():  # pyright: ignore[reportPrivateUsage]
 
         class Topic(Model):
-            slug: str = field(unique=True, max_length=60)
+            slug: str = field(unique=True, max_length=60, read_only=True)
 
             class Meta:
                 global_model = True
@@ -150,7 +150,7 @@ def test_app_wide_public_ids_use_a_field_the_model_declares() -> None:
     with registry._registry_snapshot():  # pyright: ignore[reportPrivateUsage]
 
         class Own(Model):
-            uid: UUID = field(unique=True, default=uuid4)
+            uid: UUID = field(unique=True, default=uuid4, read_only=True)
 
             class Meta:
                 global_model = True
@@ -158,7 +158,7 @@ def test_app_wide_public_ids_use_a_field_the_model_declares() -> None:
         registry.configure(features=ALL, public_ids="uid")
         try:
             assert Own.__bast__.public_id == "uid"
-            assert not Own.__bast__.fields["uid"].read_only  # as declared
+            assert Own.__bast__.fields["uid"] is Own.__bast__.declared_fields["uid"]  # as declared
         finally:
             registry.configure(features=ALL)
 
@@ -167,7 +167,7 @@ def test_meta_public_id_wins_over_the_app_wide_name() -> None:
     with registry._registry_snapshot():  # pyright: ignore[reportPrivateUsage]
 
         class Tag(Model):
-            slug: str = field(unique=True, max_length=40)
+            slug: str = field(unique=True, max_length=40, read_only=True)
 
             class Meta:
                 global_model = True
@@ -205,7 +205,7 @@ def test_a_belongs_to_a_model_without_a_public_id_is_refused() -> None:
                 global_model = True
 
         class Pet(Model):
-            uid: UUID = field(unique=True, default=uuid4)
+            uid: UUID = field(unique=True, default=uuid4, read_only=True)
             owner: Owner
 
             class Meta:

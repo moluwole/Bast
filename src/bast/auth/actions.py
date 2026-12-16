@@ -337,6 +337,8 @@ class Register(Action):
     (accepted for now; the `rate_limits` feature limits registration per address).
     """
 
+    __bast_switch__ = "register"
+
     policy = "public"
     requires = ("auth", "organizations")
     path = "/auth/register"
@@ -363,6 +365,8 @@ class RegisterWithoutOrganizations(Action):
     An email that is already registered is refused, as for `Register`.
     """
 
+    __bast_switch__ = "register"
+
     policy = "public"
     requires = ("auth",)
     excluded_by = ("organizations",)
@@ -376,6 +380,8 @@ class RegisterWithoutOrganizations(Action):
 
 class Login(Action):
     """Sign in with email and password; returns access and refresh tokens."""
+
+    __bast_switch__ = "login"
 
     policy = "public"
     requires = ("auth",)
@@ -428,6 +434,8 @@ async def _is_reuse(ctx: Context, token: RefreshToken) -> bool:
 
 class Refresh(Action):
     """Exchange a refresh token for new access and refresh tokens (the old refresh token stops working)."""
+
+    __bast_switch__ = "refresh"
 
     policy = "public"
     requires = ("auth",)
@@ -484,6 +492,8 @@ class Refresh(Action):
 class Logout(Action):
     """Revoke a refresh token. Always succeeds, whether or not the token was valid."""
 
+    __bast_switch__ = "logout"
+
     policy = "public"
     requires = ("auth",)
     path = "/auth/logout"
@@ -513,6 +523,8 @@ async def user_by_email(email: str) -> User | None:
 
 class RequestPasswordReset(Action):
     """Email a password reset token (valid for one hour) if an account exists. Always answers ok."""
+
+    __bast_switch__ = "request_password_reset"
 
     policy = "public"
     requires = ("auth", "mail")
@@ -567,6 +579,8 @@ async def _spend_unused_resets(ctx: Context, user_id: int, now: datetime) -> Non
 class ResetPassword(Action):
     """Set a new password with a reset token; signs the account out of every session."""
 
+    __bast_switch__ = "reset_password"
+
     policy = "public"
     requires = ("auth", "mail")
     path = "/auth/password-reset/confirm"
@@ -604,6 +618,8 @@ class ChangePassword(Action):
     client signs in again with the new password (the cookie sign-in starts a new session for the browser that made
     the change). A wrong current password is refused as invalid input, not as a failed sign-in."""
 
+    __bast_switch__ = "change_password"
+
     policy = "authenticated"
     requires = ("auth",)
     path = "/auth/change-password"
@@ -634,6 +650,8 @@ class ChangePassword(Action):
 class SignOutEverywhere(Action):
     """Sign your account out of every session: every refresh token, access token and browser session ends, this
     caller's included."""
+
+    __bast_switch__ = "sign_out_everywhere"
 
     policy = "authenticated"
     requires = ("auth",)
@@ -687,6 +705,8 @@ class CreateApiKey(Action):
     """Create an API key with a role, for the current organization (app-wide, a global key, without the
     `organizations` feature). The key is shown only in this response."""
 
+    __bast_switch__ = "create_api_key"
+
     policy = "api_keys.create"
     requires = ("auth",)
     path = "/auth/api-keys"
@@ -709,6 +729,8 @@ class ListApiKeys(Action):
     """List the API keys of the current organization (every key without the `organizations` feature),
     oldest first. A key's secret is never returned: only its prefix, which names it. Bast does not record
     key use yet, so `last_used_at` is always None."""
+
+    __bast_switch__ = "list_api_keys"
 
     policy = "api_keys.manage"
     requires = ("auth",)
@@ -788,6 +810,8 @@ class RevokeApiKey(Action):
     job it queued before, are refused (on SQLite, a job only until a later key takes the freed id). An
     owner's key can be revoked only by an owner."""
 
+    __bast_switch__ = "revoke_api_key"
+
     policy = "api_keys.manage"
     requires = ("auth",)
     path = "/auth/api-keys/revoke"
@@ -807,6 +831,8 @@ class RotateApiKey(Action):
     key is deleted, so it, and a job it queued, are refused from now on (on SQLite, a job only until a
     later key takes the freed id). The new key is shown only in this response. An owner's key can be
     rotated only by an owner."""
+
+    __bast_switch__ = "rotate_api_key"
 
     policy = "api_keys.manage"
     requires = ("auth",)
@@ -839,6 +865,8 @@ class AssignRole(Action):
 
     An owner may assign any role, an admin any role except "owner".
     """
+
+    __bast_switch__ = "assign_role"
 
     policy = "roles.assign"
     requires = ("auth",)

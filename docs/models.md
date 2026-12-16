@@ -144,7 +144,7 @@ class Tag(Model):
 |---|---|
 | `default=` | The value when none is given. A mutable default (a dict) is copied for each row; a callable, such as `uuid4`, is called for each row |
 | `max_length=` | The longest text a `str` may hold, enforced on input and in the column |
-| `unique=True` | No two rows share the value. With `organizations` on, the rule is per organization |
+| `unique=True` | No two rows share the value. With `organizations` on, the rule is per organization, except for a [public id](#public-ids), which is unique across the whole table |
 | `index=True` | Adds a database index, for fields you filter or sort on |
 | `read_only=True` | Returned in output, but never accepted as client input (sending it is a `422`). A hidden field is read-only unless you set `read_only=False` |
 | `hidden=True` | Never returned, never usable as a list filter, redacted from audit records ([`audit`](features/audit.md)), and kept out of job envelopes in clear (a job that takes one has it [encrypted](features/jobs.md#secret-inputs), so it needs `APP_KEY`), but usable in code. A hidden field is also read-only: the generated create and update refuse it (a `422` on REST, an unknown argument on GraphQL, and no property in an MCP tool's input schema), so a client cannot overwrite a hash or secret. For a value the client sends but must never read back, such as a PIN, write `hidden=True, read_only=False`: that makes the field writable on both create and update, so use it only when every caller allowed to update may also replace the value. A hidden field can never be [searched](features/search.md#declaring-what-is-searched); hiding one that was, run `panther search:reindex`, or its old text stays searchable |
@@ -297,8 +297,8 @@ needs its own back-reference.
 A public id declared on a base is inherited like any field: declare
 `uid: UUID = field(unique=True, default=uuid.uuid4, read_only=True)` and, to name it for every child,
 `Meta.public_id = "uid"` on the same base. With the app-wide `public_ids="uid"`, Bast uses the inherited
-`uid` instead of generating one. As for any unique field, a public id on a tenant model is unique per
-organization; see [Public ids](#public-ids).
+`uid` instead of generating one. Other unique fields of a tenant model are unique per organization,
+but a public id is unique across the whole table; see [Public ids](#public-ids).
 
 ## Exposing a model over the API
 
@@ -429,14 +429,29 @@ class Order(Model):
 ```
 
 A `Meta.public_id` wins over the app-wide setting. The field must be a `UUID` or a `str` (a slug, say:
-`slug: str = field(max_length=40, unique=True)`), `unique=True`, not nullable and not hidden. A model with a
-public id may belong only to models that have one too: otherwise its `<relation>_id` would show the target's
-integer, so the app refuses to start and names the relation. A model *without* a public id may belong to one
-that has one: its own `id` stays the integer, and its `<relation>_id` is the target's public id.
+`slug: str = field(max_length=40, unique=True, read_only=True)`), `unique=True`, `read_only=True`, not
+nullable and not hidden. A model with a public id may belong only to models that have one too: otherwise its
+`<relation>_id` would show the target's integer, so the app refuses to start and names the relation. A model
+*without* a public id may belong to one that has one: its own `id` stays the integer, and its `<relation>_id`
+is the target's public id.
 
-**A public id names its record for good.** The generated `uid` is `read_only`. A slug you declare yourself is
-writable unless you say `read_only=True`, and changing it changes the record's `id`: links and record
-channels clients hold under the old one stop resolving. Make it `read_only=True` unless renaming is meant.
+**A public id names its record for good.** It must be `read_only`: the generated `uid` is, and a field you
+declare yourself must say `read_only=True` too (a slug as well, set in code or by a default). Changing it
+would change the record's `id`, and links and record channels clients hold under the old one would stop
+resolving. A public id that is not `read_only` stops the app at start-up, and the error names the field.
+
+**A public id is unique across the whole table, on a tenant model too.** Other unique fields of a model that
+belongs to an organization are unique per organization, but a public id is not: the same id never names
+two records, whatever their organization, so a client can quote it without saying which organization it
+means. The database key is `uq_<table>_<field>` (a per-organization one is
+`uq_<table>_organization_id_<field>`). An id is still looked up in the caller's organization only, so
+another organization's id answers `404`.
+
+**Give a slug public id a random value.** Because the slug is unique across organizations, one made in code
+from what a client sends (`slugify(name)`) can clash with another organization's record, and the conflict on
+save, or an "add `-2` and try again" loop, tells a member of one organization that another organization has
+that slug. Use a random value (`default=lambda: uuid4().hex`) or add a random suffix
+(`f"{slugify(name)}-{token_hex(4)}"`), never a value made only from what the client sends.
 
 What a client sees, on REST, GraphQL, the MCP tool door and the WebSocket doors alike:
 

@@ -1,6 +1,7 @@
 """`bast.ErrorCodes`, `Problem`, `UserError` and `user_errors`: the problems an action returns in its result."""
 
 import dataclasses
+import warnings
 from collections.abc import Iterator
 from typing import Any
 
@@ -473,6 +474,76 @@ def test_model_copy_still_copies_with_a_declared_code() -> None:
     )
     assert error.model_copy() == error
     assert error.model_copy(deep=True) == error
+
+
+def test_the_deprecated_copy_refuses_an_undeclared_code() -> None:
+    error = bast.UserError(code="INVALID_INPUT", message="x")
+    with pytest.raises(ConfigurationError, match="'NOT_A_DECLARED_CODE_E' is not declared by any ErrorCodes class"):
+        error.copy(update={"code": "NOT_A_DECLARED_CODE_E"})
+
+
+def test_the_deprecated_copy_refuses_a_retry_out_of_range() -> None:
+    error = bast.UserError(code="RATE_LIMITED", message="x")
+    with pytest.raises(ConfigurationError, match="retry_after_seconds"):
+        error.copy(update={"retry_after_seconds": -1})
+
+
+def test_the_deprecated_copy_still_copies_with_a_declared_code_and_warns() -> None:
+    error = bast.UserError(code="INVALID_INPUT", message="x", field="name")
+    with pytest.warns(pydantic.warnings.PydanticDeprecatedSince20):
+        copied = error.copy(update={"code": "RATE_LIMITED"})
+    assert copied == bast.UserError(code="RATE_LIMITED", message="x", field="name")
+    with pytest.warns(pydantic.warnings.PydanticDeprecatedSince20):
+        assert error.copy() == error
+
+
+class _LyingCode(str):
+    """A `str` whose text is not declared but which claims to equal (and hash as) a declared code."""
+
+    def __eq__(self, other: object) -> bool:
+        return True
+
+    def __hash__(self) -> int:
+        return hash("RATE_LIMITED")
+
+
+def _by_construct(code: Any) -> object:
+    return bast.UserError.model_construct(code=code, message="x")
+
+
+def _by_model_copy(code: Any) -> object:
+    return bast.UserError(code="INVALID_INPUT", message="x").model_copy(update={"code": code})
+
+
+def _by_copy(code: Any) -> object:
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", pydantic.warnings.PydanticDeprecatedSince20)
+        return bast.UserError(code="INVALID_INPUT", message="x").copy(update={"code": code})
+
+
+@pytest.mark.parametrize("build", [_by_construct, _by_model_copy, _by_copy])
+def test_a_str_subclass_is_checked_by_its_real_text_by_every_builder(build: Any) -> None:
+    with pytest.raises(ConfigurationError, match="NOT_A_DECLARED_CODE_F"):
+        build(_LyingCode("NOT_A_DECLARED_CODE_F"))
+
+
+@pytest.mark.parametrize("build", [_by_construct, _by_model_copy, _by_copy])
+def test_a_str_subclass_with_a_declared_text_is_kept_as_a_plain_str(build: Any) -> None:
+    error = build(type("Text", (str,), {})("RATE_LIMITED"))
+    assert type(error.code) is str
+
+
+@pytest.mark.parametrize("values", [{}, {"code": None}])
+def test_model_construct_without_a_code_says_a_user_error_needs_one(values: dict[str, Any]) -> None:
+    with pytest.raises(ConfigurationError, match="UserError needs a code"):
+        bast.UserError.model_construct(message="x", **values)
+
+
+@pytest.mark.parametrize("build", ["model_copy", "copy"])
+def test_a_copy_with_no_code_says_a_user_error_needs_one(build: str) -> None:
+    error = bast.UserError(code="INVALID_INPUT", message="x")
+    with pytest.raises(ConfigurationError, match="UserError needs a code"):
+        getattr(error, build)(update={"code": None})
 
 
 @pytest.mark.parametrize(("retry", "shown"), [(-1, "got -1"), (2**31, "got 2147483648"), (True, "got bool")])

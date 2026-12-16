@@ -218,6 +218,13 @@ async def test_a_user_error_copied_with_an_undeclared_code_is_an_internal_error(
 
 
 @pytest.mark.parametrize("via", ALL_DOORS)
+async def test_a_user_error_copied_by_the_deprecated_copy_with_an_undeclared_code_is_an_internal_error(
+    client: TestClient, via: Via
+) -> None:
+    assert_refused(await client.call("deprecated_copy_typo", {}, via=via), "TYPO_BY_OLD_COPY", via)
+
+
+@pytest.mark.parametrize("via", ALL_DOORS)
 async def test_a_problem_with_an_undeclared_code_is_an_internal_error(client: TestClient, via: Via) -> None:
     assert_refused(await client.call("problem_typo", {}, via=via), "TYPO_IN_PROBLEM", via)
 

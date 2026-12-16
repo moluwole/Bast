@@ -5,7 +5,8 @@ typed result: the same four fields with the same values on every door (tests/tes
   with neither, `"slow"` Bast's shared `RATE_LIMITED`; any other name succeeds with no errors;
 - `throttle` raises Bast's request-level `RateLimited` (`rate_limited`), which `ERROR_CODES` renames;
 - `create_typo` builds a `UserError` by hand with a code no `ErrorCodes` class declares, which is refused, and so
-  are `copy_typo` (a `UserError` copied with such a code by `model_copy`) and `problem_typo` (a `Problem` with one);
+  are `copy_typo` (a `UserError` copied with such a code by `model_copy`), `deprecated_copy_typo` (by Pydantic's
+  deprecated `copy`) and `problem_typo` (a `Problem` with one);
 - `nested` answers user errors in nested and optional positions: `list[UserError] | None`, `UserError | None`, and a
   list of models each holding a `list[UserError]`, filled when `filled` is true and null or empty otherwise.
 """
@@ -81,6 +82,17 @@ class CopyTypo(Action):
     async def handle(self, ctx: Context) -> CreateThingPayload:
         [error] = user_errors([PROBLEMS["taken"]])
         return CreateThingPayload(name=None, errors=[error.model_copy(update={"code": "TYPO_BY_COPY"})])
+
+
+class DeprecatedCopyTypo(Action):
+    """Answer a user error copied with an undeclared code by Pydantic's deprecated `copy`: refused, never sent."""
+
+    policy = "public"
+    tool = True
+
+    async def handle(self, ctx: Context) -> CreateThingPayload:
+        [error] = user_errors([PROBLEMS["taken"]])
+        return CreateThingPayload(name=None, errors=[error.copy(update={"code": "TYPO_BY_OLD_COPY"})])
 
 
 class ProblemTypo(Action):

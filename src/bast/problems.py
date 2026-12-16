@@ -6,8 +6,9 @@ an action's result as a `UserError`, for a form to show next to a field. docs/re
 
 An app declares its codes in a subclass of `ErrorCodes`, builds a `Problem` for each thing wrong with the input, and
 returns `user_errors(problems)` in its result's field. Every way Bast offers to build a `UserError` (the
-constructor, `UserError.from_problem`, `user_errors`, `UserError.model_construct`, `UserError.model_copy`) refuses
-a code no `ErrorCodes` class declares, so a typo is an app bug (`internal_error`), never sent to a client.
+constructor, `UserError.from_problem`, `user_errors`, `UserError.model_construct`, `UserError.model_copy`,
+`UserError.copy`) refuses a code no `ErrorCodes` class declares, so a typo is an app bug (`internal_error`), never
+sent to a client.
 `UserError`'s own docstring is its description in the GraphQL schema and the MCP outputSchema, so it is written for
 an API client and names nothing in Python.
 """
@@ -217,6 +218,16 @@ def _check_declared(owner: str, code: object) -> None:
         )
 
 
+def _plain_code(owner: str, code: object) -> str:
+    """`code` as a plain `str`, once it is declared: a missing one is refused, and a `str` subclass is made a plain
+    `str` first so it is checked by its real text, whatever its `__eq__` and `__hash__` claim."""
+    if code is None:
+        raise ConfigurationError(f"{owner} needs a code")
+    text = str.__str__(code) if isinstance(code, str) else code
+    _check_declared(owner, text)
+    return cast(str, text)
+
+
 def _check_retry(owner: str, value: object) -> None:
     """Refuse a `retry_after_seconds` that is not `None` or an int from 0 to the largest GraphQL `Int`. An int out
     of range is shown; for anything else only its type is."""
@@ -225,6 +236,19 @@ def _check_retry(owner: str, value: object) -> None:
         raise ConfigurationError(
             f"{owner} retry_after_seconds must be None or an int from 0 to {_INT_MAX}, got {shown}"
         )
+
+
+def _checked_update(update: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """`update` for a copy of a `UserError`, refused if it holds an undeclared code or a bad retry; its code is
+    made a plain `str`."""
+    if update is None:
+        return None
+    checked = dict(update)
+    if "code" in checked:
+        checked["code"] = _plain_code("UserError", checked["code"])
+    if "retry_after_seconds" in checked:
+        _check_retry("UserError", checked["retry_after_seconds"])
+    return checked
 
 
 @dataclass(frozen=True)
@@ -283,22 +307,27 @@ class UserError(BaseModel):
     def model_construct(cls, _fields_set: set[str] | None = None, **values: Any) -> Self:
         """Pydantic's build without validation, which still refuses an undeclared code or an out-of-range
         `retry_after_seconds` (`ConfigurationError`), so a `UserError` built this way cannot send a typo either."""
-        code: object = values.get("code")
-        _check_declared("UserError", code)
+        code = _plain_code("UserError", values.get("code"))
         _check_retry("UserError", values.get("retry_after_seconds"))
-        return super().model_construct(_fields_set, **{**values, "code": str.__str__(cast(str, code))})
+        return super().model_construct(_fields_set, **{**values, "code": code})
 
     def model_copy(self, *, update: Mapping[str, Any] | None = None, deep: bool = False) -> Self:
         """Pydantic's copy, which does not validate `update`; an undeclared code or an out-of-range
         `retry_after_seconds` in it is still refused (`ConfigurationError`)."""
-        if update:
-            if "code" in update:
-                code: object = update["code"]
-                _check_declared("UserError", code)
-                update = {**update, "code": str.__str__(cast(str, code))}
-            if "retry_after_seconds" in update:
-                _check_retry("UserError", update["retry_after_seconds"])
-        return super().model_copy(update=update, deep=deep)
+        return super().model_copy(update=_checked_update(update), deep=deep)
+
+    def copy(  # pyright: ignore[reportIncompatibleMethodOverride]  (Pydantic's deprecated copy, kept checked)
+        self,
+        *,
+        include: Any = None,
+        exclude: Any = None,
+        update: Mapping[str, Any] | None = None,
+        deep: bool = False,
+    ) -> Self:
+        """Pydantic's deprecated `copy`, which does not validate `update` either; it is checked as `model_copy`'s."""
+        return super().copy(  # pyright: ignore[reportDeprecated]
+            include=include, exclude=exclude, update=_checked_update(update), deep=deep
+        )
 
     @classmethod
     def from_problem(cls, problem: Problem) -> "UserError":

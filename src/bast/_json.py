@@ -333,7 +333,8 @@ def dumps(value: Any, *, sort_keys: bool = False) -> bytes:
     try:
         return to_json(_sorted(value) if sort_keys else value, inf_nan_mode="null")
     except (PydanticSerializationError, RecursionError) as exc:
-        raise JSONEncodeError(f"Cannot write the value as JSON: {type(exc).__name__}") from None
+        reason = "a string is not valid UTF-8" if "surrogates not allowed" in str(exc) else type(exc).__name__
+        raise JSONEncodeError(f"Cannot write the value as JSON: {reason}") from None  # the reason names no value
 
 
 def _sorted(value: Any) -> Any:

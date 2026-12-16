@@ -668,3 +668,12 @@ def test_loads_exact_keeps_an_integer_past_64_bits_exact() -> None:
     assert found == {"big": 2**70 + 1, "negative": -(2**70) - 1, "many": [1, 2.5, None, "x"]}
     assert type(found["big"]) is int
     assert _json.loads(text)["big"] == float(2**70 + 1)
+
+
+@pytest.mark.parametrize("value", ["\ud800", {"a": ["x\udc00y"]}, {"\ud800": 1}])
+@pytest.mark.parametrize("sort_keys", [False, True])
+def test_dumps_says_a_lone_surrogate_is_not_valid_utf_8_without_naming_it(value: Any, sort_keys: bool) -> None:
+    """As orjson said it (#181's renderer tells a caller why), and never the character itself."""
+    with pytest.raises(_json.JSONEncodeError, match="not valid UTF-8") as raised:
+        _json.dumps(value, sort_keys=sort_keys)
+    assert "\ud800" not in str(raised.value) and "\udc00" not in str(raised.value) and "\\u" not in str(raised.value)

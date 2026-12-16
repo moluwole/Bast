@@ -247,3 +247,14 @@ def test_a_computed_field_is_scanned() -> None:
     value = Computed(at=datetime(2026, 1, 2, tzinfo=UTC))
     assert render.fast and not render.takes_fast_path(value)
     assert render(value) == b'{"at":"2026-01-02T00:00:00Z","later":"2026-01-02T03:04:05Z"}'
+
+
+def test_a_value_the_fast_dump_cannot_write_is_retried_on_the_slow_path() -> None:
+    """A string that is not valid UTF-8 matches its type but cannot be encoded: the fast path does not call that a
+    mismatch ("expected Report, got Report"); the slow path says why, naming no value (Cody L2, round 4)."""
+    render = JsonRenderer(Report)
+    value = Report(title="\ud800", lines=[])
+    assert render.takes_fast_path(value)
+    with pytest.raises(TypeError, match="not valid UTF-8") as raised:
+        render(value)
+    assert not isinstance(raised.value, ResultMismatch) and "\ud800" not in str(raised.value)

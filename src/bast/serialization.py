@@ -771,7 +771,7 @@ class JsonRenderer:
             try:
                 return self.serializer.to_json(value, warnings="error")
             except PydanticSerializationError:
-                raise result_mismatch(self.output_type, value) from None
+                pass  # a mismatch the scan does not see, or a value no writer can encode: the slow path says which
         return self.slow(value)
 
     def takes_fast_path(self, value: object) -> bool:

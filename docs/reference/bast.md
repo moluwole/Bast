@@ -24,6 +24,8 @@ Import these from `bast`. They are always available; models and queries need the
 
 ::: bast._context.Context
 
+::: bast.problems.ErrorCodes
+
 ::: bast.models.base.HasMany
 
 ::: bast.errors.InvalidInput
@@ -40,6 +42,8 @@ Import these from `bast`. They are always available; models and queries need the
 
 ::: bast.errors.PolicyDenied
 
+::: bast.problems.Problem
+
 ::: bast.models.query.Query
 
 ::: bast.errors.RelationNotLoaded
@@ -47,6 +51,8 @@ Import these from `bast`. They are always available; models and queries need the
 ::: bast.settings.Settings
 
 ::: bast.errors.Unauthenticated
+
+::: bast.problems.UserError
 
 ::: bast._context.context
 
@@ -61,5 +67,9 @@ Import these from `bast`. They are always available; models and queries need the
 ::: bast.policies.scope
 
 ::: bast._context.system
+
+::: bast.problems.user_errors
+
+`ErrorCodes`, `Problem`, `UserError` and `user_errors` are for problems an action returns in its result; [Errors](errors.md#two-kinds-of-error-raise-or-return) explains them beside the errors it raises.
 
 `Job`, `Schedule` and the schedule helpers (`daily`, `weekly`, `hourly`, `monthly`, `every_minutes`) are on the [Jobs](jobs.md) page.

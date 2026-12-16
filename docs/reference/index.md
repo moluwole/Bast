@@ -5,7 +5,7 @@ cover what `bast` and each feature package export (their `__all__`): that is Bas
 Anything else is internal and may change without notice.
 
 - [The kernel](bast.md): `bast`: actions, models and queries, policies, contexts, errors, settings.
-- [Errors](errors.md): every error class, its status and code, and the REST and GraphQL error shapes.
+- [Errors](errors.md): every error class, its status and code, the REST and GraphQL error shapes, and the user errors an action returns in its result.
 - [Settings](settings.md): every environment variable, its default and which feature uses it.
 - [Auth](auth.md): `bast.auth`
 - [Organizations](organizations.md): `bast.organizations`

@@ -3,7 +3,7 @@ import re
 import pytest
 from starlette.datastructures import Headers
 
-from bast._client import MAX_HOPS, ClientAddresses, address_bucket, client_address, parse_trusted
+from bast._client import MAX_ELEMENT_LENGTH, MAX_HOPS, ClientAddresses, address_bucket, client_address, parse_trusted
 from bast.settings import Settings
 
 TEN = parse_trusted("10.0.0.0/8")
@@ -201,3 +201,24 @@ def test_client_addresses_resolves_with_its_networks_and_header() -> None:
     settings = Settings(trusted_proxies="10.0.0.0/8", trusted_proxy_header="forwarded")
     resolver = ClientAddresses.from_settings(settings)
     assert resolver.resolve("10.0.0.5", {"forwarded": "for=1.2.3.4"}) == "1.2.3.4"
+
+
+def test_realistic_forwarded_element_over_64_chars_resolves() -> None:
+    element = 'for="[2001:db8:cafe::17]:4711";by=10.0.0.1;proto=https;host=inventory.example.com'
+    assert len(element) > 64
+    assert _fwd({"forwarded": element}) == "2001:db8:cafe::17"
+
+
+def test_forwarded_element_and_value_length_limits() -> None:
+    assert MAX_ELEMENT_LENGTH == 256
+    long_element = "for=1.2.3.4;host=" + "h" * (MAX_ELEMENT_LENGTH - len("for=1.2.3.4;host=") + 1)
+    assert len(long_element) == MAX_ELEMENT_LENGTH + 1
+    assert _fwd({"forwarded": f"for=1.1.1.1, {long_element}"}) == "10.0.0.5"
+    assert _fwd({"forwarded": "for=1.1.1.1, for=" + "1" * 65}) == "10.0.0.5"
+    assert _fwd({"forwarded": 'for=1.1.1.1, for="' + "1" * 65 + '"'}) == "10.0.0.5"
+
+
+def test_forwarded_walk_is_bounded_by_max_hops() -> None:
+    assert _fwd({"forwarded": ", ".join(["for=10.0.0.1"] * 10_000)}) == "10.0.0.1"
+    entries = ["for=1.2.3.4"] + [f"for=10.0.0.{i}" for i in range(1, 41)]
+    assert _fwd({"forwarded": ", ".join(entries)}) == "10.0.0.9"

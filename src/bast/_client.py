@@ -21,7 +21,10 @@ type ProxyHeader = Literal["x-forwarded-for", "forwarded"]
 FORWARDED_FOR: Final = "x-forwarded-for"
 FORWARDED: Final = "forwarded"
 MAX_ENTRY_LENGTH: Final = 64
-"""The longest header entry believed: no address with a port is longer, so a longer one is malformed."""
+"""The longest address value believed (an `X-Forwarded-For` entry, a `Forwarded` `for` value): no address
+with a port is longer, so a longer one is malformed."""
+MAX_ELEMENT_LENGTH: Final = 256
+"""The longest whole `Forwarded` element believed (`for` plus the `by`, `proto` and `host` a proxy adds)."""
 MAX_HOPS: Final = 32
 """The most entries (right to left) one walk examines; at the limit the answer is the last address trusted."""
 _IPV4_WITH_PORT = re.compile(r"(\d{1,3}(?:\.\d{1,3}){3}):\d+")
@@ -94,6 +97,8 @@ def _forwarded_elements(headers: Mapping[str, str]) -> list[str]:
 def _forwarded_address(element: str) -> Address | None:
     """The `for=` address of one `Forwarded` element, None when the element is malformed: no `for`, two of
     them, `unknown`, an obfuscated `_name`, or anything that is not an IP."""
+    if len(element) > MAX_ELEMENT_LENGTH:
+        return None
     values = [
         value
         for pair in element.split(";")
@@ -105,7 +110,7 @@ def _forwarded_address(element: str) -> Address | None:
     value = values[0].strip()
     if len(value) >= 2 and value[0] == value[-1] == '"':
         value = value[1:-1]
-    return _parse(value)
+    return None if len(value) > MAX_ENTRY_LENGTH else _parse(value)
 
 
 def client_address(
@@ -115,7 +120,7 @@ def client_address(
     `header` (`X-Forwarded-For` or `Forwarded`, never both) that is not itself a trusted proxy (all of them
     trusted: the left-most).
 
-    A malformed entry, one longer than `MAX_ENTRY_LENGTH`, ends the walk: what lies left of it was not
+    A malformed entry (an address over `MAX_ENTRY_LENGTH`, a `Forwarded` element over `MAX_ELEMENT_LENGTH`) ends the walk: what lies left of it was not
     written by a proxy we trust, so the last well-formed address is the answer (the peer when there is none).
     So does the `MAX_HOPS`th entry, answering the last address trusted. An IP is returned normalized;
     a peer that is not one (a test client's `testclient`) is returned as it is."""
@@ -130,8 +135,11 @@ def client_address(
     entries = _forwarded_elements(headers) if forwarded else _forwarded_for(headers)
     for entry in reversed(entries[-MAX_HOPS:]):
         entry = entry.strip()
-        candidate = _forwarded_address(entry) if forwarded else _parse(entry)
-        if len(entry) > MAX_ENTRY_LENGTH or candidate is None:
+        if forwarded:
+            candidate = _forwarded_address(entry)
+        else:
+            candidate = None if len(entry) > MAX_ENTRY_LENGTH else _parse(entry)
+        if candidate is None:
             break
         current = candidate
         if not _is_trusted(candidate, trusted):

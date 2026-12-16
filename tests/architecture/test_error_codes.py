@@ -414,7 +414,8 @@ def test_the_error_classes_read_statically_are_bast_s() -> None:
     import subprocess
     import sys
 
-    found = subprocess.run([sys.executable, "-c", _DECLARED_ERRORS], capture_output=True, text=True, check=True)
+    found = subprocess.run([sys.executable, "-c", _DECLARED_ERRORS], capture_output=True, text=True, check=False)
+    assert found.returncode == 0, found.stderr
     declared = set(found.stdout.split())
     assert len(declared) > 20
     assert declared <= error_classes([])

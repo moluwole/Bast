@@ -210,6 +210,8 @@ class ConfirmEmail(Action):
     `EMAIL_VERIFICATION` is: a link mailed before the app switched verification off still confirms.
     """
 
+    __bast_switch__ = "confirm_email"
+
     policy = "public"
     requires = ("auth", "mail")
     path = "/auth/email-verification/confirm"
@@ -312,6 +314,8 @@ class RequestEmailVerification(Action):
     an unmailed one (documented).
     """
 
+    __bast_switch__ = "request_email_verification"
+
     policy = "public"
     requires = ("auth", "mail")
     path = "/auth/email-verification/resend"
@@ -347,6 +351,8 @@ class ChangeEmail(Action):
     an agent or a system actor is refused. An address registered to another account answers ok and sends
     nothing. Served whatever `EMAIL_VERIFICATION` is.
     """
+
+    __bast_switch__ = "change_email"
 
     policy = "authenticated"
     requires = ("auth", "mail")

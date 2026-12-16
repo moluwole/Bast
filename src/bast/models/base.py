@@ -475,6 +475,8 @@ class _AbstractModel:
         self._name = name
 
     def __getattr__(self, attr: str) -> Any:
+        if attr.startswith("__"):  # hasattr, getattr(default), copy and pickle probe dunders: absent, not an error
+            raise AttributeError(attr)
         raise _abstract_model_error(self._name)
 
 
@@ -660,7 +662,7 @@ def _declare(cls: type[Model], *, abstract: bool = False) -> None:
 
     record = own_entries(cls)  # before the defaults are removed below
     entries = collect(cls, is_abstract_model=is_abstract, is_model=lambda klass: issubclass(klass, Model), evaluate=_evaluate)
-    fields, relations, search, table_schema = _parse(cls, entries, meta)
+    fields, relations, search, table_schema = _parse(cls, entries, meta, abstract=abstract)
 
     # Everything is validated: record the declaration (`registry.configure()` builds a concrete model's table).
     for entry in record:
@@ -701,10 +703,13 @@ def _options(value: Any) -> FieldOptions:
 
 
 def _parse(
-    cls: type, entries: list[Entry], meta: _Meta
+    cls: type, entries: list[Entry], meta: _Meta, *, abstract: bool = False
 ) -> "tuple[dict[str, FieldSpec], dict[str, Relation], SearchSpec | None, TableSchema]":
     """The fields, relations, search and table-level schema `entries` (every attribute `cls` declares or inherits,
-    base first) and `meta` declare, checked. Records nothing."""
+    base first) and `meta` declare, checked. Records nothing.
+
+    `organization_id` on a global model is a plain field only when a concrete model declares it itself: an
+    abstract base's, or an inherited one, is refused (every child would inherit a column only tenants have)."""
     name, global_model = cls.__name__, meta.global_model
     reserved = {"id", "created_at", "updated_at"}
     if not global_model:
@@ -731,7 +736,7 @@ def _parse(
             if options.unique:
                 raise ConfigurationError(f"{where}: organization_id cannot be unique")
             continue  # typing-only declaration of the generated tenant column
-        if attr == "organization_id" and entry.owner is not cls:
+        if attr == "organization_id" and (abstract or entry.owner is not cls):
             raise ConfigurationError(f"{where}: only a tenant model has organization_id")
         if attr in reserved or hasattr(Model, attr):
             raise ConfigurationError(f"{where}: {attr!r} is reserved by Bast")

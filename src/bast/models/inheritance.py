@@ -171,7 +171,7 @@ def merged_meta(cls: type, own: dict[str, Any]) -> dict[str, Any]:
     return merged
 
 
-def accumulated(cls: type, own: dict[str, Any], option: str) -> list[Any]:
+def accumulated(cls: type, own: dict[str, Any], option: str) -> Any:
     """A list option that adds up along the hierarchy instead of being replaced.
 
     Each abstract ancestor's own list, base first in the same order as the
@@ -179,7 +179,8 @@ def accumulated(cls: type, own: dict[str, Any], option: str) -> list[Any]:
     class's own list (from `own`). Used for table-level schema such as
     `Meta.indexes` and `Meta.checks`, which a child may add to but never drop.
     A value that is not a list or tuple is passed through unchanged, so the
-    caller's own validation reports it.
+    caller's own validation reports it: the result is a list, except for that
+    pass-through (hence `Any`).
     """
     items: list[Any] = []
     for klass in reversed(cls.__mro__[1:]):

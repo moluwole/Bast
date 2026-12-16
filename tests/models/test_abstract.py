@@ -17,9 +17,10 @@ import sqlalchemy as sa
 from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
 
-from bast import Check, Index, Model, Trigger, field
+from bast import Check, HasMany, Index, Model, Trigger, field
 from bast.errors import ConfigurationError
 from bast.models import registry
+from bast.models.base import is_abstract
 from tests.conftest import ALL_FEATURES
 
 pytestmark = pytest.mark.filterwarnings("ignore:This declarative base already contains a class")
@@ -158,7 +159,7 @@ def test_two_siblings_get_two_independent_tables() -> None:
 def test_autogenerate_creates_every_inherited_column() -> None:
     shapes = _shapes()
     registry.configure(features=ALL)
-    ours = {model.__bast__.table_name for model in shapes.values() if "__bast_abstract__" not in vars(model)}
+    ours = {model.__bast__.table_name for model in shapes.values() if not is_abstract(model)}
 
     def include(obj: Any, name: str | None, type_: str, reflected: bool, compare_to: Any) -> bool:
         table = obj if type_ == "table" else getattr(obj, "table", None)
@@ -199,6 +200,30 @@ def test_a_registry_snapshot_restore_leaves_abstract_bases_out() -> None:
     assert not {"AbSoftDeleteBase", "AbTenantBase", "AbAuditStamps", "AbProduct"} & set(registry.models)
     assert isinstance(vars(shapes["product"])["__bast__"], ModelInfo)
     assert shapes["product"].__bast__.table_name == "ab_products"
+
+
+def test_an_abstract_models_sentinel_answers_dunder_probes_as_absent() -> None:
+    """hasattr, getattr with a default, copy and pickle probe dunders: they see an absent attribute, not an error."""
+    import copy
+
+    info = _shapes()["soft_delete"].__bast__
+    assert hasattr(info, "__deepcopy__") is False
+    assert getattr(info, "__getstate_probe__", None) is None
+    copy.deepcopy(info)
+    with pytest.raises(ConfigurationError, match="AbSoftDeleteBase is an abstract model"):
+        info.fields  # noqa: B018
+
+
+def test_a_global_abstract_base_cannot_declare_organization_id() -> None:
+    with pytest.raises(
+        ConfigurationError, match=r"^AbGlobalOrgBase\.organization_id: only a tenant model has organization_id$"
+    ):
+
+        class AbGlobalOrgBase(Model, abstract=True):
+            organization_id: int
+
+            class Meta:
+                global_model = True
 
 
 def test_an_abstract_model_cannot_be_queried_or_built() -> None:
@@ -340,10 +365,20 @@ def test_a_relation_to_an_abstract_model_is_refused() -> None:
     class AbTarget(Model, abstract=True):
         note: str = field(max_length=10)
 
-    with pytest.raises(ConfigurationError, match="abstract"):
+    message = (
+        r"^{}: AbTarget is an abstract model, which has no table; point the relation at a concrete model"
+    )
+    with pytest.raises(ConfigurationError, match=message.format(r"AbPointer\.target")):
 
         class AbPointer(Model):
             target: AbTarget
+
+    with pytest.raises(ConfigurationError, match=message.format(r"AbManyPointer\.targets")):
+
+        class AbManyPointer(Model):
+            targets: HasMany[AbTarget]
+
+    assert not {"AbPointer", "AbManyPointer"} & set(registry.models)
 
 
 def test_an_abstract_base_is_validated_when_declared() -> None:

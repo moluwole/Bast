@@ -125,7 +125,7 @@ def upgrade() -> None:
 ```
 
 Copy the type and the constraint's name from your generated migration rather than from here (with
-`organizations` the unique constraint is on `organization_id` and `uid`). Do the same for
+`organizations` the unique constraint is on `uid` alone). Do the same for
 `users` and `organizations` when the setting is app-wide. Clients then change too: every id they stored is
 now a public id, so ship the server and the clients' change together, or give clients a way to look the new
 ids up first.
@@ -135,6 +135,33 @@ The built-in actions change with it: `revoke_api_key`, `rotate_api_key`, `revoke
 id (GraphQL `ID`), their answers carry public ids, `notifications`' `next_before` is a sealed cursor,
 and a search filter on a belongs-to takes the target's public id, with its facets counted by it. A client that sent or stored an integer for any of them
 sends the public id instead.
+
+### Public ids unique across the whole table
+
+**Likelihood of impact: high** for an app with [public ids](docs/models.md#public-ids) on a model that belongs to
+an organization; **none** without `organizations`, or without public ids. A public id used to be unique per
+organization on such a model. It is now unique across the whole table, so a client can quote one without saying
+which organization it belongs to. Other unique fields of the model stay unique per organization.
+
+- Run `panther migration:create` and then `panther migration:run`. The migration first checks every affected
+  table, then adds the unique key `uq_<table>_<field>` on the public id and drops
+  `uq_<table>_organization_id_<field>`. On SQL Server, which cannot read unique constraints back, Bast writes
+  the same change itself.
+- **If two rows already share a public id** (in two organizations), `panther migration:run` stops before it
+  changes anything, with one line per table: `orders: 2 public id(s) in column uid are held by more than one
+  row; a public id must be unique across the whole table. See 'Public ids unique across the whole table' in
+  UPGRADE.md.` The message never shows an id. List the repeats, then give one row of each pair a new id (a new
+  `uuid4()`, or a new slug) and run the migration again:
+
+```sql
+SELECT uid, COUNT(*) FROM orders GROUP BY uid HAVING COUNT(*) > 1;
+```
+
+- **A public id must be `read_only`.** An app whose public id is not now stops at start-up and names the field.
+  Add `read_only=True` (`field(unique=True, read_only=True)`). The generated `uid` already is. Clients cannot
+  send the id, which could never be changed without changing the record's `id`.
+
+See [Public ids](docs/models.md#public-ids).
 
 ## 2.0.0a1
 

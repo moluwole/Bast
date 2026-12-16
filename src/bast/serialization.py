@@ -96,8 +96,9 @@ def to_python(value: object) -> Any:
             items = adapter.dump_python(adapter.validate_python(page.items, from_attributes=True), mode="python")
         return {"items": items, "next_cursor": page.next_cursor}
     if isinstance(value, BaseModel):
-        dumped = value.model_dump(mode="python")
-        return _held_records(dumped) if _may_hold_records(type(value)) else _no_live_record(dumped)
+        if _may_hold_records(type(value)):
+            return _held_records(value.model_dump(mode="python"))
+        return value.model_dump(mode="python", fallback=_no_record)
     if isinstance(value, dict):
         out: dict[str, Any] = {}
         for key, item in cast(dict[object, object], value).items():
@@ -108,8 +109,10 @@ def to_python(value: object) -> Any:
     if isinstance(value, list | tuple):
         return [to_python(item) for item in cast(list[object] | tuple[object, ...], value)]
     if _is_dataclass_instance(value):
-        dumped = _dataclass_adapter(type(value)).dump_python(value, mode="python")
-        return _held_records(dumped) if _may_hold_records(type(value)) else _no_live_record(dumped)
+        adapter = _dataclass_adapter(type(value))
+        if _may_hold_records(type(value)):
+            return _held_records(adapter.dump_python(value, mode="python"))
+        return adapter.dump_python(value, mode="python", fallback=_no_record)
     raise TypeError(f"Cannot serialize a value of type {type(value).__name__}")
 
 
@@ -160,32 +163,15 @@ def _held_records(value: Any) -> Any:
     return value
 
 
-_NO_RECORD: Final = frozenset({str, int, float, bool, type(None), Decimal, datetime, date})
-"""Leaf types a dump holds that are never a record (checked by exact type, the common case kept cheap)."""
-
-
-def _no_live_record(dumped: Any) -> Any:
-    """`dumped`, a Python-mode dump the declared type says holds no record (so not walked by `_held_records`), as
-    it is; a `TypeError` if it does hold one after all. The backstop behind `output_types.may_hold_records`: a
-    template never gets a live record, whose hidden fields it could read."""
-    if _live_record(dumped):
+def _no_record(value: Any) -> Any:
+    """The backstop behind `output_types.may_hold_records`, run by Pydantic itself (a dump's `fallback`): called
+    with each value of a type Pydantic does not know, met where a dump the declared type says holds no record
+    infers the type (an `Any` the shortcut missed, an extra field, a serializer's output), it returns the value as
+    it is, except a live record, which is refused (`TypeError`): a template never gets one, whose hidden fields it
+    could read."""
+    if is_model_instance(value):
         raise TypeError("A live record is left in a page template's values: refused (its hidden fields would show)")
-    return dumped
-
-
-def _live_record(value: Any) -> bool:
-    """Whether a Python-mode dump holds a record anywhere (exact-type skip of the leaves a dump is made of)."""
-    kind = value.__class__
-    if kind is dict:
-        items: Any = cast(dict[Any, Any], value).values()
-    elif kind is list or kind is tuple or kind is set or kind is frozenset:
-        items = value
-    else:
-        return is_model_instance(value) or (isinstance(value, dict | list | tuple | set | frozenset) and _holds_a_record(value))
-    for item in items:
-        if item.__class__ not in _NO_RECORD and _live_record(item):
-            return True
-    return False
+    return value
 
 
 def _holds_a_record(value: Any) -> bool:
@@ -730,10 +716,11 @@ class JsonRenderer:
         self.convert = _Converter(verify=False).converter(output_type)
         self.verified = _Converter(verify=True).converter(output_type)
 
-    def dump(self, value: object) -> Any:
-        """`value` dumped in Python mode by the declared type, checked (`ResultMismatch`)."""
+    def dump(self, value: object, fallback: Callable[[Any], Any] | None = None) -> Any:
+        """`value` dumped in Python mode by the declared type, checked (`ResultMismatch`); `fallback` is called with
+        each value Pydantic does not know (see `TemplateRenderer`)."""
         try:
-            dumped = self.adapter.dump_python(value, mode="python", warnings="error")
+            dumped = self.adapter.dump_python(value, mode="python", warnings="error", fallback=fallback)
         except PydanticSerializationError:
             raise result_mismatch(self.output_type, value) from None
         if self.check is not None:
@@ -795,8 +782,9 @@ class TemplateRenderer:
         self.walk = output_types.annotation_may_hold_records(json.output_type)  # else the dump holds no record: not walked
 
     def __call__(self, value: object) -> Any:
-        dumped = self.json.dump(value)
-        return _held_records(dumped) if self.walk else _no_live_record(dumped)
+        if self.walk:
+            return _held_records(self.json.dump(value))
+        return self.json.dump(value, fallback=_no_record)
 
     def __repr__(self) -> str:
         return f"TemplateRenderer({self.json.output_type!r})"

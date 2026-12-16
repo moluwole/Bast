@@ -58,6 +58,7 @@ from bast.doors import (
     retry_after,
     run_served,
     served,
+    switch_hint,
 )
 from bast.errors import (
     AiUnavailable,
@@ -115,7 +116,7 @@ def plan_routes(specs: Iterable[ActionSpec]) -> list[RestRoute]:
             if other.method == route.method and _overlap(other.path, route.path):
                 raise ConfigurationError(
                     f"REST route clash: {route.method} {route.path} ({route.spec.name}) and "
-                    f"{other.method} {other.path} ({other.spec.name})"
+                    f"{other.method} {other.path} ({other.spec.name}){switch_hint(other.spec, route.spec)}"
                 )
         planned.append(route)
     return planned

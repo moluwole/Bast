@@ -31,6 +31,23 @@ for where the notes are.
 
 These changes are on `main` after 2.0.0a1.
 
+### Turning Bast's built-in auth actions off (`auth_actions`)
+
+**Likelihood of impact: none.** Nothing changes for an app that does not use it: every built-in auth action is
+served, as before. Read on only to serve your own `login`, `register` or another action under a built-in's name.
+
+- Before, an action of yours named like a built-in (`class Login(Action)`) stopped the app when it was imported
+  (`Action 'login' is already registered`). Now it is accepted, and the app starts only once Bast's is off.
+- To replace Bast's, turn it off in `config/app.py` (or with `Bast(auth_actions=...)`) and define yours:
+  `auth_actions = {"login": False, "register": False}`. `True` serves them all, `False` none. The names are
+  `register`, `login`, `refresh`, `logout`, `request_password_reset`, `reset_password`, `change_password`,
+  `sign_out_everywhere`, `create_api_key`, `list_api_keys`, `revoke_api_key`, `rotate_api_key`, `assign_role`,
+  `confirm_email`, `request_email_verification` and `change_email`.
+- Users, sessions, API keys and token verification stay. Your action gets the built-in rate limits of the name it
+  took; if they count by an input it does not take, declare `rate_limits` on it.
+
+See [Turning built-in actions off](../features/auth.md#turning-built-in-actions-off).
+
 ### Two default error codes changed, and a setting to rename codes
 
 **Likelihood of impact: medium** for a client that branches on `code`. Two of Bast's default codes changed.

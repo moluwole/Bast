@@ -47,7 +47,7 @@ from starlette.requests import Request
 from starlette.responses import Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from bast import actions, _json
+from bast import _json
 from bast.actions import ActionSpec, runs_with
 from bast.cors import url_origin
 from bast.doors import audit_refused_caller, error_details, resolve_caller, retry_after, run_served
@@ -262,10 +262,11 @@ async def _call(
 
 
 def _tool(name: str) -> ActionSpec | None:
-    """The marked action served as the tool `name`, if there is one (`check_tools` refused at startup
+    """The marked action served as the tool `name` (`Hooks.tools`: only what the app serves), if there is one (`check_tools` refused at startup
     every marked action the app cannot serve; an `internal` one is refused here again, in depth)."""
-    spec = actions.registry.get(name)
-    if spec is None or not spec.tool or spec.internal or not runs_with(spec, get_hooks().features):
+    hooks = get_hooks()
+    spec = hooks.tools.get(name)
+    if spec is None or not spec.tool or spec.internal or not runs_with(spec, hooks.features):
         return None
     return spec
 

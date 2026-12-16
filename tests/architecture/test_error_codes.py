@@ -394,9 +394,14 @@ def test_the_scan_reads_bast() -> None:
 
 
 def test_the_error_classes_read_statically_are_bast_s() -> None:
-    """Every `BastError` subclass Bast declares in the modules loaded here is found by name, unimported."""
-    import bast.auth.tokens  # noqa: F401  # pyright: ignore[reportUnusedImport]
-    import bast.hooks  # noqa: F401  # pyright: ignore[reportUnusedImport]
+    """Every `BastError` subclass Bast declares, in any of its modules, is found by name, unimported."""
+    import importlib
+    import pkgutil
+
+    import bast
+
+    for module in pkgutil.walk_packages(bast.__path__, "bast."):
+        importlib.import_module(module.name)
 
     def below(cls: type[BastError]) -> Iterator[type[BastError]]:
         for sub in cls.__subclasses__():

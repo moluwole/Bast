@@ -104,7 +104,7 @@ door:
   both shown as `UNAUTHENTICATED`, say).
 - **A code of your own is never mapped.** Only Bast's codes are keys: a code you set on an error of your own
   that is not one of Bast's is never renamed. A subclass of Bast's errors that keeps its parent's code is
-  renamed as the parent's is (a `PolicyDenied` of your own without a `code` of its own is shown as
+  renamed as the parent's is (a `PolicyDenied` of your own without a `code` of its own is renamed as
   `forbidden` is).
 - **It is applied once, where each door writes the code:** REST and MCP error bodies, GraphQL
   `extensions.code`, the `data.code` of an MCP JSON-RPC error, the error frames of the realtime door and of

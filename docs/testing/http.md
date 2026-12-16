@@ -57,7 +57,7 @@ What the client does so that holds:
 |---|---|
 | `data` | The answer, on success. |
 | `error`, `message`, `details` | On a failure: the error `code` (`forbidden`, `not_found`, `validation_error`, ...), its message, and its `details`. |
-| `status` | The HTTP status for REST. `200` for GraphQL and the realtime door, which carry an error in the body. For a tool call, the status of the error's code (see below). |
+| `status` | The HTTP status for REST. `200` for GraphQL and the realtime door, which carry an error in the body. For a tool call, the status of the error's code (see below). For `internal`, the error's own status. |
 | `raw` | The `httpx.Response`, for the doors that have one (not `internal`). |
 | `via` | The door that answered. |
 | `ok()` | The `data`, or an `AssertionError` that names the error code and message. |

@@ -169,6 +169,11 @@ async def test_an_expired_token_with_a_forged_signature_is_unauthenticated(clien
     _refused(await _call(client, forged, via), "unauthenticated", via, INVALID_MESSAGE)
 
 
+# Read when the test runs, not when it is collected: a time in the test's id differs between xdist workers that
+# collect either side of a second, and xdist then refuses the whole run.
+IN_AN_HOUR = "in an hour"
+
+
 @pytest.mark.parametrize(
     "changes",
     [
@@ -183,7 +188,7 @@ async def test_an_expired_token_with_a_forged_signature_is_unauthenticated(clien
         {"iat": None},
         {"exp": "yesterday"},
         {"exp": True},
-        {"nbf": int(time.time()) + 3600},
+        {"nbf": IN_AN_HOUR},
     ],
     ids=repr,
 )
@@ -192,6 +197,7 @@ async def test_an_expired_token_otherwise_invalid_is_unauthenticated(
     client: TestClient, via: Via, changes: dict[str, Any]
 ) -> None:
     _, ada = await _ada(client)
+    changes = {key: int(time.time()) + 3600 if value == IN_AN_HOUR else value for key, value in changes.items()}
     _refused(await _call(client, _crafted(ada, **changes), via), "unauthenticated", via, INVALID_MESSAGE)
 
 

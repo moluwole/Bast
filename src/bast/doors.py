@@ -7,7 +7,7 @@ from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from types import MappingProxyType
-from typing import Any, Final, NoReturn
+from typing import Any, Final, NoReturn, cast
 
 from starlette.datastructures import Headers
 
@@ -31,8 +31,42 @@ from bast.pipeline import run_action
 from bast.serialization import to_jsonable
 from bast.settings import Settings
 
+ACTION_DOORS: Final = ("rest", "graphql")
+"""The doors that serve the app's actions over HTTP, which an app may turn off (`Bast(doors=...)`, `checked_doors`).
+The other doors follow their features (`mcp`, `storage`, `realtime`) or are always served (`health`)."""
+
 API_KEY_HEADER: Final = "x-api-key"
 """The header an API key arrives in (lower case; header names are case-insensitive)."""
+
+
+_FEATURE_DOORS: Final = ("mcp", "storage", "realtime")
+
+
+def checked_doors(value: object, where: str) -> frozenset[str]:
+    """The action doors (`ACTION_DOORS`) `value` turns on, as `Bast(doors=...)` or `doors` in `config/app.py` gives
+    them; `where` names which, for the message. A `ConfigurationError` for anything but a list, tuple or set of
+    door names (a bare string too), for `health` (always served) or a door a feature serves (each says what
+    controls it), for an unknown name, and for a name listed twice."""
+    shown = ", ".join(ACTION_DOORS)
+    if not isinstance(value, list | tuple | set | frozenset):
+        raise ConfigurationError(f"{where}: doors must be a list of door names ({shown}), got {value!r}")
+    entries: tuple[object, ...] = tuple(cast("Iterable[object]", value))
+    doors: set[str] = set()
+    for door in entries:
+        if not isinstance(door, str):
+            raise ConfigurationError(f"{where}: each door must be a door name, got {door!r}")
+        if door == "health":
+            raise ConfigurationError(f"{where}: door 'health' cannot be turned off: /health is always served")
+        if door in _FEATURE_DOORS:
+            raise ConfigurationError(
+                f"{where}: door {door!r} is served by the {door!r} feature: turn it on or off in features"
+            )
+        if door not in ACTION_DOORS:
+            raise ConfigurationError(f"{where}: unknown door {door!r} (the doors are {shown})")
+        if door in doors:
+            raise ConfigurationError(f"{where}: door {door!r} is listed twice")
+        doors.add(door)
+    return frozenset(doors)
 
 
 def served(specs: Iterable[ActionSpec], features: frozenset[str] | None = None) -> tuple[ActionSpec, ...]:

@@ -44,7 +44,9 @@ class RealtimeModule(Module):
         runtime = Realtime(app.settings, app.specs, cors_config(app.settings), schema)
         hooks.realtime = runtime
         hooks.routes = (*hooks.routes, WebSocketRoute(PATH, runtime.endpoint))
-        if schema is not None:  # subscriptions over graphql-transport-ws; HTTP POST /graphql is a Route of its own
+        # Subscriptions over graphql-transport-ws are part of the GraphQL door: none with it turned off (`Bast.doors`).
+        # HTTP POST /graphql is a Route of its own.
+        if schema is not None and "graphql" in app.doors:
             hooks.routes = (*hooks.routes, WebSocketRoute(GRAPHQL_PATH, runtime.graphql_endpoint))
         hooks.lifespans = (*hooks.lifespans, runtime.lifespan)
 

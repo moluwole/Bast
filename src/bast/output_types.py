@@ -789,7 +789,9 @@ def may_hold_records(cls: type) -> bool:
     """Whether a Python-mode dump of an instance of the object class `cls` can hold a Bast record (a Pydantic
     dump keeps a record itself): a field typed with a `Model`, `Any`, `object`, an unparameterized container,
     a type variable, or an annotation that cannot be resolved, at any depth through unions, containers and
-    other object classes. Decided once per class and kept in the class's own `__dict__` (the class and the
+    other object classes; and anything whose dump the declared fields do not foretell: a class with
+    `extra="allow"` (its extra fields are dumped as they are), a custom serializer (`field_serializer`,
+    `model_serializer`, `PlainSerializer`, `WrapSerializer`) or `SerializeAsAny` (a subclass's own fields). Decided once per class and kept in the class's own `__dict__` (the class and the
     answer go away together); a class that refuses the attribute is decided on each call."""
     known = cls.__dict__.get(_MAY_HOLD_RECORDS)
     if isinstance(known, bool):
@@ -810,8 +812,29 @@ def annotation_may_hold_records(tp: Any) -> bool:
 _CONTAINERS: Final = (list, tuple, set, frozenset, dict)
 
 
+def _reshapes(metadata: Any) -> bool:
+    """Whether an `Annotated` item makes a dump differ from what its type foretells: a serializer of its own,
+    `SerializeAsAny`."""
+    from pydantic import PlainSerializer, SerializeAsAny, WrapSerializer
+
+    reshaping = cast(tuple[type, ...], (PlainSerializer, WrapSerializer, SerializeAsAny))
+    return isinstance(metadata, reshaping)
+
+
+def _dump_unforeseen(cls: type) -> bool:
+    """Whether the dump of the object class `cls` can hold what its fields' types do not say: extra fields
+    (`extra="allow"`) or a custom serializer's output."""
+    decorators = getattr(cls, "__pydantic_decorators__", None)
+    if decorators is not None and (decorators.model_serializers or decorators.field_serializers):
+        return True
+    config = cast(dict[str, Any], getattr(cls, "model_config", None) or getattr(cls, "__pydantic_config__", None) or {})
+    return config.get("extra") == "allow"
+
+
 def _holds(tp: Any, seen: set[int]) -> bool:  # noqa: C901  (one branch per kind of annotation)
     while typing.get_origin(tp) is Annotated:
+        if any(_reshapes(item) for item in tp.__metadata__):
+            return True
         tp = typing.get_args(tp)[0]
     if tp is Any or tp is object or isinstance(tp, str | typing.ForwardRef | typing.TypeVar | typing.TypeAliasType):
         return True
@@ -826,8 +849,16 @@ def _holds(tp: Any, seen: set[int]) -> bool:  # noqa: C901  (one branch per kind
         if id(tp) in seen:
             return False
         seen.add(id(tp))
-        found = object_field_types(tp)
-        return found is None or any(_holds(arg, seen) for arg in found)
+        if _dump_unforeseen(tp):
+            return True
+        found = object_fields(tp)
+        if found is None:
+            return True
+        for field in found:
+            metadata = cast(list[Any], getattr(field.info, "metadata", None) or [])
+            if any(_reshapes(item) for item in metadata) or _holds(field.annotation, seen):
+                return True
+        return False
     if _is_page(tp):
         return True
     if origin is not None:

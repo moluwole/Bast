@@ -97,7 +97,7 @@ def to_python(value: object) -> Any:
         return {"items": items, "next_cursor": page.next_cursor}
     if isinstance(value, BaseModel):
         dumped = value.model_dump(mode="python")
-        return _held_records(dumped) if _may_hold_records(type(value)) else dumped
+        return _held_records(dumped) if _may_hold_records(type(value)) else _no_live_record(dumped)
     if isinstance(value, dict):
         out: dict[str, Any] = {}
         for key, item in cast(dict[object, object], value).items():
@@ -109,15 +109,15 @@ def to_python(value: object) -> Any:
         return [to_python(item) for item in cast(list[object] | tuple[object, ...], value)]
     if _is_dataclass_instance(value):
         dumped = _dataclass_adapter(type(value)).dump_python(value, mode="python")
-        return _held_records(dumped) if _may_hold_records(type(value)) else dumped
+        return _held_records(dumped) if _may_hold_records(type(value)) else _no_live_record(dumped)
     raise TypeError(f"Cannot serialize a value of type {type(value).__name__}")
 
 
 def _may_hold_records(cls: type) -> bool:
     """`output_types.may_hold_records`: whether the dump of a `cls` instance must be walked for records."""
-    from bast.output_types import may_hold_records  # on use: the kernel takes no feature module at import
+    from bast import output_types  # on use: the kernel takes no feature module at import
 
-    return may_hold_records(cls)
+    return output_types.may_hold_records(cls)
 
 
 # Each dataclass keeps its adapter in its own `__dict__`, built on first use: the class and its adapter
@@ -158,6 +158,32 @@ def _held_records(value: Any) -> Any:
             return items
         return [_held_records(item) for item in items]  # a record's fields are a dict, which no set can hold
     return value
+
+
+_NO_RECORD: Final = frozenset({str, int, float, bool, type(None), Decimal, datetime, date})
+"""Leaf types a dump holds that are never a record (checked by exact type, the common case kept cheap)."""
+
+
+def _no_live_record(dumped: Any) -> Any:
+    """`dumped`, a Python-mode dump the declared type says holds no record (so not walked by `_held_records`), as
+    it is; a `TypeError` if it does hold one after all. The backstop behind `output_types.may_hold_records`: a
+    template never gets a live record, whose hidden fields it could read."""
+    if _live_record(dumped):
+        raise TypeError("A live record is left in a page template's values: refused (its hidden fields would show)")
+    return dumped
+
+
+def _live_record(value: Any) -> bool:
+    kind = type(value)  # pyright: ignore[reportUnknownVariableType]
+    if kind is dict:
+        items: Any = cast(dict[Any, Any], value).values()
+    elif kind is list or kind is tuple or kind is set or kind is frozenset:
+        items = value
+    else:
+        return is_model_instance(value) or (isinstance(value, dict | list | tuple | set | frozenset) and _holds_a_record(value))
+    if _NO_RECORD.issuperset(map(type, items)):
+        return False
+    return any(_live_record(item) for item in items if type(item) not in _NO_RECORD)  # pyright: ignore[reportUnknownVariableType, reportUnknownArgumentType]
 
 
 def _holds_a_record(value: Any) -> bool:
@@ -740,14 +766,14 @@ class TemplateRenderer:
     __slots__ = ("json", "walk")
 
     def __init__(self, json: JsonRenderer) -> None:
-        from bast.output_types import annotation_may_hold_records
+        from bast import output_types
 
         self.json = json
-        self.walk = annotation_may_hold_records(json.output_type)  # else the dump holds no record: not walked
+        self.walk = output_types.annotation_may_hold_records(json.output_type)  # else the dump holds no record: not walked
 
     def __call__(self, value: object) -> Any:
         dumped = self.json.dump(value)
-        return _held_records(dumped) if self.walk else dumped
+        return _held_records(dumped) if self.walk else _no_live_record(dumped)
 
     def __repr__(self) -> str:
         return f"TemplateRenderer({self.json.output_type!r})"

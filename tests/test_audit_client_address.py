@@ -9,8 +9,9 @@ from typing import Any
 import httpx
 import pytest
 
-from bast import Action, Bast, Context, Job, Settings
+from bast import Action, Bast, Context, Job, RateLimit, Settings
 from bast._context import context, system
+from bast.auth import User, issue_access_token
 from bast.audit import CLIENT_ADDRESS_LENGTH, AuditEntry, DatabaseAuditSink, record
 from bast.database import engine as bast_db
 from bast.errors import PolicyDenied, Unauthenticated
@@ -18,10 +19,13 @@ from bast.hooks import AuditRecord
 from bast.jobs import run_pending
 from bast.models import registry
 from bast.testing.lifespan import running
+from bast.testing.websocket import connect_realtime
+from tests.support.mcp import body, mcp_client
 from tests.support.rate_limits import PROXY, SECRET
 
 ADDRESS = "198.51.100.7"
-FEATURES = ("database", "auth", "audit", "jobs")
+FEATURES = ("database", "auth", "audit", "jobs", "rate_limits", "mcp", "realtime")
+PEER = (PROXY, 50000)
 SYSTEM = system("test")
 HEADERS = {"X-Forwarded-For": ADDRESS}
 
@@ -34,6 +38,7 @@ def define() -> None:
 
         policy = "public"
         path = "/au/ok"
+        tool = True
 
         async def handle(self, ctx: Context) -> dict[str, Any]:
             return {}
@@ -61,6 +66,7 @@ def define() -> None:
 
         policy = "authenticated"
         path = "/au/authed"
+        tool = True
 
         async def handle(self, ctx: Context) -> dict[str, Any]:
             return {}
@@ -97,7 +103,17 @@ def define() -> None:
 
             raise Unauthenticated("refused").after_rollback(follow_up, actor=system("t"), label="au.follow_up")
 
-    del AuOk, AuDenied, AuFails, AuAuthed, AuQueue, AuRefuse
+    class AuLimited(Action):
+        """Once a minute per address."""
+
+        policy = "public"
+        path = "/au/limited"
+        rate_limits = (RateLimit("1/minute", by="ip"),)
+
+        async def handle(self, ctx: Context) -> dict[str, Any]:
+            return {}
+
+    del AuOk, AuDenied, AuFails, AuAuthed, AuQueue, AuRefuse, AuLimited
 
 
 @pytest.fixture
@@ -107,11 +123,14 @@ async def build(tmp_path: Path, fresh_process: None) -> AsyncIterator[Build]:
     @asynccontextmanager
     async def make(**settings: Any) -> AsyncIterator[tuple[Bast, httpx.AsyncClient]]:
         url = os.environ.get("TEST_DATABASE_URL") or f"sqlite+aiosqlite:///{tmp_path}/audit_client.db"
-        options: dict[str, Any] = {"database_url": url, "app_key": SECRET, "queue_driver": "memory", **settings}
+        options: dict[str, Any] = {
+            "database_url": url, "app_key": SECRET, "queue_driver": "memory", "rate_limit_store": "memory",
+            "realtime_broker": "memory", **settings,
+        }
         app = Bast(features=FEATURES, settings=Settings(**options))
         async with app.database.engine.begin() as conn:
             await conn.run_sync(registry.metadata.create_all)
-        transport = httpx.ASGITransport(app=app, client=(PROXY, 50000))
+        transport = httpx.ASGITransport(app=app, client=PEER)
         try:
             async with running(app), httpx.AsyncClient(transport=transport, base_url="http://test") as client:
                 yield app, client
@@ -163,6 +182,90 @@ async def test_a_refused_caller_entry_has_the_address(build: Build) -> None:
         assert response.status_code == 401
         [entry] = await entries("au_authed")
     assert (entry.outcome, entry.client_address) == ("denied", ADDRESS)
+
+
+async def test_a_rate_limited_entry_has_the_address(build: Build) -> None:
+    async with build(trusted_proxies=PROXY) as (_, client):
+        assert (await client.post("/api/au/limited", headers=HEADERS)).status_code == 200
+        assert (await client.post("/api/au/limited", headers=HEADERS)).status_code == 429
+        [entry] = [e for e in await entries("au_limited") if e.error == "RateLimited"]
+    assert (entry.outcome, entry.client_address) == ("denied", ADDRESS)
+
+
+async def test_a_refused_caller_entry_has_the_address_in_forwarded_mode(build: Build) -> None:
+    headers = {"Forwarded": f"for={ADDRESS}", "Authorization": "Bearer nonsense"}
+    async with build(trusted_proxies=PROXY, trusted_proxy_header="forwarded") as (_, client):
+        assert (await client.post("/api/au/authed", headers=headers)).status_code == 401
+        [entry] = await entries("au_authed")
+    assert (entry.outcome, entry.client_address) == ("denied", ADDRESS)
+
+
+async def test_a_refused_graphql_caller_entry_has_the_address(build: Build) -> None:
+    async with build(trusted_proxies=PROXY) as (_, client):
+        response = await client.post(
+            "/graphql", json={"query": "mutation { auAuthed }"}, headers={**HEADERS, "Authorization": "Bearer nonsense"}
+        )
+        assert response.status_code in (200, 401), response.text
+        [entry] = await entries("au_authed")
+    assert (entry.outcome, entry.via, entry.client_address) == ("denied", "graphql", ADDRESS)
+
+
+async def test_a_refused_mcp_caller_entry_has_the_address(build: Build) -> None:
+    async with build(trusted_proxies=PROXY) as (app, _):
+        async with mcp_client(app, {**HEADERS, "Authorization": "Bearer nonsense"}) as tools:
+            result = await tools.call_tool("au_authed", {})
+        assert result.is_error is True
+        [entry] = await entries("au_authed")
+    assert (entry.outcome, entry.via, entry.client_address) == ("denied", "tool", ADDRESS)
+
+
+async def test_a_refused_realtime_connect_entry_has_the_address(build: Build) -> None:
+    async with build(trusted_proxies=PROXY) as (app, _):
+        async with connect_realtime(app, "/realtime", headers=HEADERS, client=PEER) as socket:
+            assert (await socket.auth(token="nonsense"))["type"] == "error"
+        [entry] = await entries("realtime.connect")
+    assert (entry.outcome, entry.via, entry.client_address) == ("denied", "websocket", ADDRESS)
+
+
+async def test_a_refused_realtime_call_entry_has_the_address(build: Build) -> None:
+    async with build(trusted_proxies=PROXY, realtime_recheck_interval=3600) as (app, _):
+        async with context(actor=SYSTEM, org=None):
+            user = User(email="rt@example.com", password_hash="x", name="rt")
+            await user.save()
+        async with connect_realtime(app, "/realtime", headers=HEADERS, client=PEER) as socket:
+            assert (await socket.auth(token=issue_access_token(user.id)))["type"] == "ready"
+            async with context(actor=SYSTEM, org=None):
+                user.is_active = False  # by hand: no event, the connection stays open
+                await user.save()
+            answer = await socket.call("au_authed")
+        assert answer["type"] == "error", answer
+        [entry] = await entries("au_authed")
+    assert (entry.outcome, entry.via, entry.client_address) == ("denied", "websocket", ADDRESS)
+
+
+async def test_a_succeeded_graphql_entry_has_the_address(build: Build) -> None:
+    async with build(trusted_proxies=PROXY) as (_, client):
+        response = await client.post("/graphql", json={"query": "mutation { auOk }"}, headers=HEADERS)
+        assert "errors" not in response.json(), response.text
+        [entry] = await entries("au_ok")
+    assert (entry.outcome, entry.via, entry.client_address) == ("succeeded", "graphql", ADDRESS)
+
+
+async def test_a_succeeded_mcp_entry_has_the_address(build: Build) -> None:
+    async with build(trusted_proxies=PROXY) as (app, _):
+        async with mcp_client(app, HEADERS) as tools:
+            assert body(await tools.call_tool("au_ok", {})) == {}
+        [entry] = await entries("au_ok")
+    assert (entry.outcome, entry.via, entry.client_address) == ("succeeded", "tool", ADDRESS)
+
+
+async def test_a_succeeded_realtime_entry_has_the_address(build: Build) -> None:
+    async with build(trusted_proxies=PROXY) as (app, _):
+        async with connect_realtime(app, "/realtime", headers=HEADERS, client=PEER) as socket:
+            assert (await socket.auth())["type"] == "ready"
+            assert (await socket.call("au_ok"))["type"] == "result"
+        [entry] = await entries("au_ok")
+    assert (entry.outcome, entry.via, entry.client_address) == ("succeeded", "websocket", ADDRESS)
 
 
 async def test_a_follow_up_entry_has_the_address(build: Build) -> None:

@@ -99,6 +99,11 @@ def _error_codes(value: dict[str, str]) -> dict[str, str]:
     return value
 
 
+def _lower_case(value: object) -> object:
+    """A header name in any case (`TRUSTED_PROXY_HEADER=Forwarded`), checked against its choices in lower case."""
+    return value.lower() if isinstance(value, str) else value
+
+
 CommaList = Annotated[list[str], NoDecode, BeforeValidator(_comma_list)]
 """A list setting that takes a comma-separated string or a JSON list from the environment, or a list."""
 
@@ -306,9 +311,9 @@ class Settings(BaseSettings):
     """Reverse proxies whose `X-Forwarded-For` or `Forwarded` (per `TRUSTED_PROXY_HEADER`) is believed
     (`TRUSTED_PROXIES`): comma-separated addresses or CIDR ranges. Empty: the socket peer is the client. Read
     through `bast._client.ClientAddresses`."""
-    trusted_proxy_header: ProxyHeader = "x-forwarded-for"
+    trusted_proxy_header: Annotated[ProxyHeader, BeforeValidator(_lower_case)] = "x-forwarded-for"
     """The one header the trusted proxies write the client's address in (`TRUSTED_PROXY_HEADER`):
-    `x-forwarded-for` or `forwarded` (RFC 7239). Only that header is read, the other is ignored: a proxy that
+    `x-forwarded-for` or `forwarded` (RFC 7239), in any case. Only that header is read, the other is ignored: a proxy that
     writes one passes a client's own copy of the other through untouched, so reading both would believe it."""
 
     views_templates_dir: str = "templates"

@@ -127,7 +127,7 @@ async def run_action(
     if validated is None:  # raised outside the `except`, so the exception has no __context__ (the input values)
         raise InvalidInput(details=details)
     if spec.organization_argument is not None:
-        await _check_organization_argument(spec, validated, actor, organization_id, via, credential)
+        await _check_organization_argument(spec, validated, actor, organization_id, via, credential, client_address)
     # The audited inputs, as received (dumped before `handle` can touch them); with no audit
     # sink nothing is ever recorded, so nothing is dumped. An upload field dumps as "[upload]"
     # until it is resolved, then as its metadata (`Upload.audit_form`): never a token or bytes.
@@ -290,7 +290,13 @@ async def run_action(
 
 
 async def _check_organization_argument(
-    spec: ActionSpec, validated: BaseModel, actor: Actor, organization_id: int | None, via: Via, credential: str | None
+    spec: ActionSpec,
+    validated: BaseModel,
+    actor: Actor,
+    organization_id: int | None,
+    via: Via,
+    credential: str | None,
+    client_address: str | None,
 ) -> None:
     """An action's organization argument must name the organization it runs in: the doors resolve the caller
     from it, so this only refuses a call that did not (a page, a job or code passing another one), with the
@@ -307,7 +313,9 @@ async def _check_organization_argument(
             return
     # As the doors record a refused caller: no organization was entered, and only the claimed one is recorded.
     inputs = {"claimed_organization": str(claimed)}
-    await record_audit(spec, actor, None, via, None, inputs, "denied", "PolicyDenied", credential=credential)
+    await record_audit(
+        spec, actor, None, via, None, inputs, "denied", "PolicyDenied", credential=credential, client_address=client_address
+    )
     raise OrganizationNotFound(actor, credential=credential)
 
 

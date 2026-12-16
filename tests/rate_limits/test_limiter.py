@@ -320,7 +320,9 @@ async def test_audit_first_refusal_only(store: RecordingStore, sink: Sink, caplo
     with caplog.at_level(logging.WARNING, logger="bast.rate_limits"):
         for _ in range(3):
             await refused(lim, call(actor=USER, via="graphql"))
-    assert sink.entries == [AuditRecord(USER, None, "login", "graphql", None, {}, "denied", "RateLimited")]
+    assert sink.entries == [
+        AuditRecord(USER, None, "login", "graphql", None, {}, "denied", "RateLimited", client_address=PEER)
+    ]
     assert len([r for r in caplog.records if r.name == "bast.rate_limits"]) == 3
 
 

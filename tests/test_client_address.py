@@ -3,7 +3,8 @@ import re
 import pytest
 from starlette.datastructures import Headers
 
-from bast._client import MAX_ELEMENT_LENGTH, MAX_HOPS, ClientAddresses, address_bucket, client_address, parse_trusted
+from bast._client import MAX_HOPS, MAX_PEER_LENGTH, ClientAddresses, address_bucket, client_address, parse_trusted
+from bast.audit import CLIENT_ADDRESS_LENGTH
 from bast.settings import Settings
 
 TEN = parse_trusted("10.0.0.0/8")
@@ -209,16 +210,102 @@ def test_realistic_forwarded_element_over_64_chars_resolves() -> None:
     assert _fwd({"forwarded": element}) == "2001:db8:cafe::17"
 
 
-def test_forwarded_element_and_value_length_limits() -> None:
-    assert MAX_ELEMENT_LENGTH == 256
-    long_element = "for=1.2.3.4;host=" + "h" * (MAX_ELEMENT_LENGTH - len("for=1.2.3.4;host=") + 1)
-    assert len(long_element) == MAX_ELEMENT_LENGTH + 1
-    assert _fwd({"forwarded": f"for=1.1.1.1, {long_element}"}) == "10.0.0.5"
+def test_forwarded_value_length_limit() -> None:
     assert _fwd({"forwarded": "for=1.1.1.1, for=" + "1" * 65}) == "10.0.0.5"
     assert _fwd({"forwarded": 'for=1.1.1.1, for="' + "1" * 65 + '"'}) == "10.0.0.5"
+
+
+def test_a_long_host_in_the_proxy_s_element_does_not_hide_the_client() -> None:
+    """Only the `for` value is capped: the rest of the element (a client-influenced `host`) may be any length."""
+    assert _fwd({"forwarded": "for=203.0.113.9;host=" + "a" * 300}) == "203.0.113.9"
+    assert _fwd({"forwarded": "for=203.0.113.9;host=" + "a" * 20_000 + ";proto=https"}) == "203.0.113.9"
+
+
+def test_a_quoted_comma_in_the_proxy_s_host_does_not_split_its_element() -> None:
+    """RFC 7239 quoting: a `host` holding a comma (and a `for=` inside it) is one value of the proxy's element."""
+    haproxy = 'proto=https;host="x,for=6.6.6.6";by=10.0.0.1;for=203.0.113.9'
+    assert _fwd({"forwarded": haproxy}) == "203.0.113.9"
+    assert _fwd({"forwarded": 'for=203.0.113.9;host="x,for=6.6.6.6";proto=https'}) == "203.0.113.9"
+    assert _fwd({"forwarded": f"for=6.6.6.6, {haproxy}"}) == "203.0.113.9"
+
+
+def test_an_escaped_quote_in_the_proxy_s_host_stays_inside_it() -> None:
+    assert _fwd({"forwarded": r'for=203.0.113.9;host="a\",for=6.6.6.6"'}) == "203.0.113.9"
+    assert _fwd({"forwarded": r'for=203.0.113.9;host="a\\\",for=6.6.6.6"'}) == "203.0.113.9"
+    assert _fwd({"forwarded": r'for=6.6.6.6, for=203.0.113.9;host="a\\"'}) == "203.0.113.9"
+
+
+def test_a_quoted_for_value_is_unescaped() -> None:
+    assert _fwd({"forwarded": r'for="1.2.3.\4"'}) == "1.2.3.4"
+    assert _fwd({"forwarded": 'for=1.2.3.4"'}) == "10.0.0.5"
+
+
+def test_unquoted_comma_in_the_proxy_s_host_is_an_unsupported_proxy_config() -> None:
+    """UNSUPPORTED PROXY CONFIGURATION, pinned as it behaves: a proxy that writes `host` unquoted (against
+    RFC 7239) lets a client's `Host: x,for=6.6.6.6` read as an element of its own, which nothing can tell apart
+    from one a proxy wrote. docs/deployment/reverse-proxy.md says to quote every value or write `for` only."""
+    assert _fwd({"forwarded": "for=203.0.113.9;host=x,for=6.6.6.6;proto=https"}) == "6.6.6.6"
+
+
+def test_forwarded_trailing_comma_and_empty_last_element_end_the_walk() -> None:
+    assert _fwd({"forwarded": "for=1.2.3.4,"}) == "10.0.0.5"
+    assert _fwd({"forwarded": "for=1.2.3.4, "}) == "10.0.0.5"
+    assert _fwd({"forwarded": "for=1.2.3.4, ,for=10.0.0.9"}) == "10.0.0.9"
+    assert client_address("10.0.0.5", {"x-forwarded-for": "1.2.3.4, "}, TEN) == "10.0.0.5"
+    assert client_address("10.0.0.5", {"x-forwarded-for": "1.2.3.4,,10.0.0.9"}, TEN) == "10.0.0.9"
+
+
+def test_forwarded_parse_is_linear() -> None:
+    import time
+
+    started = time.perf_counter()
+    for value in ('"' * 100_000, "\\" * 50_000 + '"', ", " * 100_000, '", ' * 50_000, ";" * 100_000):
+        assert _fwd({"forwarded": value}) == "10.0.0.5"
+    assert time.perf_counter() - started < 2
 
 
 def test_forwarded_walk_is_bounded_by_max_hops() -> None:
     assert _fwd({"forwarded": ", ".join(["for=10.0.0.1"] * 10_000)}) == "10.0.0.1"
     entries = ["for=1.2.3.4"] + [f"for=10.0.0.{i}" for i in range(1, 41)]
     assert _fwd({"forwarded": ", ".join(entries)}) == "10.0.0.9"
+
+
+@pytest.mark.parametrize("peer", ["", "a\x00b", "x" * (MAX_PEER_LENGTH + 1), "tab\there", "line\nbreak"])
+def test_a_peer_with_no_usable_label_is_none(peer: str) -> None:
+    assert client_address(peer, {"x-forwarded-for": "1.2.3.4"}, TEN) is None
+    assert client_address(peer, {}, ()) is None
+    assert ClientAddresses().resolve(peer, {}) is None
+    assert ClientAddresses().resolve(peer, {}) is None  # the remembered answer too
+    assert ClientAddresses(TEN).resolve(peer, {}) is None
+
+
+def test_a_non_ip_peer_up_to_the_audit_column_is_kept() -> None:
+    assert MAX_PEER_LENGTH == CLIENT_ADDRESS_LENGTH == 45
+    peer = "p" * MAX_PEER_LENGTH
+    assert client_address(peer, {}, TEN) == peer
+    assert ClientAddresses().resolve(peer, {}) == peer
+    assert ClientAddresses().resolve("testclient", {}) == "testclient"
+
+
+@pytest.mark.parametrize("value", ["Forwarded", "FORWARDED", "X-Forwarded-For"])
+def test_trusted_proxy_header_is_case_insensitive(value: str) -> None:
+    assert Settings(trusted_proxy_header=value).trusted_proxy_header == value.lower()  # pyright: ignore[reportArgumentType]
+
+
+def test_repr_hides_the_peer_and_the_address() -> None:
+    from bast import ActionCall
+    from bast._context import system
+    from bast.hooks import AuditRecord
+    from bast.rate_limits.limiter import CallInfo
+
+    actor, peer, address = system("t"), "10.0.0.5", "198.51.100.7"
+    shown = [
+        ActionCall(action="a", via="rest", actor=actor, organization_id=None, headers={}, client=peer,
+                   client_address=address, input={}),
+        CallInfo(action="a", via="rest", actor=actor, organization_id=None, headers={}, client=peer,
+                 client_address=address, input={}, audited=True),
+        AuditRecord(actor=actor, organization_id=None, action="a", via="rest", record_id=None, inputs={},
+                    outcome="succeeded", client_address=address),
+    ]
+    for value in shown:
+        assert peer not in repr(value) and address not in repr(value), repr(value)

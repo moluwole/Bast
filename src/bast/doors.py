@@ -282,7 +282,7 @@ async def audit_refused_caller(
     via: Via,
     *,
     raw_input: Mapping[str, Any] | None = None,
-    client: str | None = None,
+    client: str | None,
 ) -> None:
     """Audit a request to a mutating (or `audit_reads`) action refused while resolving the caller.
 
@@ -294,8 +294,8 @@ async def audit_refused_caller(
     inputs hold only the organization claimed: by the header, or for an action with an organization argument
     by that argument in `raw_input` (an `OrganizationNotFound` is recorded as a PolicyDenied is).
     The request's other inputs are never recorded. Written through the audit hook; nothing without one.
-    `client` is the peer as the server saw it; the entry records the address resolved from it and `headers`
-    through the trusted proxies.
+    `client` (required, so a door cannot drop it unnoticed) is the peer as the server saw it, None when there is
+    none; the entry records the address resolved from it and `headers` through the trusted proxies.
     """
     sink = get_hooks().audit
     if sink is None or not (spec.mutates or spec.audit_reads):

@@ -11,6 +11,7 @@ from typing import Any
 import httpx
 import pytest
 from starlette.requests import Request
+from starlette.websockets import WebSocket
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 import bast
@@ -21,6 +22,8 @@ from bast.jobs import run_pending
 from bast import middleware as bast_middleware
 from bast.middleware import CallNext
 from bast.models import registry
+from bast.reports import Column, Report
+from bast.testing import TestClient
 from bast.testing.lifespan import running
 from bast.testing.websocket import connect_realtime
 from bast.views import Page, page
@@ -28,7 +31,7 @@ from tests.support.mcp import body, mcp_client
 from tests.support.rate_limits import PROXY, SECRET
 
 ADDRESS = "198.51.100.7"
-FEATURES = ("database", "auth", "audit", "rate_limits", "jobs", "mcp", "realtime", "views")
+FEATURES = ("database", "auth", "audit", "rate_limits", "jobs", "mcp", "realtime", "views", "reports")
 PEER = (PROXY, 50000)
 
 type Build = Callable[..., Any]
@@ -41,6 +44,7 @@ class Seen:
     requests: list[str | None] = []  # noqa: RUF012
     jobs: list[str | None] = []  # noqa: RUF012
     follow_ups: list[str | None] = []  # noqa: RUF012
+    reports: list[str | None] = []  # noqa: RUF012
 
 
 async def record_call(call: ActionCall, call_next: CallNext) -> Any:
@@ -115,25 +119,47 @@ def define() -> None:
 
             raise Unauthenticated("refused").after_rollback(follow_up, actor=bast.system("t"), label="ca.follow_up")
 
+    class CaReport(Report):
+        """Record the report's address."""
+
+        policy = "public"
+        columns = (Column("n", type="integer"),)
+
+        async def query(self, ctx: Context) -> list[dict[str, Any]]:
+            Seen.reports.append(ctx.client_address)
+            return []
+
+    class CaRunsReport(Action):
+        """Run `CaReport` from a served action."""
+
+        policy = "public"
+        mutates = False
+        path = "/ca/runs-report"
+
+        async def handle(self, ctx: Context) -> dict[str, Any]:
+            await CaReport.run()
+            return {"address": ctx.client_address}
+
     @page("/ca/page")
     async def ca_page(page: Page) -> Any:  # pyright: ignore[reportUnusedFunction]
         return await page.render("ca.txt", result=await page.run("ca_whoami"))
 
-    del CaWhoami, CaLimited, CaQueue, CaRefuse
+    del CaWhoami, CaLimited, CaQueue, CaRefuse, CaRunsReport
 
 
 @pytest.fixture
 async def build(tmp_path: Path, fresh_process: None) -> AsyncIterator[Build]:
     """`async with build(**settings) as (app, client)`: an app with every door, the test's actions, the recording
     middlewares, its tables made; the client's transport reports the trusted-proxy address `PROXY`."""
-    Seen.calls, Seen.requests, Seen.jobs, Seen.follow_ups = [], [], [], []
+    Seen.calls, Seen.requests, Seen.jobs, Seen.follow_ups, Seen.reports = [], [], [], [], []
     define()
     templates = Path.cwd() / "templates"
     templates.mkdir(exist_ok=True)
     (templates / "ca.txt").write_text("{{ result.address }}")
 
     @asynccontextmanager
-    async def make(**settings: Any) -> AsyncIterator[tuple[Bast, httpx.AsyncClient]]:
+    async def make(*, serve: bool = True, **settings: Any) -> AsyncIterator[tuple[Bast, httpx.AsyncClient | None]]:
+        """`serve=False`: the app is built and its tables made, but not run (a `TestClient` runs it)."""
         url = os.environ.get("TEST_DATABASE_URL") or f"sqlite+aiosqlite:///{tmp_path}/client_address.db"
         options: dict[str, Any] = {
             "database_url": url,
@@ -150,8 +176,11 @@ async def build(tmp_path: Path, fresh_process: None) -> AsyncIterator[Build]:
             await conn.run_sync(registry.metadata.create_all)
         transport = httpx.ASGITransport(app=app, client=PEER)
         try:
-            async with running(app), httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-                yield app, client
+            if not serve:
+                yield app, None
+            else:
+                async with running(app), httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                    yield app, client
         finally:
             async with app.database.engine.begin() as conn:
                 await conn.run_sync(registry.metadata.drop_all)
@@ -276,3 +305,97 @@ async def test_a_job_queued_by_a_request_has_no_address(build: Build) -> None:
 async def test_a_context_block_has_no_address() -> None:
     async with bast.context(actor=bast.system("t"), org=None) as ctx:
         assert ctx.client_address is None
+
+
+async def test_a_report_run_by_a_served_action_has_no_address(build: Build) -> None:
+    async with build(trusted_proxies=PROXY) as (_, client):
+        assert await rest(client, forwarded(ADDRESS), "/api/ca/runs-report") == ADDRESS
+    assert Seen.reports == [None]
+
+
+@pytest.mark.parametrize("acting", ["client", "system"])
+async def test_a_test_client_internal_call_has_no_address(build: Build, acting: str) -> None:
+    """`TestClient.call(via="internal")`, as the client itself or a `bast.system` actor: no network caller."""
+    async with build(trusted_proxies=PROXY, serve=False) as (app, _), TestClient(app) as test_client:
+        caller = test_client if acting == "client" else test_client.as_system()
+        result = await caller.call("ca_whoami", via="internal")
+    assert result.ok() == {"address": None}
+
+
+# --- the limiter cannot be dodged with a forged header ------------------------------------------------------
+
+
+async def test_with_no_trusted_proxy_a_forged_header_does_not_open_a_new_counter(build: Build) -> None:
+    async with build() as (_, client):
+        assert await rest(client, forwarded("198.51.100.1"), "/api/ca/limited") == PROXY
+        again = await client.post("/api/ca/limited", headers=forwarded("198.51.100.2"))
+    assert again.status_code == 429, again.text
+
+
+async def test_a_changed_spoofed_entry_left_of_the_real_address_does_not_open_a_new_counter(build: Build) -> None:
+    async with build(trusted_proxies=PROXY) as (_, client):
+        assert await rest(client, forwarded(f"6.6.6.6, {ADDRESS}"), "/api/ca/limited") == ADDRESS
+        again = await client.post("/api/ca/limited", headers=forwarded(f"6.6.6.7, {ADDRESS}"))
+    assert again.status_code == 429, again.text
+
+
+# --- door by trust mode ---------------------------------------------------------------------------------------
+
+DOORS = ("rest", "graphql", "mcp", "realtime", "page")
+
+
+async def through(door: str, app: Bast, client: httpx.AsyncClient, headers: dict[str, str]) -> Any:
+    """The address `ca_whoami` answers through `door` (the MCP client's own transport reports `PROXY` too)."""
+    if door == "rest":
+        return await rest(client, headers)
+    if door == "graphql":
+        return await graphql(client, headers)
+    if door == "mcp":
+        async with mcp_client(app, headers) as tools:
+            return body(await tools.call_tool("ca_whoami", {}))["address"]
+    if door == "realtime":
+        async with connect_realtime(app, "/realtime", headers=headers, client=PEER) as socket:
+            assert (await socket.auth())["type"] == "ready"
+            answer = await socket.call("ca_whoami")
+        assert answer["type"] == "result", answer
+        return answer["data"]["address"]
+    response = await client.get("/ca/page", headers=headers)
+    assert response.status_code == 200, response.text
+    return response.text
+
+
+@pytest.mark.parametrize("door", DOORS)
+async def test_every_door_ignores_the_header_of_an_untrusted_peer(build: Build, door: str) -> None:
+    async with build() as (app, client):
+        assert await through(door, app, client, forwarded(ADDRESS)) == PROXY
+
+
+@pytest.mark.parametrize("door", DOORS)
+async def test_every_door_reads_the_forwarded_header_when_configured(build: Build, door: str) -> None:
+    headers = {"Forwarded": f'for="{ADDRESS}";proto=https;host="a,for=6.6.6.6"', "X-Forwarded-For": "6.6.6.6"}
+    async with build(trusted_proxies=PROXY, trusted_proxy_header="forwarded") as (app, client):
+        assert await through(door, app, client, headers) == ADDRESS
+
+
+# --- bast.middleware.client_address ---------------------------------------------------------------------------
+
+
+async def _receive() -> Any:
+    raise AssertionError("not read")
+
+
+async def _send(message: Any) -> None:
+    raise AssertionError("not sent")
+
+
+async def test_middleware_client_address_reads_a_websocket(build: Build) -> None:
+    async with build(trusted_proxies=PROXY):
+        scope = {"type": "websocket", "path": "/realtime", "client": PEER, "headers": [(b"x-forwarded-for", ADDRESS.encode())]}
+        assert bast_middleware.client_address(WebSocket(scope, _receive, _send)) == ADDRESS
+
+
+async def test_middleware_client_address_is_none_with_no_peer(build: Build) -> None:
+    async with build(trusted_proxies=PROXY):
+        headers = [(b"x-forwarded-for", ADDRESS.encode())]
+        assert bast_middleware.client_address(Request({"type": "http", "client": None, "headers": headers})) is None
+        assert bast_middleware.client_address(WebSocket({"type": "websocket", "client": None, "headers": headers}, _receive, _send)) is None

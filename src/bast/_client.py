@@ -7,9 +7,10 @@ part the trusted proxies appended (read right to left)."""
 
 import ipaddress
 import re
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from functools import lru_cache
+from itertools import islice
 from typing import TYPE_CHECKING, Final, Literal
 
 if TYPE_CHECKING:
@@ -24,8 +25,8 @@ FORWARDED: Final = "forwarded"
 MAX_ENTRY_LENGTH: Final = 64
 """The longest address value believed (an `X-Forwarded-For` entry, a `Forwarded` `for` value): no address
 with a port is longer, so a longer one is malformed."""
-MAX_ELEMENT_LENGTH: Final = 256
-"""The longest whole `Forwarded` element believed (`for` plus the `by`, `proto` and `host` a proxy adds)."""
+MAX_PEER_LENGTH: Final = 45
+"""The longest peer that is not an IP kept as its label (the audit column's width)."""
 MAX_HOPS: Final = 32
 """The most entries (right to left) one walk examines; at the limit the answer is the last address trusted."""
 PEER_CACHE_SIZE: Final = 4096
@@ -34,6 +35,8 @@ addresses costs at most this many short strings."""
 _IPV4_WITH_PORT = re.compile(r"(\d{1,3}(?:\.\d{1,3}){3}):\d+")
 _BRACKETED_IPV6 = re.compile(r"\[([^\]]+)\](?::\d+)?")
 _MAPPED = ipaddress.IPv6Network("::ffff:0:0/96")
+_QUOTED = re.compile(r'"((?:[^"\\]|\\.)*)"', re.DOTALL)
+_ESCAPE = re.compile(r"\\(.)", re.DOTALL)
 
 
 def parse_trusted(value: str) -> tuple[Network, ...]:
@@ -88,33 +91,90 @@ def _forwarded_for(headers: Mapping[str, str]) -> list[str]:
     return entries
 
 
-def _forwarded_elements(headers: Mapping[str, str]) -> list[str]:
-    """Every element of every `Forwarded` header, in order. Split on commas without regard to quotes: a client
-    that writes an unclosed quote must not swallow the element a proxy appended after it."""
-    elements: list[str] = []
-    for name, value in headers.items():
-        if name.lower() == FORWARDED:
-            elements.extend(value.split(","))
-    return elements
+def _forwarded_elements(headers: Mapping[str, str]) -> Iterator[str | None]:
+    """Every element of every `Forwarded` header, right to left (last line first); None for a malformed one,
+    which ends the walk. A quoted string (with `\\` escapes) may hold commas, so a proxy's own `host="a,b"`
+    stays in its element; read from the right, a client's unclosed quote on the left of the proxy's element
+    is reached only after that element is whole, so it cannot swallow it."""
+    lines = [value for name, value in headers.items() if name.lower() == FORWARDED]
+    for line in reversed(lines):
+        yield from _elements_from_right(line)
 
 
-def _forwarded_address(element: str) -> Address | None:
+def _elements_from_right(line: str) -> Iterator[str | None]:
+    """The elements of one `Forwarded` line, right to left: split on the commas outside quoted strings, a
+    quote escaped when an odd number of backslashes precede it; an element left inside an unclosed quote is
+    None. Linear: each `rfind` scans a stretch no other one does."""
+    end = len(line)
+    quote, comma = line.rfind('"'), line.rfind(",")
+    quoted = False
+    while True:
+        if not quoted and comma > quote:
+            yield line[comma + 1 : end]
+            end = comma
+            comma = line.rfind(",", 0, comma)
+            continue
+        if quote < 0:
+            break
+        start = quote
+        while start > 0 and line[start - 1] == "\\":
+            start -= 1
+        if (quote - start) % 2 == 0:
+            quoted = not quoted
+        if comma > quote:  # it was inside the quoted string just left
+            comma = line.rfind(",", 0, quote)
+        quote = line.rfind('"', 0, quote)
+    yield None if quoted else line[:end]
+
+
+def _parameters(element: str) -> list[str]:
+    """The `name=value` pairs of one element: split on the semicolons outside quoted strings (a backslash
+    escapes the next character)."""
+    pairs: list[str] = []
+    start, quoted, escaped = 0, False, False
+    for index, char in enumerate(element):
+        if escaped:
+            escaped = False
+        elif char == "\\":  # as `_elements_from_right` reads it: an odd run of backslashes escapes
+            escaped = True
+        elif char == '"':
+            quoted = not quoted
+        elif char == ";" and not quoted:
+            pairs.append(element[start:index])
+            start = index + 1
+    pairs.append(element[start:])
+    return pairs
+
+
+def _forwarded_address(element: str | None) -> Address | None:
     """The `for=` address of one `Forwarded` element, None when the element is malformed: no `for`, two of
-    them, `unknown`, an obfuscated `_name`, or anything that is not an IP."""
-    if len(element) > MAX_ELEMENT_LENGTH:
+    them, `unknown`, an obfuscated `_name`, a value over `MAX_ENTRY_LENGTH`, or anything that is not an IP.
+    Every other parameter (`by`, `proto`, `host`) is ignored, whatever its length."""
+    if element is None:
         return None
-    values = [
-        value
-        for pair in element.split(";")
-        for name, _, value in [pair.partition("=")]
-        if name.strip().lower() == "for"
-    ]
+    if ";" not in element and '"' not in element:  # the common `for=1.2.3.4`: no need to walk it
+        pairs = [element]
+    else:
+        pairs = _parameters(element)
+    values = [value.strip() for pair in pairs for name, _, value in [pair.partition("=")] if name.strip().lower() == "for"]
     if len(values) != 1:
         return None
-    value = values[0].strip()
-    if len(value) >= 2 and value[0] == value[-1] == '"':
-        value = value[1:-1]
+    value = values[0]
+    if value.startswith('"'):
+        if (match := _QUOTED.fullmatch(value)) is None:
+            return None
+        value = _ESCAPE.sub(r"\1", match.group(1))
+    elif '"' in value:
+        return None
     return None if len(value) > MAX_ENTRY_LENGTH else _parse(value)
+
+
+def _peer_label(peer: str) -> str | None:
+    """A peer that is not an IP (a test client's `testclient`) as it is, or None when it cannot be a label:
+    empty, longer than `MAX_PEER_LENGTH`, or holding a character that is not printable (a NUL, a newline)."""
+    if not peer or len(peer) > MAX_PEER_LENGTH or not peer.isprintable():
+        return None
+    return peer
 
 
 def client_address(
@@ -124,25 +184,27 @@ def client_address(
     `header` (`X-Forwarded-For` or `Forwarded`, never both) that is not itself a trusted proxy (all of them
     trusted: the left-most).
 
-    A malformed entry (an address over `MAX_ENTRY_LENGTH`, a `Forwarded` element over `MAX_ELEMENT_LENGTH`) ends the walk: what lies left of it was not
-    written by a proxy we trust, so the last well-formed address is the answer (the peer when there is none).
-    So does the `MAX_HOPS`th entry, answering the last address trusted. An IP is returned normalized;
-    a peer that is not one (a test client's `testclient`) is returned as it is."""
+    A malformed entry (an address over `MAX_ENTRY_LENGTH`, a `Forwarded` element without one `for`) ends the
+    walk: what lies left of it was not written by a proxy we trust, so the last well-formed address is the
+    answer (the peer when there is none). So does the `MAX_HOPS`th entry, answering the last address trusted.
+    An IP is returned normalized; a peer that is not one (a test client's `testclient`) is returned as it is,
+    unless it cannot be a label (`_peer_label`): then None."""
     if peer is None:
         return None
     current = _parse(peer)
     if current is None:
-        return peer
+        return _peer_label(peer)
     if not trusted or not _is_trusted(current, trusted):
         return str(current)
-    forwarded = header == FORWARDED
-    entries = _forwarded_elements(headers) if forwarded else _forwarded_for(headers)
-    for entry in reversed(entries[-MAX_HOPS:]):
-        entry = entry.strip()
-        if forwarded:
-            candidate = _forwarded_address(entry)
-        else:
-            candidate = None if len(entry) > MAX_ENTRY_LENGTH else _parse(entry)
+    candidates: Iterator[Address | None]
+    if header == FORWARDED:
+        candidates = (_forwarded_address(element) for element in _forwarded_elements(headers))
+    else:
+        candidates = (
+            None if len(entry := raw.strip()) > MAX_ENTRY_LENGTH else _parse(entry)
+            for raw in reversed(_forwarded_for(headers))
+        )
+    for candidate in islice(candidates, MAX_HOPS):
         if candidate is None:
             break
         current = candidate
@@ -152,10 +214,10 @@ def client_address(
 
 
 @lru_cache(maxsize=PEER_CACHE_SIZE)
-def _peer_form(peer: str) -> str:
-    """`peer` as `client_address` answers it with no trusted proxy: normalized when it is an IP, else as it is."""
+def _peer_form(peer: str) -> str | None:
+    """`peer` as `client_address` answers it with no trusted proxy: normalized when it is an IP, else its label."""
     parsed = _parse(peer)
-    return peer if parsed is None else str(parsed)
+    return _peer_label(peer) if parsed is None else str(parsed)
 
 
 @dataclass(frozen=True)

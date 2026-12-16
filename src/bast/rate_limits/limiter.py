@@ -49,8 +49,8 @@ class CallInfo:
     organization_id: int | None
     headers: Mapping[str, str] = field(repr=False)
     """The door's headers as they are (the credential is read from them)."""
-    client: str | None
-    client_address: str | None
+    client: str | None = field(repr=False)
+    client_address: str | None = field(repr=False)
     """The client's address the door resolved through the trusted proxies: what `by="ip"` counts."""
     input: Mapping[str, Any] = field(repr=False)
     audited: bool
@@ -242,6 +242,7 @@ class Limiter:
                 inputs=audit_inputs({}),
                 outcome="denied",
                 error="RateLimited",
+                client_address=call.client_address,
             )
             await asyncio.shield(sink.record(entry))  # cancelling the request must not lose the entry
         except Exception:

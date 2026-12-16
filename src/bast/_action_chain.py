@@ -37,10 +37,10 @@ class ActionCall:
     """The resolved caller: who, and in which organization."""
     headers: Mapping[str, str] = field(repr=False)
     """The request's headers, read-only, lower-case names (left out of `repr`: they carry credentials)."""
-    client: str | None
+    client: str | None = field(repr=False)
     """The peer as the ASGI server reported it (behind a reverse proxy, the proxy); None when unknown. For
     the client's address use `client_address`."""
-    client_address: str | None
+    client_address: str | None = field(repr=False)
     """The client's address after `TRUSTED_PROXIES`: `client`, or when that is a trusted proxy the address it
     forwarded (`TRUSTED_PROXY_HEADER`). What the action sees as `ctx.client_address` and rate limits count."""
     input: Mapping[str, Any] = field(repr=False)

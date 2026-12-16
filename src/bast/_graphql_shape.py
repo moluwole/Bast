@@ -67,6 +67,8 @@ from strawberry.extensions import SchemaExtension
 from strawberry.schema.validation_rules.maybe_null import MaybeNullValidationRule
 from strawberry.schema.validation_rules.one_of import OneOfInputValidationRule
 
+from bast.errors import public_code
+
 _OTHER_BREAKS: Final = re.compile("[\x0b\x0c\x1c-\x1e\x85\u2028\u2029]")
 """What `str.splitlines` takes for a line break and graphql-core does not: its own are `\\r\\n`, `\\n` and `\\r`."""
 
@@ -263,7 +265,7 @@ class ShapeLimiter(SchemaExtension):
         if document is not None and context.pre_execution_errors is None:
             error = shape_error(document, max_selections=self.max_selections, max_overlaps=self.max_overlaps)
             if error is not None:
-                context.pre_execution_errors = [GraphQLError(error, extensions={"code": "bad_request"})]
+                context.pre_execution_errors = [GraphQLError(error, extensions={"code": public_code("bad_request")})]
             elif context.validation_rules:  # every extension's rules are in: they are added in `on_operation`
                 context.pre_execution_errors = validate_document(
                     context.schema._schema,  # pyright: ignore[reportPrivateUsage]  # as Strawberry passes it

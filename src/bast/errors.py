@@ -99,6 +99,20 @@ class Unauthenticated(BastError):
     default_message = "Authentication required"
 
 
+class CredentialExpired(Unauthenticated):
+    """The credential was valid once and has run out: a session past its lifetime or a token past its expiry
+    (401, `session_expired`). An `Unauthenticated` to everything that catches that, and audited as one; only its
+    code differs, so a client can tell "sign in again" from "you never signed in"."""
+
+    code = "session_expired"
+    default_message = "Your session has expired; sign in again"
+
+    def __init__(self, message: str = "", *, credential: str | None = None) -> None:
+        super().__init__(message)
+        self.credential: str | None = credential
+        """The name of the credential that expired, when it has one worth recording; never sent to the client."""
+
+
 class PolicyDenied(BastError):
     """The caller may not do this: a policy said no (403, `forbidden`).
 
@@ -271,3 +285,41 @@ class NotRetryable:
     it (the runner applies this rule alongside its other never-retry errors). Subclass it next to
     the exception base, e.g. `class Refused(MyError, NotRetryable)`.
     """
+
+
+BAST_ERROR_CODES: Final = frozenset(
+    {
+        "unauthenticated",
+        "session_expired",
+        "forbidden",
+        "not_found",
+        "organization_not_found",
+        "validation_error",
+        "too_large",
+        "unsupported_media_type",
+        "busy",
+        "rate_limited",
+        "ai_limit_reached",
+        "ai_unavailable",
+        "ai_refused",
+        "ai_invalid_answer",
+        "internal_error",
+        "bad_request",
+        "method_not_allowed",
+        "unavailable",
+        "too_many_connections",
+        "conflict",
+        "request_timeout",
+    }
+)
+"""Every code Bast itself answers with: the keys the `ERROR_CODES` setting may rename."""
+
+
+def public_code(code: str) -> str:
+    """The code a client is shown for `code`: the app's choice in the `ERROR_CODES` setting, else `code` itself.
+    Only Bast's codes are keys of the setting: a code an app sets on an error of its own that is not one of Bast's
+    is never renamed, and comes back unchanged. The lookup is by the code, not the class: a subclass of one of
+    Bast's errors that keeps its parent's code is renamed as the parent's is."""
+    from bast.settings import get_settings  # not at import: the settings module imports this one
+
+    return get_settings().error_codes.get(code, code)

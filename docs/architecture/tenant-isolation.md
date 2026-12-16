@@ -62,7 +62,7 @@ is deliberate: a `403` would confirm the record exists.
 The one `403` in this area is the organization step: a **user** who sends an organization header
 naming an organization they are not a member of gets `403 forbidden`. An organization that does not
 exist answers the same, so it reveals nothing about which organizations exist, and nothing in one.
-`ORGANIZATION_REFUSAL=not_found` makes it `404` "Organization not found" instead.
+`ORGANIZATION_REFUSAL=not_found` makes it `404` `organization_not_found`, "Organization not found", instead.
 
 ### A suspended member is a non-member
 

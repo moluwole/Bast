@@ -366,8 +366,9 @@ failed or denied, and the caller gets the matching response:
 | `NotFound("message")` | 404 | `not_found` |
 | `PolicyDenied("message")` | 403 | `forbidden` |
 | `Unauthenticated("message")` | 401 | `unauthenticated` |
+| `CredentialExpired()` | 401 | `session_expired` |
 
-All four import from `bast`. Over REST the body is always the same shape:
+All five import from `bast`. To refuse with a code of your own, raise a subclass; see [Errors](reference/errors.md#your-own-codes). Over REST the body is always the same shape:
 
 ```json
 {"error":{"code":"validation_error","message":"This notebook already has a note with that title","details":null}}

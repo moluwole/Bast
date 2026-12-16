@@ -15,6 +15,10 @@ import pytest
 from bast import _json
 
 MiB = 1 << 20
+CEILING = 1.75
+"""What no 1 MiB body may cost, against the costliest ordinary 1 MiB body (10-deep chunks, untriggered): the owner's
+target is about 1.5 times (the coordinator's ruling, review round 4), measured 1.3-1.45 at the worst; the rest is room
+for a loaded host."""
 TRIGGER = b"-10000000000000000000"  # a 64-bit overflow: read as a float
 CHUNK = b"[" * 10 + b"0" + b"]" * 10 + b","  # Shadow's shape: many small, nested containers
 
@@ -59,7 +63,7 @@ def test_a_body_full_of_numbers_that_may_overflow_costs_no_more_than_a_nested_on
     same size (many small, nested containers) costs to decode: about 0.8-1.2 times on an idle host."""
     flood, nested = _body(MiB, unit, b"1"), _body(MiB, CHUNK, b"1")
     _json.loads(flood)
-    assert _ratio(lambda: _json.loads(flood), lambda: _json.loads(nested)) <= 3
+    assert _ratio(lambda: _json.loads(flood), lambda: _json.loads(nested)) <= CEILING
 
 
 def _spread(count: int, number: bytes) -> bytes:
@@ -80,4 +84,24 @@ def test_many_numbers_that_may_overflow_among_nested_values_cost_about_what_none
     """Past what `_careful` looks at one by one too (review round 4, Shadow L2): about 0.9-1.5 times on an idle host."""
     triggered, untriggered = _spread(count, number), _spread(1, b"1,")
     assert len(_json.loads(triggered)) > count
+    assert _ratio(lambda: _json.loads(triggered), lambda: _json.loads(untriggered)) <= 2
+
+
+@pytest.mark.parametrize("count", [1, 8000, 10000, 13000, 22000])
+@pytest.mark.parametrize("number", [TRIGGER + b",", b"100000000000000000000,", b"1e300,"])
+def test_no_body_costs_much_more_than_the_costliest_ordinary_body(count: int, number: bytes) -> None:
+    """The target, in absolute terms: whatever numbers a client puts among nested values, either side of where
+    `_careful` hands over to `_many` (one for each 128 bytes), the body costs about what an ordinary nested one does."""
+    triggered, nested = _spread(count, number), _body(MiB, CHUNK, b"1")
+    assert _ratio(lambda: _json.loads(triggered), lambda: _json.loads(nested)) <= CEILING
+
+
+ROW = b'{"id": 1, "name": "n1", "v": 0.5, "ok": true},'
+
+
+@pytest.mark.parametrize(("unit", "count"), [(b"1,", 300), (ROW, 300), (ROW, 2000), (b'"abc1",', 300)])
+def test_hundreds_of_numbers_that_may_overflow_cost_about_what_none_do(unit: bytes, count: int) -> None:
+    """Just past `_FEW` (review round 4, Vera: the cliff at 257) in bodies that are cheap to decode."""
+    triggered = b"[" + (unit * (MiB // len(unit) // count) + TRIGGER + b",") * count + b"0]"
+    untriggered = triggered.replace(TRIGGER, b"-1")
     assert _ratio(lambda: _json.loads(triggered), lambda: _json.loads(untriggered)) <= 2

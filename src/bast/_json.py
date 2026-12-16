@@ -79,11 +79,12 @@ _ESCAPED_QUOTE: Final = b"\x02\x02"
 """What an escaped backslash and an escaped quote are made while the quotes of a text are counted or split at: the
 same length, and no quote. JSON holds no raw control character, so neither is part of a text that is decoded."""
 _FEW: Final = 256
-_BYTES_A_NUMBER: Final = 80
-"""Up to this many numbers that may overflow (or strings that look like them), or one for each 128 bytes of the text
-if that is more, are looked at one by one, at about a microsecond each; past it, all the numbers of the text at once
-(`_many`), which costs about a second decode. At one number for each 128 bytes the first costs about a third of
-what decoding the costliest bodies (many small, nested containers) does (review round 4, Shadow L2)."""
+_BYTES_A_NUMBER: Final = 128
+"""Up to `_FEW` numbers that may overflow (or strings that look like them), or one for each `_BYTES_A_NUMBER` bytes of
+the text if that is more, are looked at one by one, at under a microsecond each; past it, all the numbers of the text
+at once (`_many`). Tuned so that no 1 MiB body costs more than about 1.5 times what the costliest ordinary 1 MiB body
+(many small, nested containers) costs to decode: 1.3-1.45 times measured, either side of the switch (review round 4;
+tests/test_json_cost.py)."""
 _AS_LIST: Final = bytes.maketrans(b"{}:", b"[],")
 _FINITE: Final = SchemaValidator(core_schema.list_schema(core_schema.float_schema(allow_inf_nan=False)))
 """Every number of a text, as a list of floats: refused when one is past a float's range."""
@@ -151,6 +152,8 @@ def _careful(data: bytes, zeroed: bytes) -> Any:
     bounds = data.translate(_BOUNDS)
     numbers: dict[int, bytes] = {}
     few = max(_FEW, len(data) // _BYTES_A_NUMBER)
+    if zeroed.count(_MAY_OVERFLOW[0]) + zeroed.count(_MAY_OVERFLOW[1]) > few:  # in C: no finding them one by one
+        return _many(data)
     for needle in _MAY_OVERFLOW:  # `0` * 19 finds every integer that may be past 64 bits; what both find counts once
         numbers.update(_numbers_at(data, zeroed, bounds, needle, few + 1))
         if len(numbers) > few:

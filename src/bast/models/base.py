@@ -217,13 +217,13 @@ _GENERATED_COLUMNS: Final = frozenset({"id", "created_at", "updated_at", "organi
 
 def public_id_field(name: str) -> FieldSpec:
     """The public id a model gets from the app's `public_ids` when it declares no field of that name:
-    `<name>: UUID = field(unique=True, default=uuid4, read_only=True)` (unique within the organization on a
-    tenant model, as any unique field is)."""
+    `<name>: UUID = field(unique=True, default=uuid4, read_only=True)` (unique across the whole table, on a
+    tenant model too: other unique fields of a tenant model are unique per organization)."""
     return FieldSpec(name=name, python_type=uuid.UUID, nullable=False, default=uuid.uuid4, unique=True, read_only=True)
 
 
 def _check_public_id(where: str, spec: FieldSpec) -> None:
-    """A public id identifies one record for good: a plain, unique, non-null, visible UUID or str field."""
+    """A public id identifies one record for good: a plain, unique, non-null, visible, read_only UUID or str field."""
     problem = None
     if spec.relation is not None:
         problem = "cannot be a relation's id column"
@@ -235,6 +235,8 @@ def _check_public_id(where: str, spec: FieldSpec) -> None:
         problem = "cannot be nullable"
     elif spec.hidden:
         problem = "cannot be hidden: clients use it to name the record"
+    elif not spec.read_only:
+        problem = "must be read_only (field(read_only=True)): clients name the record by it, so it never changes"
     if problem is not None:
         raise ConfigurationError(f"{where}: a public id {problem}")
 
@@ -922,11 +924,13 @@ def build_table(model: type[Model], metadata: MetaData) -> Table:
     keyed = {name for columns in together for name in columns}
     keys: list[tuple[str, ...]] = list(together)
     for spec in info.fields.values():
-        if spec.unique and (spec.nullable or info.tenant):
+        # A tenant model's public id is unique across the whole table: its column's own key (`_columns`).
+        if spec.unique and (spec.nullable or (info.tenant and spec.name != info.public_id)):
             keys.append(("organization_id", spec.name) if info.tenant else (spec.name,))
     server_defaults: dict[str, str] = getattr(model, "_bast_server_defaults", {})
     table = Table(
-        info.table_name, metadata, *_columns(info.fields, info.tenant, keyed, server_defaults), sqlite_autoincrement=True
+        info.table_name, metadata, *_columns(info.fields, info.tenant, keyed, server_defaults, public_id=info.public_id),
+        sqlite_autoincrement=True
     )
     for columns in keys:
         _unique_key(table, columns)
@@ -1010,7 +1014,12 @@ _POSTGRESQL_PREPARER: Final = postgresql.dialect().identifier_preparer
 
 
 def _columns(
-    fields: dict[str, FieldSpec], tenant: bool, keyed: set[str], server_defaults: dict[str, str] | None = None
+    fields: dict[str, FieldSpec],
+    tenant: bool,
+    keyed: set[str],
+    server_defaults: dict[str, str] | None = None,
+    *,
+    public_id: str | None = None,
 ) -> list[Any]:
     items: list[Any] = [Column("id", ID_TYPE, primary_key=True, autoincrement=True)]
     if tenant:
@@ -1031,8 +1040,9 @@ def _columns(
                 default=default,
                 index=spec.index,
                 server_default=(server_defaults or {}).get(spec.name),
-                # A nullable one, and a tenant model's (unique per organization), is a key of its own (`_unique_key`).
-                unique=spec.unique and not tenant and not spec.nullable,
+                # A nullable one, and a tenant model's other than its public id (unique per organization), is a key
+                # of its own (`_unique_key`); a public id is unique across the whole table, tenant or not.
+                unique=spec.unique and not spec.nullable and (not tenant or spec.name == public_id),
             )
         )
     # Timestamps are generated in Python so every backend stores them in the column type's own

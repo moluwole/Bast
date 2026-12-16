@@ -213,6 +213,91 @@ The refused call wrote nothing: note 5 is still unpinned. The notes app has no a
 note, so the advice in the message is something you cannot yet follow. An `UnpinNote` action beside
 `PinNote` is a short exercise that uses everything in [Actions](../actions.md).
 
+## Return a problem the form can show
+
+`InvalidInput` fails the call. That suits a client that only needs to know the call was refused. A form
+often wants more: the call's answer, with a list of problems to show beside the inputs. For that, return the
+problems in the result instead of raising. Each is a `Problem` with an UPPER_CASE code that a subclass of
+`bast.ErrorCodes` declares.
+
+Here is the duplicate-title rule written that way. It is a sketch of the other shape, not a change to
+`actions/notes.py`: the notes app keeps raising, as above. `Title` is the type from
+[Check input with types](#check-input-with-types).
+
+```python
+from pydantic import BaseModel
+
+import bast
+from bast import Action, Context, Problem, UserError, user_errors
+
+from models.notes import Note, Notebook
+
+
+class NoteCode(bast.ErrorCodes):
+    TITLE_TAKEN = "TITLE_TAKEN"
+
+
+class CreateNotePayload(BaseModel):
+    """The new note's id, or the problems that stopped it."""
+
+    note_id: int | None
+    errors: list[UserError]
+
+
+class CreateNote(Action):
+    """Write a new note in a notebook, or say what is wrong with it."""
+
+    policy = "notes.create"
+    path = "/notes"
+
+    async def handle(self, ctx: Context, notebook: Notebook, title: Title, body: str = "") -> CreateNotePayload:
+        if await Note.where(notebook_id=notebook.id, title=title).count():
+            problem = Problem(NoteCode.TITLE_TAKEN, "This notebook already has a note with that title", field="title")
+            return CreateNotePayload(note_id=None, errors=user_errors([problem]))
+        note = Note(notebook_id=notebook.id, title=title, body=body, author_id=ctx.actor.id)
+        await note.save()
+        return CreateNotePayload(note_id=note.id, errors=[])
+```
+
+`NoteCode` has `TITLE_TAKEN` and every code Bast shares, such as `RATE_LIMITED` and `INVALID_INPUT`. A
+duplicate title is now a successful call whose `errors` list is not empty:
+
+=== "REST"
+
+    ```sh
+    curl -s -w ' [%{http_code}]\n' localhost:8000/api/notes "${AUTH[@]}" \
+      -d '{"notebook_id":1,"title":"Plan the week"}'
+    ```
+
+    ```text
+    {"note_id":null,"errors":[{"code":"TITLE_TAKEN","field":"title","message":"This notebook already has a note with that title","retry_after_seconds":null}]} [200]
+    ```
+
+=== "GraphQL"
+
+    ```sh
+    curl -s localhost:8000/graphql "${AUTH[@]}" \
+      -d '{"query":"mutation { createNote(notebookId: 1, title: \"Plan the week\") { noteId errors { code field message } } }"}'
+    ```
+
+    ```json
+    {"data":{"createNote":{"noteId":null,"errors":[{"code":"TITLE_TAKEN","field":"title","message":"This notebook already has a note with that title"}]}}}
+    ```
+
+Three things change when you return rather than raise:
+
+- **The call succeeds, and its transaction commits.** Anything `handle` wrote before it returned the problem
+  is kept. That is why the check comes first and `note.save()` comes after it. If a write must not be kept,
+  raise instead.
+- **The client reads `errors`, not the status.** Over REST the status is the action's usual one. Over
+  GraphQL the problems are in `data`, and the body has no `errors` array of its own.
+- **A typo in a code fails loudly.** `Problem("TITLE_TAKN", ...)` is a `ConfigurationError`, and the call
+  fails as `internal_error`. A code no `ErrorCodes` class declares is never sent.
+
+Raise when the call cannot go on (a missing note, a policy that says no). Return when a person can fix it in
+the form. [Two kinds of error](../reference/errors.md#two-kinds-of-error-raise-or-return) has the full
+comparison, every rule of an `ErrorCodes` class and the shape on every door.
+
 ## The other refusals
 
 Your code can raise `NotFound` and `PolicyDenied` in the same way (see [Errors](../actions.md#errors)),

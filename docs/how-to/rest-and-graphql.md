@@ -161,17 +161,14 @@ list of errors:
 # actions/create_warehouse.py
 from pydantic import BaseModel
 
-from bast import Action, Context
+import bast
+from bast import Action, Context, Problem, UserError, user_errors
 
 from models.warehouses import Warehouse
 
 
-class UserError(BaseModel):
-    """A problem with the input, for the client to show."""
-
-    code: str
-    field: str | None
-    message: str
+class ErrorCode(bast.ErrorCodes):
+    NAME_TAKEN = "NAME_TAKEN"
 
 
 class CreateWarehousePayload(BaseModel):
@@ -186,15 +183,16 @@ class CreateWarehouse(Action):
 
     async def handle(self, ctx: Context, name: str) -> CreateWarehousePayload:
         if name.strip().lower() == "main":
-            return CreateWarehousePayload(
-                warehouse=None, errors=[UserError(code="taken", field="name", message="Name taken")]
-            )
+            problem = Problem(ErrorCode.NAME_TAKEN, "Name taken", field="name")
+            return CreateWarehousePayload(warehouse=None, errors=user_errors([problem]))
         warehouse = Warehouse(name=name)
         await warehouse.save()
         return CreateWarehousePayload(warehouse=warehouse, errors=[])
 ```
 
-`Warehouse` is a Bast model, so it can sit inside the payload. The schema has:
+`Warehouse` is a Bast model, so it can sit inside the payload. `UserError` is Bast's: the GraphQL type
+`UserError { code field message retryAfterSeconds }`, with codes from a subclass of `bast.ErrorCodes` (see
+[Two kinds of error](../reference/errors.md#two-kinds-of-error-raise-or-return)). The schema has:
 
 ```graphql
 type CreateWarehousePayload {
@@ -219,7 +217,8 @@ mutation {
 ```
 
 Over REST the same action answers `{"warehouse": {...}, "errors": [...]}`, with snake_case keys. Put the
-problems a client can fix in `errors`, and raise a `BastError` when the call itself must fail.
+problems a client can fix in `errors`, and raise a `BastError` when the call itself must fail. A returned
+problem does not roll back: the action succeeded, so whatever it wrote is kept.
 
 ### How a class becomes a type
 

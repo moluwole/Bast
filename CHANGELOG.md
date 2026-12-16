@@ -14,6 +14,19 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Added
 
+- **User errors returned in a result** (`bast.ErrorCodes`, `bast.Problem`, `bast.UserError`, `bast.user_errors`,
+  17tnw2bu95w). An action returns the problems a person can fix in a form, field by field, inside its typed
+  result: `errors=user_errors([Problem(ErrorCode.SKU_TAKEN, "That SKU is already used", field="sku")])`. Codes
+  are UPPER_CASE and come from a subclass of `bast.ErrorCodes`, which holds 23 shared codes (`INVALID_INPUT`,
+  `RATE_LIMITED`, `EMAIL_TAKEN`, ...) and adds the app's own (`class ErrorCode(bast.ErrorCodes): SKU_TAKEN =
+  "SKU_TAKEN"`). A class body is checked at import: a lowercase name, a value that is not the name, an
+  inherited code given another value, an annotation without a value and a public function are a
+  `ConfigurationError`. A `Problem` with a code no class declares is a `ConfigurationError`, so a typo is
+  `internal_error` and never sent. GraphQL has `UserError { code: String! field: String message: String!
+  retryAfterSeconds: Int }`; REST, MCP and the WebSocket send the same four fields, snake_case. The action
+  succeeds and its transaction commits. These codes are never renamed by `ERROR_CODES`, which renames Bast's
+  request-level codes only. See
+  [Two kinds of error](https://bast.readthedocs.io/en/latest/reference/errors/#two-kinds-of-error-raise-or-return).
 - **Typed results** (17tnw2btzex). A Pydantic model, dataclass or `TypedDict` in an action's return annotation is a
   named GraphQL object type (`CreateWarehousePayload { warehouse: Warehouse errors: [UserError!]! }`), so a
   client selects into it. A field is non-null unless its type is optional or the key `NotRequired`; a Bast

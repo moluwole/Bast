@@ -430,8 +430,9 @@ class Order(Model):
 A `Meta.public_id` wins over the app-wide setting. The field must be a `UUID` or a `str` (a slug, say:
 `slug: str = field(max_length=40, unique=True, read_only=True)`), `unique=True`, `read_only=True`, not
 nullable and not hidden. A model with a public id may belong only to models that have one too: otherwise its
-`<relation>_id` would show the target's integer, so the app refuses to start and names the relation. A model *without* a public id may belong to one
-that has one: its own `id` stays the integer, and its `<relation>_id` is the target's public id.
+`<relation>_id` would show the target's integer, so the app refuses to start and names the relation. A model
+*without* a public id may belong to one that has one: its own `id` stays the integer, and its `<relation>_id`
+is the target's public id.
 
 **A public id names its record for good.** It must be `read_only`: the generated `uid` is, and a field you
 declare yourself must say `read_only=True` too (a slug as well, set in code or by a default). Changing it

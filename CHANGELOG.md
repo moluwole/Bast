@@ -14,6 +14,17 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Added
 
+- **Typed results** (17tnw2btzex). A Pydantic model, dataclass or `TypedDict` in an action's return annotation is a
+  named GraphQL object type (`CreateWarehousePayload { warehouse: Warehouse errors: [UserError!]! }`), so a
+  client selects into it. A field is non-null unless its type is optional or the key `NotRequired`; a Bast
+  model inside it keeps its output fields and its relations run the caller's policies. `bast.graphql_name`
+  renames the type. REST, MCP and the WebSocket send the declared fields only, MCP declares an `outputSchema`
+  and sends `structuredContent` for a tool that returns one object class, and a value that does not match its
+  declared type is refused as `internal_error` on every door. A class with a custom serializer, a union of
+  classes and a dataclass or `TypedDict` that renames fields by an alias stay `JSON`. The built-in
+  `notifications`, `notificationsUnreadCount`, `markNotificationRead`, `markAllNotificationsRead` and
+  `jobStatus` are object types now, so a query needs a sub-selection (see the upgrade guide). See
+  [typed results](https://bast.readthedocs.io/en/latest/how-to/rest-and-graphql/#typed-results-payloads-value-objects-and-read-models).
 - **Your own credentials** (`Bast(credential_steps=[...])`, 17tnw2btzf0). An app with sign-in tokens of its
   own (opaque session tokens in its own table, an expiry per sign-in, a sign-out that ends one session)
   gives Bast `bast.auth.CredentialStep`s. Each answers a `bast.auth.Credential` (a user id, the user's

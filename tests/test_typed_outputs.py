@@ -569,7 +569,9 @@ async def test_three_doors_same_answer(tmp_path: Path, settings: Any, fresh_proc
     try:
         await create_tables(engine)
         async with TestClient(app) as client:
-            results = {via: await client.call("create_warehouse", {}, via=via) for via in ("rest", "graphql", "tool", "websocket")}
+            results = {
+                via: await client.call("create_warehouse", {}, via=via) for via in ("rest", "graphql", "tool", "websocket")
+            }
     finally:
         try:
             await drop_tables(engine)

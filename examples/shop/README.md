@@ -90,7 +90,7 @@ guard individual fields of a generated create or update.
 | `Checkout`     | `POST /api/checkout`                   | `checkout(customerId: Int!, items: [CheckoutItemInput!]!): Order` |
 | `OrderInvoiceLink` | `POST /api/orders/{id}/invoice-link` | query `orderInvoiceLink(orderId: Int!): JSON` (`mutates = False`) |
 | `QueueCustomerImport` | `POST /api/customers/import`    | `queueCustomerImport(customers: [NewCustomerInput!]!): JSON` |
-| `job_status`   | `POST /api/jobs/status`                | `jobStatus(jobId: String!): JSON`               |
+| `job_status`   | `POST /api/jobs/status`                | `jobStatus(jobId: String!): JobStatusOut`       |
 
 `Checkout` takes a customer and 1 to 100 lines (`{"sku": "TEA", "quantity": 3, "unit_price":
 "4.50"}`; quantity above 0, price at least 0 with two decimals). In one transaction it creates the

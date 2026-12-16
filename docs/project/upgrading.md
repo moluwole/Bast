@@ -107,6 +107,17 @@ id (GraphQL `ID`), their answers carry public ids, `notifications`' `next_before
 and a search filter on a belongs-to takes the target's public id, with its facets counted by it. A client that sent or stored an integer for any of them
 sends the public id instead.
 
+### Typed results are GraphQL object types, and every door sends the declared shape
+
+**Likelihood of impact: high for a GraphQL client that reads a built-in action or an action of yours that returns a Pydantic model, a dataclass or a `TypedDict`; low for REST and MCP clients.** A result class in an action's return annotation is now a named object type, not the `JSON` scalar. See [typed results](../how-to/rest-and-graphql.md#typed-results-payloads-value-objects-and-read-models).
+
+- **GraphQL queries need a sub-selection.** `{ jobStatus(jobId: "...") }` is now refused (`bad_request`, "must have a selection of subfields"). Select fields instead: `{ jobStatus(jobId: "...") { state done total } }`. The built-in actions that return a Pydantic model are `notifications`, `notificationsUnreadCount`, `markNotificationRead`, `markAllNotificationsRead` and `jobStatus`; they are the only ones in Bast, and your own actions that return a model, dataclass or `TypedDict` change the same way. Field names are camelCase (`nextBefore`, `createdAt`, `latestId`). An action that returns a `dict`, a report or a result GraphQL cannot follow (a custom serializer, a union of classes) stays `JSON` and takes no selection.
+- **The body of a typed result carries the declared fields only.** REST, MCP and the WebSocket send what the annotation declares, in the spelling REST always used. A key a `TypedDict` does not declare, and a field a subclass adds, are no longer sent. A Bast model inside a result is always dumped through its output model, so a hidden field never leaves. MCP also declares an `outputSchema` for a tool that returns one object class and sends `structuredContent` with the result.
+- **A value that does not match its declared type is refused.** Where a model or dataclass is declared, the action must return an instance of it (a `dict` is refused, and so is a `str` where an `int` is declared). It fails as `internal_error` on every door, and the log names the action and the types, never the values. Before, REST sent whatever the value held. Return the model, or change the annotation.
+- **A name clash is now a startup error.** A result class named like a model, like another result class or like a generated type (`OrderPage`, `OrderInput`) is a `ConfigurationError`. Rename it with `bast.graphql_name`.
+
+Testing helpers follow: `client.call(..., via="graphql")` selects a typed result down through its object fields and maps them back to REST's keys, so `data` is the same on every door.
+
 ## 2.0.0a1
 
 These changes are between the development snapshots of `main` and 2.0.0a1. A project started on 2.0.0a1

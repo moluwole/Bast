@@ -45,7 +45,9 @@ What the client does so that holds:
 - **GraphQL answers in the schema's own names** (`author_id`), which are REST's keys, not the camelCase
   of the query (`authorId`). Values inside a JSON scalar are the action's own and are left as they are.
   By default it selects the scalar and enum fields of the action's return type, through a page's
-  `items`, and no relations.
+  `items`, and no relations. A [typed result](../how-to/rest-and-graphql.md#typed-results-payloads-value-objects-and-read-models)
+  is selected down through its object fields (a type already on the path is only `__typename`), and its
+  fields are mapped back to the keys REST sends. A union field is skipped: pass `select=` to read one.
 - **A delete gives `data` of `None`** through every door (REST answers 204 with no body).
 - **A list gives a page**: `{"items": [...], "next_cursor": ...}`.
 - **The internal door** runs the same pipeline in the process and renders the result as the other doors

@@ -102,7 +102,7 @@ Field and argument names are camelCase (`customer_id` becomes `customerId`).
 So the `Query` and `Mutation` split follows `mutates`, not the HTTP method. `<Type>Page` has `items`
 and `nextCursor`. For the generated get, update and delete, `id` fills the first record parameter.
 Other actions take their record parameters as `<param>Id`. An action that returns nothing answers
-`true`. A result that is not a model, a page or a scalar is the `JSON` scalar.
+`true`. A result that is a Pydantic model, a dataclass or a `TypedDict` is an object type named after the class (see below). Any other result that is not a model, a page or a scalar is the `JSON` scalar.
 
 Two fields or types with the same name are a `ConfigurationError` when the schema is built.
 
@@ -114,12 +114,17 @@ Every root field is nullable, so one failing field does not erase the data of it
   in the REST spelling, JSON dicts are `JSON`, a `Literal` is `String`.
 - A relation becomes a field when the target model is itself served through a `get` or `list`:
   belongs-to as a nullable object, has-many as a nullable list of at most `max_page_size` records.
+- **Typed results.** A Pydantic model (not a Bast model or a `RootModel`), a dataclass or a `TypedDict` in an
+  action's return annotation is an object type named after the class, with camelCase fields that are non-null
+  unless the type is optional. A Bast model inside it keeps its output fields and its relations run the
+  policies of the caller. REST, MCP and the WebSocket render the same declared type, and a value that does
+  not match it is refused as `internal_error` on every door. See [typed results](../how-to/rest-and-graphql.md#typed-results-payloads-value-objects-and-read-models).
 - **Typed inputs.** An argument annotated with a Pydantic model (not a Bast model or a `RootModel`) or
   a `TypedDict` becomes an input object type named `<ClassName>Input`, once per class however many
   actions use it. Lists and nested objects work. Constraints stay with the Pydantic model, so
   validation errors carry the same `details` as over REST.
-- **Where a type has no GraphQL shape,** it stays `JSON`: `dict` annotations, a class whose names are
-  not valid GraphQL names, and a field that would close a cycle of required object fields (it stays
+- **Where a type has no GraphQL shape,** it stays `JSON`: `dict` annotations, a class with a custom serializer, a union of
+  object classes, a class whose names are not valid GraphQL names, and a field that would close a cycle of required object fields (it stays
   non-null `JSON`, because GraphQL refuses a type that no finite value can fill).
 
 ### Relation fields run the policies again

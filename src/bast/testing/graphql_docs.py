@@ -102,9 +102,11 @@ class _View:
             definition = self._definition(name)
             converter = self.schema.config.name_converter
             fields = definition.fields if definition is not None else []
-            generated = definition is not None and bool(getattr(definition.origin, "__bast_output__", False))
+            generated = self.is_output(name)
             names = {
-                converter.get_graphql_name(item): str(item.metadata.get(OUTPUT_KEY, item.python_name)) if generated else item.python_name
+                converter.get_graphql_name(item): (
+                    str(item.metadata.get(OUTPUT_KEY, item.python_name)) if generated else item.python_name
+                )
                 for item in fields
             }
             self._python_names[name] = names
@@ -249,7 +251,8 @@ def _leaves(named: GraphQLObjectType) -> list[str]:
 def _default_selection(view: _View, tp: Any, path: frozenset[str] = frozenset()) -> str:
     """The default selection of `tp`: a page's `items` and `nextCursor`; a generated output type's leaves and,
     recursively, its object fields (a type already on the path is `__typename` only); any other object
-    type (a record's) its leaves, never its relation fields."""
+    type (a record's) its leaves, never its relation fields. A union or interface field of an output type is
+    skipped: it has no selection that fits every member, so pass `select=` to read one."""
     named = _named(tp)
     if not isinstance(named, GraphQLObjectType):
         return ""

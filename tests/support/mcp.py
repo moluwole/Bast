@@ -12,6 +12,11 @@ from mcp.types import CallToolResult, TextContent
 
 from bast import Bast, Settings, policies, _json
 from bast.mcp import PATH
+# The personal token actions (`create_mcp_token`, ...) and their model, registered once, at import, outside any
+# test's registry snapshot. Imported first by an app built inside a test, they were registered in its snapshot
+# and forgotten after it, while the module stayed imported: every later app with `mcp` had no token actions
+# (`POST /api/auth/mcp-tokens` answered 404). Every test that drives the MCP door imports this module.
+from bast.mcp import actions as _token_actions  # noqa: F401  # pyright: ignore[reportUnusedImport]
 from bast.testing.lifespan import running as running  # re-exported: the MCP tests import it from here
 
 TOOLBOX = "tests.apps.toolbox"

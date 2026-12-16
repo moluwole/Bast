@@ -12,9 +12,10 @@ import httpx
 import pytest
 
 from bast import Bast, Settings
+from bast._context import context
 from bast.database import engine as bast_db
 from bast.models import registry
-from tests.support.public_ids import SECRET, http_client
+from tests.support.public_ids import SECRET, SYSTEM, http_client
 
 APP = "tests.apps.public_relations"
 
@@ -38,9 +39,13 @@ async def client(tmp_path: Path, fresh_process: None) -> AsyncIterator[httpx.Asy
 
 
 async def _shelf(client: httpx.AsyncClient, slug: str = "fiction") -> dict[str, Any]:
-    created = await client.post("/api/shelves", json={"slug": slug, "label": slug.title()})
-    assert created.status_code == 201, created.text
-    return created.json()
+    """A shelf named `slug`: a public id is read_only, so a client cannot choose it; the test sets it in code."""
+    shelf = sys.modules[APP].Shelf(slug=slug, label=slug.title())
+    async with context(actor=SYSTEM, org=None):
+        await shelf.save()
+    fetched = await client.get(f"/api/shelves/{slug}")
+    assert fetched.status_code == 200, fetched.text
+    return fetched.json()
 
 
 async def test_a_slug_names_the_record_and_no_key_is_answered(client: httpx.AsyncClient) -> None:

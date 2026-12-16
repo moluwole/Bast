@@ -153,6 +153,25 @@ def test_a_naive_datetime_anywhere_takes_the_slow_path(declared: Any, value: Any
         assert b"03:04:05Z" in render(value)
 
 
+SUB_MINUTE: list[tuple[str, datetime]] = [
+    ("thirty-seconds", datetime(2026, 1, 1, tzinfo=timezone(timedelta(seconds=30)))),
+    ("dublin-1900", datetime(1900, 6, 1, tzinfo=ZoneInfo("Europe/Dublin"))),
+    ("monrovia-1960", datetime(1960, 6, 1, tzinfo=ZoneInfo("Africa/Monrovia"))),
+]
+
+
+@pytest.mark.parametrize(("label", "at"), SUB_MINUTE, ids=[label for label, _ in SUB_MINUTE])
+def test_an_offset_with_seconds_takes_the_slow_path(label: str, at: datetime) -> None:
+    """Pydantic's JSON writer drops the seconds of a UTC offset: such a datetime goes to the slow path, which
+    writes them (Cody M1, round 4)."""
+    render = JsonRenderer(Report)
+    value = Report(title=label, lines=[Line(sku="s", qty=1, price=Decimal("1"), at=at)])
+    assert not render.takes_fast_path(value)
+    assert render(value) == render.slow(value)
+    offset = at.utcoffset()
+    assert offset is not None and at.isoformat()[-9:].encode() in render(value)
+
+
 def test_a_datetime_at_a_date_takes_the_slow_path() -> None:
     render = JsonRenderer(Box)
     value = Box(at=None, day=datetime(2026, 1, 2, tzinfo=UTC), many=[])

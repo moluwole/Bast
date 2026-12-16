@@ -13,7 +13,7 @@ import types
 import typing
 from collections.abc import Callable
 from dataclasses import dataclass, fields, is_dataclass
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from typing import Annotated, Any, Final, Literal, cast
 
 from bast._lazy import is_model_class, page_class
@@ -502,7 +502,9 @@ def _generate(root: _Node, plans: dict[type, _Plan], scan: bool) -> Callable[[An
     `datetime` (any `datetime` at a `date`). Returns the root's function itself (the root class's, when the
     root is one), so a call is one call."""
     names: dict[type, str] = {cls: f"_o{index}" for index, cls in enumerate(plans)}
-    constants: dict[str, Any] = {"_Failed": _Failed, "_DATETIME": datetime, "_one_of": _one_of}
+    constants: dict[str, Any] = {
+        "_Failed": _Failed, "_DATETIME": datetime, "_UTC": UTC, "_odd_offset": _odd_offset, "_one_of": _one_of,
+    }
     lines: list[str] = []
 
     def constant(value: Any) -> str:
@@ -536,7 +538,10 @@ def _generate(root: _Node, plans: dict[type, _Plan], scan: bool) -> Callable[[An
                 if scan and day:
                     lines.append(f"{pad}if isinstance({var}, _DATETIME): raise _Failed")
                 elif scan:
-                    lines.append(f"{pad}if isinstance({var}, _DATETIME) and {var}.tzinfo is None: raise _Failed")
+                    lines.append(  # naive, or an offset Pydantic's writer would cut to the minute
+                        f"{pad}if isinstance({var}, _DATETIME) and ({var}.tzinfo is None or {var}.tzinfo is not _UTC"
+                        f" and _odd_offset({var})): raise _Failed"
+                    )
             case _OrNone(inner):
                 lines.append(f"{pad}if {var} is not None:")
                 emit(inner, var, indent + 1, depth)
@@ -704,6 +709,14 @@ def _not_none(label: str) -> Check:
             raise _Refused(label, "NoneType")
 
     return check
+
+
+def _odd_offset(value: datetime) -> bool:
+    """Whether an aware datetime's UTC offset is not a whole number of minutes (or there is none): Pydantic's JSON
+    writer drops the seconds and microseconds of an offset, so the scan sends such a value to the Python-mode path,
+    whose writer keeps them."""
+    offset = value.utcoffset()
+    return offset is None or bool(offset.seconds % 60 or offset.microseconds)
 
 
 def _one_of(value: Any, values: tuple[Any, ...]) -> bool:

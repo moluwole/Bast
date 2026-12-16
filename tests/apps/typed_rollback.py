@@ -120,3 +120,21 @@ class PackWrongLiteral(Action):
     async def handle(self, ctx: Context) -> PackStatus:
         await _save("wrong-literal")
         return PackStatus.model_construct(label="x", status="ajar")
+
+
+class PackBlob(BaseModel):
+    """A `bytes` field: REST writes it as UTF-8 text, so bytes that are not UTF-8 have no JSON."""
+
+    label: str
+    data: bytes
+
+
+class PackBadBytes(Action):
+    """Saves a crate, then answers bytes that are not UTF-8 at a `bytes` field."""
+
+    policy = "public"
+    tool = True
+
+    async def handle(self, ctx: Context) -> PackBlob:
+        await _save("bad-bytes")
+        return PackBlob(label="x", data=b"\xff\xfe")

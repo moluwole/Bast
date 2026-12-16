@@ -267,6 +267,15 @@ class _Stamp:
 
 
 @dataclass(frozen=True, slots=True)
+class _Text:
+    """A `bytes` position: anything but `None`, and `bytes` there valid UTF-8, the only bytes JSON can hold (REST
+    writes them as text). Checked before the commit, so a value no door can write rolls back on GraphQL too, whose
+    presenter writes after it."""
+
+    label: str
+
+
+@dataclass(frozen=True, slots=True)
 class _OneOf:
     """One of a `Literal`'s values (Pydantic's Python-mode dump lets any value through there): equal to one, and
     of its type (`True` is not `1`)."""
@@ -315,7 +324,7 @@ class _Object:
     cls: type
 
 
-type _Node = _NotNone | _Stamp | _OneOf | _OrNone | _IsInstance | _Each | _Values | _Object
+type _Node = _NotNone | _Stamp | _Text | _OneOf | _OrNone | _IsInstance | _Each | _Values | _Object
 
 
 @dataclass(frozen=True, slots=True)
@@ -445,6 +454,8 @@ class _Compiler:
             return _OrNone(check) if None in args else check
         if tp is datetime or tp is date:
             return _Stamp(type_label(tp), tp is date)
+        if tp is bytes:
+            return _Text("bytes (UTF-8)")
         if isinstance(tp, type) and is_object_output(tp):
             return self.object(tp)
         if is_model_class(tp):
@@ -504,6 +515,7 @@ def _generate(root: _Node, plans: dict[type, _Plan], scan: bool) -> Callable[[An
     names: dict[type, str] = {cls: f"_o{index}" for index, cls in enumerate(plans)}
     constants: dict[str, Any] = {
         "_Failed": _Failed, "_DATETIME": datetime, "_UTC": UTC, "_odd_offset": _odd_offset, "_one_of": _one_of,
+        "_BYTES": bytes, "_utf8": _utf8,
     }
     lines: list[str] = []
 
@@ -546,6 +558,9 @@ def _generate(root: _Node, plans: dict[type, _Plan], scan: bool) -> Callable[[An
                 emit(inner, var, indent + 1, depth)
             case _IsInstance(cls):
                 lines.append(f"{pad}if not isinstance({var}, {constant(cls)}): raise _Failed")
+            case _Text():
+                lines.append(f"{pad}if {var} is None: raise _Failed")
+                lines.append(f"{pad}if {var}.__class__ is _BYTES and not _utf8({var}): raise _Failed")
             case _OneOf(values):
                 lines.append(f"{pad}if not _one_of({var}, {constant(values)}): raise _Failed")
             case _Each(kind, _, item):
@@ -640,6 +655,8 @@ class _Interpreter:
                 return _instance(cls, label)
             case _OneOf(values, label):
                 return _literal(values, label)
+            case _Text(label):
+                return _text(label)
             case _Each(kind, label, item):
                 return _collection(label, kind, None if item is None else self.check(item))
             case _Values(label, item):
@@ -706,6 +723,25 @@ def _not_none(label: str) -> Check:
     def check(value: Any) -> None:
         if value is None:
             raise _Refused(label, "NoneType")
+
+    return check
+
+
+def _utf8(value: bytes) -> bool:
+    """Whether `value` is valid UTF-8 (ASCII at once; the decode error, which names a byte, never leaves)."""
+    if value.isascii():
+        return True
+    try:
+        value.decode()
+    except UnicodeDecodeError:
+        return False
+    return True
+
+
+def _text(label: str) -> Check:
+    def check(value: Any) -> None:
+        if value is None or (value.__class__ is bytes and not _utf8(value)):
+            raise _Refused(label, type(value).__qualname__)
 
     return check
 

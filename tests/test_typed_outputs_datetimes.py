@@ -408,7 +408,7 @@ async def test_bytes_that_are_not_utf8_are_an_internal_error_naming_no_byte(
     assert result.failed_with("internal_error"), (via, result)
     assert "xff" not in str(result.raw.text if result.raw is not None else result.message), via
     logged = caplog.text + "".join(str(record.exc_info[1]) for record in caplog.records if record.exc_info)
-    assert "a bytes value in it is not UTF-8" in logged, via
+    assert "expected bytes (UTF-8), got bytes at data" in logged, via  # (the shape check finds it, before the commit)
     for leak in ("0xff", "\\xff", "\xff", "0xfe"):
         assert leak not in logged, (via, leak)
 
@@ -417,8 +417,8 @@ def test_bytes_that_are_not_utf8_are_a_mismatch_holding_no_value() -> None:
     from tests.apps.typed_datetimes import Blob
 
     render = JsonRenderer(Blob)
-    for attempt in (render, render.values):  # (`verify` leaves the spelling to the door: GraphQL's presenter)
-        with pytest.raises(ResultMismatch, match=r"a bytes value in it is not UTF-8 \(declared Blob\)") as raised:
+    for attempt in (render, render.values, render.verify):  # (`verify`: the check before GraphQL's commit)
+        with pytest.raises(ResultMismatch, match=r"Blob: expected bytes \(UTF-8\), got bytes at data") as raised:
             attempt(Blob(data=b"\xff"))
         assert raised.value.__cause__ is None and raised.value.__suppress_context__
         assert "xff" not in str(raised.value)

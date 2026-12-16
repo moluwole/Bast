@@ -14,9 +14,8 @@ an API client and names nothing in Python.
 
 import re
 import sys
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
-from collections.abc import Mapping
 from typing import Annotated, Any, Final, NoReturn, Self, cast
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator

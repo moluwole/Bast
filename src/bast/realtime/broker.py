@@ -80,7 +80,9 @@ class RedisBroker:
         try:
             await self._redis.publish(self._channel, orjson.dumps(message))
         except (RedisError, OSError) as exc:
-            logger.warning("Realtime: a publication was dropped, Redis could not be reached (%s)", exc)
+            logger.warning(
+                "Realtime: a publication was dropped, Redis could not be reached (%s)", type(exc).__name__
+            )
 
     async def close(self) -> None:
         if self._listener is not None:
@@ -103,7 +105,9 @@ class RedisBroker:
                     await self._handle(received)
             except (RedisError, OSError) as exc:
                 self._subscribed.clear()
-                logger.warning("Realtime: Redis subscription lost (%s); retrying in %.1f s", exc, backoff)
+                logger.warning(
+                    "Realtime: Redis subscription lost (%s); retrying in %.1f s", type(exc).__name__, backoff
+                )
             except Exception:  # anything else must not end the subscriber for good (CancelledError still does)
                 self._subscribed.clear()
                 logger.exception("Realtime: the Redis subscriber failed; retrying in %.1f s", backoff)

@@ -399,6 +399,16 @@ names turned off. `auth_actions` needs the `auth` feature.
 `authenticated` actions still work for the app's own tokens), the roles, and the actions of other features
 (organizations, MCP tokens, the sign-in pages of `views`).
 
+Two of those need care when you replace an action:
+
+- **The `views` sign-in form keeps Bast's rules.** The cookie sign-in (`sign_in`) is not switchable. With `views`
+  on, it still signs in anyone who gives a right email and password, checked by Bast's rules and not your
+  `login`'s. If your `login` adds a lockout, a second factor or other checks of its own, the sign-in form gets
+  around them: keep `views` off, or make sure nothing relies on its form.
+- **Refresh tokens need a `refresh`.** Turning `refresh` off while Bast's `login` stays on leaves `login` issuing
+  refresh tokens that nothing accepts, so sessions cannot be renewed. Turn `login` off too, or serve your own
+  `refresh`.
+
 **Serving your own under the same name.** An action of yours may take a built-in's name. It is accepted when your
 module is imported, and served once Bast's is off:
 

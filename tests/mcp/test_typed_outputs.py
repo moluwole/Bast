@@ -45,6 +45,19 @@ async def test_tools_list_has_output_schema(typed: Bast) -> None:
     assert "DepotError" in orjson.dumps(schema).decode()
 
 
+async def test_a_self_referencing_root_has_an_object_output_schema(typed: Bast) -> None:
+    tools = await listed(typed)
+    schema = tools["grow_branch"].output_schema
+    assert schema is not None
+    assert schema["type"] == "object" and "$ref" not in schema
+    assert set(schema["properties"]) == {"label", "children"}
+    assert "Branch" in schema["$defs"]  # kept: the nested references point into it
+    async with running(typed), mcp_client(typed) as client:
+        result = await client.call_tool("grow_branch", {})  # the SDK client checks the content against the schema
+    assert result.is_error is not True
+    assert result.structured_content == {"label": "root", "children": [{"label": "leaf", "children": []}]}
+
+
 async def test_optional_list_and_leaf_roots_have_no_output_schema(typed: Bast) -> None:
     tools = await listed(typed)
     for name in ("maybe_summary", "many_summaries", "plain_text"):

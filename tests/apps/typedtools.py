@@ -104,3 +104,20 @@ class KeysRoot(Action):
     async def handle(self, ctx: Context) -> Keys:
         value: Any = {"name": "North", "leaked_key": "inferred-value"}
         return value
+
+
+class Branch(BaseModel):
+    """A self-referencing class: Pydantic's JSON Schema for it is a bare `$ref` at the root."""
+
+    label: str
+    children: list["Branch"] = []
+
+
+class GrowBranch(Action):
+    """Answer a self-referencing result."""
+
+    policy = "public"
+    tool = True
+
+    async def handle(self, ctx: Context) -> Branch:
+        return Branch(label="root", children=[Branch(label="leaf")])

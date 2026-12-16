@@ -2,7 +2,7 @@
 
 import re
 from collections.abc import Iterable, Sequence
-from typing import Annotated, Any, Final, get_args, get_origin
+from typing import Annotated, Any, Final, cast, get_args, get_origin
 
 from mcp.types import Tool, ToolAnnotations
 from pydantic import TypeAdapter
@@ -63,11 +63,20 @@ def tool_definitions(specs: Sequence[ActionSpec]) -> list[Tool]:
     ]
 
 
+_declares: dict[str, tuple[ActionSpec, bool]] = {}
+
+
 def declares_output_schema(spec: ActionSpec) -> bool:
     """Whether the tool declares an output schema, so its result carries structured content: only when the
     action is declared to return one object class (a Pydantic model, a dataclass or a TypedDict), not an
-    optional one nor a list of them (MCP wants an object at the root of the schema)."""
-    return is_object_output(_root(spec.output_type))
+    optional one nor a list of them (MCP wants an object at the root of the schema). Decided once per spec,
+    kept by action name (bounded by the registry, as `serialization.renderer_of`)."""
+    held = _declares.get(spec.name)
+    if held is not None and held[0] is spec:
+        return held[1]
+    found = is_object_output(_root(spec.output_type))
+    _declares[spec.name] = (spec, found)
+    return found
 
 
 def _root(tp: Any) -> Any:
@@ -80,7 +89,22 @@ def _output_schema(spec: ActionSpec) -> dict[str, Any] | None:
     """The JSON Schema of what the tool returns (its serialization shape), when it declares one."""
     if not declares_output_schema(spec):
         return None
-    return TypeAdapter(_root(spec.output_type)).json_schema(mode="serialization")
+    return _inline_root_ref(TypeAdapter(_root(spec.output_type)).json_schema(mode="serialization"))
+
+
+_LOCAL_DEFS: Final = "#/$defs/"
+
+
+def _inline_root_ref(schema: dict[str, Any]) -> dict[str, Any]:
+    """A schema whose root is a bare `$ref` into `$defs` (Pydantic's form for a self-referencing class) with
+    the definition copied onto the root, `$defs` kept for the nested references: MCP wants `"type":
+    "object"` at the root of an output schema. As the MCP SDK's own `func_metadata._inline_root_ref`."""
+    ref = schema.get("$ref")
+    if not isinstance(ref, str) or not ref.startswith(_LOCAL_DEFS):
+        return schema
+    definition = cast(dict[str, Any], schema["$defs"][ref.removeprefix(_LOCAL_DEFS)])
+    siblings = {key: value for key, value in schema.items() if key != "$ref"}
+    return {**definition, **siblings}
 
 
 def _hints(spec: ActionSpec) -> ToolAnnotations | None:

@@ -50,6 +50,18 @@ imported. With no features, Bast is a plain action server, with no database and 
 Order in the list does not matter. Bast always loads features in dependency order. Each feature's
 full story is in [Features](features/index.md).
 
+### Doors
+
+Both doors, REST under `/api` and GraphQL at `/graphql`, are on by default. An app whose clients use only
+one turns the other off with a second list in `config/app.py`:
+
+```python
+doors: list[str] = ["graphql"]  # no REST door: every /api path is a 404
+```
+
+`/health` is always served, and the MCP and WebSocket doors follow their features. What a door turned off
+changes, and what needs which door: [Turning a door off](architecture/doors.md#turning-a-door-off).
+
 ### Turning on the database and sign-in
 
 The notes app needs somewhere to keep notes and a way to know who wrote them, so it needs
@@ -368,7 +380,7 @@ schedule.
 
 ## Configuring in code
 
-`Bast(...)` takes three optional arguments that override the files. They are mostly useful in
+`Bast(...)` takes optional arguments that override the files. They are mostly useful in
 tests and in apps laid out as a package:
 
 <!-- skip: next "needs a project's models, policies and actions packages" -->
@@ -380,6 +392,9 @@ app = Bast(modules=["models", "policies", "actions"], features=["database"])
 
 # settings from code (tests); fields you do not pass are still read from the environment and .env
 app = Bast(modules=[...], settings=Settings(database_url="sqlite+aiosqlite:///:memory:"))
+
+# the doors from code instead of config/app.py: GraphQL only
+app = Bast(modules=[...], features=["database"], doors=["graphql"])
 
 # a config package somewhere other than ./config (an app inside a package)
 app = Bast(modules=["myshop.models", ...], config_package="myshop.config")
@@ -413,6 +428,7 @@ see, and the fix for each:
 | `'mail' with 'jobs' needs an APP_KEY of at least 32 bytes` | `panther generate:key --force` |
 | `'mail' with 'jobs' needs: pip install 'Bast[jobs]'` | Install the extra: queued mail is encrypted with `cryptography` |
 | `<Model> needs the 'database' feature` | A model exists but `database` is off: add it |
+| `config/app.py: unknown door 'x' (the doors are rest, graphql)` | `doors` names only `rest` and `graphql`; `mcp`, `storage` and `realtime` are features, and `/health` is always served |
 | `Unregistered policies: ...` | Register each named policy; see [Policies](policies.md) |
 
 Three warnings do not stop the app:

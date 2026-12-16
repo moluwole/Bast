@@ -1,6 +1,6 @@
 # REST, GraphQL, MCP and WebSocket doors
 
-Bast serves every action through two doors, REST and GraphQL. Neither is hand-written per action.
+Bast serves every action through two doors, REST and GraphQL (an app may [turn one off](#turning-a-door-off)). Neither is hand-written per action.
 Both are generated from the same list of `ActionSpec`s when the app is built, and both call
 `run_action` ([the pipeline](action-pipeline.md)). This page says how the generation works, what the
 two doors have in common and where they differ.
@@ -30,6 +30,60 @@ flowchart LR
     gql --> shared
     shared --> run["run_action<br/>pipeline.py"]
 ```
+
+## Turning a door off
+
+Every app serves both doors unless it says otherwise. An app whose clients use only one of them can turn
+the other off, so there is no second door to guard, test and keep in step:
+
+```python
+# config/app.py
+features = ["database", "auth", "organizations"]
+doors = ["graphql"]  # no REST door; "rest" alone would turn GraphQL off
+```
+
+`Bast(doors=["graphql"])` does the same in code, and wins over the file (read like `middleware`: an app
+given `features=[...]` without a `config_package` reads no file). Leaving `doors` out means both,
+`["rest", "graphql"]`, so an app that never sets it is unchanged. `doors = []` turns both off: an app
+that serves its actions only over MCP or the WebSocket door.
+
+What changes when a door is off:
+
+- **It has no route at all.** With REST off nothing is mounted under `/api`, so every `/api/...` path,
+  with any method, is the app's plain `404 not_found`, never a `405`, `401` or `403`. With GraphQL off,
+  `/graphql` is a `404`, and the GraphQL subscriptions WebSocket at `/graphql` is not served either.
+  The GraphQL schema is still built (its names are still checked); the REST routes are not even planned,
+  so a REST route clash does not stop a GraphQL-only app.
+- **Everything scoped by door follows.** `Bast.doors` is the action doors on and `Bast.served_doors` every
+  door served (the names `Middleware(doors=...)` takes). The cross-site guard covers only the doors served
+  (none at all when it serves neither door nor `storage`), and a `Middleware(doors=["rest"])` in an app
+  without REST is a start-up error.
+
+What does not change:
+
+- **The actions.** The same served actions run, with the same caller steps, policies and audit, on every door
+  still on. Caller steps belong to the `auth` and `organizations` features, not to REST, so the MCP door
+  (`mcp`) and the WebSocket door (`realtime`) work the same with REST off.
+- **`/health`** is always served. `mcp`, `storage` (its signed links) and `realtime` (`/realtime`) follow
+  their features, not `doors`.
+- **`/api` stays reserved** for pages (`views`): a page still may not take `/api`, so turning REST back on
+  can never shadow one.
+
+Nothing in Bast needs the REST door. What needs which door:
+
+| Needs | Door |
+|---|---|
+| GraphQL subscriptions (`realtime` with subscription actions) | GraphQL |
+| `ETag` and `304` on reads (`cache`) | REST: GraphQL answers every read in full |
+| A rate limit with `doors=("rest",)` | REST: with REST off it could never count, so a limit whose doors are all off is a start-up error |
+
+Start-up refuses, with a `ConfigurationError` that says where the value came from: anything but a list
+of door names (a bare string like `"graphql"` too), an unknown name, a name listed twice, `"health"`
+(always served), and `"mcp"`, `"storage"` or `"realtime"` (each is turned on or off in `features`).
+
+In tests, `TestClient.call` goes through REST by default, or through GraphQL when the app serves no REST
+door, so a GraphQL-only app's tests need no `via=`. Asking for a door that is off (`via="rest"`) is a
+`LookupError` that says the door is turned off, and `bast.testing.doors_for` lists only the doors on.
 
 ## What the doors share
 

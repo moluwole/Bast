@@ -52,7 +52,7 @@ from bast.errors import (
 )
 from bast.models import registry
 from bast.models.base import Model
-from bast.models.on_delete import expunge_cascaded, run_delete_actions
+from bast.models.on_delete import emulate_delete_actions, expunge_cascaded, run_delete_actions
 from bast.models.query import _execute  # pyright: ignore[reportPrivateUsage]
 from bast.settings import get_settings
 from bast.subscriptions import record_change
@@ -105,7 +105,10 @@ def _parameter_count(conditions: Iterable[ColumnElement[Any]]) -> int:
 
 
 async def save(obj: Model) -> None:
-    """Insert or update `obj` and flush it, so generated values (`id`, timestamps) are set."""
+    """Insert or update `obj` and flush it, so generated values (`id`, timestamps) are set.
+
+    NotFound when its row is gone (the UPDATE matched nothing: a StaleDataError), e.g. a child an ON DELETE
+    cascade deleted after it was loaded."""
     ctx = current_context()
     session = ctx.session
     was_attached = obj in session
@@ -353,6 +356,7 @@ def _before_flush(session: Session, flush_context: UOWTransaction, instances: It
 
 event.listen(BastSession, "before_flush", _before_flush)
 event.listen(BastSession, "after_flush_postexec", expunge_cascaded)
+event.listen(Model, "before_delete", emulate_delete_actions, propagate=True)
 
 
 def _check_organization(ctx: Context | None, obj: Model, state: InstanceState[Any]) -> int:

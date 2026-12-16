@@ -17,8 +17,9 @@ from sqlalchemy.exc import PendingRollbackError
 from bast import Model, field
 from bast._context import context, system
 from bast.database import Database
-from bast.errors import BastError, InvalidInput
+from bast.errors import BastError, InvalidInput, PolicyDenied
 from bast.models import on_delete, registry
+from bast.organizations import Organization
 from tests.conftest import ALL_FEATURES
 
 pytestmark = pytest.mark.filterwarnings("ignore:This declarative base already contains a class")
@@ -76,10 +77,18 @@ class Shapes:
             class Meta:
                 global_model = True
 
+        class OdbProject(Model):  # a tenant parent and its tenant child
+            name: str
+
+        class OdbTask(Model):
+            name: str
+            project: OdbProject | None = field(on_delete="set_null")
+
         registry.configure(features=ALL)
+        self.Project, self.Task = OdbProject, OdbTask
         self.User, self.Folder, self.Doc = OdbUser, OdbFolder, OdbDoc
         self.Pin, self.Remark, self.Lone = OdbPin, OdbRemark, OdbLone
-        self.all: list[type[Model]] = [OdbUser, OdbFolder, OdbDoc, OdbPin, OdbRemark, OdbLone]
+        self.all: list[type[Model]] = [OdbUser, OdbFolder, OdbDoc, OdbPin, OdbRemark, OdbLone, OdbProject, OdbTask]
 
 
 @pytest.fixture
@@ -366,3 +375,31 @@ async def test_a_flush_without_referrers_runs_no_extra_statement(database: Datab
         finally:
             event.remove(database.engine.sync_engine, "before_cursor_execute", record)
     assert len(statements) == 1 and statements[0].lstrip().upper().startswith("DELETE"), statements
+
+
+async def test_a_foreign_parent_is_refused_before_any_action(database: Database, m: Shapes) -> None:
+    async with context(actor=SYSTEM, org=None) as ctx:
+        acme, other = Organization(name="Acme", slug="acme"), Organization(name="Other", slug="other")
+        ctx.session.add_all([acme, other])
+    async with context(actor=SYSTEM, org=acme.id) as ctx:
+        project = m.Project(name="p")
+        ctx.session.add(project)
+        await ctx.session.flush()
+        task = m.Task(name="t", project_id=project.id)
+        ctx.session.add(task)
+    statements: list[str] = []
+
+    def record(conn: Any, cursor: Any, statement: str, *args: Any) -> None:
+        statements.append(statement)
+
+    with pytest.raises(PolicyDenied):
+        async with context(actor=SYSTEM, org=other.id):
+            event.listen(database.engine.sync_engine, "before_cursor_execute", record)
+            try:
+                await project.delete()
+            finally:
+                event.remove(database.engine.sync_engine, "before_cursor_execute", record)
+    assert not [s for s in statements if s.lstrip().upper().startswith(("UPDATE", "DELETE"))], statements
+    async with context(actor=SYSTEM, org=acme.id):
+        kept = await m.Task.find(task.id)
+        assert kept is not None and getattr(kept, "project_id") == project.id

@@ -6,17 +6,19 @@ to the same table, and any self-reference with one (error 1785), and has no REST
 On those, and on SQLite (whose foreign keys Bast does not enforce), Bast runs the action itself when a model is
 deleted (`EMULATED_ON_DELETE`), from `ModelInfo.referrers`: every belongs-to with an action that targets it.
 
-`run_delete_actions` runs in the flush (`persistence._before_flush`), after Bast's checks of the deletes:
+`run_delete_actions` runs in `persistence._before_flush`, after Bast's checks of the deletes, and
+`emulate_delete_actions` in each Bast model's `before_delete`, inside the flush:
 
-- On every database it fixes up the children already loaded in the session: a set_null reference reads None
-  (as committed state, no I/O), and a cascaded child is taken out of the session once the flush succeeds (at
-  once if it has unsaved changes, which would otherwise be written to a row that is gone).
-- On `EMULATED_ON_DELETE` dialects it runs the action with plain table statements on the flush's connection
-  (no ORM, no scoped query, so no flush recursion and no organization filter, as the database's own action):
-  set_null nulls the column, cascade deletes the children after acting on their own referrers, restrict does
-  nothing (SQL Server's NO ACTION refuses the parent's DELETE; SQLite enforces nothing). Ids go in chunks
-  within the dialect's bind-parameter budget. A refused statement fails the flush exactly as a refused row of
-  the flush itself does: the transaction is rolled back and the session must be rolled back before reuse.
+- On every database `run_delete_actions` fixes up the children already loaded in the session: a set_null
+  reference reads None (as committed state, no I/O), and a cascaded child is taken out of the session once the
+  flush succeeds (at once if it has unsaved changes, which would otherwise be written to a row that is gone).
+- On `EMULATED_ON_DELETE` dialects `emulate_delete_actions` runs the action just before the model's DELETE,
+  with plain table statements on the flush's own connection (no ORM, no scoped query, so no flush recursion
+  and no organization filter, as the database's own action): set_null nulls the column, cascade deletes the
+  children after acting on their own referrers, restrict does nothing (SQL Server's NO ACTION refuses the
+  parent's DELETE; SQLite enforces nothing). Ids go in chunks within the dialect's bind-parameter budget. A
+  refused statement is a refused statement of the flush itself: the flush rolls the transaction back and the
+  session must be rolled back before reuse.
 
 Rows the action changes get no audit entry, no realtime event and no search-index update, as with the
 database's own action.
@@ -30,9 +32,8 @@ from typing import TYPE_CHECKING, Any, Final
 from sqlalchemy import Connection, ForeignKeyConstraint, delete, select, update
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.ext.compiler import compiles
-from sqlalchemy.orm import InstanceState, Session, UOWTransaction
+from sqlalchemy.orm import InstanceState, Session, UOWTransaction, object_session
 from sqlalchemy.orm.attributes import set_committed_value
-from sqlalchemy.util import safe_reraise
 
 from bast.models.fields import OnDelete
 
@@ -85,21 +86,24 @@ _CHUNK: int = 1000
 _EXPUNGE_KEY: Final = "bast_on_delete_expunge"
 """`session.info`: the cascaded children loaded in the session, taken out once the flush succeeds."""
 
+_PENDING_KEY: Final = "bast_on_delete_pending"
+"""`session.info`: on an emulated dialect, the flush's `_Run`, whose `pending` roots `before_delete` acts on."""
+
 
 @dataclass
 class _Run:
     """One flush's delete actions."""
 
     session: Session
-    emulate: bool
     chunk: int
     visited: set[tuple[str, Any]]
+    pending: "dict[type[Model], list[Any]]" = field(default_factory=dict["type[Model]", list[Any]])
     connection: Connection | None = None
     loaded: dict[type, list[Any]] | None = None
     expunge: list[Any] = field(default_factory=list[Any])
 
     def instances(self, model: type) -> list[Any]:
-        """The instances of `model` in the session's identity map (indexed once per flush)."""
+        """The instances of `model` in the session's identity map (indexed once per phase)."""
         if self.loaded is None:
             self.loaded = {}
             for obj in self.session.identity_map.values():
@@ -108,9 +112,11 @@ class _Run:
 
 
 def run_delete_actions(session: Session) -> None:
-    """Run the `on_delete` actions of the models deleted in this flush (see the module docstring). Sync: it
-    runs inside `before_flush`."""
+    """The in-memory part of the `on_delete` actions of the models deleted in this flush, and, on an emulated
+    dialect, the plan `emulate_delete_actions` runs (see the module docstring). Sync: it runs inside
+    `before_flush`, so after Bast's checks of the deletes and before any statement of the flush."""
     session.info.pop(_EXPUNGE_KEY, None)  # left by a flush that failed
+    session.info.pop(_PENDING_KEY, None)
     if not session.deleted:
         return
     from bast.models.base import Model
@@ -133,28 +139,37 @@ def run_delete_actions(session: Session) -> None:
     from bast.models.persistence import bind_parameter_budget  # lazy: persistence imports the registry
 
     dialect = dialect_name(session)
-    run = _Run(session, dialect in EMULATED_ON_DELETE, max(1, min(_CHUNK, bind_parameter_budget(dialect))), visited)
-    if run.emulate:
-        # The flush's own subtransaction, as `Session._flush` opens it: a refused statement rolls the whole
-        # transaction back and leaves the session needing a rollback, like any refused row of the flush.
-        transaction = session._autobegin_t()._begin()  # pyright: ignore[reportPrivateUsage]
-        try:
-            run.connection = session.connection()
-            for model, ids in roots.items():
-                _act(run, model, ids)
-        except BaseException:
-            with safe_reraise():
-                transaction.rollback(_capture_exception=True)
-        transaction.commit()
-    else:
-        for model, ids in roots.items():
-            _act(run, model, ids)
+    chunk = max(1, min(_CHUNK, bind_parameter_budget(dialect)))
+    run = _Run(session, chunk, set(visited))
+    for model, ids in roots.items():
+        _act(run, model, ids)  # loaded instances only: no I/O
+    if dialect in EMULATED_ON_DELETE:
+        session.info[_PENDING_KEY] = _Run(session, chunk, visited, pending=roots, expunge=run.expunge)
     if run.expunge:
         session.info[_EXPUNGE_KEY] = run.expunge
 
 
+def emulate_delete_actions(mapper: Any, connection: Connection, target: "Model") -> None:
+    """`before_delete` of every Bast model: on an emulated dialect, the first deleted instance of a model runs
+    the actions for every row of that model deleted in this flush, on the flush's own connection, just before
+    the model's DELETE. A refused statement fails the flush, which rolls the transaction back."""
+    session = object_session(target)
+    if session is None:
+        return
+    run: _Run | None = session.info.get(_PENDING_KEY)
+    if run is None:
+        return
+    ids = run.pending.pop(type(target), None)
+    if ids is None:
+        return
+    run.connection = connection
+    run.loaded = None  # the identity map may have changed since `before_flush`
+    _act(run, type(target), ids)
+
+
 def _act(run: _Run, model: "type[Model]", ids: list[Any]) -> None:
-    """Act on every referrer of `model` for its rows `ids` (being deleted)."""
+    """Act on every referrer of `model` for its rows `ids` (being deleted). Without a connection only the loaded
+    instances are fixed up; with one (inside the flush) the statements run too."""
     wanted = set(ids)
     for referrer in model.__bast__.referrers:
         child = referrer.model
@@ -200,13 +215,13 @@ def _act(run: _Run, model: "type[Model]", ids: list[Any]) -> None:
                 run.connection.execute(delete(table).where(table.c.id.in_(chunk)))
         gone = set(fresh)
         for obj in run.instances(child):
-            if obj in run.session.deleted or sa_inspect(obj).identity is None:
+            identity = sa_inspect(obj).identity
+            if obj in run.session.deleted or identity is None or identity[0] not in gone:
                 continue
-            if sa_inspect(obj).identity[0] in gone:
-                if run.session.is_modified(obj):
-                    run.session.expunge(obj)  # its changes would be written to a row that is gone
-                else:
-                    run.expunge.append(obj)
+            if run.connection is None and run.session.is_modified(obj):
+                run.session.expunge(obj)  # before the flush: its changes would be written to a row that is gone
+            else:
+                run.expunge.append(obj)  # inside the flush its UPDATE, if any, already ran
 
 
 def _chunks(ids: list[Any], size: int) -> Iterator[list[Any]]:
@@ -216,6 +231,7 @@ def _chunks(ids: list[Any], size: int) -> Iterator[list[Any]]:
 
 def expunge_cascaded(session: Session, flush_context: UOWTransaction) -> None:
     """After a successful flush: take the cascaded children that were loaded out of the session."""
+    session.info.pop(_PENDING_KEY, None)
     cascaded: Iterable[Any] = session.info.pop(_EXPUNGE_KEY, ())
     for obj in cascaded:
         if obj in session:

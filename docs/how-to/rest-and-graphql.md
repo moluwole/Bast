@@ -72,7 +72,8 @@ door and how to call it from `curl` and from Python.
     {"data": {"importNotes": {"imported": 2}}}
     ```
 
-    A `dict` result is the `JSON` scalar, so it takes no sub-selection.
+    A `dict` result is the `JSON` scalar, so it takes no sub-selection. To select fields of a result, return a
+    model: see [typed results](#typed-results-payloads-value-objects-and-read-models).
 
 3. **Call it from Python.** `httpx` is enough for either door:
 
@@ -142,10 +143,266 @@ kebab-case (`order_items` becomes `order-items`).
 - An exposed model has a `Query` field for the list (`notes(first: 1) { items { id } nextCursor }`) and
   one for a record (`note(id: 1) { id }`), and a `Mutation` field for each write.
 - A pydantic or `TypedDict` parameter becomes an input type named `<ClassName>Input`.
+- A pydantic model, dataclass or `TypedDict` result becomes an object type named after the class, so the query
+  selects its fields. A `dict` result is the `JSON` scalar. See [typed results](#typed-results-payloads-value-objects-and-read-models).
 - A record parameter becomes `<param>Id` on an action (`pinNote(noteId: 1)`) and `id` on a model's `get`.
 - The query is `POST /graphql` with a JSON body holding `query` and optionally `variables`.
 - With the `realtime` feature, a model that sets `Meta.subscriptions` also has `Subscription` fields
   (`noteCreated`, `noteUpdated(id)`, `noteDeleted(id)`), served over a WebSocket at `/graphql`. See below.
+
+## Typed results: payloads, value objects and read models
+
+An action can return more than a record. A Pydantic model, a dataclass or a `TypedDict` in the return
+annotation is a named GraphQL object type, so a client selects exactly the fields it wants. REST, MCP and the
+WebSocket answer the same declared shape. This is how a mutation returns a payload that holds a record and a
+list of errors:
+
+```python
+# actions/create_warehouse.py
+from pydantic import BaseModel
+
+from bast import Action, Context
+
+from models.warehouses import Warehouse
+
+
+class UserError(BaseModel):
+    """A problem with the input, for the client to show."""
+
+    code: str
+    field: str | None
+    message: str
+
+
+class CreateWarehousePayload(BaseModel):
+    warehouse: Warehouse | None
+    errors: list[UserError]
+
+
+class CreateWarehouse(Action):
+    """Create a warehouse, or say what is wrong with the name."""
+
+    policy = "warehouses.create"
+
+    async def handle(self, ctx: Context, name: str) -> CreateWarehousePayload:
+        if name.strip().lower() == "main":
+            return CreateWarehousePayload(
+                warehouse=None, errors=[UserError(code="taken", field="name", message="Name taken")]
+            )
+        warehouse = Warehouse(name=name)
+        await warehouse.save()
+        return CreateWarehousePayload(warehouse=warehouse, errors=[])
+```
+
+`Warehouse` is a Bast model, so it can sit inside the payload. The schema has:
+
+```graphql
+type CreateWarehousePayload {
+  warehouse: Warehouse
+  errors: [UserError!]!
+}
+```
+
+A client selects into both fields:
+
+```graphql
+mutation {
+  createWarehouse(name: "North") {
+    warehouse { id name }
+    errors { code field message }
+  }
+}
+```
+
+```json
+{"data": {"createWarehouse": {"warehouse": {"id": 1, "name": "North"}, "errors": []}}}
+```
+
+Over REST the same action answers `{"warehouse": {...}, "errors": [...]}`, with snake_case keys. Put the
+problems a client can fix in `errors`, and raise a `BastError` when the call itself must fail.
+
+### How a class becomes a type
+
+- **The type is named after the class.** `UserError` is `UserError`. One class is one type, however many
+  actions use it. The class docstring is the type's description.
+- **A field is camelCase.** The fields of a model and its computed fields, every field of a dataclass and every
+  key of a `TypedDict` are fields of the type, except a field marked `exclude=True` (`Field(exclude=True)`,
+  as a default or in `Annotated`), which REST never sends either.
+- **`list[X]` is a list.** `errors: list[UserError]` is `[UserError!]!`.
+- **The class can be the whole result,** or sit behind `| None` or in a `list[...]`. Behind `| None` the
+  action may answer `null`.
+- **A class used as an input and as a result is two types.** The input is `UserErrorInput` and the result
+  is `UserError`.
+
+```python
+from dataclasses import dataclass
+from typing import NotRequired, TypedDict
+
+
+@dataclass
+class Count:
+    total: int
+    note: str | None = None
+
+
+class Summary(TypedDict):
+    """Totals."""
+
+    count: Count
+    label: NotRequired[str]
+    tags: list[str]
+```
+
+```graphql
+type Count {
+  total: Int!
+  note: String
+}
+
+"""Totals."""
+type Summary {
+  count: Count!
+  label: String
+  tags: [String!]!
+}
+```
+
+### Nullability
+
+A field of a result class is non-null unless its type says otherwise:
+
+- `warehouse: Warehouse | None` is nullable. `errors: list[UserError]` is `[UserError!]!`.
+- A `TypedDict` key marked `NotRequired`, or any key of a `total=False` class, is nullable. A key the action
+  leaves out is `null`. This holds under `from __future__ import annotations` too: Bast reads `NotRequired` and
+  `Required` from the resolved annotations.
+- **Root fields stay nullable,** as for every other action. If the action fails, the field is `null`, its
+  siblings keep their data and the error is in `errors`.
+
+### A record inside a result
+
+A Bast model inside a result is its usual object type. It keeps its output fields: a hidden field never
+appears, and a public id is an `ID`. Its relations are loaded under the caller's policies, as at the top
+level, so a related record the caller may not read is `null` with its own `forbidden` error and the rest of the
+result is unaffected. It is the same on every door: REST, MCP and the WebSocket dump the record through its
+output model, so a hidden field never leaves in a payload either.
+
+The other way does not work: a Bast model cannot be a field of an input class, because no client can send a
+record. Such an action is refused at start with a `ConfigurationError` that says to take the record's id.
+
+### Recursion
+
+A class may refer to itself, or to another result class that refers back. GraphQL allows cycles in output
+types, and the value is finite:
+
+```python
+class Treenode(BaseModel):
+    label: str
+    children: list["Treenode"] = []
+```
+
+```graphql
+type Treenode {
+  label: String!
+  children: [Treenode!]!
+}
+```
+
+A value that holds itself (`node.children = [node]`) is refused, see [the value must match its
+type](#the-value-must-match-its-declared-type).
+
+### Naming a type
+
+`bast.graphql_name` is a class decorator. It renames the type, not the class:
+
+```python
+import bast
+
+
+@bast.graphql_name("CreateWarehouseResult")
+class CreateWarehousePayload(BaseModel):
+    warehouse: Warehouse | None
+    errors: list[UserError]
+```
+
+The name is not inherited: a subclass is named after itself unless it is decorated too. The name must be a
+valid GraphQL name (letters, digits and underscores, not starting with a digit nor with `__`):
+`graphql_name("bad-name")` is a `ConfigurationError`.
+
+Two types with one name are a `ConfigurationError` when the app starts. That covers two classes with the
+same name, a class and a model, a class and a generated name such as `OrderPage` or `NewNoteInput`, and a
+reserved name such as `Query`. Rename one with `bast.graphql_name`.
+
+### What stays `JSON`
+
+Where GraphQL cannot follow a class, it stays the `JSON` scalar, dumped as REST dumps it, and takes no
+sub-selection. A `JSON` result is whole: the client cannot choose its fields.
+
+- A class with a custom serializer: a `model_serializer`, a `field_serializer`, or a `PlainSerializer` or
+  `WrapSerializer` on a field. The class is `JSON` as a whole.
+- A class with a field name that is not a valid GraphQL name, or two fields that are one name in camelCase
+  (`unit_price` and `unitPrice`).
+- A class with a field that uses `exclude_if`, which REST sends for some values only. The class is `JSON` as a
+  whole, so the field is present on GraphQL exactly when REST sends it.
+- A class with no fields (an empty acknowledgement): GraphQL has no object type without fields.
+- A field typed with `SerializeAsAny` (`SerializeAsAny[Base]`, `list[SerializeAsAny[Base]]`), for that field only.
+  REST sends each value's own fields, a subclass's included, which no GraphQL type can follow, so the field is
+  `JSON` with REST's value.
+- A union of two or more object classes (`UserError | Count`).
+- A dataclass or `TypedDict` that renames a field by an alias. The key REST sends cannot be known there.
+- A `dict` result, and any other result that is not a model, a page, an object class or a scalar.
+
+A field whose type has no GraphQL shape is `JSON` for that field only, and the rest of the class is typed:
+`meta: dict[str, Any]` is `meta: JSON!`. A field of a Pydantic model whose annotation cannot be resolved is
+`JSON` the same way. A dataclass or `TypedDict` with such a field is `JSON` as a whole.
+
+### The value must match its declared type
+
+The annotation is the contract, and every door holds the action to it:
+
+- Where a Pydantic model or a dataclass is declared, the action must return an instance of it. An instance of
+  a subclass is fine, and only the declared fields leave.
+- Where a `TypedDict` is declared, the action returns a `dict`. Only the declared keys leave: an undeclared
+  key is dropped.
+- A leaf must match its annotation: a `str` for `str`, an `int` for `int`, a `list` for `list[...]`, and one
+  of the values for a `Literal` (`"open"` or a `StrEnum` member equal to it for `Literal["open", "shut"]`,
+  never `"ajar"`; `True` is not `1`).
+- `None` only where the type is optional, and every required key of a `TypedDict`.
+
+Anything else, such as a plain `dict` returned for a model, is refused on every door as `internal_error`: a
+`500` over REST, a `null` root field with that code over GraphQL, a tool error over MCP. The value is never
+sent. The check runs in the pipeline, before the action commits, so the action's writes roll back and its
+audit entry says "failed", whichever door it came through. The log names the action and the types and never the values. Bast does not build the
+model from the dict, because that would run its validators while the answer is written. Return the model.
+
+### REST, MCP and the WebSocket
+
+REST sends the JSON of the declared type, so the body has the declared fields and nothing else: snake_case
+keys, a `Decimal` as a string, datetimes in ISO 8601. A datetime is spelled as in any other result, on every
+door: a naive one is taken as UTC and written with `Z` (`2026-01-01T00:00:00Z`), an aware one in UTC with `Z`,
+any other offset as it is. GraphQL's `DateTime` fields and `JSON` leaves use the same spelling.
+
+The result is dumped once by its declared type in Python mode, then written as JSON by Bast's rules. So a
+serializer that Pydantic runs only in JSON mode cannot apply, and the app refuses to start when a result class
+has one, naming the action and the class:
+
+- a `field_serializer`, `model_serializer`, `PlainSerializer` or `WrapSerializer` with `when_used="json"` or
+  `"json-unless-none"`. Use the default, `when_used="always"`, or `"unless-none"`;
+- a `ser_json_*` setting other than the default in a model's, dataclass's or `TypedDict`'s config
+  (`ser_json_timedelta`, `ser_json_temporal`, `ser_json_bytes`, `ser_json_inf_nan`).
+
+MCP does the same, and tells the client the shape. A tool whose action returns an object class declares an
+`outputSchema`, the JSON Schema of that class, and every result carries `structuredContent` with the same
+JSON as the text item. This holds when the return type is one object class. A tool that returns `X | None`,
+`list[X]`, a model, a `dict` or a scalar declares no output schema and sends text only. See [MCP](../features/mcp.md#what-a-tool-returns).
+
+### Known gaps
+
+- A Pydantic model with `extra="allow"` sends its extra fields over REST, but they cannot be selected on
+  GraphQL: the type has the declared fields only.
+- GraphQL's `Int` is 32 bits, as it is for a model's fields. An `int` field beyond that range fails over
+  GraphQL. REST, MCP and the WebSocket send it as a number, of any size (beyond 64 bits too).
+- A serializer that runs only in JSON mode, and a `ser_json_*` setting, are refused in a result class (see
+  above), not applied.
 
 ## Subscribe to changes over GraphQL
 
@@ -232,6 +489,7 @@ Both calls above answer `imported: 2` and the notes appear in `GET /api/notes`.
 | `405 method_not_allowed` | The path exists but not for that method. An action is always `POST`; the `Allow` header lists what works |
 | `422` with `extra_forbidden` | A parameter the action does not take. Check the name and spelling |
 | `422` `... is given by the URL and may not be sent again` | Take the id out of the body |
+| GraphQL `bad_request`: `Field ... must have a selection of subfields` | The action returns a model, dataclass or `TypedDict`, which is an object type. Select its fields: `jobStatus(jobId: "...") { state }` |
 | GraphQL `bad_request`: `Cannot query field ...` | The field is not in the schema. Names are camelCase, and a write is under `mutation` |
 | GraphQL `200` but `data` is `null` | The field failed. Read `errors[0].extensions.code` |
 | A subscription WebSocket closes `4406`, or fails at once in a browser | The client did not offer `graphql-transport-ws`. Use the `graphql-ws` library, not `subscriptions-transport-ws` |

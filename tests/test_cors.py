@@ -226,7 +226,7 @@ async def test_actual_request_gets_headers_rest(fresh_process: None) -> None:
 
 
 async def test_graphql_and_graphiql_get_headers(fresh_process: None) -> None:
-    query = {"query": 'query { quote(symbol: "BAST", quantity: 3) }'}
+    query = {"query": 'query { quote(symbol: "BAST", quantity: 3) { total } }'}
     async with _client(_cors_app()) as client:
         posted = await client.post("/graphql", json=query, headers={"Origin": ORIGIN})
         ide = await client.get("/graphql", headers={"Origin": ORIGIN, "Accept": "text/html"})

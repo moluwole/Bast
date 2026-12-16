@@ -6,10 +6,11 @@ It declares its model itself, so it is built with the `fresh_process` fixture: i
 model, its policies and actions inside that test's registry snapshot.
 """
 
+from datetime import datetime
 from decimal import Decimal
-from typing import Any
+from typing import Annotated, Any, TypedDict
 
-from pydantic import BaseModel, ConfigDict, SecretStr, computed_field
+from pydantic import BaseModel, ConfigDict, Field, NaiveDatetime, SecretStr, computed_field
 
 from bast import Action, Context, Model, field, policy
 from bast._context import Actor
@@ -193,6 +194,74 @@ class IssueCredentials(Action):
     async def handle(self, ctx: Context) -> Credentials:
         _count("credentials")
         return Credentials(user="ada", token=SecretStr("tok-secret-never-cached"))
+
+
+class DictForTotals(Action):
+    """Declared `-> Totals`, returns a dict: refused on every call, a miss never stored to become a hit."""
+
+    policy = "memos.stats"
+    mutates = False
+    cached = Cached(ttl=60, tags=())
+
+    async def handle(self, ctx: Context) -> Totals:
+        _count("dict_for_totals")
+        value: Any = {"count": 1, "amount": "1.00", "leaked_key": "undeclared-never-stored"}
+        return value
+
+
+class WiderTotals(Totals):
+    internal_note: str
+
+
+class WiderResult(Action):
+    """Declared `-> Totals`, returns a subclass with an extra field: only the declared fields are stored."""
+
+    policy = "memos.stats"
+    mutates = False
+    cached = Cached(ttl=60, tags=())
+
+    async def handle(self, ctx: Context) -> Totals:
+        _count("wider")
+        return WiderTotals(count=2, amount=Decimal("2.00"), internal_note="extra-never-stored")
+
+
+class TokenKeys(TypedDict):
+    """A required key left out of every dump: its JSON form cannot be read back into the class."""
+
+    count: int
+    token: Annotated[str, Field(exclude=True)]
+
+
+class HiddenKeyResult(Action):
+    """A typed result whose JSON form cannot be read back (a required key excluded): it runs uncached."""
+
+    policy = "memos.stats"
+    mutates = False
+    cached = Cached(ttl=60, tags=())
+
+    async def handle(self, ctx: Context) -> TokenKeys:
+        _count("hidden_key")
+        return {"count": 3, "token": "tok-excluded"}
+
+
+class Stamped(BaseModel):
+    at: datetime
+    local: NaiveDatetime
+
+
+STAMP = datetime(2026, 1, 2, 3, 4, 5)
+
+
+class StampedResult(Action):
+    """A typed result holding naive datetimes: a hit gives back what a miss gives."""
+
+    policy = "memos.stats"
+    mutates = False
+    cached = Cached(ttl=60, tags=())
+
+    async def handle(self, ctx: Context) -> Stamped:
+        _count("stamped")
+        return Stamped(at=STAMP, local=STAMP)
 
 
 def create_app(settings: Settings | None = None) -> Bast:

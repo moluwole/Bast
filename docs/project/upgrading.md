@@ -151,10 +151,24 @@ sends the public id instead.
 ### Bast no longer installs orjson
 
 **Likelihood of impact: low.** Bast's JSON is pydantic_core's now (orjson had four advisories with no fixed
-release), and orjson is no longer one of its dependencies. What clients see does not change, except that an
-action result holding an integer past 64 bits is now answered with its digits instead of a `500`. If your own code
+release), and orjson is no longer one of its dependencies. What clients see does not change. If your own code
 imports `orjson` and your project relied on Bast to install it, add it to your own dependencies, or move to
 pydantic_core's `from_json` and `to_json` (installed with Pydantic).
+
+### Typed results are GraphQL object types, and every door sends the declared shape
+
+**Likelihood of impact: high for a GraphQL client that reads a built-in action or an action of yours that returns a Pydantic model, a dataclass or a `TypedDict`; low for REST and MCP clients.** A result class in an action's return annotation is now a named object type, not the `JSON` scalar. See [typed results](../how-to/rest-and-graphql.md#typed-results-payloads-value-objects-and-read-models).
+
+- **GraphQL queries need a sub-selection.** `{ jobStatus(jobId: "...") }` is now refused (`bad_request`, "must have a selection of subfields"). Select fields instead: `{ jobStatus(jobId: "...") { state done total } }`. The built-in actions that return a Pydantic model are `notifications`, `notificationsUnreadCount`, `markNotificationRead`, `markAllNotificationsRead` and `jobStatus`; they are the only ones in Bast, and your own actions that return a model, dataclass or `TypedDict` change the same way. Field names are camelCase (`nextBefore`, `createdAt`, `latestId`). An action that returns a `dict`, a report or a result GraphQL cannot follow (a custom serializer, a union of classes) stays `JSON` and takes no selection.
+- **The body of a typed result carries the declared fields only.** REST, MCP and the WebSocket send what the annotation declares, in the spelling REST always used. A key a `TypedDict` does not declare, and a field a subclass adds, are no longer sent. A Bast model inside a result is always dumped through its output model, so a hidden field never leaves. MCP also declares an `outputSchema` for a tool that returns one object class and sends `structuredContent` with the result.
+- **A value that does not match its declared type is refused.** Where a model or dataclass is declared, the action must return an instance of it (a `dict` is refused, and so is a `str` where an `int` is declared, a value that is not one of a `Literal`'s, `None` in a field that is not optional, and a `TypedDict` without a required key). It fails as `internal_error` on every door, before the action commits: its writes roll back and it is audited "failed". The log names the action and the types, never the values. Before, REST sent whatever the value held. Return the model, or change the annotation.
+- **A naive `datetime` inside a typed result is sent as UTC, with `Z`, on every door.** It is spelled as in a plain `dict` result: `2026-01-01T00:00:00Z`. Before, a result that returned a Pydantic model or a dataclass sent it as Pydantic writes it, without an offset (`2026-01-01T00:00:00`). An aware datetime in UTC is written with `Z`, as before. GraphQL's `DateTime` fields and `JSON` leaves are spelled the same way.
+- **A result class with a serializer that runs only in JSON mode is refused when the app starts.** A typed result is dumped once in Python mode, then written as JSON by Bast's rules, so a `field_serializer`, `model_serializer`, `PlainSerializer` or `WrapSerializer` with `when_used="json"` or `"json-unless-none"`, and a `ser_json_*` setting other than the default (`ser_json_timedelta`, `ser_json_temporal`, `ser_json_bytes`, `ser_json_inf_nan`), would not apply. The `ConfigurationError` names the action and the class. Use `when_used="always"` (the default) or `"unless-none"`, and the default settings.
+- **`bast.graphql_name` refuses a name that is not a GraphQL name** (`bad-name`, `1st`) with a `ConfigurationError`, where before the class quietly stayed `JSON`. A return type Pydantic cannot serialize (a `TypedDict` holding a plain class) is a `ConfigurationError` naming the action when the app starts.
+- **A field Pydantic leaves out is not a GraphQL field.** `Field(exclude=True)` on a dataclass field or a `TypedDict` key (as a default or in `Annotated`) leaves it out of the type, as REST leaves it out of the body. A class with a field that uses `exclude_if` stays `JSON` as a whole.
+- **A name clash is now a startup error.** A result class named like a model, like another result class or like a generated type (`OrderPage`, `OrderInput`) is a `ConfigurationError`. Rename it with `bast.graphql_name`.
+
+Testing helpers follow: `client.call(..., via="graphql")` selects a typed result down through its object fields and maps them back to REST's keys, so `data` is the same on every door for a result that does not refer to itself. A recursive result (a class that holds itself, such as a tree) stops at the first repeat with `{"__typename": ...}`: pass `select=` to compare it to REST.
 
 ## 2.0.0a1
 

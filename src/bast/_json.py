@@ -47,7 +47,7 @@ from uuid import UUID
 
 from pydantic_core import PydanticSerializationError, SchemaValidator, core_schema, from_json, to_json
 
-__all__ = ["JSONDecodeError", "JSONEncodeError", "canonical", "dumps", "loads"]
+__all__ = ["JSONDecodeError", "JSONEncodeError", "canonical", "dumps", "loads", "loads_exact"]
 
 
 class JSONDecodeError(ValueError):
@@ -92,6 +92,16 @@ _FINITE: Final = SchemaValidator(core_schema.list_schema(core_schema.float_schem
 """Every number of a text, as a list of floats: refused when one is past a float's range."""
 _INFINITY: Final = float("inf")
 _TOO_DEEP: Final = object()
+
+
+def loads_exact(data: bytes) -> Any:
+    """JSON that Bast wrote itself (`dumps`), read with an integer past 64 bits kept exact: the MCP door's structured
+    content is the same JSON as its text item. Not for text a client sent, which `loads` reads with orjson's rules."""
+    try:
+        return from_json(data, cache_strings=False)
+    except ValueError:
+        pass
+    raise JSONDecodeError("The text is not valid JSON")  # outside the handler: the error holding the text is not kept
 
 
 def loads(data: bytes | bytearray | memoryview | str) -> Any:

@@ -69,13 +69,13 @@ Start the app and a worker, queue an import, then ask for its status:
     ```
 
     ```graphql
-    { jobStatus(jobId: "jgV5kzFGRye3akBMyVMy7w") }
+    { jobStatus(jobId: "jgV5kzFGRye3akBMyVMy7w") { id name state attempts done total note error createdAt finishedAt } }
     ```
 
 The worker prints one line when the job finishes: `import_customers jgV5kzFGRye3akBMyVMy7w succeeded attempts=1`.
 With `QUEUE_DRIVER=memory` and no worker, the status of a queued job comes back as
 `{"id": "...", "name": "import_customers", "state": "queued", "attempts": 0, "done": null, "total": null, "note": null, "error": null, "created_at": "...", "finished_at": null}`,
-over REST and, as one JSON value, over GraphQL (checked against the shop). The `succeeded` line above
+over REST. Over GraphQL it is the same values under camelCase names (`createdAt`, `finishedAt`). The `succeeded` line above
 is the one the shop's README shows for a worker on Redis.
 
 ## A job
@@ -232,7 +232,7 @@ Anyone who may read a job can ask for its status with its id:
 === "GraphQL"
 
     ```graphql
-    { jobStatus(jobId: "7rQ2xk0V3m9uYb1HcPzE_A") }
+    { jobStatus(jobId: "7rQ2xk0V3m9uYb1HcPzE_A") { id name state attempts done total note error createdAt finishedAt } }
     ```
 
 ```json
@@ -242,8 +242,8 @@ Anyone who may read a job can ask for its status with its id:
 ```
 
 `state` is `queued`, `running`, `retrying`, `succeeded`, `failed` or `denied`. The status never
-shows the job's inputs, its queue or who queued it. Over GraphQL the whole status comes back as one
-JSON value.
+shows the job's inputs, its queue or who queued it. Over GraphQL `jobStatus` is the object type
+`JobStatusOut`: select the fields you want (`createdAt` for `created_at`).
 
 Who may read it:
 

@@ -263,3 +263,26 @@ async def test_a_credential_refused_at_auth_is_audited_as_the_connection(client:
     async with client.websocket(authenticate=False) as ws:  # no credential: no attempt, nothing written
         assert (await ws.auth())["type"] == "ready"
     await assert_audited(action="realtime.connect", outcome="denied", via="websocket", count=1)
+
+
+async def test_a_typed_result_answers_the_declared_shape(client: TestClient) -> None:
+    """An action declared to return a TypedDict: the undeclared key is absent, and the record held in it
+    leaves without its hidden field, as REST answers it."""
+    rest = (await client.anonymous().call("show_crate")).ok()
+    async with client.anonymous().websocket() as ws:
+        answer = await ws.call("show_crate")
+    assert answer["type"] == "result", answer
+    assert answer["data"] == rest
+    assert set(answer["data"]) == {"crate"}
+    assert answer["data"]["crate"]["label"] == "tea"
+    assert "seal" not in answer["data"]["crate"] and "wax-seal" not in str(answer)
+
+
+async def test_a_dict_returned_for_a_model_is_refused_and_leaks_nothing(
+    client: TestClient, caplog: pytest.LogCaptureFixture
+) -> None:
+    async with client.anonymous().websocket() as ws:
+        answer = await ws.call("miscount_tally")
+    assert _error(answer) == "internal_error"
+    for text in (str(answer), caplog.text):
+        assert "leaked_key" not in text and "inferred-value" not in text

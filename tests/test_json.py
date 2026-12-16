@@ -658,3 +658,13 @@ def test_a_lone_surrogate_under_a_repeated_key_beside_many_integers_is_refused(c
     for form in (text.encode(), text):
         with pytest.raises(_json.JSONDecodeError):
             _json.loads(form)
+
+
+def test_loads_exact_keeps_an_integer_past_64_bits_exact() -> None:
+    """For JSON Bast wrote itself (the MCP door's structured content is the same JSON as the text item: #181), not
+    for request bodies, which `loads` reads with orjson's rules."""
+    text = _json.dumps({"big": 2**70 + 1, "negative": -(2**70) - 1, "many": [1, 2.5, None, "x"]})
+    found = _json.loads_exact(text)
+    assert found == {"big": 2**70 + 1, "negative": -(2**70) - 1, "many": [1, 2.5, None, "x"]}
+    assert type(found["big"]) is int
+    assert _json.loads(text)["big"] == float(2**70 + 1)

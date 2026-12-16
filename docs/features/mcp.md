@@ -90,9 +90,21 @@ tools per caller. Each tool has:
 - **hints** for the client, set only where Bast knows: `readOnlyHint: true` for an action with
   `mutates = False`, `destructiveHint: true` for a generated delete, `destructiveHint: false` for a
   generated create, and nothing for any other action. Hints are advice to the client; they enforce nothing.
+- an **output schema**, when the action is declared to return one object class: a Pydantic model (not a
+  Bast model), a dataclass or a `TypedDict`. It is the JSON Schema of the class as REST sends it, so a hidden
+  field is not in it. A tool that returns `X | None`, `list[X]`, a record, a `dict` or a scalar declares none.
+
+## What a tool returns
 
 A tool's **result** is one text item holding exactly the JSON REST would send (`null` when the action
-returns nothing).
+returns nothing). For a tool with an output schema, the result also carries `structuredContent`: the same
+JSON as the text item, as an object, so a client reads fields without parsing text. A tool without an output
+schema has text only.
+
+The JSON has the declared fields and nothing else. A Bast model inside the result is dumped through its
+output model, so a hidden field never leaves, and a key a `TypedDict` does not declare is dropped. A value
+that does not match the declared type (a `dict` returned where a model is declared) is a tool error with
+`internal_error`, and no structured content: see [typed results](../how-to/rest-and-graphql.md#typed-results-payloads-value-objects-and-read-models).
 
 ## Connecting a client
 

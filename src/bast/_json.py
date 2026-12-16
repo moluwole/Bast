@@ -93,8 +93,8 @@ _BYTES_A_NUMBER: Final = 128
 """Up to `_FEW` numbers that may overflow (or strings that look like them), or one for each `_BYTES_A_NUMBER` bytes of
 the text if that is more, are looked at one by one, at under a microsecond each; past it, all the numbers of the text
 at once (`_many`). Tuned so that no 1 MiB body costs more than about 1.5 times what the costliest ordinary 1 MiB body
-(many small, nested containers) costs to decode: 1.3-1.45 times measured, either side of the switch (review round 4;
-tests/test_json_cost.py)."""
+(many small, nested containers) costs to decode: up to about 1.1 times measured below the switch and 0.9 past it, both
+decoded by pydantic_core (review round 7; tests/test_json_cost.py)."""
 _AS_LIST: Final = bytes.maketrans(b"{}:", b"[],")
 _FINITE: Final = SchemaValidator(core_schema.list_schema(core_schema.float_schema(allow_inf_nan=False)))
 """Every number of a text, as a list of floats: refused when one is past a float's range."""

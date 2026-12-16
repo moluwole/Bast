@@ -199,10 +199,11 @@ class TestClient:
             raise ValueError(SYSTEM_ONLY_INTERNAL)
 
     async def call(
-        self, action: str, inputs: Mapping[str, Any] | None = None, *, via: Via = "rest", select: str | None = None
+        self, action: str, inputs: Mapping[str, Any] | None = None, *, via: Via | None = None, select: str | None = None
     ) -> Result:
         """Run `action` with `inputs` (snake_case, records as `<param>_id`, as REST takes them) through the
-        `via` door and answer its `Result`: the same `data` through every door.
+        `via` door and answer its `Result`: the same `data` through every door. Without `via`, the REST door
+        when the app serves it, else the GraphQL door; with neither on (`Bast(doors=...)`), give `via=`.
 
         `LookupError` when the app has no such action or the door does not serve it (internal-only, not a
         tool, not served): a mistake in the test, not an outcome. `select` is the GraphQL selection, for
@@ -212,6 +213,16 @@ class TestClient:
         `REALTIME_MAX_CONNECTIONS_PER_USER` only while the call runs; hold one with `websocket()` to make
         many calls on one connection.
         """
+        if via is None:
+            if "rest" in self.app.doors:
+                via = "rest"
+            elif "graphql" in self.app.doors:
+                via = "graphql"
+            else:
+                raise LookupError(
+                    "This app serves neither the REST nor the GraphQL door (doors=()), so give via= "
+                    "('tool', 'websocket' or 'internal')"
+                )
         if via not in ALL_DOORS:
             raise ValueError(f"via must be one of {', '.join(ALL_DOORS)}; got {via!r}")
         if select is not None and via != "graphql":

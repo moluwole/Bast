@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, Any, Final, cast
 from bast import actions
 from bast._context import Actor
 from bast.actions import ActionSpec, runs_with
-from bast.doors import error_details
+from bast.doors import ACTION_DOORS, error_details
 from bast.errors import BastError
 from bast.graphql import PATH as GRAPHQL_PATH
 from bast.graphql import root_field
@@ -65,7 +65,9 @@ def find_spec(app: "Bast", action: str) -> ActionSpec:
 
 
 def rest_routes(app: "Bast") -> dict[str, RestRoute]:
-    """Every REST route of `app`, by action name."""
+    """Every REST route of `app`, by action name (none when the app turns the REST door off)."""
+    if "rest" not in app.doors:
+        return {}
     return {route.spec.name: route for route in plan_routes(app.specs)}
 
 
@@ -82,6 +84,9 @@ def door_refusal(app: "Bast", spec: ActionSpec, via: Via, routes: Mapping[str, R
             return f"The tool door does not serve {spec.name!r}: it is not a tool (mark the action `tool = True`)"
     if via == "websocket" and "realtime" not in app.features:
         return f"The websocket door does not serve {spec.name!r}: this app does not have the 'realtime' feature"
+    if via in ACTION_DOORS and via not in app.doors:
+        name = "REST" if via == "rest" else "GraphQL"
+        return f"The {via} door does not serve {spec.name!r}: this app turns the {name} door off (doors={tuple(sorted(app.doors))!r})"
     if via == "rest" and spec.name not in (rest_routes(app) if routes is None else routes):
         return f"The rest door does not serve {spec.name!r}: it has no REST route"
     return None

@@ -5,7 +5,7 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import Index, UniqueConstraint
+from sqlalchemy import UniqueConstraint
 
 from bast import Model, field
 from bast._context import context
@@ -29,6 +29,7 @@ def test_a_public_id_that_is_not_read_only_is_refused() -> None:
                 global_model = True
                 public_id = "uid"
 
+        del Loose  # registered when declared
         with pytest.raises(ConfigurationError, match="a public id must be read_only"):
             registry.configure(features=ALL)
     registry.configure(features=ALL)
@@ -40,6 +41,7 @@ def test_a_public_id_that_is_not_read_only_is_refused() -> None:
             class Meta:
                 global_model = True
 
+        del Loose2  # registered when declared
         with pytest.raises(ConfigurationError, match="a public id must be read_only"):
             registry.configure(features=ALL, public_ids="uid")
     registry.configure(features=ALL)
@@ -68,7 +70,7 @@ def _key_columns(table_name: str) -> list[list[str]]:
         if isinstance(item, UniqueConstraint):
             keys.append([column.name for column in item.columns])
     for index in table.indexes:
-        if isinstance(index, Index) and index.unique:
+        if index.unique:
             keys.append([column.name for column in index.columns])
     keys.extend([column.name] for column in table.columns if column.unique)
     return keys

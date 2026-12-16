@@ -1,17 +1,29 @@
 """Who the client is behind reverse proxies, and the bucket its requests are counted in.
 
 The ASGI server reports the socket peer, which behind a proxy is the proxy. `X-Forwarded-For` names the
-real client, but anyone can send that header: it is believed only when the peer is a proxy the operator
-listed in `TRUSTED_PROXIES`, and then only the part the trusted proxies appended (read right to left)."""
+real client (so does the standard `Forwarded`, per `TRUSTED_PROXY_HEADER`), but anyone can send that header:
+it is believed only when the peer is a proxy the operator listed in `TRUSTED_PROXIES`, and then only the
+part the trusted proxies appended (read right to left)."""
 
 import ipaddress
 import re
 from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Final, Literal
+
+if TYPE_CHECKING:
+    from bast.settings import Settings
 
 type Address = ipaddress.IPv4Address | ipaddress.IPv6Address
 type Network = ipaddress.IPv4Network | ipaddress.IPv6Network
+type ProxyHeader = Literal["x-forwarded-for", "forwarded"]
 
-FORWARDED_FOR = "x-forwarded-for"
+FORWARDED_FOR: Final = "x-forwarded-for"
+FORWARDED: Final = "forwarded"
+MAX_ENTRY_LENGTH: Final = 64
+"""The longest header entry believed: no address with a port is longer, so a longer one is malformed."""
+MAX_HOPS: Final = 32
+"""The most entries (right to left) one walk examines; at the limit the answer is the last address trusted."""
 _IPV4_WITH_PORT = re.compile(r"(\d{1,3}(?:\.\d{1,3}){3}):\d+")
 _BRACKETED_IPV6 = re.compile(r"\[([^\]]+)\](?::\d+)?")
 _MAPPED = ipaddress.IPv6Network("::ffff:0:0/96")
@@ -69,12 +81,43 @@ def _forwarded_for(headers: Mapping[str, str]) -> list[str]:
     return entries
 
 
-def client_address(peer: str | None, headers: Mapping[str, str], trusted: tuple[Network, ...]) -> str | None:
-    """The client's address: `peer`, unless it is a trusted proxy, in which case the nearest address in
-    `X-Forwarded-For` that is not itself a trusted proxy (all of them trusted: the left-most).
+def _forwarded_elements(headers: Mapping[str, str]) -> list[str]:
+    """Every element of every `Forwarded` header, in order. Split on commas without regard to quotes: a client
+    that writes an unclosed quote must not swallow the element a proxy appended after it."""
+    elements: list[str] = []
+    for name, value in headers.items():
+        if name.lower() == FORWARDED:
+            elements.extend(value.split(","))
+    return elements
 
-    A malformed entry ends the walk: what lies left of it was not written by a proxy we trust, so the
-    last well-formed address is the answer (the peer when there is none). An IP is returned normalized;
+
+def _forwarded_address(element: str) -> Address | None:
+    """The `for=` address of one `Forwarded` element, None when the element is malformed: no `for`, two of
+    them, `unknown`, an obfuscated `_name`, or anything that is not an IP."""
+    values = [
+        value
+        for pair in element.split(";")
+        for name, _, value in [pair.partition("=")]
+        if name.strip().lower() == "for"
+    ]
+    if len(values) != 1:
+        return None
+    value = values[0].strip()
+    if len(value) >= 2 and value[0] == value[-1] == '"':
+        value = value[1:-1]
+    return _parse(value)
+
+
+def client_address(
+    peer: str | None, headers: Mapping[str, str], trusted: tuple[Network, ...], header: ProxyHeader = FORWARDED_FOR
+) -> str | None:
+    """The client's address: `peer`, unless it is a trusted proxy, in which case the nearest address in the
+    `header` (`X-Forwarded-For` or `Forwarded`, never both) that is not itself a trusted proxy (all of them
+    trusted: the left-most).
+
+    A malformed entry, one longer than `MAX_ENTRY_LENGTH`, ends the walk: what lies left of it was not
+    written by a proxy we trust, so the last well-formed address is the answer (the peer when there is none).
+    So does the `MAX_HOPS`th entry, answering the last address trusted. An IP is returned normalized;
     a peer that is not one (a test client's `testclient`) is returned as it is."""
     if peer is None:
         return None
@@ -83,14 +126,33 @@ def client_address(peer: str | None, headers: Mapping[str, str], trusted: tuple[
         return peer
     if not trusted or not _is_trusted(current, trusted):
         return str(current)
-    for entry in reversed(_forwarded_for(headers)):
-        candidate = _parse(entry)
-        if candidate is None:
+    forwarded = header == FORWARDED
+    entries = _forwarded_elements(headers) if forwarded else _forwarded_for(headers)
+    for entry in reversed(entries[-MAX_HOPS:]):
+        entry = entry.strip()
+        candidate = _forwarded_address(entry) if forwarded else _parse(entry)
+        if len(entry) > MAX_ENTRY_LENGTH or candidate is None:
             break
         current = candidate
         if not _is_trusted(candidate, trusted):
             break
     return str(current)
+
+
+@dataclass(frozen=True)
+class ClientAddresses:
+    """The resolver an app is configured with: which proxies are trusted and which header they write."""
+
+    trusted: tuple[Network, ...] = ()
+    header: ProxyHeader = FORWARDED_FOR
+
+    def resolve(self, peer: str | None, headers: Mapping[str, str]) -> str | None:
+        """`client_address` with this resolver's networks and header."""
+        return client_address(peer, headers, self.trusted, self.header)
+
+    @classmethod
+    def from_settings(cls, settings: "Settings") -> "ClientAddresses":
+        return cls(parse_trusted(settings.trusted_proxies), settings.trusted_proxy_header)
 
 
 def address_bucket(address: str | None) -> str:

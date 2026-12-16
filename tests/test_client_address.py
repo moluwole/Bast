@@ -3,7 +3,8 @@ import re
 import pytest
 from starlette.datastructures import Headers
 
-from bast._client import address_bucket, client_address, parse_trusted
+from bast._client import MAX_HOPS, ClientAddresses, address_bucket, client_address, parse_trusted
+from bast.settings import Settings
 
 TEN = parse_trusted("10.0.0.0/8")
 
@@ -130,3 +131,73 @@ def test_clients_bad_line_before_the_proxys_line() -> None:
     for first in ("garbage", "", "6.6.6.6"):
         headers = Headers(raw=[(b"x-forwarded-for", first.encode()), (b"x-forwarded-for", b"1.2.3.4, 10.0.0.9")])
         assert client_address("10.0.0.5", headers, TEN) == "1.2.3.4"
+
+
+F = "forwarded"
+
+
+def _fwd(headers: dict[str, str] | Headers) -> str | None:
+    return client_address("10.0.0.5", headers, TEN, F)
+
+
+def test_forwarded_for_is_read() -> None:
+    assert _fwd({"forwarded": "for=1.2.3.4"}) == "1.2.3.4"
+
+
+def test_forwarded_quoted_ipv6_with_port() -> None:
+    assert _fwd({"forwarded": 'for="[2001:db8::17]:4711";proto=https'}) == "2001:db8::17"
+
+
+def test_forwarded_names_are_case_insensitive() -> None:
+    assert _fwd({"forwarded": "For=1.2.3.4;By=10.0.0.1"}) == "1.2.3.4"
+
+
+def test_forwarded_rightmost_untrusted_over_elements_and_lines() -> None:
+    assert _fwd({"forwarded": "for=6.6.6.6, for=1.2.3.4, for=10.0.0.9"}) == "1.2.3.4"
+    lines = Headers(raw=[(b"forwarded", b"for=6.6.6.6, for=5.5.5.5"), (b"forwarded", b"for=1.2.3.4;by=10.0.0.1, for=10.0.0.9")])
+    assert _fwd(lines) == "1.2.3.4"
+
+
+@pytest.mark.parametrize("bad", ["for=unknown", "for=_hidden", "proto=https", "for=9.9.9.9;for=8.8.8.8", "for=", "garbage"])
+def test_forwarded_malformed_element_ends_the_walk(bad: str) -> None:
+    assert _fwd({"forwarded": f"for=7.7.7.7, {bad}, for=10.0.0.9"}) == "10.0.0.9"
+    assert _fwd({"forwarded": f"for=1.1.1.1, for=10.0.0.7, {bad}"}) == "10.0.0.5"
+    assert _fwd({"forwarded": f"{bad}, for=10.0.0.7"}) == "10.0.0.7"
+
+
+def test_forwarded_unclosed_quote_does_not_swallow_the_proxy_element() -> None:
+    raw = Headers(raw=[(b"forwarded", b'for="6.6.6.6'), (b"forwarded", b"for=1.2.3.4")])
+    assert _fwd(raw) == "1.2.3.4"
+    assert _fwd({"forwarded": 'for="6.6.6.6, for=1.2.3.4'}) == "1.2.3.4"
+
+
+def test_only_the_configured_header_is_read() -> None:
+    assert client_address("10.0.0.5", {"x-forwarded-for": "1.2.3.4"}, TEN, F) == "10.0.0.5"
+    assert client_address("10.0.0.5", {"forwarded": "for=1.2.3.4"}, TEN) == "10.0.0.5"
+
+
+def test_untrusted_peer_sending_forwarded_is_the_peer() -> None:
+    assert client_address("9.9.9.9", {"forwarded": "for=1.2.3.4"}, TEN, F) == "9.9.9.9"
+
+
+def test_overlong_entry_is_malformed() -> None:
+    assert client_address("10.0.0.5", {"x-forwarded-for": "1.2.3.4, " + "1" * 65}, TEN) == "10.0.0.5"
+    assert client_address("10.0.0.5", {"x-forwarded-for": "1.2.3.4, 1.2.3.4:" + "9" * 60}, TEN) == "10.0.0.5"
+    assert _fwd({"forwarded": "for=1.2.3.4, for=" + "1" * 65}) == "10.0.0.5"
+    assert _fwd({"forwarded": "for=1.2.3.4, for=1.2.3.4:" + "9" * 60}) == "10.0.0.5"
+
+
+def test_walk_is_bounded_by_max_hops() -> None:
+    flood = ", ".join(["10.0.0.1"] * 10_000)
+    assert client_address("10.0.0.5", {"x-forwarded-for": flood}, TEN) == "10.0.0.1"
+    entries = ["1.2.3.4"] + [f"10.0.0.{i}" for i in range(1, 41)]
+    answer = client_address("10.0.0.5", {"x-forwarded-for": ", ".join(entries)}, TEN)
+    assert MAX_HOPS == 32
+    assert answer == "10.0.0.9"  # 32nd from the right of 10.0.0.1 .. 10.0.0.40
+
+
+def test_client_addresses_resolves_with_its_networks_and_header() -> None:
+    assert ClientAddresses().resolve("::ffff:1.2.3.4", {"x-forwarded-for": "5.5.5.5"}) == "1.2.3.4"
+    settings = Settings(trusted_proxies="10.0.0.0/8", trusted_proxy_header="forwarded")
+    resolver = ClientAddresses.from_settings(settings)
+    assert resolver.resolve("10.0.0.5", {"forwarded": "for=1.2.3.4"}) == "1.2.3.4"

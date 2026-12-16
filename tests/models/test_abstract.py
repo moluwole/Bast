@@ -106,9 +106,11 @@ def test_a_concrete_model_has_every_inherited_column() -> None:
 
 
 def test_inherited_fields_come_first_in_declaration_order() -> None:
+    """Inherited fields first, in dataclass order: along the reversed MRO, so of `Product(TenantBase,
+    AuditStamps)` the stamps (the last base) come before the tenant base's fields."""
     shapes = _shapes()
     assert list(shapes["product"].__bast__.declared_fields) == [
-        "uid", "is_deleted", "is_test", "created_by_id", "updated_by_id", "name"
+        "created_by_id", "updated_by_id", "uid", "is_deleted", "is_test", "name"
     ]
 
 

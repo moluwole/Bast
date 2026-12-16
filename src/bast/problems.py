@@ -1,0 +1,250 @@
+"""Error codes an app returns inside a result, and the `UserError` each one becomes.
+
+Bast has two kinds of error: a request-level error (`bast.errors`, lowercase codes such as `rate_limited`) is
+raised and ends the request, while a problem (`Problem`, an UPPER_CASE code such as `SKU_TAKEN`) is returned in
+an action's result as a `UserError`, for a form to show next to a field. docs/reference/errors.md has both.
+"""
+
+import re
+from collections.abc import Iterable, Iterator
+from dataclasses import dataclass
+from typing import Annotated, Any, Final, NoReturn
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from bast.errors import ConfigurationError
+from bast.output_types import graphql_name
+
+_CODE_NAME: Final = re.compile(r"[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*")
+
+_INT_MAX: Final = 2_147_483_647
+"""The largest GraphQL `Int` (32-bit): the longest `retry_after_seconds`."""
+
+_declared: set[str] = set()
+"""Every code of every `ErrorCodes` class defined so far."""
+
+
+def is_declared(code: object) -> bool:
+    """Whether `code` is a string that some `ErrorCodes` class defined so far declares."""
+    return isinstance(code, str) and code in _declared
+
+
+class _ErrorCodesMeta(type):
+    """Checks an `ErrorCodes` class body when the class is defined, and lets the class be iterated."""
+
+    __bast_codes__: tuple[str, ...]
+    __bast_code_set__: frozenset[str]
+
+    def __new__(
+        mcs,
+        name: str,
+        bases: tuple[type, ...],
+        namespace: dict[str, Any],
+        /,
+        **kwargs: Any,
+    ) -> "_ErrorCodesMeta":
+        inherited: dict[str, type] = {}  # each inherited code and the class it comes from
+        for base in bases:
+            if not isinstance(base, _ErrorCodesMeta):
+                raise ConfigurationError(
+                    f"{name} can only extend ErrorCodes classes, not {base.__qualname__}: it is a class of codes"
+                )
+            for code in base.__bast_codes__:
+                inherited.setdefault(code, _origin(base, code))
+        own = [key for key in namespace if not key.startswith("_")]
+        for key in own:
+            _check_code(name, key, namespace[key], inherited.get(key))
+        codes = (*inherited, *(key for key in own if key not in inherited))
+        cls = super().__new__(
+            mcs,
+            name,
+            bases,
+            {
+                **namespace,
+                "__bast_codes__": codes,
+                "__bast_code_set__": frozenset(codes),
+            },
+            **kwargs,
+        )
+        _declared.update(codes)
+        return cls
+
+    def __iter__(cls) -> Iterator[str]:
+        """Every code: the inherited ones first (bases in order), then the class's own as written."""
+        return iter(cls.__bast_codes__)
+
+    def __contains__(cls, code: object) -> bool:
+        return isinstance(code, str) and code in cls.__bast_code_set__
+
+    def __len__(cls) -> int:
+        return len(cls.__bast_codes__)
+
+    def __repr__(cls) -> str:
+        return f"<error codes {cls.__module__}.{cls.__qualname__}: {len(cls)} codes>"
+
+    def __setattr__(cls, name: str, value: object) -> NoReturn:
+        raise AttributeError(f"{cls.__qualname__} is a class of error codes: its codes are set where it is defined")
+
+    def __delattr__(cls, name: str) -> NoReturn:
+        raise AttributeError(f"{cls.__qualname__} is a class of error codes: its codes are set where it is defined")
+
+    def __call__(cls, *args: object, **kwargs: object) -> NoReturn:
+        raise TypeError(
+            f"{cls.__qualname__} is a class of error codes, not made into objects: use {cls.__qualname__}.CODE"
+        )
+
+
+def _origin(cls: _ErrorCodesMeta, code: str) -> type:
+    """The class in `cls`'s MRO that first declares `code`: the most basic one."""
+    for klass in reversed(cls.__mro__):
+        if code in vars(klass) and isinstance(klass, _ErrorCodesMeta):
+            return klass
+    return cls
+
+
+def _check_code(cls: str, name: str, value: object, inherited_from: type | None) -> None:
+    if not _CODE_NAME.fullmatch(name):
+        if name.lower() == name:
+            raise ConfigurationError(
+                f"{cls}.{name}: an error code is UPPER_CASE, such as {name.upper()}. Lowercase codes are Bast's "
+                f"request-level codes (BastError.code, renamed with ERROR_CODES), which are raised, not returned"
+            )
+        raise ConfigurationError(f"{cls}.{name}: an error code is UPPER_CASE with underscores, such as SKU_TAKEN")
+    if type(value) is not str:
+        raise ConfigurationError(f'{cls}.{name}: a code is the string of its name, {name} = "{name}"')
+    if value != name and inherited_from is not None:
+        raise ConfigurationError(
+            f"{cls}.{name}: {name} is inherited from {inherited_from.__qualname__} and cannot take another value"
+        )
+    if value != name:
+        raise ConfigurationError(f'{cls}.{name}: a code is the string of its name, {name} = "{name}"')
+
+
+class ErrorCodes(metaclass=_ErrorCodesMeta):
+    """Bast's shared error codes for problems an action returns in its result. Extend it with your own:
+
+        class ErrorCode(bast.ErrorCodes):
+            SKU_TAKEN = "SKU_TAKEN"
+
+    `ErrorCode` then has every shared code and `SKU_TAKEN`. Iterate it for every code; `"SKU_TAKEN" in ErrorCode`
+    and `len(ErrorCode)` work. A code is an UPPER_CASE name whose value is that name; anything else in the class
+    body (a lowercase name, another value, a code inherited with a different value) is a `ConfigurationError` when
+    the class is defined. Names starting with `_` are not codes. The class cannot be changed or instantiated.
+    A code is an API contract clients switch on: never rename one.
+    """
+
+    # General.
+    INVALID_INPUT = "INVALID_INPUT"
+    RATE_LIMITED = "RATE_LIMITED"
+    PERMISSION_NOT_HELD = "PERMISSION_NOT_HELD"
+    # Identity.
+    INVALID_EMAIL = "INVALID_EMAIL"
+    EMAIL_TAKEN = "EMAIL_TAKEN"
+    INVALID_PASSWORD = "INVALID_PASSWORD"
+    PASSWORD_MISMATCH = "PASSWORD_MISMATCH"
+    INVALID_CREDENTIALS = "INVALID_CREDENTIALS"
+    LOGIN_LOCKED = "LOGIN_LOCKED"
+    # One-time codes.
+    INVALID_CODE = "INVALID_CODE"
+    CODE_EXPIRED = "CODE_EXPIRED"
+    TOO_MANY_ATTEMPTS = "TOO_MANY_ATTEMPTS"
+    # Contact details.
+    INVALID_PHONE_NUMBER = "INVALID_PHONE_NUMBER"
+    INVALID_COUNTRY = "INVALID_COUNTRY"
+    # Uploads.
+    UNSUPPORTED_FILE_TYPE = "UNSUPPORTED_FILE_TYPE"
+    FILE_TOO_LARGE = "FILE_TOO_LARGE"
+    TOO_MANY_FILES = "TOO_MANY_FILES"
+    UPLOAD_NOT_FOUND = "UPLOAD_NOT_FOUND"
+    UPLOAD_EXPIRED = "UPLOAD_EXPIRED"
+    STORAGE_UNAVAILABLE = "STORAGE_UNAVAILABLE"
+    # Invitations.
+    INVALID_ROLE = "INVALID_ROLE"
+    INVITE_EXISTS = "INVITE_EXISTS"
+    INVITE_EXPIRED = "INVITE_EXPIRED"
+
+
+def _is_retry(value: object) -> bool:
+    return value is None or (isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= _INT_MAX)
+
+
+@dataclass(frozen=True)
+class Problem:
+    """An expected problem an action returns rather than raises, such as a SKU already taken.
+
+    `code` is declared by an `ErrorCodes` class; `field` is the API's camelCase name of the input it is about;
+    `retry_after_seconds` says when trying again may work. A code no `ErrorCodes` class declares, or a value of the
+    wrong type, is a `ConfigurationError`: an app bug, never sent to a client. `user_errors` turns problems into
+    the `UserError`s a result carries.
+    """
+
+    code: str
+    message: str
+    field: str | None = None
+    retry_after_seconds: int | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.code, str):  # pyright: ignore[reportUnnecessaryIsInstance]  (for untyped callers)
+            raise ConfigurationError(f"Problem code must be a string, got {type(self.code).__name__}")
+        if not is_declared(self.code):
+            raise ConfigurationError(
+                f"Problem code {self.code!r} is not declared by any ErrorCodes class: add it to your subclass of "
+                f"bast.ErrorCodes"
+            )
+        if not isinstance(self.message, str):  # pyright: ignore[reportUnnecessaryIsInstance]
+            raise ConfigurationError(f"Problem {self.code} message must be a string, got {type(self.message).__name__}")
+        if self.field is not None and not isinstance(self.field, str):  # pyright: ignore[reportUnnecessaryIsInstance]
+            raise ConfigurationError(
+                f"Problem {self.code} field must be a string or None, got {type(self.field).__name__}"
+            )
+        if not _is_retry(self.retry_after_seconds):
+            raise ConfigurationError(
+                f"Problem {self.code} retry_after_seconds must be None or an int from 0 to {_INT_MAX}, got "
+                f"{type(self.retry_after_seconds).__name__}"
+            )
+
+
+@graphql_name("UserError")
+class UserError(BaseModel):
+    """A problem as an action's result carries it, on every door: GraphQL's
+    `UserError { code: String! field: String message: String! retryAfterSeconds: Int }`, and the same four fields
+    (snake_case) on REST, MCP and the WebSocket. Build one with `UserError.from_problem` or `user_errors`; a code no
+    `ErrorCodes` class declares fails validation, so a typo is never sent.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    code: str
+    field: str | None = None
+    message: str
+    retry_after_seconds: Annotated[int | None, Field(strict=True, ge=0, le=_INT_MAX)] = None
+
+    @field_validator("code")
+    @classmethod
+    def _declared_code(cls, code: str) -> str:
+        if not is_declared(code):
+            raise ValueError(f"{code!r} is not declared by any ErrorCodes class")
+        return str.__str__(code)  # a plain str, even from a str subclass such as a StrEnum member
+
+    @classmethod
+    def from_problem(cls, problem: Problem) -> "UserError":
+        """The `UserError` for `problem`, field for field."""
+        return cls(
+            code=problem.code,
+            field=problem.field,
+            message=problem.message,
+            retry_after_seconds=problem.retry_after_seconds,
+        )
+
+
+def user_errors(problems: Iterable[Problem]) -> list[UserError]:
+    """The `UserError`s for `problems`, in order: what a result's `user_errors` field holds. Any iterable of
+    `Problem` works (a list, a generator); anything else in it is a `ConfigurationError`."""
+    errors: list[UserError] = []
+    for index, problem in enumerate(problems):
+        if not isinstance(problem, Problem):  # pyright: ignore[reportUnnecessaryIsInstance]  (for untyped callers)
+            raise ConfigurationError(
+                f"user_errors takes Problem values, got {type(problem).__name__} at position {index}"
+            )
+        errors.append(UserError.from_problem(problem))
+    return errors

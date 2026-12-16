@@ -1,0 +1,277 @@
+"""Money as exact integer minor units: cents, pence, kobo, yen. A float cannot hold 0.1 and a `Decimal`
+is exact but is not what a database column or a payment API takes, so an amount is kept as a whole number
+of the currency's smallest unit and turned back into a `Decimal` only to show it.
+
+`ISO_4217` is the table that says how many decimal places each currency has (USD 2, JPY 0, KWD 3, CLF 4).
+It is the ISO 4217 list as amended through 2025: every active code that has a numeric minor unit, funds
+codes included (CLF, USN, CHE...). It leaves out the codes with no minor unit (the metals XAU XAG XPD XPT,
+XDR, the XB* bond units, XTS, XXX, XSU, XUA) and the codes ISO has withdrawn (HRK, ANG, ZWL, SLL, VEF, MRO,
+STD, BYR, LTL, LVL). `Currencies` is the subset an app supports. Nothing here rounds: an amount with more
+places than its currency has is refused, because a silent round is a silent wrong charge.
+
+Imports only the standard library and `bast.errors`."""
+
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass
+from decimal import Decimal
+from types import MappingProxyType
+from typing import Final
+
+MINOR_UNITS_MAX: Final = 2**63 - 1
+"""The largest amount, in minor units, that fits a signed 64-bit database column (`BIGINT`)."""
+
+_CODE: Final = re.compile(r"[A-Z]{3}")
+_MAX_DIGITS: Final = len(str(MINOR_UNITS_MAX))
+
+
+@dataclass(frozen=True, slots=True)
+class Currency:
+    """A currency: its three-letter code, its English name, and how many decimal places a whole unit has
+    (`minor_units`: 2 for USD, 0 for JPY, 3 for KWD). Raises `ValueError` for a code that is not three
+    capital ASCII letters, or minor units that are not an int from 0 to 4."""
+
+    code: str
+    name: str
+    minor_units: int
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.code, str) or not _CODE.fullmatch(self.code):  # pyright: ignore[reportUnnecessaryIsInstance]
+            raise ValueError("A currency code is three capital letters")
+        units = self.minor_units
+        if not isinstance(units, int) or isinstance(units, bool) or not 0 <= units <= 4:  # pyright: ignore[reportUnnecessaryIsInstance]
+            raise ValueError("A currency's minor units are a whole number from 0 to 4")
+
+
+def _table(rows: str) -> Mapping[str, Currency]:
+    """Build the table from lines of `CODE units English name`."""
+    found: dict[str, Currency] = {}
+    for line in rows.strip().splitlines():
+        code, units, name = line.split(None, 2)
+        found[code] = Currency(code, name, int(units))
+    return MappingProxyType(found)
+
+
+ISO_4217: Final[Mapping[str, Currency]] = _table("""
+AED 2 UAE Dirham
+AFN 2 Afghani
+ALL 2 Lek
+AMD 2 Armenian Dram
+AOA 2 Kwanza
+ARS 2 Argentine Peso
+AUD 2 Australian Dollar
+AWG 2 Aruban Florin
+AZN 2 Azerbaijan Manat
+BAM 2 Convertible Mark
+BBD 2 Barbados Dollar
+BDT 2 Taka
+BGN 2 Bulgarian Lev
+BHD 3 Bahraini Dinar
+BIF 0 Burundi Franc
+BMD 2 Bermudian Dollar
+BND 2 Brunei Dollar
+BOB 2 Boliviano
+BOV 2 Mvdol
+BRL 2 Brazilian Real
+BSD 2 Bahamian Dollar
+BTN 2 Ngultrum
+BWP 2 Pula
+BYN 2 Belarusian Ruble
+BZD 2 Belize Dollar
+CAD 2 Canadian Dollar
+CDF 2 Congolese Franc
+CHE 2 WIR Euro
+CHF 2 Swiss Franc
+CHW 2 WIR Franc
+CLF 4 Unidad de Fomento
+CLP 0 Chilean Peso
+CNY 2 Yuan Renminbi
+COP 2 Colombian Peso
+COU 2 Unidad de Valor Real
+CRC 2 Costa Rican Colon
+CUP 2 Cuban Peso
+CVE 2 Cabo Verde Escudo
+CZK 2 Czech Koruna
+DJF 0 Djibouti Franc
+DKK 2 Danish Krone
+DOP 2 Dominican Peso
+DZD 2 Algerian Dinar
+EGP 2 Egyptian Pound
+ERN 2 Nakfa
+ETB 2 Ethiopian Birr
+EUR 2 Euro
+FJD 2 Fiji Dollar
+FKP 2 Falkland Islands Pound
+GBP 2 Pound Sterling
+GEL 2 Lari
+GHS 2 Ghana Cedi
+GIP 2 Gibraltar Pound
+GMD 2 Dalasi
+GNF 0 Guinean Franc
+GTQ 2 Quetzal
+GYD 2 Guyana Dollar
+HKD 2 Hong Kong Dollar
+HNL 2 Lempira
+HTG 2 Gourde
+HUF 2 Forint
+IDR 2 Rupiah
+ILS 2 New Israeli Sheqel
+INR 2 Indian Rupee
+IQD 3 Iraqi Dinar
+IRR 2 Iranian Rial
+ISK 0 Iceland Krona
+JMD 2 Jamaican Dollar
+JOD 3 Jordanian Dinar
+JPY 0 Yen
+KES 2 Kenyan Shilling
+KGS 2 Som
+KHR 2 Riel
+KMF 0 Comorian Franc
+KPW 2 North Korean Won
+KRW 0 Won
+KWD 3 Kuwaiti Dinar
+KYD 2 Cayman Islands Dollar
+KZT 2 Tenge
+LAK 2 Lao Kip
+LBP 2 Lebanese Pound
+LKR 2 Sri Lanka Rupee
+LRD 2 Liberian Dollar
+LSL 2 Loti
+LYD 3 Libyan Dinar
+MAD 2 Moroccan Dirham
+MDL 2 Moldovan Leu
+MGA 2 Malagasy Ariary
+MKD 2 Denar
+MMK 2 Kyat
+MNT 2 Tugrik
+MOP 2 Pataca
+MRU 2 Ouguiya
+MUR 2 Mauritius Rupee
+MVR 2 Rufiyaa
+MWK 2 Malawi Kwacha
+MXN 2 Mexican Peso
+MXV 2 Mexican Unidad de Inversion (UDI)
+MYR 2 Malaysian Ringgit
+MZN 2 Mozambique Metical
+NAD 2 Namibia Dollar
+NGN 2 Naira
+NIO 2 Cordoba Oro
+NOK 2 Norwegian Krone
+NPR 2 Nepalese Rupee
+NZD 2 New Zealand Dollar
+OMR 3 Rial Omani
+PAB 2 Balboa
+PEN 2 Sol
+PGK 2 Kina
+PHP 2 Philippine Peso
+PKR 2 Pakistan Rupee
+PLN 2 Zloty
+PYG 0 Guarani
+QAR 2 Qatari Rial
+RON 2 Romanian Leu
+RSD 2 Serbian Dinar
+RUB 2 Russian Ruble
+RWF 0 Rwanda Franc
+SAR 2 Saudi Riyal
+SBD 2 Solomon Islands Dollar
+SCR 2 Seychelles Rupee
+SDG 2 Sudanese Pound
+SEK 2 Swedish Krona
+SGD 2 Singapore Dollar
+SHP 2 Saint Helena Pound
+SLE 2 Leone
+SOS 2 Somali Shilling
+SRD 2 Surinam Dollar
+SSP 2 South Sudanese Pound
+STN 2 Dobra
+SVC 2 El Salvador Colon
+SYP 2 Syrian Pound
+SZL 2 Lilangeni
+THB 2 Baht
+TJS 2 Somoni
+TMT 2 Turkmenistan New Manat
+TND 3 Tunisian Dinar
+TOP 2 Pa'anga
+TRY 2 Turkish Lira
+TTD 2 Trinidad and Tobago Dollar
+TWD 2 New Taiwan Dollar
+TZS 2 Tanzanian Shilling
+UAH 2 Hryvnia
+UGX 0 Uganda Shilling
+USD 2 US Dollar
+USN 2 US Dollar (Next day)
+UYI 0 Uruguay Peso en Unidades Indexadas (UI)
+UYU 2 Peso Uruguayo
+UYW 4 Unidad Previsional
+UZS 2 Uzbekistan Sum
+VED 2 Bolivar Soberano
+VES 2 Bolivar Soberano
+VND 0 Dong
+VUV 0 Vatu
+WST 2 Tala
+XAF 0 CFA Franc BEAC
+XCD 2 East Caribbean Dollar
+XCG 2 Caribbean Guilder
+XOF 0 CFA Franc BCEAO
+XPF 0 CFP Franc
+YER 2 Yemeni Rial
+ZAR 2 Rand
+ZMW 2 Zambian Kwacha
+ZWG 2 Zimbabwe Gold
+""")
+
+
+def currency(code: str | Currency) -> Currency:
+    """The `Currency` for `code`: a `Currency` comes back as it is, and a three-letter code is looked up
+    in `ISO_4217` (exact match, so "usd" is unknown). Raises `ValueError("Unknown currency")`, which does
+    not repeat the input."""
+    if isinstance(code, Currency):
+        return code
+    found = ISO_4217.get(code) if isinstance(code, str) else None  # pyright: ignore[reportUnnecessaryIsInstance]
+    if found is None:
+        raise ValueError("Unknown currency")
+    return found
+
+
+_lookup = currency  # `to_minor` and `from_minor` take a parameter called `currency`, which hides the function
+
+
+def to_minor(amount: Decimal | int, currency: str | Currency) -> int:
+    """`amount` as a whole number of minor units: `Decimal("12.34")` USD is 1234, 500 JPY is 500.
+
+    Exact and independent of the `decimal` context. A `ValueError` for a non-finite amount, one with more
+    decimal places than the currency has (never rounded; trailing zeros are fine), or one whose minor units
+    do not fit 64 bits (`MINOR_UNITS_MAX`). A `TypeError` for a float, str or bool."""
+    if isinstance(amount, bool) or not isinstance(amount, (Decimal, int)):  # pyright: ignore[reportUnnecessaryIsInstance]
+        raise TypeError("amount must be a Decimal or an int")
+    unit = _lookup(currency)
+    sign, digits, exp = (amount if isinstance(amount, Decimal) else Decimal(amount)).as_tuple()
+    if not isinstance(exp, int):
+        raise ValueError("amount must be finite")
+    shift = exp + unit.minor_units
+    if shift < 0:
+        if any(digits[shift:]):
+            raise ValueError(f"{unit.code} allows {unit.minor_units} decimal places")
+        digits = digits[:shift] or (0,)
+    significant = "".join(map(str, digits)).lstrip("0")
+    if not significant:
+        return 0
+    if len(significant) + max(shift, 0) > _MAX_DIGITS:
+        raise ValueError("amount is too large")
+    result = int(significant) * 10 ** max(shift, 0)
+    if result > MINOR_UNITS_MAX:
+        raise ValueError("amount is too large")
+    return -result if sign else result
+
+
+def from_minor(value: int, currency: str | Currency) -> Decimal:
+    """`value` minor units as a `Decimal` with exactly the currency's decimal places: 1234 USD is
+    `Decimal("12.34")`, 5 USD is `Decimal("0.05")`, 500 JPY is `Decimal("500")`. A `TypeError` for a
+    non-int (a bool too), a `ValueError` beyond `MINOR_UNITS_MAX` either way."""
+    if isinstance(value, bool) or not isinstance(value, int):  # pyright: ignore[reportUnnecessaryIsInstance]
+        raise TypeError("value must be an int")
+    if abs(value) > MINOR_UNITS_MAX:
+        raise ValueError("value is too large")
+    unit = _lookup(currency)
+    digits = tuple(map(int, str(abs(value)).rjust(unit.minor_units + 1, "0")))
+    return Decimal((int(value < 0), digits, -unit.minor_units))

@@ -8,6 +8,7 @@ from typing import Any, cast
 import pytest
 
 from bast.errors import ConfigurationError
+from bast.money import _table  # pyright: ignore[reportPrivateUsage]
 from bast.money import ISO_4217, MINOR_UNITS_MAX, Currencies, Currency, currency, from_minor, to_minor
 
 
@@ -83,7 +84,7 @@ def test_the_table_pins_known_minor_units() -> None:
         assert entry.minor_units == want, code
     for code in zero | three | four | {"XCG", "ZWG", "VED", "SLE", "MRU", "MGA"}:
         assert code in ISO_4217
-    for code in ("XAG", "XPD", "XPT", "XDR", "XBA", "XBB", "XBC", "XBD", "XTS", "XXX", "XSU", "XUA",
+    for code in ("BGN", "XAG", "XPD", "XPT", "XDR", "XBA", "XBB", "XBC", "XBD", "XTS", "XXX", "XSU", "XUA",
                  "ANG", "ZWL", "SLL", "VEF", "MRO", "STD", "BYR", "LTL", "LVL"):
         assert code not in ISO_4217
 
@@ -95,6 +96,7 @@ def test_odd_decimal_forms() -> None:
     assert to_minor(Decimal("-0"), "USD") == 0
     assert to_minor(Decimal("-0.00"), "USD") == 0
     assert to_minor(Decimal("000.50"), "USD") == 50
+    assert to_minor(Decimal("100E-2"), "USD") == 100
     assert to_minor(Decimal("-12.34"), "USD") == -1234
     assert to_minor(Decimal("12.3"), "USD") == 1230
     assert to_minor(Decimal("1.234"), "KWD") == 1234
@@ -238,3 +240,37 @@ def test_a_bad_configuration_is_refused(
 ) -> None:
     with pytest.raises(ConfigurationError, match=message):
         Currencies(supported, fallback=fallback, defaults=defaults)
+
+
+def test_the_table_is_today_s_list() -> None:
+    assert ISO_4217["CUC"].minor_units == 2
+    assert "BGN" not in ISO_4217
+    assert "EUR" in ISO_4217
+    assert len(ISO_4217) == 165
+
+
+def test_a_duplicated_table_row_is_refused() -> None:
+    with pytest.raises(ValueError, match="USD"):
+        _table("USD 2 One\nUSD 2 Two")
+
+
+def test_a_non_str_country_key_is_a_configuration_error() -> None:
+    with pytest.raises(ConfigurationError):
+        Currencies(["USD"], fallback="USD", defaults=cast(Any, {1: "USD"}))
+
+
+def test_a_custom_currency_may_not_contradict_the_table() -> None:
+    with pytest.raises(ConfigurationError, match="USD"):
+        Currencies([Currency("USD", "US Dollar", 3)], fallback="USD")
+    with pytest.raises(ConfigurationError, match="USD"):
+        Currencies([Currency("USD", "Not dollars", 2)], fallback="USD")
+    same = Currencies([Currency("USD", "US Dollar", 2)], fallback="USD")
+    assert same.codes == ("USD",)
+
+
+def test_codes_and_fallback_are_read_only() -> None:
+    supported = mayventory()
+    with pytest.raises(AttributeError):
+        supported.codes = ()  # pyright: ignore[reportAttributeAccessIssue]
+    with pytest.raises(AttributeError):
+        supported.fallback = ISO_4217["NGN"]  # pyright: ignore[reportAttributeAccessIssue]

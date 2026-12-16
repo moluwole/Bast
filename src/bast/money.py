@@ -3,10 +3,10 @@ is exact but is not what a database column or a payment API takes, so an amount 
 of the currency's smallest unit and turned back into a `Decimal` only to show it.
 
 `ISO_4217` is the table that says how many decimal places each currency has (USD 2, JPY 0, KWD 3, CLF 4).
-It is the ISO 4217 list as amended through 2025: every active code that has a numeric minor unit, funds
+It is ISO 4217 List One as amended through 2026: every active code that has a numeric minor unit, funds
 codes included (CLF, USN, CHE...). It leaves out the codes with no minor unit (the metals XAU XAG XPD XPT,
-XDR, the XB* bond units, XTS, XXX, XSU, XUA) and the codes ISO has withdrawn (HRK, ANG, ZWL, SLL, VEF, MRO,
-STD, BYR, LTL, LVL). `Currencies` is the subset an app supports. Nothing here rounds: an amount with more
+XDR, the XB* bond units, XTS, XXX, XSU, XUA) and the codes ISO has withdrawn (BGN, HRK, ANG, ZWL, SLL, VEF,
+MRO, STD, BYR, LTL, LVL). `Currencies` is the subset an app supports. Nothing here rounds: an amount with more
 places than its currency has is refused, because a silent round is a silent wrong charge.
 
 Imports only the standard library and `bast.errors`."""
@@ -51,6 +51,8 @@ def _table(rows: str) -> Mapping[str, Currency]:
     found: dict[str, Currency] = {}
     for line in rows.strip().splitlines():
         code, units, name = line.split(None, 2)
+        if code in found:
+            raise ValueError(f"{code} is listed twice in the currency table")
         found[code] = Currency(code, name, int(units))
     return MappingProxyType(found)
 
@@ -68,7 +70,6 @@ AZN 2 Azerbaijan Manat
 BAM 2 Convertible Mark
 BBD 2 Barbados Dollar
 BDT 2 Taka
-BGN 2 Bulgarian Lev
 BHD 3 Bahraini Dinar
 BIF 0 Burundi Franc
 BMD 2 Bermudian Dollar
@@ -92,6 +93,7 @@ CNY 2 Yuan Renminbi
 COP 2 Colombian Peso
 COU 2 Unidad de Valor Real
 CRC 2 Costa Rican Colon
+CUC 2 Peso Convertible
 CUP 2 Cuban Peso
 CVE 2 Cabo Verde Escudo
 CZK 2 Czech Koruna
@@ -222,6 +224,7 @@ ZAR 2 Rand
 ZMW 2 Zambian Kwacha
 ZWG 2 Zimbabwe Gold
 """)
+"""Every currency in use, by its code: ISO 4217 List One as amended through 2026, read-only."""
 
 
 def currency(code: str | Currency) -> Currency:
@@ -293,11 +296,6 @@ class Currencies:
     country that is not two capital letters. These messages name the code, because it is the app's own
     setting."""
 
-    codes: tuple[str, ...]
-    """The supported codes, in the declared order."""
-    fallback: Currency
-    """The currency used when a country has no default."""
-
     def __init__(
         self, supported: Iterable[str | Currency], *, fallback: str, defaults: Mapping[str, str] | None = None
     ) -> None:
@@ -307,6 +305,9 @@ class Currencies:
                 item = currency(entry)
             except ValueError:
                 raise ConfigurationError(f"Unknown currency {entry!r} in the supported currencies") from None
+            listed = ISO_4217.get(item.code)
+            if listed is not None and (item.minor_units, item.name) != (listed.minor_units, listed.name):
+                raise ConfigurationError(f"Currency {item.code} does not match the ISO 4217 table")
             if item.code in found:
                 raise ConfigurationError(f"Currency {item.code} is listed twice in the supported currencies")
             found[item.code] = item
@@ -316,15 +317,25 @@ class Currencies:
             raise ConfigurationError(f"The fallback currency {fallback!r} is not one of the supported currencies")
         by_country: dict[str, Currency] = {}
         for country, code in (defaults or {}).items():
-            if not _COUNTRY.fullmatch(country):
+            if not isinstance(country, str) or not _COUNTRY.fullmatch(country):  # pyright: ignore[reportUnnecessaryIsInstance]
                 raise ConfigurationError(f"The default-currency country {country!r} is not a two-letter capital code")
             if code not in found:
                 raise ConfigurationError(f"The default currency {code!r} for {country} is not a supported currency")
             by_country[country] = found[code]
         self._by_code: Final = MappingProxyType(found)
         self._by_country: Final = MappingProxyType(by_country)
-        self.codes = tuple(found)
-        self.fallback = found[fallback]
+        self._codes: Final = tuple(found)
+        self._fallback: Final = found[fallback]
+
+    @property
+    def codes(self) -> tuple[str, ...]:
+        """The supported codes, in the declared order."""
+        return self._codes
+
+    @property
+    def fallback(self) -> Currency:
+        """The currency used when a country has no default."""
+        return self._fallback
 
     def __contains__(self, code: object) -> bool:
         """Whether `code` is a supported currency code. Anything but a str is not."""

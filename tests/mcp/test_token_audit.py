@@ -157,7 +157,7 @@ async def test_former_members_token_is_audited_with_its_name(shop: Bast, world: 
 async def test_expired_token_is_audited_with_its_name(shop: Bast, world: World) -> None:
     expired = datetime.now(UTC) - timedelta(microseconds=1)
     token = await make_token(world.ada, world.org_a, name=NAME, expires_at=expired)
-    entry = await _refused_entry(shop, bearer(token), "unauthenticated")
+    entry = await _refused_entry(shop, bearer(token), "session_expired")
     assert entry == ("denied", "tool", "Unauthenticated", NAME)
 
 

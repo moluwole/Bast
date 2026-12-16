@@ -1,6 +1,7 @@
 """Access tokens (HS256 JWT), opaque tokens and API key material."""
 
 import hashlib
+import math
 import re
 import secrets
 import string
@@ -9,7 +10,7 @@ from typing import Any, Final
 
 import jwt
 
-from bast.errors import ConfigurationError, Unauthenticated
+from bast.errors import ConfigurationError, CredentialExpired, Unauthenticated
 from bast.keys import candidate_keys, derived_key
 from bast.settings import get_settings
 
@@ -72,8 +73,9 @@ def decode_access_token(token: str) -> int:
 
 
 def access_token_expiry(token: str) -> int | None:
-    """When the access token `token` expires (its `exp`, Unix seconds), read without checking it: only for a
-    token a caller step has already accepted. None when it has no readable `exp`."""
+    """When the access token `token` expires (its `exp`, Unix seconds; a finite float floored to whole seconds),
+    read without checking it: only for a token a caller step has already accepted. None when it has no readable
+    `exp` (missing, a bool, a non-finite float, anything not a number)."""
     try:
         claims = jwt.decode(  # pyright: ignore[reportUnknownMemberType]
             token, options={"verify_signature": False, "verify_exp": False}
@@ -81,13 +83,25 @@ def access_token_expiry(token: str) -> int | None:
     except jwt.PyJWTError:
         return None
     exp = claims.get("exp")
-    return exp if isinstance(exp, int) and not isinstance(exp, bool) else None
+    if isinstance(exp, bool):
+        return None
+    if isinstance(exp, int):
+        return exp
+    if isinstance(exp, float) and math.isfinite(exp):
+        return math.floor(exp)
+    return None
 
 
 def decode_access_claims(token: str) -> tuple[int, int]:
     """(user id, session generation) of a valid access token; `Unauthenticated` for anything else (a token
     without a generation included: it was issued before generations, and is refused). Like
-    `decode_access_token`, it does not look at the account: compare the generation with the user row's."""
+    `decode_access_token`, it does not look at the account: compare the generation with the user row's.
+
+    A token valid in every other way (signature, `typ`, `sub`, generation, `iat`/`nbf`) whose `exp` has come
+    (`<= now`, no leeway: an integer compared exactly, however large; a float only if finite, a non-finite one is
+    invalid) is `CredentialExpired`: only a token Bast
+    issued may be called expired, so it tells a caller nothing about a token they never held. Both refusals are
+    raised outside any `except`."""
     keys = candidate_keys(AUTH_KEY_LABEL)
     if not keys:
         raise ConfigurationError("APP_KEY is not set: it signs access tokens")
@@ -98,7 +112,7 @@ def decode_access_claims(token: str) -> tuple[int, int]:
                 token,
                 key,
                 algorithms=[ALGORITHM],
-                options={"require": ["exp", "iat", "sub", GENERATION_CLAIM]},
+                options={"require": ["exp", "iat", "sub", GENERATION_CLAIM], "verify_exp": False},
                 leeway=0,
             )
             break
@@ -118,6 +132,13 @@ def decode_access_claims(token: str) -> tuple[int, int]:
         or generation < 0
     ):
         raise Unauthenticated("Invalid or expired access token")
+    exp = claims.get("exp")
+    # Python's JSON parser reads bare NaN and Infinity as floats: a non-finite `exp` is invalid, never expired.
+    # An integer is compared exactly (`math.isfinite` would raise on one too large for a float: never a 500).
+    if isinstance(exp, bool) or not isinstance(exp, int | float) or (isinstance(exp, float) and not math.isfinite(exp)):
+        raise Unauthenticated("Invalid or expired access token")
+    if exp <= time.time():
+        raise CredentialExpired()
     return int(sub), generation
 
 

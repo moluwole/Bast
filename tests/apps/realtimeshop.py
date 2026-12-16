@@ -14,6 +14,8 @@ It declares its model itself, so it is built with the `fresh_process` fixture.
 from datetime import UTC, datetime
 from typing import Any, NotRequired, TypedDict
 
+from pydantic import BaseModel
+
 from bast import Action, Context, Model, field, policy
 from bast._context import Actor
 from bast.models.query import Query
@@ -111,6 +113,21 @@ class ShowCrate(Action):
         now = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
         report: Any = {"crate": Crate(id=3, label="tea", seal="wax-seal", created_at=now, updated_at=now), "extra": "undeclared"}
         return report
+
+
+class Tally(BaseModel):
+    count: int
+
+
+class MiscountTally(Action):
+    """Declared to return a model, returns a plain dict: refused, never dumped by inference."""
+
+    policy = "public"
+    mutates = False
+
+    async def handle(self, ctx: Context) -> Tally:
+        value: Any = {"count": 1, "leaked_key": "inferred-value"}
+        return value
 
 
 class Boom(Action):

@@ -276,3 +276,13 @@ async def test_a_typed_result_answers_the_declared_shape(client: TestClient) -> 
     assert set(answer["data"]) == {"crate"}
     assert answer["data"]["crate"]["label"] == "tea"
     assert "seal" not in answer["data"]["crate"] and "wax-seal" not in str(answer)
+
+
+async def test_a_dict_returned_for_a_model_is_refused_and_leaks_nothing(
+    client: TestClient, caplog: pytest.LogCaptureFixture
+) -> None:
+    async with client.anonymous().websocket() as ws:
+        answer = await ws.call("miscount_tally")
+    assert _error(answer) == "internal_error"
+    for text in (str(answer), caplog.text):
+        assert "leaked_key" not in text and "inferred-value" not in text

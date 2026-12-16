@@ -49,15 +49,25 @@ that serves its actions only over MCP or the WebSocket door.
 
 What changes when a door is off:
 
-- **It has no route at all.** With REST off nothing is mounted under `/api`, so every `/api/...` path,
-  with any method, is the app's plain `404 not_found`, never a `405`, `401` or `403`. With GraphQL off,
-  `/graphql` is a `404`, and the GraphQL subscriptions WebSocket at `/graphql` is not served either.
-  The GraphQL schema is still built (its names are still checked); the REST routes are not even planned,
-  so a REST route clash does not stop a GraphQL-only app.
+- **It has no route at all.** With REST off none of its routes is mounted under `/api`, so every
+  `/api/...` path, with any method and any query string, is the app's plain `404 not_found`, never a
+  `405`, `401` or `403`. With GraphQL off, `/graphql` is a `404` (`GET` too, with the GraphiQL playground
+  on, and `bast run` prints no playground URL), and the GraphQL subscriptions WebSocket at `/graphql` is
+  not served either. A closed door is kept over those paths, so a page with path parameters
+  (`@page("/{name}")`, `@form("/{a}/{b}")`) never catches them. The GraphQL schema is still built (its
+  names are still checked); the REST routes are not even planned, so a REST route clash does not stop a
+  GraphQL-only app.
+- **A CORS preflight is still answered.** With CORS on, `CorsLayer` answers a preflight (`OPTIONS` with
+  `Access-Control-Request-Method`) before any routing, for any path, as it does for a path the app never
+  had: a preflight to `/api/...` with REST off gets its `204`, and the request itself is the `404`.
 - **Everything scoped by door follows.** `Bast.doors` is the action doors on and `Bast.served_doors` every
   door served (the names `Middleware(doors=...)` takes). The cross-site guard covers only the doors served
   (none at all when it serves neither door nor `storage`), and a `Middleware(doors=["rest"])` in an app
-  without REST is a start-up error.
+  without REST is a start-up error. So is `Middleware(doors=["rest", "graphql"])` with either one off,
+  as for a door whose feature is off: list only the doors the app serves.
+- **GraphQL subscriptions stop.** With GraphQL off and `realtime` on, no subscription message is queued
+  for a save or an emitted event, and start-up logs one warning naming the subscriptions not served.
+  The WebSocket door (`/realtime`) and its channels work as before.
 
 What does not change:
 
@@ -75,15 +85,16 @@ Nothing in Bast needs the REST door. What needs which door:
 |---|---|
 | GraphQL subscriptions (`realtime` with subscription actions) | GraphQL |
 | `ETag` and `304` on reads (`cache`) | REST: GraphQL answers every read in full |
-| A rate limit with `doors=("rest",)` | REST: with REST off it could never count, so a limit whose doors are all off is a start-up error |
+| A rate limit with `doors=("rest",)` | REST: with REST off it could never count, so a limit whose doors meet none the app serves, and name one turned off, is a start-up error (an app serving no rate-limit door at all, `doors = []` without `mcp`, `realtime` or `views`, keeps Bast's own limits) |
 
 Start-up refuses, with a `ConfigurationError` that says where the value came from: anything but a list
-of door names (a bare string like `"graphql"` too), an unknown name, a name listed twice, `"health"`
+or set of door names (a bare string like `"graphql"` too, or a generator), an unknown name, a name listed twice, `"health"`
 (always served), and `"mcp"`, `"storage"` or `"realtime"` (each is turned on or off in `features`).
 
 In tests, `TestClient.call` goes through REST by default, or through GraphQL when the app serves no REST
-door, so a GraphQL-only app's tests need no `via=`. Asking for a door that is off (`via="rest"`) is a
-`LookupError` that says the door is turned off, and `bast.testing.doors_for` lists only the doors on.
+door, so a GraphQL-only app's tests need no `via=`. Asking for a door that is off (`via="rest"`, or
+`graphql()`, `graphql_socket()` and `subscribe()` with GraphQL off) is a `LookupError` that says the
+door is turned off, and `bast.testing.doors_for` lists only the doors on.
 
 ## What the doors share
 

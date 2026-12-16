@@ -39,6 +39,13 @@ API_KEY_HEADER: Final = "x-api-key"
 """The header an API key arrives in (lower case; header names are case-insensitive)."""
 
 
+def shown_doors(doors: Iterable[str]) -> str:
+    """`doors=(...)` naming the action doors among `doors`, in `ACTION_DOORS` order: how every message about a
+    door turned off shows the app's switch (`doors=('rest', 'graphql')`, `doors=()`)."""
+    on = set(doors)
+    return f"doors={tuple(name for name in ACTION_DOORS if name in on)!r}"
+
+
 _FEATURE_DOORS: Final = ("mcp", "storage", "realtime")
 
 

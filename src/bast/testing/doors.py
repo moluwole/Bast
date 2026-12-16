@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, Any, Final, cast
 from bast import actions
 from bast._context import Actor
 from bast.actions import ActionSpec, runs_with
-from bast.doors import ACTION_DOORS, error_details
+from bast.doors import ACTION_DOORS, error_details, shown_doors
 from bast.errors import BastError
 from bast.graphql import PATH as GRAPHQL_PATH
 from bast.graphql import root_field
@@ -86,7 +86,7 @@ def door_refusal(app: "Bast", spec: ActionSpec, via: Via, routes: Mapping[str, R
         return f"The websocket door does not serve {spec.name!r}: this app does not have the 'realtime' feature"
     if via in ACTION_DOORS and via not in app.doors:
         name = "REST" if via == "rest" else "GraphQL"
-        return f"The {via} door does not serve {spec.name!r}: this app turns the {name} door off (doors={tuple(sorted(app.doors))!r})"
+        return f"The {via} door does not serve {spec.name!r}: this app turns the {name} door off ({shown_doors(app.doors)})"
     if via == "rest" and spec.name not in (rest_routes(app) if routes is None else routes):
         return f"The rest door does not serve {spec.name!r}: it has no REST route"
     return None

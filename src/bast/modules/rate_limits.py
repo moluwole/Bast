@@ -2,9 +2,9 @@
 Redis (shared by every process) or in memory (one process)."""
 
 import logging
-from typing import TYPE_CHECKING, Final, override
+from typing import TYPE_CHECKING, Final, get_args, override
 
-from bast.doors import ACTION_DOORS
+from bast.doors import ACTION_DOORS, shown_doors
 from bast.errors import ConfigurationError
 from bast.hooks import Hooks
 from bast.modules import Module
@@ -14,6 +14,9 @@ if TYPE_CHECKING:
     from bast.app import Bast
 
 logger = logging.getLogger("bast.rate_limits")
+
+_FEATURE_OF: Final = {"tool": "mcp", "websocket": "realtime", "page": "views"}
+"""The feature that serves each rate-limit door other than the action doors (`Bast.doors`)."""
 
 DIGEST_KEY_LABEL: Final = b"bast.rate_limits"
 """The purpose label the digest key is derived from APP_KEY under (see `bast.keys.derived_key`)."""
@@ -40,6 +43,7 @@ class RateLimitsModule(Module):
         from bast.config import load_rate_limits_config
         from bast.rate_limits.limiter import Limiter, rate_limit_middleware
         from bast.rate_limits.store import MemoryStore, Store
+        from bast.rate_limits.limits import Door
         from bast.rate_limits.table import LimiterConfig, resolve_table, unservable, without_door, without_pages
 
         settings = app.settings
@@ -54,12 +58,15 @@ class RateLimitsModule(Module):
         limited = (*app.specs, *app.page_specs)
         table = resolve_table(registry.values(), limited, default, overrides, where=where)
         features = hooks.features
-        served = {door for door in ACTION_DOORS if door in app.doors}
-        served |= {door for feature, door in (("mcp", "tool"), ("realtime", "websocket"), ("views", "page")) if feature in features}
+        # The rate-limit doors (`RateLimit.doors`, in their own order) this app serves: an action door it keeps on,
+        # or the door of a feature it has.
+        served = tuple(
+            door for door in get_args(Door.__value__) if door in app.doors or _FEATURE_OF.get(door) in features
+        )
         for name, doors in unservable(table, served, set(ACTION_DOORS) - app.doors):
             raise ConfigurationError(
-                f"Rate limit on {name!r} counts only on doors {doors!r}, and this app serves none of them "
-                f"(doors={tuple(sorted(app.doors))!r}): add one of those doors, or change the limit's doors"
+                f"Rate limit on {name!r} counts on doors {doors!r}, none of which this app serves ({shown_doors(app.doors)}): "
+                f"add one of the doors it serves ({', '.join(map(repr, served))}) to the limit, or leave doors out"
             )
         if "views" in hooks.features and (open_to_pages := without_pages(table)):
             logger.warning(

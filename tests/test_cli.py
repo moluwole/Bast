@@ -419,6 +419,26 @@ def test_run_prints_no_playground_url_when_it_is_off(project: Path, monkeypatch:
     assert "GraphiQL" not in result.output and "/graphql" not in result.output
 
 
+DOORLESS_GRAPHQL_SOURCE = """
+from bast import Bast, Settings
+
+app = Bast(modules=["tests.apps.bare"], features=[], settings=Settings(), doors=["rest"])
+"""
+
+
+def test_run_prints_no_playground_url_when_graphql_is_turned_off(
+    project: Path, monkeypatch: pytest.MonkeyPatch, fresh_process: None
+) -> None:
+    monkeypatch.delenv("DEBUG", raising=False)
+    monkeypatch.delenv("GRAPHQL_IDE", raising=False)
+    (project / ".env").write_text("DEBUG=true\n")
+    (project / "kernelapp.py").write_text(DOORLESS_GRAPHQL_SOURCE)
+    monkeypatch.setattr(cli, "Granian", _QuietGranian)
+    result = invoke("--app", "kernelapp:app", "run")
+    assert result.exit_code == 0, result.output
+    assert "GraphiQL" not in result.output and "/graphql" not in result.output
+
+
 def _migrated(project: Path) -> None:
     assert invoke("--app", "shopapp:app", "migration:create", "-m", "initial").exit_code == 0
     assert invoke("--app", "shopapp:app", "migration:run").exit_code == 0

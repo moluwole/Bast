@@ -17,7 +17,8 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 - **Turning a door off** (`doors = ["graphql"]` in `config/app.py`, or `Bast(doors=[...])`, 17tnw2bu3ab). An app
   whose clients use one door serves only that one: with REST off nothing is mounted under `/api` (every
   `/api/...` path is a plain `404`), and with GraphQL off neither `POST /graphql` nor the subscriptions
-  WebSocket is served. The actions still run on the doors left on, and on MCP and the WebSocket door with
+  WebSocket is served (nor any GraphQL subscription message queued). A page with path parameters never catches a
+  door turned off. The actions still run on the doors left on, and on MCP and the WebSocket door with
   their features; `/health` is always served. The cross-site guard and `Middleware(doors=...)` follow the
   doors served (`Bast.doors`, `Bast.served_doors`). Start-up refuses a door name it does not know, a door a
   feature controls, `health`, a `Middleware` scoped to a door turned off, and a rate limit that could only

@@ -73,6 +73,7 @@ import os
 import pkgutil
 import sys
 from collections.abc import AsyncGenerator, Iterable, Sequence
+from collections.abc import Set as AbstractSet
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import replace
 from typing import TYPE_CHECKING, Final, cast
@@ -100,6 +101,7 @@ from bast.hooks import CallerStep, MembershipCheck
 from bast.middleware import Middleware, request_middleware, wrap
 from bast.middleware import action_middleware as _action_middleware
 from bast.modules import import_packages, install_modules, resolve
+from bast.rest import PREFIX as REST_PREFIX
 from bast.rest import build_routes, http_exception_handler, json_response, too_large_handler, unhandled_exception_handler
 from bast.settings import Settings, configure_settings, get_settings
 
@@ -195,7 +197,7 @@ class Bast:
         credential_steps: "Sequence[CredentialStep | BuiltinCredentials] | None" = None,
         public_ids: str | None = None,
         membership_check: MembershipCheck | None = None,
-        doors: Iterable[str] | None = None,
+        doors: Sequence[str] | AbstractSet[str] | None = None,
     ) -> None:
         self.settings = settings if settings is not None else get_settings()
         self.modules = tuple(modules)
@@ -333,17 +335,23 @@ class Bast:
         return self._starlette.routes
 
     def _routes(self) -> list[BaseRoute]:
-        """`/health`, then each action door the app serves (`doors`): a door turned off gets no route at all (its
-        REST routes are not even planned, so a REST-only route clash does not refuse a GraphQL-only app)."""
+        """`/health`, then each action door the app serves (`doors`). A door turned off gets none of its routes (its
+        REST routes are not even planned, so a REST-only route clash does not refuse a GraphQL-only app), only a
+        closed door over its paths (`_ClosedDoor`, every method): the app's plain 404, so no route a feature adds
+        later (a page with path parameters, `/{name}`) can catch `/api/...` or `/graphql`."""
         routes: list[BaseRoute] = [Route("/health", _health, methods=["GET"])]
         if "rest" in self.doors:
             routes.extend(build_routes(self.specs, self.settings))
+        else:
+            routes.extend(Route(path, _closed_door) for path in (REST_PREFIX, f"{REST_PREFIX}/{{path:path}}"))
         if "graphql" in self.doors:
             graphql_methods = ["GET", "POST"] if self.settings.graphql_ide_enabled else ["POST"]
             uploads = uploads_served(self.specs, self.features)
             routes.append(
                 Route(GRAPHQL_PATH, GraphQLApp(self.graphql_schema, self.settings, uploads=uploads), methods=graphql_methods)
             )
+        else:
+            routes.append(Route(GRAPHQL_PATH, _closed_door))
         return routes
 
     @asynccontextmanager
@@ -389,6 +397,17 @@ def _served_doors(features: frozenset[str], doors: frozenset[str] = frozenset(AC
 def _starlette_middleware(middleware: Middleware) -> StarletteMiddleware:
     """`middleware` as an entry of Starlette's own stack."""
     return StarletteMiddleware(wrap, middleware=middleware)
+
+
+class _ClosedDoor:
+    """The paths of a door the app turns off (`Bast(doors=...)`), with any method: exactly the app's 404 for a path
+    it does not serve (an ASGI app, not a function endpoint, so Starlette matches every method, not only GET)."""
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        raise HTTPException(status_code=404)
+
+
+_closed_door: Final = _ClosedDoor()
 
 
 async def _health(request: Request) -> Response:

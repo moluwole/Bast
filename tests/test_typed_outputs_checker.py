@@ -157,3 +157,29 @@ def test_a_record_position_is_an_instance_check(store: Any) -> None:
 def test_nothing_to_check_is_none() -> None:
     assert shape_check(int | None) is None
     assert shape_check(Any) is None
+
+
+def test_a_str_or_int_enum_member_is_one_of_a_literals_values() -> None:
+    """A `StrEnum` or `IntEnum` member equal to a literal's `str` or `int` value is accepted, as Pydantic accepts
+    it; `True` is still not `1`, nor `1` `True` (Cody L1, round 4)."""
+    from enum import IntEnum, StrEnum
+
+    from bast.serialization import JsonRenderer
+
+    class Shade(StrEnum):
+        A = "a"
+        B = "b"
+
+    class Rank(IntEnum):
+        ONE = 1
+
+    class Picks(TypedDict):
+        shade: Literal["a", 1]
+        rank: Literal["a", 1]
+        flag: Literal[True]
+
+    render = JsonRenderer(Picks)
+    assert render({"shade": Shade.A, "rank": Rank.ONE, "flag": True}) == b'{"shade":"a","rank":1,"flag":true}'
+    for bad in ({"shade": Shade.B}, {"rank": True}, {"flag": 1}, {"rank": 1.0}):
+        with pytest.raises(ResultMismatch):
+            render({"shade": "a", "rank": 1, "flag": True} | bad)

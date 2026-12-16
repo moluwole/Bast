@@ -720,9 +720,16 @@ def _odd_offset(value: datetime) -> bool:
 
 
 def _one_of(value: Any, values: tuple[Any, ...]) -> bool:
-    """Whether `value` is one of a `Literal`'s `values`: equal to one of them and of its type."""
+    """Whether `value` is one of a `Literal`'s `values`: equal to one of them and of its type, or, for a `str` or
+    `int` value of the literal, of a subclass of it (a `StrEnum` or `IntEnum` member, as Pydantic accepts) that is
+    not `bool` (`True` is not `1`)."""
     kind = type(value)  # pyright: ignore[reportUnknownVariableType]
-    return any(kind is type(item) and value == item for item in values)
+    for item in values:
+        base = type(item)  # pyright: ignore[reportUnknownVariableType]
+        if kind is base or ((base is str or base is int) and kind is not bool and isinstance(value, base)):
+            if value == item:
+                return True
+    return False
 
 
 def _literal(values: tuple[Any, ...], label: str) -> Check:

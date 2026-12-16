@@ -1,8 +1,8 @@
-"""What `bast._json.loads` costs when a body holds a number that may overflow, against what the same body costs
-without it (Shadow, review rounds 2 and 3; the owner asked for the forced slow path to be fixed).
+"""What `bast._json.loads` costs when a body holds a number that may overflow, against what the same body
+costs without it (Shadow, review rounds 2 and 3; the owner asked for the forced slow path to be fixed).
 
-Ratios of best-of-N CPU times in one process, so the load on the host mostly cancels out. The bounds are loose: these tests
-catch a return to work for each value of the body, not a few percent. The exact call counts are pinned in
+Ratios of best-of-N CPU times in one process, so the load on the host mostly cancels out. The bounds are loose:
+these tests catch a return to work for each value of the body, not a few percent. The exact call counts are pinned in
 `tests/test_json.py`.
 """
 
@@ -60,3 +60,24 @@ def test_a_body_full_of_numbers_that_may_overflow_costs_no_more_than_a_nested_on
     flood, nested = _body(MiB, unit, b"1"), _body(MiB, CHUNK, b"1")
     _json.loads(flood)
     assert _ratio(lambda: _json.loads(flood), lambda: _json.loads(nested)) <= 3
+
+
+def _spread(count: int, number: bytes) -> bytes:
+    """1 MiB of 10-deep chunks with `count` copies of `number` spread evenly among them."""
+    chunks = (MiB - count * len(number)) // len(CHUNK)
+    pieces, done = [b"["], 0
+    for i in range(count):
+        upto = (i + 1) * chunks // count
+        pieces += (CHUNK * (upto - done), number)
+        done = upto
+    pieces += (CHUNK * (chunks - done), b"0]")
+    return b"".join(pieces)
+
+
+@pytest.mark.parametrize("count", [300, 8000, 16000, 30000])
+@pytest.mark.parametrize("number", [TRIGGER + b",", b"1e300,", b'"\\ud83d\\ude00", ' + TRIGGER + b","])
+def test_many_numbers_that_may_overflow_among_nested_values_cost_about_what_none_do(count: int, number: bytes) -> None:
+    """Past what `_careful` looks at one by one too (review round 4, Shadow L2): about 0.9-1.5 times on an idle host."""
+    triggered, untriggered = _spread(count, number), _spread(1, b"1,")
+    assert len(_json.loads(triggered)) > count
+    assert _ratio(lambda: _json.loads(triggered), lambda: _json.loads(untriggered)) <= 2

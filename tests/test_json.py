@@ -470,6 +470,8 @@ def test_a_malformed_large_number_is_refused_as_not_json(text: bytes) -> None:
         "[{numbers}] x",
         "[{numbers}, 01]",
         '{{"a": [{numbers}],}}',
+        '{{"a": "\\ud800", "a": 1, "n": [{numbers}]}}',
+        '{{"a": "\\udc00x", "a": 1, "n": [{numbers}]}}',
     ],
 )
 def test_what_is_refused_stays_refused_beside_many_integers_past_64_bits(count: int, shape: str) -> None:
@@ -513,3 +515,26 @@ def test_dumps_sorts_the_keys_of_a_dict_in_a_tuple() -> None:
 def test_loads_reads_only_bytes_and_text(value: Any) -> None:
     with pytest.raises(TypeError):
         _json.loads(value)
+
+
+def test_numbers_found_by_two_searches_do_not_cut_the_others_short() -> None:
+    """Review round 4 (Cody, H1): a negative integer of 20 digits is found by two of the searches; the count of
+    numbers to look at one by one is of different numbers, so the 150 after them are still looked at."""
+    text = "[" + ", ".join(["-11111111111111111111"] * 150 + ["-9999999999999999999"] * 150) + "]"
+    found = _json.loads(text.encode())  # both below -2**63: floats, as orjson read them
+    assert found == [-1.1111111111111111e19] * 150 + [-1e19] * 150
+    assert all(type(v) is float for v in found)
+
+
+def test_an_integer_too_large_for_a_float_after_many_numbers_found_twice_is_refused() -> None:
+    numbers = ["1.00000000000000000000e300"] * 100 + ["12345678901234567890"] * 157 + ["1" + "0" * 309]
+    with pytest.raises(_json.JSONDecodeError):
+        _json.loads(("[" + ", ".join(numbers) + "]").encode())
+
+
+@pytest.mark.parametrize("count", [3, 300])
+def test_a_string_ending_in_an_escaped_backslash_beside_a_number_past_a_float_is_refused(count: int) -> None:
+    text = '["a\\\\", 1e400, "b", ' + ", ".join(["1e300"] * count) + "]"
+    with pytest.raises(_json.JSONDecodeError):
+        _json.loads(text.encode())
+    assert _json.loads(text.replace("1e400", "1").encode())[:2] == ["a\\", 1]

@@ -192,7 +192,8 @@ class CreateWarehouse(Action):
 
 `Warehouse` is a Bast model, so it can sit inside the payload. `UserError` is Bast's: the GraphQL type
 `UserError { code field message retryAfterSeconds }`, with codes from a subclass of `bast.ErrorCodes` (see
-[Two kinds of error](../reference/errors.md#two-kinds-of-error-raise-or-return)). The schema has:
+[Two kinds of error](../reference/errors.md#two-kinds-of-error-raise-or-return), which also says what is
+audited and when to raise instead). The schema has:
 
 ```graphql
 type CreateWarehousePayload {

@@ -165,7 +165,8 @@ Testing helpers follow: `client.call(..., via="graphql")` selects a typed result
   does not share, return `user_errors([...])`, and delete the rest. The GraphQL type keeps the same four
   fields (`code: String!`, `field`, `message: String!`, `retryAfterSeconds: Int`), so clients do not change.
 - **A returned problem does not roll back.** As with any result you return, the action's transaction
-  commits. If your old code raised to undo a write, check before writing, or keep raising.
+  commits, and the call is audited as succeeded. If your old code raised to undo a write, or to leave a
+  failed sign-in or a refused permission in the audit log, check before writing, or keep raising.
 
 ## 2.0.0a1
 

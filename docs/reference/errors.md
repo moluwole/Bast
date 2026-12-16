@@ -66,10 +66,13 @@ should fix, field by field. A form shows a user error next to the input it is ab
 | REST | An error status and the [error body](#the-rest-error-body) | The action's usual success status and its result, with the problems inside it |
 | GraphQL | The field is `null`, and the code is in `errors[].extensions.code` | Inside `data`, as `UserError` objects the client selects |
 | `ERROR_CODES` | [Renames](#renaming-basts-codes-error_codes) Bast's codes | Never renames a user error's code |
+| [Audit](../features/audit.md) | Audited as `failed`, or `denied` for a policy refusal, with the error's class name | Audited as `succeeded`. The problems are not recorded |
 
 Raise when the call cannot go on, or when the client did something no form fixes: a missing token, a
 policy that says no, a record that does not exist, a body that is not JSON. Return when a person can fix
-it in the form: a SKU already taken, a password too short, a file too large.
+it in the form: a SKU already taken, a password too short, a file too large. Raise a refusal you need in
+the audit trail, such as a failed sign-in, a wrong one-time code or a permission refusal: a returned problem
+leaves no trace there.
 
 !!! warning "A returned problem does not roll anything back"
     An action that returns user errors has succeeded, so its transaction commits. Anything it wrote before
@@ -150,7 +153,21 @@ These are Bast's shared codes, in the order `bast.ErrorCodes` lists them:
 | Invitations | `INVALID_ROLE`, `INVITE_EXISTS`, `INVITE_EXPIRED` |
 
 `RATE_LIMITED` here is a user error's code, for a form to show ("try again in 30 seconds"). It is not
-Bast's request-level `rate_limited`, and `ERROR_CODES` never touches it.
+Bast's request-level `rate_limited`, and `ERROR_CODES` never touches it. Mapping a Bast code to the same
+UPPER_CASE text, such as `ERROR_CODES='{"rate_limited":"RATE_LIMITED"}'`, is allowed: the two appear in
+different places of a response, a raised code in the error and a returned one inside the result.
+
+`PERMISSION_NOT_HELD` is for a choice in a form that the caller may not make, such as giving someone a role
+or permission the caller cannot grant. It is not a way to refuse the call: a policy that says no raises
+`PolicyDenied`, and a record outside the caller's organization raises `NotFound`. Never return
+`PERMISSION_NOT_HELD` for either.
+
+!!! warning "Some codes tell a caller whether an account exists"
+    `EMAIL_TAKEN` and `INVITE_EXISTS` say that an address is registered or invited, and `LOGIN_LOCKED` does
+    too if only real accounts are ever locked. Put a [rate limit](../features/rate-limiting.md) on any action
+    that returns them. Answer an unknown account and a wrong password with the same code and the same
+    message. Lock on the submitted email or the caller's IP, whether or not the account exists. Or raise
+    `Unauthenticated` for a failed sign-in, as Bast's own `Login` does.
 
 ### A problem: `Problem`
 
@@ -158,7 +175,7 @@ Bast's request-level `rate_limited`, and `ERROR_CODES` never touches it.
 
 | Field | What it holds |
 |---|---|
-| `code` | A code some `ErrorCodes` class declares |
+| `code` | A code some `ErrorCodes` class declares. Always a constant from your class, such as `ErrorCode.SKU_TAKEN`, never built from request data: a refused code is written to the server log |
 | `message` | Text for a person. It can change; clients branch on `code` |
 | `field` | The input it is about, as GraphQL names it (`notebookId`), or `None` for the whole call. Bast sends it unchanged on every door |
 | `retry_after_seconds` | When trying again may work, in whole seconds from 0 to 2147483647 (GraphQL's largest `Int`), or `None` |
@@ -183,8 +200,11 @@ A typo never reaches a client. "Declared" means declared by any `ErrorCodes` cla
 `Problem` refuses a code no class declares, a `message` that is not a `str`, a `field` that is neither a
 `str` nor `None`, and a `retry_after_seconds` that is not `None` or an `int` in range (`True` is refused),
 with a `ConfigurationError`. `user_errors` refuses anything in its iterable that is not a `Problem` the same
-way. A `UserError` built by hand with an undeclared code fails Pydantic's validation. Each is an app bug:
-the call fails as `internal_error` on every door, and the code is never shown.
+way. `UserError` checks its code on every way Bast offers to build one: the constructor, `from_problem`,
+`user_errors`, `model_construct` and `model_copy`. Built by hand with an undeclared code, it fails Pydantic's
+validation; `model_construct` and `model_copy(update=...)`, which skip validation, refuse it with a
+`ConfigurationError`. Each is an app bug: the call fails as `internal_error` on every door, and the code is
+never shown.
 
 ```python
 try:

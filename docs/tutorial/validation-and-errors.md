@@ -288,11 +288,13 @@ Three things change when you return rather than raise:
 
 - **The call succeeds, and its transaction commits.** Anything `handle` wrote before it returned the problem
   is kept. That is why the check comes first and `note.save()` comes after it. If a write must not be kept,
-  raise instead.
+  raise instead. The call is audited as succeeded too, so raise a refusal you need in the audit log, such
+  as a failed sign-in.
 - **The client reads `errors`, not the status.** Over REST the status is the action's usual one. Over
   GraphQL the problems are in `data`, and the body has no `errors` array of its own.
 - **A typo in a code fails loudly.** `Problem("TITLE_TAKN", ...)` is a `ConfigurationError`, and the call
-  fails as `internal_error`. A code no `ErrorCodes` class declares is never sent.
+  fails as `internal_error`. A code no `ErrorCodes` class declares is never sent, however the `UserError` is
+  built.
 
 Raise when the call cannot go on (a missing note, a policy that says no). Return when a person can fix it in
 the form. [Two kinds of error](../reference/errors.md#two-kinds-of-error-raise-or-return) has the full

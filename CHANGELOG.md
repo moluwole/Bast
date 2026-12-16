@@ -21,11 +21,12 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   `RATE_LIMITED`, `EMAIL_TAKEN`, ...) and adds the app's own (`class ErrorCode(bast.ErrorCodes): SKU_TAKEN =
   "SKU_TAKEN"`). A class body is checked at import: a lowercase name, a value that is not the name, an
   inherited code given another value, an annotation without a value and a public function are a
-  `ConfigurationError`. A `Problem` with a code no class declares is a `ConfigurationError`, so a typo is
+  `ConfigurationError`. A `Problem` with a code no class declares is a `ConfigurationError`, and a `UserError`
+  with one is refused however it is built (`model_construct` and `model_copy` included), so a typo is
   `internal_error` and never sent. GraphQL has `UserError { code: String! field: String message: String!
   retryAfterSeconds: Int }`; REST, MCP and the WebSocket send the same four fields, snake_case. The action
-  succeeds and its transaction commits. These codes are never renamed by `ERROR_CODES`, which renames Bast's
-  request-level codes only. See
+  succeeds, its transaction commits and it is audited as succeeded. These codes are never renamed by
+  `ERROR_CODES`, which renames Bast's request-level codes only. See
   [Two kinds of error](https://bast.readthedocs.io/en/latest/reference/errors/#two-kinds-of-error-raise-or-return).
 - **Typed results** (17tnw2btzex). A Pydantic model, dataclass or `TypedDict` in an action's return annotation is a
   named GraphQL object type (`CreateWarehousePayload { warehouse: Warehouse errors: [UserError!]! }`), so a

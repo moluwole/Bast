@@ -30,7 +30,7 @@ from tests.support.caller_counts import count_caller_queries
 APP: Final = "tests.apps.org_argument_app"
 FEATURES: Final = ("database", "auth", "organizations", "audit", "mcp", "realtime")
 DOORS: Final[tuple[Via, ...]] = ("rest", "graphql", "tool", "websocket", "internal")
-NOT_FOUND: Final = ("not_found", "Organization not found", None)
+NOT_FOUND: Final = ("organization_not_found", "Organization not found", None)
 FORBIDDEN: Final = ("forbidden", "You are not a member of this organization", None)
 
 Check = Callable[[int, int, str], Awaitable[bool]]
@@ -254,7 +254,7 @@ async def test_the_graphql_answers_are_the_same(client: TestClient, world: World
     not_member = await bo.graphql(document, {"org": world.c})
 
     assert suspended == not_member
-    assert suspended["errors"][0]["extensions"]["code"] == "not_found"
+    assert suspended["errors"][0]["extensions"]["code"] == "organization_not_found"
 
 
 async def test_a_suspended_member_costs_the_same_queries_as_a_non_member(client: TestClient, world: World) -> None:

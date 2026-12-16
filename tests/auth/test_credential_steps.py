@@ -24,8 +24,9 @@ from bast._context import context, system
 from bast.actors import ActorRef
 from bast.auth import BUILTIN_CREDENTIALS, Credential, User
 from bast.database import engine as bast_db
-from bast.errors import ConfigurationError, InvalidInput, Unauthenticated
+from bast.errors import ConfigurationError, CredentialExpired, InvalidInput, Unauthenticated
 from bast.hooks import get_hooks
+from bast.realtime import CloseCode
 from bast.mcp import tokens as _mcp_tokens  # noqa: F401  # pyright: ignore[reportUnusedImport]  # registers once, outside any snapshot
 from bast.testing import TestClient
 from bast.testing.database import create_tables, drop_tables, test_database_url
@@ -188,7 +189,7 @@ async def test_an_organization_argument_checks_the_steps_user_on_every_door(clie
     answer = (await view.call("who_am_i_in", {"organization_id": acme.id}, via=via)).ok()  # type: ignore[arg-type]
     assert (answer["roles"], answer["organization_id"], answer["credential_id"]) == (["owner"], acme.id, uid)
     refused = await view.call("who_am_i_in", {"organization_id": other.id}, via=via)  # type: ignore[arg-type]
-    assert refused.failed_with("not_found")
+    assert refused.failed_with("organization_not_found")
 
 
 async def test_one_graphql_request_resolves_each_argument_organization_on_its_own(client: TestClient) -> None:
@@ -212,7 +213,7 @@ async def test_one_graphql_request_resolves_each_argument_organization_on_its_ow
     assert (data["a"]["roles"], data["a"]["organization_id"], data["a"]["credential_id"]) == (["owner"], acme.id, uid)
     assert (data["g"]["roles"], data["g"]["organization_id"], data["g"]["credential_id"]) == (["member"], globex.id, uid)
     assert data["o"] is None
-    assert [(e["path"], e["extensions"]["code"]) for e in body["errors"]] == [(["o"], "not_found")]
+    assert [(e["path"], e["extensions"]["code"]) for e in body["errors"]] == [(["o"], "organization_not_found")]
 
 
 @pytest.mark.parametrize("via", DOORS)
@@ -648,6 +649,28 @@ async def test_a_realtime_connection_closes_once_its_app_session_is_ended(shop: 
         async with client.with_headers(bearer(token, acme.id)).websocket() as ws:
             await end(uid)
             assert await ws.closed(timeout=6) == 4441
+
+
+class ExpiringAppSessions(AppSessions):
+    """`AppSessions`, refusing a session past its expiry with Bast's own `CredentialExpired`."""
+
+    async def authenticate(self, headers: Mapping[str, str]) -> Credential | None:
+        try:
+            return await super().authenticate(headers)
+        except SessionExpired:
+            raise CredentialExpired() from None
+
+
+async def test_a_realtime_connection_closes_4440_once_its_app_session_expires(shop: ShopFactory) -> None:
+    """A re-check refused with `CredentialExpired` closes "Token expired" (4440), not "Credential revoked": the app's
+    session had no `exp` Bast could watch, so only the re-check sees it end."""
+    async with shop(steps=[ExpiringAppSessions()], realtime_recheck_interval=1) as client:
+        acme = await client.orgs.create("Acme")
+        ada = await client.users.create(org=acme, role="owner")
+        token, _ = await sign_in(ada, expires_in=timedelta(seconds=1))
+        async with client.with_headers(bearer(token, acme.id)).websocket() as ws:
+            assert await ws.closed(timeout=6) == CloseCode.EXPIRED == 4440
+            assert ws.close_reason == "Token expired"
 
 
 async def test_a_sign_out_that_raises_credentials_changed_closes_the_users_sockets_at_once(

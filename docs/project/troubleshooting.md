@@ -63,7 +63,8 @@ Every REST error has this shape:
 
 | Status | `code` | Meaning |
 |---|---|---|
-| 401 | `unauthenticated` | The credentials were present and bad: a wrong, expired or malformed token. |
+| 401 | `unauthenticated` | The credentials were present and bad: a wrong or malformed token. |
+| 401 | `session_expired` | The token was valid and has expired: sign in again. |
 | 403 | `forbidden` | A policy said no. The caller may be signed in or not. |
 | 404 | `not_found` | No such route, or no such record (or, with organizations, none the caller can see). |
 | 422 | `validation_error` | The input is invalid; `details` lists the fields. |
@@ -92,8 +93,9 @@ token), and treat a 403 on a route that needs sign-in as "not signed in or not a
 {"error":{"code":"unauthenticated","message":"Invalid or expired access token","details":null}} [401]
 ```
 
-The access token is wrong or expired (it lives `ACCESS_TOKEN_TTL` seconds, 900 by default), or
-`APP_KEY` changed since it was issued. Refresh it with the refresh token, or log in again. A header
+The access token is wrong, or `APP_KEY` changed since it was issued. Log in again. A token that was valid and
+has expired (it lives `ACCESS_TOKEN_TTL` seconds, 900 by default) is `401` `session_expired`, "Your session has
+expired; sign in again": refresh it with the refresh token, or log in again. A header
 that is not in the form `Authorization: Bearer <token>` gets this 401 message:
 
 ```text

@@ -19,7 +19,7 @@ from bast.auth.models import User, UserRole
 from bast.auth.request import lookup, lookup_rows, single_valued
 from bast.auth.tokens import hash_token
 from bast.doors import API_KEY_HEADER
-from bast.errors import InvalidInput, Unauthenticated
+from bast.errors import CredentialExpired, InvalidInput, Unauthenticated
 from bast.hooks import Caller, CallerStep, CredentialRefused, get_hooks, organization_refused
 from bast.models.base import Model
 from bast.models.fields import field
@@ -88,14 +88,14 @@ LOOKUP_LABEL: Final = "mcp.resolve"
 
 
 def _invalid_token() -> Unauthenticated:
-    """The one error for every token that does not let its holder in: unknown, wrong secret, expired, or its
-    user inactive (nothing tells them apart)."""
+    """The one error for every token that does not let its holder in: unknown, wrong secret, or its user
+    inactive (nothing tells them apart). An expired token whose secret matched is `CredentialExpired` instead."""
     return Unauthenticated("Invalid MCP token")
 
 
 def _refused_token(name: str) -> CredentialRefused:
-    """`_invalid_token` for a token whose secret matched (expired, or its user inactive): the client sees the
-    same error; the audit entry of the refusal names the token."""
+    """`_invalid_token` for a token whose secret matched and whose user is inactive: the client sees the same
+    error; the audit entry of the refusal names the token."""
     return CredentialRefused("Invalid MCP token", name)
 
 
@@ -112,9 +112,11 @@ class PersonalTokenStep:
     returned is checked (never pending). Signing out everywhere (`users.session_generation`) does not
     touch personal tokens: it is never read here.
 
-    In order: the secret (`hmac.compare_digest` of its hash), the expiry, the account: any of them wrong is
-    `Unauthenticated`, "Invalid MCP token" (`CredentialRefused` once the secret matched). Every refusal after
-    the secret matched carries the token's name, so its audit entry names the token. Then the organization header: if sent, it must name the token's
+    In order: the secret (`hmac.compare_digest` of its hash), the expiry, the account: a wrong secret or an
+    inactive account is `Unauthenticated`, "Invalid MCP token" (`CredentialRefused` once the secret matched); a
+    token past its `expires_at` whose secret matched is `CredentialExpired` (`session_expired`), "Your MCP token
+    has expired". Every refusal after the secret matched carries the token's name, so its audit entry names the
+    token. Then the organization header: if sent, it must name the token's
     organization (`CallerDenied`, "This token belongs to another organization"; not an organization id, or
     sent twice: `InvalidInput`). Then the membership: it must be active, and pass the app's membership check
     (`Bast(membership_check=...)`), else `CallerDenied`, "You are not a member of this organization", as for no
@@ -155,7 +157,7 @@ class PersonalTokenStep:
         if not hmac.compare_digest(hash_token(token), row.secret_hash):
             raise _invalid_token()
         if row.expires_at is not None and row.expires_at <= utcnow():
-            raise _refused_token(row.name)
+            raise CredentialExpired("Your MCP token has expired", credential=row.name)
         if not row.is_active:
             raise _refused_token(row.name)
         actor = Actor(type="user", id=str(row.user_id))

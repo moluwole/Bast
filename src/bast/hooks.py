@@ -157,13 +157,14 @@ class CallerDenied(PolicyDenied):
 
 class OrganizationNotFound(NotFound):
     """The organization a caller named is not theirs: it does not exist, they are not a member, or it is not
-    their API key's. One answer for all three (404 `not_found`, "Organization not found"), so a client cannot
-    learn which organizations exist or who belongs to them. Raised for an organization named by an action
+    their API key's. One answer for all three (404 `organization_not_found`, "Organization not found"), so a client
+    cannot learn which organizations exist or who belongs to them. Raised for an organization named by an action
     argument (`Action.organization_argument`), and for the organization header with `ORGANIZATION_REFUSAL=not_found`.
 
     `actor` and `credential` are `CallerDenied`'s, for the refusal's audit entry (recorded "denied", as a
     `CallerDenied` is); neither reaches the client."""
 
+    code = "organization_not_found"
     default_message = "Organization not found"
 
     def __init__(self, actor: Actor, *, credential: str | None = None) -> None:
@@ -197,8 +198,9 @@ def organization_refused(message: str, actor: Actor, hidden: bool, *, credential
 
 class CredentialRefused(Unauthenticated):
     """Unauthenticated for a named credential that was found and whose secret matched, but that may not be
-    used (expired, or its user inactive): `credential` is its name, for the audit entry of the refusal. The
-    client sees only the message, the same as for an unknown credential."""
+    used (its user inactive): `credential` is its name, for the audit entry of the refusal. The client sees only
+    the message, the same as for an unknown credential. For one past its expiry, raise
+    `bast.errors.CredentialExpired(credential=...)` instead (`session_expired`)."""
 
     def __init__(self, message: str, credential: str) -> None:
         super().__init__(message)

@@ -14,6 +14,22 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Added
 
+- **Typed results** (17tnw2btzex). A Pydantic model, dataclass or `TypedDict` in an action's return annotation is a
+  named GraphQL object type (`CreateWarehousePayload { warehouse: Warehouse errors: [UserError!]! }`), so a
+  client selects into it. A field is non-null unless its type is optional or the key `NotRequired`; a Bast
+  model inside it keeps its output fields and its relations run the caller's policies. `bast.graphql_name`
+  renames the type. REST, MCP and the WebSocket send the declared fields only, MCP declares an `outputSchema`
+  and sends `structuredContent` for a tool that returns one object class, and a value that does not match its
+  declared type is refused as `internal_error` on every door. A class with a custom serializer, a union of
+  classes and a dataclass or `TypedDict` that renames fields by an alias stay `JSON`. The built-in
+  `notifications`, `notificationsUnreadCount`, `markNotificationRead`, `markAllNotificationsRead` and
+  `jobStatus` are object types now, so a query needs a sub-selection (see the upgrade guide). A naive
+  `datetime` inside a typed result is now sent as UTC with `Z` on every door, as in a plain `dict` result
+  (a Pydantic model or dataclass result sent it without an offset before). A result class with a serializer
+  that runs only in JSON mode (`when_used="json"` or `"json-unless-none"`) or a `ser_json_*` setting is
+  refused when the app starts, with a `ConfigurationError` naming the action and the class. Both are
+  breaking: see the [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md#typed-results-are-graphql-object-types-and-every-door-sends-the-declared-shape). See
+  [typed results](https://bast.readthedocs.io/en/latest/how-to/rest-and-graphql/#typed-results-payloads-value-objects-and-read-models).
 - **Abstract models** (17tnw2bu3a8). `class Base(Model, abstract=True)` shares fields, relations and `Meta`
   defaults: each concrete subclass is its own table with every inherited column. `Meta` options are
   inherited one by one (nearest wins), `indexes` and `checks` add up, and `table` and `plural` stay per

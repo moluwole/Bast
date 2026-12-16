@@ -25,18 +25,21 @@ is the same.
 
 Any other `render` runs the action uncached, and so does an action that audits its reads and returns a
 record it takes no record parameter for (its audit entry names the record, read from the result). Only a result is cached, never an error. A result typed to hold a
-secret runs uncached in the `value` form (its JSON masks the secret); any other result the cache cannot hold
+secret runs uncached in the `value` form (its JSON masks the secret), and so does one whose JSON could never
+validate back into its type (a required field excluded from the dump: `reads_back`), so it never misses and logs
+on every call; any other result the cache cannot hold
 is answered uncached, with one warning per action; an entry that does not read
 back as the return type is a miss (logged), so the action is computed rather than failing.
 """
 
+import dataclasses
 import logging
 import types
 import typing
 from collections.abc import Awaitable, Callable
 from decimal import Decimal
 from enum import Enum
-from typing import Any, Final
+from typing import Any, Final, cast
 
 import orjson
 from pydantic import BaseModel, SecretBytes, SecretStr, TypeAdapter
@@ -46,7 +49,7 @@ from bast._lazy import is_model_class
 from bast.actions import ActionSpec
 from bast.cache.api import encode_value
 from bast.cache.runtime import CacheRuntime, Where
-from bast.output_types import is_object_output, object_field_types
+from bast.output_types import is_object_output, object_field_types, object_fields
 from bast.serialization import JsonRenderer, dumps, renderer_of, to_jsonable
 
 type Produce = Callable[[], Awaitable[Any]]
@@ -71,6 +74,7 @@ _uncacheable_logged = _Once()
 
 _holds_records: dict[int, tuple[ActionSpec, bool]] = {}
 _holds_secrets: dict[int, tuple[ActionSpec, bool]] = {}
+_reads_back: dict[int, tuple[ActionSpec, bool]] = {}
 _adapters: dict[int, tuple[ActionSpec, TypeAdapter[Any]]] = {}
 
 
@@ -132,10 +136,75 @@ def holds_secrets(spec: ActionSpec) -> bool:
     return found
 
 
+def reads_back(spec: ActionSpec) -> bool:
+    """Whether the JSON form of the action's result validates back into its declared type (computed once per
+    spec), so a `value` entry can ever be a hit. It cannot when a required field is left out of every dump
+    (`exclude=True`) or of some (`exclude_if`), at any depth, or when a model that forbids extra fields dumps a
+    computed field: such an action runs uncached in the `value` form, rather than missing (and logging) on every
+    call."""
+    known = _reads_back.get(id(spec))
+    if known is not None and known[0] is spec:
+        return known[1]
+    found = _readable(spec.output_type, set())
+    _reads_back[id(spec)] = (spec, found)
+    return found
+
+
+def _readable(tp: Any, seen: set[int]) -> bool:  # noqa: C901  (one branch per kind of class)
+    while typing.get_origin(tp) is typing.Annotated:
+        tp = typing.get_args(tp)[0]
+    if id(tp) in seen:
+        return True
+    seen.add(id(tp))
+    if isinstance(tp, typing.TypeAliasType):
+        return _readable(tp.__value__, seen)
+    if not (isinstance(tp, type) and is_object_output(tp)):
+        return all(_readable(arg, seen) for arg in typing.get_args(tp))
+    found = object_fields(tp)
+    if found is None:
+        return False
+    required = _required_fields(tp)
+    for field in found:
+        if (field.excluded or field.exclude_if is not None) and field.name in required:
+            return False
+        if not _readable(field.annotation, seen):
+            return False
+    if issubclass(tp, BaseModel) and tp.model_config.get("extra") == "forbid" and tp.model_computed_fields:
+        return False
+    return True
+
+
+def _required_fields(cls: type) -> set[str]:
+    """The fields of an object class that validating its JSON needs (no default, not `NotRequired`)."""
+    from pydantic.fields import FieldInfo
+
+    if issubclass(cls, BaseModel):
+        return {name for name, info in cls.model_fields.items() if info.is_required()}
+    plain = cast(Any, cls)
+    if dataclasses.is_dataclass(plain):
+        required: set[str] = set()
+        known = cast(dict[str, Any], getattr(plain, "__pydantic_fields__", None) or {})
+        for item in dataclasses.fields(plain):
+            default = item.default
+            if item.name in known:
+                if cast(FieldInfo, known[item.name]).is_required():
+                    required.add(item.name)
+            elif isinstance(default, FieldInfo):
+                if default.is_required():
+                    required.add(item.name)
+            elif default is dataclasses.MISSING and item.default_factory is dataclasses.MISSING:
+                required.add(item.name)
+        return required
+    found = object_fields(cls) or []
+    return {field.name for field in found if not field.may_be_missing}
+
+
 def _mentions_secrets(tp: Any, seen: set[int]) -> bool:
     if id(tp) in seen:
         return False
     seen.add(id(tp))
+    if isinstance(tp, typing.TypeAliasType):  # a PEP 695 type alias: what it names
+        return _mentions_secrets(tp.__value__, seen)
     if isinstance(tp, type) and issubclass(tp, SecretStr | SecretBytes):
         return True
     if isinstance(tp, type) and (issubclass(tp, BaseModel) or is_object_output(tp)):
@@ -148,6 +217,8 @@ def _mentions_records(tp: Any, seen: set[int]) -> bool:
     if id(tp) in seen:
         return False
     seen.add(id(tp))
+    if isinstance(tp, typing.TypeAliasType):  # a PEP 695 type alias: what it names
+        return _mentions_records(tp.__value__, seen)
     if is_model_class(tp):
         return True
     origin = typing.get_origin(tp)
@@ -181,7 +252,7 @@ def form_for(spec: ActionSpec, render: Callable[[Any], Any] | None) -> str | Non
         return None  # the audit entry's record id comes from the result, which a hit does not have
     if render is dumps or isinstance(render, JsonRenderer):
         return FORM_JSON
-    if render is None and not holds_records(spec) and not holds_secrets(spec):
+    if render is None and not holds_records(spec) and not holds_secrets(spec) and reads_back(spec):
         return FORM_VALUE
     return None
 

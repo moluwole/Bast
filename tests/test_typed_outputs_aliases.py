@@ -10,6 +10,7 @@ from pydantic import BaseModel
 
 from bast.serialization import JsonRenderer, ResultMismatch, renderer_for
 from tests.test_graphql_outputs import action, app_for, block, gql, sdl_for  # noqa: F401  # pyright: ignore[reportUnusedImport]  (app_for: a fixture)
+from tests.test_typed_outputs import store  # noqa: F401  # pyright: ignore[reportUnusedImport]  (store: a fixture)
 
 
 class AliasErr(BaseModel):
@@ -80,3 +81,20 @@ async def test_graphql_selects_into_an_alias_field(app_for: Any) -> None:
     async with client:
         body = await gql(client, "{ showAliasHolder { errors { code } maybe { code } one { code } } }")
         assert body == {"data": {"showAliasHolder": {"errors": [{"code": "a"}], "maybe": None, "one": {"code": "b"}}}}, body
+
+
+def test_the_cache_looks_inside_an_alias_for_records_and_secrets(store: Any) -> None:
+    """A cached value form must never hold a record or a secret: an alias field is looked into as its value."""
+    from typing import TypeAliasType
+
+    from pydantic import SecretStr, create_model
+
+    from bast.actions import spec_for
+    from bast.cache.actions import holds_records, holds_secrets
+
+    alias: Any = TypeAliasType  # a PEP 695 alias, made at run time (the fixture's model is not known statically)
+    wares_holder = create_model("WaresHolder", wares=(alias("Wares", list[store]), ...))  # pyright: ignore[reportInvalidTypeForm]
+    tokens_holder = create_model("TokensHolder", tokens=(alias("Tokens", list[SecretStr]), ...))
+
+    assert holds_records(spec_for(action("ShowAliasWares", wares_holder)))
+    assert holds_secrets(spec_for(action("ShowAliasTokens", tokens_holder)))

@@ -321,12 +321,21 @@ def test_renamed_dataclass_or_typeddict_fields_and_invalid_type_names_stay_json(
     class Generated:
         x: int = Field(default=1, alias="X")
 
-    @bast.graphql_name("not a name")
+    sdl = sdl_for(action("R", Renamed), action("G", Generated))
+    assert "r: JSON\n" in sdl and "g: JSON\n" in sdl
+
+
+def test_an_invalid_graphql_name_is_a_configuration_error() -> None:
+    for bad in ("not a name", "bad-name", "1st", "__Reserved", ""):
+        with pytest.raises(ConfigurationError, match="GraphQL name"):
+            bast.graphql_name(bad)
+
     class Odd(BaseModel):
         x: int
 
-    sdl = sdl_for(action("R", Renamed), action("G", Generated), action("O", Odd))
-    assert "r: JSON\n" in sdl and "g: JSON\n" in sdl and "o: JSON\n" in sdl
+    Odd.__bast_graphql_name__ = "bad-name"  # pyright: ignore[reportAttributeAccessIssue]  (set past the decorator)
+    with pytest.raises(ConfigurationError, match="bad-name"):
+        sdl_for(action("O", Odd))
 
 
 def test_mutually_recursive_classes_and_nested_records() -> None:

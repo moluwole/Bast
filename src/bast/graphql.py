@@ -195,7 +195,7 @@ from bast.doors import (
 from bast.errors import BastError, Busy, ConfigurationError, InvalidInput, TooLarge
 from bast.hooks import Caller, get_hooks
 from bast.json_depth import too_deep, too_deep_message
-from bast.output_types import contains_object_output, is_object_output
+from bast.output_types import contains_object_output, is_object_output, object_fields, typeddict_required_keys, valid_graphql_name
 from bast.output_types import is_typeddict as _is_typeddict
 from bast.serialization import ResultMismatch, result_mismatch, to_jsonable
 from bast.settings import Settings
@@ -499,7 +499,7 @@ def _input_fields(cls: type) -> list[_InputField] | None:
             return None
         if keys is None or set(keys) != set(hints):
             return None
-        required: frozenset[str] = getattr(cls, "__required_keys__", frozenset(hints))
+        required = typeddict_required_keys(cls, extras)
         for index, (name, annotation) in enumerate(hints.items()):
             info = _typeddict_field_info(extras.get(name))
             description = None if info is None else info.description
@@ -635,12 +635,17 @@ def _output_fields(cls: type) -> list[_OutputField] | None:
     resolved, or one that renames a field (an alias, an alias generator), whose rendered key Pydantic
     takes from the class's config or the enclosing one.
 
+    A field left out per value (`exclude_if`, on a model, dataclass or TypedDict field or a computed field)
+    keeps the whole class `JSON` too: it is then dumped as REST dumps it, the field present exactly when REST
+    sends it.
+
     A Pydantic model's fields are its `model_fields` (not `exclude=True`) then its computed fields,
     each rendered under its serialization alias when the model serializes by alias, else its name.
-    A dataclass's are its fields, a TypedDict's its keys (a `NotRequired` key, or every key with
-    `total=False`, may be missing)."""
+    A dataclass's are its fields, a TypedDict's its keys, neither `exclude=True` (`Field(exclude=True)` as a
+    dataclass default or in `Annotated`); a key that is not required (`NotRequired`, or every key with
+    `total=False`, read from the resolved annotations: `output_types.typeddict_required_keys`) may be
+    missing."""
     from pydantic import BaseModel, PlainSerializer, WrapSerializer
-    from pydantic.fields import FieldInfo
 
     decorators = getattr(cls, "__pydantic_decorators__", None)
     if decorators is not None and (decorators.model_serializers or decorators.field_serializers):
@@ -651,6 +656,8 @@ def _output_fields(cls: type) -> list[_OutputField] | None:
         for name, info in _model_fields(cls).items():
             if info.exclude is True:
                 continue
+            if getattr(info, "exclude_if", None) is not None:  # left out per value: no static field can follow
+                return None
             if any(isinstance(item, PlainSerializer | WrapSerializer) for item in info.metadata):
                 return None
             if _custom_serializer(info.annotation):
@@ -658,6 +665,8 @@ def _output_fields(cls: type) -> list[_OutputField] | None:
             key = (info.serialization_alias or info.alias or name) if by_alias else name
             fields.append(_OutputField(name, key, camel(name), info.annotation, False, info.description))
         for name, computed in cls.model_computed_fields.items():
+            if getattr(computed, "exclude_if", None) is not None:
+                return None
             key = (computed.alias or name) if by_alias else name
             fields.append(_OutputField(name, key, camel(name), computed.return_type, False, computed.description))
     else:
@@ -665,24 +674,21 @@ def _output_fields(cls: type) -> list[_OutputField] | None:
         config = _own_config(plain) or {}
         if config.get("alias_generator") is not None:
             return None
-        try:
-            hints = get_type_hints(plain, include_extras=True)
-        except (NameError, TypeError):  # an unresolvable forward reference: GraphQL cannot type it
+        found = object_fields(plain)
+        if found is None:  # an unresolvable forward reference: GraphQL cannot type it
             return None
-        if _is_typeddict(plain):
-            required: frozenset[str] = getattr(plain, "__required_keys__", frozenset(hints))
-            items = [(name, annotation, name not in required, None) for name, annotation in hints.items()]
-        else:
-            items = [
-                (item.name, hints.get(item.name, item.type), False, item.default if isinstance(item.default, FieldInfo) else None)
-                for item in dataclasses.fields(cast(Any, plain))
-            ]
-        for name, annotation, optional, default in items:
-            info = _typeddict_field_info(annotation) or default
-            if _custom_serializer(annotation) or (info is not None and (info.serialization_alias or info.alias) not in (None, name)):
+        for item in found:
+            if item.excluded:  # `Field(exclude=True)`, as a default or in `Annotated`: REST never sends it
+                continue
+            if item.exclude_if is not None:
+                return None
+            info = item.info
+            if _custom_serializer(item.annotation) or (info is not None and (info.serialization_alias or info.alias) not in (None, item.name)):
                 return None
             description = None if info is None else info.description
-            fields.append(_OutputField(name, name, camel(name), _strip_qualifiers(annotation), optional, description))
+            fields.append(
+                _OutputField(item.name, item.name, camel(item.name), _strip_qualifiers(item.annotation), item.may_be_missing, description)
+            )
     names = [field.graphql_name for field in fields]
     if not all(_valid_name(name) for name in names) or len(set(names)) < len(names):
         return None
@@ -828,8 +834,8 @@ def _leaf(tp: Any) -> _Present:
     def present(value: Any, caller: _Caller) -> Any:
         try:
             return adapter.dump_python(value, mode="json", warnings="error")
-        except PydanticSerializationError as exc:
-            raise result_mismatch(tp, exc) from None
+        except PydanticSerializationError:
+            raise result_mismatch(tp, value) from None
 
     return present
 
@@ -875,8 +881,13 @@ def _object_presenter(cls: type, fields: list[tuple[str, _Present]]) -> _Present
 
 
 def _list_presenter(item: _Present) -> _Present:
+    """The presenter of a `list[...]`: a `list` only, as Pydantic's list serializer takes it on REST (a `str`,
+    `dict`, `tuple` or generator is refused, never iterated)."""
+
     def present(value: Any, caller: _Caller) -> Any:
-        return [None if each is None else item(each, caller) for each in cast(Iterable[Any], value)]
+        if not isinstance(value, list):
+            raise _mismatch(list, value)
+        return [None if each is None else item(each, caller) for each in cast(list[Any], value)]
 
     return present
 
@@ -1723,6 +1734,11 @@ class _Builder:
         if cls in self.output_classes:
             return self.output_classes[cls]
         own = cls.__dict__.get("__bast_graphql_name__")
+        if own is not None and not (isinstance(own, str) and valid_graphql_name(own)):
+            raise ConfigurationError(
+                f"The output class {cls.__module__}.{cls.__qualname__} asks for the GraphQL type name {own!r}, "
+                "which is not a GraphQL name (letters, digits and underscores, not starting with a digit nor '__')"
+            )
         name = own if isinstance(own, str) else cls.__name__
         fields = _output_fields(cls)
         if fields is None or not _valid_name(name):

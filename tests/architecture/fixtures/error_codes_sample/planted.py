@@ -3,6 +3,7 @@
 from enum import IntEnum
 from typing import Any
 
+from bast.errors import BastError, PolicyDenied
 from bast.realtime.protocol import error as protocol_error
 
 
@@ -34,17 +35,38 @@ def _error(status: int, code: str, message: str) -> dict[str, Any]:
 
 def extend(exc: "Listed", body: dict[str, Any]) -> None:
     body["extensions"]["code"] = exc.code  # planted-dict: assigned bare
-    body["code"] = public_code(exc.code)  # kept
-    body.update(code=exc.code)  # planted-dict: updated bare
-    body.setdefault("code", exc.code)  # planted-dict: defaulted bare
-    body.setdefault("code", -1)  # kept
+    body["error"]["code"] = public_code(exc.code)  # kept
+    body["error"].update(code=exc.code)  # planted-dict: updated bare
+    body["error"].setdefault("code", exc.code)  # planted-dict: defaulted bare
+    body["error"].setdefault("code", -1)  # kept: an int code
+    body["code"] = exc.code  # kept: not an error payload (no "error", "extensions" or "data" on its path)
+    body.update(code=exc.code)  # kept: likewise
+    body["extensions"] = {"code": exc.code}  # planted-dict: a dict assigned as the extensions
+    extensions = {"code": exc.code}  # planted-dict: a dict named `extensions`
+    del extensions
+
+
+def graphql_error(exc: "Listed") -> object:
+    return dict(message="No", extensions={"code": exc.code})  # planted-dict: passed as `extensions=`
 
 
 class MadeUp(Exception):
-    code = "made_up"  # planted-code: a code not in BAST_ERROR_CODES
+    code = "made_up"  # kept: not a BastError, so no code Bast writes
 
 
-class Listed(Exception):
+class MadeUpError(BastError):
+    code = "made_up_error_class"  # planted-code: a BastError's code not in BAST_ERROR_CODES
+
+
+class MadeUpDenial(PolicyDenied):
+    code = "made_up_denial"  # planted-code: a BastError by a base Bast declares
+
+
+class MadeUpDeeper(MadeUpError):
+    code: str = "made_up_deeper"  # planted-code: a BastError by a base declared here
+
+
+class Listed(BastError):
     code: str = "forbidden"  # kept
 
 
@@ -55,10 +77,11 @@ class Refuser:
     def run(self, exc: Listed) -> list[object]:
         self._refuse(CloseCode.BAD_MESSAGE, "made_up_refuse", "No")  # planted-code: not listed
         return [
-            {"code": exc.code},  # planted-dict: a code not through public_code
+            {"code": exc.code, "message": "No"},  # planted-dict: a code not through public_code
             {"jsonrpc": "2.0", "error": {"code": -32600, "data": {"code": exc.code}}},  # planted-dict: the data's code
             {"code": 1000},  # kept: a close code
-            dict(code="not_found"),  # planted-dict: a bare code, by keyword
+            {"code": "abc123", "expires_in": 60},  # kept: an OAuth-like payload, not an error
+            dict(code="not_found", message="No"),  # planted-dict: a bare code, by keyword
             error_body("made_up_body", "No"),  # planted-code: not listed
             error_body("not_found", "No"),  # kept
             protocol_error("1", "made_up_error", "No", None),  # planted-code: not listed

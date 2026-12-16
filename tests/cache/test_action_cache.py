@@ -7,7 +7,7 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 from types import ModuleType
 from decimal import Decimal
-from typing import Any
+from typing import Any, cast
 
 import httpx
 import pytest
@@ -281,6 +281,37 @@ async def _run_twice(shop: ModuleType, name: str) -> list[Any]:
     org, _ = await make_member("ada@x.io")
     owner = Actor(type="user", id="1", roles=frozenset({"owner"}))
     return [await run_action(actions[name], {}, actor=owner, organization_id=org, via="internal") for _ in range(2)]
+
+
+def _stored_values() -> list[bytes]:
+    runtime = get_hooks().cache
+    assert runtime is not None
+    stored = cast(dict[str, tuple[bytes, Any]], getattr(runtime.stores["memory"], "_entries"))  # noqa: B009
+    return [value for value, _ in stored.values()]
+
+
+async def test_a_typed_result_that_does_not_match_is_refused_and_never_stored(shop: ModuleType):
+    """A refused miss is never stored, so it never becomes a served hit: every call is refused."""
+    from bast._context import Actor
+    from bast.actions import registry as actions
+    from bast.pipeline import run_action
+    from bast.serialization import ResultMismatch
+
+    org, _ = await make_member("ada@x.io")
+    owner = Actor(type="user", id="1", roles=frozenset({"owner"}))
+    for _ in range(2):
+        with pytest.raises(ResultMismatch):
+            await run_action(actions["dict_for_totals"], {}, actor=owner, organization_id=org, via="internal")
+    assert shop.CALLS["dict_for_totals"] == 2
+    assert not any(b"undeclared-never-stored" in value for value in _stored_values())
+
+
+async def test_a_typed_result_is_stored_in_its_declared_shape(shop: ModuleType):
+    results = await _run_twice(shop, "wider_result")
+    assert shop.CALLS["wider"] == 1
+    assert isinstance(results[1], shop.Totals) and results[1].count == 2
+    values = _stored_values()
+    assert values and not any(b"extra-never-stored" in value or b"internal_note" in value for value in values)
 
 
 async def test_a_result_that_cannot_be_read_back_is_computed_not_failed(shop: ModuleType):

@@ -71,7 +71,7 @@ from bast.errors import (
 )
 from bast.hooks import get_hooks
 from bast.json_depth import too_deep, too_deep_message
-from bast.serialization import renderer_for
+from bast.serialization import renderer_of
 from bast.settings import Settings
 from bast.uploads.multipart import INCOMPLETE_BODY, close_spools, parse_multipart
 from bast.uploads.upload import SpooledPart, media_type
@@ -94,11 +94,11 @@ class RestRoute:
     """The input field the URL's `{id}` fills, when the path has one."""
     status: int = 200
     render: Callable[[object], bytes] | None = field(init=False, repr=False, compare=False)
-    """How the result becomes the body: the declared return type's JSON (see `renderer_for`), built once
-    per route; None for a 204, which has no body."""
+    """How the result becomes the body: the declared return type's JSON (see `renderer_of`), built once
+    per action; None for a 204, which has no body (the pipeline still checks a typed result)."""
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "render", None if self.status == 204 else renderer_for(self.spec.output_type))
+        object.__setattr__(self, "render", None if self.status == 204 else renderer_of(self.spec))
 
 
 # --- planning -------------------------------------------------------------------------------------

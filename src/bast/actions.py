@@ -736,7 +736,7 @@ def _held_record(annotation: Any, holder: type | None, seen: set[type]) -> tuple
     """The first Bast model inside `annotation`, with the nearest object class holding it (None at the
     top), through unions, containers, `Annotated` and the fields of object classes (each class walked
     once, so a recursive class ends); None if there is none."""
-    from bast.output_types import is_object_output
+    from bast import output_types  # on use: the kernel takes no feature module at import
 
     if _is_model(annotation):
         return annotation, holder
@@ -750,26 +750,16 @@ def _held_record(annotation: Any, holder: type | None, seen: set[type]) -> tuple
         found = _held_record(arg, holder, seen)
         if found is not None:
             return found
-    if not is_object_output(annotation) or annotation in seen:
+    if not output_types.is_object_output(annotation) or annotation in seen:
         return None
     cls = cast(type, annotation)
     seen.add(cls)
-    for child in _field_types(cls):
+    # None for a class whose annotations cannot be resolved: nothing to walk (`ensure_input_complete` reports it)
+    for child in output_types.object_field_types(cls) or ():
         found = _held_record(child, cls, seen)
         if found is not None:
             return found
     return None
-
-
-def _field_types(cls: type) -> list[Any]:
-    """The field annotations of an object class; none for one whose annotations cannot be resolved
-    (`ensure_input_complete` reports that)."""
-    if issubclass(cls, BaseModel):
-        return [info.annotation for info in cls.model_fields.values()]
-    try:
-        return list(typing.get_type_hints(cast(object, cls), include_extras=True).values())
-    except Exception:  # noqa: BLE001  (a missing name: left to the input model's own check)
-        return []
 
 
 def _words(name: str) -> list[str]:

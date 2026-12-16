@@ -12,7 +12,8 @@ What is cached is what the door gets, so a hit and a miss answer alike:
 - `json`, for a door that renders with `bast.serialization.dumps` or a `JsonRenderer` (REST, MCP): the rendered
   bytes;
 - `value`, for a door that renders nothing (GraphQL, `run_action` from code) when the result holds no
-  records: its JSON form (`to_jsonable`), validated back into the action's declared return type on a hit, so
+  records: its JSON form (`to_jsonable`; a typed result's, its declared type's JSON, checked as every door
+  checks it, so a result that does not match is refused and never stored), validated back into the action's declared return type on a hit, so
   the caller gets the same type cached or not (a `Decimal` stays a `Decimal`, a model stays that model; a
   result typed `Any` or `dict` comes back as its JSON). GraphQL builds a record's relation fields from the
   live record, so a result typed with a Model or Page is not cached there, nor one whose object classes
@@ -46,7 +47,7 @@ from bast.actions import ActionSpec
 from bast.cache.api import encode_value
 from bast.cache.runtime import CacheRuntime, Where
 from bast.output_types import is_object_output, object_field_types
-from bast.serialization import JsonRenderer, dumps, to_jsonable
+from bast.serialization import JsonRenderer, dumps, renderer_of, to_jsonable
 
 type Produce = Callable[[], Awaitable[Any]]
 
@@ -217,9 +218,17 @@ async def run_cached(
         return await runtime.remember(where, key, tag_keys, cached.ttl, produce_json, lambda payload: payload)
 
     adapter = _adapter(spec)
+    declared = renderer_of(spec)
 
     async def produce_value() -> tuple[bytes | None, Any]:
         result = await call()
+        if isinstance(declared, JsonRenderer):
+            # A typed result: checked against its declared type before anything is stored (a refused miss
+            # raises, so it never becomes a hit), and stored in the declared shape only, never an undeclared
+            # key or a subclass's extra field. As the pipeline does before it checks, pending rows are written.
+            if ctx.has_session:
+                await ctx.session.flush()
+            return declared(result), result
         try:
             payload, _ = encode_value(result)
         except TypeError as exc:  # a secret, or a value JSON cannot hold: answered, never stored

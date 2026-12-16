@@ -1,0 +1,71 @@
+"""A small app (`database`, `audit`, `mcp`, `realtime`) whose mutating tools save a row and then return a value
+that does not match the declared return type: on every door the action fails before its commit, so no row is
+left behind and the audit entry says "failed" (tests/test_typed_mismatch_rolls_back.py)."""
+
+from typing import Any, TypedDict
+
+from pydantic import BaseModel
+
+from bast import Action, Context, Model
+
+class RollbackCrate(Model):
+    """The row each action writes."""
+
+    label: str
+
+    class Meta:
+        global_model = True
+
+
+class CrateError(BaseModel):
+    code: str
+    message: str
+
+
+class PackPayload(BaseModel):
+    label: str
+    errors: list[CrateError]
+
+
+class PackKeys(TypedDict):
+    label: str
+    count: int
+
+
+async def _save(label: str) -> None:
+    await RollbackCrate(label=label).save()
+
+
+class PackDictForModel(Action):
+    """Saves a crate, then answers a dict where a model is declared."""
+
+    policy = "public"
+    tool = True
+
+    async def handle(self, ctx: Context) -> PackPayload:
+        await _save("dict-for-model")
+        value: Any = {"label": "x", "errors": []}
+        return value
+
+
+class PackNoneForList(Action):
+    """Saves a crate, then answers `None` in a field that is not optional (a model built unvalidated)."""
+
+    policy = "public"
+    tool = True
+
+    async def handle(self, ctx: Context) -> PackPayload:
+        await _save("none-for-list")
+        return PackPayload.model_construct(label="x", errors=None)
+
+
+class PackMissingKey(Action):
+    """Saves a crate, then answers a TypedDict without one of its required keys."""
+
+    policy = "public"
+    tool = True
+
+    async def handle(self, ctx: Context) -> PackKeys:
+        await _save("missing-key")
+        value: Any = {"label": "x"}
+        return value

@@ -195,5 +195,34 @@ class IssueCredentials(Action):
         return Credentials(user="ada", token=SecretStr("tok-secret-never-cached"))
 
 
+class DictForTotals(Action):
+    """Declared `-> Totals`, returns a dict: refused on every call, a miss never stored to become a hit."""
+
+    policy = "memos.stats"
+    mutates = False
+    cached = Cached(ttl=60, tags=())
+
+    async def handle(self, ctx: Context) -> Totals:
+        _count("dict_for_totals")
+        value: Any = {"count": 1, "amount": "1.00", "leaked_key": "undeclared-never-stored"}
+        return value
+
+
+class WiderTotals(Totals):
+    internal_note: str
+
+
+class WiderResult(Action):
+    """Declared `-> Totals`, returns a subclass with an extra field: only the declared fields are stored."""
+
+    policy = "memos.stats"
+    mutates = False
+    cached = Cached(ttl=60, tags=())
+
+    async def handle(self, ctx: Context) -> Totals:
+        _count("wider")
+        return WiderTotals(count=2, amount=Decimal("2.00"), internal_note="extra-never-stored")
+
+
 def create_app(settings: Settings | None = None) -> Bast:
     return Bast(modules=[__name__], features=FEATURES, settings=settings)

@@ -18,7 +18,6 @@ model, so never a hidden field, also for a record held in a `BaseModel` or a dat
 `datetime` and `date` stay as they are, for a template to format.
 """
 
-import re
 from collections.abc import Callable
 from dataclasses import is_dataclass
 from datetime import UTC, date, datetime
@@ -56,8 +55,6 @@ def to_jsonable(value: object) -> Any:
         return value.isoformat()
     if isinstance(value, BaseModel):
         return value.model_dump(mode="json")
-    if _is_dataclass_instance(value):
-        return _dataclass_adapter(type(value)).dump_python(value, mode="json")
     if isinstance(value, dict):
         out: dict[str, Any] = {}
         for key, item in cast(dict[object, object], value).items():
@@ -67,6 +64,8 @@ def to_jsonable(value: object) -> Any:
         return out
     if isinstance(value, list | tuple):
         return [to_jsonable(item) for item in cast(list[object] | tuple[object, ...], value)]
+    if _is_dataclass_instance(value):  # after the dict and list checks: they are the common nodes
+        return _dataclass_adapter(type(value)).dump_python(value, mode="json")
     raise TypeError(f"Cannot serialize a value of type {type(value).__name__}")
 
 
@@ -90,9 +89,8 @@ def to_python(value: object) -> Any:
             items = adapter.dump_python(adapter.validate_python(page.items, from_attributes=True), mode="python")
         return {"items": items, "next_cursor": page.next_cursor}
     if isinstance(value, BaseModel):
-        return _held_records(value.model_dump(mode="python"))
-    if _is_dataclass_instance(value):
-        return _held_records(_dataclass_adapter(type(value)).dump_python(value, mode="python"))
+        dumped = value.model_dump(mode="python")
+        return _held_records(dumped) if _may_hold_records(type(value)) else dumped
     if isinstance(value, dict):
         out: dict[str, Any] = {}
         for key, item in cast(dict[object, object], value).items():
@@ -102,7 +100,17 @@ def to_python(value: object) -> Any:
         return out
     if isinstance(value, list | tuple):
         return [to_python(item) for item in cast(list[object] | tuple[object, ...], value)]
+    if _is_dataclass_instance(value):
+        dumped = _dataclass_adapter(type(value)).dump_python(value, mode="python")
+        return _held_records(dumped) if _may_hold_records(type(value)) else dumped
     raise TypeError(f"Cannot serialize a value of type {type(value).__name__}")
+
+
+def _may_hold_records(cls: type) -> bool:
+    """`output_types.may_hold_records`: whether the dump of a `cls` instance must be walked for records."""
+    from bast.output_types import may_hold_records  # on use: the kernel takes no feature module at import
+
+    return may_hold_records(cls)
 
 
 # Each dataclass keeps its adapter in its own `__dict__`, built on first use: the class and its adapter
@@ -137,7 +145,23 @@ def _held_records(value: Any) -> Any:
         return [_held_records(item) for item in cast(list[Any], value)]
     if isinstance(value, tuple):
         return tuple(_held_records(item) for item in cast(tuple[Any, ...], value))
+    if isinstance(value, set | frozenset):
+        items = cast(set[Any] | frozenset[Any], value)
+        if not any(_holds_a_record(item) for item in items):
+            return items
+        return [_held_records(item) for item in items]  # a record's fields are a dict, which no set can hold
     return value
+
+
+def _holds_a_record(value: Any) -> bool:
+    """Whether a python-mode dump `value` holds a record anywhere (`_held_records` would replace it)."""
+    if is_model_instance(value):
+        return True
+    if isinstance(value, dict):
+        return any(_holds_a_record(item) for item in cast(dict[Any, Any], value).values())
+    if isinstance(value, list | tuple | set | frozenset):
+        return any(_holds_a_record(item) for item in cast(list[Any], value))
+    return False
 
 
 def _one_model(items: "list[Model]") -> "type[Model] | None":
@@ -179,48 +203,77 @@ def dumps(value: object) -> bytes:
     return orjson.dumps(to_jsonable(value))
 
 
-_EXPECTED: Final = re.compile(r"Expected `([^`]{1,200})`")
-_GOT: Final = re.compile(r"input_type=([A-Za-z_][\w.]{0,200})")
-
-
 class ResultMismatch(TypeError):
     """An action's result does not match its declared return type. Its message names types only, never a
     value: the doors log it as an internal error."""
 
 
-def result_mismatch(output_type: Any, exc: PydanticSerializationError) -> ResultMismatch:
-    """`exc` (Pydantic refusing to dump a value as `output_type`) as a `ResultMismatch` naming only the
-    declared type and the types Pydantic expected and got; Pydantic's own message holds the value."""
-    message = str(exc)
-    expected = ", ".join(dict.fromkeys(_EXPECTED.findall(message))) or "?"
-    got = ", ".join(dict.fromkeys(_GOT.findall(message))) or "?"
-    return ResultMismatch(f"The result does not match its declared type {output_type!r}: expected {expected}, got {got}")
+def result_mismatch(output_type: Any, value: object) -> ResultMismatch:
+    """The `ResultMismatch` for `value`, which Pydantic refused to dump as `output_type`. The message is built
+    from the declared type and the type of the value found where it fails (`output_types.locate_mismatch`),
+    never from Pydantic's own message, which quotes the value."""
+    from bast.output_types import locate_mismatch  # on use: the kernel takes no feature module at import
+
+    return cast(ResultMismatch, locate_mismatch(output_type, value))
 
 
 class JsonRenderer:
-    """An action result as the JSON of its declared return type: `TypeAdapter(output_type).dump_json`.
+    """An action result as the JSON of its declared return type: `TypeAdapter(output_type).dump_json`, and the
+    one check that the result matches that type, made on every door (REST, MCP and the WebSocket render with
+    it; the pipeline runs it for GraphQL and calls from code, see `declared_check`).
 
     Only the declared fields leave (a TypedDict key the class does not declare is dropped, a missing
     `NotRequired` key stays missing), and a record held anywhere in it dumps through its output model.
-    A value that does not match the declared type (a dict where a Pydantic model or a dataclass is
-    declared, a leaf of the wrong type) is refused with a `ResultMismatch` rather than dumped by
-    inference, which would send its undeclared keys; an instance of a subclass dumps the declared
-    fields only. Build one per action (see `renderer_for`), not per call."""
+    A value that does not match the declared type is refused with a `ResultMismatch` rather than dumped by
+    inference, which would send its undeclared keys: a dict where a Pydantic model or a dataclass is
+    declared, a leaf of the wrong type (Pydantic's serializer, `warnings="error"`), and `None` at a position
+    that is not optional or a TypedDict missing a required key (`output_types.shape_check`). An instance of a
+    subclass dumps the declared fields only. Build one per action (see `renderer_of`), not per call."""
 
-    __slots__ = ("adapter", "output_type")
+    __slots__ = ("adapter", "check", "output_type")
 
     def __init__(self, output_type: Any) -> None:
+        from bast.output_types import shape_check  # on use: the kernel takes no feature module at import
+
         self.output_type: Any = output_type
         self.adapter: TypeAdapter[Any] = TypeAdapter(output_type)
+        self.check = shape_check(output_type)
 
     def __call__(self, value: object) -> bytes:
         try:
-            return self.adapter.dump_json(value, warnings="error")
-        except PydanticSerializationError as exc:
-            raise result_mismatch(self.output_type, exc) from None
+            body = self.adapter.dump_json(value, warnings="error")
+        except PydanticSerializationError:
+            raise result_mismatch(self.output_type, value) from None
+        if self.check is not None:
+            from bast.output_types import run_check
+
+            run_check(self.check, self.output_type, value)
+        return body
 
     def __repr__(self) -> str:
         return f"JsonRenderer({self.output_type!r})"
+
+
+class TemplateRenderer:
+    """A typed result as a page template sees it: checked as `JsonRenderer` checks it, then dumped in Python
+    mode by the declared type (only the declared fields, `Decimal`, `datetime` and `date` kept), each record it
+    holds as its output model's fields (`to_python`), never the live record."""
+
+    __slots__ = ("json", "walk")
+
+    def __init__(self, json: JsonRenderer) -> None:
+        from bast.output_types import annotation_may_hold_records
+
+        self.json = json
+        self.walk = annotation_may_hold_records(json.output_type)  # else the dump holds no record: not walked
+
+    def __call__(self, value: object) -> Any:
+        self.json(value)
+        dumped = self.json.adapter.dump_python(value, mode="python", warnings="error")
+        return _held_records(dumped) if self.walk else dumped
+
+    def __repr__(self) -> str:
+        return f"TemplateRenderer({self.json.output_type!r})"
 
 
 def renderer_for(output_type: Any) -> Callable[[object], bytes]:
@@ -237,15 +290,43 @@ _renderers: dict[str, tuple["ActionSpec", Callable[[object], bytes]]] = {}
 
 
 def renderer_of(spec: "ActionSpec") -> Callable[[object], bytes]:
-    """The renderer (see `renderer_for`) of `spec`'s declared return type, built once per spec: for the doors
-    that hold no route of their own (tools, WebSocket). Kept by action name, so it never outgrows the
-    registry; a name declared again (a test's registry reset) builds a new one."""
+    """The renderer (see `renderer_for`) of `spec`'s declared return type, built once per spec: what every door
+    that sends JSON renders with. Kept by action name, so it never outgrows the registry; a name declared again
+    (a test's registry reset) builds a new one. `ConfigurationError`, naming the action, when Pydantic cannot
+    build a serializer for the type (the app refuses to start: see `Bast`)."""
     held = _renderers.get(spec.name)
     if held is not None and held[0] is spec:
         return held[1]
-    render = renderer_for(spec.output_type)
+    try:
+        render = renderer_for(spec.output_type)
+    except Exception as exc:  # noqa: BLE001  (any error Pydantic raises building the schema)
+        from bast.errors import ConfigurationError
+        from bast.output_types import type_label
+
+        reason = (str(exc).splitlines() or [type(exc).__name__])[0]
+        raise ConfigurationError(
+            f"Action {spec.action_cls.__name__} ({spec.name}): its return type {type_label(spec.output_type)} "
+            f"cannot be rendered as JSON: {reason}"
+        ) from exc
     _renderers[spec.name] = (spec, render)
     return render
+
+
+def template_renderer_of(spec: "ActionSpec") -> Callable[[object], Any]:
+    """How a page hands `spec`'s result to its template: a `TemplateRenderer` for a typed result (see
+    `renderer_for`), else `to_python`."""
+    render = renderer_of(spec)
+    return TemplateRenderer(render) if isinstance(render, JsonRenderer) else to_python
+
+
+def declared_check(spec: "ActionSpec", render: Callable[[Any], Any] | None) -> Callable[[object], object] | None:
+    """What the pipeline runs on `spec`'s result to refuse one that does not match its declared type before the
+    action commits, when `render` does not already (a `JsonRenderer` or `TemplateRenderer` checks it as it
+    renders): the action's `JsonRenderer`, its bytes dropped. None for a result that is not typed."""
+    if isinstance(render, JsonRenderer | TemplateRenderer):
+        return None
+    declared = renderer_of(spec)
+    return declared if isinstance(declared, JsonRenderer) else None
 
 
 def _page_json(value: object) -> bytes | None:

@@ -266,7 +266,7 @@ def _tool(name: str) -> ActionSpec | None:
     """The marked action served as the tool `name` (`Hooks.tools`: only what the app serves), if there is one (`check_tools` refused at startup
     every marked action the app cannot serve; an `internal` one is refused here again, in depth)."""
     hooks = get_hooks()
-    spec = next((tool for tool in hooks.tools if tool.name == name), None)
+    spec = hooks.tools.get(name)
     if spec is None or not spec.tool or spec.internal or not runs_with(spec, hooks.features):
         return None
     return spec

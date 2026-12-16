@@ -23,7 +23,7 @@ class McpModule(Module):
         # Only what the app serves: a built-in `auth_actions` turned off is no tool, and a displaced one that is served is.
         served = {spec.name: spec for spec in app.specs}
         tools = tuple(spec for spec in marked if served.get(spec.name) is spec)
-        hooks.tools = tools
+        hooks.tools = {spec.name: spec for spec in tools}
         door = build_mcp_app(tools, app.settings)
         # A `Route`, not a `Mount` (which would redirect /mcp to /mcp/), with every method: the door answers
         # every non-POST method itself with 405, and hands POST to the SDK.

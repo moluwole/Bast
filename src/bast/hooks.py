@@ -366,8 +366,9 @@ class Hooks:
     """Installed by `organizations`: what an organization argument names (`Action.organization_argument`)."""
     callers: tuple[CallerStep, ...] = ()
     tool_callers: tuple[CallerStep, ...] | None = None
-    tools: "tuple[ActionSpec, ...]" = ()
-    """Installed by `mcp`: the marked actions the app serves (`Bast.specs`, so none `auth_actions` turns off)."""
+    tools: "Mapping[str, ActionSpec]" = field(default_factory=lambda: {})
+    """Installed by `mcp`: the marked actions the app serves (`Bast.specs`, so none `auth_actions` turns off), by
+    tool name."""
     audit: AuditSink | None = None
     jobs: JobRuntime | None = None
     actors: ActorResolver | None = None

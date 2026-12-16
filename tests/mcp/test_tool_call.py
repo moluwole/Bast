@@ -327,7 +327,7 @@ async def test_internal_spec_is_an_unknown_tool(toolbox: Bast, monkeypatch: pyte
     from dataclasses import replace
 
     hooks = get_hooks()  # the door looks a tool up among those the app serves (`Hooks.tools`)
-    tools = tuple(replace(spec, internal=True) if spec.name == "echo" else spec for spec in hooks.tools)
+    tools = {name: replace(spec, internal=True) if name == "echo" else spec for name, spec in hooks.tools.items()}
     monkeypatch.setattr(hooks, "tools", tools)
     found = error(await call_tool("echo", {"text": "hi"}, NO_HEADERS, toolbox.settings))
     assert found == {"code": "not_found", "message": "Unknown tool", "details": None}

@@ -773,8 +773,10 @@ def _utcnow() -> datetime:
 def build_table(model: type[Model], metadata: MetaData) -> Table:
     """The table of `model` as its features left it (`ModelInfo.apply_features`), in `metadata`.
 
-    Foreign keys of belongs-to relations are added by `registry.configure()` once targets resolve.
-    A model may list extra unique column sets in a private `_bast_unique_together` class attribute, extra
+    Foreign keys of belongs-to relations are added by `registry.configure()` once targets resolve. The model's
+    `Meta.indexes`, `checks` and `triggers` are added by `bast.models.ddl.add_table_schema`: the public way.
+    Bast's own models use private class attributes instead, internal and kept because their constraint names are
+    in existing databases: extra unique column sets in `_bast_unique_together`, extra
     indexes in a private `_bast_indexes` one (see `_index`), and database defaults for columns in a private
     `_bast_server_defaults` one (column name to value), so a migration can add a NOT NULL column to rows.
     Only `organization_id`, when the `organizations` feature that its field requires is off, is left out of a set (a set left empty

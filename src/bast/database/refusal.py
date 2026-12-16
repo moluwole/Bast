@@ -7,7 +7,7 @@ instead: SQLAlchemy's class, the driver's code, and the constraint where the dri
 """
 
 import re
-from typing import Final, TypeIs
+from typing import Final, TypeGuard
 
 from sqlalchemy.exc import DataError, DBAPIError, IntegrityError, OperationalError, StatementError
 
@@ -29,7 +29,7 @@ MARIADB_CONSTRAINT_FAILED: Final = 4025
 `OperationalError` (it is in neither driver's integrity list), not the `IntegrityError` every other database gives."""
 
 
-def is_constraint_refusal(exc: BaseException) -> TypeIs[DBAPIError]:
+def is_constraint_refusal(exc: BaseException) -> TypeGuard[DBAPIError]:
     """Whether `exc` is the database refusing a row: a unique, foreign-key, not-null or CHECK constraint
     (`IntegrityError`, and MySQL's and MariaDB's CHECK `OperationalError`)."""
     if isinstance(exc, IntegrityError):
@@ -40,7 +40,7 @@ def is_constraint_refusal(exc: BaseException) -> TypeIs[DBAPIError]:
     return bool(args) and args[0] in (MYSQL_CHECK_VIOLATED, MARIADB_CONSTRAINT_FAILED)
 
 
-def is_refused_value(exc: BaseException) -> TypeIs[DBAPIError]:
+def is_refused_value(exc: BaseException) -> TypeGuard[DBAPIError]:
     """Whether `exc` is the database refusing a row or a value: `is_constraint_refusal`, or a `DataError` (a value
     the column cannot hold)."""
     return isinstance(exc, DataError) or is_constraint_refusal(exc)

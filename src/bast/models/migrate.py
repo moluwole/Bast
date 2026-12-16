@@ -10,6 +10,7 @@ a database reflects it under another name (MySQL's `TINYINT(1)` for a boolean, `
 import re
 import sys
 import warnings
+from collections.abc import Callable
 from typing import Any, Final, Literal, cast
 
 from alembic.autogenerate import renderers
@@ -477,6 +478,10 @@ class SchemaObjectOp(alembic_ops.MigrateOperation):
         self._reverse = reverse
         self.sqlite_check = sqlite_check
 
+    def pair(self, other: "SchemaObjectOp") -> None:
+        """Make `other` this operation's reverse, and this one `other`'s."""
+        self._reverse, other._reverse = other, self
+
     def reverse(self) -> "SchemaObjectOp":
         if self._reverse is None:
             raise NotImplementedError(f"{self.action} {self.kind} {self.name} has no reverse")
@@ -487,11 +492,11 @@ class SchemaObjectOp(alembic_ops.MigrateOperation):
 
 
 def _paired(upgrade: SchemaObjectOp, downgrade: SchemaObjectOp) -> SchemaObjectOp:
-    upgrade._reverse, downgrade._reverse = downgrade, upgrade  # noqa: SLF001
+    upgrade.pair(downgrade)
     return upgrade
 
 
-def _compiled(where: str, compile_for: Any) -> tuple[dict[str, tuple[str, ...]], dict[str, str]]:
+def _compiled(where: str, compile_for: "Callable[[Dialect], Any]") -> tuple[dict[str, tuple[str, ...]], dict[str, str]]:
     """Each database's statements from `compile_for(dialect)`, or why it refuses them (a `CompileError`)."""
     sql: dict[str, tuple[str, ...]] = {}
     refused: dict[str, str] = {}
@@ -568,7 +573,7 @@ def _trigger_ops(model: str, table: Table, trigger: Trigger) -> SchemaObjectOp:
 def _render_schema_object(autogen_context: Any, op: SchemaObjectOp) -> list[str]:
     """The revision's code for `op`: the live database's statements, run as written (no bind parameters), or the
     reason it refuses them."""
-    known = set(op.sql) | ({"sqlite"} if op.sqlite_check else set())
+    known: set[str] = set(op.sql) | ({"sqlite"} if op.sqlite_check else set())
     lines = [f"# Bast: {op.action} {op.kind} {op.name} on {op.table}", _DATABASE_CODE]
     lines.append(f"if bast_database not in {sorted(known)!r}:")
     fallback = f"{op.table}.{op.name}: no SQL for "
@@ -701,8 +706,8 @@ def compare_table_schema(autogen_context: Any, upgrade_ops: Any, schemas: Any) -
         if name not in created and name not in existing:
             continue  # left out by the app's include_object
         new = name in created
-        indexes = set() if new else _names(connection, _INDEX_NAMES, name)
-        triggers = set() if new else _names(connection, _TRIGGER_NAMES, name)
+        indexes: set[str] = set() if new else _names(connection, _INDEX_NAMES, name)
+        triggers: set[str] = set() if new else _names(connection, _TRIGGER_NAMES, name)
         reflected_checks: dict[str, str] = {}
         if not new:
             try:

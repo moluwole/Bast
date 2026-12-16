@@ -118,23 +118,18 @@ def refusal(info: SchemaObject, name: str, database: str) -> str | None:
     return None
 
 
-def _refusing(
-    original: Callable[..., str],
-) -> Callable[..., str]:
-    def compile_create_index(element: CreateIndex, compiler: DDLCompiler, **kw: Any) -> str:
-        index = element.element
-        info = schema_object(index)
-        if info is not None:
-            reason = refusal(info, str(index.name), database_of(compiler.dialect))
-            if reason is not None:
-                raise CompileError(reason)
-        return original(element, compiler, **kw)
-
-    return compile_create_index
-
-
-compiles(CreateIndex, "mysql")(_refusing(lambda element, compiler, **kw: compiler.visit_create_index(element, **kw)))
-compiles(CreateIndex, "mssql")(_refusing(lambda element, compiler, **kw: compiler.visit_create_index(element, **kw)))
+@compiles(CreateIndex, "mysql")
+@compiles(CreateIndex, "mssql")
+def _create_index_or_refuse(element: CreateIndex, compiler: DDLCompiler, **kw: Any) -> str:
+    """MySQL, MariaDB and SQL Server: a declared index they cannot have is refused (`refusal`); any other index
+    compiles as it always does."""
+    index = element.element
+    info = schema_object(index)
+    if info is not None:
+        reason = refusal(info, str(index.name), database_of(compiler.dialect))
+        if reason is not None:
+            raise CompileError(reason)
+    return compiler.visit_create_index(element, **kw)  # pyright: ignore[reportUnknownMemberType]
 
 
 def add_table_schema(model: str, table: Table, schema: TableSchema, kept: Callable[[tuple[str, ...], str], tuple[str, ...]], *, tenant: bool) -> None:
@@ -208,5 +203,11 @@ def _on_create_and_drop(
         for statement in sql:
             connection.exec_driver_sql(statement)
 
-    event.listen(table, "after_create", lambda target, connection, **_: run(create, connection))  # pyright: ignore[reportUnknownLambdaType]
-    event.listen(table, "before_drop", lambda target, connection, **_: run(drop, connection))  # pyright: ignore[reportUnknownLambdaType]
+    def after_create(target: Table, connection: Connection, **_: Any) -> None:
+        run(create, connection)
+
+    def before_drop(target: Table, connection: Connection, **_: Any) -> None:
+        run(drop, connection)
+
+    event.listen(table, "after_create", after_create)
+    event.listen(table, "before_drop", before_drop)

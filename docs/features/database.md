@@ -323,6 +323,89 @@ actions for now, not an API for yours. What it means for you:
   still spend those 5 seconds on follow-ups and its audit entry before the queue hands it out again;
   a lower value is refused at start-up.
 
+## Indexes, checks and triggers
+
+A model's `Meta` declares what the database itself keeps true, beyond one column's `unique` and `index`:
+
+```python
+from bast import Check, Index, Lower, Model, Trigger, field
+
+LIVE = {"postgresql": "is_deleted = false", "sqlite": "is_deleted = 0", "mssql": "is_deleted = 0"}
+
+
+class Product(Model):
+    name: str = field(max_length=200)
+    sku: str | None = field(max_length=40, default=None)
+    rate: int = 0
+    is_deleted: bool = False
+
+    class Meta:
+        indexes = [
+            Index(Lower("name"), unique=True, where=LIVE),  # one live product per name, any case
+            Index("sku", "name"),                            # a composite index for a query
+        ]
+        checks = [Check("rate >= 0 AND rate <= 100", name="rate_range")]
+        external = ["ix_products_name_trgm"]                 # made by hand in a migration
+```
+
+- **`Index(*columns, unique=False, where=None, name=None)`.** A column is a field name, or `Lower("field")`
+  for `lower(field)`, a case-insensitive key over a `str` field. `where` makes the index partial: only the
+  rows it matches are indexed, so a unique index is unique among them only (live rows, say, while deleted
+  ones keep their name). On a tenant model `organization_id` is put first by Bast, so a unique index is
+  unique within each organization; do not name it. The index is named `ix_<table>_<columns>` (`uq_` when
+  unique, `lower_<field>` for a `Lower`), or `name`. A name is at most 63 characters.
+- **`Check(sql, name)`** is a CHECK constraint named `ck_<table>_<name>`: the database refuses a row that
+  breaks it.
+- **`Trigger(name, create, drop)`** is a trigger, made by the `create` statements and removed by the `drop`
+  ones (a migration's downgrade). Each is one statement or a list of them. An append-only ledger, for
+  example: a trigger that refuses every `UPDATE` of the table.
+- **`external`** names indexes, constraints and triggers on the table that a migration made by hand.
+  `migration:create` never creates or drops them (without it, it writes a `drop_index` for an index the
+  models do not declare).
+
+SQL text (`where`, a check, a trigger's statements) is passed to the database as written. Give one string
+for every database, or a dict by database: `postgresql`, `sqlite`, `mysql`, `mariadb`, `mssql`. A
+database the dict leaves out is refused when the table or migration is created there, with the model and the
+object's name. Write boolean tests per database: PostgreSQL wants `is_deleted = false`, SQL Server
+`is_deleted = 0`, and SQLite, MySQL and MariaDB read either.
+
+Not every database has every form. Where one cannot, the table or migration is refused with the reason:
+
+| Form | PostgreSQL | SQLite | MySQL | MariaDB | SQL Server |
+|---|---|---|---|---|---|
+| composite, unique | yes | yes | yes | yes | yes (a nullable column is filtered `IS NOT NULL`, as for a unique field) |
+| partial (`where`) | yes | yes | indexes every row | indexes every row | yes (a filtered index) |
+| partial and unique | yes | yes | refused: "MySQL has no partial indexes" | refused | yes (a filtered index) |
+| `Lower(...)` | yes | yes (ASCII letters only) | yes (a functional key part) | refused: "MariaDB has no expression indexes" | refused: "SQL Server has no expression indexes" |
+| `Check` | yes | yes | yes | yes | yes |
+| `Trigger` | its SQL | its SQL | its SQL | its SQL | its SQL |
+
+SQL Server's filtered indexes take simple comparisons only (no `OR`, no functions); a `where` it does not
+accept fails when the index is created.
+
+**In migrations.** `migration:create` writes what the database lacks, by name: an index, a check or a trigger
+the table does not have yet. Run it again with no model change and it finds nothing. It drops a check named
+`ck_<table>_...` that the models no longer declare, and Alembic drops an index the models no longer declare;
+it never drops a trigger. It does not compare definitions: to change a `where`, a check's SQL or a
+trigger, give it a new name (and drop the old one by hand, for a trigger). The revision holds each database's
+SQL and picks the one it runs on, so it runs on another database than it was written against, and stops with
+the reason on one that cannot have the form. On SQLite a check is added or dropped by rebuilding the table
+(SQLite has no `ALTER TABLE ... ADD CONSTRAINT`); the revision puts back the table's expression indexes and
+triggers, which the rebuild loses. Any other SQLite rebuild (Alembic's, for a changed column) loses them too:
+`migration:create` then writes them again. `create_all` (tests, `bast.testing`) makes all of them, triggers
+included, and runs a trigger's `drop` before it drops the table.
+
+**Refused rows.** A row the database refuses for an index or a check is `InvalidInput` on every door (REST
+422 `validation_error`), like a unique field's. MySQL and MariaDB report a broken check as an error of another
+kind (3819, 4025); Bast reads it the same way. A trigger's own refusal is the database's error: on
+PostgreSQL raise it with `ERRCODE = 'restrict_violation'` (and on SQLite with `RAISE(ABORT, ...)`) to make it
+`InvalidInput` too; MySQL's `SIGNAL` and SQL Server's `THROW` come back as `internal_error`.
+
+**Built-in models.** Bast's own models declare their composite keys, indexes and column defaults with
+private class attributes (`_bast_unique_together`, `_bast_indexes`, `_bast_server_defaults`). They are
+internal: their names are in existing databases, so they stay as they are. Use `Meta.indexes` in your
+models.
+
 ## Migrations
 
 `panther migration:create -m "message"` writes a migration for the difference between
@@ -435,7 +518,10 @@ for it:
 | `SQL Server database <name> has READ_COMMITTED_SNAPSHOT off; Bast requires it on ...` | SQL Server without RCSI | run the `ALTER DATABASE` statement it prints, when the database is quiet |
 | `SQL Server's TLS certificate could not be verified ...` | ODBC Driver 18 does not trust the server's certificate | give the server a trusted certificate; for a local container only, `TrustServerCertificate=yes` |
 | REST 503 `busy`, GraphQL code `busy`: "The database is busy; try again in a moment" | a lock wait timed out, or the database stopped a statement at its time limit (its own `statement_timeout`, or the bound GraphQL subscription delivery sets) | retry; find the transaction that holds the lock, or the slow query |
-| `InvalidInput`: "This Customer conflicts with existing data or is missing a required value" | a unique, foreign-key or not-null constraint failed on save | send a value that satisfies the constraint |
+| `InvalidInput`: "This Customer conflicts with existing data or is missing a required value" | a unique, foreign-key, not-null or CHECK constraint failed on save | send a value that satisfies the constraint |
+| `Product.Meta.indexes: uq_products_organization_id_name: MySQL has no partial indexes, ...` | a partial unique index on MySQL or MariaDB | drop `where` (unique over every row), or keep the rule in the action |
+| `Product.Meta.indexes: ...: MariaDB has no expression indexes (Lower)` (or SQL Server) | `Lower(...)` on MariaDB or SQL Server | index the field itself; for a case-insensitive key, store the folded value in a field of its own |
+| `Product.Meta.checks: ck_products_rate_range: no SQL for mssql` | a per-database dict that leaves out the database in use | add that database's SQL |
 
 ## Settings
 

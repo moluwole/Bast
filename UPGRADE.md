@@ -214,6 +214,23 @@ See [Public ids](docs/models.md#public-ids).
 
 Testing helpers follow: `client.call(..., via="graphql")` selects a typed result down through its object fields and maps them back to REST's keys, so `data` is the same on every door for a result that does not refer to itself. A recursive result (a class that holds itself, such as a tree) stops at the first repeat with `{"__typename": ...}`: pass `select=` to compare it to REST.
 
+### User errors: Bast's `UserError` type, and a local `problems.py` can go
+
+**Likelihood of impact: low.** This is new and changes nothing you have. Bast now has `bast.ErrorCodes`,
+`bast.Problem`, `bast.UserError` and `bast.user_errors`, for problems an action returns in its result. See
+[Two kinds of error](docs/reference/errors.md#two-kinds-of-error-raise-or-return).
+
+- **A GraphQL type of your own named `UserError` clashes with Bast's** once both are in the schema: the app
+  stops at start-up with `GraphQL type name clash: UserError`. Bast's type is only in the schema when a
+  result uses it. Use Bast's, or rename yours with `bast.graphql_name`.
+- **Your own problem and payload helpers can be replaced.** An app that wrote its own codes enum, `Problem`
+  and `UserError` (a `problems.py` or `payloads.py`) can subclass `bast.ErrorCodes` with only the codes Bast
+  does not share, return `user_errors([...])`, and delete the rest. The GraphQL type keeps the same four
+  fields (`code: String!`, `field`, `message: String!`, `retryAfterSeconds: Int`), so clients do not change.
+- **A returned problem does not roll back.** As with any result you return, the action's transaction
+  commits, and the call is audited as succeeded. If your old code raised to undo a write, or to leave a
+  failed sign-in or a refused permission in the audit log, check before writing, or keep raising.
+
 ## 2.0.0a1
 
 These changes are between the development snapshots of `main` and 2.0.0a1. A project started on 2.0.0a1

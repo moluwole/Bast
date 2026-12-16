@@ -61,8 +61,10 @@ from bast.models.table_schema import TableSchema, Trigger, parse_table_schema
 from bast.models.fields import (
     ID_TYPE,
     MISSING,
+    ON_DELETE_VALUES,
     FieldOptions,
     FieldSpec,
+    OnDelete,
     UnsupportedType,
     UTCDateTime,
     column_type,
@@ -107,6 +109,7 @@ class Relation:
     remote_column: str | None = None  # has-many: the foreign key column on the target
     requires: str | None = None  # belongs-to: the feature without which the relation does not exist
     keeps_column: bool = False  # belongs-to: `<name>_id` is annotated, so it stays when `requires` is off
+    on_delete: OnDelete | None = None  # belongs-to: `field(on_delete=...)`; None: no ON DELETE (NO ACTION)
 
 
 @dataclass
@@ -775,6 +778,11 @@ def _parse(
         options = _options(entry.value)
         if options.requires is not None and options.requires not in FEATURES:
             raise ConfigurationError(f"{where}: requires must be a feature name: {', '.join(FEATURES)}")
+        if options.on_delete is not None and options.on_delete not in ON_DELETE_VALUES:
+            raise ConfigurationError(
+                f"{where}: on_delete must be one of {', '.join(repr(value) for value in ON_DELETE_VALUES)}, "
+                f"got {options.on_delete!r}"
+            )
 
         if attr == "organization_id" and not global_model:
             _check_generated_annotation(where, annotation, options, nullable=False)
@@ -806,6 +814,11 @@ def _parse(
                 raise ConfigurationError(f"{where}: a belongs-to relation takes no default or max_length")
             if options.read_only or options.hidden:
                 raise ConfigurationError(f"{where}: read_only and hidden are not supported on a belongs-to relation")
+            if options.on_delete == "set_null" and not nullable:
+                raise ConfigurationError(
+                    f"{where}: on_delete='set_null' needs an optional belongs-to, which the reference can be "
+                    f"cleared to: annotate it `{target_name} | None`"
+                )
             column = f"{attr}_id"
             unique = options.unique
             if column in fields:  # `<attr>_id: int` was annotated first
@@ -821,6 +834,7 @@ def _parse(
                 nullable=nullable,
                 requires=options.requires,
                 keeps_column=column in by_attr,
+                on_delete=options.on_delete,
             )
             fields[column] = FieldSpec(
                 name=column,
@@ -833,6 +847,8 @@ def _parse(
             )
             continue
 
+        if options.on_delete is not None:
+            raise ConfigurationError(f"{where}: on_delete is only for a belongs-to relation, not a plain field")
         try:
             column_type(inner, options.max_length)
             literal_values(inner)

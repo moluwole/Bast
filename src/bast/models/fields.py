@@ -34,6 +34,10 @@ class _Missing:
 
 MISSING: Final = _Missing()
 
+OnDelete = Literal["set_null", "cascade", "restrict"]
+"""What a belongs-to does when the row it points at is deleted (`field(on_delete=...)`)."""
+ON_DELETE_VALUES: Final[tuple[str, ...]] = ("set_null", "cascade", "restrict")
+
 
 @dataclass(frozen=True)
 class FieldOptions:
@@ -46,6 +50,7 @@ class FieldOptions:
     read_only: bool | None = None  # None: resolved from `hidden` (hidden implies read-only)
     hidden: bool = False
     requires: str | None = None
+    on_delete: OnDelete | None = None
 
 
 def field(
@@ -57,6 +62,7 @@ def field(
     read_only: bool | None = None,
     hidden: bool = False,
     requires: str | None = None,
+    on_delete: OnDelete | None = None,
 ) -> Any:
     """Declare extra options for a model field: `email: str = field(unique=True)`.
 
@@ -84,6 +90,13 @@ def field(
     foreign key go; its `<name>_id` column stays (a plain column, no foreign key) only if the model
     annotates it (`organization_id: int | None`).
 
+    `on_delete="set_null" | "cascade" | "restrict"`, on a belongs-to only, says what happens to this row when
+    the row it points at is deleted: `set_null` clears the reference and keeps the row (the belongs-to must be
+    optional, `X | None`), `cascade` deletes this row too, and `restrict` refuses the delete while this row
+    points at it. The generated foreign key carries it as `ON DELETE SET NULL | CASCADE | RESTRICT`. The
+    default, None, gives the foreign key no ON DELETE clause, which the database treats as NO ACTION: a
+    referenced row cannot be deleted.
+
     Typed as `Any` so it can be assigned to a field of any type.
     """
     return FieldOptions(
@@ -94,6 +107,7 @@ def field(
         read_only=read_only,
         hidden=hidden,
         requires=requires,
+        on_delete=on_delete,
     )
 
 

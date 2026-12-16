@@ -30,6 +30,11 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   refused when the app starts, with a `ConfigurationError` naming the action and the class. Both are
   breaking: see the [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md#typed-results-are-graphql-object-types-and-every-door-sends-the-declared-shape). See
   [typed results](https://bast.readthedocs.io/en/latest/how-to/rest-and-graphql/#typed-results-payloads-value-objects-and-read-models).
+- **Abstract models** (17tnw2bu3a8). `class Base(Model, abstract=True)` shares fields, relations and `Meta`
+  defaults: each concrete subclass is its own table with every inherited column. `Meta` options are
+  inherited one by one (nearest wins), `indexes` and `checks` add up, and `table` and `plural` stay per
+  model. A plain mixin that declares fields is refused rather than dropped. See
+  [Sharing fields](https://bast.readthedocs.io/en/latest/models/#sharing-fields-abstract-models).
 - **Turning a door off** (`doors = ["graphql"]` in `config/app.py`, or `Bast(doors=[...])`, 17tnw2bu3ab). An app
   whose clients use one door serves only that one: with REST off nothing is mounted under `/api` (every
   `/api/...` path is a plain `404`), and with GraphQL off neither `POST /graphql` nor the subscriptions

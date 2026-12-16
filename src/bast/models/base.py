@@ -47,7 +47,15 @@ from bast.errors import ConfigurationError, NotFound
 from bast.models import registry
 from bast.modules import FEATURES
 from bast.models.ddl import add_table_schema
-from bast.models.inheritance import AbstractDeclaration, Entry, accumulated, collect, merged_meta, own_entries
+from bast.models.inheritance import (
+    AbstractDeclaration,
+    Entry,
+    accumulated,
+    collect,
+    is_classvar,
+    merged_meta,
+    own_entries,
+)
 from bast.models.table_schema import Index as SchemaIndex
 from bast.models.table_schema import TableSchema, Trigger, parse_table_schema
 from bast.models.fields import (
@@ -725,7 +733,7 @@ def _parse(
             annotation = _evaluate(entry.owner, raw)
         except Exception as exc:
             raise ConfigurationError(f"{where}: cannot evaluate annotation {raw!r} ({exc})") from exc
-        if get_origin(annotation) is ClassVar:
+        if is_classvar(annotation):
             continue
         options = _options(entry.value)
         if options.requires is not None and options.requires not in FEATURES:

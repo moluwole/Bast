@@ -298,6 +298,20 @@ def test_a_mixin_with_fields_is_refused_not_dropped() -> None:
     assert "AbMixed" not in registry.models
 
 
+def test_a_mixin_with_a_meta_is_refused_not_ignored() -> None:
+    class Opts:
+        class Meta:
+            expose = ["list"]
+
+    with pytest.raises(ConfigurationError, match=r"mixin Opts declares a Meta, which would not be read") as excinfo:
+
+        class AbMetaMixed(Model, Opts):
+            name: str = field(max_length=10)
+
+    assert "class Opts(Model, abstract=True)" in str(excinfo.value)
+    assert "AbMetaMixed" not in registry.models
+
+
 def test_a_mixin_without_fields_is_allowed() -> None:
     class Helpers:
         _cache: int
@@ -566,6 +580,49 @@ def test_an_inherited_error_names_the_owner() -> None:
         class AbTenantStrict(AbStrictBase):
             class Meta:
                 global_model = False
+
+
+def test_global_model_is_inherited_through_multiple_bases_unless_restated() -> None:
+    class AbTenantPart(Model, abstract=True):
+        label: str = field(max_length=20)
+
+    class AbGlobalPart(Model, abstract=True):
+        code: str = field(max_length=20)
+
+        class Meta:
+            global_model = True
+
+    class AbBecomesGlobal(AbTenantPart, AbGlobalPart):
+        pass
+
+    class AbStaysTenant(AbTenantPart, AbGlobalPart):
+        class Meta:
+            global_model = False
+
+    registry.configure(features=ALL)
+    assert AbBecomesGlobal.__bast__.global_model is True
+    assert "organization_id" not in AbBecomesGlobal.__table__.c
+    assert AbStaysTenant.__bast__.global_model is False
+    assert "organization_id" in AbStaysTenant.__table__.c
+
+
+def test_a_bare_and_a_subscripted_classvar_are_not_fields_on_a_base_and_a_model() -> None:
+    class AbVarBase(Model, abstract=True):
+        label: str = field(max_length=20)
+        bare: ClassVar = 1
+        sub: ClassVar[int] = 2
+
+    class AbVarChild(AbVarBase):
+        pass
+
+    class AbVarConcrete(Model):
+        name: str = field(max_length=10)
+        bare: ClassVar = 3
+
+    assert list(AbVarChild.__bast__.declared_fields) == ["label"]
+    assert AbVarChild.bare == 1
+    assert AbVarChild.sub == 2
+    assert list(AbVarConcrete.__bast__.declared_fields) == ["name"]
 
 
 # --- table-level schema (17tnw2bu3a6) -------------------------------------------------------------

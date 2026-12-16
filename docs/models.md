@@ -253,7 +253,8 @@ subclass`. A relation that points at an abstract model, `HasMany` included, is r
 - **A plain mixin cannot declare fields.** A class that is not a `Model` and has annotated fields would
   have them silently dropped, so Bast refuses it: `Product: mixin Stamps declares field(s) created_by, which
   would not become columns: declare it as class Stamps(Model, abstract=True)`. A mixin with only
-  methods, private names or `ClassVar`s is fine.
+  methods, private names or `ClassVar`s is fine. A `Meta` on a plain mixin is refused too, because it would
+  not be read: declare the mixin as an abstract model instead.
 - **A field is declared once.** Declaring an inherited field again, with the same type and options, is
   allowed. A different type or option is refused: `Product.uid: declared differently by SoftDeleteBase
   and Product; a field is declared once`. There is no overriding.
@@ -268,6 +269,12 @@ Each `Meta` option is inherited on its own, and the nearest class that sets it w
 `Meta` first. So a base can set `global_model`, `expose`, `tools`, `requires`, `excluded_by`, `cached`,
 `subscriptions`, `search` and `public_id` once for every child, and a child changes only what it names.
 An option Bast does not know is refused.
+
+!!! warning
+    `global_model` is inherited like any option. A base that sets `global_model = True` makes every child
+    global: no `organization_id`, and rows shared across organizations. That includes multiple inheritance.
+    A child that mixes in such a base and should stay a tenant model sets `global_model = False` in its own
+    `Meta`.
 
 - `table` and `plural` are per model. On an abstract `Meta` they are refused, because two children would
   share a table: `SoftDeleteBase.Meta.table: a table name is per model; set it on each concrete model`.

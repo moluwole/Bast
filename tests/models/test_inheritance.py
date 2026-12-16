@@ -155,6 +155,30 @@ def test_mixin_with_classvar_private_and_methods_is_allowed() -> None:
     assert _names(_collect(child)) == ["name"]
 
 
+def test_mixin_with_a_meta_is_refused() -> None:
+    class Opts:
+        class Meta:
+            expose = ["list"]
+
+    child = type("Product", (Opts, Model), {})
+    with pytest.raises(ConfigurationError) as caught:
+        _collect(child)
+    assert str(caught.value) == (
+        "Product: mixin Opts declares a Meta, which would not be read: "
+        "declare it as class Opts(Model, abstract=True)"
+    )
+
+
+def test_mixin_without_a_meta_stays_allowed_beside_an_abstract_base() -> None:
+    class Plain:
+        def helper(self) -> int:
+            return 1
+
+    base = _abstract("Base", (Model,), annotations={"a": int})
+    child = type("Child", (Plain, base), {})
+    assert _names(_collect(child)) == ["a"]
+
+
 def test_merged_meta_nearest_wins_option_by_option() -> None:
     a = _abstract("A", (Model,), meta={"expose": ["list"], "cached": True})
     b = _abstract("B", (a,), meta={"expose": ["get"]})
@@ -231,7 +255,7 @@ def test_child_redeclaring_an_abstract_field_identically_keeps_the_base_entry() 
     assert [(e.attr, e.owner) for e in entries] == [("uid", base)]
 
 
-def test_a_plain_mixins_meta_is_ignored_by_merged_meta() -> None:
+def test_merged_meta_reads_only_abstract_records_and_own() -> None:
     class Mixin:
         class Meta:
             expose = ["list"]

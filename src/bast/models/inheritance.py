@@ -9,7 +9,7 @@ module never imports `bast.models.base`.
 
 Three rules:
 
-- A plain class that declares fields is refused. Its annotations would silently
+- A plain class that declares fields, or a `Meta`, is refused. Its annotations would silently
   not become columns, so the error says to declare it as an abstract model.
 - A field name that two owners declare must be declared identically by both,
   otherwise it is an error. Overriding an inherited field is not supported.
@@ -60,7 +60,8 @@ def own_entries(cls: type) -> list[Entry]:
     ]
 
 
-def _is_classvar(evaluated: Any) -> bool:
+def is_classvar(evaluated: Any) -> bool:
+    """True for `ClassVar` and `ClassVar[...]`: neither is a field."""
     return evaluated is ClassVar or get_origin(evaluated) is ClassVar
 
 
@@ -76,7 +77,7 @@ def _mixin_fields(mixin: type, evaluate: Callable[[type, Any], Any]) -> list[str
         except Exception:
             fields.append(entry.attr)
             continue
-        if not _is_classvar(evaluated):
+        if not is_classvar(evaluated):
             fields.append(entry.attr)
     return fields
 
@@ -109,13 +110,14 @@ def collect(
 ) -> list[Entry]:
     """Every entry `cls` declares or inherits, base first, each name once.
 
-    Raises `ConfigurationError` for a plain class that declares fields, and for a
+    Raises `ConfigurationError` for a plain class that declares fields or a `Meta`, and for a
     name declared differently by two owners, or whose annotation cannot be
     evaluated when two owners declare it. Concrete model ancestors are not
     refused here; the caller does that before asking, and they contribute
     nothing. An abstract model's `ClassVar` annotations are passed through as
     entries like any other (the caller's parse loop decides what to do with
-    them); its private annotations never appear. A plain mixin's `Meta` is not read.
+    them); its private annotations never appear. A plain mixin's `Meta` would not be
+    read, so it is refused like a mixin's fields.
     """
     collected: dict[str, Entry] = {}
     seen: set[type] = set()
@@ -144,6 +146,11 @@ def collect(
             if is_abstract_model(klass):
                 take(vars(klass)["__bast_abstract__"].entries)
         else:
+            if "Meta" in vars(klass):
+                raise ConfigurationError(
+                    f"{cls.__name__}: mixin {klass.__name__} declares a Meta, which would not "
+                    f"be read: declare it as class {klass.__name__}(Model, abstract=True)"
+                )
             fields = _mixin_fields(klass, evaluate)
             if fields:
                 raise ConfigurationError(
@@ -159,7 +166,7 @@ def merged_meta(cls: type, own: dict[str, Any]) -> dict[str, Any]:
 
     `own` (the class's own `Meta`) is nearest. After it come the abstract
     ancestors in method resolution order. Only abstract records and `own`
-    count: a plain mixin's `Meta` is ignored.
+    count: a plain mixin's `Meta` is never read (`collect` refuses one before this runs).
     """
     merged = dict(own)
     for klass in cls.__mro__[1:]:

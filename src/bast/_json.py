@@ -13,8 +13,9 @@ the two libraries differ are closed here:
   an exponent of 3 digits) is found by a substring search in C. Then each such number is looked at in the text,
   not the value, so one refused under a repeated key (`{"a": 1e400, "a": 1}`) is still refused; an integer past
   64 bits is given `.0` in the text, and the text is decoded once. The cost is for each such number, not each
-  value of the body. A text with hundreds of them has all its numbers checked at once in Rust, and is read
-  again by the standard library's decoder only when an integer may be past 64 bits (tests/test_json_cost.py).
+  value of the body. A text dense with them (past one for each 128 bytes) has all its numbers checked at once in
+  Rust, and is read by the standard library's decoder instead when an integer may be past 64 bits. No 1 MiB body
+  costs much more than the costliest ordinary one (tests/test_json_cost.py).
 - **Not-a-number.** `NaN` and `Infinity` are refused on the way in and written as `null` on the way out.
 - **Text with a lone surrogate** is refused as not JSON (pydantic_core raises a `TypeError` for it).
 - **No shared string cache.** Strings decoded for one request are never kept for the next
@@ -147,7 +148,7 @@ def _careful(data: bytes, zeroed: bytes) -> Any:
     Each such number is looked at: one past a float's range is refused, wherever it is in the text (one under a key
     that is repeated too, though the value would not hold it); after each integer past 64 bits the text is given
     `.0`, which pydantic_core reads as the nearest float, as orjson did. Then the text is decoded. What looks like
-    such a number in a string is passed over, by the count of the quotes before it. Past `_FEW` of them, `_many`.
+    such a number in a string is passed over, by the count of the quotes before it. Past the cap, `_many`.
     Linear in the body, with no work for each of its values."""
     bounds = data.translate(_BOUNDS)
     numbers: dict[int, bytes] = {}

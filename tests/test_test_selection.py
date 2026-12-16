@@ -146,6 +146,9 @@ def test_each_database_job_runs_its_shard_in_parallel_then_its_serial_tests(name
     assert len(parallel) == 1 and '-m "not serial"' in parallel[0] and shard in parallel[0], runs
     assert len(serial) == 1 and "-n " not in serial[0] and shard in serial[0], runs
     assert all(shard in run for run in runs), "every pytest step of a shard runs only its shard"
+    assert job["strategy"]["fail-fast"] is False, "a failing shard must not cancel the others"
+    (serial_step,) = [step for step in job["steps"] if re.search(r"-m serial\b", str(step.get("run", "")))]
+    assert serial_step["if"] == "${{ !cancelled() }}", "the serial tests run after a parallel failure too"
 
 
 @pytest.mark.parametrize("name", DATABASE_JOBS)

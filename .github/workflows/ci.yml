@@ -91,6 +91,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30  # a hang fails the job, not six hours later
     strategy:
+      fail-fast: false  # one failing shard must not cancel the others: each shows its own result
       matrix:
         python-version: ["3.12", "3.13"]
         shard: [1, 2]  # each runs about 1/2 of the suite on its own runner (tests/support/selection.py)
@@ -120,6 +121,7 @@ jobs:
       - name: This shard's tests, in parallel
         run: uv run pytest -n auto -m "not serial" --shard ${{ matrix.shard }}/2
       - name: This shard's timing-sensitive tests, one at a time
+        if: ${{ !cancelled() }}  # after a failure in the parallel step too: its result is still worth seeing
         run: uv run pytest -m serial --shard ${{ matrix.shard }}/2
 
   # The check branch protection requires by name: green only when every shard of test-sqlite-shards passed. It runs
@@ -143,6 +145,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30  # a hang fails the job, not six hours later
     strategy:
+      fail-fast: false  # one failing shard must not cancel the others: each shows its own result
       matrix:
         python-version: ["3.12", "3.13"]
         shard: [1, 2]  # each runs about 1/2 of the suite on its own runner (tests/support/selection.py)
@@ -194,6 +197,7 @@ jobs:
       - name: This shard's tests, in parallel
         run: uv run pytest -n auto -m "not serial" --shard ${{ matrix.shard }}/2
       - name: This shard's timing-sensitive tests, one at a time
+        if: ${{ !cancelled() }}  # after a failure in the parallel step too: its result is still worth seeing
         run: uv run pytest -m serial --shard ${{ matrix.shard }}/2
 
   # The check branch protection requires by name: green only when every shard of test-postgres-shards passed. It runs
@@ -217,6 +221,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30  # a hang fails the job, not six hours later
     strategy:
+      fail-fast: false  # one failing shard must not cancel the others: each shows its own result
       matrix:
         python-version: ["3.12", "3.13"]
         shard: [1, 2]  # each runs about 1/2 of the suite on its own runner (tests/support/selection.py)
@@ -260,6 +265,7 @@ jobs:
       - name: This shard's tests, in parallel
         run: uv run pytest -n auto -m "not serial" --shard ${{ matrix.shard }}/2
       - name: This shard's timing-sensitive tests, one at a time
+        if: ${{ !cancelled() }}  # after a failure in the parallel step too: its result is still worth seeing
         run: uv run pytest -m serial --shard ${{ matrix.shard }}/2
 
   # The check branch protection requires by name: green only when every shard of test-mysql-shards passed. It runs
@@ -283,6 +289,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30  # a hang fails the job, not six hours later
     strategy:
+      fail-fast: false  # one failing shard must not cancel the others: each shows its own result
       matrix:
         python-version: ["3.12", "3.13"]
         shard: [1, 2]  # each runs about 1/2 of the suite on its own runner (tests/support/selection.py)
@@ -325,6 +332,7 @@ jobs:
       - name: This shard's tests, in parallel
         run: uv run pytest -n auto -m "not serial" --shard ${{ matrix.shard }}/2
       - name: This shard's timing-sensitive tests, one at a time
+        if: ${{ !cancelled() }}  # after a failure in the parallel step too: its result is still worth seeing
         run: uv run pytest -m serial --shard ${{ matrix.shard }}/2
 
   # The check branch protection requires by name: green only when every shard of test-mariadb-shards passed. It runs
@@ -351,6 +359,7 @@ jobs:
     # slowest job. A hang still fails the job.
     timeout-minutes: 45
     strategy:
+      fail-fast: false  # one failing shard must not cancel the others: each shows its own result
       matrix:
         python-version: ["3.12", "3.13"]
         shard: [1, 2]  # each runs about 1/2 of the suite on its own runner (tests/support/selection.py)
@@ -444,6 +453,7 @@ jobs:
         shell: bash
         run: uv run pytest -n auto -m "not serial" --shard ${{ matrix.shard }}/2 $(printf -- '--deselect=%s ' $SQL_SERVER_PROOFS)
       - name: This shard's timing-sensitive tests, one at a time
+        if: ${{ !cancelled() }}  # after a failure in the parallel step too: its result is still worth seeing
         shell: bash
         run: uv run pytest -m serial --shard ${{ matrix.shard }}/2 $(printf -- '--deselect=%s ' $SQL_SERVER_PROOFS)
 

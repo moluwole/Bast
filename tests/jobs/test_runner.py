@@ -22,8 +22,8 @@ from bast.jobs.runtime import runtime
 from bast.organizations import Membership, Organization
 from bast.pipeline import run_action
 from bast.settings import configure_settings, get_settings
-from tests.support.log_output import log_output
 from tests.jobs.conftest import SYSTEM, Build, Clock, audit_entries, both_drivers, make_user, queued, shop, tamper
+from tests.support.log_output import log_output
 
 
 async def status_of(job_id: str) -> JobStatus:

@@ -28,10 +28,10 @@ from bast.errors import Busy, ConfigurationError, RateLimited
 from bast.models import registry
 from bast.models.query import Query
 from bast.organizations import Membership, Organization
-from tests.support.log_output import log_output
 from tests.conftest import ALL_FEATURES
 from tests.support import shop_actions as _shop_actions  # noqa: F401  # registers once, outside any snapshot
 from tests.support.caller_counts import RequestCounts, count_caller_queries, count_request_queries
+from tests.support.log_output import log_output
 from tests.support.shop_models import Customer, Order, OrderItem
 
 SYSTEM = system("test")

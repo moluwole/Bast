@@ -78,7 +78,8 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   and the frames' source lines; causes, contexts and exception-group members alike. It is done in the
   formatter, so it holds for every door, the job runner, event handlers, mail and the app's own
   `log.exception` calls. `LOG_EXCEPTION_MESSAGES=true`, or a formatter's `exception_messages=True`, keeps the
-  messages. See [exception messages](https://bast.readthedocs.io/en/latest/deployment/observability/#exception-messages).
+  messages. The cache, rate-limit store and realtime Redis warnings now name the error's class, not its text,
+  as Bast's other log calls already did. See [exception messages](https://bast.readthedocs.io/en/latest/deployment/observability/#exception-messages).
 - **The realtime handshake's cookies are never given to caller steps** (17tnw2btzf0). A connection's
   credential is only ever its `auth` message's, even for a socket that a page on a CORS-allowed origin
   opens with the browser's cookies. No step of Bast's reads cookies; this keeps a cookie-reading credential

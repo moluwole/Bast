@@ -217,7 +217,9 @@ async def run_cached(
             payload, _ = encode_value(result)
         except TypeError as exc:  # a secret, or a value JSON cannot hold: answered, never stored
             if _uncacheable_logged.add_once(spec.name):
-                logger.warning("Action %s: its result cannot be cached (%s); it is answered uncached", spec.name, exc)
+                logger.warning(
+                    "Action %s: its result cannot be cached (%s); it is answered uncached", spec.name, type(exc).__name__
+                )
             return None, result
         return payload, result  # this caller gets the result itself; the others, and hits, rebuild it
 

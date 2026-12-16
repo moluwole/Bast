@@ -337,7 +337,10 @@ The setting is `LOG_EXCEPTION_MESSAGES` (`false` by default). With it off, a tra
   (`add_note`); a `SyntaxError` loses the source text it quotes;
 - keeps the chain: a `raise ... from` cause, an exception raised while another was handled, and the
   members of an exception group, each written the same way, with Python's own sentences between them
-  ("The above exception was the direct cause of the following exception:").
+  ("The above exception was the direct cause of the following exception:") and a group's members
+  laid out much as Python lays them out;
+- cuts a frame repeated in a row (deep recursion) to three and a count, as Python does
+  (`[Previous line repeated 197 more times]`).
 
 A failed attempt of a job whose `handle` raised `RuntimeError("card declined for ada@example.com")` is
 logged as this JSON line (the paths are shortened):
@@ -383,18 +386,27 @@ exception, message and all, for anything else that reads it.
 
 **A formatter that is not Bast's.** Python's `logging.Formatter` (the default when a handler has none,
 and the one `logging.basicConfig` uses) and formatters from other libraries write the message. Put
-`TextFormatter` or `JsonFormatter` on every handler. `TextFormatter` does not reuse the traceback text that
-a standard formatter on another handler caches on the record (`exc_text`), and does not leave its own.
+`TextFormatter` or `JsonFormatter` on every handler. That includes a `QueueHandler` and a
+`SocketHandler`: they format the record before they send it on (a `QueueHandler` sends only the text,
+traceback included), so with no formatter of their own they use Python's, and the message is in what they
+send. `TextFormatter` does not reuse the traceback text that a standard formatter on another handler
+caches on the record (`exc_text`), and does not leave its own. It never raises either: a log call whose
+arguments do not fit its message is written as its template and the withheld traceback, where Python's
+formatter would raise and `Handler.handleError` would print the logged exception, message and all, to
+standard error.
 
 **Messages Bast writes itself.** The `message` field is the log call's own text. Bast's log calls never
-put an exception's message there (the job runner writes `failed: RuntimeError`). Your own
+put an exception's message there: they pass the class (the job runner writes `failed: RuntimeError`), and a
+test checks every log call in Bast's source for it. Your own
 `log.error("failed: %s", exc)` writes `str(exc)` into it, and the setting cannot see that: log the class
 (`type(exc).__qualname__`) and pass `exc_info=exc` instead.
 
 **Sentry.** Its logging integration turns each `ERROR` record into an event built from the exception
 itself, so the event's exception value is the message, whatever the formatter does. The same goes for
 the exceptions Sentry captures on its own, such as an error that escapes the app. To leave messages out
-of Sentry too, clear them in `before_send`, alongside the [frame locals](#error-reporters-and-frame-locals):
+of Sentry too, clear them in `before_send`, alongside the [frame locals](#error-reporters-and-frame-locals).
+Sentry's frames also carry the source lines around each frame (`context_line`, `pre_context` and
+`post_context`); the example clears those too, as Bast's formatters leave source lines out:
 
 <!-- skip: next "needs sentry-sdk" -->
 ```python
@@ -404,6 +416,9 @@ import sentry_sdk
 def without_messages(event, hint):
     for value in event.get("exception", {}).get("values", []):
         value["value"] = ""  # the exception's message; its class stays in "type"
+        for frame in (value.get("stacktrace") or {}).get("frames", []):
+            for key in ("context_line", "pre_context", "post_context"):
+                frame.pop(key, None)  # source lines: a literal in the code can be a value
     return event
 
 
@@ -413,14 +428,18 @@ sentry_sdk.init(dsn="...", before_send=without_messages)
 **OpenTelemetry.** Bast's own spans never record an exception (see [Spans](#spans)), so they carry no
 message. Two other things can:
 
-- The SDK's log bridge (`opentelemetry.sdk._logs.LoggingHandler`, which
-  `OTEL_PYTHON_LOGGING_AUTO_INSTRUMENTATION_ENABLED` also installs) reads the record's exception itself and
-  sends `exception.message` and an `exception.stacktrace` that ends with it. It does not use your
-  formatter. To send logs to an OpenTelemetry backend without messages, write JSON lines with
+- OpenTelemetry's logging handler (`LoggingHandler`, which logging auto-instrumentation installs for you;
+  where it is imported from has moved between SDK versions) reads the record's exception itself and
+  sends `exception.message` and an `exception.stacktrace` that holds every message in the chain. It does
+  not use your formatter. To send logs to an OpenTelemetry backend without messages, write JSON lines with
   `JsonFormatter` and have the collector read them (its `filelog` receiver) instead.
-- Instrumentation you add yourself (an ASGI, HTTP client or database instrumentor) may call
-  `record_exception`, which puts the message in the span event's `exception.message` attribute. Remove
-  it before export, in the collector (its `attributes` or `transform` processor).
+- Instrumentation you add yourself (an ASGI, HTTP client or database instrumentor), and any span you
+  start with `start_as_current_span` (which records an exception that leaves it by default), may call
+  `record_exception` and set the span's status. `record_exception` puts the message in the span event's
+  `exception.message` attribute and every message in the chain in its `exception.stacktrace`; the status
+  description is `ExcType: message`. Bast's own spans turn both off. For the rest, remove those two
+  attributes and the status description before export, in the collector (its `transform` processor), or
+  start your own spans with `record_exception=False, set_status_on_exception=False`.
 
 ## Where the middleware sits
 

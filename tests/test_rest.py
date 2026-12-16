@@ -24,9 +24,9 @@ import orjson
 
 from bast.serialization import dumps, to_jsonable
 from bast.organizations import Membership, Organization
-from tests.support.log_output import log_output
 from tests.conftest import ALL_FEATURES
 from tests.support import shop_actions as _shop_actions  # noqa: F401  # registers once, outside any snapshot
+from tests.support.log_output import log_output
 from tests.support.shop_models import Customer, Order
 
 SYSTEM = system("test")

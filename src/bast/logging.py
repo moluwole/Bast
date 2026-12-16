@@ -22,6 +22,7 @@ import sys
 import traceback
 from datetime import UTC, datetime
 from logging import Filter, Formatter, LogRecord
+from types import TracebackType
 from typing import Any, Final, Literal
 
 from bast import _request_id
@@ -87,13 +88,18 @@ _GROUP_WIDTH: Final = 15
 _GROUP_DEPTH: Final = 10
 """Deepest nesting of exception groups written out, as the standard library's `traceback` does."""
 
+_RECURSIVE_CUTOFF: Final = 3
+"""Times one frame repeated in a row is written before the rest are counted, as the standard library's `traceback` does."""
+
 _CAUSE: Final = "\nThe above exception was the direct cause of the following exception:\n\n"
 _CONTEXT: Final = "\nDuring handling of the above exception, another exception occurred:\n\n"
 
 
 def _messages_on() -> bool:
     """`LOG_EXCEPTION_MESSAGES`, read when a record is formatted (so `configure_settings` after the logging
-    setup counts). Settings that cannot be read withhold the message: fail closed."""
+    setup counts). Settings that cannot be read withhold the message: fail closed. Before an app configures its
+    settings, `get_settings` reads them from the environment and `.env` and keeps them, as any first use does;
+    `Bast(...)` replaces them. Invalid settings are read again for each record with an exception, and withheld."""
     try:
         from bast.settings import get_settings
 
@@ -142,8 +148,7 @@ def _one(exc: BaseException, indent: str, depth: int, seen: set[int]) -> list[st
     lines: list[str] = []
     if exc.__traceback__ is not None:
         lines.append(indent + "Traceback (most recent call last):\n")
-        frames = traceback.StackSummary.extract(traceback.walk_tb(exc.__traceback__), lookup_lines=False)
-        lines.extend(f'{indent}  File "{frame.filename}", line {frame.lineno}, in {frame.name}\n' for frame in frames)
+        lines.extend(indent + line for line in _frames(exc.__traceback__))
     lines.append(indent + _class_name(type(exc)) + "\n")
     if isinstance(exc, BaseExceptionGroup):
         members: tuple[BaseException, ...] = exc.exceptions  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
@@ -158,6 +163,32 @@ def _one(exc: BaseException, indent: str, depth: int, seen: set[int]) -> list[st
             lines.append(indent + f"    | and {len(members) - _GROUP_WIDTH} more exceptions\n")
         lines.append(indent + "  +------------------------------------\n")
     return lines
+
+
+def _frames(tb: TracebackType) -> list[str]:
+    """Each frame as `File "...", line N, in name`, a run of one frame repeated (recursion) cut to three and a
+    count, as `traceback.StackSummary.format` does."""
+    lines: list[str] = []
+    last: tuple[str, int | None, str] | None = None
+    repeated = 0
+    for frame in traceback.StackSummary.extract(traceback.walk_tb(tb), lookup_lines=False):
+        where = (frame.filename, frame.lineno, frame.name)
+        if where == last:
+            repeated += 1
+            if repeated >= _RECURSIVE_CUTOFF:
+                continue
+        else:
+            if repeated >= _RECURSIVE_CUTOFF:
+                lines.append(_repeated(repeated - _RECURSIVE_CUTOFF + 1))
+            last, repeated = where, 0
+        lines.append(f'  File "{frame.filename}", line {frame.lineno}, in {frame.name}\n')
+    if repeated >= _RECURSIVE_CUTOFF:
+        lines.append(_repeated(repeated - _RECURSIVE_CUTOFF + 1))
+    return lines
+
+
+def _repeated(count: int) -> str:
+    return f"  [Previous line repeated {count} more time{'s' if count > 1 else ''}]\n"
 
 
 class _ExceptionText(Formatter):
@@ -190,15 +221,29 @@ class TextFormatter(_ExceptionText):
     """`logging.Formatter`, with the same arguments and output, except that a record's exception is written
     without its message unless `LOG_EXCEPTION_MESSAGES` is on (or `exception_messages=True`). It neither reads
     nor leaves the record's cached `exc_text`, which a standard formatter on another handler fills with the
-    message."""
+    message, and it never raises: a record it cannot format (arguments that do not fit the message) is written
+    as its template and withheld traceback, not handed to `Handler.handleError`, which prints the message."""
 
     def format(self, record: LogRecord) -> str:
         cached = record.exc_text
         record.exc_text = None
         try:
             return super().format(record)
+        except Exception:  # noqa: BLE001  # never raise: `handleError` would print the logged exception, message and all
+            return self._fallback(record)
         finally:
             record.exc_text = cached
+
+    def _fallback(self, record: LogRecord) -> str:
+        """The line for a record the format could not take (%-arguments that do not fit the message, say): the
+        level, the logger, the call's template and the traceback, withheld as usual."""
+        try:
+            line = f"{record.levelname} {record.name} {record.msg!s} (log arguments did not fit the message)"
+            if record.exc_info and record.exc_info[1] is not None:
+                line += "\n" + self.formatException(record.exc_info)
+            return line
+        except Exception:  # noqa: BLE001
+            return "ERROR bast.logging log record could not be formatted"
 
 
 class JsonFormatter(_ExceptionText):

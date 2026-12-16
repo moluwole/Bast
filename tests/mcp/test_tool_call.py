@@ -36,11 +36,11 @@ from bast.mcp.door import call_tool
 from bast.models import registry
 from bast.organizations import Membership
 from bast.serialization import dumps
-from tests.support.log_output import log_output
 from tests.conftest import ALL_FEATURES
 from tests.support.mcp import TOOLBOX, body, build_toolbox, error, http, mcp_client, running
 from tests.support import shop_actions as _shop_actions  # noqa: F401  # pyright: ignore[reportUnusedImport]  # registers once, outside any snapshot
 from tests.support.caller_counts import count_request_queries
+from tests.support.log_output import log_output
 from tests.support.shop_models import Customer
 from tests.test_caller_queries import World, bearer, make_user, make_world
 

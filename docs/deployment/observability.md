@@ -397,7 +397,7 @@ standard error.
 
 **Messages Bast writes itself.** The `message` field is the log call's own text. Bast's log calls never
 put an exception's message there: they pass the class (the job runner writes `failed: RuntimeError`), and a
-test checks every log call in Bast's source for it. Your own
+test checks that no log call in Bast's source writes a caught exception as text. Your own
 `log.error("failed: %s", exc)` writes `str(exc)` into it, and the setting cannot see that: log the class
 (`type(exc).__qualname__`) and pass `exc_info=exc` instead.
 

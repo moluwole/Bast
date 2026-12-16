@@ -453,6 +453,52 @@ def test_logger_exception_and_empty_exc_info(formatter: str, settings_messages: 
         assert lines.endswith("tests.test_logging.Withheld\noutside\n")
 
 
+def _shows_exception(node: Any, names: set[str]) -> bool:
+    """Whether a log call's argument writes one of `names` (an exception) as text: bare, through `str`, `repr` or
+    `format`, in an f-string, or %- or `.format`-ed into a template. `type(exc)`, `exc.attr` and `exc_info=` do not."""
+    import ast
+
+    if isinstance(node, ast.Name):
+        return node.id in names
+    if isinstance(node, ast.JoinedStr):
+        return any(
+            isinstance(part, ast.FormattedValue) and _shows_exception(part.value, names) for part in node.values
+        )
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod):
+        values = node.right.elts if isinstance(node.right, ast.Tuple) else [node.right]
+        return any(_shows_exception(value, names) for value in values)
+    if isinstance(node, ast.Call):
+        func = ast.unparse(node.func)
+        if func in ("str", "repr", "format") or func.endswith(".format"):
+            return any(_shows_exception(arg, names) for arg in node.args)
+    return False
+
+
+@pytest.mark.parametrize(
+    ("call", "shows"),
+    [
+        ('log.error("failed: %s", exc)', True),
+        ("log.error(exc)", True),
+        ('log.error(f"failed: {exc}")', True),
+        ('log.error(f"failed: {exc!r}")', True),
+        ('log.error("failed: %s" % exc)', True),
+        ('log.error("failed: %s %s" % (name, exc))', True),
+        ('log.error("failed: {}".format(exc))', True),
+        ('log.error("failed: %s", str(exc))', True),
+        ('log.log(40, "failed: %s", exc)', True),
+        ('log.error("failed: %s", type(exc).__name__, exc_info=exc)', False),
+        ('log.error(f"failed: {type(exc).__name__}")', False),
+        ('log.error("failed: %s", exc.code)', False),
+    ],
+)
+def test_the_log_call_scan_sees_every_way_of_writing_an_exception(call: str, shows: bool) -> None:
+    import ast
+
+    node = ast.parse(call).body[0].value  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
+    args = node.args[2:] if node.func.attr == "log" else node.args  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+    assert any(_shows_exception(arg, {"exc"}) for arg in args) is shows  # pyright: ignore[reportUnknownVariableType]
+
+
 def test_no_bast_log_call_formats_an_exception_into_its_message() -> None:
     """The formatters can withhold only the traceback: an exception passed as a %-argument is in the message
     itself. Bast's log calls pass the class (`type(exc).__name__`) and `exc_info=` instead."""
@@ -475,16 +521,11 @@ def test_no_bast_log_call_formats_an_exception_into_its_message() -> None:
             for call in ast.walk(scope):
                 if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)):
                     continue
-                if call.func.attr not in ("debug", "info", "warning", "error", "exception", "critical"):
+                levels = ("debug", "info", "warning", "error", "exception", "critical")
+                if call.func.attr not in (*levels, "log"):
                     continue
-                for arg in call.args[1:]:
-                    bare = isinstance(arg, ast.Name) and arg.id in names
-                    stringified = (
-                        isinstance(arg, ast.Call)
-                        and ast.unparse(arg.func) in ("str", "repr", "format")
-                        and any(isinstance(a, ast.Name) and a.id in names for a in arg.args)
-                    )
-                    if bare or stringified:
+                for arg in call.args[2:] if call.func.attr == "log" else call.args:
+                    if _shows_exception(arg, names):
                         found.append(f"{path.relative_to(REPO)}:{call.lineno}: {ast.unparse(arg)}")
     assert not found, sorted(set(found))
 

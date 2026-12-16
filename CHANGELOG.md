@@ -150,6 +150,9 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Changed
 
+- **On SQL Server, no foreign key keeps an `ON DELETE` clause** (17tnw2bu798), the app's own included: a key a
+  migration creates with `ondelete=...` is created `NO ACTION`, and a database migrated before keeps its clause.
+  Declare the relation with `on_delete` so Bast runs the action there. See the upgrade guide.
 - **A public id is unique across the whole table** (17tnw2bu6zd). On a model that belongs to an organization it
   was unique per organization; it is now one key, `uq_<table>_<field>`, so a client can quote an id without its
   organization. Other unique fields stay per organization. A public id must be `read_only` (a slug too), or the

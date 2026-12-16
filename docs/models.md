@@ -428,9 +428,9 @@ class Order(Model):
 ```
 
 A `Meta.public_id` wins over the app-wide setting. The field must be a `UUID` or a `str` (a slug, say:
-`slug: str = field(max_length=40, unique=True, read_only=True)`), `unique=True`, `read_only=True`, not nullable and not hidden. A model with a
-public id may belong only to models that have one too: otherwise its `<relation>_id` would show the target's
-integer, so the app refuses to start and names the relation. A model *without* a public id may belong to one
+`slug: str = field(max_length=40, unique=True, read_only=True)`), `unique=True`, `read_only=True`, not
+nullable and not hidden. A model with a public id may belong only to models that have one too: otherwise its
+`<relation>_id` would show the target's integer, so the app refuses to start and names the relation. A model *without* a public id may belong to one
 that has one: its own `id` stays the integer, and its `<relation>_id` is the target's public id.
 
 **A public id names its record for good.** It must be `read_only`: the generated `uid` is, and a field you
@@ -444,6 +444,12 @@ two records, whatever their organization, so a client can quote it without sayin
 means. The database key is `uq_<table>_<field>` (a per-organization one is
 `uq_<table>_organization_id_<field>`). An id is still looked up in the caller's organization only, so
 another organization's id answers `404`.
+
+**Give a slug public id a random value.** Because the slug is unique across organizations, one made in code
+from what a client sends (`slugify(name)`) can clash with another organization's record, and the conflict on
+save, or an "add `-2` and try again" loop, tells a member of one organization that another organization has
+that slug. Use a random value (`default=lambda: uuid4().hex`) or add a random suffix
+(`f"{slugify(name)}-{token_hex(4)}"`), never a value made only from what the client sends.
 
 What a client sees, on REST, GraphQL, the MCP tool door and the WebSocket doors alike:
 

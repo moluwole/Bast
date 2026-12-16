@@ -126,7 +126,8 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   was unique per organization; it is now one key, `uq_<table>_<field>`, so a client can quote an id without its
   organization. Other unique fields stay per organization. A public id must be `read_only` (a slug too), or the
   app stops at start-up. `panther migration:create` writes the new key, after checking that no id repeats;
-  `panther migration:run` stops with a clear message if one does. See the
+  `panther migration:run` stops, before any change, naming every table where one does. A slug public id should
+  be random, not made only from client input. See the
   [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md#public-ids-unique-across-the-whole-table).
 - **Two default error codes changed.** An expired access or MCP token is `session_expired` (it was
   `unauthenticated`), and an organization refusal is `organization_not_found` (it was `not_found`). Map them

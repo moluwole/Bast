@@ -155,20 +155,32 @@ an organization; **none** without `organizations`, or without public ids. A publ
 organization on such a model. It is now unique across the whole table, so a client can quote one without saying
 which organization it belongs to. Other unique fields of the model stay unique per organization.
 
-- Run `panther migration:create` and then `panther migration:run`. The migration first checks every affected
-  table, then adds the unique key `uq_<table>_<field>` on the public id and drops
-  `uq_<table>_organization_id_<field>`. On SQL Server, which cannot read unique constraints back, Bast writes
-  the same change itself.
+- Run `panther migration:create` and then `panther migration:run`, with the app's writers stopped, as for any
+  change of key. The migration first checks every affected table, then adds the unique key
+  `uq_<table>_<field>` on the public id and drops `uq_<table>_organization_id_<field>`. On SQL Server, which
+  cannot read unique constraints back, Bast writes the same change itself. A row written between the check and
+  the new key could repeat an id; then the database refuses the key with its own error, which may quote the id.
 - **If two rows already share a public id** (in two organizations), `panther migration:run` stops before it
-  changes anything, with one line per table: `orders: 2 public id(s) in column uid are held by more than one
-  row; a public id must be unique across the whole table. See 'Public ids unique across the whole table' in
-  UPGRADE.md.` The message never shows an id. List the repeats, then give one row of each pair a new id (a new
-  `uuid4()`, or a new slug) and run the migration again:
+  changes anything. It names every table that has repeats, one line each, then says where to look:
+
+    ```text
+    Error: orders: 2 public id(s) in column uid are held by more than one row
+    invoices: 1 public id(s) in column uid are held by more than one row
+    A public id must be unique across the whole table. See 'Public ids unique across the whole table' in UPGRADE.md.
+    ```
+
+    The message never shows an id. List the repeats, then give one row of each pair a new id (a new `uuid4()`, or
+    a new slug) and run the migration again:
 
 ```sql
 SELECT uid, COUNT(*) FROM orders GROUP BY uid HAVING COUNT(*) > 1;
 ```
 
+- **A slug public id is now unique across organizations.** A slug made in code from what a client sends (a
+  name, a title: `slugify(name)`) can now clash with another organization's record, so the conflict on save
+  (or an "add `-2` and try again" loop) tells a member of one organization that another organization has that
+  slug. Give a slug public id a random value (`uuid4().hex`) or a random suffix, never one made only from
+  what the client sends.
 - **A public id must be `read_only`.** An app whose public id is not now stops at start-up and names the field.
   Add `read_only=True` (`field(unique=True, read_only=True)`). The generated `uid` already is. Clients cannot
   send the id, which could never be changed without changing the record's `id`.

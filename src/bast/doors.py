@@ -86,6 +86,15 @@ def served(specs: Iterable[ActionSpec], features: frozenset[str] | None = None) 
     )
 
 
+def switch_hint(*specs: ActionSpec) -> str:
+    """What a clash message adds when one of `specs` is a switchable built-in (`ActionSpec.switch`): how to turn
+    it off (`auth_actions`); "" when none is."""
+    for spec in specs:
+        if spec.switch is not None:
+            return f"; Bast's {spec.name} can be turned off with auth_actions={{{spec.switch!r}: False}}"
+    return ""
+
+
 def is_public(spec: ActionSpec) -> bool:
     return spec.policy == "public"
 

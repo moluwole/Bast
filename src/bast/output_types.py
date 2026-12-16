@@ -538,9 +538,8 @@ def _generate(root: _Node, plans: dict[type, _Plan], scan: bool) -> Callable[[An
                 if scan and day:
                     lines.append(f"{pad}if isinstance({var}, _DATETIME): raise _Failed")
                 elif scan:
-                    lines.append(  # naive, or an offset Pydantic's writer would cut to the minute
-                        f"{pad}if isinstance({var}, _DATETIME) and ({var}.tzinfo is None or {var}.tzinfo is not _UTC"
-                        f" and _odd_offset({var})): raise _Failed"
+                    lines.append(  # naive, or an offset Pydantic's writer would cut to the minute (UTC: neither)
+                        f"{pad}if isinstance({var}, _DATETIME) and {var}.tzinfo is not _UTC and _odd_offset({var}): raise _Failed"
                     )
             case _OrNone(inner):
                 lines.append(f"{pad}if {var} is not None:")
@@ -712,9 +711,9 @@ def _not_none(label: str) -> Check:
 
 
 def _odd_offset(value: datetime) -> bool:
-    """Whether an aware datetime's UTC offset is not a whole number of minutes (or there is none): Pydantic's JSON
-    writer drops the seconds and microseconds of an offset, so the scan sends such a value to the Python-mode path,
-    whose writer keeps them."""
+    """Whether a datetime is naive (no offset) or its UTC offset is not a whole number of minutes: Pydantic's JSON
+    writer spells a naive one without `Z` and drops the seconds and microseconds of an offset, so the scan sends
+    such a value to the Python-mode path, whose writer does neither."""
     offset = value.utcoffset()
     return offset is None or bool(offset.seconds % 60 or offset.microseconds)
 

@@ -442,7 +442,7 @@ class _SeeRoute:
 
 
 @pytest.mark.parametrize(("doors", "path"), [(["graphql"], "/api/quote"), (["graphql"], "/api"), (["rest"], "/graphql")])
-async def test_a_closed_door_is_no_matched_route(doors: list[str], path: str) -> None:
+async def test_a_closed_door_is_no_matched_route(fresh_process: None, doors: list[str], path: str) -> None:
     """A path of a door turned off is reported like any unknown path: no route template for telemetry."""
     _SeeRoute.seen = []
     app = _bare(doors=doors, middleware=[_SeeRoute])

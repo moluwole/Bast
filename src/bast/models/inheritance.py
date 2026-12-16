@@ -1,0 +1,156 @@
+"""Collecting a model's declaration along its class hierarchy.
+
+An abstract model (`class Base(Model, abstract=True)`) records its own fields and
+`Meta` options when it is declared. A model that inherits from one gets those
+fields first, then its own. This module does the walk and the merge; it knows
+nothing about columns. The caller hands in what it knows about models (which
+classes are models, which are abstract, how to evaluate an annotation) so this
+module never imports `bast.models.base`.
+
+Three rules:
+
+- A plain class that declares fields is refused. Its annotations would silently
+  not become columns, so the error says to declare it as an abstract model.
+- A field name that two owners declare must be declared identically by both,
+  otherwise it is an error. Overriding an inherited field is not supported.
+- `Meta` options are inherited option by option, the nearest class that sets an
+  option winning, and the class's own `Meta` being the nearest.
+"""
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any, ClassVar, get_origin
+
+from bast.errors import ConfigurationError
+from bast.models.fields import MISSING
+
+
+@dataclass(frozen=True)
+class Entry:
+    """One declared attribute: its name, annotation as written, value and owner.
+
+    The owner is the class that wrote it, because a string annotation has to be
+    evaluated in the owner's module and errors name the owner.
+    """
+
+    attr: str
+    raw: Any
+    value: Any
+    owner: type
+
+
+@dataclass(frozen=True)
+class AbstractDeclaration:
+    """What an abstract model records about itself: its own entries and Meta options."""
+
+    entries: tuple[Entry, ...]
+    meta: dict[str, Any]
+
+
+def own_entries(cls: type) -> list[Entry]:
+    """The annotated attributes written on `cls` itself, in declaration order.
+
+    Names that start with an underscore and `Meta` are not fields and are skipped.
+    """
+    annotations: dict[str, Any] = cls.__dict__.get("__annotations__", {})
+    return [
+        Entry(attr, raw, cls.__dict__.get(attr, MISSING), cls)
+        for attr, raw in annotations.items()
+        if not attr.startswith("_") and attr != "Meta"
+    ]
+
+
+def _is_classvar(evaluated: Any) -> bool:
+    return evaluated is ClassVar or get_origin(evaluated) is ClassVar
+
+
+def _mixin_fields(mixin: type, evaluate: Callable[[type, Any], Any]) -> list[str]:
+    """The public annotations on a plain class that are not `ClassVar`.
+
+    An annotation that cannot be evaluated counts as a field.
+    """
+    fields: list[str] = []
+    for entry in own_entries(mixin):
+        try:
+            evaluated = evaluate(mixin, entry.raw)
+        except Exception:
+            fields.append(entry.attr)
+            continue
+        if not _is_classvar(evaluated):
+            fields.append(entry.attr)
+    return fields
+
+
+def _same_declaration(first: Entry, second: Entry, evaluate: Callable[[type, Any], Any]) -> bool:
+    if first.value != second.value:
+        return False
+    try:
+        return bool(evaluate(first.owner, first.raw) == evaluate(second.owner, second.raw))
+    except Exception:
+        return False
+
+
+def collect(
+    cls: type,
+    *,
+    is_abstract_model: Callable[[type], bool],
+    is_model: Callable[[type], bool],
+    evaluate: Callable[[type, Any], Any],
+) -> list[Entry]:
+    """Every entry `cls` declares or inherits, base first, each name once.
+
+    Raises `ConfigurationError` for a plain class that declares fields, and for a
+    name declared differently by two owners. Concrete model ancestors are not
+    refused here; the caller does that before asking.
+    """
+    collected: dict[str, Entry] = {}
+    seen: set[type] = set()
+
+    def take(entries: list[Entry] | tuple[Entry, ...]) -> None:
+        for entry in entries:
+            existing = collected.get(entry.attr)
+            if existing is None:
+                collected[entry.attr] = entry
+            elif existing.owner is entry.owner:
+                continue
+            elif not _same_declaration(existing, entry, evaluate):
+                raise ConfigurationError(
+                    f"{cls.__name__}.{entry.attr}: declared differently by "
+                    f"{existing.owner.__name__} and {entry.owner.__name__}; "
+                    "a field is declared once"
+                )
+
+    for klass in reversed(cls.__mro__):
+        if klass is object or klass in seen:
+            continue
+        seen.add(klass)
+        if klass is cls:
+            take(own_entries(klass))
+        elif is_model(klass):
+            if is_abstract_model(klass):
+                take(vars(klass)["__bast_abstract__"].entries)
+        else:
+            fields = _mixin_fields(klass, evaluate)
+            if fields:
+                raise ConfigurationError(
+                    f"{cls.__name__}: mixin {klass.__name__} declares field(s) "
+                    f"{', '.join(fields)}, which would not become columns: declare it "
+                    f"as class {klass.__name__}(Model, abstract=True)"
+                )
+    return list(collected.values())
+
+
+def merged_meta(cls: type, own: dict[str, Any]) -> dict[str, Any]:
+    """`Meta` options for `cls`: for each option, the nearest class that sets it.
+
+    `own` (the class's own `Meta`) is nearest. After it come the abstract
+    ancestors in method resolution order.
+    """
+    merged = dict(own)
+    for klass in cls.__mro__[1:]:
+        record = vars(klass).get("__bast_abstract__")
+        if record is None:
+            continue
+        for option, value in record.meta.items():
+            merged.setdefault(option, value)
+    return merged

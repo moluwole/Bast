@@ -172,7 +172,7 @@ class CacheRuntime:
                 "The cache store %r could not be used (%s): reads are misses and writes are skipped until it "
                 "answers again",
                 store_name,
-                exc,
+                type(exc).__name__,
             )
 
     def unreadable(self, store_name: str, exc: BaseException) -> None:
@@ -193,7 +193,7 @@ class CacheRuntime:
                 "The cache store %r did not take an invalidation (%s): entries it should have dropped are "
                 "served until their TTL",
                 store_name,
-                exc,
+                type(exc).__name__,
             )
 
     # --- entries --------------------------------------------------------------------------------------

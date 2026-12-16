@@ -39,6 +39,7 @@ from tests.conftest import ALL_FEATURES
 from tests.support.mcp import TOOLBOX, body, build_toolbox, error, http, mcp_client, running
 from tests.support import shop_actions as _shop_actions  # noqa: F401  # pyright: ignore[reportUnusedImport]  # registers once, outside any snapshot
 from tests.support.caller_counts import count_request_queries
+from tests.support.log_output import log_output
 from tests.support.shop_models import Customer
 from tests.test_caller_queries import World, bearer, make_user, make_world
 
@@ -778,3 +779,11 @@ async def test_a_read_only_tool_that_writes_is_refused_and_audited(shop: Bast, w
     assert body(after)["name"] == "Ada"
     [entry] = await entries("read_probe")
     assert (entry.outcome, entry.error) == ("failed", "ConfigurationError")
+
+
+async def test_an_internal_tool_error_is_logged_without_its_message(toolbox: Bast) -> None:
+    """LOG_EXCEPTION_MESSAGES is off by default: the class and the raising frame are logged, the message is not."""
+    with log_output() as out:
+        result = await call_tool("boom", {}, NO_HEADERS, toolbox.settings)
+    assert error(result)["code"] == "internal_error"
+    out.assert_withheld("secret detail", "RuntimeError", 'toolbox.py", line')

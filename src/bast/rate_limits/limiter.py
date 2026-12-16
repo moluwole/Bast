@@ -250,7 +250,9 @@ class Limiter:
         if self._outage_logged_at is not None and now - self._outage_logged_at < OUTAGE_LOG_EVERY:
             return
         self._outage_logged_at = now
-        logger.warning("Rate-limit store unavailable (%s); limits fail open or closed as configured", exc)
+        logger.warning(
+            "Rate-limit store unavailable (%s); limits fail open or closed as configured", type(exc).__name__
+        )
 
 
 def rate_limit_middleware(limiter: Limiter, specs: Iterable[ActionSpec]) -> ActionMiddleware:

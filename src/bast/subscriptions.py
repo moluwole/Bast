@@ -153,7 +153,8 @@ def record_change(
     from bast._context import current_context
     from bast.hooks import get_hooks
 
-    if get_hooks().realtime is None:
+    realtime = get_hooks().realtime
+    if realtime is None or realtime.graphql_schema is None:  # no realtime, or the GraphQL door turned off
         return
     ctx = current_context()
     identity = record_id if record_id is not None else obj.id
@@ -208,7 +209,8 @@ def publication(ctx: "Context", name: str, payload: Any) -> dict[str, Any] | Non
         message = {"kind": "graphql", "organization": ctx.organization_id, "key": f"event/{name}", "data": data}
     from bast.hooks import get_hooks
 
-    return message if get_hooks().realtime is not None else None
+    realtime = get_hooks().realtime
+    return message if realtime is not None and realtime.graphql_schema is not None else None
 
 
 async def _published(batch: dict[str, Any]) -> None:

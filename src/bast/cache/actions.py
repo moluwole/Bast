@@ -12,9 +12,10 @@ What is cached is what the door gets, so a hit and a miss answer alike:
 - `json`, for a door that renders with `bast.serialization.dumps` or a `JsonRenderer` (REST, MCP): the rendered
   bytes;
 - `value`, for a door that renders nothing (GraphQL, `run_action` from code) when the result holds no
-  records: its JSON form (`to_jsonable`; a typed result's, its declared type's JSON, checked as every door
-  checks it, so a result that does not match is refused and never stored), validated back into the action's declared return type on a hit, so
-  the caller gets the same type cached or not (a `Decimal` stays a `Decimal`, a model stays that model; a
+  records: its JSON form (`to_jsonable`; a typed result's, Pydantic's JSON of its declared type, checked as
+  every door checks it, so a result that does not match is refused and never stored), validated back into the
+  action's declared return type on a hit, so the caller gets the same value cached or not (a `Decimal` stays a
+  `Decimal`, a naive datetime naive, a model stays that model; a
   result typed `Any` or `dict` comes back as its JSON). GraphQL builds a record's relation fields from the
   live record, so a result typed with a Model or Page is not cached there, nor one whose object classes
   (Pydantic models, dataclasses, TypedDicts) hold one anywhere in their fields: the action simply runs.
@@ -299,7 +300,11 @@ async def run_cached(
             # key or a subclass's extra field. As the pipeline does before it checks, pending rows are written.
             if ctx.has_session:
                 await ctx.session.flush()
-            return declared(result), result
+            # Stored as Pydantic's JSON of the declared type, not the doors' bytes: it is never sent, only read
+            # back, and it reads back as it was (a naive datetime stays naive; the doors write it with `Z`).
+            # JSON-only serializers are refused at start, so this dump and the doors' agree on everything else.
+            declared.verify(result)
+            return declared.adapter.dump_json(result, warnings="error"), result
         try:
             payload, _ = encode_value(result)
         except TypeError as exc:  # a secret, or a value JSON cannot hold: answered, never stored

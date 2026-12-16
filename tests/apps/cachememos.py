@@ -6,10 +6,11 @@ It declares its model itself, so it is built with the `fresh_process` fixture: i
 model, its policies and actions inside that test's registry snapshot.
 """
 
+from datetime import datetime
 from decimal import Decimal
 from typing import Annotated, Any, TypedDict
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, computed_field
+from pydantic import BaseModel, ConfigDict, Field, NaiveDatetime, SecretStr, computed_field
 
 from bast import Action, Context, Model, field, policy
 from bast._context import Actor
@@ -241,6 +242,26 @@ class HiddenKeyResult(Action):
     async def handle(self, ctx: Context) -> TokenKeys:
         _count("hidden_key")
         return {"count": 3, "token": "tok-excluded"}
+
+
+class Stamped(BaseModel):
+    at: datetime
+    local: NaiveDatetime
+
+
+STAMP = datetime(2026, 1, 2, 3, 4, 5)
+
+
+class StampedResult(Action):
+    """A typed result holding naive datetimes: a hit gives back what a miss gives."""
+
+    policy = "memos.stats"
+    mutates = False
+    cached = Cached(ttl=60, tags=())
+
+    async def handle(self, ctx: Context) -> Stamped:
+        _count("stamped")
+        return Stamped(at=STAMP, local=STAMP)
 
 
 def create_app(settings: Settings | None = None) -> Bast:

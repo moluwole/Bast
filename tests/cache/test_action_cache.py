@@ -380,6 +380,17 @@ def test_reads_back_is_false_only_for_a_required_field_left_out() -> None:
         assert reads_back(spec(returns)) is expected, returns
 
 
+async def test_a_naive_datetime_is_the_same_on_a_hit_as_on_a_miss(shop: ModuleType, caplog: pytest.LogCaptureFixture):
+    """The value form is stored as Pydantic's JSON of the declared type, which reads back as it was: a naive
+    datetime stays naive (the doors' `Z` is for clients), and a `NaiveDatetime` field is a hit (Cody M1, round 3)."""
+    with caplog.at_level(logging.WARNING, logger="bast.cache"):
+        miss, hit = await _run_twice(shop, "stamped_result")
+    assert shop.CALLS["stamped"] == 1  # the second call is a hit
+    assert hit == miss and hit.at.tzinfo is None and hit.local.tzinfo is None
+    assert hit.at < shop.STAMP.replace(year=2027)  # compares with a naive datetime, as the miss does
+    assert not any("could not be read back" in record.getMessage() for record in caplog.records), caplog.text
+
+
 async def test_a_result_holding_a_secret_is_returned_uncached(shop: ModuleType):
     results = await _run_twice(shop, "issue_credentials")
     assert [result.token.get_secret_value() for result in results] == ["tok-secret-never-cached"] * 2

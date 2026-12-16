@@ -14,8 +14,8 @@ the two libraries differ are closed here:
   not the value, so one refused under a repeated key (`{"a": 1e400, "a": 1}`) is still refused; an integer past
   64 bits is given `.0` in the text, and the text is decoded once. The cost is for each such number, not each
   value of the body. A text dense with them (past one for each 128 bytes) has all its numbers checked at once in
-  Rust, and is read by the standard library's decoder instead when an integer may be past 64 bits. No 1 MiB body
-  costs much more than the costliest ordinary one (tests/test_json_cost.py).
+  Rust, and `.0` put after each integer past 64 bits in one pass over the text outside its strings, then is
+  decoded once too. No 1 MiB body costs much more than the costliest ordinary one (tests/test_json_cost.py).
 - **Not-a-number.** `NaN` and `Infinity` are refused on the way in and written as `null` on the way out.
 - **Text with a lone surrogate** is refused as not JSON (pydantic_core raises a `TypeError` for it).
 - **No shared string cache.** Strings decoded for one request are never kept for the next
@@ -149,16 +149,18 @@ def _other(data: Any) -> bytes:
     raise JSONDecodeError("The text is not valid UTF-8")
 
 
-def _decoded(text: bytes | bytearray, data: bytes | bytearray | None = None) -> Any:
+def _decoded(text: bytes | bytearray, data: Any = None) -> Any:
     """`text` decoded by pydantic_core; a text deeper than it decodes read by `_deep` from `data` (`text` itself,
-    or the text `text` was written from)."""
+    or the text `text` was written from), or, when `data` is `_TOO_DEEP`, `_TOO_DEEP` returned for the caller."""
     try:
         value = from_json(text, allow_inf_nan=False, cache_strings=False)
     except ValueError as exc:
         if not str(exc).startswith("recursion limit exceeded"):
             raise JSONDecodeError("The text is not valid JSON") from None
         value = _TOO_DEEP  # read below, outside the handler: a refusal there keeps no error behind it
-    return _deep(text if data is None else data) if value is _TOO_DEEP else value
+    if value is not _TOO_DEEP or data is _TOO_DEEP:
+        return value
+    return _deep(text if data is None else data)
 
 
 def _careful(data: bytes, zeroed: bytes) -> Any:
@@ -206,10 +208,11 @@ def _many(data: bytes) -> Any:
     numbers outside strings may be past a float's range, every one of them is checked at once by pydantic_core (a
     list of them as floats); where they may be past 64 bits, `.0` is put after each integer past 64 bits outside
     strings, in one pass over the text with its strings taken out (`_past_64_bits`); then it is decoded by
-    pydantic_core, as every other text is, which refuses a lone surrogate (keys too) and a text deeper than it decodes
-    is read by `_deep`. No standard library decoder and no round trip: what the text costs against the costliest
-    ordinary one does not depend on how either decoder does on a given CPU (#180, the owner's decision). Each check
-    that refuses only refuses: a text that is not JSON is refused by the decode after it."""
+    pydantic_core, as every other text is, which refuses a lone surrogate (keys too); a text deeper than it decodes
+    is read by `_deep`, once its strings are checked for one. No standard library decoder and no round trip for any
+    text pydantic_core decodes: what the text costs against the costliest ordinary one does not depend on how the two
+    decoders compare on a given CPU (#180, the owner's decision). Each check that refuses only refuses: a text that
+    is not JSON is refused by the decode after it."""
     masked = b"\\" in data
     text = data.replace(b"\\\\", _ESCAPED_BACKSLASH).replace(b'\\"', _ESCAPED_QUOTE) if masked else data
     parts = text.split(b'"')
@@ -231,14 +234,27 @@ def _many(data: bytes) -> Any:
         return _decoded(data)
     if b"\x01" in data or b"\x02" in data or b"\x03" in data:
         return _refused()  # a raw control character is never JSON; the marks below are then only the ones made here
-    pieces = _past_64_bits(outside, zeroed).split(_JOIN)
-    if len(pieces) != len(parts[0::2]):
-        return _refused()  # never: no mark is left in the text, and `.0` holds none
-    parts[0::2] = pieces
+    strings = parts[1::2]
+    parts[0::2] = _past_64_bits(outside, zeroed).split(_JOIN)  # as many: no mark is left in the text, `.0` holds none
     text = b'"'.join(parts)
     if masked:
         text = text.replace(_ESCAPED_QUOTE, b'\\"').replace(_ESCAPED_BACKSLASH, b"\\\\")
-    return _decoded(text, data)
+    value = _decoded(text, _TOO_DEEP)
+    if value is not _TOO_DEEP:
+        return value
+    # Past what pydantic_core decodes: `_deep` reads it, and drops the value of a key that is repeated, so a lone
+    # surrogate is looked for in every string first, as pydantic_core refuses it (review round 7, Cody L1).
+    if b"\\ud" in data or b"\\uD" in data:
+        quoted = b'["' + b'","'.join(strings) + b'"]'
+        quoted = quoted.replace(_ESCAPED_QUOTE, b'\\"').replace(_ESCAPED_BACKSLASH, b"\\\\")
+        valid = True
+        try:
+            from_json(quoted, cache_strings=False)
+        except ValueError:
+            valid = False
+        if not valid:  # outside the handler: the refusal keeps no error behind it
+            return _refused()
+    return _deep(data)
 
 
 def _past_64_bits(outside: bytes, zeroed: bytes) -> bytes:

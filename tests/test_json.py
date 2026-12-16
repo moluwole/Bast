@@ -723,7 +723,7 @@ def test_serialization_encode_writes_what_dumps_writes() -> None:
 
 def _past_the_cap(numbers: list[bytes], *, among: bytes = b"0") -> bytes:
     """A text with more numbers that may be past 64 bits than `_careful` looks at one by one, read by `_many`."""
-    count = _json._FEW + 50
+    count = len(numbers) * _json._FEW + 50  # past the cap however few of `numbers` may overflow
     return b"[" + b",".join(numbers[i % len(numbers)] + b"," + among for i in range(count)) + b"]"
 
 
@@ -760,6 +760,10 @@ def test_many_integers_past_64_bits_are_read_by_pydantic_core_alone(monkeypatch:
         (b"1E+00000000000000000000", 1.0),
         (b"-0.10000000000000000000", -0.1),
         (b"1" + b"0" * 250, 1e250),
+        (b"12345678901234567890.5", 1.2345678901234567e19),
+        (b"12345678901234567890e5", 1.2345678901234567e24),
+        (b"-12345678901234567890E-5", -123456789012345.67),
+        (b"123456789012345678901234567890.0e-10", 1.2345678901234568e19),
     ],
 )
 def test_each_number_past_the_cap_is_read_as_orjson_read_it(number: bytes, value: Any) -> None:
@@ -807,3 +811,13 @@ def test_what_is_not_json_past_the_cap_is_refused(text: bytes) -> None:
         _json.loads(_past_the_cap([b"-10000000000000000000"], among=text))
     assert raised.value.__cause__ is None
     assert raised.value.__suppress_context__ or raised.value.__context__ is None  # as every refusal of `loads`
+
+
+@pytest.mark.parametrize("deep", [201, 252])  # with the two levels of the text, 203 and 254: the most read
+def test_a_lone_surrogate_under_a_repeated_key_past_the_cap_and_past_200_levels_is_refused(deep: int) -> None:
+    """Review round 7 (Cody L1): the standard library reads a text this deep, and drops the value of a key that is
+    repeated; the lone surrogate there is still refused, as the previous codec refused it."""
+    text = _past_the_cap([b"-10000000000000000000"], among=b'{"a": "\\ud800", "a": 1}')
+    with pytest.raises(_json.JSONDecodeError):
+        _json.loads(b"[" * deep + text + b"]" * deep)
+    assert _json.loads(b"[" * deep + text.replace(b"\\ud800", b"x") + b"]" * deep)

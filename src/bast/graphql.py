@@ -195,7 +195,7 @@ from bast.doors import (
 from bast.errors import BastError, Busy, ConfigurationError, InvalidInput, TooLarge
 from bast.hooks import Caller, get_hooks
 from bast.json_depth import too_deep, too_deep_message
-from bast.output_types import bare, contains_object_output, has_serializer, is_object_output, object_fields, serializes_itself
+from bast.output_types import bare, contains_object_output, has_serializer, is_object_output, object_fields, reshapes, serializes_itself
 from bast.output_types import typeddict_required_keys, valid_graphql_name
 from bast.output_types import is_typeddict as _is_typeddict
 from bast.serialization import ResultMismatch, json_values, result_mismatch, to_jsonable
@@ -640,6 +640,7 @@ class _OutputField:
     annotation: Any
     optional: bool
     description: str | None
+    whole: bool = False  # `JSON`, presented as REST dumps it (`SerializeAsAny` somewhere in the annotation)
 
 
 def _custom_serializer(tp: Any) -> bool:
@@ -647,6 +648,14 @@ def _custom_serializer(tp: Any) -> bool:
     if get_origin(tp) is Annotated and any(has_serializer(item) for item in tp.__metadata__):
         return True
     return any(_custom_serializer(arg) for arg in get_args(tp))
+
+
+def _serializes_as_any(tp: Any) -> bool:
+    """Whether `SerializeAsAny` (or another marker that dumps a value by its own class) sits anywhere inside the
+    annotation `tp`: what REST sends there is the value's own fields, which no static GraphQL type follows."""
+    if get_origin(tp) is Annotated and any(reshapes(item) for item in tp.__metadata__):
+        return True
+    return any(_serializes_as_any(arg) for arg in get_args(tp))
 
 
 def _strip_qualifiers(tp: Any) -> Any:
@@ -692,7 +701,12 @@ def _output_fields(cls: type) -> list[_OutputField] | None:
             if _custom_serializer(info.annotation):
                 return None
             key = (info.serialization_alias or info.alias or name) if by_alias else name
-            fields.append(_OutputField(name, key, camel(name), info.annotation, False, info.description))
+            annotation: Any = info.annotation
+            whole = any(reshapes(item) for item in info.metadata)
+            if whole:  # the marker Pydantic moved into the field's metadata goes back on, for REST's dump
+                annotation = Annotated[annotation, *info.metadata]
+            whole = whole or _serializes_as_any(annotation)
+            fields.append(_OutputField(name, key, camel(name), annotation, False, info.description, whole))
         for name, computed in cls.model_computed_fields.items():
             if getattr(computed, "exclude_if", None) is not None:
                 return None
@@ -716,7 +730,10 @@ def _output_fields(cls: type) -> list[_OutputField] | None:
                 return None
             description = None if info is None else info.description
             fields.append(
-                _OutputField(item.name, item.name, camel(item.name), _strip_qualifiers(item.annotation), item.may_be_missing, description)
+                _OutputField(
+                    item.name, item.name, camel(item.name), _strip_qualifiers(item.annotation), item.may_be_missing, description,
+                    _serializes_as_any(item.annotation),
+                )
             )
     names = [field.graphql_name for field in fields]
     if not names or not all(_valid_name(name) for name in names) or len(set(names)) < len(names):
@@ -1790,7 +1807,10 @@ class _Builder:
         annotations: dict[str, Any] = {}
         for field in fields:
             tp, nullable = _unwrap_output_optional(field.annotation)
-            if isinstance(tp, str | ForwardRef):  # a reference Pydantic could not resolve: JSON, nullable
+            if field.whole:  # dumped by each value's own class: JSON, as REST dumps it
+                graphql_type, present = JSON, _leaf(field.annotation)
+                nullable = _unwrap_output_optional(bare(field.annotation))[1]
+            elif isinstance(tp, str | ForwardRef):  # a reference Pydantic could not resolve: JSON, nullable
                 graphql_type, present, nullable = JSON, _leaf(field.annotation), True
             else:
                 graphql_type, present = self.output_type(tp)

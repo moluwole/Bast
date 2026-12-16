@@ -227,3 +227,59 @@ async def test_a_result_class_with_no_fields_is_sent_on_every_door(app_for: Any)
         assert body == {"data": {"acknowledge": {}}}, body
         rest = await client.post(f"/api/{kebab('acknowledge')}", json={})
         assert rest.status_code == 200 and rest.json() == {}
+
+
+# --- SerializeAsAny is JSON on GraphQL, as REST dumps it (Quinn M1, round 4) ---------------------------------
+
+
+class AnyBase(BaseModel):
+    kind: str = "base"
+
+
+class AnySub(AnyBase):
+    name: str = "sub"
+
+
+class AnyHolder(BaseModel):
+    item: SerializeAsAny[BaseModel]
+    other: SerializeAsAny[AnyBase]
+    many: list[SerializeAsAny[AnyBase]]
+    n: int
+
+
+@dataclass
+class AnyBox:
+    other: SerializeAsAny[AnyBase]
+    n: int
+
+
+class AnyKeys(TypedDict):
+    other: SerializeAsAny[AnyBase]
+    n: int
+
+
+async def test_a_serialize_as_any_field_is_json_with_the_rest_value(app_for: Any) -> None:
+    """A `SerializeAsAny` field is dumped by the value's own class: GraphQL cannot type that, so the field is
+    `JSON`, its value REST's (the subclass's fields), on a model, a dataclass and a `TypedDict`."""
+    from tests.test_graphql_outputs import block, sdl_for
+
+    holder = AnyHolder(item=AnySub(), other=AnySub(), many=[AnySub(), AnyBase()], n=1)
+    holder_action = action("ShowAnyHolder", AnyHolder, holder)
+    box_action = action("ShowAnyBox", AnyBox, AnyBox(other=AnySub(), n=2))
+    keys_action = action("ShowAnyKeys", AnyKeys, {"other": AnySub(), "n": 3})
+    sdl = sdl_for(holder_action, box_action, keys_action)
+    assert "item: JSON!" in block(sdl, "type AnyHolder") and "other: JSON!" in block(sdl, "type AnyHolder")
+    assert "many: JSON!" in block(sdl, "type AnyHolder")
+    assert "other: JSON!" in block(sdl, "type AnyBox") and "other: JSON!" in block(sdl, "type AnyKeys")
+    client = await app_for()
+    async with client:
+        for name, selection in (("showAnyHolder", "{ item other many n }"), ("showAnyBox", "{ other n }"), ("showAnyKeys", "{ other n }")):
+            body = await gql(client, f"{{ {name} {selection} }}")
+            rest = await client.post(f"/api/{kebab(name)}", json={})
+            assert rest.status_code == 200
+            assert body == {"data": {name: rest.json()}}, (body, rest.json())
+
+    class Maybe(BaseModel):
+        other: SerializeAsAny[AnyBase] | None
+
+    assert "other: JSON\n" in block(sdl_for(action("ShowMaybe", Maybe)), "type Maybe") + "\n"

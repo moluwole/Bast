@@ -168,7 +168,9 @@ async def test_a_removed_member_is_refused_although_their_result_is_cached(
 async def test_a_cached_list_is_served_until_a_write_invalidates_it(client: httpx.AsyncClient, shop: ModuleType):
     org, ada = await make_member("ada@x.io")
     await add_memo(shop, org, "first")
-    titles = lambda body: [item["title"] for item in body["items"]]  # noqa: E731
+    def titles(body: dict[str, Any]) -> list[str]:
+        return [item["title"] for item in body["items"]]
+
     assert titles((await client.get("/api/memos", headers=ada)).json()) == ["first"]
     # A row added behind the cache's back is not seen: the list is served from the cache.
     await raw_sql(
@@ -207,11 +209,9 @@ async def test_a_hidden_field_is_never_in_the_cache(app: Bast, client: httpx.Asy
     memo = await add_memo(shop, org, "vault", pin="hunter2-hidden-pin")
     assert (await client.get(f"/api/memos/{memo}", headers=ada)).status_code == 200
     assert (await client.get("/api/memos", headers=ada)).status_code == 200
-    runtime = get_hooks().cache
-    assert runtime is not None
-    stored = runtime.stores["memory"]._entries  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+    stored = _entries()
     assert stored  # something was cached
-    assert not any(b"hunter2-hidden-pin" in value for value, _ in stored.values())  # pyright: ignore[reportUnknownVariableType]
+    assert not any(b"hunter2-hidden-pin" in value for value, _ in stored.values())
 
 
 async def test_errors_are_never_cached(client: httpx.AsyncClient, shop: ModuleType):
@@ -220,10 +220,8 @@ async def test_errors_are_never_cached(client: httpx.AsyncClient, shop: ModuleTy
     assert (await client.post("/api/fragile", json={}, headers=ada)).status_code == 500
     assert shop.CALLS["fragile"] == 2
     assert (await client.get("/api/memos/999", headers=ada)).status_code == 404
-    runtime = get_hooks().cache
-    assert runtime is not None
-    stored = runtime.stores["memory"]._entries  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
-    assert not [key for key in stored if ":r:" in key]  # pyright: ignore[reportUnknownVariableType]  # no action result
+    stored = _entries()
+    assert not [key for key in stored if ":r:" in key]  # no action result
 
 
 async def test_an_unreachable_store_still_answers(client: httpx.AsyncClient, shop: ModuleType):
@@ -251,11 +249,9 @@ async def test_a_secret_input_keys_its_own_entry_and_never_appears_in_a_key(
     ]
     assert answers == [{"ok": False}, {"ok": True}]
     assert shop.CALLS["check"] == 2  # once per code
-    runtime = get_hooks().cache
-    assert runtime is not None
-    stored = runtime.stores["memory"]._entries  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
-    assert not any("code-" in key for key in stored)  # pyright: ignore[reportUnknownVariableType]
-    assert not any(b"code-" in value for value, _ in stored.values())  # pyright: ignore[reportUnknownVariableType]
+    stored = _entries()
+    assert not any("code-" in key for key in stored)
+    assert not any(b"code-" in value for value, _ in stored.values())
 
 
 async def test_a_typed_result_is_the_same_type_on_a_hit(shop: ModuleType):
@@ -284,11 +280,15 @@ async def _run_twice(shop: ModuleType, name: str) -> list[Any]:
     return [await run_action(actions[name], {}, actor=owner, organization_id=org, via="internal") for _ in range(2)]
 
 
-def _stored_values() -> list[bytes]:
+def _entries() -> dict[str, tuple[bytes, Any]]:
+    """The memory store's entries (key: value bytes, expiry)."""
     runtime = get_hooks().cache
     assert runtime is not None
-    stored = cast(dict[str, tuple[bytes, Any]], getattr(runtime.stores["memory"], "_entries"))  # noqa: B009
-    return [value for value, _ in stored.values()]
+    return cast(dict[str, tuple[bytes, Any]], getattr(runtime.stores["memory"], "_entries"))  # noqa: B009
+
+
+def _stored_values() -> list[bytes]:
+    return [value for value, _ in _entries().values()]
 
 
 async def test_a_typed_result_that_does_not_match_is_refused_and_never_stored(shop: ModuleType):
@@ -384,10 +384,8 @@ async def test_a_result_holding_a_secret_is_returned_uncached(shop: ModuleType):
     results = await _run_twice(shop, "issue_credentials")
     assert [result.token.get_secret_value() for result in results] == ["tok-secret-never-cached"] * 2
     assert shop.CALLS["credentials"] == 2
-    runtime = get_hooks().cache
-    assert runtime is not None
-    stored = runtime.stores["memory"]._entries  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
-    assert not any(b"tok-secret" in value for value, _ in stored.values())  # pyright: ignore[reportUnknownVariableType]
+    stored = _entries()
+    assert not any(b"tok-secret" in value for value, _ in stored.values())
 
 
 # --- other doors -------------------------------------------------------------------------------------------

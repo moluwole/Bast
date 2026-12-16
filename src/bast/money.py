@@ -5,7 +5,7 @@ of the currency's smallest unit and turned back into a `Decimal` only to show it
 `ISO_4217` is the table that says how many decimal places each currency has (USD 2, JPY 0, KWD 3, CLF 4).
 It is ISO 4217 List One as amended through 2026: every active code that has a numeric minor unit, funds
 codes included (CLF, USN, CHE...). It leaves out the codes with no minor unit (the metals XAU XAG XPD XPT,
-XDR, the XB* bond units, XTS, XXX, XSU, XUA) and the codes ISO has withdrawn (BGN, HRK, ANG, ZWL, SLL, VEF,
+XDR, the XB* bond units, XTS, XXX, XSU, XUA) and the codes ISO has withdrawn (BGN, CUC, HRK, ANG, ZWL, SLL, VEF,
 MRO, STD, BYR, LTL, LVL). `Currencies` is the subset an app supports. Nothing here rounds: an amount with more
 places than its currency has is refused, because a silent round is a silent wrong charge.
 
@@ -93,7 +93,6 @@ CNY 2 Yuan Renminbi
 COP 2 Colombian Peso
 COU 2 Unidad de Valor Real
 CRC 2 Costa Rican Colon
-CUC 2 Peso Convertible
 CUP 2 Cuban Peso
 CVE 2 Cabo Verde Escudo
 CZK 2 Czech Koruna

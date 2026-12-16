@@ -243,10 +243,10 @@ def test_a_bad_configuration_is_refused(
 
 
 def test_the_table_is_today_s_list() -> None:
-    assert ISO_4217["CUC"].minor_units == 2
+    assert "CUC" not in ISO_4217
     assert "BGN" not in ISO_4217
     assert "EUR" in ISO_4217
-    assert len(ISO_4217) == 165
+    assert len(ISO_4217) == 164
 
 
 def test_a_duplicated_table_row_is_refused() -> None:

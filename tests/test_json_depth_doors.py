@@ -109,6 +109,17 @@ async def test_the_cap_is_a_setting(fresh_process: None, no_errors: None) -> Non
     assert sent.status == 200
 
 
+async def test_the_highest_cap_serves_an_object_and_an_array_at_it(fresh_process: None, no_errors: None) -> None:
+    """At `REQUEST_MAX_JSON_DEPTH=200` (the most allowed), a body of objects or of arrays 200 deep still decodes:
+    the JSON codec reads 201 levels of arrays but only 200 of objects."""
+    app = Bast(modules=[TREE], features=[], settings=Settings(request_max_json_depth=200))
+    sent = await drive(app, "/api/echo-tree", [b'{"tree": ' + tree(199) + b"}"], headers=JSON)
+    assert (sent.status, sent.json()) == (200, {"tree": nested(199)})
+    array = b"[" * 198 + b"]" * 198
+    sent = await drive(app, "/api/echo-tree", [b'{"tree": {"a": ' + array + b"}}"], headers=JSON)
+    assert sent.status == 200
+
+
 @pytest.mark.parametrize("value", [0, 201])
 def test_the_cap_is_bounded(value: int) -> None:
     with pytest.raises(ValueError):

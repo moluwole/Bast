@@ -28,7 +28,7 @@ jobs:
       - name: uv.lock is up to date with pyproject.toml
         run: uv lock --check
 
-  # Known advisories in what a user can install (every extra, no dev tools), from uv.lock with hashes: a new
+  # Known advisories in what a user can install (every extra: `all`, plus mssql, oracle and testing; no dev tools), from uv.lock with hashes: a new
   # advisory against any of them fails the build (17tnw2bu3tw). pip-audit is pinned in the `audit` group.
   audit:
     runs-on: ubuntu-latest
@@ -41,7 +41,7 @@ jobs:
           enable-cache: true
           cache-dependency-glob: uv.lock
       - name: Export what a user can install
-        run: uv export --locked --no-dev --no-emit-project --extra all --extra testing -o audit-requirements.txt
+        run: uv export --locked --no-dev --no-emit-project --extra all --extra mssql --extra oracle --extra testing -o audit-requirements.txt
       - name: Audit it for known advisories
         run: uv run --locked --only-group audit pip-audit --strict --require-hashes --disable-pip -r audit-requirements.txt
 

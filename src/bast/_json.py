@@ -1,5 +1,6 @@
-"""Bast's one JSON codec: every module decodes and encodes JSON through `loads` and `dumps` here, so the library
-underneath is named in this file only (tests/architecture/test_json_library.py).
+"""Bast's one JSON codec: every module decodes and encodes JSON values through `loads` and `dumps` here, so the
+library underneath is named in this file only (tests/architecture/test_json_library.py). Records and pages are
+the exception: their output models write them with Pydantic's own `dump_json` (`bast.serialization`).
 
 The library is pydantic_core (`from_json`, `to_json`): Rust, maintained by Pydantic, and already what Bast's
 models are validated and written with. It replaced orjson, which had four advisories with no fixed release
@@ -8,8 +9,9 @@ the two libraries differ are closed here:
 
 - **Numbers past 64 bits.** An integer outside `[-2**63, 2**64 - 1]` is read as a float, and a number too
   large for a float (`1e400`, an integer of 309 digits) is refused, as before; pydantic_core alone keeps a
-  large integer exact and reads `1e400` as infinity. The decoded value is walked for such numbers only when
-  the text could hold one (a run of 19 digits, or an exponent of 3), a C-level scan of the text.
+  large integer exact and reads `1e400` as infinity. The decoded value is walked for such numbers (in Python)
+  only when a scan of the text (one regular expression, linear) finds a number that could be one: 19 digits
+  before any point, or an exponent of 3 digits.
 - **Not-a-number.** `NaN` and `Infinity` are refused on the way in and written as `null` on the way out.
 - **Text with a lone surrogate** is refused as not JSON (pydantic_core raises a `TypeError` for it).
 - **No shared string cache.** Strings decoded for one request are never kept for the next
@@ -32,9 +34,10 @@ itself decodes to about 200 levels, the most `REQUEST_MAX_JSON_DEPTH` allows.
 """
 
 import dataclasses
+import json
 import re
 from collections.abc import Callable
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 from enum import Enum
 from typing import Any, Final, cast
 from uuid import UUID
@@ -54,8 +57,12 @@ class JSONEncodeError(TypeError):
 
 _INT_MIN: Final = -(2**63)
 _INT_MAX: Final = 2**64 - 1
-_MAY_OVERFLOW_BYTES: Final = re.compile(rb"[0-9]{19}|[eE]\+?[0-9]{3}")
-_MAY_OVERFLOW_TEXT: Final = re.compile(r"[0-9]{19}|[eE]\+?[0-9]{3}", re.ASCII)
+_NUMBER_MAY_OVERFLOW: Final = r"(?:^|[\[:,])[ \t\n\r]*+-?+(?:[0-9]{19}|[0-9]++(?:\.[0-9]++)?+[eE]\+?+[0-9]{3})"
+"""Where a number may sit (the start, or after `[`, `,` or `:` and whitespace) with 19 digits before any point
+(it may be past 64 bits) or a 3-digit exponent that is not negative (it may be past a float's range). Possessive, so
+a scan is linear in the text. A string can hold the same characters: then the value is walked for nothing."""
+_MAY_OVERFLOW_BYTES: Final = re.compile(_NUMBER_MAY_OVERFLOW.encode())
+_MAY_OVERFLOW_TEXT: Final = re.compile(_NUMBER_MAY_OVERFLOW, re.ASCII)
 _INFINITY: Final = float("inf")
 
 
@@ -64,7 +71,9 @@ def loads(data: bytes | bytearray | memoryview | str) -> Any:
     # On every request: no isinstance checks on the way through, only where an error already sends it.
     try:
         value = from_json(data, allow_inf_nan=False, cache_strings=False)  # pyright: ignore[reportArgumentType]: a memoryview lands below
-    except ValueError:
+    except ValueError as exc:
+        if str(exc).startswith("recursion limit exceeded"):
+            return _deep(data)
         raise JSONDecodeError("The text is not valid JSON") from None
     except TypeError:
         if isinstance(data, memoryview):
@@ -78,6 +87,37 @@ def loads(data: bytes | bytearray | memoryview | str) -> Any:
     except TypeError:  # text
         may_overflow = _MAY_OVERFLOW_TEXT.search(data)  # pyright: ignore[reportArgumentType, reportCallIssue, reportUnknownVariableType]
     return value if may_overflow is None else _within_64_bits(value)
+
+
+def _deep(data: bytes | bytearray | memoryview | str) -> Any:
+    """A text nested past what pydantic_core decodes (about 200 levels) but no deeper than `dumps` writes (255):
+    read by the standard library's decoder with the same rules (no `NaN` or `Infinity`, integers past 64 bits as
+    floats, a number too large for a float refused, strict UTF-8, no lone surrogate). The doors refuse text this
+    deep before decoding it (`REQUEST_MAX_JSON_DEPTH` is at most 200): this reads back a value Bast wrote itself,
+    a cached result or a broker message."""
+    try:
+        text = data if isinstance(data, str) else bytes(data).decode("utf-8")
+        value = json.loads(text, parse_constant=_no_constant, parse_int=_int, parse_float=_float)
+        to_json(value)  # a lone surrogate, or deeper than `dumps` writes
+    except (ValueError, RecursionError, PydanticSerializationError):
+        raise JSONDecodeError("The text is not valid JSON") from None
+    return value
+
+
+def _no_constant(name: str) -> Any:
+    raise ValueError("NaN and Infinity are not JSON")
+
+
+def _int(text: str) -> int | float:
+    value = int(text)
+    return value if _INT_MIN <= value <= _INT_MAX else _float(text)
+
+
+def _float(text: str) -> float:
+    value = float(text)
+    if value in (_INFINITY, -_INFINITY):
+        raise ValueError("A number in the text is too large")
+    return value
 
 
 def _within_64_bits(value: Any) -> Any:
@@ -120,9 +160,12 @@ def _sorted(value: Any) -> Any:
 
 def canonical(value: Any, default: Callable[[Any], Any], *, non_str_keys: bool = False) -> Any:
     """`value` as plain JSON values, spelled as orjson spelled them: `None`, `bool`, `str`, `float` and `int` (within
-    64 bits) as they are; an enum as its value; a `dict` (string keys) and a `list` or `tuple` item by item; a
-    `datetime`, `date` or `time` in ISO 8601 (`isoformat`); a `UUID` as its text; a dataclass instance as a dict of
-    its fields; anything else as what `default` returns for it, made canonical in turn.
+    64 bits) as they are; an enum as its value; a `dict` (string keys), a `list` and a `tuple` (not a subclass of
+    it) item by item; a `datetime`, `date` or `time` in ISO 8601 (`_iso`); a `UUID` as its text; a dataclass
+    instance as a dict of the fields `__init__` takes whose names do not start with `_`; anything else (a `float`
+    or `tuple` subclass included) as what `default` returns for it, made canonical in turn. Checked against
+    orjson 3.13 on these and on every whole-second offset within two hours. Where it cannot match: keys orjson
+    would have written twice (`1` and `"1"`) are refused.
 
     `JSONEncodeError` (a `TypeError`) for an integer past 64 bits, a key that is not a string (unless
     `non_str_keys`: then an int, float, bool, None, enum, date, time, datetime or UUID key is written as its JSON
@@ -136,7 +179,7 @@ def canonical(value: Any, default: Callable[[Any], Any], *, non_str_keys: bool =
 def _canonical(value: Any, default: Callable[[Any], Any], non_str_keys: bool) -> Any:
     if isinstance(value, Enum):
         return _canonical(value.value, default, non_str_keys)
-    if value is None or isinstance(value, bool | float):
+    if value is None or isinstance(value, bool) or type(value) is float:
         return value
     if isinstance(value, str):
         return str.__str__(value)
@@ -152,14 +195,18 @@ def _canonical(value: Any, default: Callable[[Any], Any], non_str_keys: bool) ->
                 raise JSONEncodeError("Two keys are written alike")
             out[text] = _canonical(item, default, non_str_keys)
         return out
-    if isinstance(value, list | tuple):
+    if isinstance(value, list) or type(value) is tuple:
         return [_canonical(item, default, non_str_keys) for item in cast(list[Any], value)]
     if isinstance(value, datetime | date | time):
-        return value.isoformat()
+        return _iso(value)
     if isinstance(value, UUID):
         return str(value)
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
-        return {f.name: _canonical(getattr(value, f.name), default, non_str_keys) for f in dataclasses.fields(value)}
+        return {
+            f.name: _canonical(getattr(value, f.name), default, non_str_keys)
+            for f in dataclasses.fields(value)
+            if f.init and not f.name.startswith("_")
+        }
     return _canonical(default(value), default, non_str_keys)
 
 
@@ -173,10 +220,26 @@ def _key(key: Any, non_str_keys: bool) -> str:
     if key is None or isinstance(key, bool | int | float):
         return dumps(_canonical(key, _refuse, non_str_keys)).decode()
     if isinstance(key, datetime | date | time):
-        return key.isoformat()
+        return _iso(key)
     if isinstance(key, UUID):
         return str(key)
     raise JSONEncodeError(f"Cannot write a dict key of type {type(key).__name__}")
+
+
+def _iso(value: datetime | date | time) -> str:
+    """ISO 8601 as orjson wrote it: an offset of whole minutes as `isoformat` writes it; an offset with seconds
+    (old local mean times in the tz database) rounded to the nearest minute, half up, as `+HH:MM` with the minutes
+    not carried into the hours (`+00:60`). A `time` with a time zone is refused, as orjson refused it."""
+    if not isinstance(value, datetime | time):
+        return value.isoformat()
+    offset = value.utcoffset()
+    if isinstance(value, time) and value.tzinfo is not None:
+        raise JSONEncodeError("Cannot write a time with a time zone")
+    if offset is None or not (offset.seconds % 60 or offset.microseconds):
+        return value.isoformat()
+    sign = "-" if offset < timedelta(0) else "+"
+    total = abs(int(offset.total_seconds()))
+    return f"{value.replace(tzinfo=None).isoformat()}{sign}{total // 3600:02}:{(total % 3600 + 30) // 60:02}"
 
 
 def _refuse(value: Any) -> Any:

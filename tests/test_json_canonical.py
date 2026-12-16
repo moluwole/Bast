@@ -110,3 +110,75 @@ def test_a_rate_limit_input_value_is_spelled_as_before(value: object, spelled: s
 def test_a_subscriptions_share_key_spells_its_variables_as_before() -> None:
     assert document_key("q", {"b": 1, "a": [{"d": 1, "c": 2}]}, "Op") == ("q", b'{"a":[{"c":2,"d":1}],"b":1}', "Op")
     assert document_key("q", None, None) == ("q", b"{}", None)
+
+
+def test_a_dataclass_is_written_without_its_underscore_fields() -> None:
+    import dataclasses
+
+    @dataclasses.dataclass
+    class Point:
+        x: int
+        _cache: int = 0
+
+    assert _encode({"p": Point(1, 2)}) == '{"p":{"x":1}}'
+
+
+def test_a_report_label_with_a_lone_surrogate_is_spelled() -> None:
+    from bast.reports.shape import _spell  # pyright: ignore[reportPrivateUsage]
+
+    assert _spell("\ud800") != _spell("\ud801")
+
+
+def test_a_dataclass_is_written_with_its_init_fields_only() -> None:
+    import dataclasses
+
+    @dataclasses.dataclass
+    class Base:
+        a: int = 1
+        b: int = dataclasses.field(default=2, init=False)
+
+    @dataclasses.dataclass
+    class Child(Base):
+        d: int = 4
+
+    assert _encode([Base(), Child()]) == '[{"a":1},{"a":1,"d":4}]'
+
+
+def test_float_and_tuple_subclasses_are_written_by_the_default() -> None:
+    class Ratio(float):
+        pass
+
+    class Pair(tuple[int, int]):
+        pass
+
+    assert _encode({"r": Ratio(1.5), "p": Pair((1, 2)), "f": 1.5, "t": (1, 2)}) == (
+        '{"f":1.5,"p":"(1, 2)","r":"1.5","t":[1,2]}'
+    )
+
+
+@pytest.mark.parametrize(
+    ("seconds", "offset"),
+    [(29, "+00:00"), (30, "+00:01"), (90, "+00:02"), (3599, "+00:60"), (5445, "+01:31"), (-1, "-00:00"), (-90, "-00:02")],
+)
+def test_a_sub_minute_offset_is_spelled_as_before(seconds: int, offset: str) -> None:
+    from datetime import timezone
+
+    at = datetime(2024, 1, 1, 1, 2, 3, 4, tzinfo=timezone(timedelta(seconds=seconds)))
+    assert _encode({"at": at}) == f'{{"at":"2024-01-01T01:02:03.000004{offset}"}}'
+
+
+def test_a_digest_refuses_a_key_that_is_not_a_string() -> None:
+    from bast import _json
+
+    with pytest.raises(TypeError):
+        _json.canonical({1: "a"}, str)
+
+
+def test_the_limiter_writes_keys_that_would_repeat_another_way() -> None:
+    """`1` and `"1"` would both be written `"1"`: the canonical form refuses them, and the value is still
+    counted (the standard library's spelling), never a server error."""
+    from bast import _json
+
+    with pytest.raises(TypeError):
+        _json.canonical({1: "a", "1": "b"}, str, non_str_keys=True)
+    assert _encode({1: "a", "1": "b"}) != _encode({1: "b", "1": "a"})

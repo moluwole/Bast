@@ -8,6 +8,7 @@ columns, is a bug in the report: ConfigurationError, never a guess, and the mess
 report, the column and the value's type, never the value.
 """
 
+import json
 import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -188,8 +189,12 @@ def _pivot(report: str, columns: Sequence[Column], series: Series, values: list[
 
 def _spell(value: Any) -> bytes:
     """A JSON value's spelling, to tell labels and splits apart (`1` and `1.0` and `true` stay distinct).
-    An integer past 64 bits is its digits."""
-    return _json.dumps(value)
+    An integer past 64 bits is its digits; a lone surrogate, which JSON cannot hold, goes through the standard
+    library's encoder (it escapes it)."""
+    try:
+        return _json.dumps(value)
+    except _json.JSONEncodeError:
+        return json.dumps(value).encode()
 
 
 def _split_key(value: Any) -> str:

@@ -195,3 +195,90 @@ def test_a_response_spells_decimals_datetimes_and_dates_as_before() -> None:
         '{"price":"12.50","at_utc":"2024-01-02T03:04:05Z","naive":"2024-01-02T03:04:05.000006Z",'
         '"offset":"2024-01-02T03:04:05+01:00","day":"2024-01-02","name":"Café","items":[1,2.0,null]}'
     ).encode()
+
+
+# --- round 1 review: deep values read back, the 64-bit scan, text input ---------------------------
+
+
+def nested_dict(depth: int) -> dict[str, Any]:
+    value: dict[str, Any] = {}
+    for _ in range(depth - 1):
+        value = {"a": value}
+    return value
+
+
+@pytest.mark.parametrize("value", [nested_list(202), nested_list(255), nested_dict(230), [nested_dict(250)]])
+def test_what_dumps_writes_loads_reads_back(value: Any) -> None:
+    """pydantic_core decodes about 200 levels and encodes 255: a cached value or a broker message nested between
+    the two must still read back (the doors refuse such text before decoding it: REQUEST_MAX_JSON_DEPTH)."""
+    assert _json.loads(_json.dumps(value)) == value
+
+
+@pytest.mark.parametrize(
+    "inner",
+    [b"NaN", b"Infinity", b"1e400", b'"\\ud800"', b'"\xff"', b"1,", b'"\x01"'],
+)
+def test_a_deep_text_is_refused_as_a_shallow_one_is(inner: bytes) -> None:
+    with pytest.raises(_json.JSONDecodeError):
+        _json.loads(b"[" * 230 + inner + b"]" * 230)
+
+
+def test_a_deep_text_reads_numbers_as_a_shallow_one_does() -> None:
+    text = b"[" * 230 + b"18446744073709551616, 18446744073709551615, 1.5, true" + b"]" * 230
+    found: Any = _json.loads(text)
+    for _ in range(229):
+        found = found[0]
+    assert found == [1.8446744073709552e19, 18446744073709551615, 1.5, True]
+    assert [type(v) for v in found] == [float, int, float, bool]
+
+
+def test_a_text_deeper_than_dumps_writes_is_refused() -> None:
+    with pytest.raises(_json.JSONDecodeError):
+        _json.loads(b"[" * 300 + b"]" * 300)
+
+
+def test_text_input_reads_an_integer_past_64_bits_as_a_float() -> None:
+    assert _json.loads('{"a": [18446744073709551616]}') == {"a": [1.8446744073709552e19]}
+    with pytest.raises(_json.JSONDecodeError):
+        _json.loads("[1e400]")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        b'{"id": "12345678901234567890123", "card": "4111111111111111111"}',
+        b'{"hash": "3e555f0e1234", "note": "x1E999"}',
+        b'{"a": 1234567890123456789.5}',  # 19 digits, but a fraction: a float, nothing to convert
+    ],
+)
+def test_digits_that_cannot_overflow_skip_the_walk(text: bytes, monkeypatch: pytest.MonkeyPatch) -> None:
+    def walked(value: Any) -> Any:
+        raise AssertionError("walked")
+
+    if b"." not in text:
+        monkeypatch.setattr(_json, "_within_64_bits", walked)
+    _json.loads(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        b"18446744073709551616",
+        b" \n-18446744073709551616",
+        b"[ 18446744073709551616]",
+        b'{"a" :\n\t18446744073709551616}',
+        b"[1,-99999999999999999999]",
+        b"[1.5E+400]",
+        b"[1e0400]",
+        b'{"x": 2.5e309}',
+        b"[" + b"9" * 400 + b".0]",
+    ],
+)
+def test_a_number_that_may_overflow_is_always_scanned(text: bytes) -> None:
+    """Every number past 64 bits or a float's range is found by the scan, wherever whitespace puts it."""
+    try:
+        found: Any = _json.loads(text)
+    except _json.JSONDecodeError:
+        return  # too large for a float: refused
+    leaves = found if isinstance(found, list) else list(found.values()) if isinstance(found, dict) else [found]  # pyright: ignore[reportUnknownVariableType, reportUnknownArgumentType]
+    assert all(isinstance(v, float) or -(2**63) <= v <= 2**64 - 1 for v in leaves)  # pyright: ignore[reportUnknownVariableType]

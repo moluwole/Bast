@@ -98,7 +98,8 @@ sends the public id instead.
 ### Bast no longer installs orjson
 
 **Likelihood of impact: low.** Bast's JSON is pydantic_core's now (orjson had four advisories with no fixed
-release), and orjson is no longer one of its dependencies. What clients see does not change. If your own code
+release), and orjson is no longer one of its dependencies. What clients see does not change, except that an
+action result holding an integer past 64 bits is now answered with its digits instead of a `500`. If your own code
 imports `orjson` and your project relied on Bast to install it, add it to your own dependencies, or move to
 pydantic_core's `from_json` and `to_json` (installed with Pydantic).
 

@@ -57,12 +57,31 @@ class JSONEncodeError(TypeError):
 
 _INT_MIN: Final = -(2**63)
 _INT_MAX: Final = 2**64 - 1
-_NUMBER_MAY_OVERFLOW: Final = r"(?:^|[\[:,])[ \t\n\r]*+-?+(?:[0-9]{19}|[0-9]++(?:\.[0-9]++)?+[eE]\+?+[0-9]{3})"
-"""Where a number may sit (the start, or after `[`, `,` or `:` and whitespace) with 19 digits before any point
-(it may be past 64 bits) or a 3-digit exponent that is not negative (it may be past a float's range). Possessive, so
-a scan is linear in the text. A string can hold the same characters: then the value is walked for nothing."""
-_MAY_OVERFLOW_BYTES: Final = re.compile(_NUMBER_MAY_OVERFLOW.encode())
-_MAY_OVERFLOW_TEXT: Final = re.compile(_NUMBER_MAY_OVERFLOW, re.ASCII)
+_DIGITS_AS_ZERO: Final = bytes.maketrans(b"123456789E", b"000000000e")
+"""Every digit made `0` and `E` made `e`. A number that may be past 64 bits has a run of 19 digits before any point;
+one that may be past a float's range has a 3-digit exponent that is not negative. In the translated body each is one
+of these substrings, found by a search in C (a fraction of a nanosecond a byte for most bodies)."""
+_MAY_OVERFLOW: Final = (b"0" * 19, b"e000", b"e+000")
+_CLASSES: Final = bytes(
+    b"0"[0]
+    if chr(i) in "0123456789"
+    else b"e"[0]
+    if chr(i) in "eE"
+    else b"."[0]
+    if chr(i) in ".-+"
+    else b","[0]
+    if chr(i) in "[:,"
+    else b" "[0]
+    if chr(i) in " \t\n\r"
+    else b"x"[0]
+    for i in range(256)
+)
+"""Each byte by what it is next to a number: `0` a digit, `e` an exponent, `.` a sign or a point, `,` what a number
+follows, ` ` whitespace, `x` anything else (a quote, a letter, a brace, a byte of UTF-8)."""
+_IN_A_NUMBER: Final = re.compile(rb",[ ]*+\.?+(?:0{19}|0++(?:\.0++)?+e\.?+000)")
+"""In the classes of `,` and the body: a number (after the start, `[`, `:` or `,` and whitespace) that may overflow.
+A UUID or a hash in a string can hold `e` and three digits, but follows a quote or a letter, not one of these.
+Possessive, so linear in the body."""
 _INFINITY: Final = float("inf")
 
 
@@ -81,12 +100,29 @@ def loads(data: bytes | bytearray | memoryview | str) -> Any:
         if isinstance(data, str):  # a lone surrogate: the text has no UTF-8 form
             raise JSONDecodeError("The text is not valid UTF-8") from None
         raise
-    may_overflow: re.Match[Any] | None
     try:
-        may_overflow = _MAY_OVERFLOW_BYTES.search(data)  # pyright: ignore[reportArgumentType, reportCallIssue, reportUnknownVariableType]
-    except TypeError:  # text
-        may_overflow = _MAY_OVERFLOW_TEXT.search(data)  # pyright: ignore[reportArgumentType, reportCallIssue, reportUnknownVariableType]
-    return value if may_overflow is None else _within_64_bits(value)
+        zeroed = data.translate(_DIGITS_AS_ZERO)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]: a memoryview was made bytes above
+        if not (_MAY_OVERFLOW[0] in zeroed or _MAY_OVERFLOW[1] in zeroed or _MAY_OVERFLOW[2] in zeroed):  # pyright: ignore[reportOperatorIssue]
+            return value
+    except TypeError:  # text: a bytes substring is not in a str
+        return _checked(value, data.encode())  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownArgumentType]
+    return _within_64_bits(value) if _number_may_overflow(data) else value  # pyright: ignore[reportArgumentType]
+
+
+def _checked(value: Any, data: bytes) -> Any:
+    """`value`, read from `data`, with every integer past 64 bits made a float."""
+    zeroed = data.translate(_DIGITS_AS_ZERO)
+    if not (_MAY_OVERFLOW[0] in zeroed or _MAY_OVERFLOW[1] in zeroed or _MAY_OVERFLOW[2] in zeroed):
+        return value
+    return _within_64_bits(value) if _number_may_overflow(data) else value
+
+
+def _number_may_overflow(data: bytes | bytearray) -> bool:
+    """Whether a run of 19 digits or a 3-digit exponent found in `data` is in a number that may overflow, not in a
+    string. The text is valid JSON (it was decoded), so such a number is always found; a string that holds `, 1e400`
+    is found too, and then the value is walked for nothing. Runs only where the substrings are found, as the scan
+    costs several times what finding them does (about a nanosecond a byte)."""
+    return _IN_A_NUMBER.search(b"," + data.translate(_CLASSES)) is not None
 
 
 def _deep(data: bytes | bytearray | memoryview | str) -> Any:

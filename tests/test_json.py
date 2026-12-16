@@ -249,6 +249,7 @@ def test_text_input_reads_an_integer_past_64_bits_as_a_float() -> None:
         b'{"id": "12345678901234567890123", "card": "4111111111111111111"}',
         b'{"hash": "3e555f0e1234", "note": "x1E999"}',
         b'{"a": 1234567890123456789.5}',  # 19 digits, but a fraction: a float, nothing to convert
+        b'{"id": "5f0e1234-7e99-4e12-9e00-0e0000000000", "sha": "9e1234567890123456789e+999"}',
     ],
 )
 def test_digits_that_cannot_overflow_skip_the_walk(text: bytes, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -257,6 +258,24 @@ def test_digits_that_cannot_overflow_skip_the_walk(text: bytes, monkeypatch: pyt
 
     if b"." not in text:
         monkeypatch.setattr(_json, "_within_64_bits", walked)
+    _json.loads(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        b'{"rows": [{"id": 123456789012345678, "price": 1.25e10, "at": "2026-12-16T10:00:00+00:00"}]}',
+        '{"rows": [{"id": 123456789012345678, "price": 1.25e10, "note": "\u00e9t\u00e9"}]}',
+        bytearray(b'[1, 2, 3e-400, "1E99"]'),
+    ],
+)
+def test_a_body_with_no_long_digit_run_is_never_scanned(text: bytes | str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The scan for numbers that may overflow costs ~10 ns a byte; a 1 MiB body would block the loop for ~10 ms.
+    A body with no run of 19 digits and no 3-digit exponent cannot hold such a number, and is never scanned."""
+    def scanned(*args: Any) -> bool:
+        raise AssertionError("scanned")
+
+    monkeypatch.setattr(_json, "_number_may_overflow", scanned)
     _json.loads(text)
 
 

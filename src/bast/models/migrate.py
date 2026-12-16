@@ -228,10 +228,11 @@ def drop_tables_whole(script: Any) -> None:
 
 class PublicIdRepeatsCheckOp(alembic_ops.MigrateOperation):
     """Stop the upgrade, before a model's public id gets its key across the whole table, if any id in `column` of
-    `table` is held by more than one row (rows of different organizations: the old key was per organization).
-    The error names the table, the column and how many ids repeat, never an id (migration output ends up in CI
-    and deploy logs), and points to UPGRADE.md, which gives the query that lists them. Rendered as plain Alembic
-    code (`_render_public_id_repeats_check`): a revision imports nothing from Bast."""
+    `table` is held by more than one row (on a tenant model, rows of different organizations: the old key was per
+    organization). The error, an Alembic `CommandError`, names the table, the column and how many ids repeat,
+    never an id (migration output ends up in CI and deploy logs), and points to UPGRADE.md, which gives the query
+    that lists them. Rendered as plain Alembic code (`_render_public_id_repeats_check`): a revision imports nothing
+    from Bast."""
 
     def __init__(self, table: str, column: str, schema: str | None = None) -> None:
         self.table = table
@@ -250,14 +251,24 @@ class PublicIdRepeatsCheckOp(alembic_ops.MigrateOperation):
 _REPEATS_GUIDE = "See 'Public ids unique across the whole table' in UPGRADE.md."
 
 
+def _braces_kept(name: str) -> str:
+    """`name` as literal text in the rendered f-string: its braces doubled."""
+    return name.replace("{", "{{").replace("}", "}}")
+
+
 @renderers.dispatch_for(PublicIdRepeatsCheckOp)
 def _render_public_id_repeats_check(autogen_context: Any, op: PublicIdRepeatsCheckOp) -> list[str]:
+    # `CommandError`, an Alembic class (a revision imports nothing from Bast): `panther migration:run` shows it as
+    # one line, where any other exception is a traceback.
+    autogen_context.imports.add("from alembic.util import CommandError")
     table, column = op.table, op.column
     comment = f"Bast: stop if a public id in {table}.{column} is held by more than one row"
     message = (
-        f"{table}: {{bast_repeated}} public id(s) in column {column} are held by more than one row (in different "
-        f"organizations); a public id must be unique across the whole table. {_REPEATS_GUIDE}"
+        f"{_braces_kept(table)}: {{bast_repeated}} public id(s) in column {_braces_kept(column)} are held by more "
+        f"than one row; a public id must be unique across the whole table. {_REPEATS_GUIDE}"
     )
+    # Alembic writes these lines through Mako's Python printer, which indents the line after one ending in `:` and
+    # ends the block at the blank lines (as `_render_sqlite_keep` relies on too): no indentation is written here.
     return [
         f"# {comment.encode('unicode_escape').decode('ascii')}",
         "bast_quote = op.get_bind().dialect.identifier_preparer.quote",
@@ -266,7 +277,7 @@ def _render_public_id_repeats_check(autogen_context: Any, op: PublicIdRepeatsChe
         f"    + ' GROUP BY ' + bast_quote({column!r}) + ' HAVING COUNT(*) > 1) bast_repeated'",
         ").scalar()",
         "if bast_repeated:",
-        f"raise RuntimeError(f{message!r})",
+        f"raise CommandError(f{message!r})",
         "",
         "",
     ]
@@ -278,10 +289,11 @@ def check_public_id_repeats(script: Any) -> None:
     A tenant model's public id was unique per organization (`uq_<table>_organization_id_<field>`); it is now unique
     across the whole table (`uq_<table>_<field>`, ticket 17tnw2bu6zd). For an existing table autogenerate writes
     the key's change in a `ModifyTableOps`; in each one (main schema) that adds a unique constraint or unique index
-    over exactly a model's public id column (the registry's models), this puts a `PublicIdRepeatsCheckOp` before
-    it and moves the adds before the operations' drops, so on a database whose DDL is not transactional (MySQL,
-    MariaDB) an add that fails leaves the old key in place. A new table (`CreateTableOp`) has no rows: no check.
-    A `ModifyTableOps` that adds the column itself is left alone too (the column has no ids yet).
+    over exactly a model's public id column (the registry's models), this puts a `PublicIdRepeatsCheckOp` at the
+    top of the upgrade (every check before any change) and moves the adds before the operations' drops, so on a
+    database whose DDL is not transactional (MySQL, MariaDB) an add that fails leaves the old key in place. A new
+    table (`CreateTableOp`) has no rows: no check. A `ModifyTableOps` that adds the column itself is left alone too
+    (the column has no ids yet).
 
     The downgrade is left as it is: it puts back the per-organization key, which is looser. Not idempotent (a
     second run adds a second check), so it has one caller, `drop_tables_whole`. `script` is the `MigrationScript`
@@ -295,14 +307,15 @@ def check_public_id_repeats(script: Any) -> None:
         if (public_id := model.__bast__.public_id) is not None
     }
     for container in script.upgrade_ops_list:
-        checked: list[Any] = []
+        checks: list[Any] = []
         for op in container.ops:
             column = _tablewide_public_id(op, public_ids)
             if column is not None:
-                checked.append(PublicIdRepeatsCheckOp(op.table_name, column))
+                checks.append(PublicIdRepeatsCheckOp(op.table_name, column))
                 op.ops = _adds_before_drops(op.ops, column)
-            checked.append(op)
-        container.ops = checked
+        # Every check before any change: on MySQL and MariaDB each DDL statement commits, so a repeat found in a
+        # later table must stop the revision before an earlier table's key has moved (a re-run would find it there).
+        container.ops = [*checks, *container.ops]
 
 
 def _tablewide_public_id(op: Any, public_ids: dict[str, str]) -> str | None:
@@ -1080,7 +1093,6 @@ def quiet_expression_index_warnings(autogen_context: Any, upgrade_ops: Any, sche
     return PriorityDispatchResult.CONTINUE
 
 
-
 def compare_sqlserver_public_id_keys(autogen_context: Any, upgrade_ops: Any, schemas: Any) -> Any:
     """On SQL Server, the change of a model's public id key from per organization to across the whole table
     (ticket 17tnw2bu6zd), which Alembic cannot see there: SQL Server's dialect does not reflect unique constraints
@@ -1089,7 +1101,7 @@ def compare_sqlserver_public_id_keys(autogen_context: Any, upgrade_ops: Any, sch
     For each existing table (main schema) of a model with a public id whose declared key over exactly that column
     (`uq_<table>_<field>`) the table lacks, this adds it and drops the per-organization key an earlier Bast made
     (`uq_<table>_organization_id_<field>`, over `organization_id` and the field), if the table has it: one
-    `ModifyTableOps`, which `check_public_id_repeats` then puts its check before. Nothing else is compared: once the
+    `ModifyTableOps`, whose check `check_public_id_repeats` then writes first. Nothing else is compared: once the
     key is there, the next autogenerate finds nothing. Registered on Alembic's shared comparators, after Alembic's
     own (`DispatchPriority.LAST`), as `compare_table_schema` is."""
     connection = autogen_context.connection
@@ -1160,6 +1172,7 @@ def _old_public_id_key_drop(table: str, name: str, column: str, *, is_constraint
             UniqueConstraint(scratch.c.organization_id, scratch.c[column], name=name)
         )
     return alembic_ops.DropIndexOp.from_index(Index(name, scratch.c.organization_id, scratch.c[column], unique=True))
+
 
 _PLAIN_NAME: Final = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 

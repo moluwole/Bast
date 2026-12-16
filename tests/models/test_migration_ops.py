@@ -17,11 +17,15 @@ from uuid import UUID, uuid4
 
 import pytest
 from alembic.migration import MigrationContext
+from alembic.util import CommandError
 from alembic.operations import Operations, ops
 from sqlalchemy import Column, Integer, MetaData, String, Table, create_engine, text
 from sqlalchemy.engine import Connection
 
+from bast import Model, field
+from bast.models import registry
 from bast.models.migrate import drop_tables_whole
+from tests.conftest import ALL_FEATURES
 
 
 def _script(*downgrade: ops.MigrateOperation) -> ops.MigrationScript:
@@ -270,10 +274,6 @@ _ORDER_NAMES = itertools.count()
 @pytest.fixture
 def orders(fresh_process: None) -> Iterator[None]:
     """A tenant model `Order` (table `orders`) whose public id is `uid`."""
-    from bast import Model, field
-    from bast.models import registry
-    from tests.conftest import ALL_FEATURES
-
     class Meta:
         table = "orders"
         public_id = "uid"
@@ -316,7 +316,9 @@ def _tablewide_script() -> ops.MigrationScript:
                     "orders",
                     [
                         ops.DropConstraintOp("uq_orders_uid", "orders", type_="unique"),
-                        ops.CreateUniqueConstraintOp("uq_orders_organization_id_uid", "orders", ["organization_id", "uid"]),
+                        ops.CreateUniqueConstraintOp(
+                            "uq_orders_organization_id_uid", "orders", ["organization_id", "uid"]
+                        ),
                     ],
                 )
             ]
@@ -326,7 +328,11 @@ def _tablewide_script() -> ops.MigrationScript:
 
 def _shape(operations: list[Any]) -> list[Any]:
     return [
-        (type(op).__name__, getattr(op, "table", None) or getattr(op, "table_name", None), [_op_name(inner) for inner in getattr(op, "ops", [])])
+        (
+            type(op).__name__,
+            getattr(op, "table", None) or getattr(op, "table_name", None),
+            [_op_name(inner) for inner in getattr(op, "ops", [])],
+        )
         for op in operations
     ]
 
@@ -422,7 +428,7 @@ def _rendered_check() -> str:
 def test_the_check_renders_plain_alembic_code() -> None:
     code = _rendered_check()
     assert "bast" not in code.replace("bast_", "")  # no `bast` import: a revision imports nothing from Bast
-    for part in ("GROUP BY", "HAVING COUNT(*) > 1", "raise RuntimeError(", "'orders'", "'uid'", "UPGRADE.md"):
+    for part in ("GROUP BY", "HAVING COUNT(*) > 1", "raise CommandError(", "'orders'", "'uid'", "UPGRADE.md"):
         assert part in code, (part, code)
     assert "op.get_bind().dialect.identifier_preparer" in code
 
@@ -433,7 +439,7 @@ def _run_check(conn: Connection) -> None:
     # `render_python_code` indents the body as in `upgrade()`, between its two marker comments.
     code = textwrap.dedent("\n".join(line for line in _rendered_check().splitlines() if not line.startswith("# ###")))
     with Operations.context(MigrationContext.configure(conn)):
-        exec(compile(code, "<revision>", "exec"), {"op": op, "sa": __import__("sqlalchemy")})  # noqa: S102
+        exec(compile(code, "<revision>", "exec"), {"op": op, "CommandError": CommandError})  # noqa: S102
 
 
 def test_the_rendered_check_passes_unique_ids_and_stops_repeated_ones_without_the_value() -> None:
@@ -443,9 +449,199 @@ def test_the_rendered_check_passes_unique_ids_and_stops_repeated_ones_without_th
         _run_check(conn)
         conn.execute(text("INSERT INTO orders (organization_id, uid) VALUES (2, 'secret-a'), (3, 'secret-a')"))
         conn.execute(text("INSERT INTO orders (organization_id, uid) VALUES (1, 'secret-c'), (3, 'secret-c')"))
-        with pytest.raises(RuntimeError) as raised:
+        with pytest.raises(CommandError) as raised:
             _run_check(conn)
     message = str(raised.value)
-    assert message.startswith("orders: 2 public id(s) in column uid are held by more than one row"), message
+    assert message.startswith("orders: 2 public id(s) in column uid are held by more than one row;"), message
     assert "Public ids unique across the whole table" in message and "UPGRADE.md" in message
     assert "secret" not in message
+
+
+class _RenderContext:
+    """What the renderer reads of Alembic's `AutogenContext`: the revision's imports."""
+
+    def __init__(self) -> None:
+        self.imports: set[str] = set()
+
+
+def test_the_rendered_check_imports_command_error_from_alembic() -> None:
+    """A refused upgrade is a `CommandError`, which `panther migration:run` shows as one line, not a traceback."""
+    from bast.models.migrate import PublicIdRepeatsCheckOp
+    from bast.models.migrate import _render_public_id_repeats_check  # pyright: ignore[reportPrivateUsage]
+
+    context = _RenderContext()
+    _render_public_id_repeats_check(context, PublicIdRepeatsCheckOp("orders", "uid"))
+    assert context.imports == {"from alembic.util import CommandError"}
+
+
+def test_braces_in_a_name_are_not_read_as_the_message_s_fields() -> None:
+    from bast.models.migrate import PublicIdRepeatsCheckOp
+    from bast.models.migrate import _render_public_id_repeats_check  # pyright: ignore[reportPrivateUsage]
+
+    lines = _render_public_id_repeats_check(_RenderContext(), PublicIdRepeatsCheckOp("odd{t}", "c{x}"))
+    [raised] = [line for line in lines if line.startswith("raise")]
+    message = eval(raised.removeprefix("raise CommandError(").removesuffix(")"), {"bast_repeated": 3})  # noqa: S307
+    assert message.startswith("odd{t}: 3 public id(s) in column c{x} are held"), message
+
+
+def _two_table_script() -> ops.MigrationScript:
+    def moved(table: str) -> ops.ModifyTableOps:
+        return ops.ModifyTableOps(
+            table,
+            [
+                ops.DropConstraintOp(f"uq_{table}_organization_id_uid", table, type_="unique"),
+                ops.CreateUniqueConstraintOp(f"uq_{table}_uid", table, ["uid"]),
+            ],
+        )
+
+    return ops.MigrationScript(
+        "rev",
+        ops.UpgradeOps(
+            ops=[
+                ops.ModifyTableOps("orders", [ops.AddColumnOp("orders", Column("note", String(20)))]),
+                moved("orders"),
+                ops.CreateTableOp("countries", [Column("id", Integer, primary_key=True)]),
+                moved("invoices"),
+            ]
+        ),
+        ops.DowngradeOps(ops=[]),
+    )
+
+
+def test_every_check_runs_before_any_change(orders: None) -> None:
+    """On MySQL and MariaDB each DDL statement commits: a repeat found in the second table must stop the revision
+    before the first table's key has moved, or a re-run finds that key there already."""
+    from bast.models.migrate import check_public_id_repeats
+
+    class Meta:
+        table = "invoices"
+        public_id = "uid"
+
+    body = {
+        "__module__": __name__,
+        "__annotations__": {"uid": UUID},
+        "uid": field(unique=True, default=uuid4, read_only=True),
+        "Meta": Meta,
+    }
+    type(f"Invoice{next(_ORDER_NAMES)}", (Model,), body)
+    registry.configure(features=frozenset(ALL_FEATURES))
+    script = _two_table_script()
+    check_public_id_repeats(script)
+    assert _shape(script.upgrade_ops_list[0].ops) == [
+        ("PublicIdRepeatsCheckOp", "orders", []),
+        ("PublicIdRepeatsCheckOp", "invoices", []),
+        ("ModifyTableOps", "orders", [None]),
+        ("ModifyTableOps", "orders", ["uq_orders_uid", "uq_orders_organization_id_uid"]),
+        ("CreateTableOp", "countries", []),
+        ("ModifyTableOps", "invoices", ["uq_invoices_uid", "uq_invoices_organization_id_uid"]),
+    ]
+
+
+
+# `compare_sqlserver_public_id_keys`: SQL Server reflects no unique constraints, so Bast compares the public id key.
+
+
+class _Inspector:
+    def __init__(self, tables: set[str], columns: list[str]) -> None:
+        self.tables = tables
+        self.columns = columns
+
+    def get_table_names(self) -> list[str]:
+        return sorted(self.tables)
+
+    def get_columns(self, table: str) -> list[dict[str, Any]]:
+        return [{"name": name} for name in self.columns]
+
+
+class _Dialect:
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+
+class _Connection:
+    def __init__(self, dialect: str) -> None:
+        self.dialect = _Dialect(dialect)
+
+
+class _AutogenContext:
+    def __init__(self, dialect: str, *, allowed: bool = True) -> None:
+        self.connection = _Connection(dialect)
+        self.metadata = registry.metadata
+        self.sorted_tables = [registry.metadata.tables["orders"]]
+        self.allowed = allowed
+
+    def run_object_filters(self, *_: Any) -> bool:
+        return self.allowed
+
+
+def _compare(
+    monkeypatch: pytest.MonkeyPatch,
+    keys: dict[str, tuple[tuple[str, ...], bool]],
+    *,
+    dialect: str = "mssql",
+    tables: frozenset[str] = frozenset({"orders"}),
+    columns: tuple[str, ...] = ("id", "organization_id", "uid", "code"),
+    allowed: bool = True,
+) -> list[Any]:
+    from bast.models import migrate
+
+    monkeypatch.setattr(migrate, "sa_inspect", lambda _: _Inspector(set(tables), list(columns)))
+    monkeypatch.setattr(migrate, "_sqlserver_unique_keys", lambda _, table: keys)
+    upgrade = ops.UpgradeOps(ops=[])
+    migrate.compare_sqlserver_public_id_keys(_AutogenContext(dialect, allowed=allowed), upgrade, None)
+    return upgrade.ops
+
+
+_OLD_CONSTRAINT = {"uq_orders_organization_id_uid": (("organization_id", "uid"), True)}
+
+
+def test_sql_server_gets_the_tablewide_key_and_loses_the_old_one(orders: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    [change] = _compare(monkeypatch, _OLD_CONSTRAINT)
+    assert _shape([change]) == [("ModifyTableOps", "orders", ["uq_orders_uid", "uq_orders_organization_id_uid"])]
+    add, drop = change.ops
+    assert isinstance(add, ops.CreateUniqueConstraintOp) and add.columns == ["uid"]
+    assert isinstance(drop, ops.DropConstraintOp) and drop.constraint_type == "unique"
+    [back] = ops.UpgradeOps(ops=[change]).reverse().ops  # the downgrade can create the old key again
+    assert _shape([back]) == [("ModifyTableOps", "orders", ["uq_orders_organization_id_uid", "uq_orders_uid"])]
+    recreated = back.ops[0]
+    assert isinstance(recreated, ops.CreateUniqueConstraintOp) and recreated.columns == ["organization_id", "uid"]
+
+
+def test_an_old_key_sql_server_has_as_an_index_is_dropped_as_one(orders: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    [change] = _compare(monkeypatch, {"uq_orders_organization_id_uid": (("organization_id", "uid"), False)})
+    drop = change.ops[1]
+    assert isinstance(drop, ops.DropIndexOp) and drop.index_name == "uq_orders_organization_id_uid"
+
+
+@pytest.mark.parametrize(
+    "keys",
+    [
+        {},  # no old key
+        {"uq_orders_organization_id_uid": (("uid", "organization_id"), True)},  # not its columns
+        {"uq_orders_organization_id_uid": (("organization_id", "uid", "code"), True)},
+    ],
+)
+def test_only_the_old_key_over_exactly_its_columns_is_dropped(
+    orders: None, monkeypatch: pytest.MonkeyPatch, keys: dict[str, tuple[tuple[str, ...], bool]]
+) -> None:
+    [change] = _compare(monkeypatch, keys)
+    assert _shape([change]) == [("ModifyTableOps", "orders", ["uq_orders_uid"])]
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        {"dialect": "postgresql"},
+        {"dialect": "mysql"},
+        {"dialect": "sqlite"},
+        {"keys": {"uq_orders_uid": (("uid",), True), **_OLD_CONSTRAINT}},  # the key is there already
+        {"tables": frozenset()},  # a table this revision creates
+        {"columns": ("id", "organization_id", "code")},  # the column is new: Alembic adds it with its key
+        {"allowed": False},  # the app's include_object leaves the table alone
+    ],
+)
+def test_sql_server_comparison_leaves_the_rest_alone(
+    orders: None, monkeypatch: pytest.MonkeyPatch, case: dict[str, Any]
+) -> None:
+    keys = case.pop("keys", _OLD_CONSTRAINT)
+    assert _compare(monkeypatch, keys, **case) == []

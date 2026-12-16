@@ -248,10 +248,13 @@ def test_an_existing_repeat_across_organizations_stops_the_upgrade_naming_the_ta
 
     ok("migration:create", "-m", "tablewide")
     result = invoke("migration:run")
-    assert result.exit_code != 0
-    said = result.output + str(result.exception)
-    assert "orders: 1 public id(s) in column uid are held by more than one row" in said, said
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit), result.exception  # a clean CLI error, not a traceback
+    said = result.output
+    error = said.strip().splitlines()[-1]  # after the warning MySQL and MariaDB get before any DDL
+    assert error.startswith("Error: orders: 1 public id(s) in column uid are held by more than one row;"), said
     assert "Public ids unique across the whole table" in said and "UPGRADE.md" in said
+    assert "Traceback" not in said
     assert str(taken) not in said and str(taken).replace("-", "") not in said
     keys = _keys(url)
     assert OLD_KEY in keys and NEW_KEY not in keys

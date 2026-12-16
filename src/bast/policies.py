@@ -78,7 +78,12 @@ def _registry_snapshot() -> Generator[None]:
 
 
 def policy[F: PolicyFn](name: str) -> Callable[[F], F]:
-    """Register `fn(actor, record) -> bool` (sync or async) under `name`; it replaces a framework default."""
+    """Register `fn(actor, record) -> bool` (sync or async) under `name`; it replaces a framework default.
+
+    A policy refuses by returning False (`PolicyDenied`, `forbidden`), or by raising a `PolicyDenied` subclass of
+    the app's, which answers with its own code, message and 4xx status (`class EmailNotVerified(PolicyDenied)`,
+    code `EMAIL_NOT_VERIFIED`, 403); either is audited as denied. Anything else it raises propagates as an error.
+    """
 
     def decorator(fn: F) -> F:
         if name in _policies and _policies[name] is not _DEFAULTS.get(name):
@@ -107,7 +112,11 @@ def has_scopes(model: type) -> bool:
 
 
 async def check(name: str, actor: Actor, record: Any | None = None) -> None:
-    """Raise PolicyDenied unless policy `name` allows `actor` (for `record`, when given)."""
+    """Raise PolicyDenied unless policy `name` allows `actor` (for `record`, when given).
+
+    A policy returning False raises a plain `PolicyDenied`; one that raises a `PolicyDenied` subclass of the app's
+    (its own code, message and 4xx status) has it propagate as it is, audited as denied either way. Any other
+    exception the policy raises propagates as an error."""
     fn = _policies.get(name)
     if fn is None:
         raise ConfigurationError(f"Unknown policy {name!r}")

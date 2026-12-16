@@ -2,6 +2,7 @@
 `ERROR_CODES` setting, and every door writing the mapped code (tests/apps/errorcodes.py): REST, GraphQL, the MCP
 tool door, the realtime WebSocket and internal calls, and the refusals made outside the pipeline."""
 
+import asyncio
 import sys
 from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
@@ -20,6 +21,8 @@ from bast.auth.tokens import issue_access_token
 from bast.database import engine as bast_db
 from bast.errors import BAST_ERROR_CODES, CredentialExpired, Unauthenticated, public_code
 from bast.hooks import OrganizationNotFound
+from bast.jobs import run_pending
+from bast.jobs.runtime import runtime as jobs_runtime
 from bast.mcp import PATH as MCP_PATH
 from bast.organizations import Organization
 from bast.realtime import CloseCode
@@ -114,7 +117,7 @@ def test_error_codes_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> No
 # --- every door writes the mapped code (tests/apps/errorcodes.py) ---------------------------------------
 
 APP = "tests.apps.errorcodes"
-FEATURES = ("database", "auth", "organizations", "audit", "mcp", "realtime")
+FEATURES = ("database", "auth", "organizations", "audit", "mcp", "realtime", "jobs")
 DOORS: tuple[Via, ...] = ("rest", "graphql", "tool", "websocket", "internal")
 UPPER = {code: code.upper() for code in BAST_ERROR_CODES}
 SEED = system("seed")
@@ -134,6 +137,7 @@ def errorcodes(tmp_path: Path, settings: Settings, fresh_process: None) -> AppFa
                 "database_url": test_database_url(tmp_path),
                 "realtime_broker": "memory",
                 "rate_limit_store": "memory",
+                "queue_driver": "memory",
                 "organization_refusal": "not_found",
                 "error_codes": UPPER if error_codes is None else error_codes,
                 **overrides,
@@ -248,7 +252,7 @@ async def test_status_for_maps_a_mapped_code_back(client: TestClient) -> None:
     assert status_for("FORBIDDEN") == 403
     assert status_for("TOO_LARGE") == 413
     assert status_for("ORGANIZATION_NOT_FOUND") == 404
-    assert status_for("EMAIL_NOT_VERIFIED") == 500  # no error carries it
+    assert status_for("NO_ERROR_HAS_THIS_CODE") == 500  # no error carries it
 
 
 TWO_TO_ONE: Final = {"forbidden": "ACCESS_DENIED", "unauthenticated": "ACCESS_DENIED"}
@@ -262,7 +266,7 @@ def test_failed_with_accepts_each_status_of_a_code_several_map_to(settings: Sett
     assert Result(via="rest", error="ACCESS_DENIED", status=403).failed_with("ACCESS_DENIED")
     assert not Result(via="rest", error="ACCESS_DENIED", status=404).failed_with("ACCESS_DENIED")
     assert statuses_for("forbidden") == {403}  # a Bast code mapped away still has its own status
-    assert statuses_for("EMAIL_NOT_VERIFIED") == {500}
+    assert statuses_for("NO_ERROR_HAS_THIS_CODE") == {500}
 
 
 async def test_two_codes_shown_as_one_both_fail_with_it_over_rest(errorcodes: AppFactory) -> None:
@@ -368,3 +372,94 @@ async def test_graphql_ws_refusals_carry_the_mapped_code(errorcodes: AppFactory)
             denied = await socket.subscribe("subscription { notesAdded }")
             event = await denied.next()
             assert event["errors"][0]["extensions"]["code"] == "FORBIDDEN"
+
+
+# --- a policy refuses with its own code (tests/apps/errorcodes.py: EmailNotVerified) ---------------------
+
+NOT_VERIFIED = "Verify your email address first"
+
+
+def _unverified(*users: User) -> None:
+    """Make `users` unverified for the app's `verified` policy (the app module is rebuilt for each test)."""
+    sys.modules[APP].UNVERIFIED.update(str(user.id) for user in users)
+
+
+@pytest.mark.parametrize("via", DOORS)
+async def test_a_policy_raising_its_own_denial_is_refused_with_its_code(client: TestClient, via: Via) -> None:
+    acme, _, bo = await _owner_and_member(client)
+    _unverified(bo)
+    result = await client.as_user(bo, acme).call("verified_only", via=via)
+    _refused(result, "EMAIL_NOT_VERIFIED", via, 403)
+    assert result.message == NOT_VERIFIED
+
+
+@pytest.mark.parametrize("via", DOORS)
+async def test_a_verified_user_passes_the_policy(client: TestClient, via: Via) -> None:
+    acme, ada, _ = await _owner_and_member(client)
+    assert (await client.as_user(ada, acme).call("verified_only", via=via)).ok() == {"ok": True}
+
+
+def test_an_app_code_cannot_be_a_key_of_the_mapping() -> None:
+    """App codes are never mapped: the setting refuses one as a key (the full mapping above leaves it as it is)."""
+    with pytest.raises(ValidationError) as caught:
+        _settings(error_codes={"EMAIL_NOT_VERIFIED": "NOT_VERIFIED"})
+    assert "EMAIL_NOT_VERIFIED" in str(caught.value)
+
+
+@pytest.mark.parametrize("via", DOORS)
+async def test_the_own_code_is_the_same_without_a_mapping(errorcodes: AppFactory, via: Via) -> None:
+    async with errorcodes(error_codes={}) as client:
+        acme, _, bo = await _owner_and_member(client)
+        _unverified(bo)
+        _refused(await client.as_user(bo, acme).call("verified_only", via=via), "EMAIL_NOT_VERIFIED", via, 403)
+
+
+@pytest.mark.parametrize("via", DOORS)
+async def test_audit_records_the_own_denial_as_denied_with_its_class(client: TestClient, via: Via) -> None:
+    acme, _, bo = await _owner_and_member(client)
+    _unverified(bo)
+    assert (await client.as_user(bo, acme).call("verified_only", via=via)).failed_with("EMAIL_NOT_VERIFIED")
+    async with context(actor=SEED, org=None):
+        entries = await AuditEntry.where(action="verified_only").get()
+    assert [(entry.outcome, entry.error) for entry in entries] == [("denied", "EmailNotVerified")]
+
+
+async def test_a_queued_job_whose_policy_raises_is_parked_denied(client: TestClient) -> None:
+    acme, _, bo = await _owner_and_member(client)
+    queued = await client.as_user(bo, acme).call("queue_verified_job")
+    job_id = queued.ok()
+    _unverified(bo)  # unverified between queueing and running
+    assert await run_pending() == 1
+    status = await jobs_runtime().driver.get_status(job_id)
+    assert status is not None
+    assert (status.state, status.attempts, status.error) == ("denied", 1, "EmailNotVerified")
+    assert sys.modules[APP].ran == []
+    async with context(actor=SEED, org=None):
+        entries = await AuditEntry.where(action="verified_job").get()
+    assert [(entry.outcome, entry.error) for entry in entries] == [("denied", "EmailNotVerified")]
+
+
+async def test_a_subscription_the_policy_refuses_carries_its_code(client: TestClient) -> None:
+    acme, ada, bo = await _owner_and_member(client)
+    _unverified(bo)
+    async with client.as_user(bo, acme).graphql_socket() as socket:
+        denied = await socket.subscribe("subscription { notesVerified }")
+        event = await denied.next()
+        assert event["errors"][0]["extensions"]["code"] == "EMAIL_NOT_VERIFIED"
+        assert event["errors"][0]["message"] == NOT_VERIFIED
+
+
+async def test_a_push_to_a_user_the_policy_refuses_is_not_delivered(client: TestClient) -> None:
+    acme, ada, bo = await _owner_and_member(client)
+    async with client.as_user(bo, acme).graphql_socket() as socket:
+        subscribed = await socket.subscribe("subscription { notesVerified }")
+        _unverified(bo)  # after the subscribe check: the push checks the policy again
+        async with context(actor=SEED, org=acme.id, label="t") as ctx:
+            ctx.emit("notes.verified", {"n": 1})
+        async with asyncio.timeout(5):
+            while not sys.modules[APP].refused:  # the push was checked, and refused
+                await asyncio.sleep(0.01)
+        sys.modules[APP].UNVERIFIED.clear()
+        async with context(actor=SEED, org=acme.id, label="t") as ctx:
+            ctx.emit("notes.verified", {"n": 2})
+        assert (await subscribed.next())["data"] == {"notesVerified": {"n": 2}}  # the refused push never came

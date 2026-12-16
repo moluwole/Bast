@@ -25,7 +25,7 @@ model, so never a hidden field, also for a record held in a `BaseModel` or a dat
 
 from collections.abc import Callable
 from dataclasses import dataclass, is_dataclass
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 import types
 import typing
@@ -371,7 +371,8 @@ def type_label_of(core_schema: Any) -> str:
 @dataclass(frozen=True, slots=True)
 class _Leaf:
     """A leaf position of a declared kind: `int` (a `bool` written as a number), `float` (an `int` or a `bool`
-    written as a float), `datetime`, `date`, `Decimal`, `record` (through its output model) or `any` (`json_values`, whole)."""
+    written as a float), `datetime`, `date`, `Decimal`, `record` (through its output model), `json` (a plain leaf
+    `json_values` writes, see `_plain_json_leaf`) or `any` (`json_values`, whole: a dump the type does not foretell)."""
 
     kind: str
 
@@ -409,6 +410,24 @@ type _ConvertNode = _Leaf | _List | _AsList | _DictValues | _Fields
 _ANY: Final = _Leaf("any")
 
 
+def _plain_json_leaf(cls: type) -> bool:
+    """Whether a value of `cls` is a leaf whose JSON Pydantic writes as `json_values` writes it, never holding a
+    datetime (a `UUID`, an enum of plain values, a `timedelta`, `bytes`, a path...): `json` in the plan."""
+    from enum import Enum
+    from ipaddress import IPv4Address, IPv4Interface, IPv4Network, IPv6Address, IPv6Interface, IPv6Network
+    from pathlib import PurePath
+    from uuid import UUID
+
+    from pydantic import AnyUrl, SecretBytes, SecretStr
+    from pydantic_core import Url
+
+    if issubclass(cls, Enum):
+        return all(type(member.value) in (str, int, float, bool) for member in cls)
+    plain = (UUID, timedelta, time, bytes, PurePath, SecretStr, SecretBytes, Url, AnyUrl, IPv4Address, IPv6Address,
+             IPv4Interface, IPv6Interface, IPv4Network, IPv6Network)
+    return issubclass(cls, plain) and not issubclass(cls, datetime)
+
+
 class _Converter:
     """Compiles, from a declared type, how its Python-mode dump becomes JSON values: only the positions whose
     dump can hold something JSON does not write as it is (a `datetime`, a `date`, a `Decimal`, a record, a set, a
@@ -426,6 +445,8 @@ class _Converter:
         self.objects: dict[type, list[tuple[str, _ConvertNode]]] = {}
         self.open: set[type] = set()
         self.aliases: set[int] = set()
+        self.open_ended = False
+        """Whether a position is written by `json_values` whole (see `any`)."""
 
     def converter(self, output_type: Any) -> Callable[[Any], Any] | None:
         """The compiled converter of a dump of `output_type` (not `None`), or None when it is JSON as it is."""
@@ -435,16 +456,22 @@ class _Converter:
     def leaf(self, kind: str) -> _Leaf | None:
         return None if self.verify else _Leaf(kind)
 
+    def any(self) -> _Leaf:
+        """A position written by `json_values` whole: its dump is not foretold by its type (so a datetime in it is
+        not seen by the shape scan: see `JsonRenderer.fast`)."""
+        self.open_ended = True
+        return _ANY
+
     def compile(self, tp: Any) -> _ConvertNode | None:  # noqa: C901, PLR0911, PLR0912  (one branch per kind of annotation)
         from bast.output_types import is_object_output
 
         while typing.get_origin(tp) is Annotated:
             if any(_reshapes(item) for item in tp.__metadata__):
-                return _ANY
+                return self.any()
             tp = typing.get_args(tp)[0]
         if isinstance(tp, typing.TypeAliasType):
             if id(tp) in self.aliases:
-                return _ANY  # a recursive alias: written whole where it meets itself
+                return self.any()  # a recursive alias: written whole where it meets itself
             self.aliases.add(id(tp))
             try:
                 return self.compile(tp.__value__)
@@ -460,12 +487,12 @@ class _Converter:
         args = typing.get_args(tp)
         if origin is Literal:
             plain = all(item is None or type(item) in (str, int, bool) for item in args)
-            return None if plain else _ANY
+            return None if plain else self.any()
         if origin is typing.Union or origin is types.UnionType:
             converts = [self.compile(arg) for arg in args if arg is not type(None)]
             if all(convert is None for convert in converts):
                 return None
-            return converts[0] if len(converts) == 1 else _ANY
+            return converts[0] if len(converts) == 1 else self.any()
         if tp is datetime:
             return self.leaf("datetime")
         if tp is date:
@@ -474,6 +501,8 @@ class _Converter:
             return self.leaf("Decimal")
         if is_model_class(tp):
             return self.leaf("record")
+        if isinstance(tp, type) and _plain_json_leaf(tp):
+            return self.leaf("json")
         if isinstance(tp, type) and is_object_output(tp):
             return self.object(tp)
         if origin is list and len(args) == 1:
@@ -485,7 +514,7 @@ class _Converter:
         if origin is dict and len(args) == 2 and _bare(args[0]) is str:
             value = self.compile(args[1])
             return None if value is None else _DictValues(value)
-        return _ANY
+        return self.any()
 
     def object(self, cls: type) -> _ConvertNode | None:
         if cls in self.open:  # a class that holds itself: its converter is being compiled
@@ -494,7 +523,7 @@ class _Converter:
             return _Fields(cls) if self.objects[cls] else None
         fields = _dump_fields(cls)
         if fields is None:
-            return _ANY
+            return self.any()
         self.objects[cls] = []
         self.open.add(cls)
         try:
@@ -720,7 +749,7 @@ class JsonRenderer:
     to that dump: a declared type holding one is a `ConfigurationError` (`json_only_serializer`). Build one per
     action (see `renderer_of`), not per call."""
 
-    __slots__ = ("adapter", "check", "convert", "output_type", "verified")
+    __slots__ = ("adapter", "check", "convert", "fast", "output_type", "scan", "serializer", "verified")
 
     def __init__(self, output_type: Any) -> None:
         from bast.errors import ConfigurationError
@@ -728,6 +757,7 @@ class JsonRenderer:
 
         self.output_type: Any = output_type
         self.adapter: TypeAdapter[Any] = TypeAdapter(output_type)
+        self.serializer = self.adapter.serializer
         refused = json_only_serializer(self.adapter.core_schema)
         if refused is not None:
             raise ConfigurationError(
@@ -735,8 +765,47 @@ class JsonRenderer:
                 "(or 'unless-none'), or the default setting"
             )
         self.check = shape_check(output_type)
-        self.convert = _Converter(verify=False).converter(output_type)
+        converter = _Converter(verify=False)
+        self.convert = converter.converter(output_type)
         self.verified = _Converter(verify=True).converter(output_type)
+        self.fast = not converter.open_ended
+        """Whether a result may be written by Pydantic's JSON dump: every position the type foretells, so the shape
+        scan sees every datetime (see `__call__`)."""
+        self.scan = None if self.check is None or not self.fast else self.check.scan
+
+    def __call__(self, value: object) -> bytes:
+        """The JSON bytes of `value`, checked. Pydantic's JSON dump and `_datetime` write every value alike but a
+        naive datetime (`Z` here, none there; JSON-only serializers are refused at start): a result the shape scan
+        passes (it matches, and holds no naive datetime) is written by `dump_json`, in one pass; any other, or a
+        type whose datetimes the scan cannot all see, by the Python-mode path (`slow`). One body: the pipeline's
+        hottest typed call."""
+        if self.fast:
+            scan = self.scan
+            if scan is not None:
+                try:
+                    scan(value)
+                except Exception:  # noqa: BLE001  (refused, a naive datetime, a value holding itself: the other path says which)
+                    return self.slow(value)
+            try:
+                return self.serializer.to_json(value, warnings="error")
+            except PydanticSerializationError:
+                raise result_mismatch(self.output_type, value) from None
+        return self.slow(value)
+
+    def takes_fast_path(self, value: object) -> bool:
+        """Whether `__call__` writes `value` by Pydantic's JSON dump (for tests and benchmarks)."""
+        if not self.fast:
+            return False
+        if self.scan is not None:
+            try:
+                self.scan(value)
+            except Exception:  # noqa: BLE001
+                return False
+        return True
+
+    def slow(self, value: object) -> bytes:
+        """The Python-mode path: `values`, encoded."""
+        return encode(self.values(value))
 
     def dump(self, value: object, fallback: Callable[[Any], Any] | None = None) -> Any:
         """`value` dumped in Python mode by the declared type, checked (`ResultMismatch`); `fallback` is called with
@@ -768,9 +837,6 @@ class JsonRenderer:
                 self.verified(dumped)
             except PydanticSerializationError:
                 raise result_mismatch(self.output_type, value) from None
-
-    def __call__(self, value: object) -> bytes:
-        return encode(self.values(value))
 
     def __repr__(self) -> str:
         return f"JsonRenderer({self.output_type!r})"
@@ -869,12 +935,16 @@ def values_renderer_of(spec: "ActionSpec") -> Callable[[object], Any]:
     return JsonValues(render) if isinstance(render, JsonRenderer) else to_jsonable
 
 
+CHECKING_RENDERERS: Final = (JsonRenderer, JsonValues, TemplateRenderer)
+"""The renderers that check a typed result as they render it (see `declared_check`)."""
+
+
 def declared_check(spec: "ActionSpec", render: Callable[[Any], Any] | None) -> Callable[[object], object] | None:
     """What the pipeline runs on `spec`'s result to refuse one that does not match its declared type before the
     action commits, when `render` does not already (a `JsonRenderer`, `JsonValues` or `TemplateRenderer` checks it
     as it renders): the action's `JsonRenderer.verify`, with no conversion to JSON nor encoding. None for a result
     that is not typed."""
-    if isinstance(render, JsonRenderer | JsonValues | TemplateRenderer):
+    if isinstance(render, CHECKING_RENDERERS):
         return None
     declared = renderer_of(spec)
     return declared.verify if isinstance(declared, JsonRenderer) else None

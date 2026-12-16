@@ -13,6 +13,7 @@ import types
 import typing
 from collections.abc import Callable
 from dataclasses import dataclass, fields, is_dataclass
+from datetime import date, datetime
 from typing import Annotated, Any, Final, Literal, cast
 
 from bast._lazy import is_model_class, page_class
@@ -257,6 +258,15 @@ class _NotNone:
 
 
 @dataclass(frozen=True, slots=True)
+class _Stamp:
+    """A `datetime` (or a `date`) position: anything but `None` here, as `_NotNone`. The scan (`ShapeCheck.scan`)
+    also refuses a naive `datetime` (any `datetime`, at a `date`): Pydantic's JSON writes one differently."""
+
+    label: str
+    day: bool
+
+
+@dataclass(frozen=True, slots=True)
 class _OrNone:
     """`None`, or a value `inner` accepts."""
 
@@ -296,7 +306,7 @@ class _Object:
     cls: type
 
 
-type _Node = _NotNone | _OrNone | _IsInstance | _Each | _Values | _Object
+type _Node = _NotNone | _Stamp | _OrNone | _IsInstance | _Each | _Values | _Object
 
 
 @dataclass(frozen=True, slots=True)
@@ -350,21 +360,30 @@ def shape_check(output_type: Any) -> "ShapeCheck | None":
     root = compiler.compile(output_type)
     if root is None:
         return None
-    return ShapeCheck(output_type, _generate(root, compiler.plans), _Interpreter(compiler.plans).check(root))
+    plans = compiler.plans
+    return ShapeCheck(
+        output_type, _generate(root, plans, scan=False), _Interpreter(plans).check(root), _generate(root, plans, scan=True)
+    )
 
 
 class ShapeCheck:
     """A compiled `shape_check`: `fast`, a checker generated per class with its field reads inlined (raises
     `_Failed`), and `slow`, the same plan interpreted (raises `_Refused` with where), run only once `fast`
     refused a value, to build the message. Calling it refuses a value that does not match with a
-    `ResultMismatch`."""
+    `ResultMismatch`.
 
-    __slots__ = ("fast", "output_type", "slow")
+    `scan` is the generated checker that also refuses a naive `datetime` (and any `datetime` at a `date`),
+    raising `_Failed`: a value it passes may be written by Pydantic's JSON dump (see
+    `serialization.JsonRenderer`). Unlike `fast`, it may run before Pydantic dumped the value: a value holding
+    itself recurses, and anything it raises means "take the other path"."""
 
-    def __init__(self, output_type: Any, fast: Callable[[Any], None], slow: Check) -> None:
+    __slots__ = ("fast", "output_type", "scan", "slow")
+
+    def __init__(self, output_type: Any, fast: Callable[[Any], None], slow: Check, scan: Callable[[Any], None]) -> None:
         self.output_type: Any = output_type
         self.fast = fast
         self.slow = slow
+        self.scan = scan
 
     def __call__(self, value: Any) -> None:
         try:
@@ -409,9 +428,12 @@ class _Compiler:
                 if not nullable:
                     return inner
                 return None if inner is None or isinstance(inner, _NotNone) else _OrNone(inner)
+
             return None if nullable or Any in rest else _NotNone(type_label(tp))
         if origin is Literal:
             return None if None in args else _NotNone(type_label(tp))
+        if tp is datetime or tp is date:
+            return _Stamp(type_label(tp), tp is date)
         if isinstance(tp, type) and is_object_output(tp):
             return self.object(tp)
         if is_model_class(tp):
@@ -462,11 +484,13 @@ def _bare(tp: Any) -> Any:
 # --- the plan as a generated checker -------------------------------------------------------------------
 
 
-def _generate(root: _Node, plans: dict[type, _Plan]) -> Callable[[Any], None]:
+def _generate(root: _Node, plans: dict[type, _Plan], scan: bool) -> Callable[[Any], None]:
     """The plan as Python source, compiled once: one function per object class, its field reads inlined
-    (`v.sku is None or v.qty is None`), and one for the root. It raises `_Failed` where the plan refuses."""
+    (`v.sku is None or v.qty is None`). It raises `_Failed` where the plan refuses; with `scan`, also at a naive
+    `datetime` (any `datetime` at a `date`). Returns the root's function itself (the root class's, when the
+    root is one), so a call is one call."""
     names: dict[type, str] = {cls: f"_o{index}" for index, cls in enumerate(plans)}
-    constants: dict[str, Any] = {"_Failed": _Failed}
+    constants: dict[str, Any] = {"_Failed": _Failed, "_DATETIME": datetime}
     lines: list[str] = []
 
     def constant(value: Any) -> str:
@@ -479,11 +503,28 @@ def _generate(root: _Node, plans: dict[type, _Plan]) -> Callable[[Any], None]:
             return f"v[{name!r}]"
         return f"v.{name}" if name.isidentifier() and not keyword.iskeyword(name) else f"getattr(v, {name!r})"
 
+    def effective(node: _Node | None) -> _Node | None:
+        """What is left to check of a field's value that is not `None` (its own `None` is checked by the field):
+        a `_Stamp` is nothing more without `scan`."""
+        return None if isinstance(node, _Stamp) and not scan else node
+
+    def item_check(node: _Node | None) -> _Node | None:
+        """What is left to check of an item: an optional `_Stamp` is nothing without `scan`."""
+        if not scan and isinstance(node, _OrNone) and isinstance(node.inner, _Stamp):
+            return None
+        return node
+
     def emit(node: _Node, var: str, indent: int, depth: int) -> None:
         pad = "    " * indent
         match node:
             case _NotNone():
                 lines.append(f"{pad}if {var} is None: raise _Failed")
+            case _Stamp(_, day):
+                lines.append(f"{pad}if {var} is None: raise _Failed")
+                if scan and day:
+                    lines.append(f"{pad}if isinstance({var}, _DATETIME): raise _Failed")
+                elif scan:
+                    lines.append(f"{pad}if isinstance({var}, _DATETIME) and {var}.tzinfo is None: raise _Failed")
             case _OrNone(inner):
                 lines.append(f"{pad}if {var} is not None:")
                 emit(inner, var, indent + 1, depth)
@@ -491,16 +532,19 @@ def _generate(root: _Node, plans: dict[type, _Plan]) -> Callable[[Any], None]:
                 lines.append(f"{pad}if not isinstance({var}, {constant(cls)}): raise _Failed")
             case _Each(kind, _, item):
                 lines.append(f"{pad}if not isinstance({var}, {constant(kind)}): raise _Failed")
+                item = item_check(item)
                 if item is not None:
                     each = f"_e{depth}"
                     lines.append(f"{pad}for {each} in {var}:")
                     emit(item, each, indent + 1, depth + 1)
             case _Values(_, item):
-                each = f"_e{depth}"
                 lines.append(f"{pad}if {var} is None: raise _Failed")
-                lines.append(f"{pad}if isinstance({var}, dict):")
-                lines.append(f"{pad}    for {each} in {var}.values():")
-                emit(item, each, indent + 2, depth + 1)
+                item = item_check(item)
+                if item is not None:
+                    each = f"_e{depth}"
+                    lines.append(f"{pad}if isinstance({var}, dict):")
+                    lines.append(f"{pad}    for {each} in {var}.values():")
+                    emit(item, each, indent + 2, depth + 1)
             case _Object(cls):
                 lines.append(f"{pad}{names[cls]}({var})")
 
@@ -510,9 +554,17 @@ def _generate(root: _Node, plans: dict[type, _Plan]) -> Callable[[Any], None]:
         lines.append(f"    if not isinstance(v, {kind}): raise _Failed")
         if plan.required:
             lines.append(f"    if not {constant(plan.required)} <= v.keys(): raise _Failed")
-        if plan.plain:
-            lines.append("    if " + " or ".join(f"{read(plan, name)} is None" for name, _ in plan.plain) + ": raise _Failed")
+        plain = [name for name, _ in plan.plain]
+        rest: list[_Field] = []
         for field in plan.rest:
+            inner = effective(field.inner)
+            if inner is None and not field.nullable and not field.may_be_missing and field.exclude_if is None:
+                plain.append(field.name)
+            elif inner is not None or not (field.nullable or field.may_be_missing):
+                rest.append(dataclasses_replace(field, inner))
+        if plain:
+            lines.append("    if " + " or ".join(f"{read(plan, name)} is None" for name in plain) + ": raise _Failed")
+        for field in rest:
             pad = "    "
             if plan.mapping:
                 lines.append(f"    if {field.name!r} in v:")
@@ -533,11 +585,21 @@ def _generate(root: _Node, plans: dict[type, _Plan]) -> Callable[[Any], None]:
                 else:
                     emit(field.inner, "x", len(pad) // 4 + 1, 0)
         lines.append("    return None")
-    lines.append("def _root(v):")
-    emit(root, "v", 1, 0)
-    lines.append("    return None")
-    exec(compile("\n".join(lines), "<bast.output_types shape check>", "exec"), constants)  # noqa: S102  (source built here from the declared type only)
-    return cast(Callable[[Any], None], constants["_root"])
+    if isinstance(root, _Object):
+        entry = names[root.cls]
+    else:
+        entry = "_root"
+        lines.append("def _root(v):")
+        emit(root, "v", 1, 0)
+        lines.append("    return None")
+    filename = "<bast.output_types shape scan>" if scan else "<bast.output_types shape check>"
+    exec(compile("\n".join(lines), filename, "exec"), constants)  # noqa: S102  (source built here from the declared type only)
+    return cast(Callable[[Any], None], constants[entry])
+
+
+def dataclasses_replace(field: _Field, inner: _Node | None) -> _Field:
+    """`field` with `inner` as its further check."""
+    return _Field(field.name, inner, field.nullable, field.exclude_if, field.may_be_missing, field.label)
 
 
 # --- the plan interpreted, to say where a value is refused ----------------------------------------------
@@ -552,7 +614,7 @@ class _Interpreter:
 
     def check(self, node: _Node) -> Check:
         match node:
-            case _NotNone(label):
+            case _NotNone(label) | _Stamp(label):
                 return _not_none(label)
             case _OrNone(inner):
                 return _or_none(self.check(inner))

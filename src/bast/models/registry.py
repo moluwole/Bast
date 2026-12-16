@@ -177,6 +177,7 @@ def configure(*, features: frozenset[str], public_ids: str | None = None) -> Non
     resolved = [(model, _resolve_relations(model, features)) for model in pending]  # validates; no side effects
     for model, relations in resolved:
         _check_public_references(model, relations)
+        _check_cross_organization_cascade(model, relations, features)
 
     from bast.models.base import build_table
 
@@ -201,6 +202,22 @@ def configure(*, features: frozenset[str], public_ids: str | None = None) -> Non
     _orm.configure()
     _index_referrers()
     _configured = (features, public_ids)
+
+
+def _check_cross_organization_cascade(
+    model: type["Model"], relations: list[tuple["Relation", type["Model"], str | None]], features: frozenset[str]
+) -> None:
+    """A tenant model's belongs-to to a global model may not cascade: deleting the global record would delete
+    every organization's rows that point at it, whoever deletes, with no trace in their audit logs."""
+    if "organizations" not in features or not model.__bast__.tenant:
+        return
+    for relation, target, _ in relations:
+        if relation.kind == "belongs_to" and relation.on_delete == "cascade" and not target.__bast__.tenant:
+            raise ConfigurationError(
+                f"{model.__name__}.{relation.name}: on_delete='cascade' to the global model {target.__name__} would "
+                f"delete other organizations' rows when a {target.__name__} is deleted; use on_delete='set_null' "
+                "or 'restrict' instead"
+            )
 
 
 def _index_referrers() -> None:

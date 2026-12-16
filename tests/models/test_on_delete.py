@@ -296,3 +296,53 @@ async def test_created_tables_on_the_test_database(database: Database) -> None:
     finally:
         async with database.engine.begin() as conn:
             await conn.run_sync(lambda sync: registry.metadata.drop_all(sync, tables=tables))
+
+
+def test_a_tenant_cascade_from_a_global_target_is_refused() -> None:
+    """Deleting the global record would delete every organization's rows that point at it, whoever deletes."""
+
+    class OdCategory(Model):
+        name: str
+
+        class Meta:
+            global_model = True
+
+    class OdProduct(Model):  # pyright: ignore[reportUnusedClass]  (a tenant model)
+        name: str
+        category: OdCategory | None = field(on_delete="cascade")
+
+    with pytest.raises(ConfigurationError, match=r"OdProduct\.category") as caught:
+        registry.configure(features=ALL)
+    message = str(caught.value)
+    assert "other organizations" in message and "set_null" in message and "restrict" in message
+
+
+@pytest.mark.parametrize("action", ["set_null", "restrict"])
+def test_a_tenant_set_null_or_restrict_from_a_global_target_is_accepted(action: str) -> None:
+    class OdCategory(Model):
+        name: str
+
+        class Meta:
+            global_model = True
+
+    class OdProduct(Model):
+        name: str
+        category: OdCategory | None = field(on_delete=action)  # pyright: ignore[reportArgumentType]
+
+    registry.configure(features=ALL)
+    assert OdProduct.__bast__.relations["category"].on_delete == action
+
+
+def test_a_tenant_cascade_from_a_global_target_is_accepted_without_organizations() -> None:
+    class OdCategory(Model):
+        name: str
+
+        class Meta:
+            global_model = True
+
+    class OdProduct(Model):
+        name: str
+        category: OdCategory | None = field(on_delete="cascade")
+
+    registry.configure(features=ALL - {"organizations"})  # the snapshot's exit starts over
+    assert OdProduct.__bast__.relations["category"].on_delete == "cascade"

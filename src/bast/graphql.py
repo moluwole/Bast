@@ -30,7 +30,10 @@ A nested Bast model is its usual object type (its public `ID`, its relations loa
 caller's policies, as at the top level); a nested object class its type; recursive classes are
 fine. The value is presented from the declared type (`_Builder.output_type`): each object as a
 plain namespace (a `Mapping` read with `.get`, a missing key null; anything else with `getattr`),
-each record as it is at the top level, leaves in REST's JSON spelling. A class GraphQL cannot
+each record as it is at the top level, leaves in REST's JSON spelling. A value that does not match
+its declared type (a dict where a Pydantic model or dataclass is declared, anything but a `Mapping`
+for a TypedDict, a leaf of the wrong type) fails its root field as an internal error, logged with
+type names only, as REST refuses it (`serialization.JsonRenderer`). A class GraphQL cannot
 follow stays `JSON` whole, dumped as REST dumps it: a custom serializer, a name that is not a
 GraphQL name, a camelCase clash, a renamed dataclass or TypedDict field. So do unions of several
 classes, and every other result that is not a model, a page or a scalar. A type name taken twice
@@ -152,6 +155,7 @@ from graphql import (
     ValidationRule,
 )
 from cross_web import AsyncHTTPRequestAdapter
+from pydantic_core import PydanticSerializationError
 from starlette.datastructures import UploadFile
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.requests import ClientDisconnect, Request
@@ -192,7 +196,7 @@ from bast.hooks import Caller, get_hooks
 from bast.json_depth import too_deep, too_deep_message
 from bast.output_types import contains_object_output, is_object_output
 from bast.output_types import is_typeddict as _is_typeddict
-from bast.serialization import to_jsonable
+from bast.serialization import ResultMismatch, result_mismatch, to_jsonable
 from bast.settings import Settings
 from bast.subscriptions import subscription
 from bast.uploads.multipart import (
@@ -765,14 +769,29 @@ def _as_is(value: Any, caller: _Caller) -> Any:
     return value
 
 
-def _present_row(value: Any, caller: _Caller) -> Any:
-    return _Row(cast("Model", value), caller)
+def _mismatch(declared: type, value: object) -> ResultMismatch:
+    return ResultMismatch(
+        f"The result does not match its declared type: expected {declared.__qualname__}, got {type(value).__qualname__}"
+    )
+
+
+def _row_presenter(model: "type[Model]") -> _Present:
+    """The presenter of a record nested in a typed result: a `_Row` with the caller; anything but an
+    instance of `model` is refused (`ResultMismatch`), never shown through `to_jsonable`."""
+
+    def present(value: Any, caller: _Caller) -> Any:
+        if not isinstance(value, model):
+            raise _mismatch(model, value)
+        return _Row(value, caller)
+
+    return present
 
 
 def _leaf(tp: Any) -> _Present:
     """The presenter of a value GraphQL shows as a scalar (`JSON` included): its JSON spelling as REST
     renders it, by a `TypeAdapter` of its annotation built once (`str`, `int`, `bool` and `float` as
-    they are; `to_jsonable` for an annotation Pydantic cannot build an adapter for)."""
+    they are; `to_jsonable` for an annotation Pydantic cannot build an adapter for). A value that does
+    not match the annotation is refused (`ResultMismatch`, naming types only), as REST refuses it."""
     if tp is str or tp is int or tp is bool or tp is float:
         return _as_is
     from pydantic import TypeAdapter
@@ -782,17 +801,29 @@ def _leaf(tp: Any) -> _Present:
     except Exception:  # noqa: BLE001  (any annotation Pydantic cannot build: REST could not render it either)
         logger.debug("No TypeAdapter for %r: shown through to_jsonable", tp, exc_info=True)
         return lambda value, caller: to_jsonable(value)
-    return lambda value, caller: adapter.dump_python(value, mode="json")
-
-
-def _object_presenter(fields: list[tuple[str, _Present]]) -> _Present:
-    """The presenter of an object output class whose fields (Python name, presenter) are `fields`
-    (filled after it is made, so recursive classes can use it): a `SimpleNamespace` by Python name,
-    which Strawberry reads with `getattr`. A `Mapping` is read with `.get` (a missing key is null),
-    anything else with `getattr`."""
 
     def present(value: Any, caller: _Caller) -> Any:
-        if isinstance(value, Mapping):
+        try:
+            return adapter.dump_python(value, mode="json", warnings="error")
+        except PydanticSerializationError as exc:
+            raise result_mismatch(tp, exc) from None
+
+    return present
+
+
+def _object_presenter(cls: type, fields: list[tuple[str, _Present]]) -> _Present:
+    """The presenter of the object output class `cls`, whose fields (Python name, presenter) are
+    `fields` (filled after it is made, so recursive classes can use it): a `SimpleNamespace` by Python
+    name, which Strawberry reads with `getattr`. A TypedDict's value must be a `Mapping`, read with
+    `.get` (a missing key is null, an undeclared one never read); a Pydantic model's or dataclass's an
+    instance of `cls` (a subclass shows the declared fields only), read with `getattr`. Anything else
+    is refused (`ResultMismatch`), as REST refuses it."""
+    mapping_class = _is_typeddict(cls)
+
+    def present(value: Any, caller: _Caller) -> Any:
+        if not (isinstance(value, Mapping) if mapping_class else isinstance(value, cls)):
+            raise _mismatch(cls, value)
+        if mapping_class:
             mapping = cast(Mapping[str, Any], value)
             items = ((name, show, mapping.get(name)) for name, show in fields)
         else:
@@ -1660,7 +1691,7 @@ class _Builder:
         output_cls = type(name, (), {"__doc__": _own_doc(cls), "__bast_output__": True})
         self.output_classes[cls] = output_cls
         presenters: list[tuple[str, _Present]] = []
-        self.output_presenters[cls] = _object_presenter(presenters)
+        self.output_presenters[cls] = _object_presenter(cls, presenters)
         annotations: dict[str, Any] = {}
         for field in fields:
             tp, nullable = _unwrap_optional(field.annotation)
@@ -1685,7 +1716,7 @@ class _Builder:
         presented in REST's JSON spelling (`_leaf`)."""
         bare = _strip_annotated(tp)
         if is_model_class(bare):
-            return self.object_class(bare), _present_row
+            return self.object_class(bare), _row_presenter(bare)
         if is_object_output(bare):
             cls = self.output_class(bare)
             if cls is None:

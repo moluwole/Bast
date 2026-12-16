@@ -394,9 +394,11 @@ async def test_rest_body_is_the_declared_shape(store: Any, tmp_path: Path) -> No
     assert "secret_code" not in body["warehouse"]
 
 
-async def test_rest_body_of_a_dict_returned_for_a_model_is_inferred(store: Any, tmp_path: Path) -> None:
-    """An action declared `-> Summary` that returns a plain dict: Pydantic serializes the dict by inference
-    (with a serialization warning), so its keys are all sent, an undeclared one included."""
+async def test_rest_refuses_a_dict_returned_for_a_model(
+    store: Any, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """An action declared `-> Summary` that returns a plain dict: refused as an internal error, logged with
+    the action and the type names, never the value; nothing of the dict is sent."""
 
     class Summary(BaseModel):
         name: str
@@ -410,10 +412,57 @@ async def test_rest_body_of_a_dict_returned_for_a_model_is_inferred(store: Any, 
             value: Any = {"name": "North", "extra": "inferred"}
             return value
 
-    with pytest.warns(UserWarning, match="serializ"):
-        response = await post_to_app(tmp_path, "/api/summarize")
+    response = await post_to_app(tmp_path, "/api/summarize")
+    assert response.status_code == 500, response.text
+    assert response.json()["error"]["code"] == "internal_error"
+    assert "inferred" not in response.text and "North" not in response.text
+    logged = "\n".join(f"{r.getMessage()} {r.exc_info[1] if r.exc_info else ''}" for r in caplog.records)
+    assert "summarize" in logged and "Summary" in logged and "dict" in logged
+    assert "inferred" not in logged and "North" not in logged
+
+
+async def test_rest_sends_the_declared_fields_of_a_subclass_and_drops_undeclared_typeddict_keys(
+    tmp_path: Path,
+) -> None:
+    class Base(BaseModel):
+        name: str
+
+    class Wider(Base):
+        secret: str
+
+    class Box(TypedDict):
+        item: Base
+
+    class ShowBox(Action):  # pyright: ignore[reportUnusedClass]
+        """Show a box."""
+
+        policy = "public"
+
+        async def handle(self, ctx: Context) -> Box:
+            value: Any = {"item": Wider(name="North", secret="never"), "extra": "never"}
+            return value
+
+    response = await post_to_app(tmp_path, "/api/show-box")
     assert response.status_code == 200, response.text
-    assert response.json() == {"name": "North", "extra": "inferred"}
+    assert response.json() == {"item": {"name": "North"}}
+
+
+async def test_rest_refuses_a_leaf_of_the_wrong_type(tmp_path: Path) -> None:
+    class Counted(BaseModel):
+        count: int
+
+    class Miscount(Action):  # pyright: ignore[reportUnusedClass]
+        """Miscount."""
+
+        policy = "public"
+
+        async def handle(self, ctx: Context) -> Counted:
+            value: Any = Counted.model_construct(count="many")
+            return value
+
+    response = await post_to_app(tmp_path, "/api/miscount")
+    assert response.status_code == 500, response.text
+    assert "many" not in response.text
 
 
 def test_an_unresolvable_object_class_is_taken_to_hold_records_and_secrets() -> None:

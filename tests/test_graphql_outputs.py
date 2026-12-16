@@ -512,3 +512,38 @@ async def test_a_recursive_value_answers(app_for: Any) -> None:
     async with client:
         body = await gql(client, "{ grow { label children { label children { label } } } }")
         assert body["data"]["grow"] == {"label": "root", "children": [{"label": "leaf", "children": []}]}
+
+
+async def test_an_undeclared_key_never_reaches_graphql(app_for: Any, caplog: pytest.LogCaptureFixture) -> None:
+    class Base(BaseModel):
+        name: str
+
+    class Wider(Base):
+        secret: str
+
+    class Box(TypedDict):
+        item: Base
+
+    dict_for_model: Any = {"code": "x", "field": None, "message": "m", "extra": "undeclared"}
+    action("DictForModel", UserError, dict_for_model)
+    action("DictForDataclass", Count, {"total": 1})
+    action("RecordForDict", OrderPayload, OrderPayload.model_construct(order={"id": 1, "secret": "undeclared"}))  # pyright: ignore[reportArgumentType]
+    action("WrongLeaf", Count, Count(total="many"))  # pyright: ignore[reportArgumentType]
+    action("Boxed", Box, {"item": Wider(name="North", secret="undeclared"), "extra": "undeclared"})
+    client = await app_for()
+    async with client:
+        for name, selection in (
+            ("dictForModel", "{ code }"), ("dictForDataclass", "{ total }"), ("recordForDict", "{ order { id } }"),
+            ("wrongLeaf", "{ total }"),
+        ):
+            body = await gql(client, f"{{ {name} {selection} }}")
+            assert body["data"] == {name: None}, body
+            assert codes(body) == ["internal_error"], body
+            assert "undeclared" not in str(body) and "many" not in str(body)
+        boxed = await gql(client, "{ boxed { item { name } } }")
+        assert boxed == {"data": {"boxed": {"item": {"name": "North"}}}}
+        introspected = await gql(client, '{ __type(name: "Base") { fields { name } } }')
+        assert [f["name"] for f in introspected["data"]["__type"]["fields"]] == ["name"]
+    logged = "\n".join(f"{r.getMessage()} {r.exc_info[1] if r.exc_info else ''}" for r in caplog.records)
+    assert "action dict_for_model" in logged and "expected UserError, got dict" in logged
+    assert "undeclared" not in logged and "many" not in logged

@@ -456,26 +456,26 @@ async def test_graphql_queries_and_mutations(plain: httpx.AsyncClient) -> None:
     one = await _add(me, "a")
     two = await _add(me, "b")
     headers = _bearer(me)
-    data = await _gql(plain, "{ notificationsUnreadCount }", headers)
-    assert data["data"]["notificationsUnreadCount"] == {"count": 2, "latest_id": two}
+    data = await _gql(plain, "{ notificationsUnreadCount { count latestId } }", headers)
+    assert data["data"]["notificationsUnreadCount"] == {"count": 2, "latestId": two}
     data = await _gql(
-        plain, "query($l: Int) { notifications(limit: $l) }", headers, {"l": 1}
+        plain, "query($l: Int) { notifications(limit: $l) { items { id title read } nextBefore } }", headers, {"l": 1}
     )
     page = data["data"]["notifications"]
-    assert len(page["items"]) == 1 and page["items"][0]["title"] == "b" and page["next_before"] is not None
-    data = await _gql(plain, "{ notifications(unreadOnly: true, limit: 20) }", headers)
+    assert len(page["items"]) == 1 and page["items"][0]["title"] == "b" and page["nextBefore"] is not None
+    data = await _gql(plain, "{ notifications(unreadOnly: true, limit: 20) { items { title } } }", headers)
     assert [item["title"] for item in data["data"]["notifications"]["items"]] == ["b", "a"]
     data = await _gql(
-        plain, "mutation($i: Int!) { markNotificationRead(notificationId: $i) }", headers, {"i": one}
+        plain, "mutation($i: Int!) { markNotificationRead(notificationId: $i) { id read } }", headers, {"i": one}
     )
     assert data["data"]["markNotificationRead"]["id"] == one and data["data"]["markNotificationRead"]["read"] is True
-    data = await _gql(plain, "mutation { markAllNotificationsRead }", headers)
+    data = await _gql(plain, "mutation { markAllNotificationsRead { updated } }", headers)
     assert data["data"]["markAllNotificationsRead"] == {"updated": 1}
 
 
 async def test_graphql_refuses_an_api_key(tenant: httpx.AsyncClient) -> None:
     key = await _api_key()
-    data = await _gql(tenant, "{ notificationsUnreadCount }", {"X-API-Key": key})
+    data = await _gql(tenant, "{ notificationsUnreadCount { count } }", {"X-API-Key": key})
     assert data.get("errors")
 
 
@@ -484,7 +484,7 @@ async def test_graphql_an_invisible_id_is_not_found(plain: httpx.AsyncClient) ->
     other = await _user("other@example.com")
     theirs = await _add(other, "theirs")
     data = await _gql(
-        plain, "mutation($i: Int!) { markNotificationRead(notificationId: $i) }", _bearer(me), {"i": theirs}
+        plain, "mutation($i: Int!) { markNotificationRead(notificationId: $i) { id } }", _bearer(me), {"i": theirs}
     )
     payload: dict[str, Any] = data["data"] or {}
     assert [e["extensions"]["code"] for e in data["errors"]] == ["not_found"] and not any(payload.values())
@@ -494,7 +494,7 @@ async def test_graphql_an_invisible_id_is_not_found(plain: httpx.AsyncClient) ->
 @pytest.mark.parametrize("limit", [0, 101])
 async def test_graphql_limit_outside_1_to_100_is_an_error(plain: httpx.AsyncClient, limit: int) -> None:
     me = await _user("me@example.com")
-    data = await _gql(plain, "query($l: Int) { notifications(limit: $l) }", _bearer(me), {"l": limit})
+    data = await _gql(plain, "query($l: Int) { notifications(limit: $l) { nextBefore } }", _bearer(me), {"l": limit})
     payload: dict[str, Any] = data["data"] or {}
     assert [e["extensions"]["code"] for e in data["errors"]] == ["validation_error"] and not any(payload.values())
 

@@ -18,6 +18,7 @@ model, so never a hidden field, also for a record held in a `BaseModel` or a dat
 `datetime` and `date` stay as they are, for a template to format.
 """
 
+import re
 from collections.abc import Callable
 from dataclasses import is_dataclass
 from datetime import UTC, date, datetime
@@ -26,6 +27,7 @@ from typing import TYPE_CHECKING, Any, Final, cast
 
 import orjson
 from pydantic import BaseModel, TypeAdapter
+from pydantic_core import PydanticSerializationError
 
 from bast._lazy import is_model_instance, page_class
 
@@ -176,12 +178,33 @@ def dumps(value: object) -> bytes:
     return orjson.dumps(to_jsonable(value))
 
 
+_EXPECTED: Final = re.compile(r"Expected `([^`]{1,200})`")
+_GOT: Final = re.compile(r"input_type=([A-Za-z_][\w.]{0,200})")
+
+
+class ResultMismatch(TypeError):
+    """An action's result does not match its declared return type. Its message names types only, never a
+    value: the doors log it as an internal error."""
+
+
+def result_mismatch(output_type: Any, exc: PydanticSerializationError) -> ResultMismatch:
+    """`exc` (Pydantic refusing to dump a value as `output_type`) as a `ResultMismatch` naming only the
+    declared type and the types Pydantic expected and got; Pydantic's own message holds the value."""
+    message = str(exc)
+    expected = ", ".join(dict.fromkeys(_EXPECTED.findall(message))) or "?"
+    got = ", ".join(dict.fromkeys(_GOT.findall(message))) or "?"
+    return ResultMismatch(f"The result does not match its declared type {output_type!r}: expected {expected}, got {got}")
+
+
 class JsonRenderer:
     """An action result as the JSON of its declared return type: `TypeAdapter(output_type).dump_json`.
 
     Only the declared fields leave (a TypedDict key the class does not declare is dropped, a missing
     `NotRequired` key stays missing), and a record held anywhere in it dumps through its output model.
-    Build one per action (see `renderer_for`), not per call."""
+    A value that does not match the declared type (a dict where a Pydantic model or a dataclass is
+    declared, a leaf of the wrong type) is refused with a `ResultMismatch` rather than dumped by
+    inference, which would send its undeclared keys; an instance of a subclass dumps the declared
+    fields only. Build one per action (see `renderer_for`), not per call."""
 
     __slots__ = ("adapter", "output_type")
 
@@ -190,7 +213,10 @@ class JsonRenderer:
         self.adapter: TypeAdapter[Any] = TypeAdapter(output_type)
 
     def __call__(self, value: object) -> bytes:
-        return self.adapter.dump_json(value)
+        try:
+            return self.adapter.dump_json(value, warnings="error")
+        except PydanticSerializationError as exc:
+            raise result_mismatch(self.output_type, exc) from None
 
     def __repr__(self) -> str:
         return f"JsonRenderer({self.output_type!r})"

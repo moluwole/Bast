@@ -332,6 +332,7 @@ def quantities(count: int) -> str:
     return 'quote(symbol: "TEA", quantity: [' + ",".join("1" for _ in range(count)) + "])"
 
 
+@pytest.mark.serial  # times validation against a bound: run it with the CPU to itself
 async def test_documents_at_the_bounds_are_validated_quickly(http: httpx.AsyncClient, validations: Validations) -> None:
     """Each document is within the default bounds and close to one of them; the first is the slowest found (about
     7 ms on an Apple M-series laptop)."""
@@ -385,6 +386,7 @@ def near_misses(count: int) -> str:
     return "{ " + " ".join(f"fieldnumbe{i}" for i in range(count)) + " }"
 
 
+@pytest.mark.serial  # times validation against a bound: run it with the CPU to itself
 def test_many_near_misses_on_a_wide_type_are_validated_quickly() -> None:
     """The most near misses the default bounds let reach validation: one more is refused before it."""
     fields = Settings.model_fields

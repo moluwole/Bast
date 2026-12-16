@@ -394,7 +394,7 @@ JSON as the text item. This holds when the return type is one object class. A to
 - A Pydantic model with `extra="allow"` sends its extra fields over REST, but they cannot be selected on
   GraphQL: the type has the declared fields only.
 - GraphQL's `Int` is 32 bits, as it is for a model's fields. An `int` field beyond that range fails over
-  GraphQL and is sent over REST.
+  GraphQL. REST, MCP and the WebSocket send it as a number, of any size (beyond 64 bits too).
 - A serializer that runs only in JSON mode, and a `ser_json_*` setting, are refused in a result class (see
   above), not applied.
 

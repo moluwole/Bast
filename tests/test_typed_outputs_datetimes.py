@@ -340,3 +340,28 @@ def test_datetimes_in_containers_are_written_by_the_same_rules() -> None:
         "by_name": {"a": "2026-01-02T03:04:05Z", "b": None},
         "pairs": ["2026-01-02T03:04:05Z"],
     }
+
+
+# --- integers beyond 64 bits (Cody L1, round 3) -------------------------------------------------------------
+
+
+@pytest.mark.parametrize("via", ("rest", "tool", "websocket", "internal"))
+async def test_an_int_beyond_64_bits_is_sent_on_every_door(client: TestClient, via: Any) -> None:
+    from tests.apps.typed_datetimes import BIG
+
+    result = await client.call("big_numbers_result", {}, via=via)
+    assert result.error is None, (via, result.message)
+    assert result.data == {"big": BIG, "negative": -BIG, "many": [1, BIG], "anything": {"n": BIG}}, via
+
+
+def test_an_int_beyond_64_bits_is_written_as_json_mode_writes_it() -> None:
+    from tests.apps.typed_datetimes import BIG, BigNumbers
+
+    value: BigNumbers = {"big": BIG, "negative": -BIG, "many": [1, BIG], "anything": {"n": BIG, "at": datetime(2026, 1, 2)}}
+    assert JsonRenderer(BigNumbers)(value) == (
+        b'{"big":1180591620717411303424,"negative":-1180591620717411303424,"many":[1,1180591620717411303424],'
+        b'"anything":{"n":1180591620717411303424,"at":"2026-01-02T00:00:00Z"}}'
+    )
+    assert encode({"n": [BIG, 2**64 - 1, -(2**63)]}) == b'{"n":[1180591620717411303424,18446744073709551615,-9223372036854775808]}'
+    with pytest.raises(TypeError):
+        encode({"n": object()})  # anything else JSON cannot hold is still refused

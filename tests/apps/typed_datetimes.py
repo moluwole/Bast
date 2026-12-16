@@ -91,3 +91,26 @@ class NestedModelTimes(Action):
     async def handle(self, ctx: Context) -> OuterStamps:
         inner = InnerStamps(naive=NAIVE, aware=AWARE)
         return OuterStamps(inner=inner, many=[inner, inner], keys=stamps(), plain=dataclass_stamps())
+
+
+class BigNumbers(TypedDict):
+    """Integers beyond 64 bits: sent as numbers, as Pydantic's JSON writes them (GraphQL's `Int` is 32 bits)."""
+
+    big: int
+    negative: int
+    many: list[int]
+    anything: dict[str, Any]
+
+
+BIG = 2**70
+
+
+class BigNumbersResult(Action):
+    """Integers beyond 64 bits in a typed result."""
+
+    policy = "public"
+    tool = True
+    mutates = False
+
+    async def handle(self, ctx: Context) -> BigNumbers:
+        return {"big": BIG, "negative": -BIG, "many": [1, BIG], "anything": {"n": BIG}}

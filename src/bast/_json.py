@@ -98,7 +98,7 @@ def loads_exact(data: bytes) -> Any:
     """JSON that Bast wrote itself (`dumps`), read with an integer past 64 bits kept exact: the MCP door's structured
     content is the same JSON as its text item. Not for text a client sent, which `loads` reads with orjson's rules."""
     try:
-        return from_json(data, cache_strings=False)
+        return from_json(data, allow_inf_nan=False, cache_strings=False)  # `NaN` refused: Bast never writes it
     except ValueError:
         pass
     raise JSONDecodeError("The text is not valid JSON")  # outside the handler: the error holding the text is not kept
@@ -334,7 +334,8 @@ def dumps(value: Any, *, sort_keys: bool = False) -> bytes:
         return to_json(_sorted(value) if sort_keys else value, inf_nan_mode="null")
     except (PydanticSerializationError, RecursionError) as exc:
         reason = "a string is not valid UTF-8" if "surrogates not allowed" in str(exc) else type(exc).__name__
-        raise JSONEncodeError(f"Cannot write the value as JSON: {reason}") from None  # the reason names no value
+    raise JSONEncodeError(f"Cannot write the value as JSON: {reason}")  # outside the handler: the error naming the
+    # character is not kept; the reason names no value
 
 
 def _sorted(value: Any) -> Any:

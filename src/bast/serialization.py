@@ -227,7 +227,8 @@ def dumps(value: object) -> bytes:
 def encode(values: Any) -> bytes:
     """Plain JSON values (what `to_jsonable` and `json_values` give) as JSON bytes: the one encoder of this module.
     An `int` beyond 64 bits is written as a number, as Pydantic's JSON writes it (`bast._json.dumps` writes it as
-    its digits)."""
+    its digits). It gets plain values only: a key that is not a string, bytes or a set would be written as
+    pydantic_core writes them, where orjson refused them."""
     return _json.dumps(values)
 
 

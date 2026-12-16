@@ -677,3 +677,45 @@ def test_dumps_says_a_lone_surrogate_is_not_valid_utf_8_without_naming_it(value:
     with pytest.raises(_json.JSONEncodeError, match="not valid UTF-8") as raised:
         _json.dumps(value, sort_keys=sort_keys)
     assert "\ud800" not in str(raised.value) and "\udc00" not in str(raised.value) and "\\u" not in str(raised.value)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [b"[1,", b"NaN", b"[Infinity]", b'["\\ud800"]', b"[" * 300 + b"]" * 300, b"\xff", b'{"a": 1} x'],
+)
+def test_loads_exact_refuses_what_is_not_json_and_keeps_no_text(text: bytes) -> None:
+    """Review round 6 (Cody S2, S3; Shadow L1): a refusal is `JSONDecodeError` with nothing chained, and `NaN` and
+    `Infinity`, which Bast never writes, are refused as they are by `loads`."""
+    with pytest.raises(_json.JSONDecodeError) as raised:
+        _json.loads_exact(text)
+    assert raised.value.__cause__ is None and raised.value.__context__ is None
+
+
+def test_only_the_mcp_door_reads_with_loads_exact() -> None:
+    """Review round 6 (Shadow L1): `loads_exact` reads JSON Bast wrote itself, never a client's text."""
+    from pathlib import Path
+
+    src = Path(_json.__file__).parent
+    callers = sorted(
+        str(path.relative_to(src)) for path in src.rglob("*.py") if "loads_exact(" in path.read_text(encoding="utf-8")
+    )
+    assert callers == ["_json.py", "mcp/door.py"]
+
+
+@pytest.mark.parametrize("value", ["\ud800", {"\udc00": 1}, [{"a": "x\ud800"}]])
+def test_a_refusal_to_write_keeps_no_error_behind_it(value: Any) -> None:
+    """Review round 6 (Shadow I1): pydantic_core's own error names the character; it is not kept, even suppressed."""
+    with pytest.raises(_json.JSONEncodeError) as raised:
+        _json.dumps(value)
+    assert raised.value.__cause__ is None and raised.value.__context__ is None
+
+
+def test_serialization_encode_writes_what_dumps_writes() -> None:
+    """Review round 6 (Cody L1, Shadow I2): `encode` is `dumps`. It gets plain JSON values only; given a key that is
+    not a string, bytes or a set, it writes them as pydantic_core does, where orjson refused them."""
+    from bast.serialization import encode
+
+    assert encode({1: 2, None: 3}) == b'{"1":2,"None":3}'
+    assert encode([b"ab", 2**70]) == b'["ab",1180591620717411303424]'
+    with pytest.raises(TypeError):
+        encode(object())

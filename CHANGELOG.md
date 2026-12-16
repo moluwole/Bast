@@ -75,7 +75,8 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   JSON object) maps each of Bast's own codes (`bast.errors.BAST_ERROR_CODES`) to the code clients see, once,
   where each door writes it. Statuses, messages and audit entries do not change. New
   `bast.errors.CredentialExpired` (401, `session_expired`) for an expired access token, an expired personal
-  MCP token and an expired session of an app's own credential step. See
+  MCP token and an expired session of an app's own credential step; a realtime connection whose re-check
+  is refused with it closes `4440` ("Token expired"), not `4441`. See
   [Errors](https://bast.readthedocs.io/en/latest/reference/errors/#your-own-codes).
 
 ### Changed

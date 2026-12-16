@@ -590,7 +590,8 @@ async def test_too_many_realtime_sockets_waiting_is_the_mapped_too_many_connecti
 async def test_an_unknown_realtime_action_is_the_mapped_not_found(client: TestClient) -> None:
     async with client.websocket() as socket:
         answer = await socket.call("no_such_action")
-    assert (answer["type"], answer["error"]["code"], answer["error"]["message"]) == ("error", "NOT_FOUND", "Unknown action")
+    assert answer["type"] == "error"
+    assert (answer["error"]["code"], answer["error"]["message"]) == ("NOT_FOUND", "Unknown action")
 
 
 AUDITED_DOORS: tuple[Via, ...] = ("rest", "graphql", "tool", "internal")

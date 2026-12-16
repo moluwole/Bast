@@ -371,7 +371,7 @@ The server ends a connection with a close code. A client should read it to decid
 | `4408` | timeout | no `auth` within `REALTIME_AUTH_TIMEOUT`, or nothing sent for `REALTIME_IDLE_TIMEOUT` | yes |
 | `4429` | too many connections | the caller holds `REALTIME_MAX_CONNECTIONS_PER_USER` already | close one first |
 | HTTP `429` | too many waiting | the handshake is refused: the client address holds `REALTIME_MAX_PENDING_PER_ADDRESS` connections that have not sent `auth` yet, or the process holds `REALTIME_MAX_PENDING` | yes, with backoff |
-| `4440` | expired | the access token expired | refresh the token, then reconnect |
+| `4440` | expired | the access token expired, or a re-check was refused with `CredentialExpired` (an app's own session past its expiry) | refresh the token, then reconnect |
 | `4441` | revoked | the credential no longer authenticates: a key revoked or rotated, signed out everywhere, an account deactivated or deleted | sign in again |
 | `4442` | removed | the caller may no longer act in the organization (a member removed or suspended; see below) | no |
 
@@ -388,7 +388,8 @@ codes](graphql-subscriptions.md#close-codes).)
 ### How a connection learns it must end
 
 - **Expiry is exact.** A connection authenticated with an access token closes `4440` at the token's `exp`,
-  not at the next check.
+  not at the next check. A credential of an app's own step has no `exp` Bast can read: it closes `4440` when
+  a re-check is refused with `CredentialExpired`.
 - **Known revocations are immediate.** Revoking or rotating an API key and signing out everywhere (and a
   password reset) trigger a re-check of the affected connections **in every process** as soon as the change
   commits.

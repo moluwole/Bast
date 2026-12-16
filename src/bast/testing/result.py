@@ -39,8 +39,10 @@ def _shown_as(code: str) -> list[str]:
 
 def status_for(code: str) -> int:
     """The HTTP status of the `BastError` whose `code` is `code`; 500 for a code no error carries. A code the
-    `ERROR_CODES` setting maps Bast's to is read as the first of Bast's codes mapped to it, so under a many-to-one
-    mapping (two codes shown as one) it is ambiguous: `statuses_for` answers every status the code may come with."""
+    `ERROR_CODES` setting maps Bast's to is read as the first of Bast's codes mapped to it, so it is ambiguous
+    under a many-to-one mapping (two codes shown as one) and under a mapping onto another of Bast's codes
+    (`forbidden` shown as `not_found`): `statuses_for` answers every status the code may come with. A tool call's
+    `Result.status` is this inference (the tool door answers 200), so it is ambiguous in the same cases."""
     shown = _shown_as(code)
     status = _own_status(shown[0] if shown else code)
     return 500 if status is None else status

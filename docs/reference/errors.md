@@ -93,11 +93,19 @@ door:
   `rate_limited`, `ai_limit_reached`, `ai_unavailable`, `ai_refused`, `ai_invalid_answer`, `internal_error`,
   `bad_request`, `method_not_allowed`, `unavailable`, `too_many_connections`, `conflict` and
   `request_timeout`. Any other key stops the app at start-up, with a message that names the codes it can
-  take (`bast.errors.BAST_ERROR_CODES` holds the set).
+  take (`bast.errors.BAST_ERROR_CODES` holds the set). `ai_invalid_answer` is never shown: it is a server
+  error, and every door answers a 500 or more as `internal_error`, so map `internal_error` instead. Some
+  codes come from one door or place only: `conflict` and `request_timeout` from
+  [storage upload links](../features/storage.md), `too_many_connections` from the realtime door,
+  `method_not_allowed` from routing (a wrong method on a route, GraphQL over GET, a storage link) and
+  `unavailable` from the MCP door.
 - **Values** start with a letter, then take letters, digits and `_ . : -`, up to 64 characters in all. Anything
   else stops the app at start-up. Several codes may share one value (`unauthenticated` and `session_expired`
   both shown as `UNAUTHENTICATED`, say).
-- **A code of your own is never mapped.** Only Bast's codes are keys.
+- **A code of your own is never mapped.** Only Bast's codes are keys: a code you set on an error of your own
+  that is not one of Bast's is never renamed. A subclass of Bast's errors that keeps its parent's code is
+  renamed as the parent's is (a `PolicyDenied` of your own without a `code` of its own is shown as
+  `forbidden` is).
 - **It is applied once, where each door writes the code:** REST and MCP error bodies, GraphQL
   `extensions.code`, the `data.code` of an MCP JSON-RPC error, the error frames of the realtime door and of
   `graphql-ws`, and the refusals that never reach an action: an unknown route (404), a wrong method (405), a

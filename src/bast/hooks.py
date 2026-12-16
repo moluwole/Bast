@@ -198,8 +198,9 @@ def organization_refused(message: str, actor: Actor, hidden: bool, *, credential
 
 class CredentialRefused(Unauthenticated):
     """Unauthenticated for a named credential that was found and whose secret matched, but that may not be
-    used (expired, or its user inactive): `credential` is its name, for the audit entry of the refusal. The
-    client sees only the message, the same as for an unknown credential."""
+    used (its user inactive): `credential` is its name, for the audit entry of the refusal. The client sees only
+    the message, the same as for an unknown credential. For one past its expiry, raise
+    `bast.errors.CredentialExpired(credential=...)` instead (`session_expired`)."""
 
     def __init__(self, message: str, credential: str) -> None:
         super().__init__(message)

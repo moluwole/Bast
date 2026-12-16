@@ -317,7 +317,9 @@ BAST_ERROR_CODES: Final = frozenset(
 
 def public_code(code: str) -> str:
     """The code a client is shown for `code`: the app's choice in the `ERROR_CODES` setting, else `code` itself.
-    A code of the app's own (one an action's error carries) is never in the setting, so it comes back unchanged."""
+    Only Bast's codes are keys of the setting: a code an app sets on an error of its own that is not one of Bast's
+    is never renamed, and comes back unchanged. The lookup is by the code, not the class: a subclass of one of
+    Bast's errors that keeps its parent's code is renamed as the parent's is."""
     from bast.settings import get_settings  # not at import: the settings module imports this one
 
     return get_settings().error_codes.get(code, code)

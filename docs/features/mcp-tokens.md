@@ -113,10 +113,11 @@ tokens in that organization. An app that "removes" a member by changing their ro
 the row leaves that person's tokens working. Leaving cuts a token off for good: a token counts only for a
 membership no newer than the token, so when the user rejoins, their old tokens stay refused and they must
 create new ones. The caller then gets `unauthenticated` ("Invalid MCP token"; nothing says whether the token
-was unknown or its user inactive). An expired token whose secret matched is different: it is `session_expired`
-("Your MCP token has expired"), so a client can tell the user to create a new one. A member removed with `members/remove` gets that too, because
-their tokens are deleted. Only when an app deletes the `Membership` row itself, leaving the tokens, does a
-former member's token get `forbidden`.
+was unknown or its user inactive). A member removed with `members/remove` gets `unauthenticated` as well:
+their tokens are deleted, so each is an unknown token, never an expired one. Only an expired token whose
+secret matched is `session_expired` ("Your MCP token has expired"), so a client can tell the user to create a
+new one. Only when an app deletes the `Membership` row itself, leaving the tokens, does a former member's
+token get `forbidden`.
 
 **Signing out everywhere does not cut a token off**, by design: a password reset or refresh-token reuse
 invalidates the person's access and refresh tokens, but a personal token is a named, long-lived credential

@@ -57,7 +57,7 @@ What the client does so that holds:
 |---|---|
 | `data` | The answer, on success. |
 | `error`, `message`, `details` | On a failure: the error `code` (`forbidden`, `not_found`, `validation_error`, ...), its message, and its `details`. |
-| `status` | The HTTP status for REST. `200` for the others, which carry an error in the body. |
+| `status` | The HTTP status for REST. `200` for GraphQL and the realtime door, which carry an error in the body. For a tool call, the status of the error's code (see below). |
 | `raw` | The `httpx.Response`, for the doors that have one (not `internal`). |
 | `via` | The door that answered. |
 | `ok()` | The `data`, or an `AssertionError` that names the error code and message. |
@@ -67,6 +67,13 @@ What the client does so that holds:
 `failed_with` checks the status the door really uses. Over REST the status must be the code's own:
 `not_found` with a 500 is not `failed_with("not_found")`. GraphQL always answers `200`, and so do
 tool calls, so there the code in the body is what counts.
+
+A tool call's `status` is not one the server sent: it is inferred from the code
+(`bast.testing.result.status_for`). Under an [`ERROR_CODES`](../reference/errors.md) mapping that shows
+several of Bast's codes as one, or shows one of Bast's codes as another of Bast's (`forbidden` as
+`not_found`), that inference is ambiguous: it answers the status of the first of Bast's codes shown that way.
+Do not assert a tool call's `status` under such a mapping; assert its code, or check the status is among
+`bast.testing.result.statuses_for(code)`, every status that code may come with.
 
 ```python title="examples/memos/tests/test_doors.py"
 --8<-- "examples/memos/tests/test_doors.py:status"

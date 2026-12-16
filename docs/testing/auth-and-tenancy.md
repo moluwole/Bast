@@ -120,8 +120,9 @@ exist, a token with no organization.
 --8<-- "examples/memos/tests/test_acting.py:with-headers"
 ```
 
-An expired access token is `session_expired` (401, a subclass of `unauthenticated`), with the message
-`Your session has expired; sign in again`; a forged or malformed one stays `unauthenticated`. To test one,
+An expired access token is `session_expired` (401), with the message `Your session has expired; sign in
+again`; a forged or malformed one stays `unauthenticated`. `CredentialExpired` subclasses `Unauthenticated`, but
+its code is its own: assert `failed_with("session_expired")`, not `failed_with("unauthenticated")`. To test one,
 give the test an app whose tokens are already expired by overriding `bast_settings` in the test module:
 
 ```python title="examples/memos/tests/test_expired.py"

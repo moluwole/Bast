@@ -350,6 +350,7 @@ def test_a_tablewide_public_id_key_is_checked_before_it_is_added(orders: None) -
     upgrade = script.upgrade_ops_list[0].ops
     assert _shape(upgrade) == [
         ("PublicIdRepeatsCheckOp", "orders", []),
+        ("PublicIdRepeatsStopOp", None, []),
         ("ModifyTableOps", "orders", ["uq_orders_uid", "uq_orders_organization_id_uid"]),
     ]
     assert isinstance(upgrade[0], PublicIdRepeatsCheckOp) and upgrade[0].column == "uid"
@@ -384,6 +385,7 @@ def test_a_unique_index_on_the_public_id_is_checked_too(orders: None) -> None:
     check_public_id_repeats(script)
     assert _shape(script.upgrade_ops_list[0].ops) == [
         ("PublicIdRepeatsCheckOp", "orders", []),
+        ("PublicIdRepeatsStopOp", None, []),
         ("ModifyTableOps", "orders", ["uq_orders_uid", "uq_orders_organization_id_uid"]),
     ]
 
@@ -417,12 +419,17 @@ def test_other_unique_keys_and_new_tables_are_left_alone(orders: None) -> None:
     assert _shape(script.upgrade_ops_list[0].ops) == before
 
 
-def _rendered_check() -> str:
+def _rendered_checks(*tables: str) -> str:
+    """The checks `check_public_id_repeats` writes for `tables` (public id `uid` each), rendered."""
     from alembic.autogenerate import render_python_code
 
-    from bast.models.migrate import PublicIdRepeatsCheckOp
+    from bast.models.migrate import public_id_repeats_checks
 
-    return render_python_code(ops.UpgradeOps(ops=[PublicIdRepeatsCheckOp("orders", "uid")]))
+    return render_python_code(ops.UpgradeOps(ops=public_id_repeats_checks([(table, "uid") for table in tables])))
+
+
+def _rendered_check() -> str:
+    return _rendered_checks("orders")
 
 
 def test_the_check_renders_plain_alembic_code() -> None:
@@ -433,13 +440,17 @@ def test_the_check_renders_plain_alembic_code() -> None:
     assert "op.get_bind().dialect.identifier_preparer" in code
 
 
-def _run_check(conn: Connection) -> None:
+def _run_code(code: str, bind: Any) -> None:
     from alembic import op
 
     # `render_python_code` indents the body as in `upgrade()`, between its two marker comments.
-    code = textwrap.dedent("\n".join(line for line in _rendered_check().splitlines() if not line.startswith("# ###")))
-    with Operations.context(MigrationContext.configure(conn)):
+    code = textwrap.dedent("\n".join(line for line in code.splitlines() if not line.startswith("# ###")))
+    with Operations.context(MigrationContext.configure(bind)):
         exec(compile(code, "<revision>", "exec"), {"op": op, "CommandError": CommandError})  # noqa: S102
+
+
+def _run_check(conn: Connection) -> None:
+    _run_code(_rendered_check(), conn)
 
 
 def test_the_rendered_check_passes_unique_ids_and_stops_repeated_ones_without_the_value() -> None:
@@ -451,10 +462,97 @@ def test_the_rendered_check_passes_unique_ids_and_stops_repeated_ones_without_th
         conn.execute(text("INSERT INTO orders (organization_id, uid) VALUES (1, 'secret-c'), (3, 'secret-c')"))
         with pytest.raises(CommandError) as raised:
             _run_check(conn)
+    lines = str(raised.value).splitlines()
+    assert lines[0] == "orders: 2 public id(s) in column uid are held by more than one row", lines
+    assert len(lines) == 2 and "Public ids unique across the whole table" in lines[1] and "UPGRADE.md" in lines[1]
+    assert "secret" not in str(raised.value)
+
+
+def test_every_table_with_repeats_is_named_in_one_error() -> None:
+    """Every check counts its table; one step after them all stops the upgrade, one line per table, so a second
+    table's repeats are not found only on the next run."""
+    with create_engine("sqlite://").begin() as conn:
+        for table in ("orders", "invoices", "notes"):
+            conn.execute(text(f"CREATE TABLE {table} (id INTEGER PRIMARY KEY, uid VARCHAR)"))
+        conn.execute(text("INSERT INTO orders (uid) VALUES ('secret-a'), ('secret-a')"))
+        conn.execute(text("INSERT INTO invoices (uid) VALUES ('secret-b'), ('secret-b'), ('secret-c'), ('secret-c')"))
+        conn.execute(text("INSERT INTO notes (uid) VALUES ('secret-d'), ('secret-e')"))
+        with pytest.raises(CommandError) as raised:
+            _run_code(_rendered_checks("orders", "notes", "invoices"), conn)
     message = str(raised.value)
-    assert message.startswith("orders: 2 public id(s) in column uid are held by more than one row;"), message
-    assert "Public ids unique across the whole table" in message and "UPGRADE.md" in message
-    assert "secret" not in message
+    assert message.splitlines()[:2] == [
+        "orders: 1 public id(s) in column uid are held by more than one row",
+        "invoices: 2 public id(s) in column uid are held by more than one row",
+    ], message
+    assert "notes" not in message and "secret" not in message
+    assert len(message.splitlines()) == 3 and "UPGRADE.md" in message.splitlines()[2]
+
+
+class _PercentBind:
+    """What the rendered check reads of `op.get_bind()`, on a driver whose paramstyle formats with `%`: the SQL it
+    is handed, after the `%` formatting such a driver applies even with no parameters (asyncmy, aiomysql)."""
+
+    def __init__(self, paramstyle: str) -> None:
+        from sqlalchemy.dialects import mysql
+
+        self.dialect = mysql.dialect(paramstyle=paramstyle)
+        self.executed: list[str] = []
+
+    def exec_driver_sql(self, sql: str) -> "_PercentBind":
+        self.executed.append(sql % () if self.dialect.paramstyle in ("format", "pyformat") else sql)
+        return self
+
+    def scalar(self) -> int:
+        return 0
+
+
+@pytest.mark.parametrize("paramstyle", ["format", "pyformat", "qmark"])
+def test_a_percent_sign_in_a_name_reaches_the_database_as_written(paramstyle: str) -> None:
+    from alembic.autogenerate import render_python_code
+
+    from bast.models.migrate import public_id_repeats_checks
+
+    code = render_python_code(ops.UpgradeOps(ops=public_id_repeats_checks([("odd%stable", "u%id")])))
+    bind = _PercentBind(paramstyle)
+    body = textwrap.dedent("\n".join(line for line in code.splitlines() if not line.startswith("# ###")))
+    stub_op = type("Op", (), {"get_bind": staticmethod(lambda: bind)})
+    exec(compile(body, "<revision>", "exec"), {"op": stub_op, "CommandError": CommandError})  # noqa: S102
+    [sql] = bind.executed
+    assert "`odd%stable`" in sql and "`u%id`" in sql and "%%" not in sql, sql
+
+
+def test_a_percent_sign_in_a_name_is_checked_on_the_test_database() -> None:
+    """On the test database's own driver (`TEST_DATABASE_URL`, or SQLite): a table whose name holds a `%`."""
+    import asyncio
+    import os
+
+    from sqlalchemy import pool
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    url = os.environ.get("TEST_DATABASE_URL") or "sqlite+aiosqlite://"
+    table = Table("bast_odd%table", MetaData(), Column("id", Integer, primary_key=True), Column("uid", String(40)))
+
+    def work(conn: Connection) -> str:
+        table.drop(conn, checkfirst=True)
+        table.create(conn)
+        try:
+            conn.execute(table.insert(), [{"uid": "secret-a"}, {"uid": "secret-a"}])
+            with pytest.raises(CommandError) as raised:
+                _run_code(_rendered_checks("bast_odd%table"), conn)
+            return str(raised.value)
+        finally:
+            table.drop(conn)
+
+    async def go() -> str:
+        engine = create_async_engine(url, poolclass=pool.NullPool)
+        try:
+            async with engine.begin() as conn:
+                return await conn.run_sync(work)
+        finally:
+            await engine.dispose()
+
+    message = asyncio.run(go())
+    assert message.startswith("bast_odd%table: 1 public id(s) in column uid are held"), message
 
 
 class _RenderContext:
@@ -466,11 +564,11 @@ class _RenderContext:
 
 def test_the_rendered_check_imports_command_error_from_alembic() -> None:
     """A refused upgrade is a `CommandError`, which `panther migration:run` shows as one line, not a traceback."""
-    from bast.models.migrate import PublicIdRepeatsCheckOp
-    from bast.models.migrate import _render_public_id_repeats_check  # pyright: ignore[reportPrivateUsage]
+    from bast.models.migrate import PublicIdRepeatsStopOp
+    from bast.models.migrate import _render_public_id_repeats_stop  # pyright: ignore[reportPrivateUsage]
 
     context = _RenderContext()
-    _render_public_id_repeats_check(context, PublicIdRepeatsCheckOp("orders", "uid"))
+    _render_public_id_repeats_stop(context, PublicIdRepeatsStopOp())
     assert context.imports == {"from alembic.util import CommandError"}
 
 
@@ -479,9 +577,9 @@ def test_braces_in_a_name_are_not_read_as_the_message_s_fields() -> None:
     from bast.models.migrate import _render_public_id_repeats_check  # pyright: ignore[reportPrivateUsage]
 
     lines = _render_public_id_repeats_check(_RenderContext(), PublicIdRepeatsCheckOp("odd{t}", "c{x}"))
-    [raised] = [line for line in lines if line.startswith("raise")]
-    message = eval(raised.removeprefix("raise CommandError(").removesuffix(")"), {"bast_repeated": 3})  # noqa: S307
-    assert message.startswith("odd{t}: 3 public id(s) in column c{x} are held"), message
+    [added] = [line for line in lines if line.startswith("bast_repeats.append(")]
+    message = eval(added.removeprefix("bast_repeats.append(").removesuffix(")"), {"bast_repeated": 3})  # noqa: S307
+    assert message == "odd{t}: 3 public id(s) in column c{x} are held by more than one row", message
 
 
 def _two_table_script() -> ops.MigrationScript:
@@ -530,6 +628,7 @@ def test_every_check_runs_before_any_change(orders: None) -> None:
     assert _shape(script.upgrade_ops_list[0].ops) == [
         ("PublicIdRepeatsCheckOp", "orders", []),
         ("PublicIdRepeatsCheckOp", "invoices", []),
+        ("PublicIdRepeatsStopOp", None, []),
         ("ModifyTableOps", "orders", [None]),
         ("ModifyTableOps", "orders", ["uq_orders_uid", "uq_orders_organization_id_uid"]),
         ("CreateTableOp", "countries", []),

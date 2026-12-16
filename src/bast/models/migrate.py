@@ -227,17 +227,18 @@ def drop_tables_whole(script: Any) -> None:
 
 
 class PublicIdRepeatsCheckOp(alembic_ops.MigrateOperation):
-    """Stop the upgrade, before a model's public id gets its key across the whole table, if any id in `column` of
-    `table` is held by more than one row (on a tenant model, rows of different organizations: the old key was per
-    organization). The error, an Alembic `CommandError`, names the table, the column and how many ids repeat,
-    never an id (migration output ends up in CI and deploy logs), and points to UPGRADE.md, which gives the query
-    that lists them. Rendered as plain Alembic code (`_render_public_id_repeats_check`): a revision imports nothing
-    from Bast."""
+    """Count, before a model's public id gets its key across the whole table, the ids in `column` of `table` held by
+    more than one row (on a tenant model, rows of different organizations: the old key was per organization), and
+    note the table if any is. `PublicIdRepeatsStopOp`, after every check, stops the upgrade if any table was noted.
+    The note names the table, the column and how many ids repeat, never an id (migration output ends up in CI and
+    deploy logs). Rendered as plain Alembic code (`_render_public_id_repeats_check`): a revision imports nothing
+    from Bast. `first` starts the list of notes: `public_id_repeats_checks` sets it on the first check."""
 
-    def __init__(self, table: str, column: str, schema: str | None = None) -> None:
+    def __init__(self, table: str, column: str, schema: str | None = None, *, first: bool = False) -> None:
         self.table = table
         self.column = column
         self.schema = schema
+        self.first = first
 
     def reverse(self) -> alembic_ops.MigrateOperation:
         # `check_public_id_repeats` adds it to an upgrade after autogenerate has made the downgrade from the
@@ -248,7 +249,30 @@ class PublicIdRepeatsCheckOp(alembic_ops.MigrateOperation):
         return ("check_public_id_repeats", self.schema, self.table, self.column)
 
 
-_REPEATS_GUIDE = "See 'Public ids unique across the whole table' in UPGRADE.md."
+class PublicIdRepeatsStopOp(alembic_ops.MigrateOperation):
+    """Stop the upgrade if a `PublicIdRepeatsCheckOp` before it noted a table: one Alembic `CommandError` with a line
+    per noted table, then a line pointing to UPGRADE.md, which gives the query that lists the ids."""
+
+    def reverse(self) -> alembic_ops.MigrateOperation:
+        raise NotImplementedError("a public id repeats stop has no reverse: the downgrade needs none")
+
+    def to_diff_tuple(self) -> tuple[Any, ...]:
+        return ("stop_on_public_id_repeats",)
+
+
+_REPEATS_GUIDE = (
+    "A public id must be unique across the whole table.",
+    " See 'Public ids unique across the whole table' in UPGRADE.md.",
+)
+
+
+def public_id_repeats_checks(columns: list[tuple[str, str]]) -> list[alembic_ops.MigrateOperation]:
+    """A check for each `(table, column)`, then the step that stops the upgrade if any found repeats; none if
+    `columns` is empty."""
+    if not columns:
+        return []
+    checks = [PublicIdRepeatsCheckOp(table, column, first=index == 0) for index, (table, column) in enumerate(columns)]
+    return [*checks, PublicIdRepeatsStopOp()]
 
 
 def _braces_kept(name: str) -> str:
@@ -258,26 +282,44 @@ def _braces_kept(name: str) -> str:
 
 @renderers.dispatch_for(PublicIdRepeatsCheckOp)
 def _render_public_id_repeats_check(autogen_context: Any, op: PublicIdRepeatsCheckOp) -> list[str]:
-    # `CommandError`, an Alembic class (a revision imports nothing from Bast): `panther migration:run` shows it as
-    # one line, where any other exception is a traceback.
-    autogen_context.imports.add("from alembic.util import CommandError")
     table, column = op.table, op.column
-    comment = f"Bast: stop if a public id in {table}.{column} is held by more than one row"
-    message = (
+    comment = f"Bast: count the public ids in {table}.{column} held by more than one row"
+    note = (
         f"{_braces_kept(table)}: {{bast_repeated}} public id(s) in column {_braces_kept(column)} are held by more "
-        f"than one row; a public id must be unique across the whole table. {_REPEATS_GUIDE}"
+        "than one row"
     )
     # Alembic writes these lines through Mako's Python printer, which indents the line after one ending in `:` and
     # ends the block at the blank lines (as `_render_sqlite_keep` relies on too): no indentation is written here.
+    # A `%` in a name needs nothing more: on a driver that formats with `%` even with no parameters (MySQL and
+    # MariaDB's asyncmy, aiomysql), the dialect's `quote` doubles it, as for every identifier SQLAlchemy writes.
     return [
         f"# {comment.encode('unicode_escape').decode('ascii')}",
+        *(["bast_repeats = []"] if op.first else []),
         "bast_quote = op.get_bind().dialect.identifier_preparer.quote",
         "bast_repeated = op.get_bind().exec_driver_sql(",
         f"    'SELECT COUNT(*) FROM (SELECT ' + bast_quote({column!r}) + ' FROM ' + bast_quote({table!r})",
         f"    + ' GROUP BY ' + bast_quote({column!r}) + ' HAVING COUNT(*) > 1) bast_repeated'",
         ").scalar()",
         "if bast_repeated:",
-        f"raise CommandError(f{message!r})",
+        f"bast_repeats.append(f{note!r})",
+        "",
+        "",
+    ]
+
+
+@renderers.dispatch_for(PublicIdRepeatsStopOp)
+def _render_public_id_repeats_stop(autogen_context: Any, op: PublicIdRepeatsStopOp) -> list[str]:
+    # `CommandError`, an Alembic class (a revision imports nothing from Bast): `panther migration:run` shows it as
+    # an error message, where any other exception is a traceback.
+    autogen_context.imports.add("from alembic.util import CommandError")
+    return [
+        "# Bast: stop, before any change, if a public id is held by more than one row",
+        "if bast_repeats:",
+        "raise CommandError(",
+        "    '\\n'.join(bast_repeats) + '\\n'",
+        f"    + {_REPEATS_GUIDE[0]!r}",
+        f"    {_REPEATS_GUIDE[1]!r}",
+        ")",
         "",
         "",
     ]
@@ -290,10 +332,11 @@ def check_public_id_repeats(script: Any) -> None:
     across the whole table (`uq_<table>_<field>`, ticket 17tnw2bu6zd). For an existing table autogenerate writes
     the key's change in a `ModifyTableOps`; in each one (main schema) that adds a unique constraint or unique index
     over exactly a model's public id column (the registry's models), this puts a `PublicIdRepeatsCheckOp` at the
-    top of the upgrade (every check before any change) and moves the adds before the operations' drops, so on a
-    database whose DDL is not transactional (MySQL, MariaDB) an add that fails leaves the old key in place. A new
-    table (`CreateTableOp`) has no rows: no check. A `ModifyTableOps` that adds the column itself is left alone too
-    (the column has no ids yet).
+    top of the upgrade, then one `PublicIdRepeatsStopOp` (every check, and the stop, before any change), and moves
+    the adds before the operations' drops, so on a database whose DDL is not transactional (MySQL, MariaDB) an
+    add that fails leaves the old key in place. One run names every table that has repeats. A new table
+    (`CreateTableOp`) has no rows: no check. A `ModifyTableOps` that adds the column itself is left alone too (the
+    column has no ids yet).
 
     The downgrade is left as it is: it puts back the per-organization key, which is looser. Not idempotent (a
     second run adds a second check), so it has one caller, `drop_tables_whole`. `script` is the `MigrationScript`
@@ -307,15 +350,16 @@ def check_public_id_repeats(script: Any) -> None:
         if (public_id := model.__bast__.public_id) is not None
     }
     for container in script.upgrade_ops_list:
-        checks: list[Any] = []
+        columns: list[tuple[str, str]] = []
         for op in container.ops:
             column = _tablewide_public_id(op, public_ids)
             if column is not None:
-                checks.append(PublicIdRepeatsCheckOp(op.table_name, column))
+                columns.append((op.table_name, column))
                 op.ops = _adds_before_drops(op.ops, column)
         # Every check before any change: on MySQL and MariaDB each DDL statement commits, so a repeat found in a
         # later table must stop the revision before an earlier table's key has moved (a re-run would find it there).
-        container.ops = [*checks, *container.ops]
+        # The stop comes after every check, so one run names every table that has repeats.
+        container.ops = [*public_id_repeats_checks(columns), *container.ops]
 
 
 def _tablewide_public_id(op: Any, public_ids: dict[str, str]) -> str | None:

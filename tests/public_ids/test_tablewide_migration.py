@@ -48,6 +48,13 @@ class Order(Model):
 
     class Meta:
         public_id = "uid"
+
+
+class Invoice(Model):
+    {uid}
+
+    class Meta:
+        public_id = "uid"
 """
 
 APP = """
@@ -140,7 +147,7 @@ def _revisions(project: Path) -> list[Path]:
 
 
 def _run(*steps: tuple[int, Callable[[Any], Any]]) -> list[Any]:
-    """Each `(n, step(Order))` in a context (a transaction) of its own, in the n-th of two new organizations. A step
+    """Each `(n, step(models))` in a context (a transaction) of its own, in the n-th of two new organizations. A step
     the database refuses gives the refusal's message."""
     from bast._context import context, system
     from bast.organizations import Organization
@@ -156,7 +163,7 @@ def _run(*steps: tuple[int, Callable[[Any], Any]]) -> list[Any]:
             for which, step in steps:
                 try:
                     async with context(actor=system("test"), org=organizations[which].id):
-                        out.append(await step(models.Order))
+                        out.append(await step(models))
                 except InvalidInput as exc:
                     out.append(f"refused: {exc}")
             return out
@@ -168,17 +175,20 @@ def _run(*steps: tuple[int, Callable[[Any], Any]]) -> list[Any]:
     return asyncio.run(go())
 
 
-def saving(uid: Any) -> Callable[[Any], Any]:
-    async def step(order: Any) -> str:
-        await order(uid=uid).save()
+def saving(uid: Any, model: str = "Order") -> Callable[[Any], Any]:
+    async def step(models: Any) -> str:
+        await getattr(models, model)(uid=uid).save()
         return "saved"
 
     return step
 
 
 # The initial revision's key as this Bast writes it, and as an earlier one did (per organization).
-_TABLEWIDE_KEY = re.compile(r"sa\.UniqueConstraint\('uid', name=op\.f\('uq_orders_uid'\)\)")
-_PER_ORGANIZATION_KEY = "sa.UniqueConstraint('organization_id', 'uid', name=op.f('uq_orders_organization_id_uid'))"
+_TABLEWIDE_KEY = re.compile(r"sa\.UniqueConstraint\('uid', name=op\.f\('uq_(orders|invoices)_uid'\)\)")
+
+
+def _per_organization_key(found: re.Match[str]) -> str:
+    return f"sa.UniqueConstraint('organization_id', 'uid', name=op.f('uq_{found[1]}_organization_id_uid'))"
 
 
 def _database_made_by_an_earlier_bast(project: Path) -> None:
@@ -186,22 +196,27 @@ def _database_made_by_an_earlier_bast(project: Path) -> None:
     ok("migration:create", "-m", "initial")
     [first] = _revisions(project)
     source = first.read_text()
-    assert len(_TABLEWIDE_KEY.findall(source)) == 1, source
-    first.write_text(_TABLEWIDE_KEY.sub(lambda _: _PER_ORGANIZATION_KEY, source))
+    assert len(_TABLEWIDE_KEY.findall(source)) == 2, source
+    first.write_text(_TABLEWIDE_KEY.sub(_per_organization_key, source))
     ok("migration:run")
     assert OLD_KEY in _keys(os.environ["DATABASE_URL"])
 
 
 def _keys(url: str) -> set[str]:
     """The names of the unique constraints and indexes the database reflects on `orders`."""
+    return _keys_of(url, "orders")
+
+
+def _keys_of(url: str, table: str) -> set[str]:
+    """The names of the unique constraints and indexes the database reflects on `table`."""
 
     def look(conn: Connection) -> set[str]:
         inspector = inspect(conn)
         try:
-            names = {str(item["name"]) for item in inspector.get_unique_constraints("orders")}
+            names = {str(item["name"]) for item in inspector.get_unique_constraints(table)}
         except NotImplementedError:  # SQL Server: its unique constraints are among its unique indexes
             names = set[str]()
-        return names | {str(item["name"]) for item in inspector.get_indexes("orders") if item.get("unique")}
+        return names | {str(item["name"]) for item in inspector.get_indexes(table) if item.get("unique")}
 
     return _on_database(url, look)
 
@@ -216,11 +231,13 @@ def test_the_revision_moves_the_key_and_round_trips(project: Path, kind: str) ->
     [_, second] = _revisions(project)
     source = second.read_text()
     upgrade, downgrade = source.split("def downgrade()")
-    assert "Bast: stop if a public id in orders.uid is held by more than one row" in upgrade
+    assert "Bast: count the public ids in orders.uid held by more than one row" in upgrade
+    assert "Bast: count the public ids in invoices.uid held by more than one row" in upgrade
     assert "HAVING COUNT(*) > 1" in upgrade and "UPGRADE.md" in upgrade
-    assert "Bast: stop" not in downgrade  # the per-organization key it puts back is looser
+    assert "Bast: count" not in downgrade and "Bast: stop" not in downgrade  # the per-organization key it puts back is looser
     assert NEW_KEY in upgrade and OLD_KEY in upgrade
-    assert upgrade.index("Bast: stop") < upgrade.index(NEW_KEY) < upgrade.index(OLD_KEY)  # check, add, drop
+    check, stop = upgrade.index("Bast: count"), upgrade.index("Bast: stop")
+    assert check < stop < upgrade.index(NEW_KEY) < upgrade.index(OLD_KEY)  # every check, the stop, add, drop
     assert "from bast" not in source and "import bast" not in source
 
     ok("migration:run")
@@ -251,10 +268,41 @@ def test_an_existing_repeat_across_organizations_stops_the_upgrade_naming_the_ta
     assert result.exit_code == 1
     assert isinstance(result.exception, SystemExit), result.exception  # a clean CLI error, not a traceback
     said = result.output
-    error = said.strip().splitlines()[-1]  # after the warning MySQL and MariaDB get before any DDL
-    assert error.startswith("Error: orders: 1 public id(s) in column uid are held by more than one row;"), said
-    assert "Public ids unique across the whole table" in said and "UPGRADE.md" in said
+    lines = said.strip().splitlines()
+    assert lines[-2:] == [  # after the warning MySQL and MariaDB get before any DDL
+        "Error: orders: 1 public id(s) in column uid are held by more than one row",
+        "A public id must be unique across the whole table. See 'Public ids unique across the whole table' in"
+        " UPGRADE.md.",
+    ], said
     assert "Traceback" not in said
     assert str(taken) not in said and str(taken).replace("-", "") not in said
     keys = _keys(url)
     assert OLD_KEY in keys and NEW_KEY not in keys
+
+
+def test_every_table_with_a_repeat_is_named_in_one_run(project: Path, kind: str) -> None:
+    """Two tables with repeats: one run names both, and neither table's key has moved (on MySQL and MariaDB each
+    DDL statement commits, so every check comes before any change)."""
+    new_id = PUBLIC_IDS[kind][1]
+    url = os.environ["DATABASE_URL"]
+    _database_made_by_an_earlier_bast(project)
+    order, invoice = new_id(), new_id()
+    steps = ((0, saving(order)), (1, saving(order)), (0, saving(invoice, "Invoice")), (1, saving(invoice, "Invoice")))
+    assert _run(*steps) == ["saved"] * 4
+
+    ok("migration:create", "-m", "tablewide")
+    result = invoke("migration:run")
+    assert result.exit_code == 1 and isinstance(result.exception, SystemExit), (result.output, result.exception)
+    said = result.output
+    lines = said.strip().splitlines()
+    named = sorted(line.removeprefix("Error: ") for line in lines[-3:-1])  # in the revision's order of tables
+    assert named == [
+        "invoices: 1 public id(s) in column uid are held by more than one row",
+        "orders: 1 public id(s) in column uid are held by more than one row",
+    ], said
+    assert "UPGRADE.md" in lines[-1] and "Traceback" not in said
+    for taken in (order, invoice):
+        assert str(taken) not in said and str(taken).replace("-", "") not in said
+    keys = _keys(url)
+    assert OLD_KEY in keys and NEW_KEY not in keys
+    assert "uq_invoices_organization_id_uid" in _keys_of(url, "invoices")

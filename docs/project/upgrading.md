@@ -350,6 +350,38 @@ factory's first `build` or `create`, not when the class is declared, because it 
 adds, which exists only once the app is built. The error is the same; only when it is raised moved. A factory of
 any other model is still checked when it is declared. See [Factories](../testing/factories.md).
 
+### A warning for a NOT NULL column added with nothing to fill existing rows
+
+**Likelihood of impact: none**, and the change is optional. `panther migration:create` now warns when a revision
+adds a NOT NULL column with no database default to a table that already exists, because nothing would fill the rows
+already there: give the field a database default, make it nullable, or fill the rows in the revision. Projects made
+from now on get the warning. A project made earlier keeps its `migrations/env.py`, which Bast never overwrites; to
+get the warning there, add the lines below, copied from the template.
+
+In `process_revision_directives`, after the line `config.attributes["drops"] = _drops(upgrade_ops.ops)`:
+
+```python
+    config.attributes["unfilled"] = _unfilled(upgrade_ops.ops)
+```
+
+And next to `_drops`:
+
+```python
+def _unfilled(ops: list[Any]) -> list[str]:
+    """Every NOT NULL column the revision adds to a table that exists with no database default: nothing fills
+    the rows already there, for the warning `panther migration:create` prints. A new table is created whole."""
+    found: list[str] = []
+    for op in ops:
+        if type(op).__name__ == "AddColumnOp":
+            if not op.column.nullable and op.column.server_default is None:
+                found.append(f"column {op.table_name}.{op.column.name}")
+        elif hasattr(op, "ops"):
+            found.extend(_unfilled(op.ops))
+    return found
+```
+
+Without these lines, `migration:create` works as before, with no warning.
+
 ### SQL Server: a dropped column with a database default
 
 **Likelihood of impact: low**, and only on SQL Server. A migration written from now on that drops a column with

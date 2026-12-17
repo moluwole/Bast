@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from bast.money import Currencies
+from bast.validation import _NFC_SHRINK  # pyright: ignore[reportPrivateUsage]
 from bast.problems import ErrorCodes
 from bast.validation import (
     BIDI_CONTROLS,
@@ -110,6 +111,27 @@ def test_clean_text_normalises_before_it_checks_the_length() -> None:
     text, problems = clean("e\u0301" * 11, max_length=10)
     assert text == "\u00e9" * 11
     assert [p.code for p in problems] == [ErrorCodes.INVALID_INPUT]
+
+
+def test_the_longest_decomposition_still_fits_the_length_bound() -> None:
+    longest = unicodedata.normalize("NFD", "\u1f82")  # four code points: alpha and three marks
+    assert len(longest) == _NFC_SHRINK
+    assert clean(longest * 10, max_length=10) == ("\u1f82" * 10, [])
+    _, problems = clean(longest * 11, max_length=10)
+    assert [p.code for p in problems] == [ErrorCodes.INVALID_INPUT]
+
+
+def test_no_character_decomposes_to_more_than_the_length_bound() -> None:
+    started = time.perf_counter()
+    longer = [
+        f"U+{point:04X}"
+        for point in range(0x110000)
+        if not 0xD800 <= point <= 0xDFFF
+        and unicodedata.decomposition(chr(point))
+        and len(unicodedata.normalize("NFD", chr(point))) > _NFC_SHRINK
+    ]
+    assert longer == []
+    assert time.perf_counter() - started < 2
 
 
 @pytest.mark.parametrize("raw", ["x" * 10_000_000, "e\u0301" * 5_000_000, "\u200b" * 10_000_000])

@@ -348,10 +348,10 @@ class Currencies:
 
     Each entry, the fallback and each default is an `ISO_4217` code or a `Currency` (a `Currency` given as the
     fallback or a default must equal the supported one with its code). A mistake raises `ConfigurationError`
-    when the app is built: one string in place of a list, an unknown or repeated currency, none at all, a
-    fallback or a default that is not a supported currency (or not a code at all), or a country that is not two
-    capital letters. These messages name the code, because it is the app's own
-    setting."""
+    when the app is built: one string, a set or anything else in place of a list, defaults that are not a
+    mapping, an unknown or repeated currency, none at all, a fallback or a default that is not a supported
+    currency (or not a code at all), or a country that is not two capital letters. These messages name the
+    code, because it is the app's own setting."""
 
     def __init__(
         self,
@@ -362,6 +362,12 @@ class Currencies:
     ) -> None:
         if isinstance(supported, str):
             raise ConfigurationError("supported must be a list of currencies, not one string")
+        if isinstance(supported, (set, frozenset)):
+            raise ConfigurationError("supported must be an ordered list of currencies, not a set")
+        if isinstance(supported, (bytes, bytearray)) or not isinstance(supported, Iterable):  # pyright: ignore[reportUnnecessaryIsInstance]
+            raise ConfigurationError("supported must be a list of currencies")
+        if defaults is not None and not isinstance(defaults, Mapping):  # pyright: ignore[reportUnnecessaryIsInstance]
+            raise ConfigurationError("defaults must be a mapping of country codes to currencies")
         found: dict[str, Currency] = {}
         for entry in supported:
             try:

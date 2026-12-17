@@ -302,6 +302,24 @@ def test_one_string_is_not_a_list_of_currencies() -> None:
         Currencies("USD", fallback="USD")
 
 
+@pytest.mark.parametrize("supported", [None, 840, b"USD", bytearray(b"USD")])
+def test_supported_that_is_not_a_list_is_a_configuration_error(supported: object) -> None:
+    with pytest.raises(ConfigurationError, match="supported"):
+        Currencies(cast(Any, supported), fallback="USD")
+
+
+@pytest.mark.parametrize("supported", [{"USD"}, frozenset({"USD"})])
+def test_supported_must_have_an_order(supported: object) -> None:
+    with pytest.raises(ConfigurationError, match="supported must be an ordered list"):
+        Currencies(cast(Any, supported), fallback="USD")
+
+
+@pytest.mark.parametrize("defaults", [[("US", "USD")], "US", 1, {"US"}])
+def test_defaults_that_are_not_a_mapping_are_a_configuration_error(defaults: object) -> None:
+    with pytest.raises(ConfigurationError, match="defaults"):
+        Currencies(["USD"], fallback="USD", defaults=cast(Any, defaults))
+
+
 @pytest.mark.parametrize("value", [["USD"], {"USD"}, 840, None, b"USD"])
 def test_a_default_that_is_not_a_code_is_a_configuration_error(value: object) -> None:
     with pytest.raises(ConfigurationError):

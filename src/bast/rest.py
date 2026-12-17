@@ -75,7 +75,7 @@ from bast.hooks import get_hooks
 from bast.json_depth import too_deep, too_deep_message
 from bast.serialization import renderer_of
 from bast.settings import Settings
-from bast.uploads.multipart import INCOMPLETE_BODY, close_spools, parse_multipart
+from bast.uploads.multipart import INCOMPLETE_BODY, TOO_COSTLY_MESSAGE, close_spools, parse_multipart
 from bast.uploads.upload import SpooledPart, media_type
 
 logger = logging.getLogger("bast.rest")
@@ -261,6 +261,7 @@ async def _read_body(route: RestRoute, request: Request, settings: Settings) -> 
                 request,
                 max_bytes=settings.request_upload_max_bytes,
                 max_json_depth=settings.request_max_json_depth,
+                exact=route.spec.takes_decimal,
                 file_fields=frozenset(params),
                 many=frozenset(name for name, param in params.items() if param.many),
                 text_fields=_text_fields(route.spec),
@@ -413,12 +414,16 @@ def _json_object(body: bytes, max_depth: int, *, exact: bool = False) -> dict[st
     if too_deep(body, max_depth):  # before the decode, and before anything after it recurses on the value
         raise InvalidInput(too_deep_message(max_depth))
     parsed: object = None
-    invalid = False
+    invalid = costly = False
     try:
         parsed = _json.loads(body, exact_fractions=exact)
+    except _json.JSONTooCostly:
+        costly = True
     except _json.JSONDecodeError:
         invalid = True
-    if invalid:  # raised outside the `except`, so the exception has no __context__ (the body)
+    if costly:  # raised outside the `except`, so the exception has no __context__ (the body)
+        raise InvalidInput(TOO_COSTLY_MESSAGE)
+    if invalid:
         raise InvalidInput("The request body is not valid JSON")
     if not isinstance(parsed, dict):
         raise InvalidInput("The request body must be a JSON object")

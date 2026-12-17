@@ -57,6 +57,7 @@ from bast.json_depth import too_deep
 from bast.mcp.tools import declares_output_schema, tool_definitions
 from bast.rest import error_body, json_response
 from bast.serialization import renderer_of
+from bast.uploads.multipart import TOO_COSTLY_MESSAGE
 from bast.settings import Settings
 
 logger = logging.getLogger("bast.mcp")
@@ -65,6 +66,11 @@ _INTERNAL_MESSAGE: Final = "Internal server error"
 _UNAVAILABLE_MESSAGE: Final = "Service unavailable"
 _PARSE_ERROR: Final = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}}
 _INVALID_REQUEST: Final = {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}}
+_TOO_COSTLY: Final = {
+    "jsonrpc": "2.0",
+    "id": None,
+    "error": {"code": -32602, "message": TOO_COSTLY_MESSAGE, "data": {"code": public_code("validation_error")}},
+}
 
 type _Ctx = ServerRequestContext[dict[str, Any]]
 
@@ -160,7 +166,11 @@ async def _checked(endpoint: ASGIApp, scope: Scope, receive: Receive, send: Send
     if rejection is not None:
         await json_response(rejection, 400)(scope, receive, send)
         return
-    exact = _exact_arguments(body, message)
+    try:
+        exact = _exact_arguments(body, message)
+    except _json.JSONTooCostly:
+        await json_response(_TOO_COSTLY, 400)(scope, receive, send)
+        return
     if exact is not None:
         scope = {**scope, _EXACT_ARGUMENTS: exact}
     replay = deque(messages)
@@ -228,7 +238,8 @@ arguments read exactly (`_exact_arguments`), for `on_call_tool`, which gets them
 def _exact_arguments(body: bytes, message: dict[str, object] | None) -> tuple[str, Any] | None:
     """For a `tools/call` of a tool whose input holds a `Decimal` (`ActionSpec.takes_decimal`), the tool's name and
     its arguments, read again from `body` with each number's text kept (`bast._json.JsonNumber`), so a decimal sent
-    as a number is exact; None for any other message, which pays nothing more."""
+    as a number is exact; None for any other message, which pays nothing more. `JSONTooCostly` for arguments too
+    costly to read so (`bast._json._EXACT_MOST`): refused, never read through a float."""
     if message is None or message.get("method") != "tools/call":
         return None
     params = cast(dict[str, object], message.get("params") or {})
@@ -238,10 +249,7 @@ def _exact_arguments(body: bytes, message: dict[str, object] | None) -> tuple[st
     spec = _tool(name)
     if spec is None or not spec.takes_decimal:
         return None
-    try:
-        exact: object = _json.loads(body, exact_fractions=True)
-    except _json.JSONDecodeError:  # never: it refuses what `loads` refuses, and `loads` read the body above
-        return None
+    exact: object = _json.loads(body, exact_fractions=True)  # refuses no body `loads` read, unless too costly
     arguments = cast(dict[str, object], cast(dict[str, object], exact)["params"]).get("arguments")
     return (name, cast(dict[str, Any], arguments)) if isinstance(arguments, dict) else None
 

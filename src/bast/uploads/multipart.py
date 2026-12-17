@@ -57,6 +57,10 @@ thread hop (a hop per chunk would cost more than the write)."""
 MAX_PARTS: Final = 1000
 """The most parts one multipart body may have."""
 BASE_FIELD: Final = "_json"
+TOO_COSTLY_MESSAGE: Final = "The request body holds too many values to read its decimals exactly"
+"""The refusal of a body (or a form field) for an action taking a `Decimal` that holds more containers and fractions
+than are read exactly within the cost bound (`bast._json.JSONTooCostly`): REST, its multipart fields and MCP give it
+alike, rather than read a decimal through a float."""
 DEFAULT_PART_TYPE: Final = "application/octet-stream"
 MAX_FILENAME_BYTES: Final = 1024
 """The longest filename a file part may give, in bytes of UTF-8 (any real filename is far shorter):
@@ -75,9 +79,15 @@ class _Collector:
     """The parser's callbacks: the parts as they arrive. Raises InvalidInput from inside the parser."""
 
     def __init__(
-        self, file_fields: frozenset[str], many: frozenset[str], text_fields: frozenset[str], max_json_depth: int
+        self,
+        file_fields: frozenset[str],
+        many: frozenset[str],
+        text_fields: frozenset[str],
+        max_json_depth: int,
+        exact: bool = False,
     ) -> None:
         self.file_fields = file_fields
+        self.exact = exact
         self.max_json_depth = max_json_depth
         self.many = many
         self.text_fields = text_fields
@@ -169,7 +179,7 @@ class _Collector:
             self.files[name] = self._part
             return
         text = _text(bytes(self._data))
-        value = text if name in self.text_fields else _value(name, text, self.max_json_depth)
+        value = text if name in self.text_fields else _value(name, text, self.max_json_depth, self.exact)
         if name == BASE_FIELD:
             if self.base is not None:
                 raise _duplicate(name)
@@ -263,15 +273,23 @@ def _text(value: bytes) -> str:
     raise InvalidInput("A multipart name or field is not valid UTF-8")
 
 
-def _value(name: str, text: str, max_depth: int) -> Any:
+def _value(name: str, text: str, max_depth: int, exact: bool = False) -> Any:
     """A form field's value: its JSON when it parses, else the string itself; InvalidInput for JSON nested
-    past `max_depth` (`REQUEST_MAX_JSON_DEPTH`), before it is decoded."""
+    past `max_depth` (`REQUEST_MAX_JSON_DEPTH`), before it is decoded. With `exact` (an action whose input holds a
+    `Decimal`), each number with a fraction keeps its text (`bast._json.JsonNumber`), and JSON too costly to read
+    so is refused (`TOO_COSTLY_MESSAGE`)."""
     if too_deep(text, max_depth):
         raise InvalidInput(too_deep_message(max_depth), details={name: "Nested too deeply"})
+    costly = False
     try:
-        return _json.loads(text)
+        return _json.loads(text, exact_fractions=exact)
+    except _json.JSONTooCostly:
+        costly = True
     except _json.JSONDecodeError:
         return text
+    if costly:  # raised outside the `except`, so the exception has no __context__ (the field)
+        raise InvalidInput(TOO_COSTLY_MESSAGE, details={name: "Too many values"})
+    return text
 
 
 async def _flush(collector: _Collector, *, final: bool = False) -> None:
@@ -314,13 +332,15 @@ async def parse_multipart(
     file_fields: frozenset[str],
     many: frozenset[str] = frozenset(),
     text_fields: frozenset[str] = frozenset(),
+    exact: bool = False,
 ) -> tuple[dict[str, Any], list[SpooledPart]]:
     """The input of a `multipart/form-data` request (file parts as `SpooledPart`s) and every spool
     made, which the caller closes when the request ends (see the module docstring).
 
     `file_fields`: the names a file part may have; `many`: those of them that take a list;
     `text_fields`: the form fields kept as the string sent (a `str` parameter), never JSON-decoded;
-    `max_json_depth`: how deeply another field's JSON may nest (`REQUEST_MAX_JSON_DEPTH`).
+    `max_json_depth`: how deeply another field's JSON may nest (`REQUEST_MAX_JSON_DEPTH`); `exact`: the action's
+    input holds a `Decimal`, so each field's JSON keeps each number's text (`bast._json.JsonNumber`).
     UnsupportedMediaType for a body that is not `multipart/form-data` with a boundary; TooLarge
     over `max_bytes`; InvalidInput for a malformed body or a refused part."""
     from python_multipart.exceptions import FormParserError
@@ -330,7 +350,7 @@ async def parse_multipart(
     boundary = params.get(b"boundary")
     if media_type != b"multipart/form-data" or not boundary:
         raise UnsupportedMediaType()
-    collector = _Collector(file_fields, many, text_fields, max_json_depth)
+    collector = _Collector(file_fields, many, text_fields, max_json_depth, exact)
     callbacks: "MultipartCallbacks" = {
         "on_part_begin": collector.on_part_begin,
         "on_part_data": collector.on_part_data,

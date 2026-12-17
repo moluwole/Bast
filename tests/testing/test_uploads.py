@@ -321,3 +321,19 @@ async def test_testfile_with_a_line_break_refused(client: TestClient) -> None:
     for bad in (TestFile(CSV, "text/csv", "a\r\nX-Injected: 1.csv"), TestFile(CSV, "text/csv\r\nX-Injected: 1")):
         with pytest.raises(ValueError, match="line break"):
             await view.call("read_upload", {"file": bad})
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [[("_json", '{"price": 12345678901234567.89}')], [("price", "12345678901234567.89")], [("price", "1.50")]],
+)
+async def test_a_decimal_number_in_a_multipart_body_is_read_exactly(client: TestClient, fields: list[tuple[str, str]]) -> None:
+    """REST never reads a decimal through a float, in a multipart body too: in `_json` and as a form field."""
+    from bast.testing.doors import multipart_body, rest_routes
+
+    view, _, _ = await _member(client)
+    route = rest_routes(client.app)["priced_upload"]
+    body, content_type = multipart_body(fields, [("file", TestFile(CSV, "text/csv", "people.csv"))])
+    response = await view.rest.request(route.method, route.path, content=body, headers={"Content-Type": content_type})
+    assert response.status_code == 200, response.text
+    assert response.json() == {"text": CSV.decode(), "price": fields[0][1].split(": ")[-1].rstrip("}")}

@@ -858,6 +858,56 @@ def test_exact_path_refusals(text: bytes) -> None:
     assert caught.value.__suppress_context__ or caught.value.__context__ is None
 
 
+DEPTHS = [
+    b"[" * depth + inner + b"]" * depth for depth in (200, 254, 255, 256, 300, 5000) for inner in (b"", b"1", b"1.5")
+] + [b'{"a":' * depth + b"1.5" + b"}" * depth for depth in (254, 255, 256)]
+
+
+@pytest.mark.parametrize("text", DEPTHS)
+def test_the_exact_path_reads_or_refuses_a_deep_text_as_loads_does(text: bytes) -> None:
+    """The exact path checks the depth itself, as `loads` does (a caller may skip the doors' check)."""
+    try:
+        expected: Any = _json.loads(text)
+    except _json.JSONDecodeError as exc:
+        with pytest.raises(_json.JSONDecodeError) as caught:
+            _json.loads(text, exact_fractions=True)
+        assert str(caught.value) == str(exc) and type(caught.value) is type(exc)
+    else:
+        assert _json.loads(text, exact_fractions=True) == expected
+
+
+@pytest.mark.parametrize("text", [b'{"a": [1, 2, {"b": "x"}], "c": 9223372036854775807}', b'"1.5"', b'["0.5e3"]'])
+def test_a_text_with_no_fraction_or_exponent_is_read_by_pydantic_core(text: bytes, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only a text that may hold a number with a fraction or an exponent, or an integer past 64 bits, is read by the
+    standard library: anything else is what `loads` reads (strings that only look like such numbers may go either
+    way: the result is the same)."""
+    import json
+
+    expected = _json.loads(text)
+
+    def stdlib(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("read by the standard library")
+
+    if b"0." not in text.translate(bytes.maketrans(b"123456789", b"000000000")) and b"e" not in text:
+        monkeypatch.setattr(json, "loads", stdlib)
+    assert _json.loads(text, exact_fractions=True) == expected
+
+
+def test_a_text_too_costly_to_read_exactly_is_refused_as_such() -> None:
+    """Past `_EXACT_MOST` containers and fractions the exact read is refused (`JSONTooCostly`, a `JSONDecodeError`),
+    never made through a float; a text that is not JSON is refused as `loads` refuses it."""
+    many = b"[" + b",".join([b"[0.5]"] * 200000) + b"]"
+    with pytest.raises(_json.JSONTooCostly):
+        _json.loads(many, exact_fractions=True)
+    assert issubclass(_json.JSONTooCostly, _json.JSONDecodeError)
+    with pytest.raises(_json.JSONDecodeError) as caught:
+        _json.loads(many + b",", exact_fractions=True)
+    assert type(caught.value) is _json.JSONDecodeError
+    within = b"[" + b",".join([b"[0.5]"] * 1000) + b"]"
+    assert _json.loads(within, exact_fractions=True)[0] == [0.5]
+    assert _json.loads(b"[" + b",".join([b"[5]"] * 200000) + b"]", exact_fractions=True)[0] == [5]
+
+
 @pytest.mark.parametrize("text", ['"\ud800"', '{"\ud800": 1}', b'{"a": "\\ud800", "a": 1}', b'{"\\udc00": 1.5}'])
 def test_the_exact_path_refuses_a_lone_surrogate(text: str | bytes) -> None:
     with pytest.raises(_json.JSONDecodeError):

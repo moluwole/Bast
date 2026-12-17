@@ -406,6 +406,8 @@ EXACT_CASES = [
     ("echo_decimal", b'{"value": 18446744073709551616123}', "18446744073709551616123"),
     ("entry", b'{"item": {"minor": "1", "amount": 12345678901234567.89}}', {"minor": "1", "amount": DECIMAL}),
     ("echo_decimals", b'{"values": [12345678901234567.89, 0.10, 7]}', [DECIMAL, "0.10", "7"]),
+    ("echo_shown", b'{"value": 12345678901234567.89}', DECIMAL),
+    ("echo_shown", b'{"value": 1.50}', "1.50"),
 ]
 
 
@@ -437,7 +439,9 @@ async def test_exact_path_refusals_on_rest(client: TestClient, body: bytes) -> N
 
 
 @pytest.mark.parametrize("body", [b'{"value": NaN}', b'{"value": 1e400}', b'{"value": "\\ud800"}'])
-async def test_exact_path_refusals_on_mcp(client: TestClient, body: bytes) -> None:
+async def test_mcp_envelope_refuses_what_loads_refuses_before_the_exact_read(client: TestClient, body: bytes) -> None:
+    """The MCP door reads every body with `loads` first (the envelope check): a body it refuses never reaches the
+    exact read, for a decimal-taking tool as for any other."""
     response = await _tool_raw(client, "echo_decimal", body)
     assert response.status_code == 400, response.text
     assert response.json()["error"]["code"] == -32700
@@ -496,3 +500,41 @@ async def test_only_decimal_actions_decode_exactly(client: TestClient, via: str,
     exact.clear()
     await send(client, "echo_decimal", b'{"value": 1.5}')
     assert True in exact
+
+
+# A body holding fractions that would cost the exact read too much (tests/test_json_cost.py): refused, never read
+# through a float.
+COSTLY = b'{"value": 1.5, "extra": {"x": [' + b",".join([b"[[0.5]]"] * 70000) + b']}, "amount": 1.5}'
+
+
+async def test_rest_refuses_a_body_too_costly_to_read_exactly(client: TestClient) -> None:
+    response = await _rest_raw(client, "float_kinds", COSTLY)
+    assert response.status_code == 422, response.text
+    assert response.json()["error"]["message"] == "The request body holds too many values to read its decimals exactly"
+
+
+async def test_mcp_refuses_a_body_too_costly_to_read_exactly(client: TestClient) -> None:
+    response = await _tool_raw(client, "float_kinds", COSTLY)
+    assert response.status_code == 400, response.text
+    error = response.json()["error"]
+    assert error["code"] == -32602
+    assert error["message"] == "The request body holds too many values to read its decimals exactly"
+
+
+@pytest.mark.parametrize(("via", "walked"), [("rest", True), ("tool", True), ("internal", False), ("graphql", False)])
+async def test_only_rest_and_mcp_calls_walk_for_json_numbers(
+    client: TestClient, via: Via, walked: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bast import pipeline
+
+    calls: list[object] = []
+    walk = pipeline._plain_floats  # pyright: ignore[reportPrivateUsage]
+
+    def spy(value: Any) -> Any:
+        calls.append(value)
+        return walk(value)
+
+    monkeypatch.setattr(pipeline, "_plain_floats", spy)
+    result = await client.call("echo_decimal", {"value": "1.5"}, via=via)
+    assert result.ok() == "1.5"
+    assert bool(calls) is walked

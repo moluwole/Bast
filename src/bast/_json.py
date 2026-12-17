@@ -23,8 +23,11 @@ the two libraries differ are closed here:
   as a `JsonNumber`, the float `loads` reads that keeps its text, so a `Decimal` reads it exactly (decision D1).
   The decoder is the standard library's (pydantic_core keeps no number's text), with `loads`'s rules: `NaN` and
   `Infinity` refused, a number past a float's range refused (looked for only in a text that may hold one, as
-  `loads` looks), strict UTF-8. A text with an escaped surrogate is also read by `loads`, so a lone one is refused
-  as `loads` refuses it. Every other request keeps `loads` (tests/test_json_cost.py bounds both).
+  `loads` looks), strict UTF-8. A text with an escaped surrogate, or nested past 200 levels, is also read by
+  `loads`, so it is refused as `loads` refuses it. A text with no such number is read by `loads` alone, and one
+  with more containers and such numbers than the standard library reads within the cost bound is refused
+  (`JSONTooCostly`), never read through a float. Every other request keeps `loads` (tests/test_json_cost.py bounds
+  both).
 - **No shared string cache.** Strings decoded for one request are never kept for the next
   (`cache_strings=False`).
 - **Sorted keys** (`dumps(value, sort_keys=True)`): dict keys are sorted at every level before encoding, for the
@@ -55,11 +58,16 @@ from uuid import UUID
 
 from pydantic_core import PydanticSerializationError, SchemaValidator, core_schema, from_json, to_json
 
-__all__ = ["JSONDecodeError", "JSONEncodeError", "JsonNumber", "canonical", "dumps", "loads", "loads_exact"]
+__all__ = ["JSONDecodeError", "JSONEncodeError", "JSONTooCostly", "JsonNumber", "canonical", "dumps", "loads", "loads_exact"]
 
 
 class JSONDecodeError(ValueError):
     """The text is not one JSON value. The message never quotes the text."""
+
+
+class JSONTooCostly(JSONDecodeError):
+    """The text is JSON, but holds more containers and numbers than `loads(..., exact_fractions=True)` reads exactly
+    (`_EXACT_MOST`). It is refused rather than read through a float."""
 
 
 class JSONEncodeError(TypeError):
@@ -163,20 +171,46 @@ def loads(data: bytes | bytearray | memoryview | str, *, exact_fractions: bool =
     return _deep(data) if value is _TOO_DEEP else value
 
 
+_EXACT_MOST: Final = 1 << 17
+"""The most containers and numbers with a fraction or an exponent (all numbers, in a text that may hold an integer
+past 64 bits) a text read exactly may hold: the standard library reads it, at up to about half what the costliest
+ordinary 1 MiB body costs `loads` here, so that a CPU where it is twice as slow (#180) stays under the bound
+(tests/test_json_cost.py). Counted in C before the read; past it the text is refused (`JSONTooCostly`)."""
+_CHECKED_DEPTH: Final = 200
+"""Past this many levels a text read exactly is first read by `loads`, which refuses it as it refuses any text
+nested too deeply for it (about 255 levels)."""
+_NUMBER_STARTS: Final = tuple(bytes((sep,)) + b"0" for sep in b",:[ \t\n\r-")
+"""In the digit-zeroed text, where a number starts (some strings too: the count is only a bound)."""
+
+
 def _exact(data: bytes | bytearray | memoryview | str) -> Any:
-    """`data` read by the standard library's decoder, each number with a fraction or an exponent, and each integer
-    past 64 bits, as a `JsonNumber`; refused exactly where `loads` refuses it. Only a text that may hold a number past
-    a float's range has each such number checked, and only one that may hold an integer past 64 bits has its
-    integers read through Python, as `loads` looks only where it may have to. A text with an escaped surrogate is
-    read by `loads` first, which refuses a lone one (in a key, or under a key that is repeated, too). How deeply the
-    text nests is the doors' check, made before, as for `loads` (`REQUEST_MAX_JSON_DEPTH`, at most 200 levels); a
-    text past what the standard library's decoder recurses to is refused."""
+    """`data` with each number with a fraction or an exponent, and each integer past 64 bits, as a `JsonNumber`;
+    refused exactly where `loads` refuses it.
+
+    A text with neither (by a substring search in C on the digit-zeroed text) is what `loads` reads: pydantic_core
+    alone. Any other is read by the standard library's decoder (pydantic_core keeps no number's text), unless it
+    holds more than `_EXACT_MOST` containers and such numbers: then it is refused (`JSONTooCostly`), once `loads`
+    has refused it if it is not JSON. Only a text that may hold a number past a float's range has each such number
+    checked, and only one that may hold an integer past 64 bits has its integers read through Python, as `loads`
+    looks only where it may have to. A text with an escaped surrogate, or nested past `_CHECKED_DEPTH`, is read by
+    `loads` first: it refuses a lone surrogate (in a key, or under a key that is repeated, too) and a text nested too
+    deeply as it refuses them everywhere."""
     raw: Any = data if isinstance(data, bytes | bytearray) else _other(data)
     zeroed = raw.translate(_DIGITS_AS_ZERO)
-    if b"\\ud" in raw or b"\\uD" in raw:
-        loads(raw)  # refuses a lone surrogate as `loads` does
-    past_a_float = _PAST_A_FLOAT[0] in zeroed or _PAST_A_FLOAT[1] in zeroed
     past_64_bits = _PAST_64_BITS[0] in zeroed or _PAST_64_BITS[1] in zeroed
+    fractions = zeroed.count(b"0.") + zeroed.count(b"0e")  # `E` and `+` are `e` there: `1E+5` is `0ee0`
+    if not fractions and not past_64_bits:
+        return loads(raw)
+    containers = raw.count(b"[") + raw.count(b"{")
+    numbers = sum(zeroed.count(start) for start in _NUMBER_STARTS) if past_64_bits else fractions
+    if containers + numbers > _EXACT_MOST:
+        loads(raw)  # a text that is not JSON is refused as such
+        raise JSONTooCostly("The text holds too many values to read its numbers exactly")
+    from bast.json_depth import too_deep  # here: the kernel loads no other module when imported (tests/architecture)
+
+    if b"\\ud" in raw or b"\\uD" in raw or too_deep(raw, _CHECKED_DEPTH):
+        loads(raw)  # refuses a lone surrogate, or a text nested too deeply, as `loads` does
+    past_a_float = _PAST_A_FLOAT[0] in zeroed or _PAST_A_FLOAT[1] in zeroed
     value: Any = _UNREAD
     try:
         value = json.loads(

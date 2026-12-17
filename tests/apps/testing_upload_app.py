@@ -3,8 +3,10 @@
 
 - `read_upload` (a tool): what arrived, its text, a note and the organization it ran in.
 - `read_uploads`: the filename and text of each file of a list.
+- `priced_upload`: the text of a file and the `Decimal` price sent beside it (a multipart field, or `_json`).
 """
 
+from decimal import Decimal
 from typing import Annotated, Any
 
 from bast import Action, Context
@@ -36,3 +38,12 @@ class ReadUploads(Action):
     async def handle(self, ctx: Context, files: list[Upload]) -> list[dict[str, Any]]:
         return [{"filename": file.filename, "text": (await file.read()).decode()} for file in files]
 
+
+
+class PricedUpload(Action):
+    """Say what file arrived, and the price sent with it."""
+
+    policy = "authenticated"
+
+    async def handle(self, ctx: Context, file: Upload, price: Decimal) -> dict[str, Any]:
+        return {"text": (await file.read()).decode(), "price": price}

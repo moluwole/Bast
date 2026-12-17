@@ -159,6 +159,10 @@ def test_a_flood_of_64_bit_ids_costs_no_more_than_the_costliest_ordinary_body() 
         ROW,
         b'"\\ud83d\\ude00", 1.5,',
         b'{"minor": "1", "amount": 0.25},',
+        b"[[[[[[[[[[0.5]]]]]]]]]],",  # the costliest shape, full of fractions: past `_EXACT_MOST`, refused
+        b"[0.5],",
+        b'{"a": 0.5},',
+        b"[[[[[[[[[[1]]]]]]]]]],",  # no fraction: pydantic_core alone
     ],
 )
 def test_no_body_read_exactly_costs_much_more_than_the_costliest_ordinary_body(unit: bytes) -> None:
@@ -166,5 +170,36 @@ def test_no_body_read_exactly_costs_much_more_than_the_costliest_ordinary_body(u
     bound: the standard library's decoder, a `JsonNumber` for each number with a fraction, and the checks `loads`
     makes only where the text may need them."""
     body, nested = _body(MiB, unit, b"1"), _body(MiB, CHUNK, b"1")
+
+    def read() -> object:
+        try:
+            return _json.loads(body, exact_fractions=True)
+        except _json.JSONTooCostly:
+            return None
+
+    _assert_at_most(CEILING, read, lambda: _json.loads(nested))
+
+
+@pytest.mark.parametrize(
+    "unit",
+    [
+        b"[[[[[[[[[[0.5]]]]]]]]]],",
+        b"[0.5],",
+        b'{"amount": 0.25},',
+        b"0.5,",
+        b"[[0.5, 1, 2]],",
+        b"[1,1,1,1,1,1,1,1,0.5],",  # values the count does not see: within 1 MiB, still cheap
+        b'{"a":1,"b":2,"c":3,"d":4,"e":0.5},',
+    ],
+)
+def test_the_costliest_body_read_exactly_is_well_within_the_bound(unit: bytes) -> None:
+    """The bodies just inside `_EXACT_MOST` that the standard library reads, padded to 1 MiB with a string: at most
+    about half the ceiling here, so that a CPU where the standard library is twice as slow (CI's x86 runners: #180)
+    stays under it."""
+    per_unit = unit.count(b"[") + unit.count(b"{") + unit.count(b".")
+    count = min(_json._EXACT_MOST // per_unit - 2, (MiB - 20) // len(unit))  # pyright: ignore[reportPrivateUsage]
+    filler = MiB - count * len(unit)
+    body = b'{"x": [' + unit * count + b'"' + b"a" * max(filler - 20, 0) + b'"]}'
+    nested = _body(MiB, CHUNK, b"1")
     _json.loads(body, exact_fractions=True)
-    _assert_at_most(CEILING, lambda: _json.loads(body, exact_fractions=True), lambda: _json.loads(nested))
+    _assert_at_most(CEILING / 2, lambda: _json.loads(body, exact_fractions=True), lambda: _json.loads(nested))

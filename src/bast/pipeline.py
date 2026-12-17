@@ -128,7 +128,7 @@ async def run_action(
         details = exc.errors(include_url=False, include_context=False, include_input=False)
     if validated is None:  # raised outside the `except`, so the exception has no __context__ (the input values)
         raise InvalidInput(details=details)
-    if spec.takes_decimal:  # REST and MCP read its JSON exactly: a `Decimal` has its number; anything else, a float
+    if spec.takes_decimal and via in _EXACT_DOORS:  # read exactly: a `Decimal` has its number; anything else, a float
         _plain_floats(validated)
     if spec.organization_argument is not None:
         await _check_organization_argument(spec, validated, actor, organization_id, via, credential, client_address)
@@ -602,6 +602,11 @@ async def _write_audit(
     )
 
 
+_EXACT_DOORS: Final = ("rest", "tool")
+"""The doors that read a decimal-taking action's JSON exactly (`bast._json.JsonNumber`): REST and MCP. No other door
+or caller hands an action a `JsonNumber`, so no other walks its input."""
+
+
 def _plain_floats(value: Any) -> Any:
     """`value` with each `JsonNumber` left in it (where the input takes anything: `Any`, `dict[str, Any]`) made the
     plain float `loads` reads, in place in models, dataclasses, dicts and lists; a tuple or a set is made again (a
@@ -625,6 +630,7 @@ def _plain_floats(value: Any) -> Any:
         items = cast(list[Any], value)
         for at, item in enumerate(items):
             items[at] = _plain_floats(item)
+    # A tuple or set subclass under `Any` keeps its `JsonNumber`s: harmless, each equal to the float `loads` reads.
     elif type(value) in (tuple, set, frozenset):  # not a named tuple, which is made from its fields
         return type(value)(_plain_floats(item) for item in cast(tuple[Any, ...], value))
     elif dataclasses.is_dataclass(value) and not isinstance(value, type):

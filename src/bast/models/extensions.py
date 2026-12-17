@@ -19,6 +19,7 @@ whatever models `configure` is given.
 """
 
 import enum
+import math
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -191,6 +192,18 @@ def server_default(spec: FieldSpec) -> str | None:
     if isinstance(value, int | str):
         return str(value)
     return None
+
+
+def constant_default(spec: FieldSpec) -> tuple[bool, object]:
+    """`(True, value)` when the field's Python default is a constant a migration can write as it is: a
+    `bool`, `int`, finite `float`, `str` or None, or an enum member whose value is one (its value); else
+    `(False, None)` (a factory, a Decimal, a date, JSON, no default)."""
+    if not spec.has_default or spec.default_is_factory:
+        return False, None
+    value = spec.default.value if isinstance(spec.default, enum.Enum) else spec.default
+    if value is None or isinstance(value, bool | int | str) or (isinstance(value, float) and math.isfinite(value)):
+        return True, value
+    return False, None
 
 
 def check_extension_targets(model: type[Model], parsed: ParsedExtension) -> None:

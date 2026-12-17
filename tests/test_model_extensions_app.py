@@ -1,6 +1,7 @@
 """`Bast(model_extensions=...)` (17tnw2bu3a4): checked before anything is configured, kept by the other
 callers of `registry.configure`, and seeded by `client.users.create` and `client.orgs.create`."""
 
+import uuid
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -112,6 +113,62 @@ def test_backfill_keeps_extensions(tmp_path: Path, settings: Settings, fresh_pro
     write_backfill(config, frozenset(FEATURES), "Acme", "acme")
     assert "all_locations" in Membership.__table__.c  # pyright: ignore[reportAttributeAccessIssue]
     assert registry.configured_extensions() == {Membership: (MemberFields,)}
+
+
+class OrgNote(Model, abstract=True):
+    note: str = "x"  # TEXT: no database default
+
+
+class MemberNote(Model, abstract=True):
+    member_note: str = "m"
+    tier: int = 2  # has a database default
+
+
+class FactoryDefault(Model, abstract=True):
+    token: uuid.UUID = field(default=uuid.uuid4)
+
+
+def _backfill_config(tmp_path: Path) -> tuple[Config, str]:
+    """An Alembic script directory in `tmp_path` and the SQLite URL its revisions run against."""
+    (tmp_path / "alembic.ini").write_text("")
+    config = Config(str(tmp_path / "alembic.ini"))
+    config.set_main_option("script_location", str(tmp_path / "migrations"))
+    command.init(config, str(tmp_path / "migrations"))
+    url = f"sqlite:///{tmp_path / 'backfill.db'}"
+    config.set_main_option("sqlalchemy.url", url)
+    config.config_file_name = None  # the empty alembic.ini configures no logging
+    return config, url
+
+
+def test_backfill_fills_extension_defaults(tmp_path: Path, settings: Settings, fresh_process: None) -> None:
+    """A NOT NULL extension field with no database default gets its constant default in the rows the backfill
+    inserts: the organization, and each user's membership."""
+    import sqlalchemy as sa
+
+    _app(settings, model_extensions={Organization: OrgNote, Membership: MemberNote})
+    config, url = _backfill_config(tmp_path)
+    engine = sa.create_engine(url)
+    with engine.begin() as conn:  # a project with one user, before organizations
+        conn.execute(sa.text("CREATE TABLE users (id INTEGER PRIMARY KEY, created_at TIMESTAMP)"))
+        conn.execute(sa.text("INSERT INTO users (id, created_at) VALUES (1, '2026-01-01 00:00:00')"))
+    write_backfill(config, frozenset(FEATURES), "Acme", "acme")
+    command.upgrade(config, "head")
+    with engine.connect() as conn:
+        assert conn.execute(sa.text("SELECT slug, note FROM organizations")).all() == [("acme", "x")]
+        assert conn.execute(sa.text("SELECT user_id, member_note, tier FROM memberships")).all() == [(1, "m", 2)]
+    engine.dispose()
+
+
+def test_backfill_refuses_a_default_it_cannot_write(tmp_path: Path, settings: Settings, fresh_process: None) -> None:
+    _app(settings, model_extensions={Membership: FactoryDefault})
+    config, _ = _backfill_config(tmp_path)
+    with pytest.raises(ConfigurationError) as raised:
+        write_backfill(config, frozenset(FEATURES), "Acme", "acme")
+    message = str(raised.value)
+    assert "Membership.token (from FactoryDefault)" in message
+    assert "give it a constant default the database can store, or make it nullable" in message
+    assert list((tmp_path / "migrations" / "versions").glob("*.py")) == []
+    assert registry.configured_extensions() == {Membership: (FactoryDefault,)}
 
 
 def test_search_helper_keeps_extensions(settings: Settings, fresh_process: None) -> None:

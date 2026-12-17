@@ -473,3 +473,32 @@ def test_refuses_a_per_dialect_check_on_a_column_of_the_target() -> None:
 
     with pytest.raises(ConfigurationError, match="the check role_check names role, a column of Membership"):
         registry.configure(features=ALL, extensions={Membership: (RoleCheck,)})
+
+
+class Constants(Model, abstract=True):
+    flag: bool = True
+    count: int = 3
+    ratio: float = 0.5
+    label: str = "x"
+    kind: str = field(default=Kind.B, max_length=8)
+    infinite: float = float("inf")
+    rate: Decimal = Decimal("1.50")
+    token: uuid.UUID = field(default=uuid.uuid4)
+
+
+def test_constant_defaults() -> None:
+    """What the organizations backfill can write into the rows it inserts, as a constant in its migration."""
+    from bast.models.extensions import constant_default
+
+    registry.configure(features=ALL, extensions={Organization: (Constants,)})
+    found = {name: constant_default(spec) for name, spec in Organization.__bast__.extension_fields.items()}
+    assert found == {
+        "flag": (True, True),
+        "count": (True, 3),
+        "ratio": (True, 0.5),
+        "label": (True, "x"),
+        "kind": (True, "b"),
+        "infinite": (False, None),  # `inf` is no Python literal
+        "rate": (False, None),
+        "token": (False, None),
+    }

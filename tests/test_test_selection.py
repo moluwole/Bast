@@ -15,7 +15,7 @@ from typing import Any, cast
 import pytest
 import yaml
 
-from tests.support.selection import AWAITED, SERIAL, is_serial, parse_shard, shard_of
+from tests.support.selection import SERIAL, is_serial, parse_shard, shard_of
 
 ROOT = Path(__file__).resolve().parents[1]
 CI = ROOT / ".github" / "workflows" / "ci.yml"
@@ -54,11 +54,10 @@ def test_every_serial_entry_says_why() -> None:
         assert path.startswith("tests/") and reason.strip(), path
 
 
-def test_every_serial_file_exists_or_is_awaited() -> None:
+def test_every_serial_file_exists() -> None:
     """A renamed or deleted file would leave its entry matching nothing, and its tests, under the new name, in the
-    parallel run. A file still on its way (another pull request adds it) is listed in AWAITED."""
-    assert set(AWAITED) <= set(SERIAL)
-    missing = [path for path in SERIAL if path not in AWAITED and not (ROOT / path).is_file()]
+    parallel run."""
+    missing = [path for path in SERIAL if not (ROOT / path).is_file()]
     assert missing == [], "update tests/support/selection.py: these serial files do not exist"
 
 

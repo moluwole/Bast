@@ -199,7 +199,7 @@ async def test_a_re_check_that_cannot_run_keeps_the_connection(
             runtime = _runtime(client)
             checked = asyncio.Event()
 
-            async def down(*args: Any) -> None:
+            async def down(*args: Any, **kwargs: Any) -> None:
                 checked.set()
                 raise RuntimeError("database down")
 
@@ -247,10 +247,10 @@ async def _slow_resolve(client: TestClient, monkeypatch: pytest.MonkeyPatch, del
     original = runtime.resolve
     calls: list[int] = []
 
-    async def slow(*args: Any) -> object:
+    async def slow(*args: Any, **kwargs: Any) -> object:
         calls.append(1)
         await asyncio.sleep(delay)
-        return await original(*args)
+        return await original(*args, **kwargs)
 
     monkeypatch.setattr(runtime, "resolve", slow)
     return calls
@@ -268,10 +268,10 @@ async def test_a_refused_call_starts_one_re_check_at_a_time(
         calls: list[int] = []
         release = asyncio.Event()
 
-        async def held(*args: Any) -> object:
+        async def held(*args: Any, **kwargs: Any) -> object:
             calls.append(1)
             await release.wait()
-            return await original(*args)
+            return await original(*args, **kwargs)
 
         monkeypatch.setattr(runtime, "resolve", held)
         monkeypatch.setattr(connection_module, "_RECHECK_SPACING_SECONDS", 0.0)  # only "one at a time" counts

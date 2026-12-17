@@ -340,7 +340,7 @@ async def _handle(route: RestRoute, request: Request, settings: Settings, receiv
                     await refuse_after_credentials(route.spec, headers, settings, exc)
             caller = await resolve_caller(route.spec, headers, settings, raw_input=raw)
         except BastError as exc:
-            await audit_refused_caller(route.spec, headers, settings, exc, "rest", raw_input=raw)
+            await audit_refused_caller(route.spec, headers, settings, exc, "rest", raw_input=raw, client=request.client.host if request.client else None)
             raise
         if raw is None:
             raw = _read_input(route, request, method, record_id, received, settings.request_max_json_depth)

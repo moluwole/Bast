@@ -121,10 +121,10 @@ def cache_key(report: str, ctx: Context, inputs: Mapping[str, Any]) -> str:
     """The SHA-256 (hex) of the canonical JSON of the report name, `ctx`'s organization and caller
     (actor type, id, sorted roles) and `inputs` (JSON values; keys sorted, so their order does not count).
 
-    Written by the standard library's encoder, not orjson, so every value has a spelling of its own:
-    infinity and NaN, at any depth, are the bare `Infinity`, `-Infinity` and `NaN` (orjson writes all three
-    as null, so they would share None's key; and they are not the strings "Infinity" or "NaN"), an integer
-    past 64 bits is its digits and a lone surrogate is kept as itself (orjson refuses both). The inputs are a
+    Written by the standard library's encoder, not `bast._json`, so every value has a spelling of its own:
+    infinity and NaN, at any depth, are the bare `Infinity`, `-Infinity` and `NaN` (`bast._json` writes all
+    three as null, so they would share None's key; and they are not the strings "Infinity" or "NaN"), an
+    integer past 64 bits is its digits and a lone surrogate is kept as itself (`bast._json` refuses it). The inputs are a
     handful of values, so the slower encoder costs nothing that shows."""
     actor = ctx.actor
     parts = [report, ctx.organization_id, actor.type, actor.id, sorted(actor.roles), to_jsonable(dict(inputs))]

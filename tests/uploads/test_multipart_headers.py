@@ -6,11 +6,10 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 
 import httpx
-import orjson
 import pytest
 from pydantic import SecretStr
 
-from bast import Bast, Settings
+from bast import Bast, Settings, _json
 from tests.uploads.support import APP_KEY
 
 APP = "tests.apps.uploaddoor"
@@ -39,8 +38,8 @@ def _body(*parts: bytes) -> bytes:
 
 
 def _graphql_body(file_part: bytes) -> bytes:
-    operations = orjson.dumps({"query": STORE_OPTIONAL, "variables": {"file": None}}).decode()
-    fields = {"operations": operations, "map": orjson.dumps({"0": ["variables.file"]}).decode()}
+    operations = _json.dumps({"query": STORE_OPTIONAL, "variables": {"file": None}}).decode()
+    fields = {"operations": operations, "map": _json.dumps({"0": ["variables.file"]}).decode()}
     text = [_part(f'form-data; name="{name}"', value.encode(), None) for name, value in fields.items()]
     return _body(*text, file_part)
 

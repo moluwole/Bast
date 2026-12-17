@@ -36,9 +36,9 @@ import re
 from tempfile import SpooledTemporaryFile
 from typing import TYPE_CHECKING, Any, Final, cast
 
-import orjson
 from starlette.requests import Request
 
+from bast import _json
 from bast.body_limit import too_large
 from bast.errors import InvalidInput, UnsupportedMediaType
 from bast.json_depth import too_deep, too_deep_message
@@ -269,8 +269,8 @@ def _value(name: str, text: str, max_depth: int) -> Any:
     if too_deep(text, max_depth):
         raise InvalidInput(too_deep_message(max_depth), details={name: "Nested too deeply"})
     try:
-        return orjson.loads(text)
-    except orjson.JSONDecodeError:
+        return _json.loads(text)
+    except _json.JSONDecodeError:
         return text
 
 

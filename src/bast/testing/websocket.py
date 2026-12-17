@@ -16,8 +16,9 @@ from collections.abc import AsyncGenerator, Callable, Iterable, Mapping, Sequenc
 from contextlib import asynccontextmanager
 from typing import Any, Final
 
-import orjson
 from starlette.types import ASGIApp, Message
+
+from bast import _json
 
 DEFAULT_TIMEOUT: Final = 5.0
 """Seconds `receive_*` waits for a message before TimeoutError."""
@@ -68,7 +69,7 @@ class TestWebSocket:
         await self._inbox.put({"type": "websocket.receive", "bytes": data})
 
     async def send_json(self, value: Any) -> None:
-        await self.send_text(orjson.dumps(value).decode())
+        await self.send_text(_json.dumps(value).decode())
 
     async def receive(self, *, timeout: float = DEFAULT_TIMEOUT) -> str | bytes:
         """The next message the app sends; `WebSocketClosed` once it has closed, TimeoutError after `timeout`."""
@@ -89,7 +90,7 @@ class TestWebSocket:
         return received if isinstance(received, str) else received.decode()
 
     async def receive_json(self, *, timeout: float = DEFAULT_TIMEOUT) -> Any:
-        return orjson.loads(await self.receive(timeout=timeout))
+        return _json.loads(await self.receive(timeout=timeout))
 
     async def closed(self, *, timeout: float = DEFAULT_TIMEOUT) -> int:
         """Wait for the app to close the connection, skipping any message before it; its close code."""

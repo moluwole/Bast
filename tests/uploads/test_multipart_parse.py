@@ -7,11 +7,11 @@ import os
 from collections.abc import Awaitable, Callable, Iterator
 from typing import Any
 
-import orjson
 import pytest
 from starlette.requests import Request
 from starlette.types import Message
 
+from bast import _json
 from bast.errors import InvalidInput
 from bast.uploads.multipart import MAX_FIELD_BYTES, SPOOL_MEMORY_BYTES, close_spools, parse_multipart
 from bast.uploads.upload import SpooledPart, Upload
@@ -133,7 +133,7 @@ async def test_a_form_field_nested_past_the_json_depth_cap_is_refused_before_it_
     )
     body = _body((b'name="note"', b"[" * 64 + b"]" * 64))
     raw, _ = await parse_multipart(_request(body, 64 * 1024), max_bytes=len(body), max_json_depth=64, file_fields=frozenset({"file"}))
-    assert raw["note"] == orjson.loads(b"[" * 64 + b"]" * 64)
+    assert raw["note"] == _json.loads(b"[" * 64 + b"]" * 64)
 
 
 async def test_a_text_field_is_never_measured() -> None:

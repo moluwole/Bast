@@ -172,6 +172,18 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Security
 
+- **orjson is gone** (17tnw2bu3tw). orjson 3.13.0, Bast's JSON library, has four advisories with no fixed
+  release (PYSEC-2026-4403, -4404, -4405 and -4406: heap overflows in `dumps`, a key-hash collision and a
+  use-after-free in `loads`), and Bast decoded request bodies with it. Every module now goes through one
+  internal codec, `bast._json`, built on pydantic_core's `from_json` and `to_json` (already installed with
+  Pydantic), so Bast no longer depends on orjson. What clients see is the same: the bytes of an answer, the
+  refusals for text that is not JSON (`NaN`, `Infinity`, a number too large for a float, a byte order mark,
+  invalid UTF-8), an integer past 64 bits read as a float, the last of a repeated key winning, and the
+  `REQUEST_MAX_JSON_DEPTH` and `REQUEST_MAX_BYTES` limits, and an integer past 64 bits in a result written as
+  its digits (as typed results already wrote it). Cache entries and rate-limit
+  counters keep their keys (only exotic input values, such as dict keys `1` and `"1"` together, are spelled
+  anew). CI now audits every dependency a user can install with pip-audit, so a new advisory fails the build.
+
 - **Logged exceptions carry no message by default** (`LOG_EXCEPTION_MESSAGES`, 17tnw2bu3ac). An exception's
   text can quote a row, an email address or a token, so `bast.logging.JsonFormatter` and the new
   `bast.logging.TextFormatter` (the standard `logging.Formatter` otherwise) write each exception in a

@@ -100,6 +100,7 @@ async def save(obj: Model) -> None:
     watched = bool(type(obj).__bast__.subscriptions)
     change = _change(obj) if watched else None  # read before the flush, which forgets what changed
     flip = _flip(obj)
+    hook = getattr(type(obj), flip, None) if flip is not None else None
     refused: DatabaseRefusal | None = None
     try:
         if type(obj).__bast__.tenant:
@@ -107,7 +108,10 @@ async def save(obj: Model) -> None:
             # changes, which the flush would otherwise skip silently.
             _check_organization(ctx, obj, sa_inspect(obj))
         session.add(obj)
-        await session.flush()
+        if hook is None:
+            await session.flush()
+        else:
+            await _flush_with_hook(ctx, obj, hook)
         await _load_public_references(session, obj)
     except BastError:
         await _undo_save(session, obj, was_attached)
@@ -118,10 +122,39 @@ async def save(obj: Model) -> None:
         refused = refusal_of(exc)
     if refused is not None:  # raised outside the `except`: no __cause__ or __context__ (the row's values)
         raise refused_input(f"This {type(obj).__name__} conflicts with existing data or is missing a required value", refused)
-    if flip is not None and (hook := getattr(type(obj), flip, None)) is not None:
-        await hook(obj, ctx)  # after the flush, in the same transaction: a failing hook fails the context with it
     if change is not None:
         record_change(obj, change)
+
+
+async def _flush_with_hook(ctx: Context, obj: Model, hook: Any) -> None:
+    """Flush `obj`'s flip of `is_deleted` and run its hook (`_bast_soft_deleted` or `_bast_restored`) in one savepoint,
+    so a hook that fails, even one whose error the caller catches, leaves neither the flip nor anything it wrote
+    behind to be committed; `obj` is then read back as saved.
+
+    Starting a savepoint flushes whatever else is pending first, outside it. So `obj`'s own unsaved column values
+    are set back to their saved ones for that moment, and put again inside the savepoint: they go or stay with the
+    hook. Only saves that flip the flag of a model defining the hook pay for the savepoint."""
+    session = ctx.session
+    state: InstanceState[Any] = sa_inspect(obj)
+    columns = set(type(obj).__table__.c.keys())
+    held: dict[str, Any] = {}
+    for attr in state.attrs:
+        history = attr.history
+        if attr.key in columns and history.has_changes() and history.deleted:
+            held[attr.key] = state.dict.get(attr.key)
+            setattr(obj, attr.key, history.deleted[0])
+    nested = await session.begin_nested()
+    try:
+        for key, value in held.items():
+            setattr(obj, key, value)
+        await session.flush()
+        await hook(obj, ctx)
+    except BaseException:
+        await nested.rollback()  # expunges what the hook added, expires what was written inside the savepoint
+        with session.no_autoflush:
+            await session.refresh(obj)
+        raise
+    await nested.commit()
 
 
 def _saved_deleted(state: InstanceState[Any]) -> bool:
@@ -134,7 +167,12 @@ def _saved_deleted(state: InstanceState[Any]) -> bool:
 def _flip(obj: Model) -> Literal["_bast_soft_deleted", "_bast_restored"] | None:
     """The hook a save of `obj` runs, read before the flush: `_bast_soft_deleted` when it flags a saved row of a
     soft-delete model deleted, `_bast_restored` when it flags one live again, none otherwise (a new row, a row whose
-    flag does not change, a model without the mixin). A model defines either hook as `async def (self, ctx)`."""
+    flag does not change, a model without the mixin). A model defines either hook as `async def (self, ctx)`; `save()`
+    runs it with the flip in one savepoint (`_flush_with_hook`).
+
+    Only `save()` runs the hooks, and so `soft_delete()` and `restore()`. A flip written without `save()`, by an
+    autoflush or the commit of an attribute set by hand, or by raw SQL, runs none: every read that checks the
+    flag (the scoped queries, and the resolve-time checks of a user, membership or organization) still goes by it."""
     if not is_soft_delete(type(obj)):
         return None
     state: InstanceState[Any] = sa_inspect(obj)

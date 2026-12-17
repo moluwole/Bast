@@ -31,6 +31,7 @@ from typing import TYPE_CHECKING, Annotated, Any, Final, cast
 
 from pydantic import AfterValidator, Field, StringConstraints
 from sqlalchemy import CursorResult, Select, delete, or_, select, update
+from sqlalchemy.exc import IntegrityError
 
 from bast.actions import Action
 from bast.database.dialect import for_update
@@ -41,7 +42,7 @@ from bast._context import Actor, Context, system
 from bast._naming import slugify
 from bast._address import check_address
 from bast.hooks import get_hooks
-from bast.errors import InvalidInput, NotFound, PolicyDenied, Unauthenticated
+from bast.errors import DatabaseRefusal, InvalidInput, NotFound, PolicyDenied, Unauthenticated
 from bast.events import CREDENTIALS_CHANGED
 from bast.models.base import Model
 from bast.models.ids import key_of, model_ref, shown_id, shown_key
@@ -309,7 +310,19 @@ async def _create_user(email: str, password: str, name: str) -> User:
     user = User(email=email, password_hash=await hash_new_password(password), name=name)
     if get_settings().email_verification != "off":
         user.email_verified = False
-    await user.save()
+    # A registration racing this one for the address passes the check too, and the unique `users.email` refuses
+    # the loser's insert: its only unique column, so an IntegrityError here is that one. Same answer as the check.
+    taken: DatabaseRefusal | None = None
+    try:
+        await user.save()
+    except InvalidInput as error:
+        if error.database is None or error.database.error != IntegrityError.__name__:
+            raise
+        taken = error.database
+    if taken is not None:  # raised outside the `except`: chained to nothing (the refused row's values)
+        refused = InvalidInput(EMAIL_TAKEN, details={"email": "Already registered"})
+        refused.database = taken  # still named, as `save` names it: never its values
+        raise refused
     return user
 
 

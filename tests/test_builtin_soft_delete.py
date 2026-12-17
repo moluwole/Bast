@@ -139,8 +139,17 @@ async def test_hooks_run_on_flip_through_methods_and_save_and_not_on_repeat(
     assert len(calls) == 4
 
 
-async def test_a_failing_hook_fails_the_save_with_it(database: Database) -> None:
+@pytest.fixture
+def failing() -> Iterator[tuple[type[Any], type[Any]]]:
+    """A soft-delete model whose `_bast_soft_deleted` writes a `HookNote` row, changes another record, then
+    raises. Declared before `database`, so its tables are created and dropped with the rest."""
     with registry._registry_snapshot():  # pyright: ignore[reportPrivateUsage]
+
+        class HookNote(SoftDelete):
+            text: str = field(max_length=20)
+
+            class Meta:
+                global_model = True
 
         class FailingHook(SoftDelete):
             name: str = field(max_length=20)
@@ -149,20 +158,64 @@ async def test_a_failing_hook_fails_the_save_with_it(database: Database) -> None
                 global_model = True
 
             async def _bast_soft_deleted(self, ctx: Context) -> None:
+                await HookNote(text="written by the hook").save()
+                other = await type(self).where(name="other").first()
+                assert other is not None
+                other.name = "changed"
+                await other.save()
                 raise InvalidInput("refused by the hook")
 
         registry.configure(features=frozenset(ALL_FEATURES))
-        async with database.engine.begin() as conn:
-            await conn.run_sync(FailingHook.__table__.create)
+        yield FailingHook, HookNote
+
+
+async def _failing_world(model: type[Any]) -> int:
+    async with context(actor=SYSTEM, org=None):
+        thing = model(name="a")
+        await thing.save()
+        await model(name="other").save()
+        return thing.id
+
+
+async def _left_behind(model: type[Any], note: type[Any], thing_id: int) -> tuple[bool, list[str], list[str]]:
+    async with context(actor=SYSTEM, org=None):
+        flag = (await model.with_deleted().where(id=thing_id).first()).is_deleted
+        names = sorted(r.name for r in await model.with_deleted().get())
+        notes = [r.text for r in await note.with_deleted().get()]
+    return flag, names, notes
+
+
+async def test_a_failing_hook_fails_the_save_with_it(failing: tuple[type[Any], type[Any]], database: Database) -> None:
+    model, note = failing
+    thing_id = await _failing_world(model)
+    with pytest.raises(InvalidInput, match="refused by the hook"):
         async with context(actor=SYSTEM, org=None):
-            thing = FailingHook(name="a")
-            await thing.save()
-            thing_id = thing.id
-        with pytest.raises(InvalidInput, match="refused by the hook"):
-            async with context(actor=SYSTEM, org=None):
-                await (await FailingHook.find_or_fail(thing_id)).soft_delete()
-        async with context(actor=SYSTEM, org=None):
-            assert (await FailingHook.find_or_fail(thing_id)).is_deleted is False  # rolled back with the hook
+            await (await model.find_or_fail(thing_id)).soft_delete()
+    assert await _left_behind(model, note, thing_id) == (False, ["a", "other"], [])
+
+
+@pytest.mark.parametrize("how", ["soft_delete", "save"])
+async def test_a_caught_hook_failure_leaves_nothing_behind_to_commit(
+    failing: tuple[type[Any], type[Any]], database: Database, how: str
+) -> None:
+    """The flip and the hook are one savepoint: a caller that catches the hook's error commits neither the flag
+    nor anything the hook wrote, and the record in memory says live again. Earlier work in the context stays."""
+    model, note = failing
+    thing_id = await _failing_world(model)
+    async with context(actor=SYSTEM, org=None):
+        await model(name="kept").save()  # written before, in the same context: committed
+        thing = await model.find_or_fail(thing_id)
+        thing.name = "renamed"  # part of the refused save: taken back with it
+        try:
+            if how == "soft_delete":
+                await thing.soft_delete()
+            else:
+                thing.is_deleted = True
+                await thing.save()
+        except InvalidInput:
+            pass
+        assert thing.is_deleted is False and thing.name == "a"
+    assert await _left_behind(model, note, thing_id) == (False, ["a", "kept", "other"], [])
 
 
 # --- uniqueness against soft-deleted rows --------------------------------------------------------------------
@@ -176,6 +229,28 @@ async def test_registering_with_a_soft_deleted_users_email_answers_email_taken(d
         await _register("Ada@example.test")
     assert str(refused.value) == EMAIL_TAKEN
     assert refused.value.details == {"email": "Already registered"}
+
+
+async def test_a_registration_losing_the_race_for_an_email_answers_email_taken(
+    database: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Another registration takes the address between the check and the insert: the unique key refuses the
+    insert, and the answer is still `EMAIL_TAKEN`, not a generic conflict."""
+    from bast.auth import actions
+
+    original = actions.hash_new_password
+
+    async def racing(password: str) -> str:
+        session = current_context().session
+        await session.execute(sa.insert(User.__table__).values(email="ada@example.test", password_hash="x", name="Ada"))
+        return await original(password)
+
+    monkeypatch.setattr(actions, "hash_new_password", racing)
+    with pytest.raises(InvalidInput) as refused:
+        await _register("ada@example.test")
+    assert str(refused.value) == EMAIL_TAKEN
+    assert refused.value.details == {"email": "Already registered"}
+    assert refused.value.database is not None  # the refusal is still named, without its values
 
 
 async def test_force_delete_frees_the_email(database: Database) -> None:
@@ -253,6 +328,8 @@ def test_migration_adds_is_deleted_to_the_three_tables_and_second_autogenerate_i
 
     registry.configure(features=frozenset(ALL_FEATURES))
     metadata = registry.metadata
+    # The worker's own database under xdist: tests/conftest.py's `pytest_configure` rewrites TEST_DATABASE_URL in
+    # each worker before any test runs, and `test_database_url` reads it when called.
     url = test_database_url(tmp_path)
     check_safe_to_empty(url, allowed_root=tmp_path)
 
@@ -296,6 +373,8 @@ def test_migration_adds_is_deleted_to_the_three_tables_and_second_autogenerate_i
             for column in columns:
                 operations.add_column(table, column)
         flags = [conn.execute(sa.select(tables[t].c.is_deleted)).scalars().all() for t in TABLES]
+        # Bast's autogenerate does not compare server defaults (`compare_server_default` is off), so an empty second
+        # run does not prove the default; the existing rows coming out live (`flags`) does.
         again = produce_migrations(configure(conn), metadata).upgrade_ops
         assert again is not None
         _drop_everything(conn)

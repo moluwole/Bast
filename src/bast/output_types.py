@@ -520,7 +520,7 @@ def _generate(root: _Node, plans: dict[type, _Plan], scan: bool) -> Callable[[An
     names: dict[type, str] = {cls: f"_o{index}" for index, cls in enumerate(plans)}
     constants: dict[str, Any] = {
         "_Failed": _Failed, "_DATETIME": datetime, "_UTC": UTC, "_odd_offset": _odd_offset, "_one_of": _one_of,
-        "_BYTES": bytes, "_utf8": _utf8, "_DECIMAL": Decimal, "_exponent": _exponent,
+        "_BYTES": bytes, "_utf8": _utf8, "_DECIMAL": Decimal,
     }
     lines: list[str] = []
 
@@ -553,7 +553,11 @@ def _generate(root: _Node, plans: dict[type, _Plan], scan: bool) -> Callable[[An
             case _Stamp(_, day, decimal):
                 lines.append(f"{pad}if {var} is None: raise _Failed")
                 if scan and decimal:  # `str` (Pydantic's JSON) and `decimal_text` (the doors') differ on it
-                    lines.append(f"{pad}if isinstance({var}, _DECIMAL) and _exponent({var}): raise _Failed")
+                    # Inlined, on every request that returns a Decimal: no function of ours, no Decimal method.
+                    lines.append(
+                        f"{pad}if ({var}.__class__ is _DECIMAL or isinstance({var}, _DECIMAL)) and "
+                        f"('E' in (_t := str({var})) or 'e' in _t): raise _Failed"
+                    )
                 elif scan and day:
                     lines.append(f"{pad}if isinstance({var}, _DATETIME): raise _Failed")
                 elif scan:
@@ -759,15 +763,6 @@ def _odd_offset(value: datetime) -> bool:
     such a value to the Python-mode path, whose writer does neither."""
     offset = value.utcoffset()
     return offset is None or bool(offset.seconds % 60 or offset.microseconds)
-
-
-def _exponent(value: Decimal) -> bool:
-    """Whether `str(value)` (Pydantic's JSON of a `Decimal`) has an exponent, which `format(value, "f")` (the
-    doors': `serialization.decimal_text`) does not: Python's own rule, an exponent above 0 or an adjusted
-    exponent below -6."""
-    if not value.is_finite():
-        return False
-    return cast(int, value.as_tuple().exponent) > 0 or value.adjusted() < -6
 
 
 def _one_of(value: Any, values: tuple[Any, ...]) -> bool:

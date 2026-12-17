@@ -186,13 +186,20 @@ async def test_graphql_subscription_spells_bigint_as_a_string(client: TestClient
 # --- one writer per type: the typed-result paths agree -------------------------------------------------------------
 
 
-def test_exponent_rule_matches_python() -> None:
-    from bast.output_types import _exponent  # pyright: ignore[reportPrivateUsage]
+def test_the_scan_sends_exactly_the_exponent_decimals_to_the_slow_path() -> None:
+    from bast.output_types import shape_check
 
+    check = shape_check(list[Decimal])
+    assert check is not None
     texts = ["1E+3", "0E-10", "-0", "-0E+3", "0.000001", "0.0000001", "1.50", "123", "1E-7", "12345678901234567.89",
              "NaN", "-Infinity", "1000000", "1.0E+7"]
     for text in texts:
-        assert _exponent(Decimal(text)) == ("E" in str(Decimal(text))), text
+        try:
+            check.scan([Decimal(text)])
+            scanned = True
+        except Exception:  # noqa: BLE001  (the scan's refusal: take the slow path)
+            scanned = False
+        assert scanned == (format(Decimal(text), "f") == str(Decimal(text))), text
 
 
 @dataclasses.dataclass

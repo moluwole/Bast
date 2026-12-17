@@ -341,7 +341,8 @@ number, problems = clean_phone_number("00234 801 234 5678")
 assert problems[0].code == "INVALID_PHONE_NUMBER"
 ```
 
-Spaces, dashes, dots and brackets are removed. A leading `00` is not read as `+`, and only ASCII digits
+Spaces, dashes, dots and round brackets are removed, and nothing else: a non-breaking hyphen, an en dash, a
+minus sign or square brackets make the number invalid. A leading `00` is not read as `+`, and only ASCII digits
 count. It checks the shape, not whether the number exists: that needs a numbering-plan library.
 
 Both are in the [reference](../reference/money-and-validation.md). For money, see

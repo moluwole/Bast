@@ -1,5 +1,6 @@
 """Input rules shared by every app: pure functions that return problems (`bast.problems.Problem`) and never
-raise for bad input, so an action can answer them as `user_errors`. No database access.
+raise for bad input, so an action can answer them as `user_errors`. A value of the wrong type, or a bad
+`max_length`, is a bug in the app and raises. No database access.
 
     text, problems = clean_text(name, field="name", label="a name", max_length=80)
     number, problems = clean_phone_number(phone)
@@ -106,8 +107,9 @@ def clean_text(raw: str, *, field: str, label: str, max_length: int) -> tuple[st
 def clean_phone_number(raw: str, *, field: str = "phoneNumber") -> tuple[str, list[Problem]]:
     """Return `(number, problems)`; the number is in E.164 form (`+2348012345678`).
 
-    The client sends the international form (a `+` and the country code). Spaces, dashes, dots and brackets, and
-    whitespace at either end, are removed. A leading `00` is not read as `+`, and only ASCII digits count:
+    The client sends the international form (a `+` and the country code). Only whitespace (anywhere), `-`, `.`
+    and round brackets are removed: a non-breaking hyphen, an en dash, a minus sign or square brackets make the
+    number invalid. A leading `00` is not read as `+`, and only ASCII digits count:
     full-width and Arabic-Indic digits are refused, not converted. Whether the number exists in its country needs
     a numbering-plan library and is not checked. A `raw` that is not a `str` raises `TypeError`."""
     if not isinstance(raw, str):  # pyright: ignore[reportUnnecessaryIsInstance]

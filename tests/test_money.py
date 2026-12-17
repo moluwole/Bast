@@ -196,7 +196,7 @@ def test_a_custom_currency_object_is_used_as_given() -> None:
 
 @pytest.mark.parametrize(
     ("code", "units"),
-    [("usd", 2), ("US", 2), ("USDD", 2), ("U1D", 2), ("", 2), ("ÜSD", 2), ("USD", 5), ("USD", -1), ("USD", True), ("USD", 1.0)],
+    [("usd", 2), ("US", 2), ("USDD", 2), ("U1D", 2), ("", 2), ("\u00dcSD", 2), ("USD", 5), ("USD", -1), ("USD", True), ("USD", 1.0)],
 )
 def test_currency_refuses_a_bad_code_or_minor_units(code: str, units: object) -> None:
     with pytest.raises(ValueError):

@@ -190,6 +190,10 @@ def test_clean_phone_number_returns_e164_without_separators(raw: str, expected: 
         "\uff0b\uff12\uff13\uff14\uff18\uff10\uff11\uff12\uff13\uff14\uff15\uff16\uff17\uff18",  # full-width
         "+\u0662\u0663\u0664\u0668\u0660\u0661\u0662\u0663\u0664\u0665\u0666\u0667\u0668",  # Arabic-Indic
         "+234801\u0662345678",  # one Arabic-Indic digit among ASCII ones
+        "+234\u2011801\u20112345678",  # non-breaking hyphens
+        "+234\u2013801\u20132345678",  # en dashes
+        "+234\u2212801\u22122345678",  # minus signs
+        "+234[801]2345678",  # square brackets
     ],
 )
 def test_clean_phone_number_refuses_what_is_not_e164(raw: str) -> None:
@@ -257,7 +261,12 @@ REPO = Path(__file__).resolve().parents[1]
 def test_the_sources_hold_no_invisible_characters() -> None:
     found = [
         f"{path.name}: U+{ord(char):04X}"
-        for path in (REPO / "src/bast/validation.py", Path(__file__))
+        for path in (
+            REPO / "src/bast/validation.py",
+            REPO / "src/bast/money.py",
+            Path(__file__),
+            REPO / "tests/test_money.py",
+        )
         for char in path.read_text(encoding="utf-8")
         if unicodedata.category(char) in ("Cf", "Zl", "Zp", "Cc") and char != "\n"
     ]

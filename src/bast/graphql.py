@@ -464,17 +464,23 @@ _SCALARS: Final[dict[object, ScalarDefinition]] = {
 UPLOAD_TYPE_NAME: Final = "Upload"
 
 
+_SCALAR_MARKERS: Final = ("bigint", "string")
+"""The `ApiMarker` kinds that decide a value's GraphQL type (`_value_type`): `BigInt`, and `AsString`."""
+
+
 def _strip_annotated(tp: Any) -> Any:
-    """`tp` without its `Annotated` wrappers, except a `BigInt` (its marker decides the scalar: `_value_type`)."""
+    """`tp` without its `Annotated` wrappers, except a `BigInt` or an `AsString` (its marker decides the scalar:
+    `_value_type`)."""
     marker = api_marker(tp)
-    return tp if marker is not None and marker.kind == "bigint" else bare(tp)
+    return tp if marker is not None and marker.kind in _SCALAR_MARKERS else bare(tp)
 
 
 def _marked(annotation: Any, info: Any) -> Any:
-    """A Pydantic field's annotation with its `BigInt` marker: Pydantic moves the marker of `BigInt` out of
-    `info.annotation` into `info.metadata`, and `_value_type` reads it from the annotation."""
+    """A Pydantic field's annotation with its `BigInt` or `AsString` marker: Pydantic moves the metadata of a
+    field's own `Annotated` out of `info.annotation` into `info.metadata`, and `_value_type` reads the marker from
+    the annotation."""
     for item in getattr(info, "metadata", ()):
-        if isinstance(item, ApiMarker) and item.kind == "bigint" and api_marker(annotation) is None:
+        if isinstance(item, ApiMarker) and item.kind in _SCALAR_MARKERS and api_marker(annotation) is None:
             return Annotated[annotation, item]
     return annotation
 
@@ -528,6 +534,8 @@ def _value_type(tp: Any) -> Any:
     marker = api_marker(tp)
     if marker is not None and marker.kind == "bigint":
         return BigIntScalar
+    if marker is not None and marker.kind == "string":  # `AsString`: the decimal (or base-10) string as it is
+        return str
     if tp is bool or tp is int or tp is float or tp is str:
         return tp
     if getattr(tp, "__bast_record_ref__", False):  # an id naming a record (`bast.models.ids.record_ref`)

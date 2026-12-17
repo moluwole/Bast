@@ -139,6 +139,27 @@ async def test_schema_has_bigint_scalar(client: httpx.AsyncClient) -> None:
     assert out["ofType"]["ofType"]["name"] == "BigInt"
 
 
+async def test_as_string_field(client: httpx.AsyncClient) -> None:
+    ledger = await _fields(client, "Ledger")
+    assert _named(ledger["shown"]) == ("String", True)
+    assert _named(ledger["amount"]) == ("Decimal", True)
+    body = await gql(
+        client, '{ __schema { mutationType { fields { name type { kind name ofType { name } } '
+        'args { name type { kind name ofType { kind name ofType { name } } } } } } } }'
+    )
+    fields = {f["name"]: f for f in body["data"]["__schema"]["mutationType"]["fields"]}
+    assert _named(fields["echoShown"]["args"][0]["type"]) == ("String", True)
+    assert _named(fields["echoShown"]["type"]) == ("String", False)
+    create = {a["name"]: a["type"] for a in fields["createLedger"]["args"]}
+    assert _named(create["shown"])[0] == "String"
+    made = await gql(client, 'mutation { createLedger(minor: "1", amount: "1", shown: "2.5") { shown } }')
+    assert made.get("errors") is None, made
+    assert made["data"]["createLedger"]["shown"] == "2.50"
+    echoed = await gql(client, 'mutation { echoShown(value: "1E+3") }')
+    assert echoed.get("errors") is None, echoed
+    assert echoed["data"]["echoShown"] == "1000"
+
+
 async def test_list_filter_uses_bigint(client: httpx.AsyncClient) -> None:
     body = await gql(
         client,

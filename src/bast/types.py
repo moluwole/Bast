@@ -61,8 +61,9 @@ def parse_bigint(value: object) -> int:
 
 
 def bigint_text(value: int) -> str:
-    """A `BigInt` as the base-10 string JSON and GraphQL carry (the function of its JSON-mode serializer)."""
-    return str(value)
+    """A `BigInt` as the base-10 string JSON and GraphQL carry (the function of its JSON-mode serializer, and of
+    every door's writer): an `int` subclass (an `IntEnum` member, a `bool`) as its number."""
+    return str(int(value))
 
 
 class _Refused:

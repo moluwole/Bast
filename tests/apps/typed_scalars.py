@@ -3,14 +3,15 @@
 
 Every door test of the G39 types serves this module. `Ledger` is listed, read, created and updated; the actions echo
 one value of each type, `big_int_result` returns a plain `int` that does not fit 32 bits and `big_int_overflow` a
-`BigInt` that does not fit 64."""
+`BigInt` that does not fit 64. `touch_ledger` tells a ledger's realtime subscribers it changed, and `Ledger` has the
+`updated` GraphQL subscription."""
 
 from decimal import Decimal
 from typing import Annotated, Any
 
 from pydantic import BaseModel
 
-from bast import Action, BigInt, Context, Model, policy
+from bast import Action, BigInt, Context, Model, policy, realtime
 from bast._context import Actor
 from bast.errors import InvalidInput
 from bast.types import AsString, Int32
@@ -30,6 +31,7 @@ class Ledger(Model):
         global_model = True
         expose = ["list", "get", "create", "update"]
         tools = ["list", "get", "create", "update"]
+        subscriptions = ["updated"]
 
 
 @policy("ledgers.list")
@@ -54,6 +56,16 @@ class EchoDecimal(Action):
     tool = True
 
     async def handle(self, ctx: Context, value: Decimal) -> Decimal:
+        return value
+
+
+class EchoShown(Action):
+    """Answer the decimal sent, carried as a string (`AsString`)."""
+
+    policy = "public"
+    tool = True
+
+    async def handle(self, ctx: Context, value: Annotated[Decimal, AsString]) -> Annotated[Decimal, AsString]:
         return value
 
 
@@ -138,3 +150,14 @@ class OwnIntError(Action):
 
     async def handle(self, ctx: Context) -> int:
         raise InvalidInput("Int cannot represent a thing of mine")
+
+
+class TouchLedger(Action):
+    """Tell a ledger's realtime subscribers it changed."""
+
+    policy = "public"
+
+    async def handle(self, ctx: Context, ledger_id: int) -> bool:
+        ledger = await Ledger.find_or_fail(ledger_id)
+        realtime.publish_record(ledger, event="touched")
+        return True

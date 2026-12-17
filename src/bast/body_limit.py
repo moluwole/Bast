@@ -29,9 +29,9 @@ never audited.
 import sys
 from typing import Final
 
-import orjson
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from bast import _json
 from bast.errors import ConfigurationError, TooLarge, public_code
 from bast.settings import Settings
 
@@ -153,7 +153,7 @@ class RequestBodyLimit:
 
 
 async def _refuse(exc: TooLarge, send: Send) -> None:
-    body = orjson.dumps({"error": {"code": public_code(exc.code), "message": str(exc), "details": None}})
+    body = _json.dumps({"error": {"code": public_code(exc.code), "message": str(exc), "details": None}})
     await send(
         {
             "type": "http.response.start",

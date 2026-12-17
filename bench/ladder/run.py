@@ -691,7 +691,7 @@ class Bench:
         info: dict[str, Any] = json.loads(sh("docker", "info", "--format", "{{json .}}"))
         cpu = self.exec_py("grep -m1 'model name' /proc/cpuinfo | cut -d: -f2; true").strip() or self.exec_py("uname -m")
         postgres = self.psql("SHOW server_version")
-        packages = ("Bast", "fastapi", "starlette", "granian", "sqlalchemy", "asyncpg", "pyjwt", "orjson", "celery",
+        packages = ("Bast", "fastapi", "starlette", "granian", "sqlalchemy", "asyncpg", "pyjwt", "pydantic-core", "celery",
                     "redis", "psycopg2-binary")
         script = (
             "import importlib.metadata as m, json, sys; out = {'Python': sys.version.split()[0]}\n"

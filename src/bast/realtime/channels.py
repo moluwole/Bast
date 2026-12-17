@@ -19,8 +19,8 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from typing import Any, Final
 
-import orjson
 
+from bast import _json
 from bast._context import current_context
 from bast.errors import ConfigurationError
 from bast.events import CREDENTIALS_CHANGED, register_builtin
@@ -113,7 +113,7 @@ def publish(
         )
     _check_event(event)
     try:  # taken now, as JSON: a change to `data` after this call is not sent
-        data = orjson.loads(dumps(data))
+        data = _json.loads(dumps(data))
     except (TypeError, ValueError) as exc:
         raise ConfigurationError(f"Data published to {channel!r} must be JSON: {exc}") from None
     organization = organization_id if organization_id is not None else ctx.organization_id

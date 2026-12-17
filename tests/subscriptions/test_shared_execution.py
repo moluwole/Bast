@@ -442,7 +442,7 @@ def test_variables_too_deep_to_key_never_share() -> None:
     from bast._graphql_subscriptions import document_key
 
     deep: Any = 1
-    for _ in range(300):  # deeper than orjson will write
+    for _ in range(300):  # deeper than the JSON codec will write
         deep = [deep]
     # Defence in depth: the door refuses a message nested past REQUEST_MAX_JSON_DEPTH (at most 200) before it
     # is decoded (closed 4400, tests/subscriptions/test_protocol.py), so variables this deep never get here.

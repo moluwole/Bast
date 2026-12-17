@@ -11,12 +11,11 @@ from typing import Any, Final
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import httpx
-import orjson
 import pytest
 from pydantic import SecretStr, ValidationError
 from starlette.applications import Starlette
 
-from bast import Bast
+from bast import Bast, _json
 from bast import settings as bast_settings
 from bast._context import context, system
 from bast.audit import AuditEntry
@@ -500,13 +499,25 @@ async def test_a_cross_site_refusal_is_the_mapped_forbidden(client: TestClient) 
     assert response.json()["error"]["message"] == "Cross-site request refused"
 
 
+def _tampered(signature: str) -> str:
+    """`signature` with its first character changed: one that started with `x` stayed the same when `x` was put
+    there, about one run in 64, and the link was served."""
+    return ("y" if signature[:1] == "x" else "x") + signature[1:]
+
+
+@pytest.mark.parametrize("signature", ["xAbC", "yAbC", "AbC", "x"])
+def test_a_tampered_signature_is_never_the_signature(signature: str) -> None:
+    assert _tampered(signature) != signature
+    assert _tampered(signature)[1:] == signature[1:]
+
+
 async def test_a_refused_storage_link_is_the_mapped_forbidden(tmp_path: Path, settings: Settings) -> None:
     configure_settings(settings.model_copy(update={"error_codes": UPPER}))
     disk = LocalDisk("local", tmp_path / "root", url="http://testserver", signing_key=b"k" * 32)
     await disk.put("a.txt", b"hello")
     link = urlsplit(await disk.download_link("a.txt"))
     query = dict(parse_qsl(link.query))
-    tampered = urlunsplit(link._replace(query=urlencode({**query, "signature": "x" + query["signature"][1:]})))
+    tampered = urlunsplit(link._replace(query=urlencode({**query, "signature": _tampered(query["signature"])})))
     app = Starlette(routes=storage_routes({"local": disk}))
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as http:
         assert (await http.get(urlunsplit(link))).content == b"hello"  # the link itself is good
@@ -569,7 +580,7 @@ async def test_error_codes_from_the_environment_rename_a_refusal(
 
 
 def _denial(rejected: WebSocketRejected) -> tuple[int | None, str]:
-    return rejected.status, orjson.loads(rejected.body)["error"]["code"]
+    return rejected.status, _json.loads(rejected.body)["error"]["code"]
 
 
 async def test_a_refused_realtime_origin_is_the_mapped_forbidden(client: TestClient) -> None:

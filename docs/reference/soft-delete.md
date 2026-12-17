@@ -20,7 +20,8 @@ raise `ConfigurationError` on a model without the mixin. `alive()` changes nothi
 
 ## DELETE_MODE
 
-`DELETE_MODE` is `soft` (the default) or `hard`. It decides what `delete()` does to a `SoftDelete` model, and so
-what the delete every door generates does. A model without the mixin always hard-deletes. `soft_delete()`,
+`DELETE_MODE` is `hard` (the default, `bast.settings.DEFAULT_DELETE_MODE`) or `soft`. It decides what `delete()` does
+to a `SoftDelete` model, and so what the delete every door generates does. Hard by default, so existing apps keep
+today's behaviour; set `DELETE_MODE=soft` to make plain deletes soft on opted-in models. A model without the mixin always hard-deletes. `soft_delete()`,
 `restore()` and `force_delete()` do what they say under either value. It is read each time `delete()` runs. See
 [Settings](settings.md).

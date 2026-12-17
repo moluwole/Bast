@@ -20,8 +20,8 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   `with_deleted()`, `only_deleted()` and `alive()` opt back in. A belongs-to to a deleted parent loads `None`.
   `soft_delete()`, `restore()` and `force_delete()` do what they say, send `deleted` or `created` to realtime, and
   repeating the first two does nothing. `delete()`, and so the delete every door generates, follows `DELETE_MODE`:
-  `soft` (the default) soft-deletes a `SoftDelete` model, `hard` removes the row; a model without the mixin always
-  hard-deletes. A plain `unique` value stays taken after a soft delete; a partial unique `Index` frees it on
+  `hard`, the default (`bast.settings.DEFAULT_DELETE_MODE`), removes the row, so existing apps keep today's
+  behaviour; `soft` makes plain deletes soft on opted-in models. A model without the mixin always hard-deletes. A plain `unique` value stays taken after a soft delete; a partial unique `Index` frees it on
   PostgreSQL, SQLite and SQL Server, and on MySQL and MariaDB a value held by a deleted row can never be reused.
   `TestFlag` adds a writable `is_test` column with no behaviour. See
   [Soft delete and stamps](https://bast.readthedocs.io/en/latest/how-to/soft-delete-and-stamps/).

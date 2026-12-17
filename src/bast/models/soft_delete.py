@@ -7,8 +7,9 @@
     await Product.with_deleted().get()   # every row
     await Product.only_deleted().get()   # deleted rows only
 
-`delete()` follows `DELETE_MODE` (`get_settings().delete_mode`, read when it runs): `soft`, the default, soft-deletes
-and `hard` hard-deletes. `soft_delete()`, `restore()` and `force_delete()` do what they say whatever the mode:
+`delete()` follows `DELETE_MODE` (`get_settings().delete_mode`, read when it runs): `hard`, the default
+(`bast.settings.DEFAULT_DELETE_MODE`), hard-deletes and `soft` soft-deletes. `soft_delete()`, `restore()` and
+`force_delete()` do what they say whatever the mode:
 
     await product.soft_delete()                               # is_deleted = True, saved
     await (await Product.with_deleted().where(id=id).first()).restore()   # is_deleted = False, saved
@@ -51,7 +52,8 @@ class SoftDelete(Model, abstract=True):
     _bast_server_defaults: ClassVar[dict[str, str]] = {"is_deleted": _FALSE}
 
     async def delete(self) -> None:
-        """Soft-delete this record under `DELETE_MODE=soft` (the default), hard-delete it under `hard`."""
+        """Hard-delete this record under `DELETE_MODE=hard` (the default, `DEFAULT_DELETE_MODE`), soft-delete it
+        under `soft`."""
         if get_settings().delete_mode == "soft":
             await self.soft_delete()
         else:

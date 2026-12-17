@@ -19,6 +19,9 @@ from bast._net import is_safe_endpoint
 
 DEFAULT_APP_URL: Final = "http://127.0.0.1:8000"
 
+DEFAULT_DELETE_MODE: Final[Literal["soft", "hard"]] = "hard"
+"""`Settings.delete_mode`'s default (`DELETE_MODE` unset). The code, the tests and the docs read it from here."""
+
 MAX_LOCK_TIMEOUT: Final = 2_147_483
 """The longest `DATABASE_LOCK_TIMEOUT` (seconds) every supported database accepts: SQL Server's LOCK_TIMEOUT and
 Postgres' lock_timeout are 32-bit milliseconds."""
@@ -171,9 +174,11 @@ class Settings(BaseSettings):
     every code is Bast's."""
     max_page_size: int = 100
     default_page_size: int = 25
-    delete_mode: Literal["soft", "hard"] = "soft"
-    """What a plain `.delete()` does to a `bast.SoftDelete` model, and so every door's generated delete
-    (`DELETE_MODE`): `soft`, it marks the row deleted, and every scoped read hides it; `hard`, it removes the row.
+    delete_mode: Literal["soft", "hard"] = DEFAULT_DELETE_MODE
+    """What a plain `.delete()` does to a `bast.SoftDelete` model (the built-in `User`, `Organization` and
+    `Membership` included), and so every door's generated delete (`DELETE_MODE`; unset, `DEFAULT_DELETE_MODE`):
+    `hard`, the default, it removes the row, so existing apps keep today's behaviour; `soft`, it marks the row
+    deleted, and every scoped read hides it.
     `soft_delete()`, `restore()` and `force_delete()` do what they say under either. A model without the mixin
     is always hard-deleted, whatever this says. Read when `.delete()` runs."""
     mail_mailer: str = "console"

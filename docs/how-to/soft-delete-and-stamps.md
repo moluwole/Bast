@@ -49,13 +49,13 @@ are covered in a later section of this page.
 
 ## Delete, restore and force delete
 
-3. **Call `delete()`, or one of the three explicit methods.** `delete()` follows `DELETE_MODE`, which is `soft`
-   unless you change it (see [DELETE_MODE](#delete_mode)). The explicit methods do what they say under either
-   mode:
+3. **Call `delete()`, or one of the three explicit methods.** `delete()` follows `DELETE_MODE`. By default
+   (`hard`, `bast.settings.DEFAULT_DELETE_MODE`) it removes the row; set `DELETE_MODE=soft` to make it soft-delete
+   (see [DELETE_MODE](#delete_mode)). The explicit methods do what they say under either mode:
 
     ```python
     async def examples(product: Product) -> None:
-        await product.delete()        # a soft delete under DELETE_MODE=soft (the default)
+        await product.delete()        # a hard delete by default; a soft delete under DELETE_MODE=soft
         await product.soft_delete()   # is_deleted = True, saved, whatever DELETE_MODE says
         deleted = await Product.with_deleted().where(id=product.id).first()
         assert deleted is not None
@@ -117,15 +117,16 @@ are covered in a later section of this page.
 
     ```python
     from bast import Settings
+    from bast.settings import DEFAULT_DELETE_MODE
 
-    assert Settings().delete_mode == "soft"
-    assert Settings(delete_mode="hard").delete_mode == "hard"
+    assert Settings().delete_mode == DEFAULT_DELETE_MODE  # "hard"
+    assert Settings(delete_mode="soft").delete_mode == "soft"
     ```
 
-    - `soft` is the default, because it only affects models that opted in, so an app without `SoftDelete` sees no
-      change. A developer who adds the mixin expects deletes to become soft without a second switch.
-    - `hard` makes a plain `delete()` remove the row, on every model. `soft_delete()` and `restore()` still work.
-      Use it where real deletes are wanted from the doors, such as a test run or an erasure job.
+    - `hard` is the default (`bast.settings.DEFAULT_DELETE_MODE`), so existing apps keep today's behaviour: a plain
+      `delete()`, and every door's delete, removes the row, on every model, the built-in `User`, `Organization`
+      and `Membership` included. `soft_delete()` and `restore()` still work, and rows they flag stay hidden.
+    - Set `DELETE_MODE=soft` to make plain deletes soft on the models that opted in.
     - The delete every door generates calls `delete()`, so it follows the setting on REST, GraphQL, MCP and the
       WebSocket. The answer and the audit entry do not change.
     - A model without `SoftDelete` always hard-deletes, whatever the mode. Setting `soft` while some models have

@@ -12,10 +12,12 @@ from typing import ClassVar, Final
 from bast.auth.models import User
 from bast.models.base import Model
 from bast.models.fields import field
+from bast.models.soft_delete import SoftDelete
 
 
-class Organization(Model):
-    """A tenant: every tenant model's rows belong to one organization."""
+class Organization(SoftDelete):
+    """A tenant: every tenant model's rows belong to one organization. A `SoftDelete` model: a soft-deleted
+    organization's slug stays taken until `force_delete()` removes the row."""
 
     name: str
     slug: str = field(unique=True, max_length=100)
@@ -33,12 +35,13 @@ class MembershipStatus:
     SUSPENDED: Final = "suspended"
 
 
-class Membership(Model):
+class Membership(SoftDelete):
     """A user's role in one organization (one membership per user and organization), and its status.
 
     Only an `active` membership lets the user act in the organization (`MembershipStatus`): a suspended one,
     or one with any other status, is refused exactly as no membership is, on every door. The column's
-    database default is `'active'` too, so a migration adding it to a table with rows makes them active."""
+    database default is `'active'` too, so a migration adding it to a table with rows makes them active.
+    A `SoftDelete` model: its `_bast_server_defaults` are merged with the mixin's (`is_deleted`)."""
 
     user: User
     user_id: int

@@ -14,12 +14,13 @@ from typing import TYPE_CHECKING, ClassVar, Literal
 
 from bast.models.base import Model
 from bast.models.fields import field
+from bast.models.soft_delete import SoftDelete
 
 if TYPE_CHECKING:
     from bast.organizations.models import Organization  # only with the `organizations` feature
 
 
-class User(Model):
+class User(SoftDelete):
     """An account that signs in with an email and a password (the `auth` feature).
 
     The password is stored only as an argon2 hash, in a hidden field. With `organizations`, a user's
@@ -33,6 +34,9 @@ class User(Model):
 
     `email_verified` is NULL for an account that predates email verification (or was made with it off):
     verified is `email_verified is not False`, so only an explicit False is unverified (`email_verified()`).
+
+    A user is a `SoftDelete` model: `delete()` follows `DELETE_MODE`, and a soft-deleted user's email stays taken
+    (registration answers `EMAIL_TAKEN`) until `force_delete()` removes the row.
     """
 
     email: str = field(unique=True, max_length=320)

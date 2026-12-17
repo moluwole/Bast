@@ -11,6 +11,7 @@ import pytest
 from bast import Settings
 from bast._context import context, system
 from bast.hooks import get_hooks
+from bast.settings import get_settings
 from bast.organizations import Organization
 from bast.testing import TestClient
 from tests.subscriptions.conftest import FEATURES, RecordingBroker
@@ -66,7 +67,8 @@ async def test_soft_delete_emits_deleted_and_restore_emits_created(capture: Reco
     assert capture.changes == [_change(org, "deleted", memo_id), _change(org, "created", memo_id)]
 
 
-async def test_plain_delete_under_soft_mode_emits_deleted(capture: RecordingBroker) -> None:
+async def test_plain_delete_under_soft_mode_emits_deleted(capture: RecordingBroker, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(get_settings(), "delete_mode", "soft")
     org = await _org("acme")
     memo_id = await _saved(org)
     capture.messages.clear()

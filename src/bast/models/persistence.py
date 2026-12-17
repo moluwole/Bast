@@ -99,6 +99,7 @@ async def save(obj: Model) -> None:
     was_attached = obj in session
     watched = bool(type(obj).__bast__.subscriptions)
     change = _change(obj) if watched else None  # read before the flush, which forgets what changed
+    flip = _flip(obj)
     refused: DatabaseRefusal | None = None
     try:
         if type(obj).__bast__.tenant:
@@ -117,6 +118,8 @@ async def save(obj: Model) -> None:
         refused = refusal_of(exc)
     if refused is not None:  # raised outside the `except`: no __cause__ or __context__ (the row's values)
         raise refused_input(f"This {type(obj).__name__} conflicts with existing data or is missing a required value", refused)
+    if flip is not None and (hook := getattr(type(obj), flip, None)) is not None:
+        await hook(obj, ctx)  # after the flush, in the same transaction: a failing hook fails the context with it
     if change is not None:
         record_change(obj, change)
 
@@ -126,6 +129,18 @@ def _saved_deleted(state: InstanceState[Any]) -> bool:
     history = state.attrs["is_deleted"].history
     saved = history.unchanged or history.deleted
     return bool(saved[0]) if saved else False
+
+
+def _flip(obj: Model) -> Literal["_bast_soft_deleted", "_bast_restored"] | None:
+    """The hook a save of `obj` runs, read before the flush: `_bast_soft_deleted` when it flags a saved row of a
+    soft-delete model deleted, `_bast_restored` when it flags one live again, none otherwise (a new row, a row whose
+    flag does not change, a model without the mixin). A model defines either hook as `async def (self, ctx)`."""
+    if not is_soft_delete(type(obj)):
+        return None
+    state: InstanceState[Any] = sa_inspect(obj)
+    if state.key is None or not state.attrs["is_deleted"].history.has_changes():
+        return None
+    return "_bast_soft_deleted" if state.dict.get("is_deleted") else "_bast_restored"
 
 
 def _change(obj: Model) -> Literal["created", "updated", "deleted"] | None:

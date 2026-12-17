@@ -109,7 +109,7 @@ async def test_delete_soft_deletes_under_soft_and_hard_deletes_under_hard(
 ) -> None:
     item = models["item"]
     soft, hard = await _item(models, "S1"), await _item(models, "H1")
-    assert settings.delete_mode == "soft"
+    monkeypatch.setattr(settings, "delete_mode", "soft")
     async with context(actor=SYSTEM, org=None):
         await (await item.find_or_fail(soft.id)).delete()
     assert await _flag(item, soft.id) is True
@@ -119,9 +119,11 @@ async def test_delete_soft_deletes_under_soft_and_hard_deletes_under_hard(
     assert await _flag(item, hard.id) is None
 
 
-async def test_plain_model_delete_is_hard_under_soft(models: dict[str, Any], database: Database, settings: Settings) -> None:
+async def test_plain_model_delete_is_hard_under_soft(
+    models: dict[str, Any], database: Database, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
     plain = models["plain"]
-    assert settings.delete_mode == "soft"
+    monkeypatch.setattr(settings, "delete_mode", "soft")
     async with context(actor=SYSTEM, org=None):
         record = plain(name="gone")
         await record.save()

@@ -293,7 +293,7 @@ async def _unique_slug(name: str) -> str:
 
     base = slugify(name)
     candidate, n = base, 1
-    while await Organization.where(slug=candidate).first() is not None:
+    while await Organization.with_deleted().where(slug=candidate).first() is not None:  # a soft-deleted one's too
         n += 1
         candidate = f"{base}-{n}"
     return candidate
@@ -304,7 +304,7 @@ async def _unique_slug(name: str) -> str:
 
 async def _create_user(email: str, password: str, name: str) -> User:
     """A new account, stored unverified when `EMAIL_VERIFICATION` is on (`_registered` then mails the link)."""
-    if await User.where(email=email).first() is not None:
+    if await User.with_deleted().where(email=email).first() is not None:  # a soft-deleted user's address stays taken
         raise InvalidInput(EMAIL_TAKEN, details={"email": "Already registered"})
     user = User(email=email, password_hash=await hash_new_password(password), name=name)
     if get_settings().email_verification != "off":

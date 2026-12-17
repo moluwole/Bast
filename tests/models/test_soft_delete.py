@@ -26,7 +26,7 @@ from bast.models.query import Query
 from bast.models.soft_delete import is_soft_delete
 from bast.organizations import Organization
 from bast.policies import scope
-from bast.settings import Settings
+from bast.settings import DEFAULT_DELETE_MODE, Settings
 from tests.conftest import ALL_FEATURES
 
 pytestmark = pytest.mark.filterwarnings("ignore:This declarative base already contains a class")
@@ -274,8 +274,10 @@ async def test_composed_mixins_keep_both_columns_and_defaults(models: dict[str, 
         assert [(r.name, r.is_test) for r in await both.query().get()] == [("raw", False)]
 
 
-def test_delete_mode_defaults_to_soft_reads_env_and_refuses_other_values(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_delete_mode_defaults_to_the_constant_reads_env_and_refuses_other_values(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("DELETE_MODE", raising=False)
+    assert Settings().delete_mode == DEFAULT_DELETE_MODE
+    monkeypatch.setenv("DELETE_MODE", "soft")
     assert Settings().delete_mode == "soft"
     monkeypatch.setenv("DELETE_MODE", "hard")
     assert Settings().delete_mode == "hard"

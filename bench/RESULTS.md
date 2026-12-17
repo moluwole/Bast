@@ -642,6 +642,37 @@ rungs, `--jobs 10000`, an AMD EPYC 7763 runner with 4 CPUs), committed as is: it
 ratios fail the build. That job took **47 minutes** of its 90 (rungs 1 to 5 alone take 21 to 23), so `--jobs 10000`
 stays. Its requests/s ratios are within 4% of the median of the seven CI runs below at every row.
 
+**Rungs 3 and 4** (17tnw2bug9n) come from workflow_dispatch run
+[49928404460](https://github.com/moluwole/Bast/actions/runs/49928404460) on main at `9cf45a1` (2026-12-16; rung 3 on an
+Intel Xeon 6975P-C, rung 4 on an AMD EPYC 7763), one of three dispatched together (49928375178, 49928389774). It is
+the one of the three closest to their per-row median on all four rows (within 0.4%; the other two are off by up to
+2.2%). Rung 3 approve 1.060 → **0.973**, rung 3 list 1.029 → **0.974**, rung 4 approve 1.054 → **1.053**, rung 4
+list 0.989 → **1.044**. The old rung 3 values were the 2026-12-06 draw, about 7% above where the code has read since
+2026-12-13. Rung 4 list is tighter, at the level of every run since #186 (median 1.048 there).
+
+**The approve misses of December (17tnw2bug9n).** PRs #144, #145 (bench files only) and #147 (docs only) failed the
+gate on `POST /api/orders/{id}/approve` at rungs 3, 4, 5 or 6 by 12% to 16%, and re-runs passed. Over 300 bench.yml
+runs (2026-12-05 to 2026-12-16):
+- **No single merge caused it.** Grouped by the main commit each run measured, the approve ratio (rungs 3 to 6, each
+  over its median) drifts from 1.03-1.04 on 2026-12-05/06 to 0.98-0.99 on 2026-12-11/14 and 0.94-0.96 on 2026-12-15/16.
+  It recovers to 1.00-1.02 after #183 (the membership query built once). No merge moves it more than the noise, #143
+  and #144 included. The list ratio drifts the same way, so the cost sits on the shared request path, and the drift
+  shows on every CPU model alike (EPYC 7763 rung 3 approve 1.057 to about 1.00).
+- **On Bast's side.** On EPYC 7763 between 2026-12-05/07 and 2026-12-13 on, Bast's median requests/s fell 6% at rung 3
+  approve and 3% at rung 4, against FastAPI -1.4% and +0.3% (Vera). That fits the many feature merges of that week
+  on the shared path, but it is a hypothesis, not a bisect.
+- **The approve baselines sat high.** Against the readings since 2026-12-13, the 2026-12-06 baseline was 6.5% to 8.2%
+  above the median at rungs 2, 3, 4 and 6 approve. So the gate tripped about 5% below where the code sat, not 12%.
+  With main's baselines, 30% of those 114 runs tripped somewhere on rungs 2 to 6. With #185's rung 2 and rung 6
+  values, 18% would trip; with rungs 3 and 4 as above as well, 6%. The rest is the tail noise that the second
+  attempt deals with ("A second attempt on a fresh runner").
+- **FastAPI is not pinned.** The ladder installs `.[dev]` with pip, so the rival's version moved under the ratio:
+  FastAPI 0.165.2 to 2026-12-08, 0.167.0 and 0.168.0 from 2026-12-11, and 0.168.1 from 2026-12-14. The per-run
+  `meta.versions` record it.
+
+The data (one row per run, shard and endpoint, with CPU model and commit) and the scripts behind these numbers are
+kept with the ticket.
+
 **Why a ratio and not absolute numbers.** Seven bench.yml runs on 2026-12-06 (runs 47628259521, 47629248492,
 47630703962, 47632090645, 47633248200, 47636681660, 47638035812) landed on three CPU models, and the CPU alone moves
 both apps' absolute numbers far past any useful tolerance. Bast's median requests/s:

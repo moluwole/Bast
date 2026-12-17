@@ -218,12 +218,42 @@ def drop_tables_whole(script: Any) -> None:
 
     - `key_app_wide_ai_limits`: the app-wide `bast_ai_limits` rows merged into one keyed 0;
     - `check_public_id_repeats`: a check for public ids held by more than one row, before a public id's key across
-      the whole table is added.
+      the whole table is added;
+    - `_drop_column_defaults`: a dropped column that has a database default is dropped with it on SQL Server.
     """
     for container in (*script.upgrade_ops_list, *script.downgrade_ops_list):
         container.ops = _without_index_drops_of_dropped_tables(container.ops)
+        container.ops = _drop_column_defaults(container.ops)
     key_app_wide_ai_limits(script)
     check_public_id_repeats(script)
+
+
+class DropColumnWithDefaultOp(alembic_ops.DropColumnOp):
+    """A `drop_column` of a column that has a database default, rendered with `mssql_drop_default=True`.
+
+    SQL Server keeps a default as a constraint of its own, named by the server when the column was added, and
+    refuses to drop a column one is on (error 5074); with the flag Alembic drops that constraint first. The other
+    databases ignore the flag, so the revision runs on every one."""
+
+
+def _drop_column_defaults(operations: list[Any]) -> list[Any]:
+    kept: list[Any] = []
+    for op in operations:
+        if isinstance(op, alembic_ops.ModifyTableOps):
+            op.ops = _drop_column_defaults(op.ops)
+        elif type(op) is alembic_ops.DropColumnOp:
+            column = op.to_column()  # the column as it was (from the database, or the revision's own add)
+            if column.server_default is not None:
+                op = DropColumnWithDefaultOp.from_column_and_tablename(op.schema, op.table_name, column)  # noqa: PLW2901
+        kept.append(op)
+    return kept
+
+
+@renderers.dispatch_for(DropColumnWithDefaultOp)
+def _render_drop_column_with_default(autogen_context: Any, op: DropColumnWithDefaultOp) -> str:
+    plain = alembic_ops.DropColumnOp(op.table_name, op.column_name, schema=op.schema, if_exists=op.if_exists)
+    text: str = renderers.dispatch(plain)(autogen_context, plain)
+    return f"{text[:-1]}, mssql_drop_default=True)"
 
 
 class PublicIdRepeatsCheckOp(alembic_ops.MigrateOperation):

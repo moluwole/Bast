@@ -752,13 +752,27 @@ def _declare(cls: type[Model], *, abstract: bool = False) -> None:
     registry.register(cls)
 
 
-STAMP_TARGET: Final = "User"
-"""The model every stamp references: the built-in user (`bast.auth.models.User`), named, never imported here."""
+_stamp_target: "type[Model] | None" = None
+"""Bast's built-in user (`bast.auth.models.User`), which every stamp references: set by `register_stamp_target` when
+that class is declared, since this layer never imports auth. Matched by identity, never by name: an app's own model
+called `User` is not it."""
+
+
+def register_stamp_target(model: "type[Model]") -> None:
+    """Record `model` as the one class a stamp may reference (`bast.auth.models` calls it for its `User`)."""
+    global _stamp_target
+    _stamp_target = model
+
+
+def _is_stamp_target(target_name: str) -> bool:
+    """Whether the model declared as `target_name` is Bast's built-in user itself (`register_stamp_target`)."""
+    return _stamp_target is not None and registry.models.get(target_name) is _stamp_target
 
 
 def _stamps(cls: type, fields: dict[str, FieldSpec], relations: "dict[str, Relation]") -> frozenset[str]:
     """The stamps `cls` declares or inherits (every `__bast_stamps__` in its MRO), each checked to be a nullable
-    belongs-to to `User` with `on_delete="set_null"`: a stamp holds a user's id, or nothing once that user is gone."""
+    belongs-to to Bast's built-in `User` (by identity) with `on_delete="set_null"`: a stamp holds a user's id, or
+    nothing once that user is gone."""
     names = frozenset[str]().union(
         *(cast("frozenset[str]", vars(klass).get("__bast_stamps__", frozenset[str]())) for klass in cls.__mro__)
     )
@@ -772,11 +786,11 @@ def _stamps(cls: type, fields: dict[str, FieldSpec], relations: "dict[str, Relat
             or relation.kind != "belongs_to"
             or not relation.nullable
             or relation.on_delete != "set_null"
-            or relation.target_name != STAMP_TARGET
+            or not _is_stamp_target(relation.target_name)
         ):
             raise ConfigurationError(
-                f"{where}: a stamp must be a nullable belongs-to to {STAMP_TARGET} with on_delete='set_null': "
-                f"declare it `{name}: {STAMP_TARGET} | None = field(on_delete=\"set_null\")`"
+                f"{where}: a stamp must be a nullable belongs-to to Bast's built-in User (bast.auth.User) with "
+                f"on_delete='set_null': declare it `{name}: User | None = field(on_delete=\"set_null\")`"
             )
     return names
 

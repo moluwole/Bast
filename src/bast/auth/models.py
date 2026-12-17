@@ -12,7 +12,7 @@ Memberships and invitations are the `organizations` feature's (`bast.organizatio
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
-from bast.models.base import Model
+from bast.models.base import Model, register_stamp_target
 from bast.models.fields import field
 from bast.models.soft_delete import SoftDelete
 
@@ -156,6 +156,9 @@ class ApiKey(Model):
     class Meta:
         global_model = True
         requires = ("auth",)
+
+
+register_stamp_target(User)  # the one class `created_by` and `updated_by` may reference (`bast.auth.stamps`)
 
 
 class UserRole(Model):

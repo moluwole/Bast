@@ -376,7 +376,7 @@ def test_a_broken_stamp_override_is_refused(declare: str, match: str) -> None:
         ("no_rule", r"BsNoRule\.created_by: a stamp must be a nullable belongs-to .*on_delete='set_null'"),
         ("cascade", r"BsCascade\.created_by: a stamp must be a nullable belongs-to .*on_delete='set_null'"),
         ("plain", r"BsPlain\.created_by: a stamp must be a nullable belongs-to"),
-        ("other_target", r"BsOther\.created_by: a stamp must be a nullable belongs-to to User"),
+        ("other_target", r"BsOther\.created_by: a stamp must be a nullable belongs-to to Bast's built-in User"),
         ("undeclared", r"BsUndeclared\.approved_by: __bast_stamps__ names a stamp with no such field"),
     ],
 )
@@ -467,3 +467,98 @@ async def test_a_held_stamp_record_is_not_left_stale(m: Shapes) -> None:
         assert note.updated_by_id == bob  # pyright: ignore[reportAttributeAccessIssue]
         assert "updated_by" not in sa.inspect(note).dict
     assert _stamps(await _row(m.Note, note.id)) == (ada, bob)
+
+
+def test_a_stamp_to_an_app_model_named_user_is_refused() -> None:
+    """Bast's built-in `User` is matched by identity, never by name: in an app whose own model is called `User` (Bast's
+    is set aside, as another app's would be), a stamp pointing at that model is refused."""
+    builtin = registry.models["User"]
+    with registry._registry_snapshot(keep=lambda model: model is not builtin):  # pyright: ignore[reportPrivateUsage]
+
+        class User(Model):  # an app's own model, in another module than bast.auth.models
+            name: str
+
+            class Meta:
+                table = "app_users"
+                global_model = True
+
+        with pytest.raises(ConfigurationError, match=r"BsLookalike\.created_by: a stamp must be .*Bast's built-in User"):
+
+            class BsLookalike(Model):
+                __bast_stamps__: ClassVar[frozenset[str]] = frozenset({"created_by"})
+                created_by: User | None = field(on_delete="set_null")
+
+
+def _relation_on_instance(record: Model, name: str) -> Any:
+    """What the instance holds for relation `name`: the record or None it holds, or `UNLOADED` when it holds none
+    (reading it then raises RelationNotLoaded): never a stale value."""
+    from bast.errors import RelationNotLoaded
+
+    try:
+        return getattr(record, name)
+    except RelationNotLoaded:
+        return UNLOADED
+
+
+UNLOADED = object()
+
+
+async def test_sqlalchemy_internal_pin_a_user_fills_a_created_by_given_none(m: Shapes) -> None:
+    """Pins `persistence._drop_held` (it edits `InstanceState.committed_state`, SQLAlchemy-internal): a new row given
+    `created_by=None` and saved by a user names that user, by id and through the relation, on the same instance
+    after the flush and on a fresh read."""
+    ada = await _user("ada@example.test")
+    async with _as(ada):
+        note = m.Note(text="a", created_by=None)
+        await note.save()
+        assert note.created_by_id == ada  # pyright: ignore[reportAttributeAccessIssue]
+        held = _relation_on_instance(note, "created_by")
+        assert held is UNLOADED or held.id == ada  # never None, never stale
+        assert (await note.related("created_by")).id == ada
+    async with _as(ada):
+        fresh = await m.Note.find_or_fail(note.id)
+        assert fresh.created_by_id == ada  # pyright: ignore[reportAttributeAccessIssue]
+        assert (await fresh.related("created_by")).id == ada
+    assert _stamps(await _row(m.Note, note.id)) == (ada, ada)
+
+
+@pytest.mark.parametrize("actor", [system("seed"), None], ids=["system", "no-context"])
+async def test_sqlalchemy_internal_pin_no_user_keeps_a_created_by_given_none(
+    m: Shapes, database: Database, actor: Actor | None
+) -> None:
+    """Pins `persistence._drop_held` the other way: with no user actor (a system one, or no context at all), a new row
+    given `created_by=None` stays None, by id and through the relation, on the instance and on a fresh read."""
+    if actor is None:
+        async with database.session() as session, session.begin():
+            note = m.Note(text="a", created_by=None)
+            session.add(note)
+            await session.flush()
+            assert note.created_by_id is None  # pyright: ignore[reportAttributeAccessIssue]
+            assert _relation_on_instance(note, "created_by") is None
+    else:
+        async with context(actor=actor, org=None):
+            note = m.Note(text="a", created_by=None)
+            await note.save()
+            assert note.created_by_id is None  # pyright: ignore[reportAttributeAccessIssue]
+            assert _relation_on_instance(note, "created_by") is None
+            assert await note.related("created_by") is None
+    async with context(actor=SYSTEM, org=None):
+        fresh = await m.Note.find_or_fail(note.id)
+        assert fresh.created_by_id is None  # pyright: ignore[reportAttributeAccessIssue]
+        assert await fresh.related("created_by") is None
+    assert _stamps(await _row(m.Note, note.id)) == (None, None)
+
+
+async def test_none_set_by_app_code_on_a_saved_row_is_kept(m: Shapes) -> None:
+    """The docstring's saved-row rule: `updated_by` set to None on a save is that save's value; `created_by` set to
+    None clears it (the flush only fills a new row's)."""
+    ada, bob = await _user("ada@example.test"), await _user("bob@example.test")
+    async with _as(ada):
+        note = m.Note(text="a")
+        await note.save()
+    async with _as(bob):
+        again = await m.Note.find_or_fail(note.id)
+        again.created_by_id = None  # pyright: ignore[reportAttributeAccessIssue]
+        again.updated_by_id = None  # pyright: ignore[reportAttributeAccessIssue]
+        await again.save()
+    assert _stamps(await _row(m.Note, note.id)) == (None, None)

@@ -528,7 +528,8 @@ def _stamp(session: Session, ctx: Context | None) -> None:
             continue
         state: InstanceState[Any] = sa_inspect(obj)
         new = state.key is None
-        if not new and not session.is_modified(obj):
+        # Only the row's own columns count: a has-many collection changed in memory (view-only today) is not a change.
+        if not new and not session.is_modified(obj, include_collections=False):
             continue
         if not resolved:
             user_id, resolved = stamp_user_id(ctx), True
@@ -540,19 +541,27 @@ def _stamp(session: Session, ctx: Context | None) -> None:
                 continue  # set by app code
             if not new and _changed(state, relation.column, name):
                 continue  # set by app code on this save
-            _drop_held(session, state, name)
+            _drop_held(session, state, name, user_id)
             setattr(obj, relation.column, user_id)
 
 
-def _drop_held(session: Session, state: InstanceState[Any], name: str) -> None:
-    """Forget the record (or None) relation `name` holds, which would disagree with the id the stamp writes (and, on
-    a new row, write its own over it): it is read again on use, as for a row just loaded."""
+def _drop_held(session: Session, state: InstanceState[Any], name: str, user_id: int | None) -> None:
+    """Forget the record (or None) relation `name` holds when it would disagree with the id the stamp writes (and, on
+    a new row, write its own over it): it is read again on use, as for a row just loaded. A held None with no user to
+    stamp agrees, and is kept."""
     if name not in state.dict:
+        return
+    if state.dict[name] is None and user_id is None:
         return
     if state.key is not None:
         session.expire(state.obj(), [name])
         return
-    del state.dict[name]  # pending: nothing to expire to; the relation is simply not loaded
+    # A pending row has nothing to expire to, so the held value is dropped by hand. `InstanceState.committed_state`
+    # is SQLAlchemy-internal (pinned below 2.2): an upgrade that changes it must break
+    # tests/auth/test_stamps.py::test_sqlalchemy_internal_pin_*, not production. The public alternatives do not work
+    # here: `del_attribute` records a change to None, whose many-to-one sync clears the FK the stamp just wrote, and
+    # `set_committed_value` leaves the relation reading None while the column names the user.
+    del state.dict[name]
     state.committed_state.pop(name, None)
 
 

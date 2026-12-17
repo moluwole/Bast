@@ -301,6 +301,60 @@ Raise when the call cannot go on (a missing note, a policy that says no). Return
 the form. [Two kinds of error](../reference/errors.md#two-kinds-of-error-raise-or-return) has the full
 comparison, every rule of an `ErrorCodes` class and the shape on every door.
 
+## Checking text and phone numbers
+
+Two checks that every app needs ship with Bast, so you do not write them again. Each returns `(value, problems)`
+and never raises for bad input, so an action can answer the problems as `user_errors`, as above. Import them from
+`bast.validation`.
+
+`clean_text` strips a required single-line value such as a name and refuses it when it is empty, too long,
+or holds a character that is invisible or reorders the text:
+
+```python
+from bast.validation import clean_phone_number, clean_text
+
+name, problems = clean_text("  Ada Lovelace ", field="name", label="a name", max_length=80)
+assert (name, problems) == ("Ada Lovelace", [])
+
+name, problems = clean_text("Ada\nLovelace", field="name", label="a name", max_length=80)
+assert problems[0].code == "INVALID_INPUT" and problems[0].field == "name"
+```
+
+It returns the text normalised to NFC, and counts the length of that form, so an `e` followed by a combining
+accent is one character. It refuses a control character (a line break, a tab, NUL), a lone surrogate, a line or
+paragraph separator, every invisible format character (a text-direction control or mark, a zero-width space, a
+byte order mark, a soft hyphen, a tag), a private-use character, an unassigned code point or noncharacter, a
+Hangul filler, the combining grapheme joiner, the two Khmer vowels Unicode says not to use (U+17B4 and U+17B5),
+the blank Braille pattern, and text with no letter or digit in it. The England, Scotland and Wales flag emoji are
+refused too, because they are built from tag characters. The two joiners, ZWNJ and ZWJ, are allowed: Persian
+and Indic names need them, and so do emoji such as a family. Variation selectors are allowed, because emoji,
+kanji variants and Mongolian need them.
+
+It does not catch everything that can mislead a reader: a letter from another script that looks like a Latin one
+(a Cyrillic `a` in `Ada`) passes, and so do variation selectors and stacked combining marks, which `max_length`
+bounds. A character newer than your Python's Unicode database
+counts as unassigned, so it is refused until you upgrade Python. A value far longer than `max_length` is refused
+before it is read through. A `raw` that is not a `str` raises `TypeError`, and a `max_length` that is not a whole
+number of at least 1 raises `ValueError`: those are bugs in your code, not bad input.
+
+`clean_phone_number` returns the number in E.164 form, a `+` and 8 to 15 digits, so
+at most `MAX_PHONE_LENGTH` (16) characters:
+
+```python
+number, problems = clean_phone_number("+234 (801) 234-5678")
+assert (number, problems) == ("+2348012345678", [])
+
+number, problems = clean_phone_number("00234 801 234 5678")
+assert problems[0].code == "INVALID_PHONE_NUMBER"
+```
+
+Spaces, dashes, dots and round brackets are removed, and nothing else: a non-breaking hyphen, an en dash, a
+minus sign or square brackets make the number invalid. A leading `00` is not read as `+`, and only ASCII digits
+count. It checks the shape, not whether the number exists: that needs a numbering-plan library.
+
+Both are in the [reference](../reference/money-and-validation.md). For money, see
+[Store and check money](../how-to/money.md).
+
 ## The other refusals
 
 Your code can raise `NotFound` and `PolicyDenied` in the same way (see [Errors](../actions.md#errors)),

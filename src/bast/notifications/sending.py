@@ -13,7 +13,7 @@ from enum import Enum
 from inspect import isawaitable
 from typing import TYPE_CHECKING, Any, Final
 
-from sqlalchemy import Dialect, insert, select
+from sqlalchemy import Dialect, false, insert, select
 from sqlalchemy.exc import IntegrityError
 
 from bast._context import Context, context, current_context, system
@@ -58,9 +58,10 @@ async def notify(
 ) -> None:
     """Send `notification` to `recipients`: a user, a user id, or an iterable of them.
 
-    Ids are looked up in one query: an unknown id is `InvalidInput` and nothing is sent. Inactive users are
-    skipped, repeats collapse (the first one's place is kept), and more than 1000 recipients is
-    `InvalidInput` (send a bigger fan-out in chunks, from a job). No recipients does nothing.
+    Ids are looked up in one query: an unknown id is `InvalidInput` and nothing is sent. Inactive and soft-deleted
+    users are skipped (a soft-deleted user's id is no unknown id), repeats collapse (the first one's place is kept),
+    and more than 1000 recipients is `InvalidInput` (send a bigger fan-out in chunks, from a job). No recipients
+    does nothing.
 
     `organization` is the one the in-app rows are sent in: by default the context's, None for personal rows
     (shown in every organization), or an organization's id, which may differ from the context's (a system job
@@ -181,12 +182,17 @@ def _returns_many(dialect: Dialect) -> bool:
 
 
 async def _check_members(ctx: Context, users: list["User"], organization: int) -> None:
-    """Every one of `users` must be a member of `organization` (one query), or InvalidInput naming those who are not."""
+    """Every one of `users` must be a member of `organization` (one query), or InvalidInput naming those who are not.
+
+    A soft-deleted membership is no membership. `users` are live accounts already (`_users` leaves out soft-deleted
+    users, whose memberships stay), so the users table is not read again."""
     from bast.organizations.models import Membership
 
     table = Membership.__table__
     ids = [user.id for user in users]
-    statement = select(table.c.user_id).where(table.c.organization_id == organization, table.c.user_id.in_(ids))
+    statement = select(table.c.user_id).where(
+        table.c.organization_id == organization, table.c.user_id.in_(ids), table.c.is_deleted == false()
+    )
     members = set((await ctx.session.execute(statement)).scalars().all())
     outsiders = [id for id in ids if id not in members]
     if outsiders:
@@ -239,16 +245,18 @@ def _wanted(recipients: "User | int | Iterable[User | int]") -> list["User | int
 
 
 async def _users(wanted: list["User | int"]) -> list["User"]:
-    """The active users `wanted` names, in order; an id that is no user is InvalidInput."""
-    from bast.auth.models import User
+    """The users `wanted` names that may be notified, in order; an id that is no user is InvalidInput. An
+    inactive or soft-deleted user is skipped, the two alike (`account_live`): a soft-deleted user's id is still a
+    user's, so it is read with the deleted rows."""
+    from bast.auth.models import User, account_live
 
     ids = [item if isinstance(item, int) else item.id for item in wanted]
-    found = {user.id: user for user in await User.where(id__in=ids).get()}
+    found = {user.id: user for user in await User.with_deleted().where(id__in=ids).get()}
     missing = [id for id in ids if id not in found]
     if missing:
         shown = ", ".join(str(id) for id in missing[:5])
         raise InvalidInput(f"No user with id {shown}{' and others' if len(missing) > 5 else ''}")
-    return [found[id] for id in ids if found[id].is_active]
+    return [found[id] for id in ids if account_live(found[id])]
 
 
 def _is_id(value: object) -> bool:

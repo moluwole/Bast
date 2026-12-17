@@ -247,6 +247,48 @@ def test_every_membership_statement_is_built_once(app_all: Bast, kind: str, by_k
     assert organization_request._statement(kind, by_key) is statement  # pyright: ignore[reportPrivateUsage]
 
 
+_ACCOUNT_STATEMENT = (
+    "SELECT users.is_active, users.is_deleted, users.session_generation, memberships.role, memberships.organization_id "
+    "FROM users LEFT OUTER JOIN (memberships JOIN organizations ON organizations.id = memberships.organization_id "
+    "AND organizations.is_deleted = false) ON memberships.user_id = users.id "
+    "AND memberships.organization_id = :organization AND memberships.status = :status_1 "
+    "AND memberships.is_deleted = false WHERE users.id = :user_id"
+)
+_MEMBER_STATEMENT = (
+    "SELECT memberships.role, memberships.organization_id "
+    "FROM memberships JOIN organizations ON organizations.id = memberships.organization_id "
+    "AND organizations.is_deleted = false WHERE memberships.user_id = :user_id "
+    "AND memberships.organization_id = :organization AND memberships.status = :status_1 "
+    "AND memberships.is_deleted = false"
+)
+
+
+@pytest.mark.parametrize(
+    ("kind", "by_key", "expected"),
+    [("account", False, _ACCOUNT_STATEMENT), ("account", True, _ACCOUNT_STATEMENT), ("member", False, _MEMBER_STATEMENT)],
+)
+def test_the_membership_statements_require_a_live_organization_and_membership(
+    app_all: Bast, kind: str, by_key: bool, expected: str
+) -> None:
+    """Still one statement (one round trip): the membership is joined to its organization, which must be live, and
+    must be active and live itself (17tnw2bu95x). The account outer-joins that inner join whole, so a deleted
+    organization or membership reads as no membership, and the account is still checked first."""
+    statement = organization_request._statement(kind, by_key)  # pyright: ignore[reportPrivateUsage]
+    assert " ".join(str(statement).split()) == expected
+
+
+async def test_a_member_of_a_soft_deleted_organization_is_denied_after_one_query(app_all: Bast, world: World) -> None:
+    async with context(actor=SYSTEM, org=None):
+        await (await Organization.find_or_fail(world.org)).soft_delete()
+    headers = {**bearer(world.member), "X-Organization": str(world.org)}
+    async with _client(app_all) as client:
+        response, counts = await count_during(app_all, lambda: client.get("/api/orders", headers=headers))
+        key_response, key_counts = await count_during(app_all, lambda: client.get("/api/orders", headers={"X-API-Key": world.key}))
+    assert (response.status_code, key_response.status_code) == (403, 403)
+    assert (counts.caller_checkouts, counts.caller_statements) == (1, 1)
+    assert (key_counts.caller_checkouts, key_counts.caller_statements) == (1, 1)
+
+
 async def test_a_stored_member_binds_its_values_to_one_statement(app_all: Bast, world: World) -> None:
     async with context(actor=SYSTEM, org=None):
         await Membership(user_id=world.outsider, organization_id=world.other_org, role="viewer").save()

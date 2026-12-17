@@ -1657,15 +1657,16 @@ async def _grant(app: Bast, email: str, role: str, organization: str | None) -> 
                 if await UserRole.where(user_id=user.id, role=role).first() is None:
                     await UserRole(user_id=user.id, role=role).save()
                 return f"Granted {role} to {email}"
-            from bast.organizations.models import Membership, Organization
+            from bast.organizations.models import Organization
 
             org = await Organization.where(slug=organization).first()
             if org is None:
                 raise GrantError(f"No organization with the slug {organization}")
-            membership = await Membership.where(user_id=user.id, organization_id=org.id).first()
-            if membership is None:
-                await Membership(user_id=user.id, organization_id=org.id, role=role).save()
-            else:
+            from bast.organizations.actions import restore_membership
+
+            # A removed member's soft-deleted row is restored (with `role`, active, joined now), as a fresh add.
+            membership, added = await restore_membership(user.id, org.id, role)
+            if not added:
                 membership.role = role
                 await membership.save()
             return f"Granted {role} to {email} in {organization}"

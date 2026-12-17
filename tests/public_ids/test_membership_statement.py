@@ -13,6 +13,11 @@ from tests.conftest import ALL_FEATURES
 from tests.support.membership_statements import caller_executions
 from tests.support.public_ids import make_member, public_shop
 
+LIVE_ORGANIZATION = (
+    "LEFT OUTER JOIN (memberships JOIN organizations ON organizations.id = memberships.organization_id "
+    "AND organizations.is_deleted = false)"
+)
+
 
 async def test_the_public_id_is_bound_to_one_statement(tmp_path: Path) -> None:
     async with public_shop(tmp_path) as app:
@@ -45,7 +50,10 @@ async def test_the_statement_follows_each_configuration(tmp_path: Path) -> None:
         by_key = organization_request._statement("account", by_key=True)  # pyright: ignore[reportPrivateUsage]
         assert public is not plain
         assert "organizations.uid = :organization" in str(public)
+        # Matched on the organization row the statement joins (it must be live): no subquery on organizations.
+        assert LIVE_ORGANIZATION in str(public) and "SELECT organizations.id" not in str(public)
         assert ".uid" not in str(by_key)
+        assert LIVE_ORGANIZATION in str(by_key)
     again = organization_request._statement("account", by_key=False)  # pyright: ignore[reportPrivateUsage]
     assert again is not public
     assert ".uid" not in str(again)

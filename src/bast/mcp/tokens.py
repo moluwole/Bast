@@ -214,19 +214,23 @@ async def _token_rows(prefix: str, *, organizations: bool) -> Sequence[Any]:
     joined = tokens.join(users, users.c.id == tokens.c.user_id)
     columns = [tokens.c.user_id, tokens.c.name, tokens.c.secret_hash, tokens.c.expires_at, *account_columns(users)]
     if organizations:
-        from bast.organizations.models import Membership, MembershipStatus
+        from bast.models import registry
+        from bast.organizations.models import Membership
+        from bast.organizations.request import live_membership, live_membership_join
 
         memberships = Membership.__table__
-        # A membership newer than the token is not the one it was minted under: leaving cuts a token off for good.
-        # One that is not active is not joined: a suspended member's token is refused as a non-member's is.
+        # A membership newer than the token is not the one it was minted under: leaving cuts a token off for good
+        # (re-adding a member restores the row joined anew). One that is not active and live, or whose organization
+        # is soft-deleted, is not joined: the token is refused as a non-member's is.
         on = and_(
             memberships.c.user_id == tokens.c.user_id,
             memberships.c.organization_id == tokens.c.organization_id,
             memberships.c.created_at <= tokens.c.created_at,
-            memberships.c.status == MembershipStatus.ACTIVE,
+            live_membership(memberships),
         )
+        member = live_membership_join(memberships, registry.models["Organization"].__table__)
         statement = select(*columns, tokens.c.organization_id, memberships.c.role).select_from(
-            joined.outerjoin(memberships, on)
+            joined.outerjoin(member, on)
         )
     else:
         user_roles = UserRole.__table__

@@ -116,20 +116,24 @@ def _account_columns() -> list[Any]:
 
 def _roles_join(statement: Any, base: Any, organization: Any, organizations: bool) -> Any:
     """`statement` selecting from `base` (the users table, or a join that includes it) left-joined to the user's
-    roles: app-wide ones without `organizations`, the active membership in `organization` (a column or a value)
-    with it."""
+    roles: app-wide ones without `organizations`, with it the active, live membership in `organization` (a column
+    or a value) of a live organization, as the organization step reads it (a suspended or soft-deleted membership,
+    or one of a soft-deleted organization, is as good as gone)."""
     users = User.__table__
     if organizations:
-        from bast.organizations.models import Membership, MembershipStatus
+        from bast.models import registry
+        from bast.organizations.models import Membership
+        from bast.organizations.request import live_membership, live_membership_join
 
         memberships = Membership.__table__
+        joined = live_membership_join(memberships, registry.models["Organization"].__table__)
         return statement.add_columns(memberships.c.role).select_from(
             base.outerjoin(
-                memberships,
+                joined,
                 and_(
                     memberships.c.user_id == users.c.id,
                     memberships.c.organization_id == organization,
-                    memberships.c.status == MembershipStatus.ACTIVE,  # a suspended one is as good as gone
+                    live_membership(memberships),
                 ),
             )
         )

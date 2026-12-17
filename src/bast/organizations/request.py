@@ -4,7 +4,7 @@ import re
 from dataclasses import replace
 from typing import Any, Final
 
-from sqlalchemy import BindParameter, Executable, and_, bindparam, select
+from sqlalchemy import BindParameter, Executable, and_, bindparam, false, select
 from starlette.datastructures import Headers as RequestHeaders
 
 from bast._context import Actor
@@ -27,7 +27,6 @@ from bast.errors import InvalidInput, Unauthenticated
 from bast.hooks import ActorResolver, Caller, CallerDenied, get_hooks, organization_refused, user_confirmed
 from bast.models.ids import (
     OrganizationClaim,
-    organization_condition,
     organization_public_id,
     organization_pk_statement,
     organization_public_statement,
@@ -58,8 +57,9 @@ class OrganizationStep:
 
     The `CallerDenied` refusals are `OrganizationNotFound` instead with `ORGANIZATION_REFUSAL=not_found`, and
     when the organization came from an action argument (`bast.hooks.organization_refused`). An organization
-    that does not exist is refused exactly as one the user is not a member of: the same query finds no
-    membership.
+    that does not exist, or is soft-deleted, is refused exactly as one the user is not a member of, and so is a
+    soft-deleted or suspended membership: the same query finds no live membership of a live organization. An API
+    key of a soft-deleted organization is refused by the `auth` step (`bast.auth.request`), in its own query.
     """
 
     def __init__(self, settings: Settings) -> None:
@@ -248,44 +248,63 @@ async def allowed_role(user_id: int, org_id: int, role: str | None) -> str | Non
 _STATEMENTS: dict[tuple[str, bool], tuple[tuple[Any, ...], Executable]] = {}
 
 
-def _organization_table(by_key: bool) -> tuple[str | None, Any]:
-    """The organization's public id field and its table, when a header's claim (`by_key=False`) is matched by
-    public id; `(None, None)` when the organization is matched by its primary key."""
-    public = None if by_key else organization_public_id()
-    if public is None:
-        return None, None
-    from bast.models import registry
+def _public_id(by_key: bool) -> str | None:
+    """The organization's public id field, when a header's claim (`by_key=False`) is matched by public id; None
+    when the organization is matched by its primary key."""
+    return None if by_key else organization_public_id()
 
-    return public, registry.models["Organization"].__table__
+
+def live_membership_join(memberships: Any, organizations: Any) -> Any:
+    """`memberships` joined to the organization each belongs to, when that organization is live: the membership a
+    request may act through needs a live organization (`Organization.is_deleted` false). Outer-join it whole, so
+    a membership of a soft-deleted organization joins as no membership does."""
+    return memberships.join(
+        organizations, and_(organizations.c.id == memberships.c.organization_id, organizations.c.is_deleted == false())
+    )
+
+
+def live_membership(memberships: Any) -> Any:
+    """The conditions on `memberships` of a membership a user may act through: active, and not soft-deleted."""
+    return and_(memberships.c.status == MembershipStatus.ACTIVE, memberships.c.is_deleted == false())
 
 
 def _statement(kind: str, by_key: bool) -> Executable:
     """The membership statement `kind` (`member` or `account`), built once for the current tables. Its
-    organization condition is `Membership.organization_id` against the bound `organization`: a primary key
-    (`by_key`), or a header's claim, matched by the organization's public id when it has one
-    (`bast.models.ids.organization_condition`)."""
+    organization condition is against the bound `organization`: `Membership.organization_id`, a primary key
+    (`by_key`), or a header's claim, matched by the organization's public id when it has one.
+
+    Either way the membership is joined to its organization, which must be live, and must itself be active and
+    live (`live_membership_join`, `live_membership`): a soft-deleted organization or membership is refused exactly
+    as no membership is, in the same one query. The `account` statement outer-joins that inner join whole
+    (`users LEFT JOIN (memberships JOIN organizations ON ...) ON ...`), so the account still comes back, and is
+    checked first, when there is no live membership. The public id is matched on the joined organization row
+    itself: no subquery."""
     users, memberships = User.__table__, Membership.__table__
-    public, organizations = _organization_table(by_key)
+    from bast.models import registry
+
+    organizations = registry.models["Organization"].__table__
+    public = _public_id(by_key)
     built_from = (users, memberships, public, organizations)
     cached = _STATEMENTS.get((kind, by_key))
     if cached is not None and all(a is b for a, b in zip(cached[0], built_from, strict=True)):
         return cached[1]
-    column = memberships.c.organization_id
     organization: BindParameter[Any] = bindparam("organization")
-    matches = column == organization if public is None else organization_condition(organization, column)
-    active = memberships.c.status == MembershipStatus.ACTIVE
+    matches = memberships.c.organization_id == organization if public is None else organizations.c[public] == organization
+    joined = live_membership_join(memberships, organizations)
     statement: Executable
     if kind == "member":
-        statement = select(memberships.c.role, memberships.c.organization_id).where(
-            memberships.c.user_id == bindparam("user_id"), matches, active
+        statement = (
+            select(memberships.c.role, memberships.c.organization_id)
+            .select_from(joined)
+            .where(memberships.c.user_id == bindparam("user_id"), matches, live_membership(memberships))
         )
     else:
-        on = and_(memberships.c.user_id == users.c.id, matches, active)
+        on = and_(memberships.c.user_id == users.c.id, matches, live_membership(memberships))
         statement = (
             select(
                 *account_columns(users), users.c.session_generation, memberships.c.role, memberships.c.organization_id
             )
-            .select_from(users.outerjoin(memberships, on))
+            .select_from(users.outerjoin(joined, on))
             .where(users.c.id == bindparam("user_id"))
         )
     _STATEMENTS[(kind, by_key)] = (built_from, statement)
@@ -340,10 +359,26 @@ async def resolve_stored_member(user_id: int, org_id: int) -> Actor:
     return Actor(type="user", id=str(user_id), roles=frozenset({role}))
 
 
+async def _check_organization_live(organization_id: int, actor: Actor) -> None:
+    """`CallerDenied` if organization `organization_id` is soft-deleted: one query, in a read-only lookup of its
+    own. An organization that does not exist is left as it was (nothing can be written in it)."""
+    from bast.models import registry
+
+    table = registry.models["Organization"].__table__
+    async with stored_actor_lookup():
+        rows = await lookup_rows(select(table.c.is_deleted).where(table.c.id == organization_id))
+    if rows and rows[0].is_deleted:
+        raise CallerDenied("This organization has been deleted", actor)
+
+
 class OrganizationActorResolver:
     """The `organizations` feature's `bast.hooks.ActorResolver`, wrapping the `auth` one (`inner`):
     a user in an organization must still be a member, and gets that membership's role. Everything
-    else is `inner`'s (an API key's organization is checked there, against the key's own)."""
+    else is `inner`'s (an API key's organization is checked there, against the key's own).
+
+    A soft-deleted organization refuses every stored actor in it (`CallerDenied`, as for a member who left): a
+    user's and an API key's in their own one query (their membership, or their key, joined to the organization),
+    any other actor (the system actor of a scheduled or `queue_as` job) by one more query."""
 
     def __init__(self, inner: ActorResolver) -> None:
         self.inner = inner
@@ -351,4 +386,7 @@ class OrganizationActorResolver:
     async def resolve(self, ref: ActorRef) -> Actor:
         if ref.type == "user" and ref.organization_id is not None:
             return await resolve_stored_member(stored_record_id(ref), ref.organization_id)
-        return await self.inner.resolve(ref)
+        actor = await self.inner.resolve(ref)
+        if ref.organization_id is not None and ref.type != "api_key":
+            await _check_organization_live(ref.organization_id, actor)
+        return actor

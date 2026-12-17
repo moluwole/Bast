@@ -7,17 +7,25 @@ them is exposed through CRUD; an invitation's token hash is `hidden`.
 """
 
 from datetime import datetime
-from typing import ClassVar, Final
+from typing import TYPE_CHECKING, ClassVar, Final
 
 from bast.auth.models import User
 from bast.models.base import Model
 from bast.models.fields import field
 from bast.models.soft_delete import SoftDelete
 
+if TYPE_CHECKING:
+    from bast._context import Context
+
 
 class Organization(SoftDelete):
     """A tenant: every tenant model's rows belong to one organization. A `SoftDelete` model: a soft-deleted
-    organization's slug stays taken until `force_delete()` removes the row."""
+    organization's slug stays taken until `force_delete()` removes the row.
+
+    A soft-deleted organization is refused at once wherever one is acted in (`bast.organizations.request`): its
+    members and API keys get the configured `ORGANIZATION_REFUSAL`, so its tenant rows are unreachable through
+    every door; the scheduler queues no per-organization fire for it, and the job runner refuses its queued jobs.
+    Its soft delete revokes nothing, so restoring it brings back its memberships and API keys as they were."""
 
     name: str
     slug: str = field(unique=True, max_length=100)
@@ -41,7 +49,12 @@ class Membership(SoftDelete):
     Only an `active` membership lets the user act in the organization (`MembershipStatus`): a suspended one,
     or one with any other status, is refused exactly as no membership is, on every door. The column's
     database default is `'active'` too, so a migration adding it to a table with rows makes them active.
-    A `SoftDelete` model: its `_bast_server_defaults` are merged with the mixin's (`is_deleted`)."""
+    A `SoftDelete` model: its `_bast_server_defaults` are merged with the mixin's (`is_deleted`). A soft-deleted
+    membership is refused as no membership is, from the next request on (`bast.organizations.request`), and the
+    reads that list or count members leave it out, as they leave out the memberships of a soft-deleted user.
+    Soft-deleting one revokes the member's MCP tokens in the organization and closes their realtime connections
+    there (`_bast_soft_deleted`); restoring it revives no token. Re-adding a member restores their soft-deleted row
+    as a fresh add would set it (`bast.organizations.actions.restore_membership`)."""
 
     user: User
     user_id: int
@@ -56,6 +69,19 @@ class Membership(SoftDelete):
     class Meta:
         global_model = True
         requires = ("organizations",)
+
+    async def _bast_soft_deleted(self, ctx: "Context") -> None:
+        """Run by `save()` when this membership is flagged soft-deleted, in the same transaction: delete the
+        member's personal MCP tokens in this organization (with `mcp`) and emit "member.removed"
+        (`organization_id`, `user_id`, `role`), so realtime re-checks their connections there at once, as for a
+        removal. A restore runs no hook and revives no token."""
+        from bast.hooks import get_hooks
+
+        if "mcp" in get_hooks().features:
+            from bast.mcp.tokens import delete_user_tokens  # only apps with the `mcp` feature have the table
+
+            await delete_user_tokens(ctx, self.user_id, self.organization_id)
+        ctx.emit("member.removed", {"organization_id": self.organization_id, "user_id": self.user_id, "role": self.role})
 
 
 class Invitation(Model):

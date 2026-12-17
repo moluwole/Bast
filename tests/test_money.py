@@ -160,6 +160,24 @@ def test_int_amounts() -> None:
         to_minor(10**30, "USD")
 
 
+@pytest.mark.parametrize("amount", [10**100000, -(10**100000)], ids=["positive", "negative"])
+def test_a_huge_int_fails_fast(amount: int) -> None:
+    started = time.perf_counter()
+    with pytest.raises(ValueError, match="amount is too large"):
+        to_minor(amount, "USD")
+    assert time.perf_counter() - started < 0.05
+
+
+def test_the_int_bound_counts_the_currency_s_places() -> None:
+    assert to_minor(MINOR_UNITS_MAX // 100, "USD") == MINOR_UNITS_MAX // 100 * 100
+    with pytest.raises(ValueError, match="amount is too large"):
+        to_minor(MINOR_UNITS_MAX // 100 + 1, "USD")
+    assert to_minor(MINOR_UNITS_MAX, "JPY") == MINOR_UNITS_MAX
+    assert to_minor(-MINOR_UNITS_MAX, "JPY") == -MINOR_UNITS_MAX
+    with pytest.raises(ValueError, match="amount is too large"):
+        to_minor(MINOR_UNITS_MAX + 1, "JPY")
+
+
 def test_bool_is_refused() -> None:
     with pytest.raises(TypeError):
         to_minor(True, "USD")

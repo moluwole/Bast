@@ -246,15 +246,21 @@ _lookup = currency  # `to_minor` and `from_minor` take a parameter called `curre
 
 
 def to_minor(amount: Decimal | int, currency: str | Currency) -> int:
-    """`amount` as a whole number of minor units: `Decimal("12.34")` USD is 1234, 500 JPY is 500.
+    """`amount` as a whole number of minor units: `Decimal("12.34")` USD is 1234, 500 JPY is 500. The sign is
+    kept: `Decimal("-12.34")` USD is -1234. To read an amount a client sent, use `clean_amount`.
 
     Exact and independent of the `decimal` context. A `ValueError` for a non-finite amount, one with more
     decimal places than the currency has (never rounded; trailing zeros are fine), or one whose minor units
-    do not fit 64 bits (`MINOR_UNITS_MAX`). A `TypeError` for a float, str or bool."""
+    do not fit 64 bits (`MINOR_UNITS_MAX`); an `int` is checked against that bound before its digits are read,
+    so a huge one is refused at once. A `TypeError` for a float, str or bool."""
     if isinstance(amount, bool) or not isinstance(amount, (Decimal, int)):  # pyright: ignore[reportUnnecessaryIsInstance]
         raise TypeError("amount must be a Decimal or an int")
     unit = _lookup(currency)
-    sign, digits, exp = (amount if isinstance(amount, Decimal) else Decimal(amount)).as_tuple()
+    if isinstance(amount, int):  # bounded before anything reads its digits, so a huge int is refused at once
+        if abs(amount) > MINOR_UNITS_MAX // 10**unit.minor_units:
+            raise ValueError("amount is too large")
+        return amount * 10**unit.minor_units
+    sign, digits, exp = amount.as_tuple()
     if not isinstance(exp, int):
         raise ValueError("amount must be finite")
     shift = exp + unit.minor_units

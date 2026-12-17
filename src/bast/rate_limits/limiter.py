@@ -16,8 +16,7 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Final
 
-import orjson
-
+from bast import _json
 from bast._action_chain import ActionCall, ActionMiddleware, CallNext
 from bast._client import address_bucket
 from bast._context import Actor
@@ -77,12 +76,13 @@ def _canonical_credential(header: str, value: str) -> str:
 
 
 def _encode(value: object) -> str:
-    """A stable text for a non-string input value: JSON with sorted keys, so key order does not matter. orjson
-    first; what it cannot encode (an int beyond 64 bits) goes through the stdlib `json`, and what neither can
-    (keys of mixed types) falls back to `repr`, so the value is still counted rather than turning the request
+    """A stable text for a non-string input value: JSON with sorted keys, so key order does not matter, spelled
+    as orjson spelled it (`_json.canonical`, so a counter keeps its key across versions). What that cannot write
+    (an int beyond 64 bits, keys that would be written alike) goes through the stdlib `json`, and what neither
+    can falls back to `repr`, so the value is still counted rather than turning the request
     into a server error."""
     try:
-        return orjson.dumps(value, option=orjson.OPT_SORT_KEYS | orjson.OPT_NON_STR_KEYS, default=str).decode()
+        return _json.dumps(_json.canonical(value, str, non_str_keys=True), sort_keys=True).decode()
     except TypeError:
         pass
     try:
@@ -181,7 +181,7 @@ class Limiter:
             # apart: no value can be crafted to read as another part.
             identity = (limit.count, limit.period, limit.burst_size, values)
             digest = hashlib.blake2b(
-                orjson.dumps(identity), key=self._config.digest_key or b"", digest_size=16
+                _json.dumps(identity), key=self._config.digest_key or b"", digest_size=16
             ).hexdigest()
             key = f"{self._config.shared.get(call.action, call.action)}:{digest}"
             # Two limits that count the same thing at the same rate (`ip` and `credential` for an anonymous

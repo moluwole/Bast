@@ -1266,7 +1266,7 @@ SQLAlchemy's default connection pool on asyncpg.
 
 What the FastAPI side does **not** do: no generic pipeline or registry lookups, no per-request
 Context or contextvars, no ORM identity map or unit of work (SQLAlchemy Core rows only), no event
-bus, no pydantic response validation (it writes JSON directly with orjson, as Bast does), no
+bus, no pydantic response validation (it writes JSON directly, with orjson until 17tnw2bu3tw and with pydantic_core's `to_json` since, as Bast does), no
 GraphQL door, no `via`/actor bookkeeping beyond the audit columns it writes, and no input redaction
 in the audit `inputs`. It is the fastest straightforward way we know to do the same work by
 hand, and a team would normally write less of it carefully. What Bast does not do that a

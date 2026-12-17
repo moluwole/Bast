@@ -165,6 +165,13 @@ id (GraphQL `ID`), their answers carry public ids, `notifications`' `next_before
 and a search filter on a belongs-to takes the target's public id, with its facets counted by it. A client that sent or stored an integer for any of them
 sends the public id instead.
 
+### Bast no longer installs orjson
+
+**Likelihood of impact: low.** Bast's JSON is pydantic_core's now (orjson had four advisories with no fixed
+release), and orjson is no longer one of its dependencies. What clients see does not change. If your own code
+imports `orjson` and your project relied on Bast to install it, add it to your own dependencies, or move to
+pydantic_core's `from_json` and `to_json` (installed with Pydantic).
+
 ### Public ids unique across the whole table
 
 **Likelihood of impact: high** for an app with [public ids](../models.md#public-ids) on a model that belongs to

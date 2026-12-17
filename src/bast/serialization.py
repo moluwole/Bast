@@ -31,10 +31,10 @@ import types
 import typing
 from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, cast
 
-import orjson
 from pydantic import BaseModel, TypeAdapter
 from pydantic_core import PydanticSerializationError, to_jsonable_python
 
+from bast import _json
 from bast._lazy import is_model_class, is_model_instance, page_class
 
 if TYPE_CHECKING:
@@ -226,29 +226,10 @@ def dumps(value: object) -> bytes:
 
 def encode(values: Any) -> bytes:
     """Plain JSON values (what `to_jsonable` and `json_values` give) as JSON bytes: the one encoder of this module.
-    An `int` beyond 64 bits is written as a number, as Pydantic's JSON writes it (the encoder takes 64 bits: such
-    a value is written by `_big_ints`, only once the encoder refused it)."""
-    try:
-        return orjson.dumps(values)
-    except TypeError:
-        return orjson.dumps(_big_ints(values))  # anything else it cannot write is refused again
-
-
-_INT64: Final = (-(2**63), 2**64 - 1)
-
-
-def _big_ints(value: Any) -> Any:
-    """`value` with each `int` beyond 64 bits as its digits, written by the encoder as they are (containers are
-    copied, never changed in place)."""
-    kind = type(value)  # pyright: ignore[reportUnknownVariableType]
-    if kind is int:
-        low, high = _INT64
-        return value if low <= value <= high else orjson.Fragment(str(value).encode())
-    if kind is dict:
-        return {key: _big_ints(item) for key, item in cast(dict[Any, Any], value).items()}
-    if kind is list or kind is tuple:
-        return [_big_ints(item) for item in cast(list[Any], value)]
-    return value
+    An `int` beyond 64 bits is written as a number, as Pydantic's JSON writes it (`bast._json.dumps` writes it as
+    its digits). It gets plain values only: a key that is not a string, bytes or a set would be written as
+    pydantic_core writes them, where orjson refused them."""
+    return _json.dumps(values)
 
 
 # --- a Python-mode dump as JSON values -----------------------------------------------------------------

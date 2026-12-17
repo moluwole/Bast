@@ -6,12 +6,11 @@ import sys
 from collections.abc import AsyncIterator
 from typing import Any
 
-import orjson
 import pytest
 from mcp.types import TextContent, Tool
 from starlette.datastructures import Headers
 
-from bast import Bast, Settings
+from bast import Bast, Settings, _json
 from bast.database import engine as bast_db
 from bast.mcp.door import call_tool
 from tests.support.mcp import error, http, mcp_client, running
@@ -42,7 +41,7 @@ async def test_tools_list_has_output_schema(typed: Bast) -> None:
     assert schema is not None
     assert schema["type"] == "object"  # MCP requires an object at the root
     assert set(schema["properties"]) == {"depot", "errors"}
-    assert "DepotError" in orjson.dumps(schema).decode()
+    assert "DepotError" in _json.dumps(schema).decode()
 
 
 async def test_a_self_referencing_root_has_an_object_output_schema(typed: Bast) -> None:
@@ -74,7 +73,7 @@ async def test_tool_call_structured_content_matches_text_and_rest(typed: Bast) -
     [item] = result.content
     assert isinstance(item, TextContent)
     assert result.structured_content is not None
-    assert result.structured_content == orjson.loads(item.text)
+    assert result.structured_content == _json.loads(item.text)
     assert over_rest.status_code == 200, over_rest.text
     assert result.structured_content == over_rest.json()
     assert result.structured_content["depot"]["name"] == "North"
@@ -89,9 +88,9 @@ async def test_hidden_field_absent_in_structured_content(typed: Bast) -> None:
     assert isinstance(item, TextContent)
     assert "secret_code" not in item.text and "s3cr3t-code" not in item.text
     assert result.structured_content is not None
-    assert "secret_code" not in orjson.dumps(result.structured_content).decode()
-    assert "s3cr3t-code" not in orjson.dumps(result.structured_content).decode()
-    assert "secret_code" not in orjson.dumps(tools["create_depot"].output_schema).decode()
+    assert "secret_code" not in _json.dumps(result.structured_content).decode()
+    assert "s3cr3t-code" not in _json.dumps(result.structured_content).decode()
+    assert "secret_code" not in _json.dumps(tools["create_depot"].output_schema).decode()
 
 
 async def test_leaf_tool_has_no_structured_content(typed: Bast) -> None:
@@ -106,7 +105,7 @@ async def test_dict_for_a_model_is_refused_and_leaks_nothing(typed: Bast, caplog
         result = await call_tool("summarize_wrongly", {}, NO_HEADERS, typed.settings)
     assert error(result)["code"] == "internal_error"
     assert result.structured_content is None
-    text = orjson.dumps([c.model_dump() for c in result.content]).decode()
+    text = _json.dumps([c.model_dump() for c in result.content]).decode()
     assert "leaked_key" not in text and "inferred-value" not in text and "North" not in text
     assert "inferred-value" not in caplog.text
 

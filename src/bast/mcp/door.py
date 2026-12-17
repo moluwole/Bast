@@ -38,17 +38,16 @@ from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext
 from typing import Any, Final, cast
 
-import orjson
 from mcp.server.context import ServerRequestContext
 from mcp.server.lowlevel import Server
 from mcp.server.streamable_http_manager import StreamableHTTPASGIApp, StreamableHTTPSessionManager
 from mcp.types import CallToolRequestParams, CallToolResult, ListToolsResult, PaginatedRequestParams, TextContent, Tool
-from pydantic_core import from_json
 from starlette.datastructures import Headers
 from starlette.requests import Request
 from starlette.responses import Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from bast import _json
 from bast.actions import ActionSpec, runs_with
 from bast.cors import url_origin
 from bast.doors import audit_refused_caller, error_details, resolve_caller, retry_after, run_served
@@ -198,8 +197,8 @@ def _envelope_rejection(body: bytes, max_depth: int) -> dict[str, Any] | None:
     if too_deep(body, max_depth):
         return _too_deep(max_depth)
     try:
-        decoded: object = orjson.loads(body)
-    except orjson.JSONDecodeError:
+        decoded: object = _json.loads(body)
+    except _json.JSONDecodeError:
         return _PARSE_ERROR
     if not isinstance(decoded, dict):
         return _INVALID_REQUEST
@@ -251,9 +250,9 @@ async def _call(
         body: bytes = await run_served(
             spec, arguments or {}, caller, via="tool", headers=headers, client=client, render=renderer_of(spec)
         )
-        # (`pydantic_core.from_json` keeps an int beyond 64 bits exact, where orjson reads it as a float: the
-        # structured content is the same JSON as the text item)
-        structured = from_json(body) if declares_output_schema(spec) else None
+        # (`loads_exact` keeps an int beyond 64 bits exact, where `loads` reads it as a float: the structured
+        # content is the same JSON as the text item)
+        structured = _json.loads_exact(body) if declares_output_schema(spec) else None
         return CallToolResult(content=[TextContent(type="text", text=body.decode())], structured_content=structured)
     except BastError as exc:
         return _bast_error(exc, spec.name)
@@ -291,4 +290,4 @@ def _internal_error() -> CallToolResult:
 
 
 def _error(content: dict[str, Any]) -> CallToolResult:
-    return CallToolResult(is_error=True, content=[TextContent(type="text", text=orjson.dumps(content).decode())])
+    return CallToolResult(is_error=True, content=[TextContent(type="text", text=_json.dumps(content).decode())])

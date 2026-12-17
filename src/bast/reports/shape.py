@@ -21,7 +21,7 @@ from pydantic import BaseModel, ConfigDict, SerializerFunctionWrapHandler, model
 from bast import _json
 from bast._lazy import is_model_instance
 from bast.errors import ConfigurationError
-from bast.serialization import _datetime, to_jsonable  # pyright: ignore[reportPrivateUsage]
+from bast.serialization import _datetime, stored_jsonable  # pyright: ignore[reportPrivateUsage]
 
 type ColumnType = Literal["string", "integer", "number", "decimal", "boolean", "date", "datetime"]
 
@@ -198,10 +198,11 @@ def _spell(value: Any) -> bytes:
 
 
 def _split_key(value: Any) -> str:
-    """A split value's series key: a string as it is, anything else spelled as JSON (see `Series`)."""
+    """A split value's series key: a string as it is, anything else spelled as JSON (see `Series`), a `Decimal` by
+    `str` (`stored_jsonable`), so `Decimal("1E+3")` and `Decimal("1000")` stay two series, as they always were."""
     if isinstance(value, str):
         return value
-    return _json.dumps(to_jsonable(value)).decode()
+    return _json.dumps(stored_jsonable(value)).decode()
 
 
 _ABSENT: Final = object()

@@ -4,7 +4,8 @@
 Every door test of the G39 types serves this module. `Ledger` is listed, read, created and updated; the actions echo
 one value of each type, `big_int_result` returns a plain `int` that does not fit 32 bits and `big_int_overflow` a
 `BigInt` that does not fit 64. `touch_ledger` tells a ledger's realtime subscribers it changed, and `Ledger` has the
-`updated` GraphQL subscription."""
+`updated` GraphQL subscription. `bigint_or_text`, `bigint_or_int`, `bigint_or_line` and `bigint_pair` hold a `BigInt` in
+a union or a fixed tuple; `bigint_none` answers `None` where a `BigInt` is declared."""
 
 from decimal import Decimal
 from typing import Annotated, Any
@@ -161,3 +162,58 @@ class TouchLedger(Action):
         ledger = await Ledger.find_or_fail(ledger_id)
         realtime.publish_record(ledger, event="touched")
         return True
+
+
+class BigintOrText(Action):
+    """Answer a `BigInt` or a string, as asked."""
+
+    policy = "public"
+    tool = True
+    mutates = False
+
+    async def handle(self, ctx: Context, text: bool = False) -> BigInt | str:
+        return "x" if text else 2**63 - 1
+
+
+class BigintOrInt(Action):
+    """Answer an `int` where the declared type is `BigInt | int`."""
+
+    policy = "public"
+    tool = True
+    mutates = False
+
+    async def handle(self, ctx: Context) -> BigInt | int:
+        return 2**63 - 1
+
+
+class BigintOrLine(Action):
+    """Answer a `BigInt` or a `LedgerLine`, as asked."""
+
+    policy = "public"
+    tool = True
+    mutates = False
+
+    async def handle(self, ctx: Context, line: bool = False) -> BigInt | LedgerLine:
+        return LedgerLine(minor=-(2**63), amount=Decimal("1")) if line else -(2**63)
+
+
+class BigintPair(Action):
+    """Answer a fixed tuple of a `BigInt` and an `int`."""
+
+    policy = "public"
+    tool = True
+    mutates = False
+
+    async def handle(self, ctx: Context) -> tuple[BigInt, int]:
+        return (2**63 - 1, 7)
+
+
+class BigintNone(Action):
+    """Answer `None` where a `BigInt` (not optional) is declared."""
+
+    policy = "public"
+    tool = True
+    mutates = False
+
+    async def handle(self, ctx: Context) -> BigInt:
+        return None  # pyright: ignore[reportReturnType]  (the mismatch under test)

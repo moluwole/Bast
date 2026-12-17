@@ -77,6 +77,25 @@ def to_jsonable(value: object) -> Any:
     raise TypeError(f"Cannot serialize a value of type {type(value).__name__}")
 
 
+def stored_jsonable(value: object) -> Any:
+    """`value` as `to_jsonable` gives it, but a `Decimal` (also in a dict, list or tuple) as `str(value)`: the
+    spelling of stored state built from JSON values (the cache's value form, the report cache key), which a
+    door's spelling (`decimal_text`) must not change, nor merge (`Decimal("1E+3")` and `Decimal("1000")` keep
+    their own)."""
+    if isinstance(value, Decimal):
+        return str(value)
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for key, item in cast(dict[object, object], value).items():
+            if not isinstance(key, str):
+                raise TypeError(f"Cannot serialize a dict key of type {type(key).__name__}")
+            out[key] = stored_jsonable(item)
+        return out
+    if isinstance(value, list | tuple):
+        return [stored_jsonable(item) for item in cast(list[object] | tuple[object, ...], value)]
+    return to_jsonable(value)
+
+
 def decimal_text(value: Decimal) -> str:
     """A `Decimal` as every door writes it, the one place that decides it: `format(value, "f")`, never an exponent
     (`Decimal("1E+3")` is `"1000"`), its scale and a `-0` kept as Python gives them. Not the spelling of stored
@@ -406,7 +425,23 @@ class _Fields:
     cls: type
 
 
-type _ConvertNode = _Leaf | _List | _AsList | _DictValues | _Fields
+@dataclass(frozen=True, slots=True)
+class _Tuple:
+    """A fixed `tuple[A, B, ...]` holding a `BigInt`, written as a list, each position by its node (if any)."""
+
+    items: "tuple[_ConvertNode | None, ...]"
+
+
+@dataclass(frozen=True, slots=True)
+class _Union:
+    """A union holding a `BigInt`: its value converted by the first member whose dump it can be, told apart by the
+    dump's class (`int`: a `BigInt` member, so any `int` there is its string; `list`; `dict`, when one member alone
+    dumps one; another sequence), anything else by `json_values`."""
+
+    choices: "tuple[tuple[str, _ConvertNode], ...]"
+
+
+type _ConvertNode = _Leaf | _List | _AsList | _DictValues | _Fields | _Tuple | _Union
 
 _ANY: Final = _Leaf("any")
 
@@ -495,7 +530,10 @@ class _Converter:
             converts = [self.compile(arg) for arg in args if arg is not type(None)]
             if all(convert is None for convert in converts):
                 return None
-            return converts[0] if len(converts) == 1 else self.any()
+            if len(converts) == 1:
+                return converts[0]
+            written_whole = self.any()  # Pydantic's JSON picks a member its own way (`int | BigInt`: a number)
+            return written_whole if self.verify or not holds_bigint(tp) else _union(converts)
         if tp is datetime:
             return self.leaf("datetime")
         if tp is date:
@@ -511,6 +549,11 @@ class _Converter:
         if origin is list and len(args) == 1:
             item = self.compile(args[0])
             return None if item is None else _List(item)
+        if origin is tuple and args and args[-1] is not Ellipsis and args != ((),):
+            written_whole = self.any()
+            if self.verify or not holds_bigint(tp):
+                return written_whole
+            return _Tuple(tuple(self.compile(arg) for arg in args))
         if origin in (set, frozenset) or (origin is tuple and len(args) == 2 and args[1] is Ellipsis):
             item = self.compile(args[0])
             return None if item is None and self.verify else _AsList(item)
@@ -535,6 +578,29 @@ class _Converter:
             self.open.discard(cls)
         self.objects[cls] = converts
         return _Fields(cls) if converts else None
+
+
+def _union(members: "list[_ConvertNode | None]") -> _Union:
+    """The `_Union` of a union's members' nodes (see `_Union`): a `BigInt` member first, so an `int` is its string."""
+    kinds: list[tuple[str, _ConvertNode]] = []
+    for node in members:
+        match node:
+            case _Leaf("bigint"):
+                kinds.insert(0, ("int", node))
+            case _List():
+                kinds.append(("list", node))
+            case _Fields() | _DictValues():
+                kinds.append(("dict", node))
+            case _AsList() | _Tuple():
+                kinds.append(("sequence", node))
+            case _:
+                pass  # a leaf `json_values` writes as its member's would (a datetime, a Decimal, a record...)
+    dicts = [item for item in kinds if item[0] == "dict"]
+    if len(dicts) > 1:  # two members dump a dict: which one this is cannot be told, so `json_values` writes it
+        kinds = [item for item in kinds if item[0] != "dict"]
+    seen: set[str] = set()
+    choices = [item for item in kinds if not (item[0] in seen or seen.add(item[0]))]
+    return _Union(tuple(choices))
 
 
 _INLINE: Final = {"date": ("_DATE", "_date"), "Decimal": ("_DECIMAL", "_decimal_text")}
@@ -582,6 +648,34 @@ def _generate_converter(root: _ConvertNode, objects: dict[type, list[tuple[str, 
                 return "_record"
             case _Leaf():
                 return "_json_values"
+            case _Tuple(items):
+                name = f"_container{len(containers)}"
+                containers.append(name)
+                body = [f"def {name}(v, p):",
+                        f"    if not isinstance(v, _sequences) or len(v) != {len(items)}: return _json_values(v)",
+                        "    v = _list(v)"]
+                for index, item in enumerate(items):
+                    if item is not None:
+                        body += assign(item, f"v[{index}]", f"v[{index}]", 1, ("v", str(index)))
+                body.append("    return v")  # a position with no node holds JSON as it is
+                lines.extend(body)
+                return name
+            case _Union(choices):
+                name = f"_container{len(containers)}"
+                containers.append(name)
+                tests = {
+                    "int": "v.__class__ is not _bool and isinstance(v, _int)",
+                    "list": "v.__class__ is _list",
+                    "dict": "v.__class__ is _dict",
+                    "sequence": "isinstance(v, _sequences)",
+                }
+                body = [f"def {name}(v, p):"]
+                for kind, node in choices:
+                    if kind in tests:
+                        body.append(f"    if {tests[kind]}: return {call(node, 'v')}")
+                body.append("    return _json_values(v)")
+                lines.extend(body)
+                return name
             case _List(item):
                 name = f"_container{len(containers)}"
                 containers.append(name)
@@ -623,7 +717,9 @@ def _generate_converter(root: _ConvertNode, objects: dict[type, list[tuple[str, 
             case _Leaf("int"):
                 return [f"{pad}if {var}.__class__ is _bool: {target} = _int({var})"]
             case _Leaf("bigint"):
-                return [f"{pad}if {var}.__class__ is _int: {target} = _str({var})",
+                from bast.types import BIGINT_MAX, BIGINT_MIN  # on use: the kernel takes no feature module at import
+
+                return [f"{pad}if {var}.__class__ is _int and {BIGINT_MIN} <= {var} <= {BIGINT_MAX}: {target} = _str({var})",
                         f"{pad}elif {var} is not None: {target} = _bigint_value({var})"]
             case _Leaf("float"):
                 return [f"{pad}if {var}.__class__ is _int or {var}.__class__ is _bool: {target} = _float({var})"]
@@ -704,9 +800,16 @@ def _decimal_value(value: Any) -> Any:
 
 
 def _bigint_value(value: Any) -> Any:
-    from bast.types import bigint_text
+    """A `BigInt` position's value: an `int` as its base-10 string, refused (`ResultMismatch`, naming no value)
+    outside 64 bits, as GraphQL's `BigInt` refuses it; anything else by `json_values`."""
+    from bast.types import BIGINT_MAX, BIGINT_MIN  # on use: the kernel takes no feature module at import
 
-    return bigint_text(value) if isinstance(value, int) else json_values(value)
+    if isinstance(value, int):
+        number = int(value)
+        if not BIGINT_MIN <= number <= BIGINT_MAX:
+            raise ResultMismatch("The result holds a BigInt that does not fit 64 bits, as a signed integer")
+        return str(number)
+    return json_values(value)
 
 
 def is_bigint_marker(metadata: Any) -> bool:

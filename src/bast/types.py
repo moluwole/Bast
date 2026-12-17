@@ -62,8 +62,12 @@ def parse_bigint(value: object) -> int:
 
 def bigint_text(value: int) -> str:
     """A `BigInt` as the base-10 string JSON and GraphQL carry (the function of its JSON-mode serializer, and of
-    every door's writer): an `int` subclass (an `IntEnum` member, a `bool`) as its number."""
-    return str(int(value))
+    every door's writer): an `int` subclass (an `IntEnum` member, a `bool`) as its number. A number outside 64 bits
+    is a `ValueError` holding no part of it: a door refuses the result, never writes it."""
+    number = int(value)
+    if not BIGINT_MIN <= number <= BIGINT_MAX:
+        raise ValueError("A BigInt fits 64 bits, as a signed integer")
+    return str(number)
 
 
 class _Refused:

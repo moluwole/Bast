@@ -41,7 +41,7 @@ from typing import Any, Final
 
 from bast._context import Context
 from bast.reports.shape import ReportData
-from bast.serialization import to_jsonable
+from bast.serialization import stored_jsonable
 
 MAX_ENTRIES: Final = 1024
 """The most results kept; past it, the least recently used goes."""
@@ -125,9 +125,10 @@ def cache_key(report: str, ctx: Context, inputs: Mapping[str, Any]) -> str:
     infinity and NaN, at any depth, are the bare `Infinity`, `-Infinity` and `NaN` (`bast._json` writes all
     three as null, so they would share None's key; and they are not the strings "Infinity" or "NaN"), an
     integer past 64 bits is its digits and a lone surrogate is kept as itself (`bast._json` refuses it). The inputs are a
-    handful of values, so the slower encoder costs nothing that shows."""
+    handful of values, so the slower encoder costs nothing that shows. A `Decimal` input is spelled by `str`
+    (`stored_jsonable`), so a door's spelling of decimals never moves a key."""
     actor = ctx.actor
-    parts = [report, ctx.organization_id, actor.type, actor.id, sorted(actor.roles), to_jsonable(dict(inputs))]
+    parts = [report, ctx.organization_id, actor.type, actor.id, sorted(actor.roles), stored_jsonable(dict(inputs))]
     canonical = json.dumps(parts, sort_keys=True, ensure_ascii=False, allow_nan=True, separators=(",", ":"))
     # Not ensure_ascii: it would write a character outside the BMP and the surrogate pair that spells it the
     # same way. Written raw, surrogatepass keeps lone surrogates as bytes of their own.

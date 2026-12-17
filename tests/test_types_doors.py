@@ -5,6 +5,7 @@ written with an exponent, a `BigInt` is always a base-10 string; the MCP tool sc
 import dataclasses
 import sys
 from collections.abc import AsyncIterator
+from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, TypedDict
@@ -230,8 +231,17 @@ _HELD = '{"minor":"%d","maybe":"-1","many":["1","2"],"amount":"1000","amounts":[
         (BigInt | None, None, "null"),
         (list[BigInt], [1, LOW], f'["1","{LOW}"]'),
         (dict[str, BigInt], {"a": 1}, '{"a":"1"}'),
+        (int | BigInt, 5, '"5"'),
+        (BigInt | str | None, "s", '"s"'),
+        (BigInt | bool, True, "true"),
+        (list[BigInt] | str, [1, 2], '["1","2"]'),
+        (BigInt | datetime, datetime(2026, 1, 2), '"2026-01-02T00:00:00Z"'),
+        (BigInt | _HeldDict, {"minor": 3, "amount": Decimal("1E+3")}, '{"minor":"3","amount":"1000"}'),
+        (tuple[BigInt, int, Decimal], (TOP, 7, Decimal("1E+3")), f'["{TOP}",7,"1000"]'),
+        (list[tuple[BigInt, str]], [(1, "a")], '[["1","a"]]'),
     ],
-    ids=["dataclass", "model", "typeddicts", "root", "optional-root", "list", "dict"],
+    ids=["dataclass", "model", "typeddicts", "root", "optional-root", "list", "dict", "int-or-bigint", "or-text",
+         "or-bool", "list-or-text", "or-datetime", "or-typeddict", "tuple", "list-of-tuples"],
 )
 def test_typed_result_paths_agree(output_type: Any, value: Any, expected: str) -> None:
     from bast.serialization import JsonRenderer, encode, renderer_for
@@ -241,3 +251,114 @@ def test_typed_result_paths_agree(output_type: Any, value: Any, expected: str) -
     assert render(value).decode() == expected  # the fast path where the scan lets it, else the Python-mode path
     assert render.slow(value).decode() == expected
     assert encode(render.values(value)).decode() == expected
+
+
+# --- a BigInt in a union or a fixed tuple is a string too ----------------------------------------------------------
+
+UNIONS: list[tuple[str, dict[str, Any], str, Any]] = [
+    ("bigint_or_text", {}, f'"{TOP}"', str(TOP)),
+    ("bigint_or_text", {"text": True}, '"x"', "x"),
+    ("bigint_or_int", {}, f'"{TOP}"', str(TOP)),
+    ("bigint_or_line", {}, f'"{LOW}"', str(LOW)),
+    ("bigint_or_line", {"line": True}, f'{{"minor":"{LOW}","amount":"1"}}', {"minor": str(LOW), "amount": "1"}),
+    ("bigint_pair", {}, f'["{TOP}",7]', [str(TOP), 7]),
+]
+
+
+@pytest.mark.parametrize(("action", "inputs", "body", "data"), UNIONS)
+@pytest.mark.parametrize("via", ["rest", "tool"])
+async def test_bigint_in_a_union_or_tuple_is_a_string(
+    client: TestClient, via: Via, action: str, inputs: dict[str, Any], body: str, data: Any
+) -> None:
+    result = await client.call(action, inputs, via=via)
+    assert result.ok() == data
+    assert result.raw is not None
+    text = result.raw.text if via == "rest" else result.raw.json()["result"]["content"][0]["text"]
+    assert text == body
+
+
+@pytest.mark.parametrize("via", ["websocket", "internal"])
+async def test_bigint_in_a_union_or_tuple_on_the_other_doors(client: TestClient, via: Via) -> None:
+    for action, inputs, _, data in UNIONS:
+        assert (await client.call(action, inputs, via=via)).ok() == data, action
+
+
+# --- a BigInt result outside 64 bits, or None, is refused ----------------------------------------------------------
+
+
+@pytest.mark.parametrize("via", ["rest", "tool", "websocket"])
+async def test_bigint_result_past_64_bits_is_refused(client: TestClient, via: Via, caplog: pytest.LogCaptureFixture) -> None:
+    result = await client.call("big_int_overflow", {}, via=via)
+    result.assert_error("internal_error")
+    shown = f"{result.message} {result.details} {result.raw.text if result.raw is not None else ''}"
+    assert "9223372036854775808" not in shown
+    assert "9223372036854775808" not in caplog.text
+
+
+async def test_bigint_result_past_64_bits_is_refused_in_code(client: TestClient) -> None:
+    from bast.serialization import ResultMismatch
+
+    with pytest.raises(ResultMismatch) as caught:  # a call from code raises the mismatch, as for any typed result
+        await client.call("big_int_overflow", {}, via="internal")
+    assert "9223372036854775808" not in str(caught.value)
+
+
+@pytest.mark.parametrize("via", ["rest", "graphql", "tool", "websocket"])
+async def test_bigint_result_none_is_refused(client: TestClient, via: Via) -> None:
+    (await client.call("bigint_none", {}, via=via)).assert_error("internal_error")
+
+
+async def test_bigint_result_none_is_refused_in_code(client: TestClient) -> None:
+    from bast.serialization import ResultMismatch
+
+    with pytest.raises(ResultMismatch):
+        await client.call("bigint_none", {}, via="internal")
+
+
+# --- stored state keeps `str(Decimal)` -----------------------------------------------------------------------------
+
+
+def test_cache_value_form_keeps_the_decimal_spelling() -> None:
+    from bast.cache.api import encode_value
+
+    assert encode_value(Decimal("1E+3")) == (b'"1E+3"', "1E+3")
+    assert encode_value({"a": [Decimal("0E-10")], "b": (Decimal("1.50"),)}) == (
+        b'{"a":["0E-10"],"b":["1.50"]}', {"a": ["0E-10"], "b": ["1.50"]},
+    )
+
+
+def test_report_cache_key_keeps_the_decimal_spelling() -> None:
+    import hashlib
+    import json
+    from types import SimpleNamespace
+
+    from bast._context import Actor
+    from bast.reports.cache import cache_key
+
+    ctx: Any = SimpleNamespace(actor=Actor(type="user", id="7", roles=frozenset({"b", "a"})), organization_id=3)
+    expected = json.dumps(["sales", 3, "user", "7", ["a", "b"], {"total": "1E+3"}], sort_keys=True, separators=(",", ":"))
+    assert cache_key("sales", ctx, {"total": Decimal("1E+3")}) == hashlib.sha256(expected.encode()).hexdigest()
+    assert cache_key("sales", ctx, {"total": Decimal("1E+3")}) != cache_key("sales", ctx, {"total": Decimal("1000")})
+
+
+def test_report_split_key_keeps_the_decimal_spelling() -> None:
+    from bast.reports.shape import _split_key  # pyright: ignore[reportPrivateUsage]
+
+    assert _split_key(Decimal("1E+3")) == '"1E+3"'
+    assert _split_key(Decimal("1000")) == '"1000"'
+
+
+@pytest.mark.parametrize("output_type", [BigInt, list[BigInt], BigInt | str, tuple[BigInt, int], _HeldDict])
+def test_typed_result_past_64_bits_is_refused_on_both_paths(output_type: Any) -> None:
+    from bast.serialization import ResultMismatch, renderer_for
+
+    value: Any = {"minor": 2**63, "amount": Decimal(1)} if output_type is _HeldDict else 2**63
+    if output_type in (list[BigInt],):
+        value = [2**63]
+    if output_type == tuple[BigInt, int]:
+        value = (-(2**63) - 1, 1)
+    render: Any = renderer_for(output_type)
+    for path in (render, render.slow, render.values):
+        with pytest.raises(ResultMismatch) as caught:
+            path(value)
+        assert "922337203685477580" not in str(caught.value)

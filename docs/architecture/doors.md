@@ -147,14 +147,15 @@ they do with a JSON number that has a fraction, such as `12.50`:
 The action always receives an exact `Decimal`.
 
 **The exact read has a limit.** For an action that takes a `Decimal`, a body may hold at most 131,072
-containers (`{` and `[`) plus decimals (a digit followed by `.`, `e` or `E`). Bast counts them on the raw text
-before it reads it, so a decimal sent as a string (`"12.50"`) counts too, as does such text inside any other
-string; when the body holds an integer too long for 64 bits, every number counts. That is roughly 65,000
-ledger lines of `{"amount": "12.50"}`. Past it the body is refused, never read through a float: REST answers
-422 `validation_error`, MCP error `-32602`, both with "The request body holds too many values to read its
+containers (`{` and `[`) plus JSON numbers with a fraction or an exponent (`12.50`, `1E+3`), counted outside its
+strings. A decimal sent as a string (`"12.50"`) does not count, nor does any text inside a string; when the body
+holds an integer too long for 64 bits, every number counts. That is roughly 65,000 ledger lines of
+`{"amount": 12.50}`. Past it the body is refused, never read through a float: REST answers 422
+`validation_error`, MCP error `-32602`, both with "The request body holds too many values to read its
 decimals exactly". The refusal repeats no value from the body. The limit keeps the exact read no slower than reading
-the costliest ordinary 1 MiB body, and it is not a setting: send fewer lines per call. A body with no decimal in its
-text is not counted, and neither is the body of an action that takes no `Decimal`.
+the costliest ordinary 1 MiB body, and it is not a setting: send fewer lines per call, or send the decimals as
+strings. A body with no such number outside its strings is read as any other body, whatever it holds, and so is the
+body of an action that takes no `Decimal`.
 
 ## REST
 

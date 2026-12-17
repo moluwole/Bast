@@ -362,12 +362,12 @@ new refusals. No column changes, so there is no migration. See
   arguments. A `float` field, and an `Any` or `dict` value, in the same input still receives a float, and an
   action that takes no `Decimal` reads its body as before.
 - **Such a body has a limit, and past it is refused.** For an action that takes a `Decimal`, a body may hold
-  at most 131,072 containers (`{` and `[`) plus decimals (a digit followed by `.`, `e` or `E`, counted on the
-  raw text, so a decimal sent as a string counts too; every number counts when the body holds an integer too
-  long for 64 bits). That is roughly 65,000 ledger lines of `{"amount": "12.50"}`. Past it, REST answers 422
-  `validation_error` and MCP error `-32602`, both with "The request body holds too many values to read its
-  decimals exactly", and nothing from the body is repeated. Before, such a body was read through a float. It is
-  not a setting: send fewer lines per call.
+  at most 131,072 containers (`{` and `[`) plus JSON numbers with a fraction or an exponent, counted outside
+  its strings (a decimal sent as a string, `"12.50"`, does not count; every number counts when the body holds an
+  integer too long for 64 bits). That is roughly 65,000 ledger lines of `{"amount": 12.50}`. Past it, REST
+  answers 422 `validation_error` and MCP error `-32602`, both with "The request body holds too many values to read
+  its decimals exactly", and nothing from the body is repeated. Before, such a body was read through a float. It
+  is not a setting: send fewer lines per call, or send the decimals as strings.
 - **`Int` refusals have new messages.** A value outside -2147483648 to 2147483647 sent to an `Int` is still
   `bad_request`, now with "Argument 'count': an Int is a whole number from -2147483648 to 2147483647" (or
   "Variable '$count': ..."). Before, it was graphql-core's "Int cannot represent non 32-bit signed integer

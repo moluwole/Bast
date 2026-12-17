@@ -203,3 +203,16 @@ def test_the_costliest_body_read_exactly_is_well_within_the_bound(unit: bytes) -
     nested = _body(MiB, CHUNK, b"1")
     _json.loads(body, exact_fractions=True)
     _assert_at_most(CEILING / 2, lambda: _json.loads(body, exact_fractions=True), lambda: _json.loads(nested))
+
+
+@pytest.mark.parametrize(
+    "unit",
+    [b'"1.10",', b'["0.5"],', b'{"a": "0.5"},', b'"0.5", 0.5,', b'"[[[[1.5",', b'["",""],', b'{"":""},', b'"a",0.5,'],
+)
+def test_a_body_of_strings_past_the_raw_count_costs_well_within_the_bound(unit: bytes) -> None:
+    """Strings that look like decimals past the count on the raw text are counted again outside the strings (fix round
+    3): a body that then needs no exact read is what `loads` reads, and one within the cap is read by the standard
+    library, beside every string it holds; at most about half the ceiling here, as the bodies read within the cap."""
+    body, nested = _body(MiB, unit, b"1.5"), _body(MiB, CHUNK, b"1")
+    _json.loads(body, exact_fractions=True)
+    _assert_at_most(CEILING / 2, lambda: _json.loads(body, exact_fractions=True), lambda: _json.loads(nested))

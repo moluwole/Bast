@@ -916,6 +916,37 @@ def test_the_cap_on_the_exact_read(extra: int, refused: bool) -> None:
     assert {str(item) for item in found} == {"1.10"}
 
 
+def test_decimals_sent_as_strings_past_the_cap_are_not_counted() -> None:
+    """Only JSON numbers with a fraction or an exponent, and containers, outside strings count toward the cap: a body
+    of decimals sent as strings (and brackets or digit-dots inside strings) needs no exact read, and is read."""
+    strings = b"[" + b",".join([b'"1.10"'] * 140000) + b"]"
+    found = _json.loads(strings, exact_fractions=True)
+    assert found == ["1.10"] * 140000 and type(found[0]) is str
+    brackets = b"[" + b",".join([b'"[{1.5e3"'] * 70000) + b", 1.25]"
+    read = _json.loads(brackets, exact_fractions=True)
+    assert read[0] == "[{1.5e3" and str(read[-1]) == "1.25" and type(read[-1]) is _json.JsonNumber
+
+
+def test_strings_past_the_cap_beside_a_few_numbers_with_fractions_are_read_exactly() -> None:
+    text = b'{"s": [' + b",".join([b'"1.10"'] * 140000) + b'], "n": [12345678901234567.89, 0.10, 7]}'
+    found = _json.loads(text, exact_fractions=True)
+    assert len(found["s"]) == 140000 and set(found["s"]) == {"1.10"}
+    assert [str(v) for v in found["n"]] == ["12345678901234567.89", "0.10", "7"]
+    assert type(found["n"][0]) is _json.JsonNumber
+
+
+def test_containers_past_the_cap_with_no_number_fraction_are_read() -> None:
+    text = b"[" + b",".join([b'["0.5"]'] * 140000) + b"]"
+    assert _json.loads(text, exact_fractions=True) == [["0.5"]] * 140000
+
+
+def test_numbers_with_fractions_past_the_cap_beside_strings_are_refused() -> None:
+    count = _json._EXACT_MOST  # pyright: ignore[reportPrivateUsage]  (one list around them: one past the cap)
+    text = b'{"s": "' + b"1.5" * 1000 + b'", "n": [' + b",".join([b"0.5"] * count) + b"]}"
+    with pytest.raises(_json.JSONTooCostly):
+        _json.loads(text, exact_fractions=True)
+
+
 def test_a_text_too_costly_to_read_exactly_is_refused_as_such() -> None:
     """Past `_EXACT_MOST` containers and fractions the exact read is refused (`JSONTooCostly`, a `JSONDecodeError`),
     never made through a float; a text that is not JSON is refused as `loads` refuses it."""

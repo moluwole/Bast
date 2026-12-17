@@ -177,7 +177,7 @@ def loads(data: bytes | bytearray | memoryview | str, *, exact_fractions: bool =
 
 _EXACT_MOST: Final = 1 << 17
 """The most containers and numbers with a fraction or an exponent (all numbers, in a text that may hold an integer
-past 64 bits) a text read exactly may hold: the standard library reads it, at up to about half what the costliest
+past 64 bits), outside its strings, a text read exactly may hold: the standard library reads it, at up to about half what the costliest
 ordinary 1 MiB body costs `loads` here, so that a CPU where it is twice as slow (#180) stays under the bound
 (tests/test_json_cost.py). Counted in C before the read; past it the text is refused (`JSONTooCostly`)."""
 _CHECKED_DEPTH: Final = 200
@@ -198,18 +198,27 @@ def _exact(data: bytes | bytearray | memoryview | str) -> Any:
     checked, and only one that may hold an integer past 64 bits has its integers read through Python, as `loads`
     looks only where it may have to. A text with an escaped surrogate, or nested past `_CHECKED_DEPTH`, is read by
     `loads` first: it refuses a lone surrogate (in a key, or under a key that is repeated, too) and a text nested too
-    deeply as it refuses them everywhere."""
+    deeply as it refuses them everywhere. Past the count on the raw text, it is counted again outside its strings: a
+    decimal sent as a string needs no exact read, so a text whose numbers outside strings have no fraction is what
+    `loads` reads, and only one with too many containers and such numbers outside strings is refused."""
     raw: Any = data if isinstance(data, bytes | bytearray) else _other(data)
     zeroed = raw.translate(_DIGITS_AS_ZERO)
     past_64_bits = _PAST_64_BITS[0] in zeroed or _PAST_64_BITS[1] in zeroed
     fractions = zeroed.count(b"0.") + zeroed.count(b"0e")  # `E` and `+` are `e` there: `1E+5` is `0ee0`
     if not fractions and not past_64_bits:
         return loads(raw)
-    containers = raw.count(b"[") + raw.count(b"{")
-    numbers = sum(zeroed.count(start) for start in _NUMBER_STARTS) if past_64_bits else fractions
-    if containers + numbers > _EXACT_MOST:
-        loads(raw)  # a text that is not JSON is refused as such
-        raise JSONTooCostly("The text holds too many values to read its numbers exactly")
+    if raw.count(b"[") + raw.count(b"{") + _numbers(zeroed, fractions, past_64_bits) > _EXACT_MOST:
+        # Counted again outside the strings: a decimal sent as a string (`"1.10"`), or a bracket in a string,
+        # needs no exact read. Only a text past the count pays for cutting its strings out.
+        outside = _outside_strings(raw)
+        zeroed = outside.translate(_DIGITS_AS_ZERO)
+        past_64_bits = _PAST_64_BITS[0] in zeroed or _PAST_64_BITS[1] in zeroed
+        fractions = zeroed.count(b"0.") + zeroed.count(b"0e")
+        if not fractions and not past_64_bits:
+            return loads(raw)
+        if outside.count(b"[") + outside.count(b"{") + _numbers(zeroed, fractions, past_64_bits) > _EXACT_MOST:
+            loads(raw)  # a text that is not JSON is refused as such
+            raise JSONTooCostly("The text holds too many values to read its numbers exactly")
     from bast.json_depth import too_deep  # here: the kernel loads no other module when imported (tests/architecture)
 
     if b"\\ud" in raw or b"\\uD" in raw or too_deep(raw, _CHECKED_DEPTH):
@@ -228,6 +237,20 @@ def _exact(data: bytes | bytearray | memoryview | str) -> Any:
     if value is _UNREAD:  # outside the handler: the error holding the text is not kept
         _refused()
     return value
+
+
+def _numbers(zeroed: bytes, fractions: int, past_64_bits: bool) -> int:
+    """The numbers the exact read counts in `zeroed` (a digit-zeroed text): those with a fraction or an exponent, or
+    every number when one may be an integer past 64 bits (each integer is then read through Python)."""
+    return sum(zeroed.count(start) for start in _NUMBER_STARTS) if past_64_bits else fractions
+
+
+def _outside_strings(text: bytes) -> bytes:
+    """`text` with its strings cut out (each made a space), in C: escaped backslashes and quotes are masked first,
+    so a split on the quotes finds every string. Only for counting: a text that is not JSON is refused by the read."""
+    if b"\\" in text:
+        text = text.replace(b"\\\\", _ESCAPED_BACKSLASH).replace(b'\\"', _ESCAPED_QUOTE)
+    return b" ".join(text.split(b'"')[0::2])
 
 
 def _finite_number(text: str) -> JsonNumber:

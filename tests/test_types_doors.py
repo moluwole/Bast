@@ -611,3 +611,31 @@ async def test_the_cap_at_a_door(client: TestClient) -> None:
     past = await _rest_raw(client, "echo_decimals", _at_the_cap(1, outer=2))
     assert past.status_code == 422
     assert past.json()["error"]["message"] == TOO_COSTLY_MESSAGE
+
+
+STRING_DECIMALS = b'{"values": [' + b",".join([b'"1.10"'] * 140000) + b"]}"
+MIXED = b'{"values": [' + b",".join([b'"1.10"'] * 140000) + b", 12345678901234567.89, 0.10]}"
+
+
+@pytest.mark.parametrize("via", ["rest", "tool"])
+async def test_decimals_sent_as_strings_past_the_cap_are_read(client: TestClient, via: str) -> None:
+    """Decimals sent as strings need no exact read: past the cap they are read, each exact (fix round 3)."""
+    if via == "rest":
+        response = await _rest_raw(client, "echo_decimals", STRING_DECIMALS)
+        assert response.status_code == 200, response.text[:300]
+        values = response.json()
+    else:
+        values = _tool_answer(await _tool_raw(client, "echo_decimals", STRING_DECIMALS))
+    assert len(values) == 140000 and set(values) == {"1.10"}
+
+
+@pytest.mark.parametrize("via", ["rest", "tool"])
+async def test_strings_past_the_cap_beside_number_fractions_are_read_exactly(client: TestClient, via: str) -> None:
+    if via == "rest":
+        response = await _rest_raw(client, "echo_decimals", MIXED)
+        assert response.status_code == 200, response.text[:300]
+        values = response.json()
+    else:
+        values = _tool_answer(await _tool_raw(client, "echo_decimals", MIXED))
+    assert len(values) == 140002 and set(values[:-2]) == {"1.10"}
+    assert values[-2:] == [DECIMAL, "0.10"]

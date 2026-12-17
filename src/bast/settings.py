@@ -171,6 +171,11 @@ class Settings(BaseSettings):
     every code is Bast's."""
     max_page_size: int = 100
     default_page_size: int = 25
+    delete_mode: Literal["soft", "hard"] = "soft"
+    """What a plain `.delete()` does to a `bast.SoftDelete` model, and so every door's generated delete
+    (`DELETE_MODE`): `soft`, it marks the row deleted, and every scoped read hides it; `hard`, it removes the row.
+    `soft_delete()`, `restore()` and `force_delete()` do what they say under either. A model without the mixin
+    is always hard-deleted, whatever this says. Read when `.delete()` runs."""
     mail_mailer: str = "console"
     """The default mailer: a mailer named in `config/mail.py`, or (without that file) one of console,
     memory, smtp, mailgun, resend, ses, configured by the settings below."""

@@ -6,7 +6,8 @@
 A query is an immutable builder: every method returns a new query, so a shared
 base query can be narrowed freely. When it runs, a tenant model (with the
 `organizations` feature) is always filtered to the context's organization (nothing at all without one) and then
-narrowed by the actor's policy scopes; neither can be bypassed through this API.
+narrowed by the actor's policy scopes; neither can be bypassed through this API. A `bast.SoftDelete` model's
+deleted rows are left out too, for every actor, unless the query asks for them (`with_deleted()`, `only_deleted()`).
 """
 
 import base64
@@ -16,7 +17,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
-from typing import TYPE_CHECKING, Any, Final, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, cast
 from uuid import UUID
 
 from sqlalchemy import (
@@ -33,6 +34,7 @@ from sqlalchemy import (
     func,
     or_,
     select,
+    true,
 )
 from sqlalchemy.exc import DataError, DBAPIError, StatementError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -55,6 +57,10 @@ _CURSOR_DEPTH: Final = 4
 BIGINT_MIN: Final = -(2**63)
 BIGINT_MAX: Final = 2**63 - 1
 
+type Deleted = Literal["hide", "include", "only"]
+"""Which rows of a `bast.SoftDelete` model a query reads: the live ones (`hide`, the default), every one, or only
+the deleted ones."""
+
 
 @dataclass(frozen=True)
 class Page[M: "Model"]:
@@ -73,7 +79,7 @@ class _Ordering:
 class Query[M: "Model"]:
     """A scoped, immutable query over one model. Build with `Model.query()` / `Model.where(...)`."""
 
-    __slots__ = ("_model", "_conditions", "_ordering", "_limit")
+    __slots__ = ("_model", "_conditions", "_ordering", "_limit", "_deleted")
 
     def __init__(
         self,
@@ -81,11 +87,13 @@ class Query[M: "Model"]:
         conditions: tuple[ColumnElement[bool], ...] = (),
         ordering: tuple[_Ordering, ...] = (),
         limit: int | None = None,
+        deleted: Deleted = "hide",
     ) -> None:
         self._model = model
         self._conditions = conditions
         self._ordering = ordering
         self._limit = limit
+        self._deleted: Deleted = deleted
 
     @property
     def model(self) -> type[M]:
@@ -103,7 +111,7 @@ class Query[M: "Model"]:
         case on SQLite; `%`, `_` and `[` are literal), isnull (bool).
         """
         added = tuple(self._condition(key, value) for key, value in filters.items())
-        return Query(self._model, self._conditions + added, self._ordering, self._limit)
+        return Query(self._model, self._conditions + added, self._ordering, self._limit, self._deleted)
 
     def order_by(self, *fields: str) -> "Query[M]":
         """Replace the ordering: `order_by("-total", "id")`; `-` sorts descending. Nulls sort last."""
@@ -115,13 +123,36 @@ class Query[M: "Model"]:
             if is_json_dict(self._python_type(column.name)):
                 raise InvalidInput(f"Cannot order by {name!r}", details={name: "Not orderable"})
             ordering.append(_Ordering(column.name, descending))
-        return Query(self._model, self._conditions, tuple(ordering), self._limit)
+        return Query(self._model, self._conditions, tuple(ordering), self._limit, self._deleted)
 
     def limit(self, n: int) -> "Query[M]":
         """Return at most `n` rows from `get()` (ignored by `paginate()`, which has its own page size)."""
         if isinstance(n, bool) or not isinstance(n, int) or n < 0:  # pyright: ignore[reportUnnecessaryIsInstance]
             raise InvalidInput("limit must be a non-negative integer", details={"limit": n})
-        return Query(self._model, self._conditions, self._ordering, n)
+        return Query(self._model, self._conditions, self._ordering, n, self._deleted)
+
+    def with_deleted(self) -> "Query[M]":
+        """Read every row of a `bast.SoftDelete` model, deleted or not. `ConfigurationError` on any other model."""
+        return self._with(self._soft_delete_state("include"))
+
+    def only_deleted(self) -> "Query[M]":
+        """Read only the deleted rows of a `bast.SoftDelete` model. `ConfigurationError` on any other model."""
+        return self._with(self._soft_delete_state("only"))
+
+    def alive(self) -> "Query[M]":
+        """Read only the live rows: the default, so this undoes `with_deleted()` or `only_deleted()`. On a model
+        without soft delete every row is live, and this changes nothing."""
+        return self._with("hide")
+
+    def _with(self, deleted: Deleted) -> "Query[M]":
+        return Query(self._model, self._conditions, self._ordering, self._limit, deleted)
+
+    def _soft_delete_state(self, deleted: Deleted) -> Deleted:
+        from bast.models.soft_delete import is_soft_delete
+
+        if not is_soft_delete(self._model):
+            raise ConfigurationError(f"{self._model.__name__} has no soft delete: inherit bast.SoftDelete")
+        return deleted
 
     def aggregate(self, **outputs: "str | Measure | Bucket") -> "Aggregate[M]":
         """Group and summarise instead of loading records: `aggregate(status="status", n=Count())`.
@@ -203,6 +234,7 @@ class Query[M: "Model"]:
     # --- scoping --------------------------------------------------------------------------------
 
     def _scoped_conditions(self, ctx: Context) -> list[ColumnElement[bool]]:
+        from bast.models.soft_delete import is_soft_delete
         from bast.policies import apply_scopes
 
         scoped = apply_scopes(self._model, ctx.actor, self)
@@ -214,7 +246,14 @@ class Query[M: "Model"]:
             org_column = self._model.__table__.c["organization_id"]
             org = ctx.organization_id
             conditions.insert(0, org_column == org if org is not None else false())
+        # Then the deleted-row filter: this query's own choice, never a scope's, and for system actors too.
+        if self._deleted != "include" and is_soft_delete(self._model):
+            conditions.insert(1 if self._model.__bast__.tenant else 0, self._deleted_condition())
         return conditions
+
+    def _deleted_condition(self) -> ColumnElement[bool]:
+        column = self._model.__table__.c["is_deleted"]
+        return column == (true() if self._deleted == "only" else false())
 
     def _select(self, ctx: Context) -> Select[Any]:  # Select's parameters differ in SQLAlchemy 2.0/2.1
         return select(self._model).where(*self._scoped_conditions(ctx))

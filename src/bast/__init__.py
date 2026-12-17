@@ -29,7 +29,7 @@ if TYPE_CHECKING:
     from bast.jobs import Job, Schedule, daily, every_minutes, hourly, monthly, weekly
     from bast._action_chain import ActionMiddleware, CallNext
     from bast.middleware import ActionCall, Middleware
-    from bast.models import Check, HasMany, Index, Lower, Model, Trigger, field
+    from bast.models import Check, HasMany, Index, Lower, Model, SoftDelete, TestFlag, Trigger, field
     from bast.models.query import Page, Query
     from bast.output_types import graphql_name
     from bast.notifications import InAppContent, MailContent, Notification, notify
@@ -80,6 +80,8 @@ _EXPORTS: Final[dict[str, str]] = {
     "RelationNotLoaded": "bast.errors",
     "Schedule": "bast.jobs",
     "Settings": "bast.settings",
+    "SoftDelete": "bast.models",
+    "TestFlag": "bast.models",
     "Trigger": "bast.models",
     "Unauthenticated": "bast.errors",
     "Upload": "bast.uploads",
@@ -166,6 +168,8 @@ __all__ = [
     "RelationNotLoaded",
     "Schedule",
     "Settings",
+    "SoftDelete",
+    "TestFlag",
     "Trigger",
     "Unauthenticated",
     "Upload",

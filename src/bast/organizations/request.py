@@ -13,6 +13,7 @@ from bast.actors import ActorRef
 from bast.auth.models import User
 from bast.auth.request import (
     Headers,
+    account_columns,
     account_usable,
     confirm_user,
     invalid_access_token,
@@ -212,11 +213,12 @@ class OrganizationRulesStep:
 
 
 async def _check_account(user_id: int, generation: int | None) -> None:
-    """One query: `Unauthenticated` if the account is gone, inactive, or (with a token's `generation`)
+    """One query: `Unauthenticated` if the account is gone, inactive or soft-deleted, or (with a token's `generation`)
     signed out of that generation."""
     users = User.__table__
     async with lookup("organizations.resolve"):
-        rows = await lookup_rows(select(users.c.is_active, users.c.session_generation).where(users.c.id == user_id))
+        statement = select(*account_columns(users), users.c.session_generation).where(users.c.id == user_id)
+        rows = await lookup_rows(statement)
     if not rows or not account_usable(rows[0], generation):
         raise invalid_access_token()
     user_confirmed(user_id, generation)
@@ -280,7 +282,9 @@ def _statement(kind: str, by_key: bool) -> Executable:
     else:
         on = and_(memberships.c.user_id == users.c.id, matches, active)
         statement = (
-            select(users.c.is_active, users.c.session_generation, memberships.c.role, memberships.c.organization_id)
+            select(
+                *account_columns(users), users.c.session_generation, memberships.c.role, memberships.c.organization_id
+            )
             .select_from(users.outerjoin(memberships, on))
             .where(users.c.id == bindparam("user_id"))
         )
@@ -293,7 +297,7 @@ async def _account_and_membership(
 ) -> tuple[str | None, int | None]:
     """The user's role in `organization` (its primary key with `by_key`, else a header's claim: a primary key
     or a public id, `claimed_organization`) and that organization's id ((None, None): not a member), with the
-    account checked in the same query: `Unauthenticated` if it is gone or inactive."""
+    account checked in the same query: `Unauthenticated` if it is gone, inactive or soft-deleted."""
     async with lookup("organizations.resolve"):
         return await _membership_role(user_id, organization, generation, by_key=by_key)
 

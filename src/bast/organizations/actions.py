@@ -23,6 +23,7 @@ from bast.auth.actions import (
     Token,
     UserId,
     check_grantable,
+    email_holder,
     hash_new_password,
     locked_by_hash,
     locked_user,
@@ -32,6 +33,7 @@ from bast.auth.actions import (
     verify_password_async,
 )
 from bast.auth.models import User
+from bast.auth.request import account_live
 from bast.auth.tokens import hash_token, new_opaque_token
 from bast.database.dialect import for_update
 from bast.errors import Busy, InvalidInput, NotFound, PolicyDenied
@@ -95,7 +97,7 @@ async def _proven(ctx: Context, user: User, password: str | None) -> User:
     )
     if user_id_of(ctx.actor) == user.id:
         signed_in = await locked_user(ctx, user.id)
-        if signed_in is None or not signed_in.is_active:
+        if signed_in is None or not account_live(signed_in):
             raise missing
         return signed_in
     if password is None:
@@ -105,7 +107,7 @@ async def _proven(ctx: Context, user: User, password: str | None) -> User:
     if not await verify_password_async(password, verified_hash):
         raise incorrect
     locked = await locked_user(ctx, user.id)
-    if locked is None or locked.password_hash != verified_hash or not locked.is_active:
+    if locked is None or locked.password_hash != verified_hash or not account_live(locked):
         raise incorrect
     return locked
 
@@ -146,8 +148,9 @@ class AcceptInvitation(Action):
         now = utcnow()
         if invitation is None or invitation.accepted_at is not None or invitation.expires_at <= now:
             raise InvalidInput("Invalid or expired invitation", details={"token": "Invalid or expired"})
-        user = await User.where(email=invitation.email).first()
-        if user is not None and not user.is_active:
+        # A soft-deleted account's too: its address is still its own, and it is refused as an inactive one is.
+        user = await email_holder(invitation.email)
+        if user is not None and not account_live(user):
             raise InvalidInput("This account is disabled", details={"token": "Account disabled"})
         if user is not None:
             user = await _proven(ctx, user, password)
@@ -375,15 +378,9 @@ async def _delete_mcp_tokens(ctx: Context, organization_id: int, user_id: int) -
 
     They stopped working with the membership; deleting them stops them counting against
     MCP_TOKEN_MAX_PER_USER and frees their names if the person is invited back."""
-    from bast.mcp.tokens import McpToken  # only apps with the `mcp` feature have the table
+    from bast.mcp.tokens import delete_user_tokens  # only apps with the `mcp` feature have the table
 
-    table = McpToken.__table__
-    found = await ctx.session.execute(
-        select(table.c.id)
-        .where(table.c.organization_id == organization_id, table.c.user_id == user_id)
-        .order_by(table.c.id)
-    )
-    await _delete_by_id(ctx, table, list(found.scalars().all()))
+    await delete_user_tokens(ctx, user_id, organization_id)
 
 
 class RemoveMember(Action):

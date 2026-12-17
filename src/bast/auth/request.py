@@ -172,11 +172,11 @@ async def _resolve_user(token: str, *, defer_user_check: bool) -> Caller:
 
 async def _active_user_roles(user_id: int, generation: int | None) -> frozenset[str]:
     """The user's app-wide roles (`UserRole`, organizations off), with the account checked in the
-    same query, in the current lookup: `Unauthenticated` if it is gone, inactive, or signed out of the
+    same query, in the current lookup: `Unauthenticated` if it is gone, inactive or soft-deleted, or signed out of the
     token's session generation."""
     users, user_roles = User.__table__, UserRole.__table__
     statement = (
-        select(users.c.is_active, users.c.session_generation, user_roles.c.role)
+        select(*account_columns(users), users.c.session_generation, user_roles.c.role)
         .select_from(users.outerjoin(user_roles, user_roles.c.user_id == users.c.id))
         .where(users.c.id == user_id)
     )
@@ -186,10 +186,24 @@ async def _active_user_roles(user_id: int, generation: int | None) -> frozenset[
     return frozenset(row.role for row in rows if row.role is not None)
 
 
+def account_live(row: Any) -> bool:
+    """Whether a user row (or a loaded `User`) is an account that may sign in or act at all: active and not
+    soft-deleted (`is_active`, `is_deleted`). The one account check every user read makes, raw statements and
+    loaded rows alike: a soft-deleted account is refused wherever, and exactly as, an inactive one is, so neither
+    the answer nor the path taken tells the two apart. A raw statement selects both columns
+    (``account_columns`); a flag set by raw SQL, which runs no hook, is so still refused at the next request."""
+    return bool(row.is_active) and not row.is_deleted
+
+
+def account_columns(users: Any) -> tuple[Any, ...]:
+    """The columns of `users` (the users table) that `account_live` reads."""
+    return users.c.is_active, users.c.is_deleted
+
+
 def account_usable(row: Any, generation: int | None) -> bool:
-    """Whether a user row (`is_active`, `session_generation`) may act with an access token of `generation`
-    (None: no access token, a stored actor such as a queued job's; only the account is checked)."""
-    return bool(row.is_active) and (generation is None or (row.session_generation or 0) == generation)
+    """Whether a user row (`account_live`'s columns and `session_generation`) may act with an access token of
+    `generation` (None: no access token, a stored actor such as a queued job's; only the account is checked)."""
+    return account_live(row) and (generation is None or (row.session_generation or 0) == generation)
 
 
 async def confirm_user(caller: Caller) -> Caller:
@@ -205,10 +219,11 @@ async def confirm_user(caller: Caller) -> Caller:
 
 
 async def _check_account(user_id: int, generation: int | None) -> None:
-    """In the current lookup, one query: `Unauthenticated` if the account is gone, inactive, or signed out of
+    """In the current lookup, one query: `Unauthenticated` if the account is gone, inactive or soft-deleted, or signed out of
     the access token's session generation."""
     users = User.__table__
-    rows = await lookup_rows(select(users.c.is_active, users.c.session_generation).where(users.c.id == user_id))
+    statement = select(*account_columns(users), users.c.session_generation).where(users.c.id == user_id)
+    rows = await lookup_rows(statement)
     if not rows or not account_usable(rows[0], generation):
         raise invalid_access_token()
 

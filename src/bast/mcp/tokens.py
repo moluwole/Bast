@@ -9,14 +9,14 @@ from collections.abc import Sequence
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, ClassVar, Final
 
-from sqlalchemy import and_, select
+from sqlalchemy import and_, delete, select
 from starlette.datastructures import Headers
 
-from bast._context import Actor
+from bast._context import Actor, Context
 from bast.actions import ActionSpec
-from bast.auth.actions import utcnow
+from bast.auth.actions import REVOKE_BATCH, utcnow
 from bast.auth.models import User, UserRole
-from bast.auth.request import lookup, lookup_rows, single_valued
+from bast.auth.request import account_columns, account_live, lookup, lookup_rows, single_valued
 from bast.auth.tokens import hash_token
 from bast.doors import API_KEY_HEADER
 from bast.errors import CredentialExpired, InvalidInput, Unauthenticated
@@ -81,6 +81,21 @@ def parse_mcp_token(value: str) -> str | None:
     return match.group(1) if match else None
 
 
+async def delete_user_tokens(ctx: Context, user_id: int, organization_id: int | None = None) -> None:
+    """Delete `user_id`'s personal MCP tokens (in `organization_id` only, when given), in the current action.
+
+    The ids are read first and the delete goes by id, REVOKE_BATCH to a statement, as `_revoke_refresh_tokens`
+    does: a DELETE filtered by user makes InnoDB lock every row it scans. Used when a member is removed (their
+    tokens in that organization) and when the user is soft-deleted (all of them)."""
+    table = McpToken.__table__
+    found = select(table.c.id).where(table.c.user_id == user_id)
+    if organization_id is not None:
+        found = found.where(table.c.organization_id == organization_id)
+    ids = list((await ctx.session.execute(found.order_by(table.c.id))).scalars().all())
+    for start in range(0, len(ids), REVOKE_BATCH):
+        await ctx.session.execute(delete(table).where(table.c.id.in_(ids[start : start + REVOKE_BATCH])))
+
+
 # --- the token check ------------------------------------------------------------------------------------
 
 LOOKUP_LABEL: Final = "mcp.resolve"
@@ -89,12 +104,12 @@ LOOKUP_LABEL: Final = "mcp.resolve"
 
 def _invalid_token() -> Unauthenticated:
     """The one error for every token that does not let its holder in: unknown, wrong secret, or its user
-    inactive (nothing tells them apart). An expired token whose secret matched is `CredentialExpired` instead."""
+    inactive or soft-deleted (nothing tells them apart). An expired token whose secret matched is `CredentialExpired` instead."""
     return Unauthenticated("Invalid MCP token")
 
 
 def _refused_token(name: str) -> CredentialRefused:
-    """`_invalid_token` for a token whose secret matched and whose user is inactive: the client sees the same
+    """`_invalid_token` for a token whose secret matched and whose user is inactive or soft-deleted: the client sees the same
     error; the audit entry of the refusal names the token."""
     return CredentialRefused("Invalid MCP token", name)
 
@@ -158,7 +173,7 @@ class PersonalTokenStep:
             raise _invalid_token()
         if row.expires_at is not None and row.expires_at <= utcnow():
             raise CredentialExpired("Your MCP token has expired", credential=row.name)
-        if not row.is_active:
+        if not account_live(row):  # inactive or soft-deleted: the same answer
             raise _refused_token(row.name)
         actor = Actor(type="user", id=str(row.user_id))
         if not organizations:
@@ -197,7 +212,7 @@ async def _token_rows(prefix: str, *, organizations: bool) -> Sequence[Any]:
     one with role None if there are none): one query, in the current lookup. No row: no such token."""
     tokens, users = McpToken.__table__, User.__table__
     joined = tokens.join(users, users.c.id == tokens.c.user_id)
-    columns = [tokens.c.user_id, tokens.c.name, tokens.c.secret_hash, tokens.c.expires_at, users.c.is_active]
+    columns = [tokens.c.user_id, tokens.c.name, tokens.c.secret_hash, tokens.c.expires_at, *account_columns(users)]
     if organizations:
         from bast.organizations.models import Membership, MembershipStatus
 

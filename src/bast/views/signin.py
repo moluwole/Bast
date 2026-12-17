@@ -30,6 +30,7 @@ from pydantic import Field
 from bast._context import Context
 from bast.actions import Action
 from bast.auth.actions import Password, generation_of, locked_user, signed_in_user, user_id_of
+from bast.auth.request import account_live
 from bast.errors import InvalidInput, PolicyDenied, Unauthenticated
 from bast.hooks import get_hooks
 from bast.models.query import BIGINT_MAX
@@ -71,7 +72,7 @@ async def _start(ctx: Context, user_id: int, organization_id: int | None, replac
     """Store a new session for the locked user `user_id` in `organization_id`, deleting `replaced` and the user's
     ended sessions; in the current action's transaction."""
     user = await locked_user(ctx, user_id)
-    if user is None or not user.is_active:
+    if user is None or not account_live(user):
         raise Unauthenticated("Invalid email or password")
     settings = get_settings()
     sessions = store()

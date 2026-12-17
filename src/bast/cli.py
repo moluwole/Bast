@@ -403,6 +403,11 @@ def migration_create(ctx: click.Context, message: str | None, allow_drop_tables:
     if drops:
         click.echo("WARNING: this migration drops data: " + ", ".join(drops), err=True)
         click.echo("Review it before running `panther migration:run`.", err=True)
+    for column in config.attributes.get("unfilled", []):
+        click.echo(
+            f"WARNING: existing rows need a value for {column}: give it a database default or fill it in the revision",
+            err=True,
+        )
 
 
 def _run_migration(spec: str, step: Callable[["Config"], None], what: str) -> None:

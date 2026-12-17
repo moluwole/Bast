@@ -251,11 +251,13 @@ def _drop_column_defaults(operations: list[Any]) -> list[Any]:
 
 @renderers.dispatch_for(alembic_ops.DropColumnOp, replace=True)
 def _render_drop_column(autogen_context: Any, op: alembic_ops.DropColumnOp) -> str:
-    """Alembic's `drop_column`, with the op's keywords (Alembic's own renderer leaves them out)."""
+    """Alembic's `drop_column`, with `mssql_drop_default=True` when `_drop_column_defaults` set it (Alembic's own
+    renderer leaves the op's keywords out). Only that keyword: another one's value may not be a Python literal."""
     text: str = _alembic_drop_column(autogen_context, op)
-    if not op.kw:
+    if op.kw.get("mssql_drop_default") is not True:
         return text
-    return text[:-1] + "".join(f", {name}={value!r}" for name, value in op.kw.items()) + ")"
+    assert text.endswith(")"), text  # Alembic renders the call whole: the keyword goes before its closing parenthesis
+    return text[:-1] + ", mssql_drop_default=True)"
 
 
 class PublicIdRepeatsCheckOp(alembic_ops.MigrateOperation):

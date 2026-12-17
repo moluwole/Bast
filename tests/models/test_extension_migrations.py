@@ -222,6 +222,7 @@ def _extend(project: Path) -> Path:
     (project / "xapp.py").write_text(EXTENDED_APP)
     second = ok("migration:create", "-m", "extensions")
     assert "No changes detected" not in second.output
+    assert "WARNING" not in second.output, second.output  # every NOT NULL column it adds has a database default
     [revision] = [path for path in _revisions(project) if path != first]
     source = revision.read_text()
     for column in ("is_test", "onboarding_step", "created_by_id", "all_locations"):
@@ -299,3 +300,33 @@ def _stored_organization_and_membership(url: str) -> tuple[Any, ...]:
         return (step, created_by, bool(all_locations))
 
     return _on_database(url, read)
+
+
+BIO_MODELS = MODELS + """
+
+class BioFields(Model, abstract=True):
+    bio: str = ""  # TEXT: no database default
+"""
+
+BIO_APP = """
+from bast import Bast, Settings
+from bast.auth.models import User
+
+from xmodels import BioFields
+
+app = Bast(modules=["xmodels"], settings=Settings(), model_extensions={User: BioFields})
+"""
+
+
+def test_adding_a_not_null_column_with_no_database_default_warns(project: Path) -> None:
+    """The column is added to a table that has rows, and nothing fills them: `migration:create` says so."""
+    ok("migration:create", "-m", "initial")
+    ok("migration:run")
+    (project / "xmodels.py").write_text(BIO_MODELS)
+    (project / "xapp.py").write_text(BIO_APP)
+    sys.modules.pop("xmodels", None)
+    second = ok("migration:create", "-m", "bio")
+    assert (
+        "WARNING: existing rows need a value for column users.bio: give it a database default or fill it in the revision"
+        in second.output
+    ), second.output

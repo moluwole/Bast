@@ -130,6 +130,24 @@ def test_the_batch_drop_renders_the_flag() -> None:
     assert "batch_op.drop_column('note')" in code, code
 
 
+def test_the_drop_renders_only_the_flag_bast_sets() -> None:
+    """Another keyword on the op (one Alembic leaves out, whose value may not even be a literal) is not
+    written into the revision: only `mssql_drop_default`, which Bast sets, is."""
+    from alembic.autogenerate import render_python_code
+
+    with_default, plain = _column_drops()
+    with_default.if_exists = None
+    with_default.kw["mssql_other"] = object()
+    plain.kw["mysql_extra"] = "y"
+    script = _script()
+    script.upgrade_ops_list[0].ops = [ops.ModifyTableOps("orders", [with_default, plain])]
+    drop_tables_whole(script)
+    code = render_python_code(script.upgrade_ops_list[0])
+    assert "op.drop_column('orders', 'is_archived', mssql_drop_default=True)" in code, code
+    assert "op.drop_column('orders', 'note')" in code, code
+    assert "mysql_extra" not in code and "mssql_other" not in code, code
+
+
 def _rebuilt_sql(conn: Connection, name: str) -> str:
     """Create `name` with a `CREATE TABLE`, rebuild it with an Alembic batch operation, return its SQL."""
     with Operations.context(MigrationContext.configure(conn)) as operations:

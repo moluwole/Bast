@@ -106,7 +106,8 @@ class ActionSpec:
     """The input field that names the organization the action runs in (see `Action.organization_argument`);
     None: the organization header does."""
     switch: str | None = None
-    """The `auth_actions` name that turns this built-in off (Bast's own actions only); None: not switchable."""
+    """The switch name (`auth_actions` or `organization_actions`) that turns this built-in off (Bast's own actions
+    only); None: not switchable."""
 
 
 class Action:

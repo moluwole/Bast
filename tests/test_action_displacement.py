@@ -16,6 +16,9 @@ SWITCH_NAMES = {
     "sign_out_everywhere", "create_api_key", "list_api_keys", "revoke_api_key", "rotate_api_key", "assign_role",
     "confirm_email", "request_email_verification", "change_email",
 }  # fmt: skip
+ORGANIZATION_SWITCH_NAMES = {
+    "invite_member", "accept_invitation", "list_members", "remove_member", "suspend_member", "reinstate_member",
+}  # fmt: skip
 
 
 def test_builtins_carry_their_switch() -> None:
@@ -23,8 +26,8 @@ def test_builtins_carry_their_switch() -> None:
     assert spec_for(RegisterWithoutOrganizations).switch == "register"
     assert spec_for(ConfirmEmail).switch == "confirm_email"
     switched = [s for s in actions.registry.values() if s.switch is not None]
-    assert all(s.action_cls.__module__.startswith("bast.auth") for s in switched)
-    assert {s.switch for s in switched} == SWITCH_NAMES
+    assert all(s.action_cls.__module__.startswith(("bast.auth", "bast.organizations")) for s in switched)
+    assert {s.switch for s in switched} == SWITCH_NAMES | ORGANIZATION_SWITCH_NAMES
 
 
 def test_app_action_takes_a_builtin_name() -> None:

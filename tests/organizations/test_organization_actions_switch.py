@@ -400,12 +400,23 @@ def _fake_switchable_tool() -> None:
     del FakeBuiltinTool
 
 
+async def _tools(app: Bast) -> set[str]:
+    async with running(app), mcp_client(app) as client:
+        return {tool.name for tool in (await client.list_tools()).tools}
+
+
 async def test_switched_off_tool_not_offered(settings: Settings, tmp_path: Path, fresh_process: None) -> None:
     _fake_switchable_tool()
     app = _app(settings, tmp_path, features=(*FEATURES, "mcp"), organization_actions={"list_members": False})
     async with running(app), mcp_client(app) as client:
         assert "fake_builtin_tool" not in {tool.name for tool in (await client.list_tools()).tools}
         assert error(await client.call_tool("fake_builtin_tool", {}))["code"] == "not_found"
+
+
+async def test_no_organization_built_in_is_an_mcp_tool(settings: Settings, tmp_path: Path, fresh_process: None) -> None:
+    app = _app(settings, tmp_path, features=(*FEATURES, "mcp"))
+    assert set(SIX) <= _names(app)
+    assert not set(SIX) & await _tools(app)
 
 
 # --- the rest of the organization keeps working -------------------------------------------------------
@@ -514,9 +525,24 @@ def test_invite_off_with_own_accept_does_not_warn(
             return token
 
     with caplog.at_level(logging.WARNING, logger="bast"):
-        _app(settings, tmp_path, organization_actions=INVITATIONS_OFF)
+        app = _app(settings, tmp_path, organization_actions=INVITATIONS_OFF)
+    assert next(spec for spec in app.specs if spec.name == "accept_invitation").switch is None  # the app's own
     assert not [m for m in _warnings(caplog) if "invite_member" in m]
     del AcceptInvitation
+
+
+def test_warning_names_the_switch_when_given_in_the_config_file(
+    switch_config: Path, settings: Settings, fresh_process: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    (switch_config / "app.py").write_text(
+        'features = ["database", "auth", "audit", "organizations", "mail"]\n'
+        'organization_actions = {"invite_member": False}\n'
+    )
+    with caplog.at_level(logging.WARNING, logger="bast"):
+        Bast(settings=settings, config_package="orgswitchconfig")
+    [message] = [m for m in _warnings(caplog) if "invite_member" in m]
+    assert message.startswith("orgswitchconfig/app.py")
+    assert "organization_actions" in message and "accept_invitation" in message
 
 
 # --- a name given to the other switch -----------------------------------------------------------------------

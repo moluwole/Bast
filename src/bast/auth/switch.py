@@ -179,8 +179,8 @@ def check_switched_off(
         )
     if "invite_member" in off and "accept_invitation" in builtins:
         logger.warning(
-            "%s: turns Bast's invite_member off but Bast's accept_invitation is still served, so invitations already "
-            "issued can still be accepted (for up to 7 days): turn accept_invitation off too to drop Bast's "
-            "invitation flow",
+            "%s: organization_actions turns Bast's invite_member off but Bast's accept_invitation is still served, so "
+            "invitations already issued can still be accepted (for up to 7 days): turn accept_invitation off too to "
+            "drop Bast's invitation flow",
             organization_where or where,
         )

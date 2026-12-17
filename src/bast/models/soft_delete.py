@@ -11,7 +11,7 @@
 and `hard` hard-deletes. `soft_delete()`, `restore()` and `force_delete()` do what they say whatever the mode:
 
     await product.soft_delete()                               # is_deleted = True, saved
-    await (await Product.with_deleted().find(id)).restore()   # is_deleted = False, saved
+    await (await Product.with_deleted().where(id=id).first()).restore()   # is_deleted = False, saved
     await product.force_delete()                              # the row is gone; on_delete fires
 
 A soft delete and a restore are saves: the organization checks and a read-only context's refusal apply, and their

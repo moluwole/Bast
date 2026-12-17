@@ -57,11 +57,14 @@ are covered in a later section of this page.
     async def examples(product: Product) -> None:
         await product.delete()        # a soft delete under DELETE_MODE=soft (the default)
         await product.soft_delete()   # is_deleted = True, saved, whatever DELETE_MODE says
-        deleted = await Product.with_deleted().find(product.id)
+        deleted = await Product.with_deleted().where(id=product.id).first()
         assert deleted is not None
         await deleted.restore()       # is_deleted = False, saved
         await deleted.force_delete()  # the row is removed from the table
     ```
+
+    A `Query` has no `find`: that is a classmethod of the model, and it hides deleted rows. To restore, find the
+    row through a query that includes it, as above.
 
     - `soft_delete()` and `restore()` are ordinary saves. The organization checks and a read-only context's
       refusal apply as for any save.
@@ -166,8 +169,8 @@ are covered in a later section of this page.
 
 ## References and foreign keys
 
-12. **A new reference to a deleted row is refused.** Writing a reference to a soft-deleted target in a tenant
-    model, or through a door that resolves a public id, is refused as for a row that does not exist.
+12. **A new reference to a deleted row is refused.** Writing a reference to a soft-deleted tenant
+    target, or through a door that resolves a public id, is refused as for a row that does not exist.
 
 13. **A soft delete does not cascade.** It is an update of the row's own flag. `on_delete` does not fire:
     `SET NULL` references stay set and `CASCADE` children stay. Soft-delete the children yourself if they should

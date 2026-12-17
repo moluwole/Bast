@@ -214,6 +214,27 @@ See [Public ids](docs/models.md#public-ids).
 
 Testing helpers follow: `client.call(..., via="graphql")` selects a typed result down through its object fields and maps them back to REST's keys, so `data` is the same on every door for a result that does not refer to itself. A recursive result (a class that holds itself, such as a tree) stops at the first repeat with `{"__typename": ...}`: pass `select=` to compare it to REST.
 
+### `on_delete` on a belongs-to: nothing to do unless you opt in, or run SQL Server with your own `ON DELETE` keys
+
+**Likelihood of impact: none unless you add it, or your app runs on SQL Server and has foreign keys of its own with an `ON DELETE` clause.** A belongs-to can now say what deleting its target does to the
+rows that point at it: `field(on_delete="set_null")`, `"cascade"` or `"restrict"`. See
+[When the target is deleted](docs/models.md#when-the-target-is-deleted-on_delete). Without the option nothing changes: the foreign key has no
+`ON DELETE` clause, and deleting a record that is still referenced is refused, as before (except on SQLite, where Bast does not enforce
+foreign keys).
+
+Adding `on_delete` to a relation that already has a table is a schema change. Run `panther migration:create`: the
+migration drops the foreign key and creates it again with the clause (on SQLite, through a table rebuild). Then
+run `panther migration:run`. Two changes write no migration, because the database's key stays the same: a change
+between the default and `"restrict"` on MySQL and MariaDB, and any change on SQL Server, where the key stays
+`NO ACTION` and Bast runs the action.
+
+On SQL Server, no foreign key in a Bast app keeps an `ON DELETE` clause any more, your app's own included: a key
+that your migrations create with `ondelete="CASCADE"` or `"SET NULL"` (through `op.create_foreign_key` or a table)
+is now created as `NO ACTION`. A database migrated before this release keeps its clause. A new one, such as a fresh
+install or a CI database, does not, so a delete that cascades in production is refused there. Nothing is deleted
+or changed that would not have been, so it fails closed. If you rely on such a key, declare the relation with
+`on_delete` instead, so that Bast runs the action on SQL Server.
+
 ### User errors: Bast's `UserError` type, and a local `problems.py` can go
 
 **Likelihood of impact: low.** This is new and changes nothing you have. Bast now has `bast.ErrorCodes`,

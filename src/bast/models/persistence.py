@@ -15,6 +15,9 @@ with the `organizations` feature; without it only the read-only rule applies.
   organization (else InvalidInput naming the field); with no organization in the context such a
   reference is PolicyDenied, whichever model holds it.
 
+Once every check passed, the flush records the deleted models' `on_delete` actions (`bast.models.on_delete`):
+they run where the database does not, and the instances in the session are fixed up after the flush succeeds.
+
 `save()` and `delete()` are thin: add (or delete) and flush (they only pre-check the same
 organization rule without I/O, so a foreign instance is refused even when it has no changes). If the flush is refused they take
 back their own change to the session, so a caught error leaves nothing behind to be committed.
@@ -29,6 +32,7 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import InstanceState, Session, UOWTransaction
 from sqlalchemy.orm.attributes import set_committed_value
+from sqlalchemy.orm.exc import StaleDataError
 from sqlalchemy.sql import visitors
 from sqlalchemy.sql.elements import BindParameter, ColumnClause
 
@@ -37,9 +41,18 @@ from bast.database.dialect import dialect_name
 from bast.database.engine import BastSession
 from bast.database.refusal import is_constraint_refusal, refused_input, refusal_of
 from bast.database.session import SESSION_CONTEXT_KEY
-from bast.errors import BastError, ConfigurationError, DatabaseRefusal, InvalidInput, MissingContextError, PolicyDenied
+from bast.errors import (
+    BastError,
+    ConfigurationError,
+    DatabaseRefusal,
+    InvalidInput,
+    MissingContextError,
+    NotFound,
+    PolicyDenied,
+)
 from bast.models import registry
 from bast.models.base import Model
+from bast.models.on_delete import emulate_delete_actions, fix_up_after_flush, run_delete_actions
 from bast.models.query import _execute  # pyright: ignore[reportPrivateUsage]
 from bast.settings import get_settings
 from bast.subscriptions import record_change
@@ -92,13 +105,18 @@ def _parameter_count(conditions: Iterable[ColumnElement[Any]]) -> int:
 
 
 async def save(obj: Model) -> None:
-    """Insert or update `obj` and flush it, so generated values (`id`, timestamps) are set."""
+    """Insert or update `obj` and flush it, so generated values (`id`, timestamps) are set.
+
+    NotFound when a row it writes is gone (an UPDATE matched nothing: a StaleDataError), e.g. a child an ON
+    DELETE cascade deleted after it was loaded. The flush writes every pending change of the session, so the
+    message does not name a model: the gone row may be another record's."""
     ctx = current_context()
     session = ctx.session
     was_attached = obj in session
     watched = bool(type(obj).__bast__.subscriptions)
     created = watched and sa_inspect(obj).key is None
     refused: DatabaseRefusal | None = None
+    gone = False
     try:
         if type(obj).__bast__.tenant:
             # Same rule as the flush check; also refuses a foreign instance with no pending
@@ -114,6 +132,10 @@ async def save(obj: Model) -> None:
         if not is_constraint_refusal(exc):
             raise
         refused = refusal_of(exc)
+    except StaleDataError:  # a row it writes is gone: deleted since it was loaded (an ON DELETE cascade, say)
+        gone = True
+    if gone:
+        raise NotFound("A record this save writes no longer exists")
     if refused is not None:  # raised outside the `except`: no __cause__ or __context__ (the row's values)
         raise refused_input(f"This {type(obj).__name__} conflicts with existing data or is missing a required value", refused)
     if watched:
@@ -313,24 +335,28 @@ def _before_flush(session: Session, flush_context: UOWTransaction, instances: It
         if session.new or session.deleted or any(session.is_modified(obj) for obj in session.dirty):
             raise ctx.refuse_write()
         return
-    if not registry.has_tenants():
-        return  # no tenant model, so no organization or reference check can apply
-    deleted = set(session.deleted)
-    for obj in deleted:
-        if isinstance(obj, Model) and type(obj).__bast__.tenant:
-            _check_organization(ctx, obj, sa_inspect(obj))
-    for obj in [*session.new, *session.dirty]:
-        if not isinstance(obj, Model) or obj in deleted:
-            continue
-        state: InstanceState[Any] = sa_inspect(obj)
-        if type(obj).__bast__.tenant:
-            org = _check_organization(ctx, obj, state)
-            if state.key is None and state.dict.get("organization_id") is None:
-                setattr(obj, "organization_id", org)  # noqa: B010  (not declared on every model)
-        _check_references(session, ctx, obj, state)
+    tenants = registry.has_tenants()
+    deleted = set(session.deleted) if tenants else set[Any]()
+    if tenants:
+        for obj in deleted:  # a foreign parent is refused before any delete action writes
+            if isinstance(obj, Model) and type(obj).__bast__.tenant:
+                _check_organization(ctx, obj, sa_inspect(obj))
+    if tenants:  # without a tenant model no organization or reference check can apply
+        for obj in [*session.new, *session.dirty]:
+            if not isinstance(obj, Model) or obj in deleted:
+                continue
+            state: InstanceState[Any] = sa_inspect(obj)
+            if type(obj).__bast__.tenant:
+                org = _check_organization(ctx, obj, state)
+                if state.key is None and state.dict.get("organization_id") is None:
+                    setattr(obj, "organization_id", org)  # noqa: B010  (not declared on every model)
+            _check_references(session, ctx, obj, state)
+    run_delete_actions(session)  # last: only a flush every check let through records its delete actions
 
 
 event.listen(BastSession, "before_flush", _before_flush)
+event.listen(BastSession, "after_flush_postexec", fix_up_after_flush)
+event.listen(Model, "before_delete", emulate_delete_actions, propagate=True)
 
 
 def _check_organization(ctx: Context | None, obj: Model, state: InstanceState[Any]) -> int:

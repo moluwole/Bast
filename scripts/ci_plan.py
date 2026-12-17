@@ -6,8 +6,9 @@ The ``plan`` job in .github/workflows/ci.yml runs::
 
 after writing the pull request's changed files (``git -c core.quotePath=false diff --name-only --no-renames
 HEAD^1 HEAD``) to changed.txt; for other events changed.txt is empty. On a pull request ``$script`` is the base
-branch's copy of this file when it has one, so a pull request cannot edit it to skip its own suites: a change
-here takes effect for pull requests once it is merged, and tests/test_ci_plan.py proves it before then. The
+branch's copy of this file when it has one, so an edit to this file alone cannot relax its own pull request's
+plan; a change to ci.yml itself can, so workflow changes need a reviewer's eye (CODEOWNERS covers .github/). A
+change here takes effect for pull requests once it is merged, and tests/test_ci_plan.py proves it before then. The
 other jobs read its outputs, so a pull request that only touches docs or benchmarks does not start the database
 suites. It uses the standard library alone, because it runs on the runner's bare ``python3`` before any
 dependency is installed.

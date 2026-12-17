@@ -60,10 +60,12 @@ jobs:
             # An unreadable diff runs everything. core.quotePath=false prints a non-ASCII path as itself, not
             # quoted and escaped, which would no longer start with docs/ and so on.
             git -c core.quotePath=false diff --name-only --no-renames HEAD^1 HEAD > changed.txt || export CI_PLAN_DIFF_FAILED=1
+            # Indented: GitHub reads a log line starting `::` as a workflow command, and a file name is the PR's to choose.
             echo "changed files:"
-            cat changed.txt
-            # Plan with the base branch's copy of the script, so a pull request cannot edit it to skip its own
-            # required suites: a change to ci_plan.py takes effect once merged. Until the base has one (the pull
+            sed 's/^/  /' changed.txt
+            # Plan with the base branch's copy of the script, so an edit to ci_plan.py alone cannot relax its own
+            # pull request's plan; a change to this file itself can, so workflow changes need a reviewer's eye
+            # (CODEOWNERS covers .github/). A change to ci_plan.py takes effect once merged. Until the base has one (the pull
             # request that adds it), the checkout's copy is the only one. stdin is the diff, so the base copy is
             # written to a file rather than piped. Its outputs may lag a new key the jobs read; a missing key
             # is empty, and every gated job runs on empty (fail open).

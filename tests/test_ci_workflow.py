@@ -425,13 +425,18 @@ def _merge_repo(tmp_path: Path, pr: dict[str, str | None], *, base_has_script: b
 
 
 def _run_plan_step(repo: Path, env: dict[str, str], event: str = "pull_request") -> dict[str, str]:
+    return _run_plan_step_logged(repo, env, event)[0]
+
+
+def _run_plan_step_logged(repo: Path, env: dict[str, str], event: str = "pull_request") -> tuple[dict[str, str], str]:
+    """The step's outputs, and what it printed to the job log."""
     runner_temp = repo.parent / "runner-temp"
     runner_temp.mkdir(exist_ok=True)
     output = repo.parent / "github-output"
     output.write_text("", encoding="utf-8")
     env = {**env, "GITHUB_OUTPUT": str(output), "RUNNER_TEMP": str(runner_temp), "GITHUB_EVENT_NAME": event}
-    subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", _plan_script()], cwd=repo, env=env, check=True, capture_output=True, text=True)
-    return dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines() if line)
+    done = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", _plan_script()], cwd=repo, env=env, check=True, capture_output=True, text=True)
+    return dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines() if line), done.stdout
 
 
 @needs_shell
@@ -447,6 +452,17 @@ def test_the_plan_step_reads_a_unicode_path_as_light(tmp_path: Path) -> None:
     repo, env = _merge_repo(tmp_path, {"docs/café notes.md": "# Notes\n"})
     out = _run_plan_step(repo, env)
     assert (out["full"], out["suites"]) == ("false", "false")
+
+
+@needs_shell
+def test_the_plan_step_logs_file_names_inert(tmp_path: Path) -> None:
+    """GitHub reads a log line starting `::` as a workflow command, so a file named `::warning::x` is printed indented."""
+    repo, env = _merge_repo(tmp_path, {"::warning::x": "x\n"})
+    out, log = _run_plan_step_logged(repo, env)
+    assert out["suites"] == "true"
+    lines = log.splitlines()
+    assert "  ::warning::x" in lines
+    assert not [line for line in lines if line.startswith("::")], log
 
 
 @needs_shell

@@ -281,6 +281,14 @@ async def test_int_output_past_32_bits(client: httpx.AsyncClient, caplog: pytest
     assert str(2**40) not in caplog.text
 
 
+async def test_resolver_error_mentioning_int_is_left_alone(client: httpx.AsyncClient) -> None:
+    body = await gql(client, "{ ownIntError }")
+    assert len(body["errors"]) == 1, body
+    error = body["errors"][0]
+    assert error["message"] == "Int cannot represent a thing of mine"
+    assert error["extensions"]["code"] == "validation_error"
+
+
 async def test_bigint_output_past_64_bits(client: httpx.AsyncClient, caplog: pytest.LogCaptureFixture) -> None:
     with caplog.at_level(logging.WARNING, logger="bast.graphql"):
         body = await gql(client, "{ bigIntOverflow }")

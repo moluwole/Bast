@@ -331,11 +331,12 @@ wording, which holds no part of the value (`_int_refused`); a test calling graph
 
 def _int_refused(error: GraphQLError) -> bool:
     """Whether `error` is graphql-core's `Int` refusing a value: its `original_error` chain ends in a
-    `GraphQLError` (no other exception under it) whose message begins `_INT_REFUSED`."""
+    `GraphQLError` (no other exception under it) that has no `extensions` (graphql-core's own refusal never has any;
+    a resolver's client error does) and whose message begins `_INT_REFUSED`."""
     last = error
     while isinstance(last.original_error, GraphQLError):
         last = last.original_error
-    return last.original_error is None and last.message.startswith(_INT_REFUSED)
+    return last.original_error is None and not last.extensions and last.message.startswith(_INT_REFUSED)
 
 
 _DECIMAL_RULE: Final = "a Decimal is a decimal string or an integer"

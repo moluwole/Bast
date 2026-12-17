@@ -12,6 +12,7 @@ from pydantic import BaseModel
 
 from bast import Action, BigInt, Context, Model, policy
 from bast._context import Actor
+from bast.errors import InvalidInput
 from bast.types import AsString, Int32
 
 
@@ -126,3 +127,14 @@ class ExponentDecimals(Action):
 
     async def handle(self, ctx: Context) -> list[Decimal]:
         return [Decimal("1E+3"), Decimal("0E-10")]
+
+
+class OwnIntError(Action):
+    """Refuse with an error of the action's own whose message begins as graphql-core's `Int` refusals do."""
+
+    policy = "public"
+    tool = True
+    mutates = False
+
+    async def handle(self, ctx: Context) -> int:
+        raise InvalidInput("Int cannot represent a thing of mine")

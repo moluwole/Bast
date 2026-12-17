@@ -413,6 +413,7 @@ organization_actions = {
 }
 ```
 
+To drop Bast's invitation flow, turn **both** `invite_member` and `accept_invitation` off, as the example does.
 `organization_actions` takes:
 
 - `True`, or nothing (the default): every built-in organization action is served, as before.
@@ -437,9 +438,13 @@ turn an organization action off, and `organization_actions=False` leaves the aut
 
 **What stays.** The `Organization` and `Membership` models, the organization header and argument, the membership
 check, and the `Invitation` model with its `invitations` table and migration. The table stays whatever the switch
-says, for three reasons: `remove_member` and `suspend_member` still cancel the person's pending invitations; a
+says, for three reasons: `remove_member` and `suspend_member` still cancel pending invitations in it; a
 table that appeared and disappeared with a switch would make a migration drop data the day someone flipped it; and
 a table nothing writes to stays empty and costs nothing.
+
+Bast's `remove_member` and `suspend_member` delete only rows in Bast's `invitations` table. An app with its own
+invitation store cancels its own invitations itself, for example in handlers of the `member.removed` and
+`member.suspended` events.
 
 **Serving your own under the same name.** An action of yours may take a built-in's name (`class InviteMember(Action)`).
 It is accepted when your module is imported, and served once Bast's is off. While Bast's is still on, both would be
@@ -448,6 +453,17 @@ served, and the app does not start; the message names the switch:
 ```text
 Action 'invite_member' (myapp.team.InviteMember) has the name of Bast's built-in 'invite_member' action, which this app serves: turn Bast's off with organization_actions={'invite_member': False} (Bast(organization_actions=...) or organization_actions in config/app.py), or give yours another name
 ```
+
+A same-name replacement brings its own policy, and must provide the protections Bast's had: the role ceiling on
+`invite_member`, proof of control of an existing account on `accept_invitation`, and `audit_reads` on a member list.
+Bast's built-in rate limits do carry over by name; an `accept_invitation` of yours without a `token` input is
+refused at start-up while `rate_limits` is on, unless it declares its own `rate_limits` or `config/rate_limits.py`
+has an entry for that name (the same rule as [`auth_actions`](auth.md#turning-built-in-actions-off)).
+
+A replacement of `remove_member` or `suspend_member` gives up what Bast's does besides changing the membership,
+unless it does it itself: cancelling the person's invitations (both), deleting their personal MCP tokens in the
+organization (`remove_member`, with the `mcp` feature), and emitting `member.removed` or `member.suspended`, which
+is what closes their open realtime connections and what handlers of those events hear.
 
 **What start-up refuses.** Each of these is a `ConfigurationError` that names where the switch was given
 (`Bast(organization_actions=...)`, or `config/app.py`):
@@ -458,6 +474,11 @@ Action 'invite_member' (myapp.team.InviteMember) has the name of Bast's built-in
 - `accept_invitation` off while Bast's `invite_member` stays on and the app has no `accept_invitation` action of its
   own. The invitation mail carries a token that nothing could accept. Turn `invite_member` off too, or define your
   own `accept_invitation`.
+
+**What start-up warns about.** `invite_member` off while Bast's `accept_invitation` stays on, and the app has no
+`accept_invitation` of its own, is allowed but logs one warning naming both. Bast's accept stays public, so
+invitations already issued, or rows your own flow writes to `invitations`, can still be accepted, and an invitation
+stays redeemable for up to 7 days. Turn `accept_invitation` off too to drop Bast's invitation flow.
 
 ## Turning organizations on later
 

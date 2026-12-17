@@ -17,12 +17,15 @@ At build:
 Both switches work alike; the organization one leaves the auth actions alone and the other way round.
 """
 
+import logging
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Final, cast
 
 from bast.actions import ActionSpec, runs_with
 from bast.errors import ConfigurationError
 from bast.settings import Settings
+
+logger = logging.getLogger("bast")
 
 AUTH_ACTIONS: Final[tuple[str, ...]] = (
     "register",
@@ -90,8 +93,10 @@ def checked_switch(value: object, where: str, argument: str) -> frozenset[str]:
         if not isinstance(name, str):
             raise ConfigurationError(f"{where}: {argument} keys must be action names (strings), got {name!r}")
         if name not in allowed:
+            other = next((arg for arg, names in SWITCHES.items() if arg != argument and name in names), None)
+            hint = "" if other is None else f"; {name!r} is an {other} name"
             raise ConfigurationError(
-                f"{where}: {argument} has no action {name!r}; the names are {', '.join(allowed)}"
+                f"{where}: {argument} has no action {name!r}; the names are {', '.join(allowed)}{hint}"
             )
         if not isinstance(on, bool):  # 1 and 0 are refused too: a bool says on or off, nothing else does
             raise ConfigurationError(f"{where}: {argument}[{name!r}] must be True or False, got {on!r}")
@@ -171,4 +176,11 @@ def check_switched_off(
         raise ConfigurationError(
             f"{organization_where or where}: turns Bast's accept_invitation off but serves Bast's invite_member, whose mails link to it: "
             "turn invite_member off too, or define your own `accept_invitation` action"
+        )
+    if "invite_member" in off and "accept_invitation" in builtins:
+        logger.warning(
+            "%s: turns Bast's invite_member off but Bast's accept_invitation is still served, so invitations already "
+            "issued can still be accepted (for up to 7 days): turn accept_invitation off too to drop Bast's "
+            "invitation flow",
+            organization_where or where,
         )

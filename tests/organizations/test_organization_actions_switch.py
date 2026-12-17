@@ -3,6 +3,7 @@ organization built-ins off, one by one or all, under a switch of its own (`auth_
 turned-off action is gone from every door; start-up refuses a switch that leaves invitations mailed to an action the
 app does not serve."""
 
+import logging
 import re
 import sys
 from collections.abc import AsyncGenerator, Iterator, Sequence
@@ -15,7 +16,7 @@ from starlette.routing import Route
 
 from bast import Action, Bast, Context, Settings
 from bast.actions import spec_for
-from bast.auth.switch import AUTH_ACTIONS, ORGANIZATION_ACTIONS, checked_organization_actions
+from bast.auth.switch import AUTH_ACTIONS, ORGANIZATION_ACTIONS, checked_auth_actions, checked_organization_actions
 from bast.database import engine as bast_db
 from bast.errors import ConfigurationError
 from bast.testing import TestClient
@@ -47,6 +48,12 @@ def _mutations(app: Bast) -> set[str]:
     block = re.search(r"type Mutation \{(.*?)\n\}", sdl, re.S)
     assert block is not None, sdl
     return set(re.findall(r"^\s+(\w+)[(:]", block.group(1), re.M))
+
+
+def _queries(app: Bast) -> set[str]:
+    sdl = str(app.graphql_schema)
+    block = re.search(r"type Query \{(.*?)\n\}", sdl, re.S)
+    return set() if block is None else set(re.findall(r"^\s+(\w+)[(:]", block.group(1), re.M))
 
 
 def _sdl_types(app: Bast) -> set[str]:
@@ -173,6 +180,9 @@ def test_switched_off_result_types_leave_the_schema(settings: Settings, tmp_path
     switched_off = _sdl_types(_app(settings, tmp_path, organization_actions=False))
     assert served - switched_off == set()  # the six answer JSON and take scalars: no type is theirs alone
     assert switched_off == served
+    on = _app(settings, tmp_path)
+    off = _app(settings, tmp_path, organization_actions=False)
+    assert "listMembers" in _queries(on) and "listMembers" not in _queries(off)
 
 
 def test_false_leaves_no_organization_action(settings: Settings, tmp_path: Path, fresh_process: None) -> None:
@@ -401,11 +411,122 @@ async def test_switched_off_tool_not_offered(settings: Settings, tmp_path: Path,
 # --- the rest of the organization keeps working -------------------------------------------------------
 
 
-async def test_remove_member_with_invitations_off(settings: Settings, tmp_path: Path, fresh_process: None) -> None:
+@pytest.mark.parametrize("action", ["remove_member", "suspend_member"])
+async def test_revocation_with_invitations_off(
+    action: str, settings: Settings, tmp_path: Path, fresh_process: None
+) -> None:
     app = _app(settings, tmp_path, organization_actions=INVITATIONS_OFF)
     async with _running(app) as client:
         org = await client.orgs.create("Acme")
         owner = await client.users.create(email="owner@example.test", org=org, role="owner")
-        member = await client.users.create(email="member@example.test", org=org, role="member")
-        removed = await client.as_user(owner, org).call("remove_member", {"user_id": member.id})
-        assert removed.ok()["ok"] is True, removed
+        admin = await client.users.create(email="admin@example.test", org=org, role="admin")
+        assert (await client.as_user(admin, org).call("list_members", {})).ok()
+        done = await client.as_user(owner, org).call(action, {"user_id": admin.id})
+        assert done.ok()["ok"] is True, done
+        (await client.as_user(admin, org).call("list_members", {})).assert_error("forbidden")
+
+
+async def test_invitations_table_stays_with_all_six_off(settings: Settings, tmp_path: Path, fresh_process: None) -> None:
+    from bast._context import context, system
+    from bast.organizations.models import Invitation
+
+    app = _app(settings, tmp_path, organization_actions=False)
+    async with _running(app):
+        async with context(actor=system("test"), org=None):
+            assert await Invitation.where().get() == []
+
+
+# --- every one of the six, off, is gone from every door ---------------------------------------------------
+
+DOORS = {
+    "invite_member": ("/api/auth/invitations", "inviteMember", "mutation"),
+    "accept_invitation": ("/api/auth/invitations/accept", "acceptInvitation", "mutation"),
+    "list_members": ("/api/auth/members/list", "listMembers", "query"),
+    "remove_member": ("/api/auth/members/remove", "removeMember", "mutation"),
+    "suspend_member": ("/api/auth/members/suspend", "suspendMember", "mutation"),
+    "reinstate_member": ("/api/auth/members/reinstate", "reinstateMember", "mutation"),
+}
+
+
+@pytest.mark.parametrize("name", ORGANIZATION_ACTIONS)
+async def test_each_off_is_gone_from_every_door(
+    name: str, settings: Settings, tmp_path: Path, fresh_process: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    features = (*FEATURES, "realtime")
+    path, field, kind = DOORS[name]
+    served = _app(settings, tmp_path, features=features)
+    assert path in _rest_paths(served)
+    assert field in (_queries(served) if kind == "query" else _mutations(served))
+    off = {name: False} | ({"invite_member": False} if name == "accept_invitation" else {})
+    app = _app(settings, tmp_path, features=features, organization_actions=off)
+    gone = set(off)
+    assert not gone & _names(app)
+    assert set(SIX) - gone <= _names(app)
+    assert path not in _rest_paths(app)
+    assert field not in (_queries(app) if kind == "query" else _mutations(app))
+    async with _running(app) as client:
+        user = await client.users.create(password="a-long-password-1")
+        async with client.as_user(user).websocket() as ws:
+            refused = await ws.call(name, {})
+            assert refused["type"] == "error" and refused["error"]["code"] == "not_found", refused
+        with pytest.raises(LookupError):
+            await client.call(name, {})
+        assert (await client.rest.post(path, json={})).status_code == 404
+
+
+# --- a partial invitation switch --------------------------------------------------------------------------
+
+
+def _warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.name == "bast" and r.levelno == logging.WARNING]
+
+
+def test_invite_off_accept_on_warns_once(
+    settings: Settings, tmp_path: Path, fresh_process: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level(logging.WARNING, logger="bast"):
+        app = _app(settings, tmp_path, organization_actions={"invite_member": False})
+    assert "accept_invitation" in _names(app)
+    [message] = [m for m in _warnings(caplog) if "invite_member" in m]
+    assert "accept_invitation" in message and "organization_actions" in message
+
+
+@pytest.mark.parametrize("value", [None, INVITATIONS_OFF])
+def test_no_warning_when_both_on_or_both_off(
+    value: object, settings: Settings, tmp_path: Path, fresh_process: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level(logging.WARNING, logger="bast"):
+        _app(settings, tmp_path, organization_actions=value)
+    assert not [m for m in _warnings(caplog) if "invite_member" in m]
+
+
+def test_invite_off_with_own_accept_does_not_warn(
+    settings: Settings, tmp_path: Path, fresh_process: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    class AcceptInvitation(Action):
+        """The app's own accept."""
+
+        policy = "public"
+        path = "/team/accept"
+        graphql_name = "acceptTeamInvite"
+
+        async def handle(self, ctx: Context, token: str) -> str:
+            return token
+
+    with caplog.at_level(logging.WARNING, logger="bast"):
+        _app(settings, tmp_path, organization_actions=INVITATIONS_OFF)
+    assert not [m for m in _warnings(caplog) if "invite_member" in m]
+    del AcceptInvitation
+
+
+# --- a name given to the other switch -----------------------------------------------------------------------
+
+
+def test_organization_name_given_to_auth_actions_points_to_the_other_switch() -> None:
+    with pytest.raises(ConfigurationError, match="'invite_member' is an organization_actions name"):
+        checked_auth_actions({"invite_member": False}, "here")
+
+
+def test_auth_name_given_to_organization_actions_points_to_the_other_switch() -> None:
+    with pytest.raises(ConfigurationError, match="'login' is an auth_actions name"):
+        checked_organization_actions({"login": False}, "here")

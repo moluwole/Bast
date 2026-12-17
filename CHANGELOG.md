@@ -97,7 +97,8 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   with a message naming `organization_actions`. Start-up also refuses an unknown name or value,
   `organization_actions` without the `organizations` feature, and `accept_invitation` off while Bast's
   `invite_member` stays on with no `accept_invitation` of the app's own, since the invitation mail carries a token
-  nothing could accept. The `Invitation` model, the `invitations` table and its migration stay whatever the switch
+  nothing could accept, and logs a warning for `invite_member` off with Bast's `accept_invitation` still on. To drop
+  Bast's invitation flow, turn both off. The `Invitation` model, the `invitations` table and its migration stay whatever the switch
   says. `Bast.organization_actions_off` lists the names turned off. See
   [turning built-in actions off](https://bast.readthedocs.io/en/latest/features/organizations/#turning-built-in-actions-off).
 - **User errors returned in a result** (`bast.ErrorCodes`, `bast.Problem`, `bast.UserError`, `bast.user_errors`,

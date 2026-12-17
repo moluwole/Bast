@@ -34,7 +34,7 @@ import re
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from alembic.autogenerate import render_python_code
 from alembic.config import Config
@@ -50,6 +50,9 @@ from bast._dialects import NAIVE_UTC
 from bast.models import registry
 from bast.models.migrate import is_utc_now_default, render_item, utc_now_sql
 
+if TYPE_CHECKING:
+    from bast.models.extensions import Extensions
+
 ORGANIZATION_COLUMN = "organization_id"
 MESSAGE = "organizations backfill"
 PREFERRED_ROLES = ("owner", "admin")
@@ -61,11 +64,12 @@ def write_backfill(config: Config, features: frozenset[str], name: str, slug: st
     `features` are the app's (with `organizations`); the registry is configured for them again on
     return, with the app's public ids."""
     public_ids = registry.configured_public_ids()
+    extensions = registry.configured_extensions()
     try:
-        before = _tables(features - {"organizations"}, public_ids)
-        after = _tables(features, public_ids)
+        before = _tables(features - {"organizations"}, public_ids, extensions)
+        after = _tables(features, public_ids, extensions)
     finally:
-        registry.configure(features=features, public_ids=public_ids)
+        registry.configure(features=features, public_ids=public_ids, extensions=extensions)
     upgrade, downgrade, tenant_tables = _bodies(before, after)
     script = ScriptDirectory.from_config(config).generate_revision(rev_id(), MESSAGE, head="head")
     assert script is not None  # generate_revision returns None only from a revision hook
@@ -87,9 +91,12 @@ def write_backfill(config: Config, features: frozenset[str], name: str, slug: st
     return path
 
 
-def _tables(features: frozenset[str], public_ids: str | None = None) -> dict[str, Table]:
-    """The tables (in dependency order) of the registry configured for `features` (and `public_ids`)."""
-    registry.configure(features=features, public_ids=public_ids)
+def _tables(
+    features: frozenset[str], public_ids: str | None = None, extensions: "Extensions | None" = None
+) -> dict[str, Table]:
+    """The tables (in dependency order) of the registry configured for `features` (and `public_ids`, and the
+    app's `extensions`: a target whose feature is off is skipped)."""
+    registry.configure(features=features, public_ids=public_ids, extensions=extensions)
     return {table.name: table for table in registry.metadata.sorted_tables}
 
 

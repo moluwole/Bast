@@ -459,9 +459,14 @@ def test_clean_amount_refuses_an_amount_too_large(raw: str) -> None:
     assert problem_of(raw) == (ErrorCodes.INVALID_INPUT, "Enter a smaller amount.", "amount")
     assert problem_of(f"-{raw}"[:64], allow_negative=True) == (
         ErrorCodes.INVALID_INPUT,
-        "Enter a smaller amount.",
+        "Enter an amount nearer zero.",
         "amount",
     )
+
+
+@pytest.mark.parametrize("raw", ["-92233720368547758.08", "-" + "9" * 63, "-1", "-0.01"])
+def test_a_negative_amount_is_refused_as_negative_before_its_size(raw: str) -> None:
+    assert problem_of(raw) == (ErrorCodes.INVALID_INPUT, "Enter an amount that is not negative.", "amount")
 
 
 def test_clean_amount_refuses_a_negative_amount_unless_allowed() -> None:

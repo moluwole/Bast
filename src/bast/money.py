@@ -308,8 +308,10 @@ def clean_amount(
       such as "12.50".";
     - more decimal places than the currency has, trailing zeros aside: "Enter at most N decimal places for
       CODE.", or "Enter a whole amount for CODE." for a currency with none;
-    - beyond `MINOR_UNITS_MAX`: "Enter a smaller amount.";
-    - below zero unless `allow_negative`: "Enter an amount that is not negative." (`-0` is 0, and accepted).
+    - below zero unless `allow_negative`: "Enter an amount that is not negative." (`-0` is 0, and accepted),
+      whatever its size;
+    - beyond `MINOR_UNITS_MAX`: "Enter a smaller amount.", or "Enter an amount nearer zero." for a negative
+      amount beyond `-MINOR_UNITS_MAX`.
 
     No message repeats the input. An unknown `currency` is a bug in the app and raises `ValueError`, as
     `currency()` does."""
@@ -327,13 +329,13 @@ def clean_amount(
         if unit.minor_units == 0:
             return refuse(f"Enter a whole amount for {unit.code}.")
         return refuse(f"Enter at most {unit.minor_units} decimal places for {unit.code}.")
-    try:
-        minor = to_minor(Decimal(text), unit)
-    except ValueError:
-        return refuse("Enter a smaller amount.")
-    if minor < 0 and not allow_negative:
+    negative = text.startswith("-") and any(digit in text for digit in "123456789")
+    if negative and not allow_negative:
         return refuse("Enter an amount that is not negative.")
-    return minor, []
+    try:
+        return to_minor(Decimal(text), unit), []
+    except ValueError:
+        return refuse("Enter an amount nearer zero." if negative else "Enter a smaller amount.")
 
 
 class Currencies:

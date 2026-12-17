@@ -117,8 +117,9 @@ on, a database or a running app.
     It accepts ASCII digits with an optional sign and an optional fraction, up to 64 characters. An exponent,
     `NaN`, `Infinity`, an underscore, a comma, `.5` and `5.` are refused with "Enter an amount, such as
     "12.50"."; more places than the currency has with "Enter at most N decimal places for CODE." (or "Enter
-    a whole amount for CODE."); an amount beyond `MINOR_UNITS_MAX` with "Enter a smaller amount."; and a
-    negative amount, unless you pass `allow_negative=True`, with "Enter an amount that is not negative." A
+    a whole amount for CODE."); a negative amount of any size, unless you pass `allow_negative=True`, with
+    "Enter an amount that is not negative."; and an amount beyond `MINOR_UNITS_MAX` with "Enter a smaller
+    amount." (or, when negatives are allowed, "Enter an amount nearer zero." below `-MINOR_UNITS_MAX`). A
     value that is not a `str` gets "Enter the amount as text, such as "12.50"." Every problem is
     `INVALID_INPUT` on `field` (`"amount"` unless you say otherwise), and none repeats the input. An unknown
     currency is a bug in your app and raises `ValueError`.

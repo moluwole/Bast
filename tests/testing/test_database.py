@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from sqlalchemy import Table, event, func, insert, select, text
+from sqlalchemy import Table, event, func, insert, select
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 
@@ -198,8 +198,20 @@ def test_worker_database_url_without_a_server_database(tmp_path: Path) -> None:
     assert worker_database_url(sqlite, "gw0") == sqlite  # a SQLite file is per test already
     mssql = "mssql+aioodbc://sa:pw@h:1433/bast_test?driver=ODBC+Driver+18+for+SQL+Server"
     assert worker_database_url(mssql, "") == mssql  # not under xdist
-    with pytest.raises(pytest.UsageError, match="must name a database"):
-        worker_database_url("postgresql+asyncpg://u@h", "gw0")
+    for nameless in ("postgresql+asyncpg://u@h", "mssql+aioodbc://sa:pw@h:1433?driver=ODBC+Driver+18+for+SQL+Server"):
+        with pytest.raises(pytest.UsageError, match="must name a database") as refused:
+            worker_database_url(nameless, "gw0")
+        assert "pw@" not in str(refused.value)
+
+
+def test_a_sql_server_worker_database_that_cannot_be_created_says_why_without_the_password() -> None:
+    # Port 1 refuses at once: the helper must turn the driver's error into a UsageError that names the
+    # database, never the URL (it holds the password).
+    url = "mssql+aioodbc://sa:s3cret-pw@127.0.0.1:1/bast_test?driver=ODBC+Driver+18+for+SQL+Server&TrustServerCertificate=yes"
+    pytest.importorskip("pyodbc", reason="needs the mssql extra and the ODBC driver manager", exc_type=ImportError)
+    with pytest.raises(pytest.UsageError, match="bast_test_gw0") as refused:
+        worker_database_url(url, "gw0")
+    assert "s3cret-pw" not in str(refused.value)
 
 
 def test_importing_the_module_imports_no_optional_dependency() -> None:
@@ -296,20 +308,34 @@ def test_worker_database_url_creates_the_worker_database() -> None:
         engine = create_engine(worker_url)
         try:
             async with engine.connect() as conn:
-                if conn.dialect.name == "mssql":  # Bast requires read committed snapshot isolation there
-                    snapshot = text("SELECT is_read_committed_snapshot_on FROM sys.databases WHERE name = DB_NAME()")
-                    assert (await conn.execute(snapshot)).scalar_one()
                 return (await conn.execute(select(1))).scalar_one()
         finally:
             await engine.dispose()
 
     assert asyncio.run(probe()) == 1
+    if base.get_backend_name() == "mssql":
+        assert asyncio.run(_read_committed_snapshot(worker_url)), "Bast refuses SQL Server without RCSI"
+
+
+async def _read_committed_snapshot(url: str) -> bool:
+    """Whether read committed snapshot isolation is on for the SQL Server database `url` names."""
+    from sqlalchemy import text
+
+    engine = create_engine(url)
+    try:
+        async with engine.connect() as conn:
+            query = "SELECT is_read_committed_snapshot_on FROM sys.databases WHERE name = DB_NAME()"
+            return bool((await conn.execute(text(query))).scalar_one())
+    finally:
+        await engine.dispose()
 
 
 @pytest.mark.skipif(
     not os.environ.get("TEST_DATABASE_URL", "").startswith("mssql"), reason="needs a SQL Server TEST_DATABASE_URL"
 )
 def test_worker_database_url_turns_snapshot_isolation_on_in_an_existing_sql_server_database() -> None:
+    from sqlalchemy import text
+
     url = make_url(os.environ["TEST_DATABASE_URL"])
     name = f"{url.database}_gw98"
     master = create_engine(url.set(database="master"), isolation_level="AUTOCOMMIT")
@@ -328,14 +354,6 @@ def test_worker_database_url_turns_snapshot_isolation_on_in_an_existing_sql_serv
     assert not asyncio.run(snapshot_on(off=True))
     worker_database_url(url.render_as_string(hide_password=False), "gw98")
     assert asyncio.run(snapshot_on(off=False))
-
-
-def test_worker_database_url_reports_a_sql_server_it_cannot_reach() -> None:
-    url = "mssql+aioodbc://sa:secret_pw@127.0.0.1:1/bast_test?driver=ODBC+Driver+18+for+SQL+Server&LoginTimeout=1"
-    pytest.importorskip("aioodbc", exc_type=ImportError)  # ImportError: no ODBC library here
-    with pytest.raises(pytest.UsageError, match="bast_test_gw0") as refused:
-        worker_database_url(url, "gw0")
-    assert "secret_pw" not in str(refused.value)
 
 
 async def test_wait_for_full_text_returns_at_once_without_a_full_text_catalog(monkeypatch: pytest.MonkeyPatch) -> None:

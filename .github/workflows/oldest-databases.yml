@@ -156,7 +156,13 @@ jobs:
           enable-cache: true
           cache-dependency-glob: uv.lock
       - run: uv sync --locked --extra dev --extra mysql
-      - run: uv run pytest -n auto  # one worker per CPU; tests/conftest.py gives each its own database (`<name>_gw<n>`) and Redis db
+      # The suite across every CPU (tests/conftest.py gives each worker its own database, `<name>_gw<n>`, and Redis
+      # db), then its `serial` tests one at a time: they measure time or wait on deadlines (tests/support/selection.py).
+      - name: The tests, in parallel
+        run: uv run pytest -n auto -m "not serial"
+      - name: The timing-sensitive tests, one at a time
+        if: ${{ !cancelled() }}  # after a failure in the parallel step too: its result is still worth seeing
+        run: uv run pytest -m serial
 
   test-mariadb-oldest:
     runs-on: ubuntu-latest
@@ -199,7 +205,13 @@ jobs:
           enable-cache: true
           cache-dependency-glob: uv.lock
       - run: uv sync --locked --extra dev --extra mysql
-      - run: uv run pytest -n auto  # one worker per CPU; tests/conftest.py gives each its own database (`<name>_gw<n>`) and Redis db
+      # The suite across every CPU (tests/conftest.py gives each worker its own database, `<name>_gw<n>`, and Redis
+      # db), then its `serial` tests one at a time: they measure time or wait on deadlines (tests/support/selection.py).
+      - name: The tests, in parallel
+        run: uv run pytest -n auto -m "not serial"
+      - name: The timing-sensitive tests, one at a time
+        if: ${{ !cancelled() }}  # after a failure in the parallel step too: its result is still worth seeing
+        run: uv run pytest -m serial
 
   test-mssql-oldest:
     # Pinned: Microsoft's apt repository fails its signature check on newer runner images.
@@ -301,7 +313,13 @@ jobs:
             --deselect tests/search/test_tables.py::test_mysql_text_is_case_insensitive | tee proofs.txt
           if grep -q SKIPPED proofs.txt; then echo "a live SQL Server proof was skipped" >&2; exit 1; fi
       # tests/search already ran in the proofs step, with every SQL Server test required to run: not twice.
-      - run: uv run pytest -n auto --ignore=tests/search  # one worker per CPU; tests/conftest.py gives each its own database (`<name>_gw<n>`) and Redis db
+      # The suite across every CPU (tests/conftest.py gives each worker its own database, `<name>_gw<n>`, and Redis
+      # db), then its `serial` tests one at a time: they measure time or wait on deadlines (tests/support/selection.py).
+      - name: The tests, in parallel
+        run: uv run pytest -n auto -m "not serial" --ignore=tests/search
+      - name: The timing-sensitive tests, one at a time
+        if: ${{ !cancelled() }}  # after a failure in the parallel step too: its result is still worth seeing
+        run: uv run pytest -m serial --ignore=tests/search
 
   # SQLite is not a server, it is the library inside Python, and every Python the other jobs use bundles a recent
   # one. So this job builds SQLite 3.35.5 (the oldest supported: RETURNING and DROP COLUMN) and points the

@@ -257,9 +257,8 @@ def worker_database_url(url: str, worker: str) -> str:
     - Postgres: the database `<name>_<worker>` on the same server, created when missing.
     - MySQL and MariaDB: the same, with `CREATE DATABASE IF NOT EXISTS`; the account needs the
       CREATE privilege, or a pytest.UsageError says so.
-    - SQL Server: the same, created from `master` with `READ_COMMITTED_SNAPSHOT ON` (read committed
-      snapshot isolation, which Bast requires there); the login needs CREATE DATABASE (or ALTER on an
-      existing one), or a pytest.UsageError says so.
+    - SQL Server: the same, created from `master` with read committed snapshot isolation on (Bast
+      refuses SQL Server without it); the login needs CREATE DATABASE, or a pytest.UsageError says so.
     - SQLite and anything else: `url` (a SQLite file is per test already).
 
     The worker databases are kept between runs (a local server collects `<name>_gw0`, `_gw1`, ...)."""
@@ -342,14 +341,11 @@ def _create_mysql_database(base: "URL", name: str) -> None:
 
 
 def _create_mssql_database(base: "URL", name: str) -> None:
-    """Create `name` on the SQL Server `base` names, from `master`, with read committed snapshot isolation on.
+    """Create `name` on the SQL Server `base` names, from `master` and outside a transaction (SQL Server runs
+    neither statement inside one), and turn read committed snapshot isolation on for it.
 
-    `CREATE DATABASE` and `ALTER DATABASE` cannot run in a transaction, so the connection is in autocommit.
-    `WITH NO_WAIT` makes turning snapshot isolation on fail at once, instead of waiting forever, when another
-    connection is using the database (another run on the same worker database, or one that created it a moment
-    before this one and is still turning snapshot isolation on): a clear failure, not retried.
-
-    A new database copies `model` (the server's default collation and compatibility level), not the URL's own."""
+    Both statements are no-ops on a database kept from an earlier run that has it on already. Another
+    process creating the same database meanwhile is fine: its "already exists" (error 1801) is ignored."""
     import asyncio
 
     import pytest
@@ -358,22 +354,25 @@ def _create_mssql_database(base: "URL", name: str) -> None:
 
     from bast.database.engine import create_engine
 
+    literal = name.replace("'", "''")
+
     async def create() -> str | None:
-        engine = create_engine(base.set(database="master"), isolation_level="AUTOCOMMIT")
+        engine = create_engine(base.set(database="master")).execution_options(isolation_level="AUTOCOMMIT")
         try:
             quoted = engine.dialect.identifier_preparer.quote_identifier(name)
             async with engine.connect() as conn:
-                found = text("SELECT is_read_committed_snapshot_on FROM sys.databases WHERE name = :name")
-                snapshot = (await conn.execute(found, {"name": name})).scalar()
-                if snapshot is None:
-                    try:
-                        await conn.execute(text(f"CREATE DATABASE {quoted}"))
-                    except DBAPIError as exc:
-                        if "(1801)" not in str(exc.orig):  # 1801: created by another process since the check
-                            raise
-                    snapshot = (await conn.execute(found, {"name": name})).scalar()
-                if not snapshot:
-                    await conn.execute(text(f"ALTER DATABASE {quoted} SET READ_COMMITTED_SNAPSHOT ON WITH NO_WAIT"))
+                try:
+                    await conn.execute(text(f"IF DB_ID(N'{literal}') IS NULL CREATE DATABASE {quoted}"))
+                except DBAPIError as exc:
+                    if "1801" not in str(exc.orig):  # created by another process since the check
+                        raise
+                await conn.execute(
+                    text(
+                        "IF EXISTS (SELECT 1 FROM sys.databases WHERE name = N'"
+                        f"{literal}' AND is_read_committed_snapshot_on = 0) "
+                        f"ALTER DATABASE {quoted} SET READ_COMMITTED_SNAPSHOT ON WITH ROLLBACK IMMEDIATE"
+                    )
+                )
         except DBAPIError as exc:
             return str(exc.orig)
         finally:
@@ -384,8 +383,8 @@ def _create_mssql_database(base: "URL", name: str) -> None:
     if failure is not None:
         raise pytest.UsageError(
             f"Could not create the test database {name!r} for this xdist worker ({failure}). Give the login "
-            "CREATE DATABASE, create the database yourself with READ_COMMITTED_SNAPSHOT ON, or run the tests "
-            "without pytest -n."
+            "the CREATE DATABASE permission, create the database yourself (with READ_COMMITTED_SNAPSHOT ON), "
+            "or run the tests without pytest -n."
         )
 
 

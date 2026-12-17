@@ -40,8 +40,8 @@ from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Final, TypeVar
 
-import orjson
 
+from bast import _json
 from bast._context import Actor
 from bast._lazy import is_model_class
 from bast.cache.store import MemoryStore, Store, StoreUnavailable
@@ -201,7 +201,7 @@ class CacheRuntime:
     @staticmethod
     def encode(tag_keys: Sequence[str], tokens: Sequence[bytes], payload: bytes) -> bytes:
         header = [[key, token.decode()] for key, token in zip(tag_keys, tokens, strict=True)]
-        return _MAGIC + orjson.dumps(header) + b"\n" + payload
+        return _MAGIC + _json.dumps(header) + b"\n" + payload
 
     @staticmethod
     def split(raw: bytes | None) -> tuple[list[tuple[str, str]], bytes] | None:
@@ -212,8 +212,8 @@ class CacheRuntime:
         if not newline:
             return None
         try:
-            pairs: object = orjson.loads(header)
-        except orjson.JSONDecodeError:
+            pairs: object = _json.loads(header)
+        except _json.JSONDecodeError:
             return None
         if not isinstance(pairs, list):
             return None

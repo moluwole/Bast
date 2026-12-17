@@ -63,6 +63,7 @@ async def test_a_crafted_document_is_refused_unvalidated(
         assert len(validations.seconds) == 1
 
 
+@pytest.mark.serial  # times validation against a bound: run it with the CPU to itself
 async def test_documents_at_the_bounds_are_validated_quickly(served: AppFactory, validations: Validations) -> None:
     wide = "subscription { noteCreated { " + " ".join(f"x{i}: id" for i in range(330)) + " } }"  # 996 tokens
     repeated = "subscription { noteCreated { " + " ".join("x: id" for _ in range(45)) + " } }"  # 990 pairs

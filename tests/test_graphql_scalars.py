@@ -380,10 +380,10 @@ def warned_once() -> Iterator[None]:
         _INT_WARNED.update(saved)
 
 
-def _build(module: str, tmp_path: Path) -> Bast:
+def _build(module: str, tmp_path: Path, doors: list[str] | None = None) -> Bast:
     sys.modules.pop(module, None)
     url = f"sqlite+aiosqlite:///{tmp_path}/startup.db"
-    return Bast(modules=[module], features=ALL_FEATURES, settings=Settings(database_url=url, app_key=SECRET))  # pyright: ignore[reportArgumentType]
+    return Bast(modules=[module], features=ALL_FEATURES, doors=doors, settings=Settings(database_url=url, app_key=SECRET))  # pyright: ignore[reportArgumentType]
 
 
 def _graphql_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
@@ -441,7 +441,7 @@ async def test_warning_once_per_process(
         bast_db.reset()
 
 
-async def test_no_warning_without_graphql_door(
+async def test_no_warning_for_unserved_model_or_hidden_field(
     tmp_path: Path, fresh_process: None, warned_once: None, caplog: pytest.LogCaptureFixture
 ) -> None:
     """A model served on no door has no GraphQL type, and a hidden field is not in the type that is."""
@@ -451,6 +451,31 @@ async def test_no_warning_without_graphql_door(
         text = " ".join(_graphql_warnings(caplog))
         assert "Unserved" not in text
         assert "Secret" not in text
+    finally:
+        await app.database.engine.dispose()
+        bast_db.reset()
+
+
+async def test_no_warning_with_graphql_door_off(
+    tmp_path: Path, fresh_process: None, warned_once: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    """`doors=["rest"]` serves no GraphQL, so a plain `int` is not shown as `Int` to anyone."""
+    with caplog.at_level(logging.WARNING, logger="bast.graphql"):
+        app = _build(APP_MODULE, tmp_path, doors=["rest"])
+    try:
+        assert _graphql_warnings(caplog) == []
+    finally:
+        await app.database.engine.dispose()
+        bast_db.reset()
+
+
+async def test_warning_with_only_graphql_door(
+    tmp_path: Path, fresh_process: None, warned_once: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level(logging.WARNING, logger="bast.graphql"):
+        app = _build(APP_MODULE, tmp_path, doors=["graphql"])
+    try:
+        assert _graphql_warnings(caplog) == [INT_WARNING.format("Ledger.count")]
     finally:
         await app.database.engine.dispose()
         bast_db.reset()

@@ -1917,8 +1917,9 @@ def _strongly_connected_components(nodes: list[type], successors: Mapping[type, 
 
 
 class _Builder:
-    def __init__(self, specs: tuple[ActionSpec, ...]) -> None:
+    def __init__(self, specs: tuple[ActionSpec, ...], warn_int: bool = True) -> None:
         self.specs = specs
+        self.warn_int = warn_int  # the app serves the GraphQL door, so a plain `int` field is worth a warning
         self.get_specs: dict[type["Model"], ActionSpec] = {}
         self.list_specs: dict[type["Model"], ActionSpec] = {}
         for spec in specs:
@@ -2240,7 +2241,7 @@ class _Builder:
             annotations[name] = _nullable(value_type, nullable)
             setattr(cls, name, strawberry.field(name=graphql_name))
             spec = model.__bast__.fields.get(name)
-            if value_type is int and name not in public_ids and spec is not None and spec.api_type is None and spec.relation is None:
+            if self.warn_int and value_type is int and name not in public_ids and spec is not None and spec.api_type is None and spec.relation is None:
                 _warn_plain_int(model, name)
         for relation in model.__bast__.relations.values():
             target = relation.target
@@ -2506,14 +2507,16 @@ def build_schema(
     max_overlaps: int = DEFAULT_MAX_OVERLAPS,
     suggestions: bool = False,
     subscriptions: bool = False,
+    warn_int: bool = True,
 ) -> strawberry.Schema:
     """The GraphQL schema serving `specs` (internal actions excluded); see the module docstring.
 
     `subscriptions` (the app has the `realtime` feature, which delivers them) adds the `Subscription` root type
     when anything can be subscribed to (`bast._graphql_subscriptions.subscription_fields`); the depth and
-    root-field limits apply to subscription documents as to any other."""
+    root-field limits apply to subscription documents as to any other. `warn_int` False (the app does not serve the
+    GraphQL door) leaves out the start-up warning about plain `int` fields shown as `Int` (`_warn_plain_int`)."""
     exposed = served(specs)
-    builder = _Builder(exposed)
+    builder = _Builder(exposed, warn_int)
     for model in [*builder.get_specs, *builder.list_specs]:
         builder.object_class(model)  # every served model has a type, so relations can point at it
     roots: dict[str, dict[str, StrawberryField]] = {"Query": {}, "Mutation": {}}

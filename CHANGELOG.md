@@ -14,6 +14,22 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Added
 
+- **Money in minor units, and input checks that return problems** (`bast.money`, `bast.validation`, 17tnw2bu95x).
+  `to_minor` turns a `Decimal` or `int` amount into a whole number of the currency's smallest unit (`Decimal("12.34")`
+  USD is 1234, 500 JPY is 500) and `from_minor` turns it back into a `Decimal` with the currency's decimal places.
+  `to_minor` never rounds: more decimal places than the currency has, a non-finite amount, or one beyond
+  `MINOR_UNITS_MAX` (a signed 64-bit column) is a `ValueError`, and a float, str or bool is a `TypeError`.
+  `ISO_4217` is a read-only table of `Currency` objects (code, name, minor units) holding ISO 4217 List One as
+  amended through 2026: the active codes that have a minor unit, funds codes included, and not the withdrawn ones.
+  `currency()` looks a code up, and you can pass your own `Currency` anywhere a code goes. `Currencies` holds the
+  currencies an app supports, a fallback and a default per country, raises `ConfigurationError` for a mistake in
+  that setting, and has `clean`, which returns an `INVALID_INPUT` problem for a code that is not supported.
+  `clean_text` strips a required single-line value and refuses one that is empty, too long, or could display as
+  something it is not (control characters, line separators, direction controls, no letter or digit).
+  `clean_phone_number` returns E.164 form and an `INVALID_PHONE_NUMBER` problem when it cannot. Each returns
+  `(value, problems)` for an action to answer as `user_errors`. See
+  [Store and check money](https://bast.readthedocs.io/en/latest/how-to/money/) and
+  [Checking text and phone numbers](https://bast.readthedocs.io/en/latest/tutorial/validation-and-errors/#checking-text-and-phone-numbers).
 - **Turning Bast's built-in auth actions off** (`auth_actions` in `config/app.py`, or `Bast(auth_actions=...)`,
   17tnw2btzf1). An app with its own sign-in rules serves its own `login`, `register`, `logout`,
   `request_password_reset` and the rest under the same names: `True` (the default) serves Bast's, `False` serves

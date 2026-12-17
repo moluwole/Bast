@@ -224,6 +224,18 @@ Testing helpers follow: `client.call(..., via="graphql")` selects a typed result
   commits, and the call is audited as succeeded. If your old code raised to undo a write, or to leave a
   failed sign-in or a refused permission in the audit log, check before writing, or keep raising.
 
+### Money and input checks (`bast.money`, `bast.validation`)
+
+**Likelihood of impact: none.** It adds modules and changes nothing that exists. There is no migration. Read on
+only to use them.
+
+- `bast.money` holds amounts as whole minor units (`to_minor`, `from_minor`), the ISO 4217 table (`ISO_4217`,
+  `currency`) and `Currencies`, the currencies an app supports.
+- `bast.validation` has `clean_text` and `clean_phone_number`, which return `(value, problems)` for an action to
+  answer as `user_errors`.
+
+See [Store and check money](docs/how-to/money.md).
+
 ## 2.0.0a1
 
 These changes are between the development snapshots of `main` and 2.0.0a1. A project started on 2.0.0a1

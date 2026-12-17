@@ -37,8 +37,9 @@ def has_control_or_surrogate(text: str) -> bool:
 # need them, and so do emoji sequences such as a family.
 _JOINERS: Final = frozenset(("\u200c", "\u200d"))
 
-# The Hangul fillers count as letters (`Lo`) but show as nothing.
-_HANGUL_FILLERS: Final = frozenset(map(chr, [0x115F, 0x1160, 0x3164, 0xFFA0]))
+# Characters outside the refused categories that show as nothing: the Hangul fillers (counted as letters, `Lo`),
+# the combining grapheme joiner and two Khmer vowels Unicode says not to use, and the blank Braille pattern.
+_BLANKS: Final = frozenset(map(chr, [0x115F, 0x1160, 0x3164, 0xFFA0, 0x034F, 0x17B4, 0x17B5, 0x2800]))
 
 _REFUSED_CATEGORIES: Final = frozenset(("Cc", "Cs", "Cf", "Co", "Cn", "Zl", "Zp"))
 
@@ -54,18 +55,24 @@ def _check_max_length(max_length: int) -> None:
 
 def _hidden(char: str) -> bool:
     """Whether `char` is refused in a display value whatever surrounds it."""
-    return (unicodedata.category(char) in _REFUSED_CATEGORIES and char not in _JOINERS) or char in _HANGUL_FILLERS
+    return (unicodedata.category(char) in _REFUSED_CATEGORIES and char not in _JOINERS) or char in _BLANKS
 
 
 def is_unfit_for_display(text: str, max_length: int) -> bool:
-    """Whether `text` is empty, longer than `max_length` code points, or could display as something it is not.
+    """Whether `text` is empty, longer than `max_length` code points, or holds a character that is invisible,
+    reorders the text or is not a character at all.
 
     Refused: a control character (`Cc`: NUL, a newline, a tab), a lone surrogate (`Cs`), a line or paragraph
     separator (`Zl`, `Zp`), any format character (`Cf`: the direction controls in `BIDI_CONTROLS`, direction
-    marks, zero-width spaces, the BOM, a soft hyphen, tags) except the joiners ZWNJ (U+200C) and ZWJ (U+200D), a
-    private-use character (`Co`), an unassigned code point or noncharacter (`Cn`), a Hangul filler (U+115F,
-    U+1160, U+3164, U+FFA0), and text with no letter or digit at all. A character newer than the running Python's
-    Unicode database counts as unassigned, so it is refused until Python is upgraded.
+    marks, zero-width spaces, the BOM, a soft hyphen, tags, and so the England, Scotland and Wales flag emoji)
+    except the joiners ZWNJ (U+200C) and ZWJ (U+200D), a private-use character (`Co`), an unassigned code point
+    or noncharacter (`Cn`), a Hangul filler (U+115F, U+1160, U+3164, U+FFA0), the combining grapheme joiner
+    (U+034F), the Khmer vowels U+17B4 and U+17B5, the blank Braille pattern (U+2800), and text with no letter or
+    digit at all. A character newer than the running Python's Unicode database counts as unassigned, so it is
+    refused until Python is upgraded.
+
+    Not caught: letters from other scripts that look like Latin ones (a Cyrillic `a`), variation selectors (emoji,
+    kanji variants and Mongolian need them), and stacked combining marks, which `max_length` bounds.
 
     The length is checked first, so an oversized `text` is refused without being scanned. The text is taken as it
     is: `clean_text` normalises it to NFC first. A `max_length` that is not an `int` of at least 1 (a `bool` too)

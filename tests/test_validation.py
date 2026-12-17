@@ -77,16 +77,23 @@ INVISIBLE = [
     "\u0378",  # unassigned
 ]
 HANGUL_FILLERS = ["\u115f", "\u1160", "\u3164", "\uffa0"]
+# Marks Unicode says not to use, and the blank Braille pattern: they show as nothing.
+BLANK_MARKS = [
+    "\u034f",  # combining grapheme joiner
+    "\u17b4",  # Khmer vowel inherent aq
+    "\u17b5",  # Khmer vowel inherent aa
+    "\u2800",  # Braille pattern blank
+]
 
 
-@pytest.mark.parametrize("char", INVISIBLE + HANGUL_FILLERS)
+@pytest.mark.parametrize("char", INVISIBLE + HANGUL_FILLERS + BLANK_MARKS)
 def test_clean_text_refuses_an_invisible_character_inside_text(char: str) -> None:
     text, problems = clean(f"Ada{char}Lovelace")
     assert text == f"Ada{char}Lovelace"
     assert [(p.code, p.field) for p in problems] == [(ErrorCodes.INVALID_INPUT, "name")]
 
 
-@pytest.mark.parametrize("char", INVISIBLE + HANGUL_FILLERS)
+@pytest.mark.parametrize("char", INVISIBLE + HANGUL_FILLERS + BLANK_MARKS)
 def test_clean_text_refuses_an_invisible_character_alone(char: str) -> None:
     assert [p.code for p in clean(char)[1]] == [ErrorCodes.INVALID_INPUT]
 
@@ -94,6 +101,23 @@ def test_clean_text_refuses_an_invisible_character_alone(char: str) -> None:
 def test_is_unfit_for_display_refuses_a_format_character() -> None:
     assert is_unfit_for_display("Ada\u200bLovelace", 20)
     assert is_unfit_for_display("Ada\u3164", 20)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Ada \u2764\ufe0f",  # emoji presentation selector
+        "\u845b\U000e0100",  # a kanji with an ideographic variation selector
+        "\u1820\u180b",  # Mongolian with a free variation selector
+    ],
+)
+def test_clean_text_accepts_a_variation_selector(text: str) -> None:
+    assert clean(text)[1] == []
+
+
+def test_a_subdivision_flag_is_refused_because_it_uses_tag_characters() -> None:
+    england = "\U0001f3f4\U000e0067\U000e0062\U000e0065\U000e006e\U000e0067\U000e007f"
+    assert [p.code for p in clean(f"Ada {england}")[1]] == [ErrorCodes.INVALID_INPUT]
 
 
 def test_clean_text_accepts_an_emoji_joined_with_zwj_beside_a_letter() -> None:

@@ -26,10 +26,13 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   `ConfigurationError` for a mistake in that setting, and has `clean`, which returns an `INVALID_INPUT` problem for
   a code that is not supported.
   `clean_text` strips a required single-line value, normalises it to NFC, and refuses one that is empty, too long
-  (counted in NFC), or could display as something it is not: control characters, lone surrogates, line and
-  paragraph separators, every format character except ZWNJ and ZWJ (direction controls and marks, zero-width
-  spaces, the BOM, soft hyphens, tags), private-use and unassigned code points, Hangul fillers, or no letter or
-  digit. A character newer than the running Python's Unicode database counts as unassigned and is refused.
+  (counted in NFC), or holds a character that is invisible or reorders the text: control characters, lone
+  surrogates, line and paragraph separators, every format character except ZWNJ and ZWJ (direction controls and
+  marks, zero-width spaces, the BOM, soft hyphens, tags, so the England, Scotland and Wales flags too),
+  private-use and unassigned code points, Hangul fillers, the combining grapheme joiner, U+17B4, U+17B5 and the
+  blank Braille pattern, or no letter or digit. A character newer than the running Python's Unicode database
+  counts as unassigned and is refused. Look-alike letters from other scripts, variation selectors and stacked
+  combining marks are not caught.
   `clean_amount` reads an amount a client sent as a string (`"12.50"`) into minor units exactly, and returns an
   `INVALID_INPUT` problem, never echoing the input, for anything but plain ASCII decimal text, too many decimal
   places, an amount beyond `MINOR_UNITS_MAX`, or a negative amount unless allowed; a client sends amounts as

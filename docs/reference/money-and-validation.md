@@ -24,6 +24,10 @@ problems the checks return are [`Problem`](errors.md#a-problem-problem) values.
 
 ## Validation
 
+`clean_text` and `is_unfit_for_display` refuse characters that are invisible, reorder the text or are not
+characters at all. They do not catch look-alike letters from other scripts, variation selectors or stacked
+combining marks.
+
 ::: bast.validation.clean_text
 
 ::: bast.validation.clean_phone_number

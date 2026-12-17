@@ -502,3 +502,31 @@ def test_constant_defaults() -> None:
         "rate": (False, None),
         "token": (False, None),
     }
+
+
+class PinFields(Model, abstract=True):
+    pin: str | None = field(default=None, hidden=True)
+
+
+def test_redaction_follows_the_configured_extensions() -> None:
+    """An action's hidden names are cached per spec; a spec outlives `configure()` (two apps in one process), so
+    the cache starts over with the registry: each app redacts its own extensions' hidden fields."""
+    from bast import Action, Context
+    from bast._redaction import hidden_field_names
+    from bast.actions import spec_for
+
+    class SeeUser(Action):
+        """Look at a user."""
+
+        policy = "users.see"
+
+        async def handle(self, ctx: Context, user: User) -> None:
+            return None
+
+    spec = spec_for(SeeUser)
+    registry.configure(features=ALL, extensions={User: (AccountFields,)})
+    assert "secret_note" in hidden_field_names(spec)
+    registry.configure(features=ALL, extensions={User: (PinFields,)})
+    names = hidden_field_names(spec)
+    assert "pin" in names
+    assert "secret_note" not in names

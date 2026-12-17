@@ -23,6 +23,7 @@ from sqlalchemy.orm import registry as _OrmRegistry
 from sqlalchemy.orm import column_property, relationship, strategies
 from sqlalchemy.orm.relationships import RelationshipProperty
 
+from bast._redaction import forget_all
 from bast.errors import ConfigurationError, RelationNotLoaded
 from bast.models.on_delete import SQL_ON_DELETE, Referrer  # also registers the foreign key DDL hooks
 
@@ -295,6 +296,7 @@ def _start_over() -> None:
     _configured = None
     _extensions = {}
     _generation += 1
+    forget_all()  # an action's hidden names follow its models' fields, which the next configure() may extend
 
 
 def _resolve_relations(

@@ -27,6 +27,8 @@ MINOR_UNITS_MAX: Final = 2**63 - 1
 _CODE: Final = re.compile(r"[A-Z]{3}")
 _COUNTRY: Final = re.compile(r"[A-Z]{2}")
 _MAX_DIGITS: Final = len(str(MINOR_UNITS_MAX))
+_AMOUNT: Final = re.compile(r"[+-]?[0-9]+(\.[0-9]+)?", re.ASCII)
+_AMOUNT_MAX_LENGTH: Final = 64
 
 
 @dataclass(frozen=True, slots=True)
@@ -282,6 +284,46 @@ def from_minor(value: int, currency: str | Currency) -> Decimal:
     unit = _lookup(currency)
     digits = tuple(map(int, str(abs(value)).rjust(unit.minor_units + 1, "0")))
     return Decimal((int(value < 0), digits, -unit.minor_units))
+
+
+def clean_amount(
+    raw: object, currency: str | Currency, *, field: str = "amount", allow_negative: bool = False
+) -> tuple[int | None, list[Problem]]:
+    """Read a client's decimal string, such as `"12.50"`, into minor units exactly: `(1250, [])` for USD.
+
+    For bad input it returns `(None, [problem])`, an `INVALID_INPUT` problem on `field`, and does not raise:
+    - not a `str` (a JSON number that got this far, say): "Enter the amount as text, such as "12.50".";
+    - after stripping, more than 64 characters, or anything but ASCII digits with an optional sign and an
+      optional fraction (no exponent, `NaN`, `Infinity`, underscore, comma, `.5` or `5.`): "Enter an amount,
+      such as "12.50".";
+    - more decimal places than the currency has, trailing zeros aside: "Enter at most N decimal places for
+      CODE.", or "Enter a whole amount for CODE." for a currency with none;
+    - beyond `MINOR_UNITS_MAX`: "Enter a smaller amount.";
+    - below zero unless `allow_negative`: "Enter an amount that is not negative." (`-0` is 0, and accepted).
+
+    No message repeats the input. An unknown `currency` is a bug in the app and raises `ValueError`, as
+    `currency()` does."""
+    unit = _lookup(currency)
+
+    def refuse(message: str) -> tuple[int | None, list[Problem]]:
+        return None, [Problem(ErrorCodes.INVALID_INPUT, message, field)]
+
+    if not isinstance(raw, str):
+        return refuse('Enter the amount as text, such as "12.50".')
+    text = raw.strip()
+    if len(text) > _AMOUNT_MAX_LENGTH or not _AMOUNT.fullmatch(text):
+        return refuse('Enter an amount, such as "12.50".')
+    if len(text.partition(".")[2].rstrip("0")) > unit.minor_units:
+        if unit.minor_units == 0:
+            return refuse(f"Enter a whole amount for {unit.code}.")
+        return refuse(f"Enter at most {unit.minor_units} decimal places for {unit.code}.")
+    try:
+        minor = to_minor(Decimal(text), unit)
+    except ValueError:
+        return refuse("Enter a smaller amount.")
+    if minor < 0 and not allow_negative:
+        return refuse("Enter an amount that is not negative.")
+    return minor, []
 
 
 class Currencies:

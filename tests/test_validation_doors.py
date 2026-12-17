@@ -67,3 +67,47 @@ async def test_a_good_value_has_no_problems_on_every_door(client: TestClient, vi
         "value": "+2348012345678",
         "errors": [],
     }
+
+
+# --- clean_amount: an amount arrives as a string, and a JSON number is refused before the action runs -----------
+
+LARGE = "99999999999999.99"  # beyond a float's 15 to 17 significant digits
+
+
+@pytest.mark.parametrize("via", DOORS)
+async def test_an_amount_sent_as_text_comes_back_exactly_on_every_door(client: TestClient, via: Via) -> None:
+    assert (await answer(client, "check_amount", "amount", LARGE, via)) == {"value": "9999999999999999", "errors": []}
+
+
+@pytest.mark.parametrize("via", DOORS)
+async def test_a_refused_amount_is_the_same_problem_on_every_door(client: TestClient, via: Via) -> None:
+    got = await answer(client, "check_amount", "amount", "12.345", via)
+    assert [{k: e[k] for k in ("code", "field", "message")} for e in got["errors"]] == [
+        {"code": "INVALID_INPUT", "field": "amount", "message": "Enter at most 2 decimal places for USD."}
+    ]
+
+
+@pytest.mark.parametrize("via", ["rest", "tool", "websocket", "internal"])
+@pytest.mark.parametrize("number", [99999999999999.99, 1250])
+async def test_an_amount_sent_as_a_number_is_refused_before_the_action_runs(
+    client: TestClient, via: Via, number: float
+) -> None:
+    result = await client.call("check_amount", {"amount": number}, via=via)
+    result.assert_error("validation_error")
+    assert [(d["type"], d["loc"]) for d in result.details] == [("string_type", ["amount"])]
+
+
+@pytest.mark.parametrize(
+    ("document", "variables"),
+    [
+        ("mutation($v: String!) { checkAmount(amount: $v) { value } }", {"v": 99999999999999.99}),
+        ("mutation { checkAmount(amount: 99999999999999.99) { value } }", None),
+    ],
+)
+async def test_an_amount_sent_as_a_number_is_a_graphql_error(
+    client: TestClient, document: str, variables: dict[str, Any] | None
+) -> None:
+    body = await client.graphql(document, variables)
+    assert body["data"] is None
+    assert [e["extensions"]["code"] for e in body["errors"]] == ["bad_request"]
+    assert "String cannot represent a non string value" in body["errors"][0]["message"]

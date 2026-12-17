@@ -9,7 +9,17 @@ import pytest
 
 from bast.errors import ConfigurationError
 from bast.money import _table  # pyright: ignore[reportPrivateUsage]
-from bast.money import ISO_4217, MINOR_UNITS_MAX, Currencies, Currency, currency, from_minor, to_minor
+from bast.money import (
+    ISO_4217,
+    MINOR_UNITS_MAX,
+    Currencies,
+    Currency,
+    clean_amount,
+    currency,
+    from_minor,
+    to_minor,
+)
+from bast.problems import ErrorCodes
 
 
 def test_two_decimal_currency_round_trips() -> None:
@@ -278,3 +288,135 @@ def test_codes_and_fallback_are_read_only() -> None:
         supported.codes = ()  # pyright: ignore[reportAttributeAccessIssue]
     with pytest.raises(AttributeError):
         supported.fallback = ISO_4217["NGN"]  # pyright: ignore[reportAttributeAccessIssue]
+
+
+# --- clean_amount: a client's decimal string --------------------------------------------------------------------
+
+AS_TEXT = 'Enter the amount as text, such as "12.50".'
+AN_AMOUNT = 'Enter an amount, such as "12.50".'
+
+
+def problem_of(raw: object, code: str | Currency = "USD", **options: Any) -> tuple[str, str, str | None]:
+    minor, problems = clean_amount(raw, code, **options)
+    assert minor is None
+    assert len(problems) == 1
+    return problems[0].code, problems[0].message, problems[0].field
+
+
+@pytest.mark.parametrize(
+    ("raw", "code", "expected"),
+    [
+        ("12.50", "USD", 1250),
+        ("12.5", "USD", 1250),
+        ("12", "USD", 1200),
+        ("  12.34  ", "USD", 1234),
+        ("+3", "USD", 300),
+        ("0", "USD", 0),
+        ("-0", "USD", 0),
+        ("-0.00", "USD", 0),
+        ("007.10", "USD", 710),
+        ("12.500", "USD", 1250),
+        ("500", "JPY", 500),
+        ("500.000", "JPY", 500),
+        ("1.234", "KWD", 1234),
+        ("0.0001", "CLF", 1),
+        ("99999999999999.99", "USD", 9999999999999999),
+        ("92233720368547758.07", "USD", MINOR_UNITS_MAX),
+    ],
+)
+def test_clean_amount_reads_a_decimal_string_exactly(raw: str, code: str, expected: int) -> None:
+    assert clean_amount(raw, code) == (expected, [])
+
+
+def test_clean_amount_takes_a_currency_object() -> None:
+    assert clean_amount("1.234", Currency("ZZZ", "Test money", 3)) == (1234, [])
+
+
+@pytest.mark.parametrize("raw", [12.5, 1250, Decimal("12.50"), None, True, b"12.50", ["12.50"]])
+def test_clean_amount_refuses_a_value_that_is_not_text(raw: object) -> None:
+    assert problem_of(raw) == (ErrorCodes.INVALID_INPUT, AS_TEXT, "amount")
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "",
+        "   ",
+        "1e3",
+        "1E3",
+        "NaN",
+        "nan",
+        "Infinity",
+        "-Infinity",
+        "inf",
+        "1_000",
+        "1,000",
+        ".5",
+        "5.",
+        "--5",
+        "+-5",
+        "1.2.3",
+        "12 50",
+        "$12",
+        "0x10",
+        "\uff11\uff12",  # full-width digits
+        "\u0661\u0662",  # Arabic-Indic digits
+        "1" * 65,
+        "0" * 63 + "12",
+    ],
+)
+def test_clean_amount_refuses_text_that_is_not_a_plain_decimal(raw: str) -> None:
+    assert problem_of(raw) == (ErrorCodes.INVALID_INPUT, AN_AMOUNT, "amount")
+
+
+def test_clean_amount_reads_up_to_sixty_four_characters() -> None:
+    assert clean_amount("0" * 62 + "12", "USD") == (1200, [])
+
+
+@pytest.mark.parametrize(
+    ("raw", "code", "message"),
+    [
+        ("12.345", "USD", "Enter at most 2 decimal places for USD."),
+        ("1.2345", "KWD", "Enter at most 3 decimal places for KWD."),
+        ("0.00001", "CLF", "Enter at most 4 decimal places for CLF."),
+        ("12.5", "JPY", "Enter a whole amount for JPY."),
+        ("12.01", "JPY", "Enter a whole amount for JPY."),
+    ],
+)
+def test_clean_amount_refuses_more_places_than_the_currency_has(raw: str, code: str, message: str) -> None:
+    assert problem_of(raw, code) == (ErrorCodes.INVALID_INPUT, message, "amount")
+
+
+@pytest.mark.parametrize("raw", ["92233720368547758.08", "9" * 64])
+def test_clean_amount_refuses_an_amount_too_large(raw: str) -> None:
+    assert problem_of(raw) == (ErrorCodes.INVALID_INPUT, "Enter a smaller amount.", "amount")
+    assert problem_of(f"-{raw}"[:64], allow_negative=True) == (
+        ErrorCodes.INVALID_INPUT,
+        "Enter a smaller amount.",
+        "amount",
+    )
+
+
+def test_clean_amount_refuses_a_negative_amount_unless_allowed() -> None:
+    assert problem_of("-12.50") == (ErrorCodes.INVALID_INPUT, "Enter an amount that is not negative.", "amount")
+    assert clean_amount("-12.50", "USD", allow_negative=True) == (-1250, [])
+
+
+def test_clean_amount_names_the_field_the_caller_gives() -> None:
+    for raw in (12, "x", "1.234", "-1", "9" * 30):
+        assert problem_of(raw, field="price")[2] == "price"
+
+
+def test_a_refused_amount_s_message_does_not_contain_the_input() -> None:
+    for raw in ("12.345secret", "123456789.123", "-987654321", "9" * 40):
+        _, message, _ = problem_of(raw)
+        assert raw not in message
+        assert raw.strip("-")[:6] not in message
+
+
+@pytest.mark.parametrize("code", ["XXX", "usd", ""])
+def test_clean_amount_with_an_unknown_currency_is_an_app_bug(code: str) -> None:
+    with pytest.raises(ValueError, match="Unknown currency"):
+        clean_amount("12.50", code)
+    with pytest.raises(ValueError, match="Unknown currency"):
+        clean_amount(12.5, code)

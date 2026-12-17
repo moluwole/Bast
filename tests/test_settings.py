@@ -175,6 +175,15 @@ def test_trusted_proxies(monkeypatch: pytest.MonkeyPatch) -> None:
         Settings()
 
 
+def test_trusted_proxy_header(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert Settings().trusted_proxy_header == "x-forwarded-for"
+    monkeypatch.setenv("TRUSTED_PROXY_HEADER", "forwarded")
+    assert Settings().trusted_proxy_header == "forwarded"
+    monkeypatch.setenv("TRUSTED_PROXY_HEADER", "x-real-ip")
+    with pytest.raises(ValidationError, match="trusted_proxy_header"):
+        Settings()
+
+
 def test_allow_http_without_debug_is_refused() -> None:
     with pytest.raises(ValidationError) as info:
         Settings(storage_allow_http_endpoint=True, debug=False)

@@ -77,6 +77,7 @@ An entry has these columns:
 | `error` | the exception's class name on `failed` and `denied` (never its message; cut at 200 characters) |
 | `credential` | the name of the [personal MCP token](mcp-tokens.md) a call came through; empty (`NULL`) for every other call |
 | `chunks` | for a job attempt that ran a [chunked loop](jobs.md#chunked-commits) (`ctx.chunks`), the number of chunks it committed (`0` if it committed none); empty (`NULL`) for a job that never started one and for every other action |
+| `client_address` | the caller's address after `TRUSTED_PROXIES` (`ctx.client_address`): the client behind a trusted proxy, otherwise the peer. Up to 45 characters. Empty (`NULL`) for a job and for any call with no network caller. Recorded on succeeded, denied, failed and refused-caller entries, and on the entries of a failed action's follow-ups. |
 | `created_at`, `updated_at` | when |
 
 What gets an entry:
@@ -166,7 +167,8 @@ you hand the record to the sink.
 
 ## Security considerations
 
-- **The log holds personal data:** actor ids, record ids and the inputs of every write. Restrict who
+- **The log holds personal data:** actor ids, record ids, the inputs of every write, and the client's IP address
+  (`client_address`). Restrict who
   can read the table, and decide how long to keep it.
 - **Redaction is by key name, and happens before any sink.** A secret passed under an ordinary key
   (`note`, `body`) or inside a free-text string is stored as written. Name secret fields
@@ -194,7 +196,7 @@ you hand the record to the sink.
 |---|---|---|
 | `'audit' needs 'database': add it to features in config/app.py` | `audit` is on without `database` | add `database` |
 | An action fails with the audit write's own error | the database refused the entry (table missing, connection lost) | run `panther migration:create` and `migration:run` after turning `audit` on |
-| Every audited request is a `500` after an upgrade; the database says `bast_audit_entries` has no column `chunks` (or `credential`) | the table predates the column, and every entry writes it | run `panther migration:create` and `migration:run` ([`UPGRADE.md`](https://github.com/moluwole/Bast/blob/main/UPGRADE.md)) |
+| Every audited request is a `500` after an upgrade; the database says `bast_audit_entries` has no column `chunks`, `credential` or `client_address` | the table predates the column, and every entry writes it | run `panther migration:create` and `migration:run` ([`UPGRADE.md`](https://github.com/moluwole/Bast/blob/main/UPGRADE.md)) |
 | `ValueError: Audit error must be an exception class name, not exception text` | code calling `bast.audit.record` (internal) passed text as `error` | pass the class name; you should not need to call it |
 | Entries missing for a read | the action is `mutates = False` | set `audit_reads = True` on it |
 

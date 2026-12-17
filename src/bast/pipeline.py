@@ -88,6 +88,7 @@ async def run_action(
     credential: str | None = None,
     audited_inputs: Mapping[str, Any] | None = None,
     credential_id: str | None = None,
+    client_address: str | None = None,
 ) -> Any:
     """Run the action described by `spec` for `actor` in `organization_id`; return what `handle`
     returns, or with `render`, `render(` that `)`, computed inside the action's context before its
@@ -101,6 +102,10 @@ async def run_action(
 
     `credential_id` is the id of the app's own credential the caller presented (`Caller.credential_id`): the
     action reads it as `ctx.credential_id`. It is not audited.
+
+    `client_address` is the caller's address after the trusted proxies, as the doors resolve it (`run_served`):
+    the action reads it as `ctx.client_address`, and so do the follow-ups of a failed action. None (a job,
+    code) means no network caller.
 
     `audited_inputs`, when given, are what the audit entries record in place of the validated inputs
     (still redacted by the secret names): the job runner gives a job's public copy, redacted where each
@@ -122,7 +127,7 @@ async def run_action(
     if validated is None:  # raised outside the `except`, so the exception has no __context__ (the input values)
         raise InvalidInput(details=details)
     if spec.organization_argument is not None:
-        await _check_organization_argument(spec, validated, actor, organization_id, via, credential)
+        await _check_organization_argument(spec, validated, actor, organization_id, via, credential, client_address)
     # The audited inputs, as received (dumped before `handle` can touch them); with no audit
     # sink nothing is ever recorded, so nothing is dumped. An upload field dumps as "[upload]"
     # until it is resolved, then as its metadata (`Upload.audit_form`): never a token or bytes.
@@ -170,6 +175,7 @@ async def run_action(
             ):
                 opened = ctx
                 ctx.credential_id = credential_id
+                ctx.client_address = client_address
                 events = ctx.pending_events
                 if spec.invalidates:  # once the action commits; a rollback drops them with the context
                     segment = "-" if organization_id is None else str(organization_id)
@@ -240,9 +246,11 @@ async def run_action(
         chunks = None if opened is None else opened.chunks_committed
 
         async def audit_denied() -> None:
-            await record_audit(spec, actor, organization_id, via, record_id, inputs, "denied", name, credential=credential, chunks=chunks)
+            await record_audit(spec, actor, organization_id, via, record_id, inputs, "denied", name, credential=credential, chunks=chunks,
+                client_address=client_address,
+            )
 
-        await _finish_failed(exc, spec.name, leaving.follow_ups, via, deadline, audit_denied)
+        await _finish_failed(exc, spec.name, leaving.follow_ups, via, deadline, audit_denied, client_address)
         raise
     except BaseException as exc:  # CancelledError too: a mutating action never goes unaudited
         name = type(exc).__name__
@@ -255,10 +263,11 @@ async def run_action(
         async def audit_failed() -> None:
             if audited:
                 await record_audit(
-                    spec, actor, organization_id, via, record_id, inputs, "failed", name, force=attempted, credential=credential, chunks=chunks
+                    spec, actor, organization_id, via, record_id, inputs, "failed", name, force=attempted, credential=credential, chunks=chunks,
+                    client_address=client_address,
                 )
 
-        await _finish_failed(exc, spec.name, leaving.follow_ups, via, deadline, audit_failed)
+        await _finish_failed(exc, spec.name, leaving.follow_ups, via, deadline, audit_failed, client_address)
         raise
     if record_id is None:
         record_id = _record_id(result)
@@ -272,7 +281,7 @@ async def run_action(
         error = ConfigurationError.__name__ if opened.write_refused else None
         await record_audit(
             spec, actor, organization_id, via, record_id, inputs, outcome, error,
-            force=opened.write_refused, credential=credential, chunks=opened.chunks_committed,
+            force=opened.write_refused, credential=credential, chunks=opened.chunks_committed, client_address=client_address,
         )
     await _release_request()
     if events:
@@ -281,7 +290,13 @@ async def run_action(
 
 
 async def _check_organization_argument(
-    spec: ActionSpec, validated: BaseModel, actor: Actor, organization_id: int | None, via: Via, credential: str | None
+    spec: ActionSpec,
+    validated: BaseModel,
+    actor: Actor,
+    organization_id: int | None,
+    via: Via,
+    credential: str | None,
+    client_address: str | None,
 ) -> None:
     """An action's organization argument must name the organization it runs in: the doors resolve the caller
     from it, so this only refuses a call that did not (a page, a job or code passing another one), with the
@@ -298,7 +313,9 @@ async def _check_organization_argument(
             return
     # As the doors record a refused caller: no organization was entered, and only the claimed one is recorded.
     inputs = {"claimed_organization": str(claimed)}
-    await record_audit(spec, actor, None, via, None, inputs, "denied", "PolicyDenied", credential=credential)
+    await record_audit(
+        spec, actor, None, via, None, inputs, "denied", "PolicyDenied", credential=credential, client_address=client_address
+    )
     raise OrganizationNotFound(actor, credential=credential)
 
 
@@ -367,6 +384,7 @@ async def _finish_failed(
     via: Via,
     deadline: float | None,
     audit: Callable[[], Awaitable[None]],
+    client_address: str | None,
 ) -> None:
     """After a failed action's context has rolled back: the follow-ups recorded when its error left the
     context, then its audit entry and the release of the request's connection, then the events the
@@ -387,7 +405,7 @@ async def _finish_failed(
             # raised while the context committed (a flush listener's refusal) left after the recorder had
             # exited. The recorder consumed what it took, so nothing runs twice; no chain is walked.
             follow_ups = [*follow_ups, *_take_follow_ups(exc)]
-            await _run_follow_ups(follow_ups, via, deadline, emitted)
+            await _run_follow_ups(follow_ups, via, deadline, emitted, client_address)
         except BaseException as stopped:
             pending = stopped
             raise
@@ -410,9 +428,14 @@ async def _finish_failed(
 
 
 async def _run_follow_ups(
-    follow_ups: list[FollowUp], via: Via, deadline: float | None, emitted: list[tuple[str, Any]]
+    follow_ups: list[FollowUp],
+    via: Via,
+    deadline: float | None,
+    emitted: list[tuple[str, Any]],
+    client_address: str | None,
 ) -> None:
-    """Run each follow-up in a context of its own (committed, its events deferred into `emitted`).
+    """Run each follow-up in a context of its own (committed, its events deferred into `emitted`), with the
+    failed action's `client_address`.
 
     They share one budget: what is left of the action's time limit, but at least FOLLOW_UP_FLOOR, and at
     most FOLLOW_UP_TIMEOUT. One that wrote is audited as succeeded; one that fails, whatever it wrote,
@@ -427,7 +450,7 @@ async def _run_follow_ups(
     end = now + min(FOLLOW_UP_TIMEOUT, max(remaining, FOLLOW_UP_FLOOR))
     for index, follow_up in enumerate(follow_ups):
         try:
-            await _run_follow_up(follow_up, via, max(0.0, end - loop.time()), emitted)
+            await _run_follow_up(follow_up, via, max(0.0, end - loop.time()), emitted, client_address)
         except BaseException as stopped:
             for skipped in follow_ups[index + 1 :]:
                 logger.error(
@@ -436,7 +459,9 @@ async def _run_follow_ups(
             raise
 
 
-async def _run_follow_up(follow_up: FollowUp, via: Via, limit: float, emitted: list[tuple[str, Any]]) -> None:
+async def _run_follow_up(
+    follow_up: FollowUp, via: Via, limit: float, emitted: list[tuple[str, Any]], client_address: str | None
+) -> None:
     """One follow-up: an Exception is audited and logged; a BaseException is audited and propagates.
     A committed one's events go into `emitted` before its audit entry is written."""
     try:
@@ -452,19 +477,20 @@ async def _run_follow_up(follow_up: FollowUp, via: Via, limit: float, emitted: l
                 # Inside a REST request: on the request's session, rolled back and idle by now (one connection).
                 join_request="follow_up",
             ) as own:
+                own.client_address = client_address
                 await follow_up.work(own)
     except BaseException as failure:
-        await _audit_follow_up(follow_up, via, type(failure).__name__)
+        await _audit_follow_up(follow_up, via, type(failure).__name__, client_address)
         if not isinstance(failure, Exception):
             raise
         logger.exception("Follow-up %r of a failed action failed", follow_up.label)
         return
     emitted.extend(own.pending_events)
     if own.wrote:
-        await _audit_follow_up(follow_up, via, None)
+        await _audit_follow_up(follow_up, via, None, client_address)
 
 
-async def _audit_follow_up(follow_up: FollowUp, via: Via, error: str | None) -> None:
+async def _audit_follow_up(follow_up: FollowUp, via: Via, error: str | None, client_address: str | None) -> None:
     sink = get_hooks().audit
     if sink is None:
         return
@@ -477,6 +503,7 @@ async def _audit_follow_up(follow_up: FollowUp, via: Via, error: str | None) -> 
         inputs=audit_inputs({}),
         outcome="succeeded" if error is None else "failed",
         error=error,
+        client_address=client_address,
     )
     try:
         await asyncio.shield(sink.record(entry))  # a cancellation must not lose the entry
@@ -524,16 +551,18 @@ async def record_audit(
     force: bool = False,
     credential: str | None = None,
     chunks: int | None = None,
+    client_address: str | None = None,
 ) -> None:
     """Framework-internal (the pipeline, and the job runner for attempts stopped before the run):
     hand one entry to the audit hook, if the action mutates, audits its reads, or `force`. Shielded.
-    `chunks` is the committed-chunk count of a job's `ctx.chunks` loop (None without one)."""
+    `chunks` is the committed-chunk count of a job's `ctx.chunks` loop (None without one).
+    `client_address` is the caller's address after the trusted proxies (None for a job)."""
     if not (spec.mutates or spec.audit_reads or force):
         return
     if get_hooks().audit is None:
         return  # nothing would be recorded: no shielded task for it
     # Shielded: cancelling the caller mid-write must not lose the entry.
-    await asyncio.shield(_write_audit(spec, actor, organization_id, via, record_id, inputs, outcome, error, credential, chunks))
+    await asyncio.shield(_write_audit(spec, actor, organization_id, via, record_id, inputs, outcome, error, credential, chunks, client_address))
 
 
 async def _write_audit(
@@ -547,6 +576,7 @@ async def _write_audit(
     error: str | None,
     credential: str | None,
     chunks: int | None,
+    client_address: str | None,
 ) -> None:
     sink = get_hooks().audit
     if sink is None:
@@ -563,5 +593,6 @@ async def _write_audit(
             error=error,
             credential=credential,
             chunks=chunks,
+            client_address=client_address,
         )
     )

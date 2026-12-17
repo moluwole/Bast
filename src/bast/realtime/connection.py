@@ -368,7 +368,7 @@ class BaseConnection:
         a refusal closes the connection: 4401 for a credential refused, 4403 for an organization the caller may
         not act in (`PolicyDenied`, or `OrganizationNotFound` with `ORGANIZATION_REFUSAL=not_found`), 4400 for another client error, 1011 when the server could not tell."""
         try:
-            return await self._runtime.resolve(headers)
+            return await self._runtime.resolve(headers, client=self.client)
         except Unauthenticated as exc:
             self._refuse(CloseCode.UNAUTHENTICATED, exc.code, exc.message, error_details(exc))
         except (PolicyDenied, OrganizationNotFound) as exc:  # `ORGANIZATION_REFUSAL=not_found`: not ours, 404
@@ -494,7 +494,7 @@ class BaseConnection:
             # Turns of their own, process-wide: subscription re-checks holding every `recheck_slots` turn on a
             # stalled database never make a revoked credential wait. The bound covers the wait for the turn.
             async with turn(self._runtime.credential_slots, self._runtime.event_timeout):
-                caller = await self._runtime.resolve(self.headers, RECHECK_SPEC)
+                caller = await self._runtime.resolve(self.headers, RECHECK_SPEC, client=self.client)
         except Unauthenticated as refused:
             expired = self.expires_at is not None and time.time() >= self.expires_at
             if expired or isinstance(refused, CredentialExpired):  # an app's step may say so itself
@@ -717,7 +717,7 @@ class Connection(BaseConnection):
                 try:
                     caller = await resolve_caller(spec, self.headers, self._settings, raw_input=call.input)
                 except BastError as exc:
-                    await audit_refused_caller(spec, self.headers, self._settings, exc, "websocket", raw_input=call.input)
+                    await audit_refused_caller(spec, self.headers, self._settings, exc, "websocket", raw_input=call.input, client=self.client)
                     raise
                 body = await run_served(
                     spec, call.input, caller, via="websocket", headers=self.headers, client=self.client, render=renderer_of(spec)

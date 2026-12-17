@@ -41,6 +41,24 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   `(value, problems)` for an action to answer as `user_errors`. See
   [Store and check money](https://bast.readthedocs.io/en/latest/how-to/money/) and
   [Checking text and phone numbers](https://bast.readthedocs.io/en/latest/tutorial/validation-and-errors/#checking-text-and-phone-numbers).
+- **The client's address behind trusted proxies** (17tnw2bu79a). `ctx.client_address` gives an action the caller's
+  address after `TRUSTED_PROXIES`: the peer, or behind a trusted proxy the client it forwarded. `ActionCall.client_address`
+  gives action middleware the same value (`ActionCall.client` stays the peer), and
+  `bast.middleware.client_address(request)` gives request middleware. A policy does not see it (it gets the actor and
+  the record only): allow or deny by address in action middleware, raising `PolicyDenied`. A new setting,
+  `TRUSTED_PROXY_HEADER`, picks the one header the proxies write: `x-forwarded-for` (the default) or `forwarded`
+  ([RFC 7239](https://www.rfc-editor.org/rfc/rfc7239)), in any case; only that header is read. A `Forwarded` line is
+  read right to left and quoted strings are understood, so a proxy's quoted `host="a,b"` stays in its element;
+  only `for` is read, and the proxy must quote every value or write `for` only. An address value over 64
+  characters is malformed and ends the walk, and at most 32 entries are examined. A peer that is not an IP is kept
+  as it is (a test client's `testclient`) unless it is empty, over 45 characters or holds a character that is not
+  printable: then the address is `None`. It is `None` with no network caller: jobs (even one a request queued), `bast.context()` blocks, system
+  actors and reports. REST, GraphQL over HTTP, MCP, the realtime WebSocket and pages all give the same value, a
+  failing action's follow-ups get the request's, and the rate limiter counts it. With `audit` on, every entry
+  records it in a new nullable column, `bast_audit_entries.client_address` (45 characters), the rate limiter's
+  `RateLimited` entry included: a migration is needed (see the upgrade guide), and the address is personal data.
+  `AuditRecord` gains `client_address`, defaulted to `None`. `ActionCall` and the limiter's call leave `client`
+  and `client_address` out of `repr`, and `AuditRecord` leaves out `client_address`.
 - **`on_delete` on a belongs-to** (17tnw2bu798). `field(on_delete="set_null" | "cascade" | "restrict")` says what
   deleting the target does to the rows that point at it: null their reference and keep them, delete them (and on
   down), or refuse. Without it nothing changes. `set_null` on a relation that is not optional is a

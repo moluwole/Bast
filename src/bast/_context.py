@@ -87,6 +87,10 @@ class Context:
     """The id of the credential the call came with, as the app's own credential step gave it
     (`bast.auth.Credential.id`, `Bast(credential_steps=...)`): end exactly this session in a `logout`, say.
     None for every other call (Bast's own access tokens and API keys, jobs, `bast.context()` blocks)."""
+    client_address: str | None = field(default=None, repr=False)
+    """The caller's address after `TRUSTED_PROXIES`: the peer, or behind a trusted proxy the client it forwarded
+    (`TRUSTED_PROXY_HEADER`); the address rate limits count. None with no network caller (jobs, even ones a
+    request queued; `bast.context()` blocks; system actors; reports). Personal data: left out of `repr`."""
     # Framework-internal state, set by the session provider (see `bast.hooks.SessionProvider`).
     read_only: bool = field(default=False, repr=False)
     wrote: bool = field(default=False, repr=False)

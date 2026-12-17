@@ -300,10 +300,11 @@ peer is the proxy, so tell Bast which proxies to believe:
 export TRUSTED_PROXIES=10.0.0.0/8,203.0.113.7
 ```
 
-From a peer listed there Bast reads `X-Forwarded-For` and takes the nearest address that is not itself a
-trusted proxy. From any other peer it ignores the header, so a client cannot choose its own address by
-sending one. `X-Forwarded-For` entries with a port (`1.2.3.4:5678`, `[2001:db8::1]:443`) are understood; `TRUSTED_PROXIES` itself takes
-bare addresses or CIDR ranges, and a port there is refused. With
+From a peer listed there Bast reads `X-Forwarded-For` (or `Forwarded`, with `TRUSTED_PROXY_HEADER=forwarded`)
+and takes the nearest address that is not itself a trusted proxy. From any other peer it ignores the header, so a
+client cannot choose its own address by sending one. Entries with a port (`1.2.3.4:5678`, `[2001:db8::1]:443`) are
+understood; `TRUSTED_PROXIES` itself takes bare addresses or CIDR ranges, and a port there is refused. This is the
+same address actions read as `ctx.client_address` and the audit log records: the limiter counts that one value. With
 `TRUSTED_PROXIES` empty, every request is counted against the proxy's address, and one client can use up
 the limit for all. See [Reverse proxy and HTTPS](../deployment/reverse-proxy.md).
 

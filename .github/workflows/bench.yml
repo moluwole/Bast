@@ -129,25 +129,29 @@ jobs:
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
         with:
           name: bench-results-${{ matrix.id }}
-          path: first
+          path: ${{ runner.temp }}/first  # outside the checkout: the second attempt's meta.commit must not read "(dirty)"
       - name: Measure the shard once more if only too-slow rows failed
         env:
           SHARD_ARGS: ${{ matrix.args }}
           DOWNLOAD: ${{ steps.first.outcome }}
+        # The status file is written outside the checkout and copied in on the way out, for the same reason.
         run: |
           set -f
-          echo "download of the shard's results: $DOWNLOAD" > retry-status.txt
+          status_file="$RUNNER_TEMP/retry-status.txt"
+          trap 'cp "$status_file" retry-status.txt' EXIT
+          echo "download of the shard's results: $DOWNLOAD" > "$status_file"
           if [ "$DOWNLOAD" != success ]; then
             echo "::warning::could not download the shard's results ($DOWNLOAD): not measured again, the ladder job fails on its rows"
             exit 0
           fi
-          if [ ! -f first/bench-results.json ]; then
+          first="$RUNNER_TEMP/first/bench-results.json"
+          if [ ! -f "$first" ]; then
             echo "no complete results from the shard: nothing to measure again (the ladder job fails on it)"
             exit 0
           fi
           status=0
-          python -m bench.ladder.report check --shard first/bench-results.json bench/ladder/baseline.json || status=$?
-          echo "check --shard of the first attempt: exit $status" >> retry-status.txt
+          python -m bench.ladder.report check --shard "$first" bench/ladder/baseline.json || status=$?
+          echo "check --shard of the first attempt: exit $status" >> "$status_file"
           if [ "$status" -eq 3 ]; then
             echo "::notice::only too-slow rows failed: measuring the shard once more on this runner"
             python -m bench.ladder.run --runs 3 --duration 15 --connections 64 $SHARD_ARGS --out retry-attempt.json

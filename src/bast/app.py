@@ -319,7 +319,8 @@ class Bast:
                 features=self.features,
                 settings=self.settings,
                 app_credential_steps=any(step is not BUILTIN_CREDENTIALS for step in self.credential_steps or ()),
-                where=switch_where if self.auth_actions_off else org_switch_where,
+                where=switch_where,
+                organization_where=org_switch_where,
             )
         # Route and name clashes are configuration errors too, raised before any side effect.
         self.graphql_schema = build_schema(

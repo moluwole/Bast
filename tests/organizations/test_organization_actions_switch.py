@@ -148,7 +148,12 @@ async def test_switched_off_vanish_from_every_door(settings: Settings, tmp_path:
     assert {"list_members", "remove_member", "suspend_member", "reinstate_member"} <= _names(app)
     paths = _rest_paths(app)
     assert not {"/api/auth/invitations", "/api/auth/invitations/accept"} & paths
-    assert "/api/auth/members" in paths or any(p.startswith("/api/auth/members") for p in paths)
+    assert {
+        "/api/auth/members/list",
+        "/api/auth/members/remove",
+        "/api/auth/members/suspend",
+        "/api/auth/members/reinstate",
+    } <= paths
     mutations = _mutations(app)
     assert not {"inviteMember", "acceptInvitation"} & mutations
     async with _running(app) as client:
@@ -166,7 +171,8 @@ async def test_switched_off_vanish_from_every_door(settings: Settings, tmp_path:
 def test_switched_off_result_types_leave_the_schema(settings: Settings, tmp_path: Path, fresh_process: None) -> None:
     served = _sdl_types(_app(settings, tmp_path))
     switched_off = _sdl_types(_app(settings, tmp_path, organization_actions=False))
-    assert switched_off <= served
+    assert served - switched_off == set()  # the six answer JSON and take scalars: no type is theirs alone
+    assert switched_off == served
 
 
 def test_false_leaves_no_organization_action(settings: Settings, tmp_path: Path, fresh_process: None) -> None:
@@ -198,7 +204,7 @@ def _own_invite() -> None:
 
 def test_app_invite_member_served_when_builtin_off(settings: Settings, tmp_path: Path, fresh_process: None) -> None:
     _own_invite()
-    app = _app(settings, tmp_path, organization_actions=INVITATIONS_OFF | {})
+    app = _app(settings, tmp_path, organization_actions=INVITATIONS_OFF)
     invite = next(spec for spec in app.specs if spec.name == "invite_member")
     assert invite.switch is None
     assert "/api/team/invite" in _rest_paths(app)
@@ -280,6 +286,19 @@ def test_invite_on_accept_off_refused(settings: Settings, tmp_path: Path, fresh_
     message = str(raised.value)
     assert message.startswith("Bast(organization_actions=...)")
     assert "invite_member" in message and "accept_invitation" in message
+
+
+def test_invite_on_accept_off_names_its_own_switch_with_both_given(
+    settings: Settings, tmp_path: Path, fresh_process: None
+) -> None:
+    with pytest.raises(ConfigurationError) as raised:
+        _app(
+            settings,
+            tmp_path,
+            auth_actions={"logout": False},
+            organization_actions={"accept_invitation": False},
+        )
+    assert str(raised.value).startswith("Bast(organization_actions=...)")
 
 
 def test_invite_and_accept_off_ok(settings: Settings, tmp_path: Path, fresh_process: None) -> None:

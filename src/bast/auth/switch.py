@@ -141,10 +141,12 @@ def check_switched_off(
     settings: Settings,
     app_credential_steps: bool,
     where: str,
+    organization_where: str | None = None,
 ) -> None:
     """`ConfigurationError` when the served `specs`, with `off` turned off, leave nothing that signs anyone in, or
     serve a Bast action whose mail links to an action the app does not serve (a reset link, a verification link, an
-    invitation)."""
+    invitation). `where` names the `auth_actions` switch's location; `organization_where` the `organization_actions`
+    one's (`where` when not given)."""
     names = {spec.name for spec in specs}
     builtins = {spec.switch for spec in specs if spec.switch is not None}
     if "login" in off and "login" not in names and not app_credential_steps and "views" not in features:
@@ -167,6 +169,6 @@ def check_switched_off(
         )
     if "accept_invitation" in off and "invite_member" in builtins and "accept_invitation" not in names:
         raise ConfigurationError(
-            f"{where}: turns Bast's accept_invitation off but serves Bast's invite_member, whose mails link to it: "
+            f"{organization_where or where}: turns Bast's accept_invitation off but serves Bast's invite_member, whose mails link to it: "
             "turn invite_member off too, or define your own `accept_invitation` action"
         )

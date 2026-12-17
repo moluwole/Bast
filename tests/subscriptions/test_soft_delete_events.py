@@ -1,0 +1,99 @@
+"""Realtime events of a soft-delete model (17tnw2bu95x): a soft delete is `deleted` and a restore is `created`, never
+`updated`, so live lists drop the row and later regain it. A change to a row that stays deleted, and the hard delete
+of a row already soft-deleted, publish nothing: nobody can see the row, and its `deleted` went out already."""
+
+from collections.abc import AsyncIterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from bast import Settings
+from bast._context import context, system
+from bast.hooks import get_hooks
+from bast.organizations import Organization
+from bast.testing import TestClient
+from tests.subscriptions.conftest import FEATURES, RecordingBroker
+from tests.testing.conftest import built_app
+
+APP = "tests.apps.soft_delete_events"
+
+
+@pytest.fixture
+async def capture(tmp_path: Path, settings: Settings, fresh_process: None) -> AsyncIterator[RecordingBroker]:
+    configured = settings.model_copy(update={"realtime_broker": "memory", "rate_limit_store": "memory"})
+    async with built_app(APP, FEATURES, tmp_path, configured) as app, TestClient(app):
+        runtime = get_hooks().realtime
+        assert runtime is not None
+        broker = RecordingBroker()
+        runtime.broker = broker
+        yield broker
+
+
+def _memo() -> Any:
+    from tests.apps.soft_delete_events import Memo
+
+    return Memo
+
+
+async def _org(slug: str) -> int:
+    async with context(actor=system("setup"), org=None, label="setup"):
+        org = Organization(name=slug, slug=slug)
+        await org.save()
+        return org.id
+
+
+async def _saved(org: int) -> int:
+    async with context(actor=system("t"), org=org, label="t"):
+        memo = _memo()(text="a")
+        await memo.save()
+        return memo.id
+
+
+def _change(org: int, event: str, memo_id: int) -> dict[str, Any]:
+    return {"kind": "graphql", "organization": org, "key": f"model/memos/{event}", "model": "memos", "id": memo_id}
+
+
+async def test_soft_delete_emits_deleted_and_restore_emits_created(capture: RecordingBroker) -> None:
+    org = await _org("acme")
+    memo_id = await _saved(org)
+    capture.messages.clear()
+    async with context(actor=system("t"), org=org, label="t"):
+        await (await _memo().find_or_fail(memo_id)).soft_delete()
+    assert capture.changes == [_change(org, "deleted", memo_id)]
+    async with context(actor=system("t"), org=org, label="t"):
+        await (await _memo().with_deleted().where(id=memo_id).first()).restore()
+    assert capture.changes == [_change(org, "deleted", memo_id), _change(org, "created", memo_id)]
+
+
+async def test_plain_delete_under_soft_mode_emits_deleted(capture: RecordingBroker) -> None:
+    org = await _org("acme")
+    memo_id = await _saved(org)
+    capture.messages.clear()
+    async with context(actor=system("t"), org=org, label="t"):
+        await (await _memo().find_or_fail(memo_id)).delete()
+    assert capture.changes == [_change(org, "deleted", memo_id)]
+
+
+async def test_a_change_to_a_soft_deleted_row_publishes_nothing(capture: RecordingBroker) -> None:
+    org = await _org("acme")
+    memo_id = await _saved(org)
+    async with context(actor=system("t"), org=org, label="t"):
+        await (await _memo().find_or_fail(memo_id)).soft_delete()
+    capture.messages.clear()
+    async with context(actor=system("t"), org=org, label="t"):
+        found = await _memo().only_deleted().where(id=memo_id).first()
+        found.text = "b"
+        await found.save()
+    async with context(actor=system("t"), org=org, label="t"):
+        await (await _memo().only_deleted().where(id=memo_id).first()).force_delete()
+    assert capture.changes == []
+
+
+async def test_force_delete_of_a_live_row_emits_deleted(capture: RecordingBroker) -> None:
+    org = await _org("acme")
+    memo_id = await _saved(org)
+    capture.messages.clear()
+    async with context(actor=system("t"), org=org, label="t"):
+        await (await _memo().find_or_fail(memo_id)).force_delete()
+    assert capture.changes == [_change(org, "deleted", memo_id)]

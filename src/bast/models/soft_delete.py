@@ -7,6 +7,18 @@
     await Product.with_deleted().get()   # every row
     await Product.only_deleted().get()   # deleted rows only
 
+`delete()` follows `DELETE_MODE` (`get_settings().delete_mode`, read when it runs): `soft`, the default, soft-deletes
+and `hard` hard-deletes. `soft_delete()`, `restore()` and `force_delete()` do what they say whatever the mode:
+
+    await product.soft_delete()                               # is_deleted = True, saved
+    await (await Product.with_deleted().find(id)).restore()   # is_deleted = False, saved
+    await product.force_delete()                              # the row is gone; on_delete fires
+
+A soft delete and a restore are saves: the organization checks and a read-only context's refusal apply, and their
+realtime event is `deleted` or `created`, never `updated` (`persistence.save`). Search drops the row's entry on a
+soft delete and writes it again on a restore. Soft-deleting a deleted row, or restoring a live one, does nothing:
+no write and no event.
+
 The filter is part of the query's scoping (`Query._scoped_conditions`, after the organization filter), so it reaches
 `get`, `find`, `count`, `aggregate`, `paginate`, public-id lookups and both relation loaders, for every actor
 including a system one, and no policy scope can widen it. A belongs-to whose parent is deleted loads None, while
@@ -20,6 +32,7 @@ from typing import TYPE_CHECKING, ClassVar, Self
 
 from bast.models.base import Model
 from bast.models.fields import field
+from bast.settings import get_settings
 
 if TYPE_CHECKING:
     from bast.models.query import Query
@@ -36,6 +49,31 @@ class SoftDelete(Model, abstract=True):
     is_deleted: bool = field(default=False, read_only=True, hidden=True)
 
     _bast_server_defaults: ClassVar[dict[str, str]] = {"is_deleted": _FALSE}
+
+    async def delete(self) -> None:
+        """Soft-delete this record under `DELETE_MODE=soft` (the default), hard-delete it under `hard`."""
+        if get_settings().delete_mode == "soft":
+            await self.soft_delete()
+        else:
+            await self.force_delete()
+
+    async def soft_delete(self) -> None:
+        """Flag this saved record deleted and save it, whatever `DELETE_MODE` says; nothing when it already is."""
+        from bast.models.persistence import set_deleted
+
+        await set_deleted(self, True)
+
+    async def restore(self) -> None:
+        """Flag this deleted record live again and save it; nothing when it is live. Find it with `with_deleted()`."""
+        from bast.models.persistence import set_deleted
+
+        await set_deleted(self, False)
+
+    async def force_delete(self) -> None:
+        """Delete this record's row, whatever `DELETE_MODE` says: `on_delete` fires, as for a model without the mixin."""
+        from bast.models.persistence import delete
+
+        await delete(self)
 
     @classmethod
     def with_deleted(cls) -> "Query[Self]":

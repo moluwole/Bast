@@ -22,6 +22,8 @@ from bast.errors import ConfigurationError, NotFound
 from bast.models import registry
 from bast.models.aggregate import Count, Sum
 from bast.models.persistence import load_related
+from bast.organizations import Organization
+from bast.policies import scope
 from bast.models.query import Query
 from bast.models.soft_delete import is_soft_delete
 from bast.settings import Settings
@@ -61,6 +63,9 @@ def models() -> Iterator[dict[str, Any]]:
                 global_model = True
                 public_id = "uid"
 
+        class SdBranch(SoftDelete):
+            name: str = field(max_length=50)
+
         class SdPlain(Model):
             name: str = field(max_length=50)
 
@@ -83,7 +88,7 @@ def models() -> Iterator[dict[str, Any]]:
                 global_model = True
 
         registry.configure(features=ALL)
-        yield {"both": SdBoth, "shop": SdShop, "product": SdProduct, "ticket": SdTicket, "plain": SdPlain, "flagged": SdFlagged}
+        yield {"both": SdBoth, "shop": SdShop, "product": SdProduct, "ticket": SdTicket, "plain": SdPlain, "flagged": SdFlagged, "branch": SdBranch}
 
 
 async def _mark_deleted(model: type[Model], *ids: int) -> None:
@@ -277,3 +282,48 @@ def test_delete_mode_defaults_to_soft_reads_env_and_refuses_other_values(monkeyp
     monkeypatch.setenv("DELETE_MODE", "never")
     with pytest.raises(ValidationError):
         Settings()
+
+
+async def _org(slug: str) -> int:
+    async with context(actor=SYSTEM, org=None):
+        org = Organization(name=slug, slug=slug)
+        await org.save()
+        return org.id
+
+
+async def test_a_tenant_model_applies_both_the_organization_and_the_deleted_filter(
+    models: dict[str, Any], database: Database
+) -> None:
+    branch = models["branch"]
+    mine, theirs = await _org("mine"), await _org("theirs")
+    ids: dict[str, int] = {}
+    for org, names in ((mine, ("kept", "gone")), (theirs, ("other kept", "other gone"))):
+        async with context(actor=SYSTEM, org=org):
+            for name in names:
+                record = branch(name=name)
+                await record.save()
+                ids[name] = record.id
+    await _mark_deleted(branch, ids["gone"], ids["other gone"])
+    async with context(actor=USER, org=mine):
+        assert _names(await branch.query().get()) == ["kept"]
+        assert await branch.query().count() == 1
+        assert _names(await branch.with_deleted().get()) == ["gone", "kept"]
+        assert _names(await branch.only_deleted().get()) == ["gone"]
+        assert await branch.find(ids["other kept"]) is None
+
+
+async def test_a_scope_returning_with_deleted_does_not_widen_the_filter(
+    models: dict[str, Any], database: Database
+) -> None:
+    product = models["product"]
+
+    @scope(product)
+    def everything(actor: Actor, query: Query[Any]) -> Query[Any]:
+        return query.with_deleted()
+
+    _, gone = await _products(models, "kept", "gone")
+    await _mark_deleted(product, gone)
+    async with context(actor=USER, org=None):
+        assert _names(await product.query().get()) == ["kept"]
+        assert await product.query().count() == 1
+        assert await product.find(gone) is None

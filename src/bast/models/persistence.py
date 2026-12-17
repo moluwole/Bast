@@ -12,7 +12,7 @@ with the `organizations` feature; without it only the read-only rule applies.
 - nothing at all is written in a read-only context (an action declared `mutates = False`):
   ConfigurationError;
 - every new or changed belongs-to id pointing at a tenant model must exist in the context's
-  organization (else InvalidInput naming the field); with no organization in the context such a
+  organization, and not be soft-deleted (else InvalidInput naming the field); with no organization in the context such a
   reference is PolicyDenied, whichever model holds it.
 
 `save()` and `delete()` are thin: add (or delete) and flush (they only pre-check the same
@@ -21,9 +21,9 @@ back their own change to the session, so a caught error leaves nothing behind to
 """
 
 from collections.abc import Iterable, Sequence
-from typing import Any, Final, cast
+from typing import Any, Final, Literal, cast
 
-from sqlalchemy import ColumnElement, column, event, select, union_all
+from sqlalchemy import ColumnElement, column, event, false, select, union_all
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -41,6 +41,7 @@ from bast.errors import BastError, ConfigurationError, DatabaseRefusal, InvalidI
 from bast.models import registry
 from bast.models.base import Model
 from bast.models.query import _execute  # pyright: ignore[reportPrivateUsage]
+from bast.models.soft_delete import is_soft_delete
 from bast.settings import get_settings
 from bast.subscriptions import record_change
 
@@ -97,7 +98,7 @@ async def save(obj: Model) -> None:
     session = ctx.session
     was_attached = obj in session
     watched = bool(type(obj).__bast__.subscriptions)
-    created = watched and sa_inspect(obj).key is None
+    change = _change(obj) if watched else None  # read before the flush, which forgets what changed
     refused: DatabaseRefusal | None = None
     try:
         if type(obj).__bast__.tenant:
@@ -116,8 +117,24 @@ async def save(obj: Model) -> None:
         refused = refusal_of(exc)
     if refused is not None:  # raised outside the `except`: no __cause__ or __context__ (the row's values)
         raise refused_input(f"This {type(obj).__name__} conflicts with existing data or is missing a required value", refused)
-    if watched:
-        record_change(obj, "created" if created else "updated")
+    if change is not None:
+        record_change(obj, change)
+
+
+def _change(obj: Model) -> Literal["created", "updated", "deleted"] | None:
+    """The realtime event a save of `obj` is: `created` or `updated`, except on a soft-delete model, where flagging
+    a row deleted is `deleted`, flagging it live again is `created` (it is back in every list), and a change to a row
+    that stays deleted, or a new row saved deleted, is none: nobody can see it."""
+    state: InstanceState[Any] = sa_inspect(obj)
+    created = state.key is None
+    if not is_soft_delete(type(obj)):
+        return "created" if created else "updated"
+    deleted = bool(state.dict.get("is_deleted"))
+    if not created and state.attrs["is_deleted"].history.has_changes():
+        return "deleted" if deleted else "created"
+    if deleted:
+        return None
+    return "created" if created else "updated"
 
 
 async def _load_public_references(session: AsyncSession, obj: Model) -> None:
@@ -143,7 +160,9 @@ async def delete(obj: Model) -> None:
         raise InvalidInput(f"This {type(obj).__name__} has not been saved, so it cannot be deleted")
     session = ctx.session
     was_attached = obj in session
-    record_id = obj.id if type(obj).__bast__.subscriptions else None  # before the flush: afterwards it may be gone
+    # Read before the flush: afterwards it may be gone. A soft-deleted row's `deleted` went out when it was flagged.
+    announced = is_soft_delete(type(obj)) and bool(state.dict.get("is_deleted"))
+    record_id = obj.id if type(obj).__bast__.subscriptions and not announced else None
     await session.delete(obj)
     refused: DatabaseRefusal | None = None
     try:
@@ -160,6 +179,17 @@ async def delete(obj: Model) -> None:
         raise refused_input(f"This {type(obj).__name__} is still referenced by other records", refused)
     if record_id is not None:
         record_change(obj, "deleted", record_id=record_id)
+
+
+async def set_deleted(obj: Model, deleted: bool) -> None:
+    """Flag a saved record of a soft-delete model deleted (or live again) and save it: `SoftDelete.soft_delete()` and
+    `restore()`. Nothing, no write and no event, when the flag already says so."""
+    if sa_inspect(obj).key is None:
+        raise InvalidInput(f"This {type(obj).__name__} has not been saved, so it cannot be deleted")
+    if getattr(obj, "is_deleted") == deleted:  # noqa: B009  (declared on SoftDelete, not on Model)
+        return
+    setattr(obj, "is_deleted", deleted)  # noqa: B010
+    await save(obj)  # a refused save puts the flag back (`_undo_save`)
 
 
 async def related(obj: Model, name: str) -> Any:
@@ -406,10 +436,11 @@ def _check_reference(
     if ctx.organization_id is None:
         raise PolicyDenied(f"{where}: a reference to a {target.__name__} requires an organization context")
     table = target.__table__
+    conditions = [table.c.id == target_id, table.c.organization_id == ctx.organization_id]
+    if is_soft_delete(target):  # a soft-deleted row is refused as a missing one is
+        conditions.append(table.c.is_deleted == false())
     with session.no_autoflush:
-        found = session.scalar(
-            select(table.c.id).where(table.c.id == target_id, table.c.organization_id == ctx.organization_id)
-        )
+        found = session.scalar(select(table.c.id).where(*conditions))
     if found is None:
         raise missing
 

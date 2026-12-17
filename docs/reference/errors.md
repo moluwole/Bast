@@ -7,6 +7,9 @@ Every error Bast raises on purpose is a subclass of `BastError`, with a stable `
 Raise one from `handle` to answer a client with that status and code. Anything that is not a `BastError`
 is a `500` with a generic message.
 
+A problem a person can fix in a form (a SKU already taken) can instead be returned in the action's result,
+as a user error with an UPPER_CASE code. See [Two kinds of error](#two-kinds-of-error-raise-or-return).
+
 ## Summary
 
 | Class | Status | Code | When it is raised | Retried by jobs? |
@@ -48,6 +51,230 @@ job runner, whatever retries are left. Bast's `PermanentMailError` is one.
 The "Retried by jobs?" column is the runner's rule: `PolicyDenied`, `NotFound`, `InvalidInput`,
 `ConfigurationError` and any `NotRetryable` error park the job at once, and any other error is retried with
 backoff until the job's `retries` run out. See [how jobs are delivered](../architecture/jobs.md#4-the-worker).
+
+## Two kinds of error: raise or return
+
+Bast has two kinds of error. A **request-level error** is raised: the call fails, and the client gets an
+error instead of a result. A **user error** is returned: the call succeeds, and its result says what a person
+should fix, field by field. A form shows a user error next to the input it is about.
+
+| | Request-level error | User error |
+|---|---|---|
+| How | `raise` a `BastError` subclass | Return `user_errors([Problem(...)])` in a field of a [typed result](../how-to/rest-and-graphql.md#typed-results-payloads-value-objects-and-read-models) |
+| Code | Bast's are lowercase (`rate_limited`); [your own](#your-own-codes) are any stable string | UPPER_CASE, declared by a `bast.ErrorCodes` class (`SKU_TAKEN`) |
+| The action | Fails. Its transaction rolls back: nothing it wrote is kept | Succeeds. Its transaction **commits**: everything it wrote is kept |
+| REST | An error status and the [error body](#the-rest-error-body) | The action's usual success status and its result, with the problems inside it |
+| GraphQL | The field is `null`, and the code is in `errors[].extensions.code` | Inside `data`, as `UserError` objects the client selects |
+| `ERROR_CODES` | [Renames](#renaming-basts-codes-error_codes) Bast's codes | Never renames a user error's code |
+| [Audit](../features/audit.md) | Audited as `failed`, or `denied` for a policy refusal, with the error's class name | Audited as `succeeded`. The problems are not recorded |
+
+Raise when the call cannot go on, or when the client did something no form fixes: a missing token, a
+policy that says no, a record that does not exist, a body that is not JSON. Return when a person can fix
+it in the form: a SKU already taken, a password too short, a file too large. Raise a refusal you need in
+the audit trail, such as a failed sign-in, a wrong one-time code or a permission refusal: a returned problem
+leaves no trace there.
+
+!!! warning "A returned problem does not roll anything back"
+    An action that returns user errors has succeeded, so its transaction commits. Anything it wrote before
+    it decided to return the problem is kept, and the events it emitted are delivered. Check first and
+    return the problem before you write. If a write must not be kept, raise instead.
+
+### Declare your codes: a subclass of `bast.ErrorCodes`
+
+`bast.ErrorCodes` holds Bast's shared codes. Subclass it to add your own. The subclass has every shared
+code and its own:
+
+```python
+import bast
+
+
+class ErrorCode(bast.ErrorCodes):
+    SKU_TAKEN = "SKU_TAKEN"
+    WAREHOUSE_FULL = "WAREHOUSE_FULL"
+
+
+assert ErrorCode.SKU_TAKEN == "SKU_TAKEN"
+assert ErrorCode.RATE_LIMITED == "RATE_LIMITED"  # one of Bast's shared codes
+assert "SKU_TAKEN" in ErrorCode
+assert "SKU_TAKEN" not in bast.ErrorCodes
+assert len(ErrorCode) == len(bast.ErrorCodes) + 2
+assert list(ErrorCode)[-2:] == ["SKU_TAKEN", "WAREHOUSE_FULL"]
+```
+
+- **A code is a plain string.** `ErrorCode.SKU_TAKEN` is the `str` `"SKU_TAKEN"`, so it compares equal to the
+  string a client sends back.
+- **Iterating lists every code.** The inherited codes come first, base class before subclass, then the
+  class's own in the order they are written. `in` and `len` work too.
+- **Several bases are allowed.** A class may extend more than one `ErrorCodes` class. A code they share is
+  one code.
+- **The class is fixed.** Setting or deleting an attribute raises `AttributeError`. Calling the class, as if
+  to make an object of it, raises `TypeError`: use `ErrorCode.SKU_TAKEN`.
+- **A code is a contract.** Clients switch on it. Never rename one.
+
+The class body is checked when the class is defined, so a mistake stops the app at import with a
+`ConfigurationError`. Every name that does not start with `_` is a code, and each must be:
+
+- UPPER_CASE with underscores, such as `SKU_TAKEN`. A lowercase name is refused with a message that says
+  lowercase codes are Bast's request-level codes, which are raised, not returned.
+- The string of its own name: `SKU_TAKEN = "SKU_TAKEN"`. Another value, or a value that is not a `str`, is
+  refused.
+- Given a value. An annotation alone (`SKU_TAKEN: str`) is refused.
+- Not a function, method or property. Name a helper with a leading `_`.
+- Not an inherited code with another value. Listing an inherited code again with the same value is allowed.
+
+A base that is not an `ErrorCodes` class is refused too. Names that start with `_` are left alone and are
+not codes.
+
+```python
+from bast.errors import ConfigurationError
+
+try:
+
+    class Broken(bast.ErrorCodes):
+        sku_taken = "sku_taken"
+
+except ConfigurationError as error:
+    print(error)
+```
+
+```text
+Broken.sku_taken: an error code is UPPER_CASE, such as SKU_TAKEN. Lowercase codes are Bast's request-level codes (BastError.code, renamed with ERROR_CODES), which are raised, not returned
+```
+
+These are Bast's shared codes, in the order `bast.ErrorCodes` lists them:
+
+| Group | Codes |
+|---|---|
+| General | `INVALID_INPUT`, `RATE_LIMITED`, `PERMISSION_NOT_HELD` |
+| Identity | `INVALID_EMAIL`, `EMAIL_TAKEN`, `INVALID_PASSWORD`, `PASSWORD_MISMATCH`, `INVALID_CREDENTIALS`, `LOGIN_LOCKED` |
+| One-time codes | `INVALID_CODE`, `CODE_EXPIRED`, `TOO_MANY_ATTEMPTS` |
+| Contact details | `INVALID_PHONE_NUMBER`, `INVALID_COUNTRY` |
+| Uploads | `UNSUPPORTED_FILE_TYPE`, `FILE_TOO_LARGE`, `TOO_MANY_FILES`, `UPLOAD_NOT_FOUND`, `UPLOAD_EXPIRED`, `STORAGE_UNAVAILABLE` |
+| Invitations | `INVALID_ROLE`, `INVITE_EXISTS`, `INVITE_EXPIRED` |
+
+`RATE_LIMITED` here is a user error's code, for a form to show ("try again in 30 seconds"). It is not
+Bast's request-level `rate_limited`, and `ERROR_CODES` never touches it. Mapping a Bast code to the same
+UPPER_CASE text, such as `ERROR_CODES='{"rate_limited":"RATE_LIMITED"}'`, is allowed: the two appear in
+different places of a response, a raised code in the error and a returned one inside the result.
+
+`PERMISSION_NOT_HELD` is for a choice in a form that the caller may not make, such as giving someone a role
+or permission the caller cannot grant. It is not a way to refuse the call: a policy that says no raises
+`PolicyDenied`, and a record outside the caller's organization raises `NotFound`. Never return
+`PERMISSION_NOT_HELD` for either.
+
+!!! warning "Some codes tell a caller whether an account exists"
+    `EMAIL_TAKEN` and `INVITE_EXISTS` say that an address is registered or invited, and `LOGIN_LOCKED` does
+    too if only real accounts are ever locked. Put a [rate limit](../features/rate-limiting.md) on any action
+    that returns them. Answer an unknown account and a wrong password with the same code and the same
+    message. Lock on the submitted email or the caller's IP, whether or not the account exists. Or raise
+    `Unauthenticated` for a failed sign-in, as Bast's own `Login` does.
+
+### A problem: `Problem`
+
+`bast.Problem(code, message, field=None, retry_after_seconds=None)` is one problem, a frozen value:
+
+| Field | What it holds |
+|---|---|
+| `code` | A code some `ErrorCodes` class declares. Always a constant from your class, such as `ErrorCode.SKU_TAKEN`, never built from request data: a refused code is written to the server log |
+| `message` | Text for a person. It can change; clients branch on `code` |
+| `field` | The input it is about, as GraphQL names it (`notebookId`), or `None` for the whole call. Bast sends it unchanged on every door |
+| `retry_after_seconds` | When trying again may work, in whole seconds from 0 to 2147483647 (GraphQL's largest `Int`), or `None` |
+
+`user_errors(problems)` turns any iterable of `Problem` into the list of `UserError` a result carries, in
+order. An empty iterable is an empty list, which is what a result holds when nothing went wrong.
+
+```python
+from bast import Problem, user_errors
+
+errors = user_errors([Problem(ErrorCode.SKU_TAKEN, "That SKU is already used", field="sku")])
+assert errors[0].model_dump() == {
+    "code": "SKU_TAKEN",
+    "field": "sku",
+    "message": "That SKU is already used",
+    "retry_after_seconds": None,
+}
+assert user_errors([]) == []
+```
+
+A typo never reaches a client. "Declared" means declared by any `ErrorCodes` class the app has defined.
+`Problem` refuses a code no class declares, a `message` that is not a `str`, a `field` that is neither a
+`str` nor `None`, and a `retry_after_seconds` that is not `None` or an `int` in range (`True` is refused),
+with a `ConfigurationError`. `user_errors` refuses anything in its iterable that is not a `Problem` the same
+way. `UserError` checks its code on every way Bast offers to build one: the constructor, `from_problem`,
+`user_errors`, `model_construct`, `model_copy` and Pydantic's deprecated `copy`. Built by hand with an
+undeclared code, it fails Pydantic's validation; `model_construct`, `model_copy(update=...)` and
+`copy(update=...)`, which skip validation, refuse it with a
+`ConfigurationError`. Each is an app bug: the call fails as `internal_error` on every door, and the code is
+never shown.
+
+```python
+try:
+    Problem("SKU_TAKNE", "That SKU is already used")
+except ConfigurationError as error:
+    print(error)
+```
+
+```text
+Problem code 'SKU_TAKNE' is not declared by any ErrorCodes class: add it to your subclass of bast.ErrorCodes
+```
+
+### A user error on every door: `UserError`
+
+`bast.UserError` is a typed result object. Put `list[UserError]` in your payload:
+
+```python
+from pydantic import BaseModel
+
+from bast import UserError
+
+
+class CreateProductPayload(BaseModel):
+    product_id: int | None
+    errors: list[UserError]
+```
+
+GraphQL has the `UserError` type, with `code` as a `String`, not an enum:
+
+```graphql
+type UserError {
+  code: String!
+  field: String
+  message: String!
+  retryAfterSeconds: Int
+}
+
+type CreateProductPayload {
+  productId: Int
+  errors: [UserError!]!
+}
+```
+
+A client selects the fields it wants:
+
+```graphql
+mutation {
+  createProduct(sku: "A-1") {
+    productId
+    errors { code field message retryAfterSeconds }
+  }
+}
+```
+
+```json
+{"data":{"createProduct":{"productId":null,"errors":[{"code":"SKU_TAKEN","field":"sku","message":"That SKU is already used","retryAfterSeconds":null}]}}}
+```
+
+REST, MCP and the realtime WebSocket send the same four fields with the same values, with snake_case keys
+as every typed result field on those doors. MCP sends them in the tool's `structuredContent` and in its
+text item:
+
+```json
+{"product_id":null,"errors":[{"code":"SKU_TAKEN","field":"sku","message":"That SKU is already used","retry_after_seconds":null}]}
+```
+
+Bast's `UserError` is pinned to the GraphQL name `UserError`. An app that also returns a type of its own
+named `UserError` stops at start-up with `GraphQL type name clash: UserError`. Use Bast's, or rename yours
+with `bast.graphql_name`.
 
 ## Your own codes
 
@@ -320,6 +547,14 @@ A batched request (a JSON array) is answered `400` with the REST error body and 
 ::: bast.errors.RelationNotLoaded
 
 ::: bast.errors.NotRetryable
+
+::: bast.problems.ErrorCodes
+
+::: bast.problems.Problem
+
+::: bast.problems.UserError
+
+::: bast.problems.user_errors
 
 ## Related
 

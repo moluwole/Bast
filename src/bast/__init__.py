@@ -35,6 +35,7 @@ if TYPE_CHECKING:
     from bast.notifications import InAppContent, MailContent, Notification, notify
     from bast.pipeline import run_action
     from bast.policies import policy, scope
+    from bast.problems import ErrorCodes, Problem, UserError, user_errors
     from bast.rate_limits import RateLimit
     from bast.settings import Settings
     from bast.uploads import Accept, Upload
@@ -57,6 +58,7 @@ _EXPORTS: Final[dict[str, str]] = {
     "ConfigurationError": "bast.errors",
     "CredentialExpired": "bast.errors",
     "Context": "bast._context",
+    "ErrorCodes": "bast.problems",
     "HasMany": "bast.models",
     "InAppContent": "bast.notifications",
     "Index": "bast.models",
@@ -71,6 +73,7 @@ _EXPORTS: Final[dict[str, str]] = {
     "Notification": "bast.notifications",
     "Page": "bast.models.query",
     "PolicyDenied": "bast.errors",
+    "Problem": "bast.problems",
     "Query": "bast.models.query",
     "RateLimit": "bast.rate_limits",
     "RateLimited": "bast.errors",
@@ -80,6 +83,7 @@ _EXPORTS: Final[dict[str, str]] = {
     "Trigger": "bast.models",
     "Unauthenticated": "bast.errors",
     "Upload": "bast.uploads",
+    "UserError": "bast.problems",
     "context": "bast._context",
     "daily": "bast.jobs",
     "every_minutes": "bast.jobs",
@@ -93,6 +97,7 @@ _EXPORTS: Final[dict[str, str]] = {
     "run_action": "bast.pipeline",
     "scope": "bast.policies",
     "system": "bast._context",
+    "user_errors": "bast.problems",
     "weekly": "bast.jobs",
 }
 
@@ -139,6 +144,7 @@ __all__ = [
     "ConfigurationError",
     "CredentialExpired",
     "Context",
+    "ErrorCodes",
     "HasMany",
     "InAppContent",
     "Index",
@@ -153,6 +159,7 @@ __all__ = [
     "Notification",
     "Page",
     "PolicyDenied",
+    "Problem",
     "Query",
     "RateLimit",
     "RateLimited",
@@ -162,6 +169,7 @@ __all__ = [
     "Trigger",
     "Unauthenticated",
     "Upload",
+    "UserError",
     "__version__",
     "context",
     "daily",
@@ -176,5 +184,6 @@ __all__ = [
     "run_action",
     "scope",
     "system",
+    "user_errors",
     "weekly",
 ]

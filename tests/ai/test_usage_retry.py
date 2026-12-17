@@ -433,12 +433,15 @@ async def test_the_retry_writes_the_queue_a_batch_at_a_time(store: DatabaseUsage
     real = DatabaseUsage._write  # pyright: ignore[reportPrivateUsage]
 
     async def no_retry_writing() -> None:
+        # Polled: the store announces records and writes ending (`changed`), not a retry starting or stopping.
         while store._retry_writing:  # pyright: ignore[reportPrivateUsage]
             await asyncio.sleep(0.01)
 
-    # A retry already writing when `_write` is replaced would land uncounted once the saves work again: on a cold
-    # SQL Server connection the five records outlast the retry's first wait (CI run 49957386649, twice). Let it
-    # fail first; nothing awaits between this and the swap below.
+    # A write already running when `_write` is replaced would land uncounted once the saves work again: a record's
+    # first write that outlasted its caller's wait, or a retry that began meanwhile (on a cold SQL Server connection
+    # the five records outlast the retry's first wait: CI run 49957386649, twice). Let each fail first; nothing
+    # awaits between the last check and the swap below.
+    await settled()
     await asyncio.wait_for(no_retry_writing(), timeout=10)
 
     async def counted(self: DatabaseUsage, batch: list[Any], **kwargs: Any) -> Any:

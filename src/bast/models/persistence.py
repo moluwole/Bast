@@ -127,22 +127,35 @@ async def save(obj: Model) -> None:
 
 
 async def _flush_with_hook(ctx: Context, obj: Model, hook: Any) -> None:
-    """Flush `obj`'s flip of `is_deleted` and run its hook (`_bast_soft_deleted` or `_bast_restored`) in one savepoint,
-    so a hook that fails, even one whose error the caller catches, leaves neither the flip nor anything it wrote
-    behind to be committed; `obj` is then read back as saved.
+    """Flush `obj`'s flip of `is_deleted` and run its hook (`_bast_soft_deleted` or `_bast_restored`) in one savepoint
+    inside the context's transaction, so a hook that fails, even one whose error the caller catches, leaves neither
+    the flip nor anything it wrote behind to be committed (`obj` is then read back as saved), and a context that fails
+    later takes back both. Only saves that flip the flag of a model defining the hook pay for the savepoint.
 
-    Starting a savepoint flushes whatever else is pending first, outside it. So `obj`'s own unsaved column values
-    are set back to their saved ones for that moment, and put again inside the savepoint: they go or stay with the
-    hook. Only saves that flip the flag of a model defining the hook pay for the savepoint."""
+    - Starting a savepoint flushes whatever else is pending first, outside it. So `obj`'s own unsaved column values
+      are set back to their saved ones for that moment, and put again inside the savepoint: they go or stay with
+      the hook. A value set on an expired attribute has no saved value in memory: those are read first (one query).
+    - SQLite's driver sends no BEGIN until the first write, and a SAVEPOINT outside a transaction opens one that its
+      RELEASE commits: the transaction is begun explicitly first (`_begin_sqlite`).
+    - After a failed hook, every other record written inside the savepoint is expired, not read back: read it
+      again (`find`) before using it in the same context. A record the hook added is no longer in the session."""
     session = ctx.session
     state: InstanceState[Any] = sa_inspect(obj)
-    columns = set(type(obj).__table__.c.keys())
+    table = type(obj).__table__
+    columns = set(table.c.keys())
+    await _load_unsaved_originals(session, obj, state, columns)
+    if not state.attrs["is_deleted"].history.has_changes():  # read back: the flag already said so, no flip
+        await session.flush()
+        return
     held: dict[str, Any] = {}
     for attr in state.attrs:
         history = attr.history
         if attr.key in columns and history.has_changes() and history.deleted:
             held[attr.key] = state.dict.get(attr.key)
             setattr(obj, attr.key, history.deleted[0])
+    connection = await session.connection()
+    if connection.dialect.name == "sqlite":
+        await connection.run_sync(_begin_sqlite)
     nested = await session.begin_nested()
     try:
         for key, value in held.items():
@@ -157,6 +170,34 @@ async def _flush_with_hook(ctx: Context, obj: Model, hook: Any) -> None:
     await nested.commit()
 
 
+async def _load_unsaved_originals(
+    session: AsyncSession, obj: Model, state: InstanceState[Any], columns: set[str]
+) -> None:
+    """Give each changed column of `obj` whose saved value is not in memory (set on an expired attribute) that saved
+    value, read from its row, keeping the value set: its history then says what changed, as for a loaded one."""
+    unknown = [
+        attr.key for attr in state.attrs
+        if attr.key in columns and attr.history.has_changes() and not attr.history.deleted
+    ]
+    if not unknown:
+        return
+    table = type(obj).__table__
+    with session.no_autoflush:
+        result = await session.execute(select(*(table.c[key] for key in unknown)).where(table.c.id == obj.id))
+    saved = result.one()
+    for key, value in zip(unknown, saved, strict=True):
+        current = state.dict.get(key)
+        set_committed_value(obj, key, value)
+        setattr(obj, key, current)
+
+
+def _begin_sqlite(connection: Any) -> None:
+    """Begin the transaction SQLite's driver has not begun yet (it waits for the first write), so a savepoint is
+    inside it. A plain `BEGIN` is not a write (`bast.database._writes`)."""
+    if not connection.connection.driver_connection.in_transaction:
+        connection.exec_driver_sql("BEGIN")
+
+
 def _saved_deleted(state: InstanceState[Any]) -> bool:
     """Whether the row's saved `is_deleted` (not one set since and never saved) says deleted."""
     history = state.attrs["is_deleted"].history
@@ -168,7 +209,8 @@ def _flip(obj: Model) -> Literal["_bast_soft_deleted", "_bast_restored"] | None:
     """The hook a save of `obj` runs, read before the flush: `_bast_soft_deleted` when it flags a saved row of a
     soft-delete model deleted, `_bast_restored` when it flags one live again, none otherwise (a new row, a row whose
     flag does not change, a model without the mixin). A model defines either hook as `async def (self, ctx)`; `save()`
-    runs it with the flip in one savepoint (`_flush_with_hook`).
+    runs it with the flip in one savepoint (`_flush_with_hook`). When the hook fails, the records it wrote are
+    expired, not read back: read one again before using it in the same context.
 
     Only `save()` runs the hooks, and so `soft_delete()` and `restore()`. A flip written without `save()`, by an
     autoflush or the commit of an attribute set by hand, or by raw SQL, runs none: every read that checks the

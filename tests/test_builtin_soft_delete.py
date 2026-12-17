@@ -140,9 +140,10 @@ async def test_hooks_run_on_flip_through_methods_and_save_and_not_on_repeat(
 
 
 @pytest.fixture
-def failing() -> Iterator[tuple[type[Any], type[Any]]]:
+def failing() -> Iterator[tuple[type[Any], type[Any], type[Any]]]:
     """A soft-delete model whose `_bast_soft_deleted` writes a `HookNote` row, changes another record, then
-    raises. Declared before `database`, so its tables are created and dropped with the rest."""
+    raises; and `WritingHook`, whose hook writes a note and succeeds. Declared before `database`, so their tables are
+    created and dropped with the rest."""
     with registry._registry_snapshot():  # pyright: ignore[reportPrivateUsage]
 
         class HookNote(SoftDelete):
@@ -165,8 +166,17 @@ def failing() -> Iterator[tuple[type[Any], type[Any]]]:
                 await other.save()
                 raise InvalidInput("refused by the hook")
 
+        class WritingHook(SoftDelete):
+            name: str = field(max_length=20)
+
+            class Meta:
+                global_model = True
+
+            async def _bast_soft_deleted(self, ctx: Context) -> None:
+                await HookNote(text="written by the hook").save()
+
         registry.configure(features=frozenset(ALL_FEATURES))
-        yield FailingHook, HookNote
+        yield FailingHook, HookNote, WritingHook
 
 
 async def _failing_world(model: type[Any]) -> int:
@@ -185,8 +195,10 @@ async def _left_behind(model: type[Any], note: type[Any], thing_id: int) -> tupl
     return flag, names, notes
 
 
-async def test_a_failing_hook_fails_the_save_with_it(failing: tuple[type[Any], type[Any]], database: Database) -> None:
-    model, note = failing
+async def test_a_failing_hook_fails_the_save_with_it(
+    failing: tuple[type[Any], type[Any], type[Any]], database: Database
+) -> None:
+    model, note, _ = failing
     thing_id = await _failing_world(model)
     with pytest.raises(InvalidInput, match="refused by the hook"):
         async with context(actor=SYSTEM, org=None):
@@ -196,11 +208,11 @@ async def test_a_failing_hook_fails_the_save_with_it(failing: tuple[type[Any], t
 
 @pytest.mark.parametrize("how", ["soft_delete", "save"])
 async def test_a_caught_hook_failure_leaves_nothing_behind_to_commit(
-    failing: tuple[type[Any], type[Any]], database: Database, how: str
+    failing: tuple[type[Any], type[Any], type[Any]], database: Database, how: str
 ) -> None:
     """The flip and the hook are one savepoint: a caller that catches the hook's error commits neither the flag
     nor anything the hook wrote, and the record in memory says live again. Earlier work in the context stays."""
-    model, note = failing
+    model, note, _ = failing
     thing_id = await _failing_world(model)
     async with context(actor=SYSTEM, org=None):
         await model(name="kept").save()  # written before, in the same context: committed
@@ -216,6 +228,44 @@ async def test_a_caught_hook_failure_leaves_nothing_behind_to_commit(
             pass
         assert thing.is_deleted is False and thing.name == "a"
     assert await _left_behind(model, note, thing_id) == (False, ["a", "kept", "other"], [])
+
+
+async def test_a_caught_hook_failure_takes_back_a_hand_set_flag_on_an_expired_attribute(
+    failing: tuple[type[Any], type[Any], type[Any]], database: Database
+) -> None:
+    """A flag set by hand on an expired attribute has no saved value in memory: it is read, so the flip still
+    goes inside the savepoint and is taken back with the hook."""
+    model, note, _ = failing
+    thing_id = await _failing_world(model)
+    async with context(actor=SYSTEM, org=None) as ctx:
+        thing = await model.find_or_fail(thing_id)
+        ctx.session.expire(thing, ["is_deleted"])
+        thing.is_deleted = True
+        try:
+            await thing.save()
+        except InvalidInput:
+            pass
+        assert thing.is_deleted is False
+    assert await _left_behind(model, note, thing_id) == (False, ["a", "other"], [])
+
+
+async def test_a_context_failing_after_a_hooked_flip_rolls_back_the_flip_and_the_hooks_writes(
+    failing: tuple[type[Any], type[Any], type[Any]], database: Database
+) -> None:
+    """The savepoint is inside the context's transaction on every database, SQLite included (whose driver sends no
+    BEGIN until the first write): a later failure of the context takes back the flip and what the hook wrote."""
+    _, note, model = failing
+    async with context(actor=SYSTEM, org=None):
+        thing = model(name="a")
+        await thing.save()
+        thing_id = thing.id
+    with pytest.raises(RuntimeError, match="later"):
+        async with context(actor=SYSTEM, org=None):
+            await (await model.find_or_fail(thing_id)).soft_delete()  # a read, then the hooked flip
+            raise RuntimeError("the context fails later")
+    async with context(actor=SYSTEM, org=None):
+        assert (await model.with_deleted().where(id=thing_id).first()).is_deleted is False
+        assert await note.with_deleted().count() == 0
 
 
 # --- uniqueness against soft-deleted rows --------------------------------------------------------------------

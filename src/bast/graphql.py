@@ -198,6 +198,7 @@ from bast.doors import (
 from bast.errors import BastError, Busy, ConfigurationError, InvalidInput, TooLarge, public_code
 from bast.hooks import Caller, get_hooks
 from bast.json_depth import too_deep, too_deep_message
+from bast.types import ApiMarker, api_marker, bigint_text, parse_bigint
 from bast.output_types import bare, contains_object_output, has_serializer, is_object_output, object_fields, reshapes, serializes_itself
 from bast.output_types import typeddict_required_keys, valid_graphql_name
 from bast.output_types import is_typeddict as _is_typeddict
@@ -340,7 +341,37 @@ def _serialize_decimal(value: object) -> str:
     raise TypeError(f"Expected a Decimal, got {type(value).__name__}")
 
 
+_BIGINT_RULE: Final = "a BigInt is an integer, or a string of base-10 digits, that fits 64 bits"
+
+
+def _parse_bigint(value: object) -> int:
+    """A `BigInt` argument: an integer, or a string of base-10 digits, within 64 bits (`bast.types.parse_bigint`)."""
+    try:
+        return parse_bigint(value)
+    except ValueError:
+        raise ScalarRefused("BigInt", _BIGINT_RULE) from None
+
+
+def _parse_bigint_literal(node: Any, variables: Mapping[str, Any] | None = None) -> int:
+    if isinstance(node, IntValueNode):
+        return _parse_bigint(int(node.value))
+    if isinstance(node, StringValueNode):
+        return _parse_bigint(node.value)
+    raise ScalarRefused("BigInt", _BIGINT_RULE)
+
+
+def _serialize_bigint(value: object) -> str:
+    """A `BigInt` result: an `int` in range as base-10 digits; a string of digits is a result already in REST's spelling."""
+    if isinstance(value, int | str) and not isinstance(value, bool):
+        try:
+            return bigint_text(parse_bigint(value))
+        except ValueError:
+            pass
+    raise TypeError("Expected a BigInt")
+
+
 DateTimeScalar = NewType("DateTimeScalar", str)
+BigIntScalar = NewType("BigIntScalar", int)
 DecimalScalar = NewType("DecimalScalar", str)
 DateScalar = NewType("DateScalar", str)
 UploadScalar = NewType("UploadScalar", object)
@@ -359,6 +390,13 @@ _SCALARS: Final[dict[object, ScalarDefinition]] = {
         parse_value=_parse_decimal,
         parse_literal=_parse_decimal_literal,
     ),
+    BigIntScalar: strawberry.scalar(
+        name="BigInt",
+        description="A 64-bit integer (-2^63 to 2^63 - 1) as a string of digits (`\"9223372036854775807\"`), or an integer.",
+        serialize=_serialize_bigint,
+        parse_value=_parse_bigint,
+        parse_literal=_parse_bigint_literal,
+    ),
     DateScalar: strawberry.scalar(
         name="Date", description="An ISO-8601 date.", serialize=_passthrough_text, parse_value=_parse_text
     ),
@@ -375,7 +413,19 @@ _SCALARS: Final[dict[object, ScalarDefinition]] = {
 UPLOAD_TYPE_NAME: Final = "Upload"
 
 
-_strip_annotated: Final = bare
+def _strip_annotated(tp: Any) -> Any:
+    """`tp` without its `Annotated` wrappers, except a `BigInt` (its marker decides the scalar: `_value_type`)."""
+    marker = api_marker(tp)
+    return tp if marker is not None and marker.kind == "bigint" else bare(tp)
+
+
+def _marked(annotation: Any, info: Any) -> Any:
+    """A Pydantic field's annotation with its `BigInt` marker: Pydantic moves the marker of `BigInt` out of
+    `info.annotation` into `info.metadata`, and `_value_type` reads it from the annotation."""
+    for item in getattr(info, "metadata", ()):
+        if isinstance(item, ApiMarker) and item.kind == "bigint" and api_marker(annotation) is None:
+            return Annotated[annotation, item]
+    return annotation
 
 
 def _unwrap_optional(tp: Any) -> tuple[Any, bool]:
@@ -424,6 +474,9 @@ def _unwrap_output_optional(tp: Any) -> tuple[Any, bool]:
 
 def _value_type(tp: Any) -> Any:
     """The GraphQL type (as a Strawberry annotation) of a non-model value; JSON when nothing fits."""
+    marker = api_marker(tp)
+    if marker is not None and marker.kind == "bigint":
+        return BigIntScalar
     if tp is bool or tp is int or tp is float or tp is str:
         return tp
     if getattr(tp, "__bast_record_ref__", False):  # an id naming a record (`bast.models.ids.record_ref`)
@@ -601,7 +654,7 @@ def _input_fields(cls: type) -> list[_InputField] | None:
             key = _rest_key(name, info, by_alias)
             if key is _NO_KEY:
                 return None
-            fields.append(_InputField(f"f{index}", key, camel(name), info.annotation, not info.is_required(), info.description))
+            fields.append(_InputField(f"f{index}", key, camel(name), _marked(info.annotation, info), not info.is_required(), info.description))
     names = [field.graphql_name for field in fields]
     if not names or not all(_valid_name(name) for name in names) or len(set(names)) < len(names):
         return None  # (GraphQL has no object type without fields: a class with none stays `JSON`)
@@ -762,6 +815,8 @@ def _output_fields(cls: type) -> list[_OutputField] | None:
             whole = any(reshapes(item) for item in info.metadata)
             if whole:  # the marker Pydantic moved into the field's metadata goes back on, for REST's dump
                 annotation = Annotated[annotation, *info.metadata]
+            else:
+                annotation = _marked(annotation, info)
             whole = whole or _serializes_as_any(annotation)
             fields.append(_OutputField(name, key, camel(name), annotation, False, info.description, whole))
         for name, computed in cls.model_computed_fields.items():
@@ -2011,7 +2066,7 @@ class _Builder:
         # With a public id (`bast.models.ids`) the output's `id` and its references' `<name>_id` are public ids: `ID`.
         public_ids = {*model.__bast__.public_references, *(("id",) if model.__bast__.public_id is not None else ())}
         for name, info in model.output_model().model_fields.items():
-            tp, nullable = _unwrap_optional(info.annotation)
+            tp, nullable = _unwrap_optional(_marked(info.annotation, info))
             graphql_name = camel(name)
             claim(graphql_name, name)
             value_type = strawberry.ID if name in public_ids else _value_type(tp) if not is_json_dict(tp) else JSON
@@ -2164,7 +2219,7 @@ class _Builder:
         inheriting = _inheriting_typeddicts(spec.input_model.model_config, (info.annotation for info in fields.values()))
         for index, (name, info) in enumerate(fields.items()):
             graphql_name = names[name]
-            tp, nullable = _unwrap_optional(info.annotation)
+            tp, nullable = _unwrap_optional(_marked(info.annotation, info))
             optional = nullable or not info.is_required()
             upload = spec.upload_params.get(name)
             if upload is not None:  # `Upload!`, `Upload` (optional) or `[Upload!]!`

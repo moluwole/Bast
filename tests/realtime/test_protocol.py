@@ -1,8 +1,8 @@
 """The realtime door's message format: what a client may send, and how it is refused."""
 
-import orjson
 import pytest
 
+from bast import _json
 from bast.realtime.protocol import (
     MAX_ID_LENGTH,
     Auth,
@@ -94,16 +94,16 @@ def test_a_refusal_keeps_the_id_it_could_read() -> None:
 
 
 def test_ids_are_bounded() -> None:
-    parse(orjson.dumps({"type": "ping", "id": "x" * MAX_ID_LENGTH}).decode())
+    parse(_json.dumps({"type": "ping", "id": "x" * MAX_ID_LENGTH}).decode())
     with pytest.raises(ProtocolError, match="id"):
-        parse(orjson.dumps({"type": "ping", "id": "x" * (MAX_ID_LENGTH + 1)}).decode())
+        parse(_json.dumps({"type": "ping", "id": "x" * (MAX_ID_LENGTH + 1)}).decode())
 
 
 def test_server_messages_are_json_text() -> None:
-    assert orjson.loads(message("pong", id="p")) == {"type": "pong", "id": "p"}
-    assert orjson.loads(result("c1", b'{"a":1}')) == {"type": "result", "id": "c1", "data": {"a": 1}}
-    assert orjson.loads(result("c1", None)) == {"type": "result", "id": "c1", "data": None}
-    assert orjson.loads(error("c1", "forbidden", "No", None)) == {
+    assert _json.loads(message("pong", id="p")) == {"type": "pong", "id": "p"}
+    assert _json.loads(result("c1", b'{"a":1}')) == {"type": "result", "id": "c1", "data": {"a": 1}}
+    assert _json.loads(result("c1", None)) == {"type": "result", "id": "c1", "data": None}
+    assert _json.loads(error("c1", "forbidden", "No", None)) == {
         "type": "error",
         "id": "c1",
         "error": {"code": "forbidden", "message": "No", "details": None},

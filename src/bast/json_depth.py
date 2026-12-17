@@ -5,7 +5,7 @@ multipart field's JSON, a GraphQL HTTP body (and a multipart request's `operatio
 message on `/realtime` and `/graphql` over WebSocket, and an `/mcp` body. A text nested past the cap is
 refused as malformed input, in the door's own shape, before a decoder or the code after it can recurse
 on it: Python's `json` raises `RecursionError` some thousand levels down (a 500 and a traceback, which
-anonymous clients could otherwise ask for at will), orjson decodes 1024 levels but encodes only 254,
+anonymous clients could otherwise ask for at will), the JSON codec (`bast._json`) decodes about 200 levels and encodes 255,
 and the code between them recurses too.
 
 Depth counts from the text's root: `[]` and `{}` are depth 1, and a GraphQL variable's value sits two

@@ -44,10 +44,10 @@ dependencies = [
     # Strawberry raises cross_web's HTTPException and does not re-export it, so graphql.py
     # imports it from cross_web directly to catch it.
     "cross-web>=0.9",
+    # JSON is pydantic_core's (`from_json`, `to_json`), behind bast/_json.py: no JSON library of its own.
     "pydantic>=2.14",
     "pydantic-settings>=2.16",
     "python-dotenv>=1.0",
-    "orjson>=3.13",
     "click>=8.5",
 ]
 
@@ -102,6 +102,9 @@ bast = "bast.cli:main"
 # What the release workflow runs besides the build (.github/workflows/release.yml), locked in uv.lock
 # with hashes: `uv run --locked --only-group release twine check --strict dist/*`.
 release = ["twine>=6.1"]
+# The dependency audit (.github/workflows/ci.yml, job `audit`): pip-audit over what a user can install,
+# `uv run --locked --only-group audit pip-audit ...`.
+audit = ["pip-audit>=2.10.1"]
 
 [tool.hatch.version]
 path = "src/bast/__init__.py"

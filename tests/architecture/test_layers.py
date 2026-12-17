@@ -21,6 +21,7 @@ KERNEL = frozenset(
         "bast._client",
         "bast._context",
         "bast._dialects",
+        "bast._json",
         "bast._lazy",
         "bast._naming",
         "bast._net",

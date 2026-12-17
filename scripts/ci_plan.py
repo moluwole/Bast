@@ -2,10 +2,11 @@
 
 The ``plan`` job in .github/workflows/ci.yml runs::
 
-    git diff --name-only --no-renames HEAD^1 HEAD | python3 scripts/ci_plan.py >> "$GITHUB_OUTPUT"
+    python3 scripts/ci_plan.py < changed.txt >> "$GITHUB_OUTPUT"
 
-and the other jobs read its outputs, so a pull request that only touches docs or benchmarks does not
-start the database suites. It uses the standard library alone, because it runs on the runner's bare
+after writing the pull request's changed files (``git diff --name-only --no-renames HEAD^1 HEAD``) to
+changed.txt; for other events changed.txt is empty. The other jobs read its outputs, so a pull request
+that only touches docs or benchmarks does not start the database suites. It uses the standard library alone, because it runs on the runner's bare
 ``python3`` before any dependency is installed.
 
 Outputs, one ``key=value`` line each:

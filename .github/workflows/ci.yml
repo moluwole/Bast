@@ -111,6 +111,7 @@ jobs:
   # One leg is enough: pyright checks against `pythonVersion = "3.12"` (pyproject.toml) whatever runs it.
   typecheck:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
@@ -401,7 +402,26 @@ jobs:
           sudo apt-get update
           sudo ACCEPT_EULA=Y apt-get install -y msodbcsql18
           odbcinst -q -d -n "ODBC Driver 18 for SQL Server"
+      # The image is cached as a tarball. The Dockerfile pins the base image digest and every package version, so a
+      # cached image is the one a fresh build makes; the key changes whenever anything in scripts/docker/mssql-fts does.
+      # Only main (push, schedule, manual run) writes the cache: a pull request's cache is scoped to its own ref, so
+      # saving there would only evict main's, and no pull request can poison the image other runs load.
+      - name: Restore the SQL Server image from the cache
+        id: mssql-image-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          key: mssql-fts-${{ runner.os }}-${{ hashFiles('scripts/docker/mssql-fts/**') }}
+          path: ${{ runner.temp }}/mssql-fts.tar
+      - name: Load the cached SQL Server image
+        id: mssql-image-load
+        if: ${{ steps.mssql-image-cache.outputs.cache-hit == 'true' }}
+        continue-on-error: true  # a bad tarball falls back to the build below
+        env:
+          IMAGE_TAR: ${{ runner.temp }}/mssql-fts.tar
+        run: docker load -i "$IMAGE_TAR"
       - name: Build SQL Server with its Full-Text Search component
+        id: mssql-image-build
+        if: ${{ steps.mssql-image-cache.outputs.cache-hit != 'true' || steps.mssql-image-load.outcome == 'failure' }}
         # Microsoft's and Ubuntu's apt mirrors sometimes stall or fail mid-sync. apt gives up on a stalled download
         # after 30 s and retries it (the Dockerfile); a build that still fails or hangs gets one more try. Budget: 2 tries
         # of at most 12 minutes (the slowest build seen took 8 and finished) and a 15 s pause fit the step's 25, so one
@@ -415,6 +435,19 @@ jobs:
             [ "$attempt" = 2 ] || sleep 15
           done
           exit 1
+      - name: Export the built SQL Server image for the cache
+        if: ${{ github.event_name != 'pull_request' && steps.mssql-image-build.outcome == 'success' }}
+        env:
+          IMAGE_TAR: ${{ runner.temp }}/mssql-fts.tar
+        run: docker save bast-mssql-fts -o "$IMAGE_TAR"
+      - name: Save the SQL Server image to the cache
+        if: ${{ github.event_name != 'pull_request' && steps.mssql-image-build.outcome == 'success' }}
+        # Several main shards build at once and race to save the same key: the losers warn, the job does not fail.
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          key: mssql-fts-${{ runner.os }}-${{ hashFiles('scripts/docker/mssql-fts/**') }}
+          path: ${{ runner.temp }}/mssql-fts.tar
       - name: Start SQL Server
         shell: bash
         run: |
@@ -523,6 +556,14 @@ jobs:
       - name: "S3: SeaweedFS logs"
         if: ${{ !cancelled() && (steps.seaweedfs.outcome == 'failure' || steps.s3.outcome == 'failure') }}
         run: docker logs "${BAST_TEST_PREFIX:-bast}-test-s3" || true
+      # A value in GITHUB_ENV cannot be unset, so the later sections get an empty TEST_S3_URL, which the s3 tests
+      # read as not set (`skipif(not URL)`), and SeaweedFS is stopped.
+      - name: "S3: stop SeaweedFS and clear its settings for the later sections"
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          scripts/test-s3 stop || true
+          echo "TEST_S3_URL=" >> "$GITHUB_ENV"
 
       # Docker: builds the Dockerfile and compose.yaml `panther docker` writes and runs them (tests/docker). Every
       # image there is pinned by digest. Bast goes into the images as a wheel of this commit, served from the

@@ -250,3 +250,83 @@ def test_integration_runs_each_section_on_its_python() -> None:
     assert "uv run pytest -v -m s3 --junitxml=s3.xml" in runs
     assert "uv run pytest -m docker -v -rs" in runs
     assert "uv run pytest -v tests/test_address.py tests/mail tests/auth tests/jobs/test_mail_send.py" in runs
+
+
+CACHE_SHA = "55cc8345863c7cc4c66a329aec7e433d2d1c52a9"  # actions/cache v6.1.0
+MSSQL_KEY = "mssql-fts-${{ runner.os }}-${{ hashFiles('scripts/docker/mssql-fts/**') }}"
+MSSQL_TAR = "${{ runner.temp }}/mssql-fts.tar"
+
+
+def _mssql_steps() -> list[dict[str, Any]]:
+    return cast("list[dict[str, Any]]", _jobs()["test-mssql"]["steps"])
+
+
+def _uses(prefix: str) -> list[dict[str, Any]]:
+    return [step for step in _mssql_steps() if str(step.get("uses", "")).startswith(prefix)]
+
+
+def _one_run(needle: str) -> dict[str, Any]:
+    """The one test-mssql step whose `run` contains `needle`."""
+    (step,) = [step for step in _mssql_steps() if needle in str(step.get("run", ""))]
+    return step
+
+
+def test_the_mssql_image_cache_uses_the_pinned_actions() -> None:
+    (restore,) = _uses("actions/cache/restore@")
+    (save,) = _uses("actions/cache/save@")
+    assert not _uses("actions/cache@"), "restore and save are separate, so a pull request never writes"
+    assert restore["uses"] == f"actions/cache/restore@{CACHE_SHA}"
+    assert save["uses"] == f"actions/cache/save@{CACHE_SHA}"
+
+
+def test_the_mssql_image_cache_key_hashes_the_dockerfile_dir() -> None:
+    (restore,) = _uses("actions/cache/restore@")
+    (save,) = _uses("actions/cache/save@")
+    assert restore["with"] == {"key": MSSQL_KEY, "path": MSSQL_TAR}
+    assert save["with"] == {"key": MSSQL_KEY, "path": MSSQL_TAR}
+    assert "id" in restore
+
+
+def test_the_mssql_image_loads_on_a_hit_and_builds_on_a_miss_or_a_failed_load() -> None:
+    steps = _mssql_steps()
+    (restore,) = _uses("actions/cache/restore@")
+    load = _one_run('docker load -i "$IMAGE_TAR"')
+    build = _one_run("docker build -t bast-mssql-fts scripts/docker/mssql-fts")
+    hit = f"steps.{restore['id']}.outputs.cache-hit"
+    assert load["if"] == f"${{{{ {hit} == 'true' }}}}"
+    assert load["continue-on-error"] is True and "id" in load
+    assert load["env"] == {"IMAGE_TAR": MSSQL_TAR} and "${{" not in load["run"]
+    assert build["if"] == f"${{{{ {hit} != 'true' || steps.{load['id']}.outcome == 'failure' }}}}"
+    assert build["timeout-minutes"] == 25 and "timeout 720 docker build" in build["run"]
+    start = _one_run("docker run -d --name mssql")
+    assert steps.index(restore) < steps.index(load) < steps.index(build) < steps.index(start)
+
+
+def test_the_mssql_image_is_saved_only_off_pull_requests_after_a_build() -> None:
+    steps = _mssql_steps()
+    build = _one_run("docker build -t bast-mssql-fts scripts/docker/mssql-fts")
+    assert "id" in build
+    built = f"steps.{build['id']}.outcome == 'success'"
+    gate = f"${{{{ github.event_name != 'pull_request' && {built} }}}}"
+    export = _one_run('docker save bast-mssql-fts -o "$IMAGE_TAR"')
+    (save,) = _uses("actions/cache/save@")
+    assert export["if"] == gate and save["if"] == gate
+    assert export["env"] == {"IMAGE_TAR": MSSQL_TAR} and "${{" not in export["run"]
+    assert save["continue-on-error"] is True, "shards racing to save the same key must not fail the job"
+    assert steps.index(build) < steps.index(export) < steps.index(save)
+
+
+def test_typecheck_has_a_timeout() -> None:
+    assert _jobs()["typecheck"]["timeout-minutes"] == 10
+
+
+def test_integration_clears_the_s3_settings_after_the_s3_section() -> None:
+    steps = cast("list[dict[str, Any]]", _jobs()["integration"]["steps"])
+    (logs,) = [i for i, step in enumerate(steps) if step.get("name") == "S3: SeaweedFS logs"]
+    docker = min(i for i, step in enumerate(steps) if str(step.get("name", "")).startswith("Docker:"))
+    (clear,) = [i for i, step in enumerate(steps) if "TEST_S3_URL=" in str(step.get("run", ""))]
+    assert logs < clear < docker
+    step = steps[clear]
+    assert step["if"] == "${{ !cancelled() }}"
+    assert "scripts/test-s3 stop" in step["run"]
+    assert 'echo "TEST_S3_URL=" >> "$GITHUB_ENV"' in step["run"]

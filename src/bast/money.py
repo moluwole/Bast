@@ -340,14 +340,22 @@ class Currencies:
         currencies.default_for("NG")   # the NGN Currency
         currencies.default_for("FR")   # no default for France: the fallback, USD
 
-    Each entry is an `ISO_4217` code or a `Currency`. A mistake raises `ConfigurationError` when the app is
-    built: an unknown or repeated currency, none at all, a fallback or a default that is not supported, or a
-    country that is not two capital letters. These messages name the code, because it is the app's own
+    Each entry, the fallback and each default is an `ISO_4217` code or a `Currency` (a `Currency` given as the
+    fallback or a default must equal the supported one with its code). A mistake raises `ConfigurationError`
+    when the app is built: one string in place of a list, an unknown or repeated currency, none at all, a
+    fallback or a default that is not a supported currency (or not a code at all), or a country that is not two
+    capital letters. These messages name the code, because it is the app's own
     setting."""
 
     def __init__(
-        self, supported: Iterable[str | Currency], *, fallback: str, defaults: Mapping[str, str] | None = None
+        self,
+        supported: Iterable[str | Currency],
+        *,
+        fallback: str | Currency,
+        defaults: Mapping[str, str | Currency] | None = None,
     ) -> None:
+        if isinstance(supported, str):
+            raise ConfigurationError("supported must be a list of currencies, not one string")
         found: dict[str, Currency] = {}
         for entry in supported:
             try:
@@ -362,19 +370,28 @@ class Currencies:
             found[item.code] = item
         if not found:
             raise ConfigurationError("Name at least one supported currency")
-        if fallback not in found:
+
+        def supported_one(value: object) -> Currency | None:
+            """The supported currency `value` names (a code, or a `Currency` equal to the supported one)."""
+            if isinstance(value, Currency):
+                return value if found.get(value.code) == value else None
+            return found.get(value) if isinstance(value, str) else None
+
+        chosen = supported_one(fallback)
+        if chosen is None:
             raise ConfigurationError(f"The fallback currency {fallback!r} is not one of the supported currencies")
         by_country: dict[str, Currency] = {}
         for country, code in (defaults or {}).items():
             if not isinstance(country, str) or not _COUNTRY.fullmatch(country):  # pyright: ignore[reportUnnecessaryIsInstance]
                 raise ConfigurationError(f"The default-currency country {country!r} is not a two-letter capital code")
-            if code not in found:
+            default = supported_one(code)
+            if default is None:
                 raise ConfigurationError(f"The default currency {code!r} for {country} is not a supported currency")
-            by_country[country] = found[code]
+            by_country[country] = default
         self._by_code: Final = MappingProxyType(found)
         self._by_country: Final = MappingProxyType(by_country)
         self._codes: Final = tuple(found)
-        self._fallback: Final = found[fallback]
+        self._fallback: Final = chosen
 
     @property
     def codes(self) -> tuple[str, ...]:
@@ -415,5 +432,7 @@ class Currencies:
 
     def default_for(self, country: str | None) -> Currency:
         """The currency a customer in `country` (a two-letter capital code, matched exactly) starts with,
-        else the fallback. `None`, an unknown country and a lowercase code all give the fallback."""
-        return self._by_country.get(country, self.fallback) if country is not None else self.fallback
+        else the fallback. `None`, an unknown country, a lowercase code and anything that is not a `str` all give
+        the fallback."""
+        found = self._by_country.get(country) if isinstance(country, str) else None  # pyright: ignore[reportUnnecessaryIsInstance]
+        return self.fallback if found is None else found

@@ -270,6 +270,55 @@ def test_a_bad_configuration_is_refused(
         Currencies(supported, fallback=fallback, defaults=defaults)
 
 
+def test_the_fallback_and_defaults_may_be_currency_objects() -> None:
+    mine = Currency("ZZZ", "Test money", 3)
+    supported = Currencies(
+        ["NGN", "USD", mine], fallback=ISO_4217["USD"], defaults={"NG": ISO_4217["NGN"], "ZZ": mine, "US": "USD"}
+    )
+    assert supported.fallback is ISO_4217["USD"]
+    assert supported.default_for("NG") is ISO_4217["NGN"]
+    assert supported.default_for("ZZ") is mine
+    assert supported.default_for("US") is ISO_4217["USD"]
+
+
+@pytest.mark.parametrize(
+    ("fallback", "defaults", "message"),
+    [
+        (ISO_4217["EUR"], None, "EUR"),
+        ("USD", {"FR": ISO_4217["EUR"]}, "EUR"),
+        (Currency("USD", "US Dollar", 3), None, "USD"),
+        ("USD", {"US": Currency("USD", "Other dollars", 2)}, "USD"),
+    ],
+)
+def test_a_currency_object_must_be_one_that_is_supported(
+    fallback: str | Currency, defaults: dict[str, str | Currency] | None, message: str
+) -> None:
+    with pytest.raises(ConfigurationError, match=message):
+        Currencies(["USD", "NGN"], fallback=fallback, defaults=defaults)
+
+
+def test_one_string_is_not_a_list_of_currencies() -> None:
+    with pytest.raises(ConfigurationError, match="supported must be a list of currencies, not one string"):
+        Currencies("USD", fallback="USD")
+
+
+@pytest.mark.parametrize("value", [["USD"], {"USD"}, 840, None, b"USD"])
+def test_a_default_that_is_not_a_code_is_a_configuration_error(value: object) -> None:
+    with pytest.raises(ConfigurationError):
+        Currencies(["USD"], fallback="USD", defaults=cast(Any, {"US": value}))
+
+
+@pytest.mark.parametrize("fallback", [["USD"], 840, None])
+def test_a_fallback_that_is_not_a_code_is_a_configuration_error(fallback: object) -> None:
+    with pytest.raises(ConfigurationError):
+        Currencies(["USD"], fallback=cast(Any, fallback))
+
+
+@pytest.mark.parametrize("country", [["NG"], {"NG": 1}, 5, b"NG", ISO_4217["NGN"]])
+def test_default_for_a_value_that_is_not_text_is_the_fallback(country: object) -> None:
+    assert mayventory().default_for(cast(Any, country)).code == "USD"
+
+
 def test_the_table_is_today_s_list() -> None:
     assert "CUC" not in ISO_4217
     assert "BGN" not in ISO_4217

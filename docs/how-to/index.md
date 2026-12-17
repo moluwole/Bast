@@ -31,6 +31,10 @@ See [the database feature](../features/database.md).
 
 - [Add organizations to an existing app](add-organizations.md): the backfill migration for data you already have.
 
+## Data
+
+- [Soft delete and stamps](soft-delete-and-stamps.md): mark rows deleted, read and restore them, and what happens to unique fields.
+
 ## Mail and jobs
 
 - [Send an email](send-email.md): `send`, a mailer, and what happens when delivery fails.

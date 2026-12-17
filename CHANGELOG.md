@@ -14,6 +14,17 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Added
 
+- **Soft delete, `TestFlag` and `DELETE_MODE`** (`bast.SoftDelete`, `bast.TestFlag`, `DELETE_MODE`, 17tnw2bu95x). A
+  model that inherits `SoftDelete` gets an `is_deleted` column, and every scoped read hides its deleted rows: `get`,
+  `find`, lists, `count`, `aggregate`, `paginate`, public-id lookups, has-many, search, realtime and every door.
+  `with_deleted()`, `only_deleted()` and `alive()` opt back in. A belongs-to to a deleted parent loads `None`.
+  `soft_delete()`, `restore()` and `force_delete()` do what they say, send `deleted` or `created` to realtime, and
+  repeating the first two does nothing. `delete()`, and so the delete every door generates, follows `DELETE_MODE`:
+  `soft` (the default) soft-deletes a `SoftDelete` model, `hard` removes the row; a model without the mixin always
+  hard-deletes. A plain `unique` value stays taken after a soft delete; a partial unique `Index` frees it on
+  PostgreSQL, SQLite and SQL Server, and on MySQL and MariaDB a value held by a deleted row can never be reused.
+  `TestFlag` adds a writable `is_test` column with no behaviour. See
+  [Soft delete and stamps](https://bast.readthedocs.io/en/latest/how-to/soft-delete-and-stamps/).
 - **Turning Bast's built-in auth actions off** (`auth_actions` in `config/app.py`, or `Bast(auth_actions=...)`,
   17tnw2btzf1). An app with its own sign-in rules serves its own `login`, `register`, `logout`,
   `request_password_reset` and the rest under the same names: `True` (the default) serves Bast's, `False` serves

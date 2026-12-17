@@ -68,6 +68,7 @@ nav:
       - Protect an action: how-to/protect-an-action.md
       - One action, REST and GraphQL: how-to/rest-and-graphql.md
       - Add organizations to an existing app: how-to/add-organizations.md
+      - Soft delete and stamps: how-to/soft-delete-and-stamps.md
       - Write scripts and seeds: how-to/scripts-and-seeds.md
       - Send an email: how-to/send-email.md
       - Write a mail transport: how-to/mail-transport.md
@@ -114,6 +115,7 @@ nav:
       - Settings: reference/settings.md
       - Auth: reference/auth.md
       - Organizations: reference/organizations.md
+      - Soft delete: reference/soft-delete.md
       - Database: reference/database.md
       - Jobs: reference/jobs.md
       - Mail: reference/mail.md

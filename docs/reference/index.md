@@ -8,6 +8,7 @@ Anything else is internal and may change without notice.
 - [Errors](errors.md): every error class, its status and code, the REST and GraphQL error shapes, and the user errors an action returns in its result.
 - [Settings](settings.md): every environment variable, its default and which feature uses it.
 - [Auth](auth.md): `bast.auth`
+- [Soft delete](soft-delete.md): `SoftDelete`, `TestFlag`, the deleted-row queries and `DELETE_MODE`.
 - [Organizations](organizations.md): `bast.organizations`
 - [Database](database.md): `bast.database`
 - [Jobs](jobs.md): `bast.jobs`

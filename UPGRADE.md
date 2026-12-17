@@ -19,6 +19,23 @@ the newest pre-release, uv refuses it unless you pass `--prerelease=allow`).
 
 These changes are on `main` after 2.0.0a1.
 
+### Soft delete, `TestFlag` and `DELETE_MODE`
+
+**Likelihood of impact: none** for an app that does not inherit `SoftDelete`. **Low** for an app that adopts it.
+A model without the mixin hard-deletes as before, whatever `DELETE_MODE` says.
+
+- Adding `SoftDelete` to a model changes what its doors' delete does. Under the default `DELETE_MODE=soft`, a
+  delete marks the row deleted instead of removing it, and every read then hides it. Set `DELETE_MODE=hard` to keep
+  hard deletes from `delete()` and the doors; `soft_delete()` and `restore()` still work.
+- Adding `SoftDelete` or `TestFlag` to a model whose table already has rows needs a migration: a `NOT NULL` column
+  with a false server default, so existing rows become live, real rows. Run `panther migration:create` and
+  `panther migration:run`.
+- A plain `unique=True` value stays taken after a soft delete. To reuse it, declare a partial unique `Index`
+  (PostgreSQL, SQLite and SQL Server). On MySQL and MariaDB a unique value held by a deleted row can never be
+  reused.
+
+See [Soft delete and stamps](docs/how-to/soft-delete-and-stamps.md).
+
 ### Turning Bast's built-in auth actions off (`auth_actions`)
 
 **Likelihood of impact: none.** Nothing changes for an app that does not use it: every built-in auth action is

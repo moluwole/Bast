@@ -1,0 +1,147 @@
+"""What `bast._json.loads` costs when a body holds a number that may overflow, against what the same body
+costs without it (Shadow, review rounds 2 and 3; the owner asked for the forced slow path to be fixed).
+
+Ratios of best-of-N CPU times in one process, so the load on the host mostly cancels out. The bounds are loose:
+these tests catch a return to work for each value of the body, not a few percent. The exact call counts are pinned in
+`tests/test_json.py`.
+"""
+
+import gc
+import time
+import timeit
+from collections.abc import Callable
+
+import pytest
+
+from bast import _json
+
+MiB = 1 << 20
+CEILING = 1.75
+"""What no 1 MiB body may cost, against the costliest ordinary 1 MiB body (10-deep chunks, untriggered): the owner's
+target is about 1.5 times (the coordinator's ruling, review round 4), measured 1.3-1.45 at the worst; the rest is room
+for a loaded host."""
+TRIGGER = b"-10000000000000000000"  # a 64-bit overflow: read as a float
+CHUNK = b"[" * 10 + b"0" + b"]" * 10 + b","  # Shadow's shape: many small, nested containers
+
+
+def _body(size: int, unit: bytes, first: bytes) -> bytes:
+    head, tail = b'{"t": ' + first + b', "x": [', b"0]}"
+    return head + unit * ((size - len(head) - len(tail)) // len(unit)) + tail
+
+
+def _ratio(run: Callable[[], object], against: Callable[[], object]) -> float:
+    """Best of 9 of `run` over best of 9 of `against`, in this process's CPU time (CI runs the suite on every CPU, so
+    time spent waiting for one is not counted), the two timed in turn so that what load is left falls on both, with the
+    garbage collector on as a server runs (`timeit` turns it off: review round 5, Shadow L3). What the process holds
+    already is frozen first, so that the collector walks what the decode makes and not what other tests left."""
+    ours: list[float] = []
+    theirs: list[float] = []
+    enabled = gc.isenabled()
+    gc.collect()
+    gc.freeze()
+    try:
+        for _ in range(9):
+            ours.append(timeit.Timer(run, "gc.enable()", timer=time.process_time).timeit(number=1))
+            theirs.append(timeit.Timer(against, "gc.enable()", timer=time.process_time).timeit(number=1))
+    finally:
+        gc.unfreeze()
+        if not enabled:
+            gc.disable()
+    return min(ours) / min(theirs)
+
+
+def _assert_at_most(bound: float, run: Callable[[], object], against: Callable[[], object]) -> None:
+    """`run` costs at most `bound` times `against`: measured up to three times, failing only when every one of them is
+    over (review: a busy CI runner put one best-of-9 at 1.7536 against 1.75). A real regression is over each time;
+    the bound itself is not loosened."""
+    ratios: list[float] = []
+    for _ in range(3):
+        ratios.append(_ratio(run, against))
+        if ratios[-1] <= bound:
+            return
+    pytest.fail(f"costs {', '.join(f'{r:.2f}' for r in ratios)} times, each over {bound}")
+
+
+@pytest.mark.parametrize("unit", [CHUNK, b"[0],", b"1,", b'"a",'])
+def test_a_body_with_a_number_that_may_overflow_costs_about_what_it_costs_without(unit: bytes) -> None:
+    triggered, untriggered = _body(MiB, unit, TRIGGER), _body(MiB, unit, b"1")
+    assert _json.loads(triggered)["t"] == -1e19
+    _assert_at_most(2, lambda: _json.loads(triggered), lambda: _json.loads(untriggered))
+
+
+def test_a_large_body_with_a_number_that_may_overflow_costs_about_what_it_costs_without() -> None:
+    """At 4 MiB too: a second value alive while the first is (Shadow, round 3, M1) grows with the body faster
+    than the body does, and shows here. Against the same body untriggered, not a smaller one: two sizes differ in
+    how they sit in the caches, which a loaded host makes worse."""
+    triggered, untriggered = _body(4 * MiB, CHUNK, TRIGGER), _body(4 * MiB, CHUNK, b"1")
+    _assert_at_most(2, lambda: _json.loads(triggered), lambda: _json.loads(untriggered))
+
+
+@pytest.mark.parametrize(
+    "unit",
+    [b"1e300,", b"100000000000000000000,", b"10000000000000000000,", b"100000000000000000000,[0],[0],[0],[0],"],
+)
+def test_a_body_full_of_numbers_that_may_overflow_costs_no_more_than_a_nested_one(unit: bytes) -> None:
+    """Every number looked at: the cost is linear, and no more than about what the costliest ordinary body of the
+    same size (many small, nested containers) costs to decode: about 0.8-1.2 times on an idle host."""
+    flood, nested = _body(MiB, unit, b"1"), _body(MiB, CHUNK, b"1")
+    _json.loads(flood)
+    _assert_at_most(CEILING, lambda: _json.loads(flood), lambda: _json.loads(nested))
+
+
+def _spread(count: int, number: bytes) -> bytes:
+    """1 MiB of 10-deep chunks with `count` copies of `number` spread evenly among them."""
+    chunks = (MiB - count * len(number)) // len(CHUNK)
+    pieces, done = [b"["], 0
+    for i in range(count):
+        upto = (i + 1) * chunks // count
+        pieces += (CHUNK * (upto - done), number)
+        done = upto
+    pieces += (CHUNK * (chunks - done), b"0]")
+    return b"".join(pieces)
+
+
+@pytest.mark.parametrize("count", [300, 8000, 16000, 30000])
+@pytest.mark.parametrize("number", [TRIGGER + b",", b"1e300,", b'"\\ud83d\\ude00", ' + TRIGGER + b","])
+def test_many_numbers_that_may_overflow_among_nested_values_cost_about_what_none_do(count: int, number: bytes) -> None:
+    """Past what `_careful` looks at one by one too (review round 4, Shadow L2): about 0.9-1.5 times on an idle host."""
+    triggered, untriggered = _spread(count, number), _spread(1, b"1,")
+    assert len(_json.loads(triggered)) > count
+    _assert_at_most(2, lambda: _json.loads(triggered), lambda: _json.loads(untriggered))
+
+
+@pytest.mark.parametrize("count", [1, 8000, 10000, 13000, 22000])
+@pytest.mark.parametrize("number", [TRIGGER + b",", b"100000000000000000000,", b"1e300,"])
+def test_no_body_costs_much_more_than_the_costliest_ordinary_body(count: int, number: bytes) -> None:
+    """The target, in absolute terms: whatever numbers a client puts among nested values, either side of where
+    `_careful` hands over to `_many` (one for each 128 bytes), the body costs about what an ordinary nested one does."""
+    triggered, nested = _spread(count, number), _body(MiB, CHUNK, b"1")
+    _assert_at_most(CEILING, lambda: _json.loads(triggered), lambda: _json.loads(nested))
+
+
+ROW = b'{"id": 1, "name": "n1", "v": 0.5, "ok": true},'
+
+
+@pytest.mark.parametrize(("unit", "count"), [(b"1,", 300), (ROW, 300), (ROW, 2000), (b'"abc1",', 300)])
+def test_hundreds_of_numbers_that_may_overflow_cost_about_what_none_do(unit: bytes, count: int) -> None:
+    """Just past `_FEW` (review round 4, Vera: the cliff at 257) in bodies that are cheap to decode: about 1.1-1.9
+    times on a loaded host, 2.5 allowing for one (review round 5, Quinn M2); the old codecs cost 2-6 times."""
+    triggered = b"[" + (unit * (MiB // len(unit) // count) + TRIGGER + b",") * count + b"0]"
+    untriggered = triggered.replace(TRIGGER, b"-1")
+    _assert_at_most(2.5, lambda: _json.loads(triggered), lambda: _json.loads(untriggered))
+
+
+@pytest.mark.parametrize("count", [8000, 8300, 20000])
+@pytest.mark.parametrize("unit", [b"1,", b"[0],", ROW])
+def test_no_flat_body_costs_much_more_than_the_costliest_ordinary_body(unit: bytes, count: int) -> None:
+    """Either side of the hand-over in bodies of many small values (review round 5, Quinn M1: the standard library
+    reads each integer through Python past it), and a flood of 64-bit ids (Vera)."""
+    triggered = b"[" + (unit * (MiB // len(unit) // count) + TRIGGER + b",") * count + b"0]"
+    nested = _body(MiB, CHUNK, b"1")
+    _assert_at_most(CEILING, lambda: _json.loads(triggered), lambda: _json.loads(nested))
+
+
+def test_a_flood_of_64_bit_ids_costs_no_more_than_the_costliest_ordinary_body() -> None:
+    ids = b"[" + b",".join(str(18446744073709551615 - 7919 * i).encode() for i in range(50000)) + b"]"
+    nested = _body(MiB, CHUNK, b"1")
+    _assert_at_most(CEILING, lambda: _json.loads(ids), lambda: _json.loads(nested))

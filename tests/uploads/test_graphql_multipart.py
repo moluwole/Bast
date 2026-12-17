@@ -10,11 +10,10 @@ from tempfile import SpooledTemporaryFile
 from typing import Any
 
 import httpx
-import orjson
 import pytest
 from pydantic import SecretStr
 
-from bast import Bast, Settings
+from bast import Bast, Settings, _json
 from bast.graphql import GraphQLApp
 from bast.hooks import get_hooks
 from bast.storage.disks import Disks
@@ -99,8 +98,8 @@ def stored(tmp_path: Path) -> list[str]:
 def form(query: str, variables: dict[str, Any], paths: dict[str, list[str]]) -> dict[str, str]:
     """The `operations` and `map` fields of a multipart request."""
     return {
-        "operations": orjson.dumps({"query": query, "variables": variables}).decode(),
-        "map": orjson.dumps(paths).decode(),
+        "operations": _json.dumps({"query": query, "variables": variables}).decode(),
+        "map": _json.dumps(paths).decode(),
     }
 
 
@@ -189,7 +188,7 @@ async def test_graphql_multipart_over_cap_413(app: Bast, client: httpx.AsyncClie
 
     await app(_scope(b"multipart/form-data; boundary=x", CAP + 1), receive, send)
     assert sent[0]["status"] == 413
-    assert orjson.loads(sent[1]["body"]) == TOO_LARGE
+    assert _json.loads(sent[1]["body"]) == TOO_LARGE
     assert received == []
     assert stored(tmp_path) == []
 
@@ -394,7 +393,7 @@ async def test_graphql_disconnect_mid_part_closes_spools_quietly(
     assert len(spools) == 1 and spools[0].closed
     assert [r for r in caplog.records if r.levelno >= logging.ERROR] == []
     assert sent[0]["status"] == 400
-    assert orjson.loads(sent[1]["body"])["error"]["code"] == "bad_request"
+    assert _json.loads(sent[1]["body"])["error"]["code"] == "bad_request"
 
 
 def test_model_named_upload_clashes_with_the_scalar() -> None:
@@ -459,7 +458,7 @@ async def test_graphql_file_mapped_outside_variables_bad_request(client: httpx.A
 
 @pytest.mark.parametrize("paths", ['["variables.file"]', '"variables.file"', "5", "null"])
 async def test_graphql_map_not_an_object_bad_request(client: httpx.AsyncClient, paths: str) -> None:
-    fields = {"operations": orjson.dumps({"query": STORE_FILE, "variables": {"file": None}}).decode(), "map": paths}
+    fields = {"operations": _json.dumps({"query": STORE_FILE, "variables": {"file": None}}).decode(), "map": paths}
     response = await client.post("/graphql", data=fields, files={"0": ("a.txt", b"a", "text/plain")})
     assert response.status_code == 400, response.text
     assert response.json()["error"]["code"] == "bad_request"
@@ -476,7 +475,7 @@ async def test_graphql_map_path_of_bare_variables_bad_request(client: httpx.Asyn
 
 
 async def test_graphql_map_sent_as_a_file_part_bad_request(client: httpx.AsyncClient) -> None:
-    operations = orjson.dumps({"query": STORE_FILE, "variables": {"file": None}}).decode()
+    operations = _json.dumps({"query": STORE_FILE, "variables": {"file": None}}).decode()
     response = await client.post(
         "/graphql",
         data={"operations": operations},

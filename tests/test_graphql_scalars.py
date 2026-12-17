@@ -3,7 +3,7 @@
 import logging
 import os
 import sys
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -11,6 +11,7 @@ import httpx
 import pytest
 
 from bast import Bast, Settings
+from bast.graphql import _INT_WARNED, build_schema  # pyright: ignore[reportPrivateUsage]
 from bast.database import engine as bast_db
 from bast.models import registry
 from tests.conftest import ALL_FEATURES
@@ -358,3 +359,98 @@ def test_graphql_core_int_wording_is_pinned() -> None:
             refuse()
         assert caught.value.message.startswith(_INT_REFUSED), caught.value.message
         assert caught.value.original_error is None
+
+
+# --- the start-up check of a plain `int` field shown as Int ---------------------------------------------------------
+
+INT_WARNING = (
+    "{} is a 64-bit int shown as GraphQL Int (32 bits): declare it bast.types.BigInt, or Int32 to accept the limit"
+)
+
+
+@pytest.fixture
+def warned_once() -> Iterator[None]:
+    """The process-wide set of fields already warned about, empty for the test and restored after it."""
+    saved = set(_INT_WARNED)
+    _INT_WARNED.clear()
+    try:
+        yield
+    finally:
+        _INT_WARNED.clear()
+        _INT_WARNED.update(saved)
+
+
+def _build(module: str, tmp_path: Path) -> Bast:
+    sys.modules.pop(module, None)
+    url = f"sqlite+aiosqlite:///{tmp_path}/startup.db"
+    return Bast(modules=[module], features=ALL_FEATURES, settings=Settings(database_url=url, app_key=SECRET))  # pyright: ignore[reportArgumentType]
+
+
+def _graphql_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.name == "bast.graphql" and r.levelno == logging.WARNING]
+
+
+async def test_startup_warns_for_int_field(
+    tmp_path: Path, fresh_process: None, warned_once: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level(logging.WARNING, logger="bast.graphql"):
+        app = _build(APP_MODULE, tmp_path)
+    try:
+        assert _graphql_warnings(caplog) == [INT_WARNING.format("Ledger.count")]
+    finally:
+        await app.database.engine.dispose()
+        bast_db.reset()
+
+
+async def test_no_warning_for_bigint_int32_keys(
+    tmp_path: Path, fresh_process: None, warned_once: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level(logging.WARNING, logger="bast.graphql"):
+        app = _build("tests.apps.int_keys", tmp_path)
+    try:
+        assert _graphql_warnings(caplog) == [INT_WARNING.format("Crate.count")]  # not id, organization_id, rack_id
+    finally:
+        await app.database.engine.dispose()
+        bast_db.reset()
+
+
+async def test_no_warning_for_bigint_int32(
+    tmp_path: Path, fresh_process: None, warned_once: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level(logging.WARNING, logger="bast.graphql"):
+        app = _build(APP_MODULE, tmp_path)
+    try:
+        text = " ".join(_graphql_warnings(caplog))
+        assert "minor" not in text
+        assert "small" not in text
+    finally:
+        await app.database.engine.dispose()
+        bast_db.reset()
+
+
+async def test_warning_once_per_process(
+    tmp_path: Path, fresh_process: None, warned_once: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level(logging.WARNING, logger="bast.graphql"):
+        app = _build(APP_MODULE, tmp_path)
+        build_schema(app.specs)
+    try:
+        assert _graphql_warnings(caplog) == [INT_WARNING.format("Ledger.count")]
+    finally:
+        await app.database.engine.dispose()
+        bast_db.reset()
+
+
+async def test_no_warning_without_graphql_door(
+    tmp_path: Path, fresh_process: None, warned_once: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A model served on no door has no GraphQL type, and a hidden field is not in the type that is."""
+    with caplog.at_level(logging.WARNING, logger="bast.graphql"):
+        app = _build("tests.apps.int_keys", tmp_path)
+    try:
+        text = " ".join(_graphql_warnings(caplog))
+        assert "Unserved" not in text
+        assert "Secret" not in text
+    finally:
+        await app.database.engine.dispose()
+        bast_db.reset()

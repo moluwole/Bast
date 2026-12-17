@@ -339,6 +339,24 @@ def _int_refused(error: GraphQLError) -> bool:
     return last.original_error is None and not last.extensions and last.message.startswith(_INT_REFUSED)
 
 
+_INT_WARNED: Final[set[str]] = set()
+"""The `Model.field` names already warned about (`_warn_plain_int`): a field is named once per process."""
+
+
+def _warn_plain_int(model: "type[Model]", name: str) -> None:
+    """Warn, once per process, that a field the app declared plain `int` (a 64-bit column) is GraphQL `Int` (32 bits).
+    Keys (`id`, `organization_id`, `<relation>_id`) are not the app's declaration and are left out; `BigInt` and
+    `Int32` are how the app answers the warning."""
+    key = f"{model.__name__}.{name}"
+    if key in _INT_WARNED:
+        return
+    _INT_WARNED.add(key)
+    logger.warning(
+        "%s is a 64-bit int shown as GraphQL Int (32 bits): declare it bast.types.BigInt, or Int32 to accept the limit",
+        key,
+    )
+
+
 _DECIMAL_RULE: Final = "a Decimal is a decimal string or an integer"
 
 
@@ -2221,6 +2239,9 @@ class _Builder:
             value_type = strawberry.ID if name in public_ids else _value_type(tp) if not is_json_dict(tp) else JSON
             annotations[name] = _nullable(value_type, nullable)
             setattr(cls, name, strawberry.field(name=graphql_name))
+            spec = model.__bast__.fields.get(name)
+            if value_type is int and name not in public_ids and spec is not None and spec.api_type is None and spec.relation is None:
+                _warn_plain_int(model, name)
         for relation in model.__bast__.relations.values():
             target = relation.target
             if target is None or (target not in self.get_specs and target not in self.list_specs):

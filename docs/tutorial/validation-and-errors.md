@@ -320,9 +320,15 @@ name, problems = clean_text("Ada\nLovelace", field="name", label="a name", max_l
 assert problems[0].code == "INVALID_INPUT" and problems[0].field == "name"
 ```
 
-It refuses a control character (a line break, a tab, NUL), a line or paragraph separator, a text-direction
-control, and text with no letter or digit in it. A joiner inside a real name, as Persian and Indic names need,
-passes. A `raw` that is not a `str` raises `TypeError`: that is a bug in your code, not bad input.
+It returns the text normalised to NFC, and counts the length of that form, so an `e` followed by a combining
+accent is one character. It refuses a control character (a line break, a tab, NUL), a lone surrogate, a line or
+paragraph separator, every invisible format character (a text-direction control or mark, a zero-width space, a
+byte order mark, a soft hyphen, a tag), a private-use character, an unassigned code point or noncharacter, a
+Hangul filler, and text with no letter or digit in it. The two joiners, ZWNJ and ZWJ, are allowed: Persian and
+Indic names need them, and so do emoji such as a family. A character newer than your Python's Unicode database
+counts as unassigned, so it is refused until you upgrade Python. A value far longer than `max_length` is refused
+before it is read through. A `raw` that is not a `str` raises `TypeError`, and a `max_length` that is not a whole
+number of at least 1 raises `ValueError`: those are bugs in your code, not bad input.
 
 `clean_phone_number` returns the number in E.164 form, a `+` and 8 to 15 digits, so
 at most `MAX_PHONE_LENGTH` (16) characters:

@@ -24,8 +24,11 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   `currency()` looks a code up, and you can pass your own `Currency` anywhere a code goes. `Currencies` holds the
   currencies an app supports, a fallback and a default per country, raises `ConfigurationError` for a mistake in
   that setting, and has `clean`, which returns an `INVALID_INPUT` problem for a code that is not supported.
-  `clean_text` strips a required single-line value and refuses one that is empty, too long, or could display as
-  something it is not (control characters, line separators, direction controls, no letter or digit).
+  `clean_text` strips a required single-line value, normalises it to NFC, and refuses one that is empty, too long
+  (counted in NFC), or could display as something it is not: control characters, lone surrogates, line and
+  paragraph separators, every format character except ZWNJ and ZWJ (direction controls and marks, zero-width
+  spaces, the BOM, soft hyphens, tags), private-use and unassigned code points, Hangul fillers, or no letter or
+  digit. A character newer than the running Python's Unicode database counts as unassigned and is refused.
   `clean_phone_number` returns E.164 form and an `INVALID_PHONE_NUMBER` problem when it cannot. Each returns
   `(value, problems)` for an action to answer as `user_errors`. See
   [Store and check money](https://bast.readthedocs.io/en/latest/how-to/money/) and

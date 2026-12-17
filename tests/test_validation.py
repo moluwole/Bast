@@ -1,5 +1,6 @@
 """`bast.validation` and `Currencies.clean`: the shared input rules, pure functions that return problems."""
 
+import time
 import unicodedata
 from pathlib import Path
 
@@ -54,6 +55,78 @@ def test_clean_text_refuses_text_that_cannot_be_shown_safely(raw: str) -> None:
     assert problems[0].field == "name"
     assert "Enter a name" in problems[0].message
     assert "up to 20 characters" in problems[0].message
+
+
+# Invisible or unassigned characters, refused wherever they are. ZWNJ and ZWJ are the only format characters
+# allowed. U+0378 is unassigned in the Unicode database of the running Python.
+INVISIBLE = [
+    "\u200b",  # zero width space
+    "\u200e",  # left-to-right mark
+    "\u200f",  # right-to-left mark
+    "\u061c",  # Arabic letter mark
+    "\u2060",  # word joiner
+    "\ufeff",  # zero width no-break space (BOM)
+    "\u00ad",  # soft hyphen
+    "\u2062",  # invisible times
+    "\u180e",  # Mongolian vowel separator
+    "\ufff9",  # interlinear annotation anchor
+    "\U000e0041",  # tag Latin capital A
+    "\ue000",  # private use
+    "\uffff",  # noncharacter
+    "\u0378",  # unassigned
+]
+HANGUL_FILLERS = ["\u115f", "\u1160", "\u3164", "\uffa0"]
+
+
+@pytest.mark.parametrize("char", INVISIBLE + HANGUL_FILLERS)
+def test_clean_text_refuses_an_invisible_character_inside_text(char: str) -> None:
+    text, problems = clean(f"Ada{char}Lovelace")
+    assert text == f"Ada{char}Lovelace"
+    assert [(p.code, p.field) for p in problems] == [(ErrorCodes.INVALID_INPUT, "name")]
+
+
+@pytest.mark.parametrize("char", INVISIBLE + HANGUL_FILLERS)
+def test_clean_text_refuses_an_invisible_character_alone(char: str) -> None:
+    assert [p.code for p in clean(char)[1]] == [ErrorCodes.INVALID_INPUT]
+
+
+def test_is_unfit_for_display_refuses_a_format_character() -> None:
+    assert is_unfit_for_display("Ada\u200bLovelace", 20)
+    assert is_unfit_for_display("Ada\u3164", 20)
+
+
+def test_clean_text_accepts_an_emoji_joined_with_zwj_beside_a_letter() -> None:
+    family = "\U0001f468\u200d\U0001f469\u200d\U0001f467"
+    assert clean(f"Ada {family}") == (f"Ada {family}", [])
+
+
+def test_clean_text_returns_nfc_and_counts_its_length() -> None:
+    decomposed = "e\u0301" * 10  # twenty code points, ten characters once composed
+    assert clean(decomposed, max_length=10) == ("\u00e9" * 10, [])
+    assert clean("  Zoe\u0308  ") == ("Zo\u00eb", [])
+
+
+def test_clean_text_normalises_before_it_checks_the_length() -> None:
+    text, problems = clean("e\u0301" * 11, max_length=10)
+    assert text == "\u00e9" * 11
+    assert [p.code for p in problems] == [ErrorCodes.INVALID_INPUT]
+
+
+@pytest.mark.parametrize("raw", ["x" * 10_000_000, "e\u0301" * 5_000_000, "\u200b" * 10_000_000])
+def test_clean_text_refuses_a_huge_input_without_scanning_it(raw: str) -> None:
+    started = time.perf_counter()
+    _, problems = clean(raw, max_length=80)
+    elapsed = time.perf_counter() - started
+    assert [p.code for p in problems] == [ErrorCodes.INVALID_INPUT]
+    assert elapsed < 0.05
+
+
+@pytest.mark.parametrize("max_length", [0, -1, True, False, 1.5, "10", None])
+def test_a_bad_max_length_is_an_app_bug(max_length: object) -> None:
+    with pytest.raises(ValueError):
+        clean_text("Ada", field="name", label="a name", max_length=max_length)  # pyright: ignore[reportArgumentType]
+    with pytest.raises(ValueError):
+        is_unfit_for_display("Ada", max_length)  # pyright: ignore[reportArgumentType]
 
 
 def test_clean_text_allows_exactly_the_maximum_length() -> None:

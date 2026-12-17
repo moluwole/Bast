@@ -28,6 +28,7 @@ from bast.models.on_delete import SQL_ON_DELETE, Referrer  # also registers the 
 
 if TYPE_CHECKING:
     from bast.models.base import Model, Relation
+    from bast.models.extensions import Extensions, ParsedExtension
 
 ORGANIZATIONS_TABLE: Final = "organizations"
 
@@ -44,8 +45,10 @@ models: dict[str, type["Model"]] = {}
 
 _orm = _OrmRegistry(metadata=metadata)
 
-_configured: tuple[frozenset[str], str | None] | None = None
-"""The features and public ids of the last successful `configure()`; None: start over at the next one."""
+_configured: "tuple[frozenset[str], str | None, dict[type[Model], tuple[type[Model], ...]]] | None" = None
+"""The features, public ids and extensions of the last successful `configure()`; None: start over at the next one."""
+_extensions: "dict[type[Model], tuple[type[Model], ...]]" = {}
+"""The extensions `configure()` builds with: the last call's, also while it runs (`configured_extensions`)."""
 _built: list[type["Model"]] = []
 """Every model given a table and mapped since the last start-over (registered or not)."""
 _generation = 0
@@ -148,23 +151,38 @@ def configured_public_ids() -> str | None:
     return None if _configured is None else _configured[1]
 
 
-def configure(*, features: frozenset[str], public_ids: str | None = None) -> None:
+def configured_extensions() -> "Extensions":
+    """The extensions of the last `configure()`: the abstract models attached to each built-in model, in order
+    (empty when none). While `configure()` runs, the ones it is building with."""
+    return _extensions
+
+
+def configure(
+    *, features: frozenset[str], public_ids: str | None = None, extensions: "Extensions | None" = None
+) -> None:
     """Build the tables of the models enabled by `features`, resolve their relations and map them.
 
     `public_ids` is the app's public id field name (`config/app.py`'s `public_ids`): every model without its
     own `Meta.public_id` has that field as its public id, generated when it declares none. See
     `bast.models.ids`. Another value than the last call's starts over, as other features do.
 
+    `extensions` attaches an app's abstract models to models it does not declare (`bast.models.extensions`):
+    their fields, relations, indexes and checks join each target's own table, after its own. A target that is
+    not enabled is skipped. Other extensions than the last call's start over too, so a later call without them
+    builds plain tables again.
+
     See the module docstring. A ConfigurationError (an unknown relation target, one that needs a
     feature that is off, a has-many with no single back reference, a public id model whose belongs-to
-    target has none) leaves nothing half-built.
+    target has none, a refused extension) leaves nothing half-built.
     """
-    global _configured
+    global _configured, _extensions
     features = frozenset(features)
     if public_ids is not None and (not isinstance(public_ids, str) or not public_ids.isidentifier()):  # pyright: ignore[reportUnnecessaryIsInstance]
         raise ConfigurationError(f"public_ids must be the name of a field, got {public_ids!r}")
-    if (features, public_ids) != _configured:
+    attached = {target: tuple(added) for target, added in (extensions or {}).items() if added}
+    if (features, public_ids, attached) != _configured:
         _start_over()
+    _extensions = attached
     pending = [model for model in models.values() if not model.__bast__.mapped and model.__bast__.enabled(features)]
     if "organizations" in features and any(not model.__bast__.global_model for model in pending):
         organization = models.get("Organization")
@@ -172,12 +190,17 @@ def configure(*, features: frozenset[str], public_ids: str | None = None) -> Non
             raise ConfigurationError(
                 "The 'organizations' feature is on but its models are not loaded: import bast.organizations"
             )
+    from bast.models.extensions import check_extension_targets, parse_extension
+
+    parsed = {model: parse_extension(model, attached[model]) for model in pending if model in attached}
     for model in pending:
+        _set_extensions(model, parsed.get(model))
         model.__bast__.apply_features(features, public_ids)
     resolved = [(model, _resolve_relations(model, features)) for model in pending]  # validates; no side effects
     for model, relations in resolved:
         _check_public_references(model, relations)
         _check_cross_organization_cascade(model, relations, features)
+        check_extension_targets(model)
 
     from bast.models.base import build_table
 
@@ -201,7 +224,18 @@ def configure(*, features: frozenset[str], public_ids: str | None = None) -> Non
         _map(model)
     _orm.configure()
     _index_referrers()
-    _configured = (features, public_ids)
+    _configured = (features, public_ids, attached)
+
+
+def _set_extensions(model: type["Model"], parsed: "ParsedExtension | None") -> None:
+    """Set (or, with None, clear) what an app's extensions add to `model`, before `apply_features` reads it."""
+    from bast.models.table_schema import TableSchema
+
+    info = model.__bast__
+    info.extension_fields = {} if parsed is None else dict(parsed.fields)
+    info.extension_relations = {} if parsed is None else dict(parsed.relations)
+    info.extension_schema = TableSchema() if parsed is None else parsed.schema
+    info.extension_server_defaults = {} if parsed is None else dict(parsed.server_defaults)
 
 
 def _check_cross_organization_cascade(
@@ -238,9 +272,16 @@ def _index_referrers() -> None:
 
 
 def _start_over() -> None:
-    """Unmap every model and empty the metadata; the next `configure()` builds everything again."""
-    global _configured, _generation
+    """Unmap every model, forget the extensions and empty the metadata; the next `configure()` builds everything
+    again."""
+    global _configured, _generation, _extensions
     _orm.dispose()
+    for model in {*models.values(), *_built}:
+        info = model.__bast__
+        if info.extension_fields or info.extension_relations:  # take them out of what the model has now, too
+            info.fields = {name: spec for name, spec in info.fields.items() if name not in info.extension_fields}
+            info.relations = {name: rel for name, rel in info.relations.items() if name not in info.extension_relations}
+            _set_extensions(model, None)
     for model in _built:
         model.__bast__.mapped = False
         model.__bast__.schemas.clear()
@@ -251,6 +292,7 @@ def _start_over() -> None:
     _built.clear()
     metadata.clear()
     _configured = None
+    _extensions = {}
     _generation += 1
 
 

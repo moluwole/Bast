@@ -1,0 +1,177 @@
+"""Extensions: an app's abstract models whose fields join a built-in model's own table.
+
+    class AccountFields(Model, abstract=True):
+        is_test: bool = False
+
+    registry.configure(features=..., extensions={User: (AccountFields,)})
+
+`parse_extension` reads the extensions of one target: their fields and relations (parsed as the target's
+own, with the target's reserved names, as a global model), their `Meta.indexes` and `Meta.checks` (named
+for the target's table) and the database defaults their NOT NULL columns get. `registry.configure` sets
+the result on the target's `ModelInfo` before `apply_features`, so everything after reads the extended
+`fields` and `relations`. `check_extension_targets` refuses a belongs-to whose target is a tenant model,
+once relations resolve.
+
+Bast inserts these models' rows itself, without knowing the app's fields, so an extension field must be
+nullable or have a default. An extension adds new names only: never one the target, or another extension
+of it, already has. This module knows nothing of `bast.auth` or `bast.organizations`: the targets are
+whatever models `configure` is given.
+"""
+
+import enum
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any, Final
+
+from bast._naming import snake_case
+from bast.errors import ConfigurationError
+from bast.models import registry
+from bast.models.base import Model, Relation, _inherited_options, _Meta, _parse, is_abstract  # pyright: ignore[reportPrivateUsage]
+from bast.models.fields import FieldSpec
+from bast.models.inheritance import Entry
+from bast.models.table_schema import Check, Index, TableSchema, parse_table_schema
+
+type Extensions = Mapping[type[Model], tuple[type[Model], ...]]
+"""The abstract models attached to each built-in model, in order."""
+
+ALLOWED_META: Final = frozenset({"indexes", "checks"})
+"""The `Meta` options an extension may set: table-level schema that adds up after the target's own."""
+
+
+@dataclass(frozen=True)
+class ParsedExtension:
+    """What a target's extensions add to it: fields and relations after its own, the indexes and checks
+    (named for its table) and each NOT NULL constant default's database default (column name to SQL text)."""
+
+    fields: dict[str, FieldSpec]
+    relations: dict[str, Relation]
+    schema: TableSchema
+    server_defaults: dict[str, str]
+
+
+def entries(extension: type[Model]) -> list[Entry]:
+    """Every entry `extension` declares or inherits, base first, each name once.
+
+    Read from the records abstract models keep (`__bast_abstract__`): an abstract model's defaults are
+    removed from the class once declared, and its declaration already refused two owners declaring one
+    name differently."""
+    found: dict[str, Entry] = {}
+    for klass in reversed(extension.__mro__):
+        if issubclass(klass, Model) and is_abstract(klass):
+            for entry in vars(klass)["__bast_abstract__"].entries:
+                found.setdefault(entry.attr, entry)
+    return list(found.values())
+
+
+def parse_extension(target: type[Model], extensions: tuple[type[Model], ...]) -> ParsedExtension:
+    """The fields, relations, schema and database defaults `extensions` add to `target`, checked.
+
+    Raises `ConfigurationError` naming `Target.attr (from Owner)` for a name the target or an earlier
+    extension already has, for a field that is NOT NULL with no default, and for a reserved name; and
+    `Owner.Meta.<option>` for any `Meta` option but `indexes` and `checks`."""
+    info = target.__bast__
+    taken: set[str] = {"id", "created_at", "updated_at", *info.declared_fields, *info.declared_relations}
+    meta = _Meta(table=info.table_name, plural=info.plural, global_model=True, expose=(), requires=(), excluded_by=())
+    fields: dict[str, FieldSpec] = {}
+    relations: dict[str, Relation] = {}
+    indexes: list[Index] = []
+    checks: list[Check] = []
+    check_names = {check.name for check in info.table_schema.checks}
+    for extension in extensions:
+        found = entries(extension)
+        options = _extension_options(target, extension)
+        own_fields, own_relations, _, _ = _parse(target, found, meta, extension=True)
+        owners = {entry.attr: entry.owner for entry in found}
+
+        def where(name: str, spec: FieldSpec | None = None) -> str:
+            # A belongs-to's `<name>_id` column comes from whoever declares the belongs-to.
+            owner = owners[spec.relation if spec is not None and spec.relation is not None else name]
+            return f"{target.__name__}.{name} (from {owner.__name__})"
+
+        for name in [*own_fields, *own_relations]:
+            if name in taken:
+                raise ConfigurationError(
+                    f"{where(name, own_fields.get(name))}: {target.__name__} already has {name}; "
+                    "an extension adds new fields only"
+                )
+        for name, spec in own_fields.items():
+            if not (spec.nullable or spec.has_default):
+                raise ConfigurationError(
+                    f"{where(spec.relation or name)}: an extension field must be nullable or have a default, "
+                    f"because Bast creates {target.__name__} rows itself"
+                )
+        taken |= set(own_fields) | set(own_relations)
+        fields |= own_fields
+        relations |= own_relations
+
+        columns = {column: (None if spec.relation else spec.python_type) for column, spec in (info.declared_fields | fields).items()}
+        schema = parse_table_schema(extension.__name__, options, columns, global_model=True)
+        for check in schema.checks:
+            if check.name in check_names:
+                raise ConfigurationError(
+                    f"{extension.__name__}.Meta.checks: {target.__name__} already has a check named {check.name}"
+                )
+            check_names.add(check.name)
+        indexes.extend(schema.indexes)
+        checks.extend(schema.checks)
+    server_defaults = {
+        name: default for name, spec in fields.items() if (default := server_default(spec)) is not None
+    }
+    return ParsedExtension(fields, relations, TableSchema(tuple(indexes), tuple(checks)), server_defaults)
+
+
+def _extension_options(target: type[Model], extension: type[Model]) -> dict[str, Any]:
+    """The `Meta` of `extension` and its abstract bases, merged; any option but indexes and checks is refused."""
+    options = _inherited_options(extension, vars(extension)["__bast_abstract__"].meta)
+    for option in sorted(options):
+        if option not in ALLOWED_META:
+            raise ConfigurationError(
+                f"{extension.__name__}.Meta.{option}: an extension can set only indexes and checks; "
+                f"{target.__name__} owns {option}"
+            )
+    return options
+
+
+def server_default(spec: FieldSpec) -> str | None:
+    """The database default of an extension column: for a NOT NULL field whose default is a constant
+    `bool` ("1"/"0"), `int`, `str` or an enum member whose value is one, that value as text; else None
+    (a factory, a Decimal, a float, a date, JSON keep only their Python default)."""
+    if spec.nullable or spec.relation is not None or not spec.has_default or spec.default_is_factory:
+        return None
+    value = spec.default
+    if isinstance(value, enum.Enum):
+        value = value.value
+        if isinstance(value, bool) or not isinstance(value, int | str):
+            return None
+    if isinstance(value, bool):
+        return "1" if value else "0"
+    if isinstance(value, int | str):
+        return str(value)
+    return None
+
+
+def check_extension_targets(model: type[Model]) -> None:
+    """Refuse an extension belongs-to of `model` whose target is a tenant model: `model` is shared by every
+    organization, so nothing would keep the link inside one. Called once relations resolve."""
+    for name, relation in model.__bast__.extension_relations.items():
+        if relation.kind != "belongs_to":
+            continue
+        target = registry.models.get(relation.target_name)
+        if target is None or not target.__bast__.tenant:
+            continue
+        owner = _owner(model, name)
+        raise ConfigurationError(
+            f"{model.__name__}.{name} (from {owner}): {target.__name__} belongs to one organization, and "
+            f"{model.__name__} is shared by all of them, so nothing would keep this link inside one organization. "
+            f"Link them the other way: a tenant model with {snake_case(model.__name__)}: {model.__name__} and "
+            f"{name}: {target.__name__} (see \"Linking to an organization's records\" in docs/models.md)"
+        )
+
+
+def _owner(model: type[Model], attr: str) -> str:
+    """The name of the abstract model that declares `attr` among `model`'s configured extensions."""
+    for extension in registry.configured_extensions().get(model, ()):
+        for entry in entries(extension):
+            if entry.attr == attr:
+                return entry.owner.__name__
+    return "an extension"

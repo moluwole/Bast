@@ -1,0 +1,332 @@
+"""Model extensions (17tnw2bu3a4), the registry layer: `registry.configure(extensions=...)`.
+
+An app attaches abstract models to a built-in model (User, Organization, Membership). Their fields and
+relations become columns of the built-in model's own table, after its own, and their `Meta.indexes` and
+`Meta.checks` are named for that table. These tests are pure: `registry.configure` only, no database. The
+autouse `configured_models` fixture configures the registry afresh before every test, so a test that
+configured extensions leaves the next one plain tables.
+"""
+
+import enum
+import types
+import uuid
+from collections.abc import Callable, Iterator
+from decimal import Decimal
+from typing import TYPE_CHECKING, Any, Literal, cast
+
+import pytest
+import sqlalchemy as sa
+
+from bast import Check, Index, Model, field
+from bast.auth.models import User
+from bast.errors import ConfigurationError
+from bast.models import registry
+from bast.organizations.models import Membership, Organization
+from tests.conftest import ALL_FEATURES
+
+if TYPE_CHECKING:
+    from bast.models.extensions import Extensions
+
+pytestmark = pytest.mark.filterwarnings("ignore:This declarative base already contains a class")
+
+ALL = frozenset(ALL_FEATURES)
+
+
+class AccountFields(Model, abstract=True):
+    is_test: bool = False
+    nickname: str | None = field(default=None, max_length=40)
+    secret_note: str | None = field(default=None, hidden=True)
+
+
+class Second(Model, abstract=True):
+    timezone: str = field(default="UTC", max_length=40)
+    score: int | None = None
+
+
+class OrgFields(Model, abstract=True):
+    onboarding_step: int = 0
+    created_by: User | None = field(on_delete="set_null")
+
+    class Meta:
+        checks = [Check("onboarding_step >= 0", name="onboarding_step_positive")]
+
+
+class MemberFields(Model, abstract=True):
+    all_locations: bool = True
+
+
+class Kind(enum.StrEnum):
+    A = "a"
+    B = "b"
+
+
+class Defaults(Model, abstract=True):
+    label: str = field(default="x", max_length=8)
+    choice: Literal["a", "b"] = "a"
+    kind: str = field(default=Kind.B, max_length=8)
+    token: uuid.UUID = field(default=uuid.uuid4)
+    rate: Decimal = Decimal("1.50")
+    note: str | None = None
+    flag: bool | None = True
+
+
+class NicknameIndex(Model, abstract=True):
+    handle: str | None = field(default=None, max_length=40)
+
+    class Meta:
+        indexes = [Index("handle")]
+
+
+@pytest.fixture(autouse=True)
+def snapshot() -> Iterator[None]:
+    """App models declared in a test are forgotten after it, and the registry starts over."""
+    with registry._registry_snapshot():  # pyright: ignore[reportPrivateUsage]
+        yield
+
+
+def _region() -> type[Model]:
+    class XtRegion(Model):
+        name: str = field(max_length=40)
+
+        class Meta:
+            global_model = True
+
+    return XtRegion
+
+
+def _warehouse() -> type[Model]:
+    class XtWarehouse(Model):  # a tenant model
+        name: str = field(max_length=40)
+
+    return XtWarehouse
+
+
+def _table(name: str) -> sa.Table:
+    return registry.metadata.tables[name]
+
+
+def _server_default(table: str, column: str) -> str | None:
+    default = _table(table).c[column].server_default
+    return None if default is None else str(cast(Any, default).arg)
+
+
+def test_columns_join_the_builtin_table() -> None:
+    registry.configure(features=ALL, extensions={User: (AccountFields,)})
+
+    columns = [column.name for column in _table("users").columns]
+    at = columns.index("email_verified")
+    assert columns[at + 1 : at + 4] == ["is_test", "nickname", "secret_note"]
+    assert "is_test" in User.__bast__.fields
+    assert "is_test" not in User.__bast__.declared_fields
+    assert registry.configured_extensions() == {User: (AccountFields,)}
+
+
+def test_several_extensions_in_order() -> None:
+    registry.configure(features=ALL, extensions={User: (AccountFields, Second)})
+
+    columns = [column.name for column in _table("users").columns]
+    at = columns.index("email_verified")
+    assert columns[at + 1 : at + 6] == ["is_test", "nickname", "secret_note", "timezone", "score"]
+
+
+def test_server_defaults() -> None:
+    registry.configure(
+        features=ALL,
+        extensions={User: (AccountFields, Defaults), Organization: (OrgFields,), Membership: (MemberFields,)},
+    )
+
+    assert _server_default("users", "is_test") == "0"
+    assert _server_default("memberships", "all_locations") == "1"
+    assert _server_default("organizations", "onboarding_step") == "0"
+    assert _server_default("users", "label") == "x"
+    assert _server_default("users", "choice") == "a"
+    assert _server_default("users", "kind") == "b"
+    assert _server_default("users", "token") is None
+    assert _server_default("users", "rate") is None
+    assert _server_default("users", "note") is None
+    assert _server_default("users", "flag") is None
+    assert _server_default("users", "nickname") is None
+    assert _server_default("memberships", "status") == "active"  # the built-in default stays
+
+
+def test_check_and_index_named_for_target() -> None:
+    registry.configure(features=ALL, extensions={User: (NicknameIndex,), Organization: (OrgFields,)})
+
+    checks = {constraint.name for constraint in _table("organizations").constraints if isinstance(constraint, sa.CheckConstraint)}
+    assert "ck_organizations_onboarding_step_positive" in checks
+    assert "ix_users_handle" in {index.name for index in _table("users").indexes}
+
+
+def test_belongs_to_another_builtin_and_global_model() -> None:
+    xt_region = _region()
+
+    class MemberRegion(Model, abstract=True):
+        region: xt_region | None  # pyright: ignore[reportInvalidTypeForm]
+
+    registry.configure(features=ALL, extensions={Organization: (OrgFields,), Membership: (MemberRegion,)})
+
+    (created_by,) = _table("organizations").c["created_by_id"].foreign_keys
+    assert created_by.target_fullname == "users.id"
+    assert created_by.ondelete == "SET NULL"
+    assert _table("organizations").c["created_by_id"].nullable
+    (region_fk,) = _table("memberships").c["region_id"].foreign_keys
+    assert region_fk.target_fullname == "xt_regions.id"
+    assert "region" in Membership.__bast__.relations
+
+
+def test_without_extensions_the_table_is_plain() -> None:
+    registry.configure(features=ALL, extensions={User: (AccountFields,)})
+    assert "is_test" in _table("users").c
+
+    registry.configure(features=ALL)
+    assert "is_test" not in _table("users").c
+    assert "is_test" not in User.__bast__.fields
+    assert not hasattr(User, "is_test")
+    assert registry.configured_extensions() == {}
+
+    registry.configure(features=ALL, extensions={User: (AccountFields,)})
+    assert "is_test" in _table("users").c
+    assert hasattr(User, "is_test")
+
+
+def _abstract(name: str, namespace: dict[str, Any]) -> type[Model]:
+    """An abstract model declared at run time, so a declaration error is raised inside the test."""
+    return types.new_class(name, (Model,), {"abstract": True}, lambda body: body.update(namespace))
+
+
+def _clash_email() -> "Extensions":
+    class ClashEmail(Model, abstract=True):
+        email: str | None = None
+
+    return {User: (ClashEmail,)}
+
+
+def _clash_relation() -> "Extensions":
+    class ClashUser(Model, abstract=True):
+        user: str | None = None
+
+    return {Membership: (ClashUser,)}
+
+
+def _clash_column() -> "Extensions":
+    class ClashUserId(Model, abstract=True):
+        user_id: int | None = None
+
+    return {Membership: (ClashUserId,)}
+
+
+def _clash_between() -> "Extensions":
+    class AlsoTest(Model, abstract=True):
+        is_test: bool = False
+
+    return {User: (AccountFields, AlsoTest)}
+
+
+def _reserved(name: str) -> Callable[[], "Extensions"]:
+    def build() -> "Extensions":
+        extension = _abstract(f"Reserved_{name}", {"__annotations__": {name: int}})
+        return {User: (extension,)}
+
+    return build
+
+
+def _no_default() -> "Extensions":
+    class PhoneFields(Model, abstract=True):
+        phone: str
+
+    return {User: (PhoneFields,)}
+
+
+def _required_belongs_to() -> "Extensions":
+    xt_region = _region()
+
+    class OwnerFields(Model, abstract=True):
+        owner: xt_region  # pyright: ignore[reportInvalidTypeForm]
+
+    return {Membership: (OwnerFields,)}
+
+
+META_VALUES: dict[str, Any] = {
+    "expose": ["list"],
+    "global_model": True,
+    "public_id": "nickname",
+    "search": {"text": {"nickname": 1}},
+    "table": "account_fields",
+    "requires": ["auth"],
+}
+
+
+def _meta(option: str) -> Callable[[], "Extensions"]:
+    def build() -> "Extensions":
+        meta = type("Meta", (), {option: META_VALUES[option]})
+        namespace: dict[str, Any] = {
+            "__annotations__": {"nickname": str | None},
+            "nickname": field(default=None, max_length=40),
+            "Meta": meta,
+        }
+        extension = _abstract("MetaFields", namespace)
+        return {User: (extension,)}
+
+    return build
+
+
+REFUSALS: list[tuple[str, Callable[[], "Extensions"], str]] = [
+    ("clash-field", _clash_email, "User.email (from ClashEmail): User already has email; an extension adds new fields only"),
+    ("clash-relation", _clash_relation, "Membership.user (from ClashUser): Membership already has user; an extension adds new fields only"),
+    ("clash-column", _clash_column, "Membership.user_id (from ClashUserId): Membership already has user_id; an extension adds new fields only"),
+    ("clash-between", _clash_between, "User.is_test (from AlsoTest): User already has is_test; an extension adds new fields only"),
+    ("id", _reserved("id"), "'id' is reserved by Bast"),
+    ("created_at", _reserved("created_at"), "'created_at' is reserved by Bast"),
+    ("organization_id", _reserved("organization_id"), "User.organization_id (from Reserved_organization_id): only a tenant model has organization_id"),
+    ("no-default", _no_default, "User.phone (from PhoneFields): an extension field must be nullable or have a default, because Bast creates User rows itself"),
+    ("required-belongs-to", _required_belongs_to, "Membership.owner (from OwnerFields): an extension field must be nullable or have a default, because Bast creates Membership rows itself"),
+    *[
+        (f"meta-{option}", _meta(option), f"MetaFields.Meta.{option}: an extension can set only indexes and checks; User owns {option}")
+        for option in ("expose", "global_model", "public_id", "search", "requires")
+    ],
+    # An abstract model cannot set a table name at all: it is refused where it is declared.
+    ("meta-table", _meta("table"), "MetaFields.Meta.table: a table name is per model"),
+]
+
+
+@pytest.mark.parametrize(("case", "build", "message"), REFUSALS, ids=[case for case, _, _ in REFUSALS])
+def test_refusals(case: str, build: Callable[[], "Extensions"], message: str) -> None:
+    with pytest.raises(ConfigurationError) as raised:
+        registry.configure(features=ALL, extensions=build())
+    assert message in str(raised.value)
+
+
+def test_refuses_a_tenant_target() -> None:
+    xt_warehouse = _warehouse()
+
+    class MemberFields(Model, abstract=True):
+        warehouse: xt_warehouse | None  # pyright: ignore[reportInvalidTypeForm]
+
+    with pytest.raises(ConfigurationError) as raised:
+        registry.configure(features=ALL, extensions={Membership: (MemberFields,)})
+    message = str(raised.value)
+    assert "Membership.warehouse (from MemberFields)" in message
+    assert "belongs to one organization" in message
+    assert "Link them the other way" in message
+    assert "a tenant model with membership: Membership and warehouse: XtWarehouse" in message
+
+
+def test_two_checks_with_one_name_are_refused() -> None:
+    class SameCheck(Model, abstract=True):
+        other_step: int = 0
+
+        class Meta:
+            checks = [Check("other_step >= 0", name="onboarding_step_positive")]
+
+    with pytest.raises(ConfigurationError, match="onboarding_step_positive"):
+        registry.configure(features=ALL, extensions={Organization: (OrgFields, SameCheck)})
+
+
+def test_a_failed_configure_leaves_nothing_half_built() -> None:
+    with pytest.raises(ConfigurationError):
+        registry.configure(features=ALL, extensions={User: (AccountFields,), Membership: _clash_relation()[Membership]})
+
+    registry.configure(features=ALL)
+    assert "is_test" not in _table("users").c
+    assert "is_test" not in User.__bast__.fields
+    assert registry.configured_extensions() == {}

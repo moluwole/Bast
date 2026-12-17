@@ -18,10 +18,10 @@ import pytest
 import sqlalchemy as sa
 
 from bast import Check, Index, Model, field
-from bast.auth.models import User
+from bast.auth.models import ApiKey, User
 from bast.errors import ConfigurationError
 from bast.models import registry
-from bast.organizations.models import Membership, Organization
+from bast.organizations.models import Invitation, Membership, Organization
 from tests.conftest import ALL_FEATURES
 
 if TYPE_CHECKING:
@@ -376,3 +376,100 @@ def test_a_failed_configure_leaves_nothing_half_built() -> None:
     assert "is_test" not in _table("users").c
     assert "is_test" not in User.__bast__.fields
     assert registry.configured_extensions() == {}
+
+
+def _links(target: type[Model], linked: type[Model]) -> "Extensions":
+    """`target` extended with an optional belongs-to `linked: linked`."""
+    namespace: dict[str, Any] = {"__annotations__": {"linked": linked | None}}
+    return {target: (_abstract("LinkFields", namespace),)}
+
+
+@pytest.mark.parametrize(
+    ("target", "linked"),
+    [(Membership, Membership), (Membership, ApiKey), (User, Invitation)],
+    ids=["membership-membership", "membership-apikey", "user-invitation"],
+)
+def test_refuses_a_link_to_a_model_of_one_organization(target: type[Model], linked: type[Model]) -> None:
+    with pytest.raises(ConfigurationError) as raised:
+        registry.configure(features=ALL, extensions=_links(target, linked))
+    message = str(raised.value)
+    assert f"{target.__name__}.linked (from LinkFields): {linked.__name__} belongs to one organization" in message
+    assert f"{target.__name__} is shared by all of them" in message
+
+
+def test_refuses_a_link_to_an_app_global_model_of_one_organization() -> None:
+    class XtBranch(Model):
+        name: str = field(max_length=40)
+        organization: Organization | None
+
+        class Meta:
+            global_model = True
+
+    with pytest.raises(ConfigurationError, match=r"User\.linked \(from LinkFields\): XtBranch belongs to one organization"):
+        registry.configure(features=ALL, extensions=_links(User, XtBranch))
+
+
+def _cascade(target: type[Model]) -> "Extensions":
+    xt_region = _region()
+    namespace: dict[str, Any] = {
+        "__annotations__": {"region": xt_region | None},
+        "region": field(on_delete="cascade"),
+    }
+    return {target: (_abstract("CascadeFields", namespace),)}
+
+
+@pytest.mark.parametrize("target", [User, Organization, Membership], ids=lambda target: target.__name__)
+def test_refuses_on_delete_cascade(target: type[Model]) -> None:
+    with pytest.raises(ConfigurationError) as raised:
+        registry.configure(features=ALL, extensions=_cascade(target))
+    message = str(raised.value)
+    assert f"{target.__name__}.region (from CascadeFields): on_delete='cascade' is refused" in message
+    assert f"deleting one XtRegion would delete {target.__name__} rows, which every organization shares" in message
+    assert "use on_delete='set_null' or on_delete='restrict'" in message
+
+
+@pytest.mark.parametrize("on_delete", ["set_null", "restrict"])
+def test_set_null_and_restrict_are_allowed(on_delete: str) -> None:
+    xt_region = _region()
+    namespace: dict[str, Any] = {"__annotations__": {"region": xt_region | None}, "region": field(on_delete=on_delete)}  # pyright: ignore[reportArgumentType]
+    registry.configure(features=ALL, extensions={Membership: (_abstract("KeepFields", namespace),)})
+    (foreign_key,) = _table("memberships").c["region_id"].foreign_keys
+    assert foreign_key.ondelete == on_delete.replace("_", " ").upper()
+
+
+def test_refuses_a_check_on_a_column_of_the_target() -> None:
+    class OnlyActive(Model, abstract=True):
+        all_locations: bool = True
+
+        class Meta:
+            checks = [Check("status = 'active'", name="only_active")]
+
+    with pytest.raises(ConfigurationError) as raised:
+        registry.configure(features=ALL, extensions={Membership: (OnlyActive,)})
+    message = str(raised.value)
+    assert "OnlyActive.Meta.checks: the check only_active names status" in message
+    assert "a column of Membership" in message
+
+
+def test_a_check_on_its_own_column_and_a_quoted_name_is_accepted() -> None:
+    class OwnCheck(Model, abstract=True):
+        level: int = 0
+        tier: str = field(default="status", max_length=12)
+
+        class Meta:
+            checks = [Check("level >= 0 AND tier <> 'status'", name="own_level")]
+
+    registry.configure(features=ALL, extensions={Membership: (OwnCheck,)})
+    checks = {constraint.name for constraint in _table("memberships").constraints if isinstance(constraint, sa.CheckConstraint)}
+    assert "ck_memberships_own_level" in checks
+
+
+def test_refuses_a_per_dialect_check_on_a_column_of_the_target() -> None:
+    class RoleCheck(Model, abstract=True):
+        level: int = 0
+
+        class Meta:
+            checks = [Check({"postgresql": "level >= 0", "sqlite": "length(ROLE) > 0"}, name="role_check")]
+
+    with pytest.raises(ConfigurationError, match="the check role_check names role, a column of Membership"):
+        registry.configure(features=ALL, extensions={Membership: (RoleCheck,)})

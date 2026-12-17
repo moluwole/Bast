@@ -19,6 +19,7 @@ whatever models `configure` is given.
 """
 
 import enum
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
@@ -80,6 +81,7 @@ def parse_extension(target: type[Model], extensions: tuple[type[Model], ...]) ->
     indexes: list[Index] = []
     checks: list[Check] = []
     check_names = {check.name for check in info.table_schema.checks}
+    builtin_columns = {column.lower(): column for column in ("id", "created_at", "updated_at", *info.declared_fields)}
     owner_names: dict[str, str] = {}
     for extension in extensions:
         found = entries(extension)
@@ -104,6 +106,13 @@ def parse_extension(target: type[Model], extensions: tuple[type[Model], ...]) ->
                     f"{where(spec.relation or name)}: an extension field must be nullable or have a default, "
                     f"because Bast creates {target.__name__} rows itself"
                 )
+        for name, relation in own_relations.items():
+            if relation.kind == "belongs_to" and relation.on_delete == "cascade":
+                raise ConfigurationError(
+                    f"{where(name)}: on_delete='cascade' is refused: deleting one {relation.target_name} would "
+                    f"delete {target.__name__} rows, which every organization shares; "
+                    "use on_delete='set_null' or on_delete='restrict'"
+                )
         taken |= set(own_fields) | set(own_relations)
         for name in own_relations:
             owner_names[name] = owners[name].__name__
@@ -115,6 +124,7 @@ def parse_extension(target: type[Model], extensions: tuple[type[Model], ...]) ->
         columns = {column: (None if spec.relation else spec.python_type) for column, spec in (info.declared_fields | fields).items()}
         schema = parse_table_schema(extension.__name__, options, columns, global_model=True)
         for check in schema.checks:
+            _refuse_builtin_columns(target, extension, check, builtin_columns)
             if check.name in check_names:
                 raise ConfigurationError(
                     f"{extension.__name__}.Meta.checks: {target.__name__} already has a check named {check.name}"
@@ -126,6 +136,24 @@ def parse_extension(target: type[Model], extensions: tuple[type[Model], ...]) ->
         name: default for name, spec in fields.items() if (default := server_default(spec)) is not None
     }
     return ParsedExtension(fields, relations, TableSchema(tuple(indexes), tuple(checks)), server_defaults, owner_names)
+
+
+_QUOTED: Final = re.compile(r"'(?:[^']|'')*'")
+_IDENTIFIER: Final = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def _refuse_builtin_columns(target: type[Model], extension: type[Model], check: Check, builtin: dict[str, str]) -> None:
+    """Refuse an extension check that names a column the target itself has: Bast writes those columns, and
+    a condition on them would refuse rows Bast's own actions insert or update. Best effort: every identifier
+    in the SQL outside a quoted string is compared with the target's own column names, case ignored."""
+    texts = [check.sql] if isinstance(check.sql, str) else list(check.sql.values())  # one per dialect
+    for token in (token for text in texts for token in _IDENTIFIER.findall(_QUOTED.sub("", text))):
+        column = builtin.get(token.lower())
+        if column is not None:
+            raise ConfigurationError(
+                f"{extension.__name__}.Meta.checks: the check {check.name} names {column}, a column of "
+                f"{target.__name__} that Bast writes; an extension check may name only extension fields"
+            )
 
 
 def _extension_options(target: type[Model], extension: type[Model]) -> dict[str, Any]:
@@ -166,20 +194,37 @@ def server_default(spec: FieldSpec) -> str | None:
 
 
 def check_extension_targets(model: type[Model], parsed: ParsedExtension) -> None:
-    """Refuse an extension belongs-to of `model` (what `parsed` adds to it) whose target is a tenant model:
-    `model` is shared by every organization, so nothing would keep the link inside one. Called once relations
-    resolve."""
+    """Refuse an extension belongs-to of `model` (what `parsed` adds to it) whose target belongs to one
+    organization: a tenant model, or a global model that declares an `organization_id` or a belongs-to
+    `Organization` (Membership, ApiKey, Invitation, an app's own). `model` is shared by every organization,
+    so nothing would keep the link inside one. Called once relations resolve."""
     for name, relation in parsed.relations.items():
         if relation.kind != "belongs_to":
             continue
         target = registry.models.get(relation.target_name)
-        if target is None or not target.__bast__.tenant:
+        if target is None:
+            continue
+        if target.__bast__.tenant:
+            how = ""
+        elif _scoped_to_one_organization(target):
+            how = " (through its organization_id)"
+        else:
             continue
         owner = parsed.owners.get(name, "an extension")
         raise ConfigurationError(
-            f"{model.__name__}.{name} (from {owner}): {target.__name__} belongs to one organization, and "
+            f"{model.__name__}.{name} (from {owner}): {target.__name__} belongs to one organization{how}, and "
             f"{model.__name__} is shared by all of them, so nothing would keep this link inside one organization. "
             f"Link them the other way: a tenant model with {snake_case(model.__name__)}: {model.__name__} and "
             f"{name}: {target.__name__} (see \"Linking to an organization's records\" in docs/models.md)"
         )
 
+
+def _scoped_to_one_organization(target: type[Model]) -> bool:
+    """Whether a global model's own declaration ties each row to one organization: an `organization_id`
+    column, or a belongs-to `Organization`. Its declaration only: an extension cannot add `organization_id`,
+    and a belongs-to Organization an app adds to User does not make users belong to one organization."""
+    info = target.__bast__
+    return "organization_id" in info.declared_fields or any(
+        relation.kind == "belongs_to" and relation.target_name == "Organization"
+        for relation in info.declared_relations.values()
+    )

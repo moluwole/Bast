@@ -70,7 +70,12 @@ def test_none_is_an_empty_dict(settings: Settings, fresh_process: None) -> None:
             ["database", "auth"],
             "model_extensions: Organization needs the 'organizations' feature, which is off",
         ),
-        ({User: User}, FEATURES, "model_extensions[User]: "),
+        ({User: AccountFields}, ["database"], "model_extensions: User needs the 'auth' feature, which is off"),
+        (
+            {User: User},
+            FEATURES,
+            f"model_extensions[User]: {User!r} is not an abstract model; declare it as class X(Model, abstract=True)",
+        ),
         ({User: Plain}, FEATURES, "is not an abstract model; declare it as class X(Model, abstract=True)"),
         ({User: [Plain()]}, FEATURES, "is not an abstract model; declare it as class X(Model, abstract=True)"),
         ({User: [AccountFields, AccountFields]}, FEATURES, "model_extensions[User]: AccountFields is attached twice"),

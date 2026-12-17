@@ -155,7 +155,7 @@ def _checked_model_extensions(
     from bast.models.base import Model, is_abstract
     from bast.organizations.models import Membership, Organization
 
-    targets: dict[type[Model], str | None] = {User: None, Organization: "organizations", Membership: "organizations"}
+    targets: dict[type[Model], str] = {User: "auth", Organization: "organizations", Membership: "organizations"}
     checked: dict[type[Model], tuple[type[Model], ...]] = {}
     for key, value in given.items():
         if not any(key is target for target in targets):
@@ -163,7 +163,7 @@ def _checked_model_extensions(
                 f"model_extensions: {key!r} is not a model Bast lets an app extend; extend User, Organization or Membership"
             )
         needed = targets[key]
-        if needed is not None and needed not in features:
+        if needed not in features:
             raise ConfigurationError(
                 f"model_extensions: {key.__name__} needs the {needed!r} feature, which is off"
             )

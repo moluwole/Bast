@@ -20,6 +20,9 @@ from tests.support.selection import SERIAL, is_serial, parse_shard, shard_of
 ROOT = Path(__file__).resolve().parents[1]
 CI = ROOT / ".github" / "workflows" / "ci.yml"
 DATABASE_JOBS = ("test-sqlite", "test-postgres", "test-mysql", "test-mariadb", "test-mssql")
+SHARDED_JOBS = ("test-mysql", "test-mssql")
+"""The slowest suites, split across two runners; the others take about as long whole, so they stay one job each."""
+WHOLE_JOBS = ("test-sqlite", "test-postgres", "test-mariadb")
 
 
 @pytest.mark.parametrize(
@@ -131,13 +134,14 @@ def _pytest_runs(job: dict[str, Any]) -> list[str]:
     return [step["run"] for step in job["steps"] if "pytest" in str(step.get("run", ""))]
 
 
-@pytest.mark.parametrize("name", DATABASE_JOBS)
-def test_each_database_job_runs_its_shard_in_parallel_then_its_serial_tests(name: str) -> None:
-    job = _ci_jobs()[f"{name}-shards"]
+@pytest.mark.parametrize("name", SHARDED_JOBS)
+def test_each_sharded_job_runs_its_shard_in_parallel_then_its_serial_tests(name: str) -> None:
+    job = _ci_jobs()[name]
     shards = job["strategy"]["matrix"]["shard"]
     count = len(shards)
     assert shards == list(range(1, count + 1)), "shards are numbered 1..N"
     assert f"shard ${{{{ matrix.shard }}}}/{count}" in job["name"]
+    assert job["strategy"]["fail-fast"] is False, "a failing shard must not cancel the others"
     runs = [" ".join(run.split()) for run in _pytest_runs(job)]
     shard = f"--shard ${{{{ matrix.shard }}}}/{count}"
     parallel = [run for run in runs if "-n auto" in run]
@@ -145,35 +149,40 @@ def test_each_database_job_runs_its_shard_in_parallel_then_its_serial_tests(name
     assert len(parallel) == 1 and '-m "not serial"' in parallel[0] and shard in parallel[0], runs
     assert len(serial) == 1 and "-n " not in serial[0] and shard in serial[0], runs
     assert all(shard in run for run in runs), "every pytest step of a shard runs only its shard"
-    assert job["strategy"]["fail-fast"] is False, "a failing shard must not cancel the others"
+    _assert_serial_step_runs_after_a_failure(job)
+
+
+@pytest.mark.parametrize("name", WHOLE_JOBS)
+def test_each_unsharded_job_runs_the_suite_in_parallel_then_its_serial_tests(name: str) -> None:
+    """Branch protection requires `test-sqlite (3.12)`, `test-postgres (3.13)` and so on by name: these jobs keep
+    their names (no `name:` and no shard in the matrix), so no gate job, which would queue for a runner of its own,
+    is needed."""
+    job = _ci_jobs()[name]
+    assert "name" not in job and set(job["strategy"]["matrix"]) == {"python-version"}
+    runs = [" ".join(run.split()) for run in _pytest_runs(job)]
+    assert runs == ['uv run pytest -n auto -m "not serial"', "uv run pytest -m serial"], runs
+    _assert_serial_step_runs_after_a_failure(job)
+
+
+def _assert_serial_step_runs_after_a_failure(job: dict[str, Any]) -> None:
     (serial_step,) = [step for step in job["steps"] if re.search(r"-m serial\b", str(step.get("run", "")))]
     assert serial_step["if"] == "${{ !cancelled() }}", "the serial tests run after a parallel failure too"
 
 
-@pytest.mark.parametrize("name", DATABASE_JOBS)
-def test_each_database_job_keeps_its_check_name_and_fails_unless_every_shard_passed(name: str) -> None:
-    """Branch protection requires checks by name (`test-sqlite (3.12)`, ...): the gate job keeps them. It must
-    run when a shard failed (`always()`), since a skipped required check counts as passing, and fail then."""
+def test_every_database_job_is_in_ci() -> None:
     jobs = _ci_jobs()
-    gate = jobs[name]
-    assert gate["needs"] == f"{name}-shards"
-    assert gate["if"] == "always()"
-    assert gate["strategy"]["matrix"]["python-version"] == jobs[f"{name}-shards"]["strategy"]["matrix"]["python-version"]
-    assert "name" not in gate, "the check name must stay `<job> (<python>)`"
-    (step,) = gate["steps"]
-    assert step["env"]["RESULT"] == f"${{{{ needs.{name}-shards.result }}}}"
-    for result, code in (("success", 0), ("failure", 1), ("cancelled", 1), ("skipped", 1)):
-        ran = subprocess.run(["bash", "-c", step["run"]], env={"RESULT": result}, capture_output=True, check=False)
-        assert ran.returncode == code, result
+    assert {name for name in jobs if name.startswith("test-") and name in DATABASE_JOBS} == set(DATABASE_JOBS)
+    assert set(SHARDED_JOBS) | set(WHOLE_JOBS) == set(DATABASE_JOBS)
 
 
 def test_the_sql_server_proofs_run_once_each_and_on_their_own() -> None:
     """The live proofs step runs `SQL_SERVER_PROOFS` one at a time and fails on a skip; the shard's parallel and
     serial steps deselect the same list, so no proof runs twice or beside other workers."""
-    job = _ci_jobs()["test-mssql-shards"]
+    job = _ci_jobs()["test-mssql"]
     assert job["env"]["SQL_SERVER_PROOFS"].split()
     runs = [" ".join(run.split()) for run in _pytest_runs(job)]
     proofs = [run for run in runs if "grep -q SKIPPED" in run]
-    assert len(proofs) == 1 and "$SQL_SERVER_PROOFS" in proofs[0] and "-n " not in proofs[0], runs
+    assert len(proofs) == 1 and '"${proofs[@]}"' in proofs[0] and "-n " not in proofs[0], runs
     others = [run for run in runs if run not in proofs]
-    assert len(others) == 2 and all("--deselect=%s ' $SQL_SERVER_PROOFS" in run for run in others), runs
+    assert len(others) == 2 and all('"${proofs[@]/#/--deselect=}"' in run for run in others), runs
+    assert all('read -ra proofs <<< "$SQL_SERVER_PROOFS"' in run for run in runs), runs

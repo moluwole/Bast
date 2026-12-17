@@ -103,15 +103,12 @@ jobs:
           BASE_REF: ${{ github.base_ref }}
         run: git -c core.quotePath=false diff --name-only --no-renames "origin/${BASE_REF}...HEAD" | uv run python scripts/docs_reminder.py
 
-  test-sqlite-shards:
-    name: test-sqlite (${{ matrix.python-version }}, shard ${{ matrix.shard }}/2)
+  test-sqlite:
     runs-on: ubuntu-latest
     timeout-minutes: 30  # a hang fails the job, not six hours later
     strategy:
-      fail-fast: false  # one failing shard must not cancel the others: each shows its own result
       matrix:
         python-version: ["3.12", "3.13"]
-        shard: [1, 2]  # each runs about 1/2 of the suite on its own runner (tests/support/selection.py)
     services:
       redis:
         image: redis@sha256:6b645a37f49b0546582468706b32e71a8b7fbb5ba4583d0f9e27a8004716b738  # redis:7 (7.4.12)
@@ -133,39 +130,20 @@ jobs:
           enable-cache: true
           cache-dependency-glob: uv.lock
       - run: uv sync --locked --extra dev --extra postgres
-      # This shard's tests across every CPU (tests/conftest.py gives each worker its own database, `<name>_gw<n>`,
-      # and Redis db), then its `serial` tests one at a time: they measure time or wait on deadlines.
-      - name: This shard's tests, in parallel
-        run: uv run pytest -n auto -m "not serial" --shard ${{ matrix.shard }}/2
-      - name: This shard's timing-sensitive tests, one at a time
+      # The suite across every CPU (tests/conftest.py gives each worker its own database, `<name>_gw<n>`, and Redis
+      # db), then its `serial` tests one at a time: they measure time or wait on deadlines (tests/support/selection.py).
+      - name: The tests, in parallel
+        run: uv run pytest -n auto -m "not serial"
+      - name: The timing-sensitive tests, one at a time
         if: ${{ !cancelled() }}  # after a failure in the parallel step too: its result is still worth seeing
-        run: uv run pytest -m serial --shard ${{ matrix.shard }}/2
+        run: uv run pytest -m serial
 
-  # The check branch protection requires by name: green only when every shard of test-sqlite-shards passed. It runs
-  # even when a shard failed or was cancelled (a skipped required check would count as passing) and fails then.
-  test-sqlite:
-    needs: test-sqlite-shards
-    if: always()
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    strategy:
-      matrix:
-        python-version: ["3.12", "3.13"]
-    steps:
-      - name: Every shard of test-sqlite passed
-        env:
-          RESULT: ${{ needs.test-sqlite-shards.result }}
-        run: '[ "$RESULT" = success ] || { echo "a shard of test-sqlite ended: $RESULT" >&2; exit 1; }'
-
-  test-postgres-shards:
-    name: test-postgres (${{ matrix.python-version }}, shard ${{ matrix.shard }}/2)
+  test-postgres:
     runs-on: ubuntu-latest
     timeout-minutes: 30  # a hang fails the job, not six hours later
     strategy:
-      fail-fast: false  # one failing shard must not cancel the others: each shows its own result
       matrix:
         python-version: ["3.12", "3.13"]
-        shard: [1, 2]  # each runs about 1/2 of the suite on its own runner (tests/support/selection.py)
     services:
       postgres:
         image: postgres@sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a  # postgres:16 (16.16)
@@ -209,31 +187,16 @@ jobs:
           -c "ALTER SYSTEM SET full_page_writes = off"
           -c "SELECT pg_reload_conf()"
       - run: uv sync --locked --extra dev --extra postgres
-      # This shard's tests across every CPU (tests/conftest.py gives each worker its own database, `<name>_gw<n>`,
-      # and Redis db), then its `serial` tests one at a time: they measure time or wait on deadlines.
-      - name: This shard's tests, in parallel
-        run: uv run pytest -n auto -m "not serial" --shard ${{ matrix.shard }}/2
-      - name: This shard's timing-sensitive tests, one at a time
+      # The suite across every CPU (tests/conftest.py gives each worker its own database, `<name>_gw<n>`, and Redis
+      # db), then its `serial` tests one at a time: they measure time or wait on deadlines (tests/support/selection.py).
+      - name: The tests, in parallel
+        run: uv run pytest -n auto -m "not serial"
+      - name: The timing-sensitive tests, one at a time
         if: ${{ !cancelled() }}  # after a failure in the parallel step too: its result is still worth seeing
-        run: uv run pytest -m serial --shard ${{ matrix.shard }}/2
+        run: uv run pytest -m serial
 
-  # The check branch protection requires by name: green only when every shard of test-postgres-shards passed. It runs
-  # even when a shard failed or was cancelled (a skipped required check would count as passing) and fails then.
-  test-postgres:
-    needs: test-postgres-shards
-    if: always()
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    strategy:
-      matrix:
-        python-version: ["3.12", "3.13"]
-    steps:
-      - name: Every shard of test-postgres passed
-        env:
-          RESULT: ${{ needs.test-postgres-shards.result }}
-        run: '[ "$RESULT" = success ] || { echo "a shard of test-postgres ended: $RESULT" >&2; exit 1; }'
-
-  test-mysql-shards:
+  # Two shards, each on its own runner: this job's suite takes longest (tests/conftest.py's --shard).
+  test-mysql:
     name: test-mysql (${{ matrix.python-version }}, shard ${{ matrix.shard }}/2)
     runs-on: ubuntu-latest
     timeout-minutes: 30  # a hang fails the job, not six hours later
@@ -241,7 +204,7 @@ jobs:
       fail-fast: false  # one failing shard must not cancel the others: each shows its own result
       matrix:
         python-version: ["3.12", "3.13"]
-        shard: [1, 2]  # each runs about 1/2 of the suite on its own runner (tests/support/selection.py)
+        shard: [1, 2]  # each runs about half the suite (a hash of the test id)
     services:
       mysql:
         image: mysql@sha256:dda33f32f0a2dce4cdbf3ffc3ea4db2a99d8f3fa4f22ad41986995f5b9fa46e5  # mysql:8.4 (8.4.13)
@@ -285,31 +248,12 @@ jobs:
         if: ${{ !cancelled() }}  # after a failure in the parallel step too: its result is still worth seeing
         run: uv run pytest -m serial --shard ${{ matrix.shard }}/2
 
-  # The check branch protection requires by name: green only when every shard of test-mysql-shards passed. It runs
-  # even when a shard failed or was cancelled (a skipped required check would count as passing) and fails then.
-  test-mysql:
-    needs: test-mysql-shards
-    if: always()
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    strategy:
-      matrix:
-        python-version: ["3.12", "3.13"]
-    steps:
-      - name: Every shard of test-mysql passed
-        env:
-          RESULT: ${{ needs.test-mysql-shards.result }}
-        run: '[ "$RESULT" = success ] || { echo "a shard of test-mysql ended: $RESULT" >&2; exit 1; }'
-
-  test-mariadb-shards:
-    name: test-mariadb (${{ matrix.python-version }}, shard ${{ matrix.shard }}/2)
+  test-mariadb:
     runs-on: ubuntu-latest
     timeout-minutes: 30  # a hang fails the job, not six hours later
     strategy:
-      fail-fast: false  # one failing shard must not cancel the others: each shows its own result
       matrix:
         python-version: ["3.12", "3.13"]
-        shard: [1, 2]  # each runs about 1/2 of the suite on its own runner (tests/support/selection.py)
     services:
       mariadb:
         image: mariadb@sha256:221c31c85c2243416cd7067326bc803694243bcf1d1edd3e655bee3e3124a476  # mariadb:11.4 (11.4.14)
@@ -344,31 +288,16 @@ jobs:
           enable-cache: true
           cache-dependency-glob: uv.lock
       - run: uv sync --locked --extra dev --extra mysql
-      # This shard's tests across every CPU (tests/conftest.py gives each worker its own database, `<name>_gw<n>`,
-      # and Redis db), then its `serial` tests one at a time: they measure time or wait on deadlines.
-      - name: This shard's tests, in parallel
-        run: uv run pytest -n auto -m "not serial" --shard ${{ matrix.shard }}/2
-      - name: This shard's timing-sensitive tests, one at a time
+      # The suite across every CPU (tests/conftest.py gives each worker its own database, `<name>_gw<n>`, and Redis
+      # db), then its `serial` tests one at a time: they measure time or wait on deadlines (tests/support/selection.py).
+      - name: The tests, in parallel
+        run: uv run pytest -n auto -m "not serial"
+      - name: The timing-sensitive tests, one at a time
         if: ${{ !cancelled() }}  # after a failure in the parallel step too: its result is still worth seeing
-        run: uv run pytest -m serial --shard ${{ matrix.shard }}/2
+        run: uv run pytest -m serial
 
-  # The check branch protection requires by name: green only when every shard of test-mariadb-shards passed. It runs
-  # even when a shard failed or was cancelled (a skipped required check would count as passing) and fails then.
-  test-mariadb:
-    needs: test-mariadb-shards
-    if: always()
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    strategy:
-      matrix:
-        python-version: ["3.12", "3.13"]
-    steps:
-      - name: Every shard of test-mariadb passed
-        env:
-          RESULT: ${{ needs.test-mariadb-shards.result }}
-        run: '[ "$RESULT" = success ] || { echo "a shard of test-mariadb ended: $RESULT" >&2; exit 1; }'
-
-  test-mssql-shards:
+  # Two shards, each on its own runner: this job's suite takes longest (tests/conftest.py's --shard).
+  test-mssql:
     name: test-mssql (${{ matrix.python-version }}, shard ${{ matrix.shard }}/2)
     # Pinned: Microsoft's apt repository fails its signature check on newer runner images.
     runs-on: ubuntu-24.04
@@ -379,7 +308,7 @@ jobs:
       fail-fast: false  # one failing shard must not cancel the others: each shows its own result
       matrix:
         python-version: ["3.12", "3.13"]
-        shard: [1, 2]  # each runs about 1/2 of the suite on its own runner (tests/support/selection.py)
+        shard: [1, 2]  # each runs about half the suite (a hash of the test id)
     # SQL Server is not a service container: search needs its Full-Text Search component, which Microsoft's image
     # leaves out, so a step builds scripts/docker/mssql-fts (FROM the pinned 2022-latest image, 2022 CU27 GDR2,
     # 16.0.4315.2; CU28 was withdrawn from MCR) and runs it.
@@ -458,8 +387,8 @@ jobs:
       - name: Live SQL Server proofs (refresh-token row lock and burst, literal [ in contains, exact emails, revoking thousands of tokens, search), never skipped
         shell: bash
         run: |
-          # shellcheck disable=SC2086  # the list splits into its paths
-          uv run pytest -v -rs --shard ${{ matrix.shard }}/2 $SQL_SERVER_PROOFS \
+          read -ra proofs <<< "$SQL_SERVER_PROOFS"
+          uv run pytest -v -rs --shard ${{ matrix.shard }}/2 "${proofs[@]}" \
             --deselect tests/search/test_tables.py::test_sqlite_triggers_keep_the_index_in_step \
             --deselect tests/search/test_tables.py::test_mysql_text_is_case_insensitive | tee proofs.txt
           if grep -q SKIPPED proofs.txt; then echo "a live SQL Server proof was skipped" >&2; exit 1; fi
@@ -468,27 +397,15 @@ jobs:
       # and Redis db), then its `serial` tests one at a time: they measure time or wait on deadlines.
       - name: This shard's tests, in parallel
         shell: bash
-        run: uv run pytest -n auto -m "not serial" --shard ${{ matrix.shard }}/2 $(printf -- '--deselect=%s ' $SQL_SERVER_PROOFS)
+        run: |
+          read -ra proofs <<< "$SQL_SERVER_PROOFS"
+          uv run pytest -n auto -m "not serial" --shard ${{ matrix.shard }}/2 "${proofs[@]/#/--deselect=}"
       - name: This shard's timing-sensitive tests, one at a time
         if: ${{ !cancelled() }}  # after a failure in the parallel step too: its result is still worth seeing
         shell: bash
-        run: uv run pytest -m serial --shard ${{ matrix.shard }}/2 $(printf -- '--deselect=%s ' $SQL_SERVER_PROOFS)
-
-  # The check branch protection requires by name: green only when every shard of test-mssql-shards passed. It runs
-  # even when a shard failed or was cancelled (a skipped required check would count as passing) and fails then.
-  test-mssql:
-    needs: test-mssql-shards
-    if: always()
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    strategy:
-      matrix:
-        python-version: ["3.12", "3.13"]
-    steps:
-      - name: Every shard of test-mssql passed
-        env:
-          RESULT: ${{ needs.test-mssql-shards.result }}
-        run: '[ "$RESULT" = success ] || { echo "a shard of test-mssql ended: $RESULT" >&2; exit 1; }'
+        run: |
+          read -ra proofs <<< "$SQL_SERVER_PROOFS"
+          uv run pytest -m serial --shard ${{ matrix.shard }}/2 "${proofs[@]/#/--deselect=}"
 
   # CPython 3.12.3 is Ubuntu 24.04's system Python; its email parser differs from later 3.12 releases
   # (it crashes on some malformed addresses and accepts domain literals), so the address rule runs on it too.

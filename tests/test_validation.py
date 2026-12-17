@@ -7,8 +7,8 @@ from pathlib import Path
 import pytest
 
 from bast.money import Currencies
-from bast.validation import _NFC_SHRINK  # pyright: ignore[reportPrivateUsage]
 from bast.problems import ErrorCodes
+from bast.validation import _NFC_SHRINK  # pyright: ignore[reportPrivateUsage]
 from bast.validation import (
     BIDI_CONTROLS,
     MAX_PHONE_LENGTH,

@@ -21,10 +21,27 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   `soft_delete()`, `restore()` and `force_delete()` do what they say, send `deleted` or `created` to realtime, and
   repeating the first two does nothing. `delete()`, and so the delete every door generates, follows `DELETE_MODE`:
   `hard`, the default (`bast.settings.DEFAULT_DELETE_MODE`), removes the row, so existing apps keep today's
-  behaviour; `soft` makes plain deletes soft on opted-in models. A model without the mixin always hard-deletes. A plain `unique` value stays taken after a soft delete; a partial unique `Index` frees it on
-  PostgreSQL, SQLite and SQL Server, and on MySQL and MariaDB a value held by a deleted row can never be reused.
+  behaviour; `soft` makes plain deletes soft on opted-in models. A model without the mixin always hard-deletes. A
+  plain `unique` value stays taken after a soft delete; a partial unique `Index` frees it on PostgreSQL, SQLite and
+  SQL Server, and on MySQL and MariaDB a value held by a deleted row can never be reused.
   `TestFlag` adds a writable `is_test` column with no behaviour. See
   [Soft delete and stamps](https://bast.readthedocs.io/en/latest/how-to/soft-delete-and-stamps/).
+- **`on_delete` on a belongs-to** (17tnw2bu798). `field(on_delete="set_null" | "cascade" | "restrict")` says what
+  deleting the target does to the rows that point at it: null their reference and keep them, delete them (and on
+  down), or refuse. Without it nothing changes. `set_null` on a relation that is not optional is a
+  `ConfigurationError` at start-up. PostgreSQL, MySQL and MariaDB run the action through the foreign key's
+  `ON DELETE` clause; on SQLite (whose foreign keys Bast does not enforce) and SQL Server (whose key stays
+  `NO ACTION`) Bast runs it in the delete's flush, so the result is the same through every door. On SQL Server no
+  foreign key keeps an `ON DELETE` clause, the app's own included: a cascade you write by hand is `NO ACTION`
+  there, and every revision replays on a fresh database whatever the models declare today. `migration:create`
+  writes the clause, and a change to it re-creates the key. The rows the action changes get no audit entry,
+  realtime event or search-index update; the cache tags of their models are invalidated. A tenant model's
+  `cascade` to a global model is a `ConfigurationError` with `organizations` on: it would delete other
+  organizations' rows. See
+  [When the target is deleted](https://bast.readthedocs.io/en/latest/models/#when-the-target-is-deleted-on_delete).
+- **`save()` raises `NotFound` when a row it writes is gone** (17tnw2bu798), for example a child an `on_delete`
+  cascade deleted after it was loaded, or a row another transaction deleted. It used to raise SQLAlchemy's
+  `StaleDataError` (500).
 - **Turning Bast's built-in auth actions off** (`auth_actions` in `config/app.py`, or `Bast(auth_actions=...)`,
   17tnw2btzf1). An app with its own sign-in rules serves its own `login`, `register`, `logout`,
   `request_password_reset` and the rest under the same names: `True` (the default) serves Bast's, `False` serves
@@ -160,6 +177,9 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Changed
 
+- **On SQL Server, no foreign key keeps an `ON DELETE` clause** (17tnw2bu798), the app's own included: a key a
+  migration creates with `ondelete=...` is created `NO ACTION`, and a database migrated before keeps its clause.
+  Declare the relation with `on_delete` so Bast runs the action there. See the upgrade guide.
 - **A public id is unique across the whole table** (17tnw2bu6zd). On a model that belongs to an organization it
   was unique per organization; it is now one key, `uq_<table>_<field>`, so a client can quote an id without its
   organization. Other unique fields stay per organization. A public id must be `read_only` (a slug too), or the
@@ -182,6 +202,18 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   `internal_error`.
 
 ### Security
+
+- **orjson is gone** (17tnw2bu3tw). orjson 3.13.0, Bast's JSON library, has four advisories with no fixed
+  release (PYSEC-2026-4403, -4404, -4405 and -4406: heap overflows in `dumps`, a key-hash collision and a
+  use-after-free in `loads`), and Bast decoded request bodies with it. Every module now goes through one
+  internal codec, `bast._json`, built on pydantic_core's `from_json` and `to_json` (already installed with
+  Pydantic), so Bast no longer depends on orjson. What clients see is the same: the bytes of an answer, the
+  refusals for text that is not JSON (`NaN`, `Infinity`, a number too large for a float, a byte order mark,
+  invalid UTF-8), an integer past 64 bits read as a float, the last of a repeated key winning, and the
+  `REQUEST_MAX_JSON_DEPTH` and `REQUEST_MAX_BYTES` limits, and an integer past 64 bits in a result written as
+  its digits (as typed results already wrote it). Cache entries and rate-limit
+  counters keep their keys (only exotic input values, such as dict keys `1` and `"1"` together, are spelled
+  anew). CI now audits every dependency a user can install with pip-audit, so a new advisory fails the build.
 
 - **Logged exceptions carry no message by default** (`LOG_EXCEPTION_MESSAGES`, 17tnw2bu3ac). An exception's
   text can quote a row, an email address or a token, so `bast.logging.JsonFormatter` and the new

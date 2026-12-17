@@ -15,16 +15,17 @@ from collections.abc import Callable
 from types import FrameType
 from typing import Any, Final
 
-import orjson
 from starlette.types import Message
 
-from bast import Bast
+from bast import Bast, _json
 
-BUDGET: Final = 205
+BUDGET: Final = 208
 """Python and C calls per rung 1 request: about 200 since 17tnw2bq7ck (276 before it; 220 before the creep), the
-same on Python 3.12 and 3.13. Tight on purpose: the creep this guards against was a few calls per merge."""
+same on Python 3.12 and 3.13. Tight on purpose: the creep this guards against was a few calls per merge.
+Raised from 205 by 17tnw2bu3tw: orjson was one C call each way; `bast._json` is a Python function around
+pydantic_core's (two calls to write, three to read: the read also scans for numbers past 64 bits)."""
 
-BODY: Final = orjson.dumps({"symbol": "ABC", "quantity": 3})
+BODY: Final = _json.dumps({"symbol": "ABC", "quantity": 3})
 SCOPE: Final[dict[str, Any]] = {
     "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST", "scheme": "http",
     "path": "/api/quote", "raw_path": b"/api/quote", "query_string": b"",

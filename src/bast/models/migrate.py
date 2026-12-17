@@ -1137,6 +1137,60 @@ def quiet_expression_index_warnings(autogen_context: Any, upgrade_ops: Any, sche
     return PriorityDispatchResult.CONTINUE
 
 
+_NO_ACTION_READ: Final = "bast_no_action_read_as_declared"  # set on an impl whose fix-up is wrapped
+_LEFT_OUT_ON_DELETE: Final[dict[str, frozenset[str]]] = {
+    "mssql": frozenset({"set null", "cascade", "restrict"}),
+    "oracle": frozenset({"restrict"}),
+}
+"""Per dialect, the `ondelete` values Bast's DDL leaves out there (`bast.models.on_delete`)."""
+
+
+def _foreign_key_target(fk: Any) -> tuple[str, tuple[str, ...], tuple[str, ...]]:
+    """A foreign key by what it joins: its table, its columns, and the table and column each one references
+    (without a schema, which the database may report and the model leave out)."""
+    return (
+        str(fk.parent.name),
+        tuple(str(key) for key in fk.column_keys),
+        tuple(".".join(str(element.target_fullname).split(".")[-2:]) for element in fk.elements),
+    )
+
+
+def read_no_action_as_declared(
+    conn_fks: Any, metadata_fks: Any, left_out: frozenset[str] = _LEFT_OUT_ON_DELETE["mssql"]
+) -> None:
+    """A reflected key with no ON DELETE (NO ACTION), matched to a model's key whose `ondelete` is one Bast's DDL
+    leaves out on this database (`left_out`: on SQL Server SET NULL, CASCADE and RESTRICT, as Bast runs the
+    action in the flush; on Oracle RESTRICT, which it has not), takes the model's `ondelete`: the database's NO
+    ACTION is what the model asks for. As Alembic's own MySQL fix-up of RESTRICT (`alembic.ddl.mysql`)."""
+    declared = {_foreign_key_target(fk): fk for fk in metadata_fks}
+    for reflected in conn_fks:
+        model_fk = declared.get(_foreign_key_target(reflected))
+        if model_fk is None or reflected.ondelete is not None:
+            continue
+        if model_fk.ondelete is not None and str(model_fk.ondelete).lower() in left_out:
+            reflected.ondelete = model_fk.ondelete
+
+
+def read_sql_server_no_action(autogen_context: Any, upgrade_ops: Any, schemas: Any) -> Any:
+    """Before Alembic compares, on SQL Server and Oracle: its foreign key fix-up (`correct_for_autogen_foreignkeys`)
+    on this migration context's impl also runs `read_no_action_as_declared`, so a model's `on_delete` that the
+    database's key cannot hold is not a change there. Only that impl instance is wrapped, and only once."""
+    migration_context = autogen_context.migration_context
+    impl = getattr(migration_context, "impl", None)
+    left_out = None if impl is None else _LEFT_OUT_ON_DELETE.get(impl.dialect.name)
+    if impl is None or left_out is None or getattr(impl, _NO_ACTION_READ, False):
+        return PriorityDispatchResult.CONTINUE
+    alembic_fixup = impl.correct_for_autogen_foreignkeys
+
+    def correct_for_autogen_foreignkeys(conn_fks: Any, metadata_fks: Any) -> None:
+        alembic_fixup(conn_fks, metadata_fks)
+        read_no_action_as_declared(conn_fks, metadata_fks, left_out)
+
+    setattr(impl, "correct_for_autogen_foreignkeys", correct_for_autogen_foreignkeys)
+    setattr(impl, _NO_ACTION_READ, True)
+    return PriorityDispatchResult.CONTINUE
+
+
 def compare_sqlserver_public_id_keys(autogen_context: Any, upgrade_ops: Any, schemas: Any) -> Any:
     """On SQL Server, the change of a model's public id key from per organization to across the whole table
     (ticket 17tnw2bu6zd), which Alembic cannot see there: SQL Server's dialect does not reflect unique constraints
@@ -1221,5 +1275,6 @@ def _old_public_id_key_drop(table: str, name: str, column: str, *, is_constraint
 _PLAIN_NAME: Final = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 comparators.dispatch_for("schema", priority=DispatchPriority.FIRST)(quiet_expression_index_warnings)
+comparators.dispatch_for("schema", priority=DispatchPriority.FIRST)(read_sql_server_no_action)
 comparators.dispatch_for("schema", priority=DispatchPriority.LAST)(compare_table_schema)
 comparators.dispatch_for("schema", priority=DispatchPriority.LAST)(compare_sqlserver_public_id_keys)

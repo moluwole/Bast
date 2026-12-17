@@ -182,6 +182,13 @@ id (GraphQL `ID`), their answers carry public ids, `notifications`' `next_before
 and a search filter on a belongs-to takes the target's public id, with its facets counted by it. A client that sent or stored an integer for any of them
 sends the public id instead.
 
+### Bast no longer installs orjson
+
+**Likelihood of impact: low.** Bast's JSON is pydantic_core's now (orjson had four advisories with no fixed
+release), and orjson is no longer one of its dependencies. What clients see does not change. If your own code
+imports `orjson` and your project relied on Bast to install it, add it to your own dependencies, or move to
+pydantic_core's `from_json` and `to_json` (installed with Pydantic).
+
 ### Public ids unique across the whole table
 
 **Likelihood of impact: high** for an app with [public ids](../models.md#public-ids) on a model that belongs to
@@ -235,6 +242,27 @@ See [Public ids](../models.md#public-ids).
 - **A name clash is now a startup error.** A result class named like a model, like another result class or like a generated type (`OrderPage`, `OrderInput`) is a `ConfigurationError`. Rename it with `bast.graphql_name`.
 
 Testing helpers follow: `client.call(..., via="graphql")` selects a typed result down through its object fields and maps them back to REST's keys, so `data` is the same on every door for a result that does not refer to itself. A recursive result (a class that holds itself, such as a tree) stops at the first repeat with `{"__typename": ...}`: pass `select=` to compare it to REST.
+
+### `on_delete` on a belongs-to: nothing to do unless you opt in, or run SQL Server with your own `ON DELETE` keys
+
+**Likelihood of impact: none unless you add it, or your app runs on SQL Server and has foreign keys of its own with an `ON DELETE` clause.** A belongs-to can now say what deleting its target does to the
+rows that point at it: `field(on_delete="set_null")`, `"cascade"` or `"restrict"`. See
+[When the target is deleted](../models.md#when-the-target-is-deleted-on_delete). Without the option nothing changes: the foreign key has no
+`ON DELETE` clause, and deleting a record that is still referenced is refused, as before (except on SQLite, where Bast does not enforce
+foreign keys).
+
+Adding `on_delete` to a relation that already has a table is a schema change. Run `panther migration:create`: the
+migration drops the foreign key and creates it again with the clause (on SQLite, through a table rebuild). Then
+run `panther migration:run`. Two changes write no migration, because the database's key stays the same: a change
+between the default and `"restrict"` on MySQL and MariaDB, and any change on SQL Server, where the key stays
+`NO ACTION` and Bast runs the action.
+
+On SQL Server, no foreign key in a Bast app keeps an `ON DELETE` clause any more, your app's own included: a key
+that your migrations create with `ondelete="CASCADE"` or `"SET NULL"` (through `op.create_foreign_key` or a table)
+is now created as `NO ACTION`. A database migrated before this release keeps its clause. A new one, such as a fresh
+install or a CI database, does not, so a delete that cascades in production is refused there. Nothing is deleted
+or changed that would not have been, so it fails closed. If you rely on such a key, declare the relation with
+`on_delete` instead, so that Bast runs the action on SQL Server.
 
 ### User errors: Bast's `UserError` type, and a local `problems.py` can go
 

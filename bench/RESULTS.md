@@ -640,7 +640,22 @@ runner's CPU model, so absolute numbers can be compared like with like by hand.
 [47636681660](https://github.com/moluwole/Bast/actions/runs/47636681660) (2026-12-06, commit `253c64c`, all six
 rungs, `--jobs 10000`, an AMD EPYC 7763 runner with 4 CPUs), committed as is: it has no `provisional` flag, so slower
 ratios fail the build. That job took **47 minutes** of its 90 (rungs 1 to 5 alone take 21 to 23), so `--jobs 10000`
-stays. Its requests/s ratios are within 4% of the median of the seven CI runs below at every row.
+stays. As first committed, its requests/s ratios were within 4% of the median of the seven CI runs below at every row.
+
+Some rows have since been re-taken, each copied as is from a `workflow_dispatch` run on main
+(rows measured together come from one run), with the owner's approval. At those rows the first baseline sat away from the medians of 28
+CI runs. It was high at rungs 2, 5 and 6 approve, and low at jobs/s at concurrency 1.
+
+- **Rung 5:** from run [49779904703](https://github.com/moluwole/Bast/actions/runs/49779904703) (2026-12-16,
+  commit `789fc40`).
+- **Rung 2 and rung 6 approve:** from run
+  [49801957491](https://github.com/moluwole/Bast/actions/runs/49801957491) (2026-12-16, commit `a2edb38`).
+- **Jobs/s at concurrency 1:** from run [49808723367](https://github.com/moluwole/Bast/actions/runs/49808723367)
+  (the same commit).
+- **Jobs/s at concurrency 4:** kept from run 47636681660 on purpose. Its reading in run 49801957491 (0.880) drew
+  high: the gate it implied would have failed 7 of those 28 CI runs, against none for the kept 0.736.
+
+`meta.sources` in the baseline names the run behind each part; the rest of `meta` still describes run 47636681660.
 
 **Why a ratio and not absolute numbers.** Seven bench.yml runs on 2026-12-06 (runs 47628259521, 47629248492,
 47630703962, 47632090645, 47633248200, 47636681660, 47638035812) landed on three CPU models, and the CPU alone moves
@@ -728,7 +743,9 @@ draw, and only the second counts; but a 12% drop on a runner whose runs move by 
 
 To re-baseline: run bench.yml on the integration branch (`workflow_dispatch`), download the `bench-results` artifact
 of that run (never of a pull request's run, whose numbers come from the pull request's code) and commit its
-`bench-results.json` as `bench/ladder/baseline.json`.
+`bench-results.json` as `bench/ladder/baseline.json`. That replaces `meta.sources`, so remove the list of
+re-taken rows under "The baseline". To re-take only part, copy whole measurement groups (a rung, or a jobs row)
+from such a run into the baseline as is, then update `meta.sources` and that list.
 
 A failed run is not lost: the results gathered so far are written next to `--out` as `<name>.partial.json` (for
 example `bench/ladder/results.partial.json`), marked `"partial": true` with the error in `meta`, and `--out` is left
@@ -1266,7 +1283,7 @@ SQLAlchemy's default connection pool on asyncpg.
 
 What the FastAPI side does **not** do: no generic pipeline or registry lookups, no per-request
 Context or contextvars, no ORM identity map or unit of work (SQLAlchemy Core rows only), no event
-bus, no pydantic response validation (it writes JSON directly with orjson, as Bast does), no
+bus, no pydantic response validation (it writes JSON directly, with orjson until 17tnw2bu3tw and with pydantic_core's `to_json` since, as Bast does), no
 GraphQL door, no `via`/actor bookkeeping beyond the audit columns it writes, and no input redaction
 in the audit `inputs`. It is the fastest straightforward way we know to do the same work by
 hand, and a team would normally write less of it carefully. What Bast does not do that a

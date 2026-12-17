@@ -141,11 +141,17 @@ def test_callable_default_sees_earlier_fields() -> None:
     assert Probe.build().name == "mappingproxy"  # read-only
 
 
-def test_unknown_attribute_fails_at_class_definition() -> None:
-    with pytest.raises(TypeError, match="colour"):
+def test_unknown_attribute_fails_at_first_use() -> None:
+    """A default the model does not declare may be an app's extension field, which exists only once the app
+    configures the registry: it is checked at the factory's first use, with the same message."""
 
-        class BadFactory(Factory[Customer]):
-            colour = "red"
+    class BadFactory(Factory[Customer]):
+        colour = "red"
+
+    with pytest.raises(TypeError, match=r"BadFactory\.colour: Customer has no field or relation 'colour'"):
+        BadFactory.build()
+    with pytest.raises(TypeError, match=r"BadFactory\.colour: Customer has no field or relation 'colour'"):
+        BadFactory.build(name="Ada")  # every use refuses it, not only the first
 
     with pytest.raises(TypeError, match="colour"):
         CustomerFactory.build(colour="red")
@@ -154,6 +160,15 @@ def test_unknown_attribute_fails_at_class_definition() -> None:
 
         class NotRelation(Factory[Customer]):
             name = SubFactory(CustomerFactory)
+
+
+async def test_unknown_attribute_fails_at_first_create(database: Database) -> None:
+    class TypoFactory(Factory[Customer]):
+        name = "Ada"
+        is_tset = True
+
+    with pytest.raises(TypeError, match=r"TypoFactory\.is_tset: Customer has no field or relation 'is_tset'"):
+        await TypoFactory.create()
 
 
 def test_helper_methods_are_not_defaults() -> None:
@@ -258,6 +273,40 @@ def test_names_are_exported_lazily() -> None:
 
 class FactoryAccountFields(Model, abstract=True):
     is_test: bool = False
+
+
+class EarlyUserFactory(Factory[User]):
+    """Declared at import, before any app configures the registry with its extensions, as an app's test
+    factories are."""
+
+    email = Sequence(lambda n: f"early{n}@example.test")
+    password_hash = "x"
+    name = "Ada"
+    is_test = True
+
+
+def test_a_factory_declared_before_configure_takes_an_extension_field() -> None:
+    registry.configure(features=frozenset(ALL_FEATURES), extensions={User: (FactoryAccountFields,)})
+
+    assert getattr(EarlyUserFactory.build(), "is_test") is True
+    assert getattr(EarlyUserFactory.build(is_test=False), "is_test") is False
+
+
+async def test_a_factory_declared_before_configure_creates_with_an_extension_default(database: Database) -> None:
+    registry.configure(features=frozenset(ALL_FEATURES), extensions={User: (FactoryAccountFields,)})
+    async with database.engine.begin() as conn:
+        await conn.run_sync(registry.metadata.drop_all)
+        await conn.run_sync(registry.metadata.create_all)
+
+    user = await EarlyUserFactory.create()
+    async with bast.context(actor=bast.system("test"), org=None):
+        found = await User.query().where(is_test=True).get()
+    assert [record.id for record in found] == [user.id]
+
+
+def test_an_extension_default_is_refused_without_the_extension() -> None:
+    with pytest.raises(TypeError, match=r"EarlyUserFactory\.is_test: User has no field or relation 'is_test'"):
+        EarlyUserFactory.build()
 
 
 def _user_factory() -> type[Factory[User]]:

@@ -66,13 +66,20 @@ class Factory[M: Model]:
     _model: ClassVar[type[Model]]
     _declared: ClassVar[dict[str, Any]]
     _count: ClassVar[int]
+    _checked_against: ClassVar[tuple[object, object] | None]
+    """The extension state (`ModelInfo.extension_fields`, `extension_relations`) the defaults were last found
+    valid against (`_check_defaults`); None: not yet."""
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
         model = _model_of(cls)
         cls._model = model
         cls._count = 0
-        allowed, relations = _settable(model)
+        cls._checked_against = None
+        # Only what the model's own declaration answers is checked here: a factory is defined at import, before
+        # an app configures the registry with its extensions (`bast.models.extensions`), so a default naming
+        # anything else may be an extension field. `_check_defaults` checks those at first use.
+        allowed, relations = _settable(model, extensions=False)
         declared: dict[str, Any] = {}
         for klass in reversed(cls.__mro__):
             if klass is not Factory and issubclass(klass, Factory):
@@ -89,11 +96,26 @@ class Factory[M: Model]:
                         )
         cls._declared = declared
         for name, value in declared.items():
+            if name in allowed and isinstance(value, SubFactory) and name not in relations:
+                raise TypeError(f"{cls.__name__}.{name}: a SubFactory needs a belongs-to relation, {name!r} is not a relation")
+        if all(name in allowed for name in declared):
+            cls._checked_against = _extension_state(model)  # nothing for the first use to check
+        _FACTORIES.add(cls)
+
+    @classmethod
+    def _check_defaults(cls) -> None:
+        """Refuse a default the model has no field or relation for, counting the app's extensions: once per
+        configured extension state (a later `configure()` with other extensions checks again)."""
+        state = _extension_state(cls._model)
+        if cls._checked_against is not None and all(a is b for a, b in zip(cls._checked_against, state, strict=True)):
+            return
+        allowed, relations = _settable(cls._model)
+        for name, value in cls._declared.items():
             if name not in allowed:
-                raise TypeError(f"{cls.__name__}.{name}: {model.__name__} has no field or relation {name!r}")
+                raise TypeError(f"{cls.__name__}.{name}: {cls._model.__name__} has no field or relation {name!r}")
             if isinstance(value, SubFactory) and name not in relations:
                 raise TypeError(f"{cls.__name__}.{name}: a SubFactory needs a belongs-to relation, {name!r} is not a relation")
-        _FACTORIES.add(cls)
+        cls._checked_against = state
 
     @classmethod
     def reset_sequences(cls) -> None:
@@ -161,6 +183,7 @@ class Factory[M: Model]:
 
     @classmethod
     def _check_overrides(cls, overrides: Mapping[str, Any]) -> None:
+        cls._check_defaults()
         allowed, _ = _settable(cls._model)
         unknown = sorted(set(overrides) - allowed - BASE_COLUMNS)
         if unknown:
@@ -186,15 +209,23 @@ BASE_COLUMNS: frozenset[str] = frozenset({"id", "created_at", "updated_at"})
 """Columns every model has: an override may set them, a factory default may not."""
 
 
-def _settable(model: type[Model]) -> tuple[set[str], set[str]]:
+def _settable(model: type[Model], *, extensions: bool = True) -> tuple[set[str], set[str]]:
     """What a factory default may name (the model's declared fields, `<relation>_id` columns included,
-    and its belongs-to relations, with those the app's extensions add to a built-in model once the registry
-    is configured: `bast.models.extensions`), and the belongs-to relations alone. Overrides may also name
-    `BASE_COLUMNS`."""
+    and its belongs-to relations, with, unless `extensions` is False, those the app's extensions add to a
+    built-in model once the registry is configured: `bast.models.extensions`), and the belongs-to relations
+    alone. Overrides may also name `BASE_COLUMNS`."""
     info = model.__bast__
-    declared = info.declared_relations | info.extension_relations
+    fields: set[str] = set(info.declared_fields) | (set(info.extension_fields) if extensions else set[str]())
+    declared = info.declared_relations | (info.extension_relations if extensions else {})
     relations = {name for name, relation in declared.items() if relation.kind == "belongs_to"}
-    return set(info.declared_fields) | set(info.extension_fields) | relations, relations
+    return fields | relations, relations
+
+
+def _extension_state(model: type[Model]) -> tuple[object, object]:
+    """The objects `registry.configure()` sets for the model's extensions: replaced at every configure that
+    changes them, so the same objects mean the same extensions."""
+    info = model.__bast__
+    return info.extension_fields, info.extension_relations
 
 
 def _is_helper(klass: type, value: Any) -> bool:

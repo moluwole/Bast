@@ -93,10 +93,10 @@ on, a database or a running app.
     ```
 
     A mistake in the list stops the app when it is built, with a `ConfigurationError` that names the code:
-    one string in place of a list, an unknown or repeated currency, an empty list, a fallback or default that is not in the list, or a
-    country that is not two capital letters. The fallback and each default may also be a `Currency` from the
-    list. `CURRENCIES.get("EUR")` raises `ValueError("Unsupported
-    currency")`.
+    one string, a set (it has no order) or anything else in place of a list, defaults that are not a mapping,
+    an unknown or repeated currency, an empty list, a fallback or default that is not in the list, or a country
+    that is not two capital letters. The fallback and each default may also be a `Currency` from the list.
+    `CURRENCIES.get("EUR")` raises `ValueError("Unsupported currency")`.
 
 5. **Read what a client sent with `clean_amount` and `clean`, in an action that returns problems.** Take
    the amount as a `str`. A JSON number is read through a float, which holds only 15 to 17 significant digits,
@@ -205,7 +205,8 @@ assert LOYALTY.get("PTS") is POINTS
 
 A `Currency` needs a code of three capital ASCII letters and minor units from 0 to 4. Anything else is a
 `ValueError`. Reusing an ISO code with other units or another name is refused by `Currencies`, so it cannot
-disagree with the table.
+disagree with the table. `currency()`, `to_minor`, `from_minor` and `clean_amount` use a `Currency` object as
+given; only `Currencies` checks it against the table.
 
 ## The table and where it comes from
 

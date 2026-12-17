@@ -40,7 +40,15 @@ pip install -e ".[dev,postgres]"
 
 ## Running the checks
 
-CI runs these and every one must pass before a pull request can merge: the tests on Python 3.12 and 3.13 on SQLite, Postgres, MySQL, MariaDB and SQL Server, pyright on 3.12 (its configured `pythonVersion`). Each job runs the suite with `-n auto`, then its `serial` tests one at a time; MySQL and SQL Server, the slowest, are split into two shards on two runners (see [Running the suite the way CI does](#running-the-suite-the-way-ci-does)).
+CI runs these before a pull request can merge: the tests on SQLite, Postgres, MySQL, MariaDB and SQL Server, pyright on 3.12 (its configured `pythonVersion`), and the repository checks (the lockfile, the architecture rules, the docs build and its examples, known advisories). Each test job runs the suite with `-n auto`, then its `serial` tests one at a time; MySQL and SQL Server, the slowest, are split into two shards on two runners (see [Running the suite the way CI does](#running-the-suite-the-way-ci-does)).
+
+**What a pull request runs.** Each database runs on one Python, not both: SQLite on 3.13, Postgres on 3.12, MySQL on 3.12, MariaDB on 3.13 and SQL Server on 3.12, so both versions are covered. A push to `main`, the Sunday schedule and a manual run (Actions > CI > Run workflow, on any branch) run both Pythons on every database. Run it by hand on your branch when you want the full matrix before merging.
+
+**The light-path rule.** A pull request that changes only `docs/**`, `bench/**`, `overrides/**`, `mkdocs.yml` or Markdown files (`*.md`, anywhere) cannot change what the database suites test. There, SQLite (3.13) still runs the whole suite, because many tests read the docs and the benchmarks, and the other databases and `integration` are skipped. If any other file changes, the database suites run. If the list of changed files cannot be read, everything runs.
+
+**Required checks.** `checks`, `typecheck`, `integration` and every `test-*` job report on every pull request. A skipped check counts as passing, so a docs-only pull request is not left waiting on a database it does not run. The `checks` job folds the repository checks into one runner, and `integration` runs the S3, Docker image and mail suites in turn on one runner. `scripts/ci_plan.py` is the source of truth for which Python each database runs on and which paths are light; read it, not this paragraph, if they ever differ.
+
+The Release dry run (`.github/workflows/release.yml`) is not a required check. A pull request runs it only when it changes `src/**`, `pyproject.toml`, `uv.lock`, `README.md`, `LICENSE`, `CHANGELOG.md`, `UPGRADE.md`, `.github/build-constraints.txt`, `scripts/smoke_wheel.py` or the workflow itself. A newer push to a pull request cancels its older CI, Release and Bench runs.
 
 ```sh
 uv run pytest -q        # the test suite, on a throwaway SQLite database

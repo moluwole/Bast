@@ -34,6 +34,11 @@ on:
       - ".github/workflows/bench.yml"
   workflow_dispatch:
 
+# A newer push to a pull request cancels its older ladder run; a manual run is never cancelled.
+concurrency:
+  group: bench-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 

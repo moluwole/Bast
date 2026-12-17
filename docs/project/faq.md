@@ -161,8 +161,9 @@ It is a baseline, not a promise. See [Performance](../architecture/performance.m
 
 ### Is it tested?
 
-Yes: the test suite runs on every pull request on Python 3.12 and 3.13, on SQLite, PostgreSQL,
-MySQL, MariaDB and SQL Server, with Redis for the jobs tests. See [Contributing](contributing.md).
+Yes: the test suite runs on every pull request on SQLite, PostgreSQL, MySQL, MariaDB and SQL Server
+(one Python each; the full matrix of 3.12 and 3.13 runs on every push to `main`), with Redis for
+the jobs tests. See [Contributing](contributing.md).
 
 ### How do I get notified of a release?
 

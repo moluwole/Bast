@@ -47,13 +47,12 @@ from dataclasses import dataclass, field as dataclass_field
 from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, Optional, cast
 
 import strawberry
-import orjson
 from graphql import GraphQLError, OperationType
 from strawberry.scalars import JSON
 from strawberry.schema.schema import StrawberryGraphQLCoreExecutionContext
 from strawberry.types.field import StrawberryField
 
-from bast import policies
+from bast import policies, _json
 from bast._context import Via, open_context
 from bast._naming import camel, snake_case
 from bast.actions import ActionSpec
@@ -351,11 +350,11 @@ def document_key(query: str, variables: dict[str, Any] | None, operation_name: s
     """The part of a subscription's share key that is not its caller: the document as sent, its variables (in
     one canonical spelling) and the operation name. Two subscriptions share an event's execution only when
     this and the caller are equal; anything else that differs (even spelling) runs apart. None (the
-    subscription never shares) for variables that cannot be spelled so: nested deeper than orjson writes,
+    subscription never shares) for variables that cannot be spelled so: nested deeper than `bast._json` writes,
     though the message's JSON parsed."""
     try:
-        spelled = orjson.dumps(variables or {}, option=orjson.OPT_SORT_KEYS)
-    except orjson.JSONEncodeError:
+        spelled = _json.dumps(variables or {}, sort_keys=True)
+    except _json.JSONEncodeError:
         return None
     return (query, spelled, operation_name)
 

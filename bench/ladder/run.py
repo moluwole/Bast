@@ -691,7 +691,7 @@ class Bench:
         info: dict[str, Any] = json.loads(sh("docker", "info", "--format", "{{json .}}"))
         cpu = self.exec_py("grep -m1 'model name' /proc/cpuinfo | cut -d: -f2; true").strip() or self.exec_py("uname -m")
         postgres = self.psql("SHOW server_version")
-        packages = ("Bast", "fastapi", "starlette", "granian", "sqlalchemy", "asyncpg", "pyjwt", "orjson", "celery",
+        packages = ("Bast", "fastapi", "starlette", "granian", "sqlalchemy", "asyncpg", "pyjwt", "pydantic-core", "celery",
                     "redis", "psycopg2-binary")
         script = (
             "import importlib.metadata as m, json, sys; out = {'Python': sys.version.split()[0]}\n"
@@ -814,13 +814,10 @@ def main(argv: list[str] | None = None) -> int:
 
 def tree_dirty(root: Path) -> bool:
     """Whether the checkout at `root` differs from its commit, leaving out what the ladder itself writes:
-    bench/RESULTS.md, bench/ladder/results.json, any failed run's `*.partial.json` under bench/, and the top
-    level's noisy-attempt.json, where bench.yml sets aside a noisy shard's first measurement before measuring
-    again (counting it would mark the retry "(dirty)" and `report merge` would refuse the shards). .gitignore
-    lists it too; the exclusion here also covers a checkout whose .gitignore does not. Nothing reads that file."""
+    bench/RESULTS.md, bench/ladder/results.json and any failed run's `*.partial.json` under bench/. bench.yml's
+    `retry` job keeps the first attempt it reads outside the checkout, so a second attempt is not "(dirty)"."""
     return bool(sh("git", "-C", str(root), "status", "--porcelain", "--", ".", ":!bench/RESULTS.md",
-                   ":!bench/ladder/results.json", ":(exclude,glob)bench/**/*.partial.json",
-                   ":(exclude,top,literal)noisy-attempt.json"))
+                   ":!bench/ladder/results.json", ":(exclude,glob)bench/**/*.partial.json"))
 
 
 def partial_path(out: Path) -> Path:

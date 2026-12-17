@@ -26,6 +26,8 @@ from bast.models.base import Model
 from bast.modules import install_modules
 from bast.testing.database import worker_database_url
 
+from tests.support.selection import is_serial, parse_shard, shard_of
+
 APP_PACKAGES: Final = ("tests.apps.", "bench.ladder.bast_rungs.")
 """The modules `fresh_process` evicts: the test apps' and the benchmark ladder's Bast modules."""
 
@@ -75,13 +77,13 @@ suite proves that with it off nothing changes."""
 
 
 def pytest_configure(config: pytest.Config) -> None:
-    """Under `pytest -n` (pytest-xdist), give each worker its own database (Postgres, MySQL, MariaDB) and Redis db.
+    """Under `pytest -n` (pytest-xdist), give each worker its own database (Postgres, MySQL, MariaDB, SQL Server) and Redis db.
 
     The suite shares one `TEST_DATABASE_URL` database (fixtures create and drop every table in it) and
     one `TEST_REDIS_URL` keyspace (flushed around each Redis test), so parallel workers would wipe each
     other's state. Each worker rewrites both variables before any test reads them: the database becomes
     `<name>_<worker>`, created when missing (`bast.testing.database.worker_database_url`: Postgres,
-    MySQL and MariaDB; SQL Server is refused); Redis gets db `<worker number> + 1`. Serial runs are unchanged."""
+    MySQL, MariaDB and SQL Server); Redis gets db `<worker number> + 1`. Serial runs are unchanged."""
     worker = os.environ.get("PYTEST_XDIST_WORKER")  # gw0, gw1, ... in a worker; unset otherwise
     if not worker:
         return
@@ -91,6 +93,30 @@ def pytest_configure(config: pytest.Config) -> None:
             os.environ[variable] = worker_database_url(database_url, worker)
     if redis_url := os.environ.get("TEST_REDIS_URL"):
         os.environ["TEST_REDIS_URL"] = _worker_redis(redis_url, number)
+
+
+def pytest_addoption(parser: pytest.Parser) -> None:
+    parser.addoption(
+        "--shard",
+        metavar="K/N",
+        help="run only the K-th of N disjoint parts of the collected tests (CI runs each on its own runner)",
+    )
+
+
+@pytest.hookimpl(tryfirst=True)  # before `-m` deselects, so `-m serial` sees the marks added here
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    """Mark the tests of `tests.support.selection.SERIAL` `serial`, and keep only this `--shard`'s tests."""
+    for item in items:
+        if is_serial(item.nodeid):
+            item.add_marker(pytest.mark.serial)
+    value = config.getoption("--shard")
+    if value is None:
+        return
+    index, count = parse_shard(value)
+    kept = [item for item in items if shard_of(item.nodeid, count) == index]
+    if dropped := [item for item in items if shard_of(item.nodeid, count) != index]:
+        config.hook.pytest_deselected(items=dropped)
+    items[:] = kept
 
 
 def _worker_redis(url: str, number: int) -> str:

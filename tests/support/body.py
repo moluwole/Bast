@@ -3,8 +3,9 @@
 from dataclasses import dataclass, field
 from typing import Any
 
-import orjson
 from starlette.types import ASGIApp, Message
+
+from bast import _json
 
 
 @dataclass
@@ -17,7 +18,7 @@ class Sent:
     taken: int = 0
 
     def json(self) -> Any:
-        return orjson.loads(self.body)
+        return _json.loads(self.body)
 
 
 async def drive(

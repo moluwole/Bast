@@ -6,12 +6,11 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 import httpx2
-import orjson
 from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
 from mcp.types import CallToolResult, TextContent
 
-from bast import Bast, Settings, policies
+from bast import Bast, Settings, policies, _json
 from bast.mcp import PATH
 # The personal token actions (`create_mcp_token`, ...) and their model, registered once, at import, outside any
 # test's registry snapshot. Imported first by an app built inside a test, they were registered in its snapshot
@@ -43,7 +42,7 @@ def body(result: CallToolResult) -> Any:
     """The JSON in the single text item of a tool result."""
     [item] = result.content
     assert isinstance(item, TextContent)
-    return orjson.loads(item.text)
+    return _json.loads(item.text)
 
 
 def error(result: CallToolResult) -> dict[str, Any]:

@@ -114,8 +114,8 @@ jobs:
 
   test-mysql-oldest:
     runs-on: ubuntu-latest
-    # 45, not 30: the serial suite reached 30 minutes here (20 on main before search; tests/search runs here in full).
-    # A hang still fails the job.
+    # 45, not 30: the suite reached 30 minutes here when it ran serially (it runs under -n auto now; tests/search
+    # runs here in full). A hang still fails the job.
     timeout-minutes: 45
     services:
       mysql:
@@ -156,12 +156,18 @@ jobs:
           enable-cache: true
           cache-dependency-glob: uv.lock
       - run: uv sync --locked --extra dev --extra mysql
-      - run: uv run pytest -v  # serial: tests/conftest.py gives xdist workers their own database on Postgres only
+      # The suite across every CPU (tests/conftest.py gives each worker its own database, `<name>_gw<n>`, and Redis
+      # db), then its `serial` tests one at a time: they measure time or wait on deadlines (tests/support/selection.py).
+      - name: The tests, in parallel
+        run: uv run pytest -n auto -m "not serial"
+      - name: The timing-sensitive tests, one at a time
+        if: ${{ !cancelled() }}  # after a failure in the parallel step too: its result is still worth seeing
+        run: uv run pytest -m serial
 
   test-mariadb-oldest:
     runs-on: ubuntu-latest
-    # 45, not 30: the serial suite reached 30 minutes here (20 on main before search; tests/search runs here in full).
-    # A hang still fails the job.
+    # 45, not 30: the suite reached 30 minutes here when it ran serially (it runs under -n auto now; tests/search
+    # runs here in full). A hang still fails the job.
     timeout-minutes: 45
     services:
       mariadb:
@@ -199,13 +205,19 @@ jobs:
           enable-cache: true
           cache-dependency-glob: uv.lock
       - run: uv sync --locked --extra dev --extra mysql
-      - run: uv run pytest -v  # serial: tests/conftest.py gives xdist workers their own database on Postgres only
+      # The suite across every CPU (tests/conftest.py gives each worker its own database, `<name>_gw<n>`, and Redis
+      # db), then its `serial` tests one at a time: they measure time or wait on deadlines (tests/support/selection.py).
+      - name: The tests, in parallel
+        run: uv run pytest -n auto -m "not serial"
+      - name: The timing-sensitive tests, one at a time
+        if: ${{ !cancelled() }}  # after a failure in the parallel step too: its result is still worth seeing
+        run: uv run pytest -m serial
 
   test-mssql-oldest:
     # Pinned: Microsoft's apt repository fails its signature check on newer runner images.
     runs-on: ubuntu-24.04
-    # 45, not 30, as ci.yml's test-mssql: the full-text image and the search proofs add about 9 minutes to the serial
-    # suite. A hang still fails the job.
+    # 45, not 30, as ci.yml's test-mssql: the full-text image build and the serial search proofs come before the
+    # suite, which runs under -n auto. A hang still fails the job.
     timeout-minutes: 45
     # SQL Server is not a service container: search needs its Full-Text Search component, which Microsoft's image
     # leaves out, so a step builds scripts/docker/mssql-fts-2017 (FROM the pinned 2017-latest image, 2017 CU31,
@@ -227,6 +239,12 @@ jobs:
       # ubuntu-24.04 ships CPython 3.12.3, whose email parser has a bug the other jobs' newer, uv-managed
       # Python does not: never let uv pick the system interpreter.
       UV_PYTHON_PREFERENCE: only-managed
+      # One list, as in ci.yml's test-mssql (keep the two in step): the proofs step runs it serially, every test
+      # required to run, and the suite's steps deselect it, so no proof runs twice or beside other workers.
+      SQL_SERVER_PROOFS: >-
+        tests/auth/test_refresh_concurrency.py tests/auth/test_refresh_burst.py tests/auth/test_email_identity.py
+        tests/auth/test_many_tokens.py tests/models/test_nullable_unique.py
+        tests/models/test_portable_ordering.py::test_contains_treats_brackets_literally tests/search
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
         with:
@@ -246,7 +264,19 @@ jobs:
           sudo ACCEPT_EULA=Y apt-get install -y msodbcsql18
           odbcinst -q -d -n "ODBC Driver 18 for SQL Server"
       - name: Build SQL Server 2017 with its Full-Text Search component
-        run: docker build -t bast-mssql-fts-2017 scripts/docker/mssql-fts-2017
+        # Microsoft's and Ubuntu's apt mirrors sometimes stall or fail mid-sync. apt gives up on a stalled download
+        # after 30 s and retries it (the Dockerfile); a build that still fails or hangs gets one more try. Budget: 2 tries
+        # of at most 12 minutes (the slowest build seen took 8 and finished) and a 15 s pause fit the step's 25, so one
+        # hung try plus a normal build still leaves the ~20 minutes of tests inside the job's 45.
+        shell: bash
+        timeout-minutes: 25
+        run: |
+          for attempt in 1 2; do
+            timeout 720 docker build -t bast-mssql-fts-2017 scripts/docker/mssql-fts-2017 && exit 0
+            echo "docker build attempt $attempt failed or took over 12 minutes" >&2
+            [ "$attempt" = 2 ] || sleep 15
+          done
+          exit 1
       - name: Start SQL Server
         # The 2017 image has only the old tools, in /opt/mssql-tools: no mssql-tools18, and no -C flag.
         shell: bash
@@ -277,21 +307,30 @@ jobs:
           enable-cache: true
           cache-dependency-glob: uv.lock
       - run: uv sync --locked --extra dev --extra mssql
-      # Keep this list of proofs in step with the one in ci.yml's test-mssql job.
       # tests/search: the full-text DDL, CONTAINSTABLE and ranking on a real full-text index. Its two tests of
       # another database's own DDL (SQLite's triggers, MySQL's collation) skip here by design, so they are left out.
       - name: Live SQL Server proofs (refresh-token row lock and burst, literal [ in contains, exact emails, revoking thousands of tokens, search), never skipped
         shell: bash
         run: |
-          uv run pytest -v -rs tests/auth/test_refresh_concurrency.py tests/auth/test_refresh_burst.py \
-            tests/auth/test_email_identity.py tests/auth/test_many_tokens.py tests/models/test_nullable_unique.py \
-            "tests/models/test_portable_ordering.py::test_contains_treats_brackets_literally" \
-            tests/search \
+          read -ra proofs <<< "$SQL_SERVER_PROOFS"
+          uv run pytest -v -rs "${proofs[@]}" \
             --deselect tests/search/test_tables.py::test_sqlite_triggers_keep_the_index_in_step \
             --deselect tests/search/test_tables.py::test_mysql_text_is_case_insensitive | tee proofs.txt
           if grep -q SKIPPED proofs.txt; then echo "a live SQL Server proof was skipped" >&2; exit 1; fi
-      # tests/search already ran in the proofs step, with every SQL Server test required to run: not twice.
-      - run: uv run pytest -v --ignore=tests/search  # serial: tests/conftest.py gives xdist workers their own database on Postgres only
+      # The proofs (tests/search among them) already ran, each required to run: not twice.
+      # The suite across every CPU (tests/conftest.py gives each worker its own database, `<name>_gw<n>`, and Redis
+      # db), then its `serial` tests one at a time: they measure time or wait on deadlines (tests/support/selection.py).
+      - name: The tests, in parallel
+        shell: bash
+        run: |
+          read -ra proofs <<< "$SQL_SERVER_PROOFS"
+          uv run pytest -n auto -m "not serial" "${proofs[@]/#/--deselect=}"
+      - name: The timing-sensitive tests, one at a time
+        if: ${{ !cancelled() }}  # after a failure in the parallel step too: its result is still worth seeing
+        shell: bash
+        run: |
+          read -ra proofs <<< "$SQL_SERVER_PROOFS"
+          uv run pytest -m serial "${proofs[@]/#/--deselect=}"
 
   # SQLite is not a server, it is the library inside Python, and every Python the other jobs use bundles a recent
   # one. So this job builds SQLite 3.35.5 (the oldest supported: RETURNING and DROP COLUMN) and points the

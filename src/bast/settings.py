@@ -13,7 +13,7 @@ from dotenv import dotenv_values
 from pydantic import AfterValidator, BeforeValidator, Field, SecretStr, ValidationInfo, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
-from bast._client import parse_trusted
+from bast._client import ProxyHeader, parse_trusted
 from bast._net import is_safe_endpoint
 
 
@@ -100,6 +100,11 @@ def _error_codes(value: dict[str, str]) -> dict[str, str]:
                 f"the code shown for {code} must be 1-64 characters: a letter, then letters, digits and _ . : -"
             )
     return value
+
+
+def _lower_case(value: object) -> object:
+    """A header name in any case (`TRUSTED_PROXY_HEADER=Forwarded`), checked against its choices in lower case."""
+    return value.lower() if isinstance(value, str) else value
 
 
 CommaList = Annotated[list[str], NoDecode, BeforeValidator(_comma_list)]
@@ -313,8 +318,13 @@ class Settings(BaseSettings):
     in `CORS_ALLOWED_ORIGINS`'s syntax; a lone `*` is refused (set `CSRF_PROTECTION=false` instead)."""
 
     trusted_proxies: Annotated[str, AfterValidator(_trusted_proxies)] = ""
-    """Reverse proxies whose `X-Forwarded-For` is believed (`TRUSTED_PROXIES`): comma-separated addresses or CIDR
-    ranges. Empty: the socket peer is the client. Read through `bast._client.parse_trusted`."""
+    """Reverse proxies whose `X-Forwarded-For` or `Forwarded` (per `TRUSTED_PROXY_HEADER`) is believed
+    (`TRUSTED_PROXIES`): comma-separated addresses or CIDR ranges. Empty: the socket peer is the client. Read
+    through `bast._client.ClientAddresses`."""
+    trusted_proxy_header: Annotated[ProxyHeader, BeforeValidator(_lower_case)] = "x-forwarded-for"
+    """The one header the trusted proxies write the client's address in (`TRUSTED_PROXY_HEADER`):
+    `x-forwarded-for` or `forwarded` (RFC 7239), in any case. Only that header is read, the other is ignored: a proxy that
+    writes one passes a client's own copy of the other through untouched, so reading both would believe it."""
 
     views_templates_dir: str = "templates"
     """The app's templates (`VIEWS_TEMPLATES_DIR`, the `views` feature), relative to the working directory at startup."""

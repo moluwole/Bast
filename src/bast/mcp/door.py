@@ -245,7 +245,7 @@ async def _call(
         try:
             caller = await resolve_caller(spec, headers, settings, steps=get_hooks().tool_callers, raw_input=arguments)
         except BastError as exc:
-            await audit_refused_caller(spec, headers, settings, exc, "tool", raw_input=arguments)
+            await audit_refused_caller(spec, headers, settings, exc, "tool", raw_input=arguments, client=client)
             raise
         body: bytes = await run_served(
             spec, arguments or {}, caller, via="tool", headers=headers, client=client, render=renderer_of(spec)

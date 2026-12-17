@@ -13,7 +13,7 @@ from starlette.datastructures import Headers
 from starlette.websockets import WebSocket
 
 from bast import policies
-from bast._client import address_bucket, client_address, parse_trusted
+from bast._client import ClientAddresses, address_bucket
 from bast._context import Actor, open_context
 from bast.actions import ActionSpec
 from bast.cors import CorsConfig, parse_origin, url_origin
@@ -120,7 +120,7 @@ class Realtime:
         """Connections not yet authenticated, per client address bucket (`address_bucket`)."""
         self._pending_total = 0
         self._cors = cors
-        self._trusted = parse_trusted(settings.trusted_proxies)
+        self._addresses = ClientAddresses.from_settings(settings)
         self._origin = url_origin(settings.app_url)
         self._records: dict[str, ActionSpec] = {
             spec.resource.__bast__.plural: spec
@@ -164,12 +164,13 @@ class Realtime:
 
     def client_address(self, peer: str | None, headers: Headers) -> str | None:
         """The client's address behind `TRUSTED_PROXIES`, as the rate limiter reads it."""
-        return client_address(peer, headers, self._trusted)
+        return self._addresses.resolve(peer, headers)
 
-    async def resolve(self, headers: Headers, spec: ActionSpec = CONNECT_SPEC) -> Caller:
+    async def resolve(self, headers: Headers, spec: ActionSpec = CONNECT_SPEC, *, client: str | None = None) -> Caller:
         """The caller `headers` stand for, as the doors resolve one for an action that is not public, in a
         request session of its own (with `database`). A refusal is audited under `spec`'s name:
-        `realtime.connect`, or `realtime.recheck` for an open connection's re-check."""
+        `realtime.connect`, or `realtime.recheck` for an open connection's re-check; the entry records the address
+        resolved from `client`, the peer, and `headers`."""
         if has_organization(headers, self.settings) and "organizations" not in get_hooks().features:
             raise organizations_disabled(self.settings)
         hooks = get_hooks()
@@ -181,7 +182,7 @@ class Realtime:
             try:
                 return await run_caller_steps(spec, headers)
             except BastError as exc:
-                await audit_refused_caller(spec, headers, self.settings, exc, "websocket")
+                await audit_refused_caller(spec, headers, self.settings, exc, "websocket", client=client)
                 raise
 
     # --- channels --------------------------------------------------------------------------------------

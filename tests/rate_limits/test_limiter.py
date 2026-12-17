@@ -3,12 +3,12 @@
 import dataclasses
 import logging
 from collections.abc import Mapping, Sequence
+from types import EllipsisType
 from typing import Any
 
 import pytest
 from starlette.datastructures import Headers
 
-from bast._client import parse_trusted
 from bast._context import ANONYMOUS, Actor
 from bast.errors import Busy, RateLimited, RateLimitUnavailable
 from bast.hooks import AuditRecord, get_hooks, install
@@ -73,10 +73,9 @@ def limiter(
     table: Mapping[str, tuple[RateLimit, ...]],
     *,
     fail: Fail = "open",
-    trusted: str = "",
     digest_key: bytes | None = b"k" * 64,
 ) -> Limiter:
-    return Limiter(LimiterConfig(table, store, parse_trusted(trusted), fail, digest_key))
+    return Limiter(LimiterConfig(table, store, fail, digest_key))
 
 
 def call(
@@ -87,10 +86,13 @@ def call(
     organization_id: int | None = None,
     headers: Mapping[str, str] | None = None,
     client: str | None = PEER,
+    client_address: str | None | EllipsisType = ...,
     input: Mapping[str, Any] | None = None,  # noqa: A002
     audited: bool = True,
 ) -> CallInfo:
-    return CallInfo(action, via, actor, organization_id, headers or {}, client, input or {}, audited)
+    """A call; its `client_address` the door resolved is `client` unless given (no trusted proxy)."""
+    address = client if isinstance(client_address, EllipsisType) else client_address
+    return CallInfo(action, via, actor, organization_id, headers or {}, client, address, input or {}, audited)
 
 
 async def refused(lim: Limiter, info: CallInfo) -> RateLimited:
@@ -304,16 +306,12 @@ async def test_spoofed_xff_counts_peer(store: RecordingStore):
     await refused(lim, call(headers={"x-forwarded-for": "192.0.2.2"}))
 
 
-async def test_trusted_proxy_reads_every_forwarded_for_line(store: RecordingStore):
-    lim = limiter(store, {"login": (RateLimit("1/minute", by="ip"),)}, trusted="10.0.0.1")
-
-    def through_proxy(spoofed: str) -> Headers:
-        # The client's own (spoofed) copy first; the proxy adds a second line naming the real client.
-        raw = [(b"x-forwarded-for", spoofed.encode()), (b"x-forwarded-for", b"192.0.2.50")]
-        return Headers(raw=raw)
-
-    await lim.check(call(headers=through_proxy("192.0.2.1"), client="10.0.0.1"))
-    await refused(lim, call(headers=through_proxy("192.0.2.2"), client="10.0.0.1"))
+async def test_ip_counts_the_resolved_address_not_the_peer(store: RecordingStore):
+    # Behind one proxy (the peer), two clients count apart; one client through two proxies counts once.
+    lim = limiter(store, {"login": (RateLimit("1/minute", by="ip"),)})
+    await lim.check(call(client="10.0.0.1", client_address="192.0.2.1"))
+    await lim.check(call(client="10.0.0.1", client_address="192.0.2.2"))
+    await refused(lim, call(client="10.0.0.2", client_address="192.0.2.1"))
 
 
 async def test_audit_first_refusal_only(store: RecordingStore, sink: Sink, caplog: pytest.LogCaptureFixture):
@@ -322,7 +320,9 @@ async def test_audit_first_refusal_only(store: RecordingStore, sink: Sink, caplo
     with caplog.at_level(logging.WARNING, logger="bast.rate_limits"):
         for _ in range(3):
             await refused(lim, call(actor=USER, via="graphql"))
-    assert sink.entries == [AuditRecord(USER, None, "login", "graphql", None, {}, "denied", "RateLimited")]
+    assert sink.entries == [
+        AuditRecord(USER, None, "login", "graphql", None, {}, "denied", "RateLimited", client_address=PEER)
+    ]
     assert len([r for r in caplog.records if r.name == "bast.rate_limits"]) == 3
 
 
@@ -393,7 +393,7 @@ async def test_store_down_open(caplog: pytest.LogCaptureFixture):
 async def test_store_down_warning_repeats_after_a_minute(caplog: pytest.LogCaptureFixture):
     clock = [100.0]
     lim = Limiter(
-        LimiterConfig({"login": (RateLimit("1/minute", by="ip"),)}, DownStore(), (), "open", None),
+        LimiterConfig({"login": (RateLimit("1/minute", by="ip"),)}, DownStore(), "open", None),
         clock=lambda: clock[0],
     )
     with caplog.at_level(logging.WARNING, logger="bast.rate_limits"):

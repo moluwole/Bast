@@ -171,6 +171,7 @@ async def test_cancellation_is_re_raised_and_is_no_outcome(app: Bast, otel: Tele
         organization_id=None,
         headers={},
         client=None,
+        client_address=None,
         input={},
     )
 
@@ -188,7 +189,7 @@ async def test_cancellation_is_re_raised_and_is_no_outcome(app: Bast, otel: Tele
 
 async def test_value_is_returned_unchanged(app: Bast, otel: Telemetry) -> None:
     call = ActionCall(
-        action="obs_value", via="tool", actor=system("test"), organization_id=None, headers={}, client=None, input={}
+        action="obs_value", via="tool", actor=system("test"), organization_id=None, headers={}, client=None, client_address=None, input={}
     )
     sentinel = object()
     calls = 0
@@ -254,6 +255,7 @@ async def test_actor_kind_is_recorded_and_the_actor_id_is_not(otel: Telemetry) -
             organization_id=4321,
             headers={"authorization": "tok-SECRET-456"},
             client="203.0.113.9",
+            client_address="203.0.113.9",
             input={"text": SECRET_TEXT},
         )
 
@@ -275,7 +277,7 @@ async def test_unauthenticated_is_the_outcome_denied(app: Bast, otel: Telemetry)
     from bast.errors import Unauthenticated
 
     call = ActionCall(
-        action="obs_unauth", via="rest", actor=system("test"), organization_id=None, headers={}, client=None, input={}
+        action="obs_unauth", via="rest", actor=system("test"), organization_id=None, headers={}, client=None, client_address=None, input={}
     )
 
     async def refuse() -> Any:
@@ -295,7 +297,7 @@ async def test_an_organization_that_is_not_the_callers_is_the_outcome_denied(app
     from bast.hooks import OrganizationNotFound
 
     call = ActionCall(
-        action="obs_org", via="rest", actor=system("test"), organization_id=1, headers={}, client=None, input={}
+        action="obs_org", via="rest", actor=system("test"), organization_id=1, headers={}, client=None, client_address=None, input={}
     )
 
     async def refuse() -> Any:

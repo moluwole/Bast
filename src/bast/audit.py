@@ -34,6 +34,8 @@ ERROR_LENGTH: Final = 200
 """The `error` column's length; a longer exception class name is cut to it."""
 CREDENTIAL_LENGTH: Final = 200
 """The `credential` column's length; a longer name is cut to it (a token's name is at most this long)."""
+CLIENT_ADDRESS_LENGTH: Final = 45
+"""The `client_address` column's length: the longest IPv6 text form; a longer value (only a non-IP peer can be) is cut to it."""
 
 
 class AuditEntry(Model):
@@ -57,6 +59,8 @@ class AuditEntry(Model):
     """The credential a call came through when it is not the actor itself: a personal MCP token's name."""
     chunks: int | None
     """The chunks a job's `ctx.chunks` loop committed in the attempt; null for anything else."""
+    client_address: str | None = field(max_length=CLIENT_ADDRESS_LENGTH)
+    """The caller's address after the trusted proxies (`ctx.client_address`); null for a job or a call with no network caller."""
 
     class Meta:
         table = "bast_audit_entries"
@@ -113,6 +117,7 @@ async def _write(
     error: str | None,
     credential: str | None,
     chunks: int | None = None,
+    client_address: str | None = None,
 ) -> None:
     """Validate and write one entry; `inputs` is already JSON-clean and redacted."""
     if error is not None and not _ERROR_CLASS.fullmatch(error):
@@ -131,6 +136,7 @@ async def _write(
         error=error if error is None else error[:ERROR_LENGTH],
         credential=credential if credential is None else credential[:CREDENTIAL_LENGTH],
         chunks=chunks,
+        client_address=client_address if client_address is None else client_address[:CLIENT_ADDRESS_LENGTH],
     )
     async with write_session() as session:
         session.add(entry)
@@ -149,6 +155,7 @@ async def record(
     error: str | None = None,
     credential: str | None = None,
     chunks: int | None = None,
+    client_address: str | None = None,
 ) -> None:
     """Write one audit entry in its own transaction and commit it immediately.
 
@@ -157,7 +164,8 @@ async def record(
     secrets inside free-text values are not redacted. `credential` is the name of the credential the
     call came through (never the credential itself); it is a column of its own, so key-based
     redaction does not touch it. `chunks` is the number of chunks a job's `ctx.chunks` loop committed in
-    the attempt, None for anything else.
+    the attempt, None for anything else. `client_address` is the caller's address after the trusted proxies
+    (None for a job); a value longer than the column is cut.
     """
     await _write(
         ctx_actor=ctx_actor,
@@ -170,6 +178,7 @@ async def record(
         error=error,
         credential=credential,
         chunks=chunks,
+        client_address=client_address,
     )
 
 
@@ -191,4 +200,5 @@ class DatabaseAuditSink:
             error=entry.error,
             credential=entry.credential,
             chunks=entry.chunks,
+            client_address=entry.client_address,
         )

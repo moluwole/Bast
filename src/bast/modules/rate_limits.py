@@ -36,7 +36,6 @@ class RateLimitsModule(Module):
 
     @override
     def install(self, app: "Bast", hooks: Hooks) -> None:
-        from bast._client import parse_trusted
         from bast.keys import derived_key
         from bast.modules.auth import MIN_APP_KEY_BYTES
         from bast.actions import displaced, registry
@@ -112,7 +111,6 @@ class RateLimitsModule(Module):
             LimiterConfig(
                 table=table,
                 store=store,
-                trusted=parse_trusted(settings.trusted_proxies),
                 fail=settings.rate_limit_fail,
                 digest_key=digest_key,
                 shared=shared_counters(limited),

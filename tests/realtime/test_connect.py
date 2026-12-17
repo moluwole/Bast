@@ -254,7 +254,7 @@ async def test_shutdown_closes_every_connection_1001(shop: ShopFactory) -> None:
 async def test_an_unexpected_error_while_authenticating_closes_1011(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
     from bast.realtime.runtime import Realtime
 
-    async def fail(self: Realtime, headers: object) -> None:
+    async def fail(self: Realtime, headers: object, **kwargs: object) -> None:
         raise RuntimeError("secret")
 
     monkeypatch.setattr(Realtime, "resolve", fail)

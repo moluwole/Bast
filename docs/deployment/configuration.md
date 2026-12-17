@@ -368,6 +368,7 @@ QUEUE_DRIVER=redis
 REDIS_URL=redis://:change-me@redis.internal:6379/0
 RATE_LIMIT_STORE=redis
 TRUSTED_PROXIES=10.0.0.0/8
+# TRUSTED_PROXY_HEADER=forwarded   # only if your proxy writes Forwarded, not X-Forwarded-For
 APP_URL=https://api.example.com
 MAIL_MAILER=smtp
 MAIL_HOST=smtp.example.com

@@ -95,3 +95,19 @@ async def test_a_refused_post_is_audited_as_denied(app: Bast, world: World) -> N
         [entry] = await AuditEntry.where(action="touch_organization").get()
     assert (entry.outcome, entry.error, entry.organization_id) == ("denied", "PolicyDenied", None)
     assert entry.inputs == {"claimed_organization": str(world.other_org)}
+
+
+async def test_a_refused_post_records_the_client_address(tmp_path: Path) -> None:
+    """Behind a trusted proxy (the test transport's peer, 127.0.0.1), the refusal records the forwarded client."""
+    define()
+    async for app in built_app(tmp_path, trusted_proxies="127.0.0.1"):
+        world = await make_world()
+        async with browser(app) as client:
+            client.headers["X-Forwarded-For"] = "198.51.100.7"
+            await sign_in(client, "solo@x.io")
+            token = csrf_from((await client.get("/change-password")).text)
+            response = await client.post(f"/touch/{world.other_org}", data={"_csrf": token})
+        assert response.status_code == 404
+        async with context(actor=SYSTEM, org=None):
+            [entry] = await AuditEntry.where(action="touch_organization").get()
+        assert (entry.outcome, entry.client_address) == ("denied", "198.51.100.7")

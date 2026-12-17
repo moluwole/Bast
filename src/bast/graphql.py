@@ -1216,7 +1216,9 @@ class _RequestContext(_LoadContext):
             outcome = self._resolved[key]
         if isinstance(outcome, BastError):
             # Each refused root field is its own attempt, so each is audited (mutations only).
-            await audit_refused_caller(spec, headers, self._settings, outcome, "graphql", raw_input=raw)
+            await audit_refused_caller(spec, headers, self._settings, outcome, "graphql", raw_input=raw,
+                client=self.request.client.host if self.request.client else None,
+            )
             raise outcome
         return Caller(outcome.actor, outcome.organization_id, credential_id=outcome.credential_id)
 

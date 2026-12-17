@@ -710,6 +710,7 @@ reference](../reference/testing.md#graphql-subscriptions).
   "Subscriptions are served over WebSocket at /graphql."
 - **No `subscriptions-transport-ws`** (the older protocol, subprotocol `graphql-ws`). Only
   `graphql-transport-ws`.
+- **No actions, so no `ctx`.** The GraphQL WebSocket runs subscriptions only; actions are not called over it. Its connection limit counts the client address after `TRUSTED_PROXIES`, as the other doors do.
 - **No credential in the URL or the handshake headers.** Only `connection_init` carries one.
 
 ## Common errors

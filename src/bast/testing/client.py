@@ -259,7 +259,8 @@ class TestClient:
         except BastError as exc:
             # As each door does: a refused caller is audited (for a mutating action) before the answer.
             await audit_refused_caller(
-                spec, Headers(headers=await self._headers()), self.app.settings, exc, "internal", raw_input=values
+                spec, Headers(headers=await self._headers()), self.app.settings, exc, "internal", raw_input=values,
+                client=None,  # an internal call has no network peer
             )
             return internal_error(exc)
         return await call_internal(

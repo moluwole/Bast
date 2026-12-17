@@ -29,7 +29,6 @@ def test_the_soft_delete_module_exists() -> None:
     assert SOFT_DELETE in bast_modules()
 
 
-@_stamps_pending
 def test_the_stamps_module_exists() -> None:
     assert STAMPS in bast_modules()
 

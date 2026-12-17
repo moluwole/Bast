@@ -135,6 +135,10 @@ class ModelInfo:
     """`Meta.cached`: the cache of the generated `list` and `get`, by operation."""
     subscriptions: tuple[Literal["created", "updated", "deleted"], ...] = ()
     """`Meta.subscriptions`: the changes a client may subscribe to over GraphQL."""
+    stamps: frozenset[str] = frozenset()
+    """The belongs-to relations stamped with the acting user at the flush (`created_by`, `updated_by`): the names
+    every class in the model's MRO lists in `__bast_stamps__` (`bast.auth.CreatedBy`, `bast.auth.UserStamps`), each
+    checked to be a nullable belongs-to to `User` with `on_delete="set_null"`. Never a door input (`bast.crud`)."""
     search: "SearchSpec | None" = None
     """`Meta.search`: what is searched, filtered and faceted, checked at declaration."""
     declared_public_id: str | None = None
@@ -717,6 +721,7 @@ def _declare(cls: type[Model], *, abstract: bool = False) -> None:
     record = own_entries(cls)  # before the defaults are removed below
     entries = collect(cls, is_abstract_model=is_abstract, is_model=lambda klass: issubclass(klass, Model), evaluate=_evaluate)
     fields, relations, search, table_schema = _parse(cls, entries, meta, abstract=abstract)
+    stamps = _stamps(cls, fields, relations)
 
     # Everything is validated: record the declaration (`registry.configure()` builds a concrete model's table).
     for entry in record:
@@ -739,11 +744,41 @@ def _declare(cls: type[Model], *, abstract: bool = False) -> None:
         tools=meta.tools,
         cached=meta.cached,
         subscriptions=meta.subscriptions,
+        stamps=stamps,
         search=search,
         declared_public_id=meta.public_id,
         table_schema=table_schema,
     )
     registry.register(cls)
+
+
+STAMP_TARGET: Final = "User"
+"""The model every stamp references: the built-in user (`bast.auth.models.User`), named, never imported here."""
+
+
+def _stamps(cls: type, fields: dict[str, FieldSpec], relations: "dict[str, Relation]") -> frozenset[str]:
+    """The stamps `cls` declares or inherits (every `__bast_stamps__` in its MRO), each checked to be a nullable
+    belongs-to to `User` with `on_delete="set_null"`: a stamp holds a user's id, or nothing once that user is gone."""
+    names = frozenset[str]().union(
+        *(cast("frozenset[str]", vars(klass).get("__bast_stamps__", frozenset[str]())) for klass in cls.__mro__)
+    )
+    for name in sorted(names):
+        relation = relations.get(name)
+        where = f"{cls.__name__}.{name}"
+        if relation is None and name not in fields:
+            raise ConfigurationError(f"{where}: __bast_stamps__ names a stamp with no such field")
+        if (
+            relation is None
+            or relation.kind != "belongs_to"
+            or not relation.nullable
+            or relation.on_delete != "set_null"
+            or relation.target_name != STAMP_TARGET
+        ):
+            raise ConfigurationError(
+                f"{where}: a stamp must be a nullable belongs-to to {STAMP_TARGET} with on_delete='set_null': "
+                f"declare it `{name}: {STAMP_TARGET} | None = field(on_delete=\"set_null\")`"
+            )
+    return names
 
 
 def _where(cls: type, entry: Entry) -> str:

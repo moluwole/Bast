@@ -486,12 +486,79 @@ def _before_flush(session: Session, flush_context: UOWTransaction, instances: It
                 if state.key is None and state.dict.get("organization_id") is None:
                     setattr(obj, "organization_id", org)  # noqa: B010  (not declared on every model)
             _check_references(session, ctx, obj, state)
+    _stamp(session, ctx)  # global and tenant models alike, once every check let the flush through
     run_delete_actions(session)  # last: only a flush every check let through records its delete actions
 
 
 event.listen(BastSession, "before_flush", _before_flush)
 event.listen(BastSession, "after_flush_postexec", fix_up_after_flush)
 event.listen(Model, "before_delete", emulate_delete_actions, propagate=True)
+
+
+_MAX_KEY: Final = 2**63
+"""One past the largest id a key column holds: a larger digit string is not a user's id."""
+
+
+def stamp_user_id(ctx: Context | None) -> int | None:
+    """The user id a write in `ctx` stamps (`ModelInfo.stamps`): the actor's id when it is a user whose id is ASCII
+    digits (a user's primary key), None for every other actor (system, API key, agent, anonymous) and without a
+    context."""
+    actor = None if ctx is None else ctx.actor
+    if actor is None or actor.type != "user" or actor.id is None:
+        return None
+    if not (actor.id.isascii() and actor.id.isdigit()):
+        return None
+    user_id = int(actor.id)
+    return user_id if user_id < _MAX_KEY else None
+
+
+def _stamp(session: Session, ctx: Context | None) -> None:
+    """Stamp the acting user (`stamp_user_id`) on every row the flush writes whose model has stamps:
+    a new row's unset `created_by` and `updated_by`, and a changed row's `updated_by` (`session.is_modified`: a row
+    with nothing to write keeps it). A stamp app code set itself is kept: on a new row, either the `<name>_id` column
+    or the relation holding a record; on a saved row, `updated_by` changed since it was loaded. See `bast.auth.stamps`."""
+    user_id: int | None = None
+    resolved = False
+    deleted = set(session.deleted)
+    for obj in [*session.new, *session.dirty]:
+        if not isinstance(obj, Model) or obj in deleted:
+            continue
+        info = type(obj).__bast__
+        if not info.stamps:
+            continue
+        state: InstanceState[Any] = sa_inspect(obj)
+        new = state.key is None
+        if not new and not session.is_modified(obj):
+            continue
+        if not resolved:
+            user_id, resolved = stamp_user_id(ctx), True
+        for name in ("created_by", "updated_by") if new else ("updated_by",):
+            relation = info.relations.get(name) if name in info.stamps else None
+            if relation is None or relation.column is None:
+                continue
+            if new and (state.dict.get(relation.column) is not None or state.dict.get(name) is not None):
+                continue  # set by app code
+            if not new and _changed(state, relation.column, name):
+                continue  # set by app code on this save
+            _drop_held(session, state, name)
+            setattr(obj, relation.column, user_id)
+
+
+def _drop_held(session: Session, state: InstanceState[Any], name: str) -> None:
+    """Forget the record (or None) relation `name` holds, which would disagree with the id the stamp writes (and, on
+    a new row, write its own over it): it is read again on use, as for a row just loaded."""
+    if name not in state.dict:
+        return
+    if state.key is not None:
+        session.expire(state.obj(), [name])
+        return
+    del state.dict[name]  # pending: nothing to expire to; the relation is simply not loaded
+    state.committed_state.pop(name, None)
+
+
+def _changed(state: InstanceState[Any], *keys: str) -> bool:
+    """Whether any of `keys` (attributes of `state`'s object) changed since it was loaded."""
+    return any(key in state.attrs and state.attrs[key].history.has_changes() for key in keys)
 
 
 def _check_organization(ctx: Context | None, obj: Model, state: InstanceState[Any]) -> int:

@@ -13,6 +13,7 @@ if TYPE_CHECKING:
     from bast.actions import Action, ActionSpec
     from bast.app import Bast
     from bast.audit import AuditEntry
+    from bast.auth.stamps import CreatedBy, UserStamps
     from bast.errors import (
         BastError,
         ConfigurationError,
@@ -56,6 +57,7 @@ _EXPORTS: Final[dict[str, str]] = {
     "CallNext": "bast._action_chain",
     "Check": "bast.models",
     "ConfigurationError": "bast.errors",
+    "CreatedBy": "bast.auth.stamps",
     "CredentialExpired": "bast.errors",
     "Context": "bast._context",
     "ErrorCodes": "bast.problems",
@@ -86,6 +88,7 @@ _EXPORTS: Final[dict[str, str]] = {
     "Unauthenticated": "bast.errors",
     "Upload": "bast.uploads",
     "UserError": "bast.problems",
+    "UserStamps": "bast.auth.stamps",
     "context": "bast._context",
     "daily": "bast.jobs",
     "every_minutes": "bast.jobs",
@@ -105,7 +108,9 @@ _EXPORTS: Final[dict[str, str]] = {
 
 
 # Modules backed by the database extra (SQLAlchemy): importing one without it names the extra to install.
-_DATABASE_MODULES: Final[frozenset[str]] = frozenset({"bast.models", "bast.models.query", "bast.audit"})
+_DATABASE_MODULES: Final[frozenset[str]] = frozenset(
+    {"bast.models", "bast.models.query", "bast.audit", "bast.auth.stamps"}
+)
 
 
 def __getattr__(name: str) -> Any:
@@ -144,6 +149,7 @@ __all__ = [
     "CallNext",
     "Check",
     "ConfigurationError",
+    "CreatedBy",
     "CredentialExpired",
     "Context",
     "ErrorCodes",
@@ -174,6 +180,7 @@ __all__ = [
     "Unauthenticated",
     "Upload",
     "UserError",
+    "UserStamps",
     "__version__",
     "context",
     "daily",

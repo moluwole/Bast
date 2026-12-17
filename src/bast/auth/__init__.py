@@ -48,6 +48,7 @@ from bast.auth.policies import MANAGER_ROLES, is_verified  # importing it regist
 from bast.auth.passwords import hash_password, verify_password
 from bast.auth.credentials import BUILTIN_CREDENTIALS, BuiltinCredentials, Credential, CredentialStep
 from bast.auth.request import AuthStep, Headers, resolve_request
+from bast.auth.stamps import CreatedBy, UserStamps
 from bast.auth.verification import (  # importing it registers the verification actions
     ChangeEmail,
     ConfirmEmail,
@@ -74,6 +75,7 @@ __all__ = [
     "ChangePassword",
     "ConfirmEmail",
     "CreateApiKey",
+    "CreatedBy",
     "Credential",
     "CredentialStep",
     "EmailVerification",
@@ -94,6 +96,7 @@ __all__ = [
     "SignOutEverywhere",
     "User",
     "UserRole",
+    "UserStamps",
     "decode_access_claims",
     "decode_access_token",
     "hash_password",

@@ -1,6 +1,6 @@
 # FAQ
 
-Short answers, each from what Bast does today. Where an answer needs more, it links to the page
+Short answers, each taken from what Bast does today. Where an answer needs more, it links to the page
 that has it.
 
 ## For newcomers

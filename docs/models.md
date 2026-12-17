@@ -355,7 +355,7 @@ in that order.
 There is no `config/app.py` setting for this: that file is read before your models are imported. Pass the
 argument to `Bast()`; `panther run` and the migrations load that app, so both see it.
 
-### The rules
+### Rules for extension fields
 
 - **The keys are `User`, `Organization` and `Membership` themselves**, imported from `bast.auth.models` and
   `bast.organizations.models`. Any other key is refused. `Organization` and `Membership` need the
@@ -365,10 +365,12 @@ argument to `Bast()`; `panther run` and the migrations load that app, so both se
 - **An extension adds new names only.** A name the model already has (a field, a relation, a `<relation>_id`
   column), or that another of its extensions already added, is refused, even when declared the same way:
   `User.email (from AccountFields): User already has email; an extension adds new fields only`.
-- **Every field is nullable or has a default.** Bast creates these rows itself (Register, AcceptInvitation,
-  AddMember) and knows nothing of your fields. A `NOT NULL` field without a default is refused, and so is a
-  belongs-to without `| None`: `User.phone_number (from AccountFields): an extension field must be nullable or
-  have a default, because Bast creates User rows itself`.
+- **Every field is nullable or has a default.** Bast creates these rows itself, and knows nothing of your
+  fields: `register` (a user, and with `organizations` an organization and a membership), `accept_invitation`
+  (a user, and a membership), `panther users:grant` (a membership) and the test seed `client.users.create`. A
+  `NOT NULL` field without a default, such as `phone: str`, is refused, and so is a belongs-to without `| None`:
+  `User.phone (from AccountFields): an extension field must be nullable or have a default, because Bast creates
+  User rows itself`.
 - **`Meta` holds only `indexes` and `checks`.** They are added after the model's own, and their names are made
   from its table (`ck_organizations_onboarding_step_positive`). Any other option belongs to the model:
   `AccountFields.Meta.expose: an extension can set only indexes and checks; User owns expose`.
@@ -386,7 +388,9 @@ whose value is an `int` or a `str` (`kind: str = field(default=Kind.RETAIL, max_
 The other defaults are not written to the database: a `str` with no `max_length` (a `TEXT` column, on which
 MySQL and MariaDB refuse a default), a factory such as `uuid4`, a `Decimal`, a `float`, a date and JSON. Bast
 still fills them on the rows it creates. But adding such a `NOT NULL` column to a table that has rows fails, so
-the migration needs a data step: add the column nullable, fill it, then make it `NOT NULL`.
+the migration needs a data step: add the column nullable, fill it, then make it `NOT NULL`. The last step goes
+through `batch_alter_table`, because SQLite cannot change a column in place; the other databases run it as a
+plain `ALTER`.
 
 ```python
 # migrations/versions/..._add_organization_notes.py, edited by hand
@@ -397,7 +401,8 @@ from alembic import op
 def upgrade() -> None:
     op.add_column("organizations", sa.Column("notes", sa.Text(), nullable=True))
     op.execute("UPDATE organizations SET notes = ''")
-    op.alter_column("organizations", "notes", existing_type=sa.Text(), nullable=False)
+    with op.batch_alter_table("organizations") as batch:
+        batch.alter_column("notes", existing_type=sa.Text(), nullable=False)
 ```
 
 Taking an extension or a field away drops its column at the next `migration:create`, with the usual warning.
@@ -416,8 +421,13 @@ The fields are fields of the model, in code and on every door:
 ```python
 from typing import cast
 
-from bast import Action, Context
+from bast import Action, Actor, Context, policy
 from bast.auth.models import User
+
+
+@policy("users.test_accounts")
+def see_test_accounts(actor: Actor, record: object | None = None) -> bool:
+    return actor.has_role("owner")
 
 
 class TestAccounts(Action):
@@ -469,8 +479,13 @@ puts `organization_id` first in the index (the generated name would pass the 63-
 ```python
 from typing import cast
 
-from bast import Action, Context
+from bast import Action, Actor, Context, policy
 from bast.errors import PolicyDenied
+
+
+@policy("warehouses.open")
+def open_warehouse(actor: Actor, record: object | None = None) -> bool:
+    return actor.type == "user"
 
 
 class OpenWarehouse(Action):

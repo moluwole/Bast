@@ -32,6 +32,22 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   `RateLimited` entry included: a migration is needed (see the upgrade guide), and the address is personal data.
   `AuditRecord` gains `client_address`, defaulted to `None`. `ActionCall` and the limiter's call leave `client`
   and `client_address` out of `repr`, and `AuditRecord` leaves out `client_address`.
+- **`on_delete` on a belongs-to** (17tnw2bu798). `field(on_delete="set_null" | "cascade" | "restrict")` says what
+  deleting the target does to the rows that point at it: null their reference and keep them, delete them (and on
+  down), or refuse. Without it nothing changes. `set_null` on a relation that is not optional is a
+  `ConfigurationError` at start-up. PostgreSQL, MySQL and MariaDB run the action through the foreign key's
+  `ON DELETE` clause; on SQLite (whose foreign keys Bast does not enforce) and SQL Server (whose key stays
+  `NO ACTION`) Bast runs it in the delete's flush, so the result is the same through every door. On SQL Server no
+  foreign key keeps an `ON DELETE` clause, the app's own included: a cascade you write by hand is `NO ACTION`
+  there, and every revision replays on a fresh database whatever the models declare today. `migration:create`
+  writes the clause, and a change to it re-creates the key. The rows the action changes get no audit entry,
+  realtime event or search-index update; the cache tags of their models are invalidated. A tenant model's
+  `cascade` to a global model is a `ConfigurationError` with `organizations` on: it would delete other
+  organizations' rows. See
+  [When the target is deleted](https://bast.readthedocs.io/en/latest/models/#when-the-target-is-deleted-on_delete).
+- **`save()` raises `NotFound` when a row it writes is gone** (17tnw2bu798), for example a child an `on_delete`
+  cascade deleted after it was loaded, or a row another transaction deleted. It used to raise SQLAlchemy's
+  `StaleDataError` (500).
 - **Turning Bast's built-in auth actions off** (`auth_actions` in `config/app.py`, or `Bast(auth_actions=...)`,
   17tnw2btzf1). An app with its own sign-in rules serves its own `login`, `register`, `logout`,
   `request_password_reset` and the rest under the same names: `True` (the default) serves Bast's, `False` serves
@@ -167,6 +183,9 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Changed
 
+- **On SQL Server, no foreign key keeps an `ON DELETE` clause** (17tnw2bu798), the app's own included: a key a
+  migration creates with `ondelete=...` is created `NO ACTION`, and a database migrated before keeps its clause.
+  Declare the relation with `on_delete` so Bast runs the action there. See the upgrade guide.
 - **A public id is unique across the whole table** (17tnw2bu6zd). On a model that belongs to an organization it
   was unique per organization; it is now one key, `uq_<table>_<field>`, so a client can quote an id without its
   organization. Other unique fields stay per organization. A public id must be `read_only` (a slug too), or the

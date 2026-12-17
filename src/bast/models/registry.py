@@ -48,7 +48,7 @@ _orm = _OrmRegistry(metadata=metadata)
 _configured: "tuple[frozenset[str], str | None, dict[type[Model], tuple[type[Model], ...]]] | None" = None
 """The features, public ids and extensions of the last successful `configure()`; None: start over at the next one."""
 _extensions: "dict[type[Model], tuple[type[Model], ...]]" = {}
-"""The extensions `configure()` builds with: the last call's, also while it runs (`configured_extensions`)."""
+"""The extensions of the last successful `configure()` (`configured_extensions`); emptied when it starts over."""
 _built: list[type["Model"]] = []
 """Every model given a table and mapped since the last start-over (registered or not)."""
 _generation = 0
@@ -152,8 +152,8 @@ def configured_public_ids() -> str | None:
 
 
 def configured_extensions() -> "Extensions":
-    """The extensions of the last `configure()`: the abstract models attached to each built-in model, in order
-    (empty when none). While `configure()` runs, the ones it is building with."""
+    """The extensions of the last successful `configure()`: the abstract models attached to each built-in model,
+    in order (empty when none). A refused `configure()` never leaves its own here."""
     return _extensions
 
 
@@ -182,7 +182,6 @@ def configure(
     attached = {target: tuple(added) for target, added in (extensions or {}).items() if added}
     if (features, public_ids, attached) != _configured:
         _start_over()
-    _extensions = attached
     pending = [model for model in models.values() if not model.__bast__.mapped and model.__bast__.enabled(features)]
     if "organizations" in features and any(not model.__bast__.global_model for model in pending):
         organization = models.get("Organization")
@@ -200,7 +199,8 @@ def configure(
     for model, relations in resolved:
         _check_public_references(model, relations)
         _check_cross_organization_cascade(model, relations, features)
-        check_extension_targets(model)
+        if model in parsed:
+            check_extension_targets(model, parsed[model])
 
     from bast.models.base import build_table
 
@@ -225,6 +225,7 @@ def configure(
     _orm.configure()
     _index_referrers()
     _configured = (features, public_ids, attached)
+    _extensions = attached
 
 
 def _set_extensions(model: type["Model"], parsed: "ParsedExtension | None") -> None:

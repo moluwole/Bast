@@ -149,6 +149,52 @@ def test_server_defaults() -> None:
     assert _server_default("memberships", "status") == "active"  # the built-in default stays
 
 
+class Unbounded(Model, abstract=True):
+    plan: str = "free"
+    bounded_plan: str = field(default="free", max_length=20)
+    unbounded_kind: str = Kind.A
+    bounded_choice: Literal["basic", "pro"] = "basic"
+
+
+def test_no_server_default_on_unbounded_text() -> None:
+    """MySQL and MariaDB refuse a literal DEFAULT on a TEXT column (error 1101): a `str` with no max_length is
+    TEXT, so it keeps only its Python default. A Literal is a bounded string (its longest value), so it keeps one."""
+    registry.configure(features=ALL, extensions={User: (Unbounded,)})
+
+    assert _server_default("users", "plan") is None
+    assert _server_default("users", "bounded_plan") == "free"
+    assert _server_default("users", "unbounded_kind") is None
+    assert _server_default("users", "bounded_choice") == "basic"
+    assert isinstance(_table("users").c["plan"].type, sa.Text)
+    assert isinstance(_table("users").c["bounded_choice"].type, sa.String)
+    assert not isinstance(_table("users").c["bounded_choice"].type, sa.Text)
+
+
+def test_a_target_that_is_not_enabled_is_skipped() -> None:
+    registry.configure(features=frozenset({"database", "auth"}), extensions={Organization: (OrgFields,)})
+
+    assert "organizations" not in registry.metadata.tables
+    assert "users" in registry.metadata.tables
+    assert "onboarding_step" not in Organization.__bast__.fields
+
+
+def test_a_refused_configure_does_not_leave_its_extensions_configured() -> None:
+    registry.configure(features=ALL, extensions={User: (AccountFields,)})
+    refused: "Extensions" = {User: (AccountFields,), Membership: _clash_relation()[Membership]}
+    with pytest.raises(ConfigurationError):
+        registry.configure(features=ALL, extensions=refused)
+    assert registry.configured_extensions() == {}
+
+    xt_warehouse = _warehouse()
+
+    class TenantLink(Model, abstract=True):
+        warehouse: xt_warehouse | None  # pyright: ignore[reportInvalidTypeForm]
+
+    with pytest.raises(ConfigurationError, match="belongs to one organization"):  # refused after relations resolve
+        registry.configure(features=ALL, extensions={Membership: (TenantLink,)})
+    assert registry.configured_extensions() == {}
+
+
 def test_check_and_index_named_for_target() -> None:
     registry.configure(features=ALL, extensions={User: (NicknameIndex,), Organization: (OrgFields,)})
 

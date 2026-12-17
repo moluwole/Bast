@@ -188,11 +188,13 @@ BASE_COLUMNS: frozenset[str] = frozenset({"id", "created_at", "updated_at"})
 
 def _settable(model: type[Model]) -> tuple[set[str], set[str]]:
     """What a factory default may name (the model's declared fields, `<relation>_id` columns included,
-    and its belongs-to relations), and the belongs-to relations alone. Overrides may also name
+    and its belongs-to relations, with those the app's extensions add to a built-in model once the registry
+    is configured: `bast.models.extensions`), and the belongs-to relations alone. Overrides may also name
     `BASE_COLUMNS`."""
     info = model.__bast__
-    relations = {name for name, relation in info.declared_relations.items() if relation.kind == "belongs_to"}
-    return set(info.declared_fields) | relations, relations
+    declared = info.declared_relations | info.extension_relations
+    relations = {name for name, relation in declared.items() if relation.kind == "belongs_to"}
+    return set(info.declared_fields) | set(info.extension_fields) | relations, relations
 
 
 def _is_helper(klass: type, value: Any) -> bool:

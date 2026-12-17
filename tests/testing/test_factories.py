@@ -6,9 +6,13 @@ from decimal import Decimal
 import pytest
 
 import bast
+from bast import Model
+from bast.auth.models import User
 from bast.database.engine import Database
+from bast.models import registry
 from bast.organizations.models import Organization
 from bast.testing.factories import Factory, Sequence, SubFactory, reset_all_sequences
+from tests.conftest import ALL_FEATURES
 from tests.support.shop_models import Country, Customer, Order
 
 
@@ -250,3 +254,41 @@ def test_names_are_exported_lazily() -> None:
     assert bast.testing.Sequence is Sequence
     assert bast.testing.SubFactory is SubFactory
     assert bast.testing.reset_all_sequences is reset_all_sequences
+
+
+class FactoryAccountFields(Model, abstract=True):
+    is_test: bool = False
+
+
+def _user_factory() -> type[Factory[User]]:
+    """A User factory naming an extension field: declared once the extension is configured, as an app's
+    factories are once its app is built."""
+
+    class ExtendedUserFactory(Factory[User]):
+        email = Sequence(lambda n: f"user{n}@example.test")
+        password_hash = "x"
+        name = "Ada"
+        is_test = True
+
+    return ExtendedUserFactory
+
+
+def test_a_factory_takes_an_extension_field() -> None:
+    registry.configure(features=frozenset(ALL_FEATURES), extensions={User: (FactoryAccountFields,)})
+    factory = _user_factory()
+
+    assert getattr(factory.build(), "is_test") is True
+    assert getattr(factory.build(is_test=False), "is_test") is False
+
+
+async def test_a_factory_creates_a_record_with_an_extension_field(database: Database) -> None:
+    registry.configure(features=frozenset(ALL_FEATURES), extensions={User: (FactoryAccountFields,)})
+    async with database.engine.begin() as conn:
+        await conn.run_sync(registry.metadata.drop_all)
+        await conn.run_sync(registry.metadata.create_all)
+    factory = _user_factory()
+
+    user = await factory.create(is_test=False)
+    async with bast.context(actor=bast.system("test"), org=None):
+        found = await User.query().where(is_test=False).get()
+    assert [record.id for record in found] == [user.id]

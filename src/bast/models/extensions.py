@@ -21,6 +21,7 @@ whatever models `configure` is given.
 import enum
 from collections.abc import Mapping
 from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 from typing import Any, Final
 
 from bast._naming import snake_case
@@ -41,12 +42,14 @@ ALLOWED_META: Final = frozenset({"indexes", "checks"})
 @dataclass(frozen=True)
 class ParsedExtension:
     """What a target's extensions add to it: fields and relations after its own, the indexes and checks
-    (named for its table) and each NOT NULL constant default's database default (column name to SQL text)."""
+    (named for its table), each NOT NULL constant default's database default (column name to SQL text), and
+    the name of the extension each field and relation comes from (for errors raised later)."""
 
     fields: dict[str, FieldSpec]
     relations: dict[str, Relation]
     schema: TableSchema
     server_defaults: dict[str, str]
+    owners: dict[str, str] = dataclass_field(default_factory=lambda: {})
 
 
 def entries(extension: type[Model]) -> list[Entry]:
@@ -77,6 +80,7 @@ def parse_extension(target: type[Model], extensions: tuple[type[Model], ...]) ->
     indexes: list[Index] = []
     checks: list[Check] = []
     check_names = {check.name for check in info.table_schema.checks}
+    owner_names: dict[str, str] = {}
     for extension in extensions:
         found = entries(extension)
         options = _extension_options(target, extension)
@@ -101,6 +105,10 @@ def parse_extension(target: type[Model], extensions: tuple[type[Model], ...]) ->
                     f"because Bast creates {target.__name__} rows itself"
                 )
         taken |= set(own_fields) | set(own_relations)
+        for name in own_relations:
+            owner_names[name] = owners[name].__name__
+        for name, spec in own_fields.items():
+            owner_names[name] = owners[spec.relation or name].__name__
         fields |= own_fields
         relations |= own_relations
 
@@ -117,7 +125,7 @@ def parse_extension(target: type[Model], extensions: tuple[type[Model], ...]) ->
     server_defaults = {
         name: default for name, spec in fields.items() if (default := server_default(spec)) is not None
     }
-    return ParsedExtension(fields, relations, TableSchema(tuple(indexes), tuple(checks)), server_defaults)
+    return ParsedExtension(fields, relations, TableSchema(tuple(indexes), tuple(checks)), server_defaults, owner_names)
 
 
 def _extension_options(target: type[Model], extension: type[Model]) -> dict[str, Any]:
@@ -135,8 +143,15 @@ def _extension_options(target: type[Model], extension: type[Model]) -> dict[str,
 def server_default(spec: FieldSpec) -> str | None:
     """The database default of an extension column: for a NOT NULL field whose default is a constant
     `bool` ("1"/"0"), `int`, `str` or an enum member whose value is one, that value as text; else None
-    (a factory, a Decimal, a float, a date, JSON keep only their Python default)."""
+    (a factory, a Decimal, a float, a date, JSON keep only their Python default).
+
+    A `str` field with no max_length is a TEXT column, and MySQL and MariaDB refuse a literal DEFAULT on TEXT
+    (error 1101): it gets none, whatever its default (a str-enum member included). A `Literal` is a bounded
+    string (as long as its longest value), so it keeps its default. Adding such a NOT NULL TEXT column to a
+    table with rows needs a data step in the migration."""
     if spec.nullable or spec.relation is not None or not spec.has_default or spec.default_is_factory:
+        return None
+    if spec.python_type is str and spec.max_length is None:  # TEXT: no literal DEFAULT on MySQL / MariaDB
         return None
     value = spec.default
     if isinstance(value, enum.Enum):
@@ -150,16 +165,17 @@ def server_default(spec: FieldSpec) -> str | None:
     return None
 
 
-def check_extension_targets(model: type[Model]) -> None:
-    """Refuse an extension belongs-to of `model` whose target is a tenant model: `model` is shared by every
-    organization, so nothing would keep the link inside one. Called once relations resolve."""
-    for name, relation in model.__bast__.extension_relations.items():
+def check_extension_targets(model: type[Model], parsed: ParsedExtension) -> None:
+    """Refuse an extension belongs-to of `model` (what `parsed` adds to it) whose target is a tenant model:
+    `model` is shared by every organization, so nothing would keep the link inside one. Called once relations
+    resolve."""
+    for name, relation in parsed.relations.items():
         if relation.kind != "belongs_to":
             continue
         target = registry.models.get(relation.target_name)
         if target is None or not target.__bast__.tenant:
             continue
-        owner = _owner(model, name)
+        owner = parsed.owners.get(name, "an extension")
         raise ConfigurationError(
             f"{model.__name__}.{name} (from {owner}): {target.__name__} belongs to one organization, and "
             f"{model.__name__} is shared by all of them, so nothing would keep this link inside one organization. "
@@ -167,11 +183,3 @@ def check_extension_targets(model: type[Model]) -> None:
             f"{name}: {target.__name__} (see \"Linking to an organization's records\" in docs/models.md)"
         )
 
-
-def _owner(model: type[Model], attr: str) -> str:
-    """The name of the abstract model that declares `attr` among `model`'s configured extensions."""
-    for extension in registry.configured_extensions().get(model, ()):
-        for entry in entries(extension):
-            if entry.attr == attr:
-                return entry.owner.__name__
-    return "an extension"

@@ -83,6 +83,17 @@ def find_auth_actions(config_package: str = "config") -> object | None:
     return value
 
 
+def find_organization_actions(config_package: str = "config") -> object | None:
+    """`organization_actions` of `<config_package>.app` as the file has it (checked by `bast.auth.switch` when the app
+    is built): which of Bast's built-in organization actions the app serves. None when it is absent, or there is no
+    such module."""
+    app_config = load_config_module("app", config_package)
+    if app_config is None:
+        return None
+    value: object = getattr(app_config, "organization_actions", None)
+    return value
+
+
 def find_middleware(config_package: str = "config") -> tuple[tuple[object, ...] | None, tuple[object, ...] | None]:
     """`(middleware, action_middleware)` of `<config_package>.app`, found as `find_features` finds it;
     each `None` when the name is absent (or there is no such module). Each must be a list or tuple;

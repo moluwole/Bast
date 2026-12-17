@@ -14,6 +14,33 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Added
 
+- **Money in minor units, and input checks that return problems** (`bast.money`, `bast.validation`, 17tnw2bu95x).
+  `to_minor` turns a `Decimal` or `int` amount into a whole number of the currency's smallest unit (`Decimal("12.34")`
+  USD is 1234, 500 JPY is 500) and `from_minor` turns it back into a `Decimal` with the currency's decimal places.
+  `to_minor` never rounds: more decimal places than the currency has, a non-finite amount, or one beyond
+  `MINOR_UNITS_MAX` (a signed 64-bit column) is a `ValueError`, and a float, str or bool is a `TypeError`.
+  `ISO_4217` is a read-only table of `Currency` objects (code, name, minor units) holding ISO 4217 List One
+  published 2026-09-17: the active codes that have a minor unit, funds codes included, and not the withdrawn ones.
+  `currency()` looks a code up, and you can pass your own `Currency` anywhere a code goes. `Currencies` holds the
+  currencies an app supports, a fallback and a default per country (each a code or a `Currency`), raises
+  `ConfigurationError` for a mistake in that setting, and has `clean`, which returns an `INVALID_INPUT` problem for
+  a code that is not supported.
+  `clean_text` strips a required single-line value, normalises it to NFC, and refuses one that is empty, too long
+  (counted in NFC), or holds a character that is invisible or reorders the text: control characters, lone
+  surrogates, line and paragraph separators, every format character except ZWNJ and ZWJ (direction controls and
+  marks, zero-width spaces, the BOM, soft hyphens, tags, so the England, Scotland and Wales flags too),
+  private-use and unassigned code points, Hangul fillers, the combining grapheme joiner, U+17B4, U+17B5 and the
+  blank Braille pattern, or no letter or digit. A character newer than the running Python's Unicode database
+  counts as unassigned and is refused. Look-alike letters from other scripts, variation selectors and stacked
+  combining marks are not caught.
+  `clean_amount` reads an amount a client sent as a string (`"12.50"`) into minor units exactly, and returns an
+  `INVALID_INPUT` problem, never echoing the input, for anything but plain ASCII decimal text, too many decimal
+  places, an amount beyond `MINOR_UNITS_MAX`, or a negative amount unless allowed; a client sends amounts as
+  strings, because a JSON number is read through a float. `clean_phone_number` returns the number in E.164 form,
+  or an `INVALID_PHONE_NUMBER` problem; only whitespace, `-`, `.` and round brackets are removed. Each returns
+  `(value, problems)` for an action to answer as `user_errors`. See
+  [Store and check money](https://bast.readthedocs.io/en/latest/how-to/money/) and
+  [Checking text and phone numbers](https://bast.readthedocs.io/en/latest/tutorial/validation-and-errors/#checking-text-and-phone-numbers).
 - **The client's address behind trusted proxies** (17tnw2bu79a). `ctx.client_address` gives an action the caller's
   address after `TRUSTED_PROXIES`: the peer, or behind a trusted proxy the client it forwarded. `ActionCall.client_address`
   gives action middleware the same value (`ActionCall.client` stays the peer), and
@@ -60,6 +87,20 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   An app action under a built-in's name keeps that name's built-in rate limits, and `sign_in` shares counters
   with Bast's `login` only. `Bast.auth_actions_off` lists the names turned off. See
   [turning built-in actions off](https://bast.readthedocs.io/en/latest/features/auth/#turning-built-in-actions-off).
+- **Turning Bast's built-in organization actions off** (`organization_actions` in `config/app.py`, or
+  `Bast(organization_actions=...)`, 17tnw2bujpn). An app with its own invitation flow serves its own
+  `invite_member`, `accept_invitation`, `list_members`, `remove_member`, `suspend_member` and `reinstate_member`
+  under the same names: `True` (the default) serves Bast's, `False` serves none, and a dict of names to `True` or
+  `False` turns the names set to `False` off. It is separate from `auth_actions`: `auth_actions=False` does not
+  turn organization actions off. A turned-off action is gone from REST, GraphQL, MCP, realtime and the test client;
+  an app action may take its name and is served once Bast's is off, and while both would be served start-up refuses
+  with a message naming `organization_actions`. Start-up also refuses an unknown name or value,
+  `organization_actions` without the `organizations` feature, and `accept_invitation` off while Bast's
+  `invite_member` stays on with no `accept_invitation` of the app's own, since the invitation mail carries a token
+  nothing could accept, and logs a warning for `invite_member` off with Bast's `accept_invitation` still on. To drop
+  Bast's invitation flow, turn both off. The `Invitation` model, the `invitations` table and its migration stay whatever the switch
+  says. `Bast.organization_actions_off` lists the names turned off. See
+  [turning built-in actions off](https://bast.readthedocs.io/en/latest/features/organizations/#turning-built-in-actions-off).
 - **User errors returned in a result** (`bast.ErrorCodes`, `bast.Problem`, `bast.UserError`, `bast.user_errors`,
   17tnw2bu95w). An action returns the problems a person can fix in a form, field by field, inside its typed
   result: `errors=user_errors([Problem(ErrorCode.SKU_TAKEN, "That SKU is already used", field="sku")])`. Codes

@@ -397,6 +397,89 @@ next periodic re-check (`REALTIME_RECHECK_INTERVAL`, 30 seconds).
 | `An owner cannot be suspended` | 422 | the target is an owner (details: `user_id`) |
 | `Member not found` | 404 | the user is not a member of this organization, or does not exist |
 
+## Turning built-in actions off
+
+An app with its own invitation flow (its own mails, its own rules for who may invite, its own member screens) keeps
+Bast's organizations, memberships and tenant checks and serves its own `invite_member`, `list_members` and the
+rest. It turns Bast's actions of those names off with `organization_actions`, in `config/app.py` or as
+`Bast(organization_actions=...)`. The argument wins over the file.
+
+```python title="config/app.py"
+features = ["database", "auth", "organizations"]
+
+organization_actions = {
+    "invite_member": False,
+    "accept_invitation": False,
+}
+```
+
+To drop Bast's invitation flow, turn **both** `invite_member` and `accept_invitation` off, as the example does.
+`organization_actions` takes:
+
+- `True`, or nothing (the default): every built-in organization action is served, as before.
+- `False`: none is.
+- A dict of action names to `True` or `False`: the names set to `False` are off and the rest stay on.
+
+A turned-off action is gone from every door at once: no REST route, no GraphQL field (nor its result type), no MCP
+tool, no realtime call, and `app.specs` and the test client do not have it. `Bast.organization_actions_off` is the
+set of names turned off.
+
+| Name | GraphQL field | REST (`POST /api` plus) |
+|---|---|---|
+| `invite_member` | `inviteMember` | `/auth/invitations` |
+| `accept_invitation` | `acceptInvitation` | `/auth/invitations/accept` |
+| `list_members` | `listMembers` | `/auth/members/list` |
+| `remove_member` | `removeMember` | `/auth/members/remove` |
+| `suspend_member` | `suspendMember` | `/auth/members/suspend` |
+| `reinstate_member` | `reinstateMember` | `/auth/members/reinstate` |
+
+The switch is separate from [`auth_actions`](auth.md#turning-built-in-actions-off): `auth_actions=False` does not
+turn an organization action off, and `organization_actions=False` leaves the auth actions alone.
+
+**What stays.** The `Organization` and `Membership` models, the organization header and argument, the membership
+check, and the `Invitation` model with its `invitations` table and migration. The table stays whatever the switch
+says, for three reasons: `remove_member` and `suspend_member` still cancel pending invitations in it; a
+table that appeared and disappeared with a switch would make a migration drop data the day someone flipped it; and
+a table nothing writes to stays empty and costs nothing.
+
+Bast's `remove_member` and `suspend_member` delete only rows in Bast's `invitations` table. An app with its own
+invitation store cancels its own invitations itself, for example in handlers of the `member.removed` and
+`member.suspended` events.
+
+**Serving your own under the same name.** An action of yours may take a built-in's name (`class InviteMember(Action)`).
+It is accepted when your module is imported, and served once Bast's is off. While Bast's is still on, both would be
+served, and the app does not start; the message names the switch:
+
+```text
+Action 'invite_member' (myapp.team.InviteMember) has the name of Bast's built-in 'invite_member' action, which this app serves: turn Bast's off with organization_actions={'invite_member': False} (Bast(organization_actions=...) or organization_actions in config/app.py), or give yours another name
+```
+
+A same-name replacement brings its own policy, and must provide the protections Bast's had: the role ceiling on
+`invite_member`, proof of control of an existing account on `accept_invitation`, and `audit_reads` on a member list.
+Bast's built-in rate limits do carry over by name; an `accept_invitation` of yours without a `token` input is
+refused at start-up while `rate_limits` is on, unless it declares its own `rate_limits` or `config/rate_limits.py`
+has an entry for that name (the same rule as [`auth_actions`](auth.md#turning-built-in-actions-off)).
+
+A replacement of `remove_member` or `suspend_member` gives up what Bast's does besides changing the membership,
+unless it does it itself: cancelling the person's invitations (both), deleting their personal MCP tokens in the
+organization (`remove_member`, with the `mcp` feature), and emitting `member.removed` or `member.suspended`, which
+is what closes their open realtime connections and what handlers of those events hear.
+
+**What start-up refuses.** Each of these is a `ConfigurationError` that names where the switch was given
+(`Bast(organization_actions=...)`, or `config/app.py`):
+
+- A bad value, a key that is not a string, a name that is not in the table (the message lists the names), or a
+  value that is not `True` or `False` (`1` and `0` are refused too).
+- `organization_actions` without the `organizations` feature, `True` included.
+- `accept_invitation` off while Bast's `invite_member` stays on and the app has no `accept_invitation` action of its
+  own. The invitation mail carries a token that nothing could accept. Turn `invite_member` off too, or define your
+  own `accept_invitation`.
+
+**What start-up warns about.** `invite_member` off while Bast's `accept_invitation` stays on, and the app has no
+`accept_invitation` of its own, is allowed but logs one warning naming both. Bast's accept stays public, so
+invitations already issued, or rows your own flow writes to `invitations`, can still be accepted, and an invitation
+stays redeemable for up to 7 days. Turn `accept_invitation` off too to drop Bast's invitation flow.
+
 ## Turning organizations on later
 
 If the project already has rows, switching `organizations` on is a data migration, not just a new
@@ -548,6 +631,10 @@ app = Bast(membership_check=membership_check)
 | `The password must be at least 12 characters` | 422 | a new account's password is too short |
 | `A password and a name are needed to create the account` | 422 | no account has the address and `password` or `name` is missing |
 | `This account is disabled` | 422 | the account with the invited address is deactivated |
+| `organization_actions turns Bast's built-in organization actions on or off: it needs the 'organizations' feature` | start-up | add `organizations` to features, or remove `organization_actions` |
+| `... organization_actions must be True, False or a dict of action names to True/False, got ...`, `... organization_actions has no action 'x'; the names are ...` | start-up | fix `organization_actions` ([turning built-in actions off](#turning-built-in-actions-off)) |
+| `... turns Bast's accept_invitation off but serves Bast's invite_member, whose mails link to it: ...` | start-up | turn `invite_member` off too, or define your own `accept_invitation` |
+| `Action 'invite_member' (...) has the name of Bast's built-in 'invite_member' action, which this app serves: ...` | start-up | turn Bast's off with `organization_actions`, or rename yours |
 
 ## Settings
 

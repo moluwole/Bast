@@ -36,6 +36,27 @@ served, as before. Read on only to serve your own `login`, `register` or another
 
 See [Turning built-in actions off](docs/features/auth.md#turning-built-in-actions-off).
 
+### Turning Bast's built-in organization actions off (`organization_actions`)
+
+**Likelihood of impact: none.** Nothing changes for an app that does not use it: every built-in organization action
+is served, as before. Read on only to serve your own invitation or member actions under a built-in's name, as an app
+with its own invite flow does.
+
+- To replace Bast's, turn it off in `config/app.py` (or with `Bast(organization_actions=...)`) and define yours:
+  `organization_actions = {"invite_member": False, "accept_invitation": False}`. `True` serves them all, `False`
+  none. The names are `invite_member`, `accept_invitation`, `list_members`, `remove_member`, `suspend_member` and
+  `reinstate_member`. It is separate from `auth_actions`, which does not turn them off. To drop Bast's invitation
+  flow, turn both `invite_member` and `accept_invitation` off.
+- Turning `invite_member` off alone only logs a start-up warning: Bast's `accept_invitation` stays public, and
+  invitations already issued stay redeemable for up to 7 days.
+- Bast's `remove_member` and `suspend_member` cancel only invitations in Bast's own `invitations` table; an app with
+  its own invitation store cancels its own on the `member.removed` and `member.suspended` events.
+- Turning `accept_invitation` off while Bast's `invite_member` stays on is refused at start-up unless your app has
+  its own `accept_invitation`: the invitation mail carries a token nothing could accept.
+- The `invitations` table, the `Invitation` model and their migration stay either way, so no migration changes.
+
+See [Turning built-in actions off](docs/features/organizations.md#turning-built-in-actions-off).
+
 ### Two default error codes changed, and a setting to rename codes
 
 **Likelihood of impact: medium** for a client that branches on `code`. Two of Bast's default codes changed.
@@ -281,6 +302,19 @@ or changed that would not have been, so it fails closed. If you rely on such a k
 - **A returned problem does not roll back.** As with any result you return, the action's transaction
   commits, and the call is audited as succeeded. If your old code raised to undo a write, or to leave a
   failed sign-in or a refused permission in the audit log, check before writing, or keep raising.
+
+### Money and input checks (`bast.money`, `bast.validation`)
+
+**Likelihood of impact: none.** It adds modules and changes nothing that exists. There is no migration. Read on
+only to use them.
+
+- `bast.money` holds amounts as whole minor units (`to_minor`, `from_minor`), reads an amount a client sent as
+  a string (`clean_amount`), and has the ISO 4217 table (`ISO_4217`, `currency`) and `Currencies`, the
+  currencies an app supports.
+- `bast.validation` has `clean_text` and `clean_phone_number`, which return `(value, problems)` for an action to
+  answer as `user_errors`.
+
+See [Store and check money](docs/how-to/money.md).
 
 ## 2.0.0a1
 

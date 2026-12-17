@@ -43,6 +43,10 @@ See [the database feature](../features/database.md).
 - [Upload and download files](files.md): signed links on the local disk.
 - [Use S3, Spaces or MinIO](s3.md): the same links on an S3-compatible service, and testing with SeaweedFS.
 
+## Money and input
+
+- [Store and check money](money.md): amounts as whole minor units, the ISO 4217 table, the currencies an app supports, and checking a currency code in an action.
+
 ## Operations
 
 - [Write scripts and seeds](scripts-and-seeds.md): use your models outside a request, safely.

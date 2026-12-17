@@ -106,7 +106,8 @@ class ActionSpec:
     """The input field that names the organization the action runs in (see `Action.organization_argument`);
     None: the organization header does."""
     switch: str | None = None
-    """The `auth_actions` name that turns this built-in off (Bast's own actions only); None: not switchable."""
+    """The switch name (`auth_actions` or `organization_actions`) that turns this built-in off (Bast's own actions
+    only); None: not switchable."""
     takes_decimal: bool = False
     """The input holds a `Decimal` somewhere (a parameter, a nested model, a list): REST and MCP read its JSON with
     each number's text kept (`bast._json.loads(..., exact_fractions=True)`), so a decimal sent as a number is exact."""

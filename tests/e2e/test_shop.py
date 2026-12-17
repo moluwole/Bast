@@ -494,7 +494,7 @@ async def test_graphql_describes_object_inputs(client: TestClient) -> None:
 
     assert data["item"]["kind"] == "INPUT_OBJECT"
     fields = {f["name"]: (f["type"]["kind"], f["type"]["ofType"]["name"]) for f in data["item"]["inputFields"]}
-    assert fields == {"sku": ("NON_NULL", "String"), "quantity": ("NON_NULL", "Int"), "unitPrice": ("NON_NULL", "String")}
+    assert fields == {"sku": ("NON_NULL", "String"), "quantity": ("NON_NULL", "Int"), "unitPrice": ("NON_NULL", "Decimal")}
 
 
 @NOT_TOOLS

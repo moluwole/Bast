@@ -12,7 +12,7 @@ Naming (fields and arguments are camelCase: `customer_id` -> `customerId`):
 their record parameters as `<param>Id`. Two fields or types with the same name are a
 `ConfigurationError` when the schema is built.
 
-Types: a model is an object type named after it, with its output fields (`Decimal` as `String`,
+Types: a model is an object type named after it, with its output fields (`Decimal` as the `Decimal` scalar,
 datetimes as `DateTime` in the REST spelling, JSON dicts as `JSON`, `Literal` as `String`), plus a
 field per relation whose target model is itself served through `get` or `list`: belongs-to as a
 nullable object, has-many as a nullable list (at most `max_page_size` records, by id). Every
@@ -121,7 +121,7 @@ from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import date, datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from uuid import UUID
 from tempfile import SpooledTemporaryFile
 from typing import (
@@ -151,8 +151,10 @@ from graphql import (
     FragmentSpreadNode,
     GraphQLError,
     InlineFragmentNode,
+    IntValueNode,
     OperationDefinitionNode,
     SelectionSetNode,
+    StringValueNode,
     ValidationRule,
 )
 from cross_web import AsyncHTTPRequestAdapter
@@ -292,7 +294,54 @@ def _serialize_upload(value: object) -> NoReturn:
     raise TypeError("An upload is an input only")
 
 
+class ScalarRefused(ValueError):
+    """A value one of Bast's scalars refuses: the scalar's name and the rule it broke. Neither holds the value sent."""
+
+    def __init__(self, scalar: str, reason: str) -> None:
+        super().__init__(reason)
+        self.scalar = scalar
+        self.reason = reason
+
+
+_DECIMAL_RULE: Final = "a Decimal is a decimal string or an integer"
+
+
+def _parse_decimal(value: object) -> str:
+    """A `Decimal` argument: an integer, or a string `Decimal` reads and that is finite, as sent."""
+    if isinstance(value, int) and not isinstance(value, bool):
+        return str(value)
+    if isinstance(value, str):
+        try:
+            finite = Decimal(value).is_finite()
+        except InvalidOperation:
+            finite = False
+        if finite:
+            return value
+    raise ScalarRefused("Decimal", _DECIMAL_RULE)
+
+
+def _parse_decimal_literal(node: Any, variables: Mapping[str, Any] | None = None) -> str:
+    if isinstance(node, IntValueNode):
+        return _parse_decimal(int(node.value))
+    if isinstance(node, StringValueNode):
+        return _parse_decimal(node.value)
+    raise ScalarRefused("Decimal", _DECIMAL_RULE)
+
+
+def _serialize_decimal(value: object) -> str:
+    """A `Decimal` result, never with an exponent; a string is a result already in REST's spelling."""
+    if isinstance(value, str):
+        try:
+            value = Decimal(value)
+        except InvalidOperation:
+            raise TypeError("Expected a Decimal") from None
+    if isinstance(value, Decimal) and value.is_finite():
+        return format(value, "f")
+    raise TypeError(f"Expected a Decimal, got {type(value).__name__}")
+
+
 DateTimeScalar = NewType("DateTimeScalar", str)
+DecimalScalar = NewType("DecimalScalar", str)
 DateScalar = NewType("DateScalar", str)
 UploadScalar = NewType("UploadScalar", object)
 
@@ -302,6 +351,13 @@ _SCALARS: Final[dict[object, ScalarDefinition]] = {
         description="An ISO-8601 date and time with its offset (UTC as `Z`).",
         serialize=_passthrough_text,
         parse_value=_parse_text,
+    ),
+    DecimalScalar: strawberry.scalar(
+        name="Decimal",
+        description="A decimal number as a string (`\"12.50\"`), or an integer; never a float.",
+        serialize=_serialize_decimal,
+        parse_value=_parse_decimal,
+        parse_literal=_parse_decimal_literal,
     ),
     DateScalar: strawberry.scalar(
         name="Date", description="An ISO-8601 date.", serialize=_passthrough_text, parse_value=_parse_text
@@ -375,7 +431,7 @@ def _value_type(tp: Any) -> Any:
     if tp is UUID:
         return str
     if tp is Decimal:
-        return str
+        return DecimalScalar
     if tp is datetime:
         return DateTimeScalar
     if tp is date:

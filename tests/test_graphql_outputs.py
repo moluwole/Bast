@@ -215,7 +215,7 @@ def test_list_and_optional_roots() -> None:
 def test_fields_scalars_computed_and_excluded() -> None:
     sdl = sdl_for(action("Answer", Ping))
     fields = block(sdl, "type Ping") + "\n"
-    for line in ("ok: Boolean!", "at: DateTime!", "amount: String!", "meta: JSON!", "doubled: Int!"):
+    for line in ("ok: Boolean!", "at: DateTime!", "amount: Decimal!", "meta: JSON!", "doubled: Int!"):
         assert f"  {line}\n" in fields, line
     assert "hidden" not in fields
     assert '"""Did it answer?"""\ntype Ping {' in sdl

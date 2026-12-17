@@ -103,3 +103,13 @@ class Entry(Action):
 
     async def handle(self, ctx: Context, item: LedgerLine) -> LedgerLine:
         return item
+
+
+class ExponentDecimals(Action):
+    """Answer decimals Python would spell with an exponent."""
+
+    policy = "public"
+    tool = True
+
+    async def handle(self, ctx: Context) -> list[Decimal]:
+        return [Decimal("1E+3"), Decimal("0E-10")]

@@ -9,8 +9,9 @@
 own, with the target's reserved names, as a global model), their `Meta.indexes` and `Meta.checks` (named
 for the target's table) and the database defaults their NOT NULL columns get. `registry.configure` sets
 the result on the target's `ModelInfo` before `apply_features`, so everything after reads the extended
-`fields` and `relations`. `check_extension_targets` refuses a belongs-to whose target is a tenant model,
-once relations resolve.
+`fields` and `relations`. `parse_extension` refuses a belongs-to with `on_delete="cascade"` and a check that
+names one of the target's own columns; `check_extension_targets` refuses a belongs-to whose target belongs to
+one organization (a tenant model, or a global one with an `organization_id`), once relations resolve.
 
 Bast inserts these models' rows itself, without knowing the app's fields, so an extension field must be
 nullable or have a default. An extension adds new names only: never one the target, or another extension
@@ -72,8 +73,9 @@ def parse_extension(target: type[Model], extensions: tuple[type[Model], ...]) ->
     """The fields, relations, schema and database defaults `extensions` add to `target`, checked.
 
     Raises `ConfigurationError` naming `Target.attr (from Owner)` for a name the target or an earlier
-    extension already has, for a field that is NOT NULL with no default, and for a reserved name; and
-    `Owner.Meta.<option>` for any `Meta` option but `indexes` and `checks`."""
+    extension already has, for a field that is NOT NULL with no default, for a belongs-to with
+    `on_delete="cascade"`, and for a reserved name; and `Owner.Meta.<option>` for any `Meta` option but
+    `indexes` and `checks`, and `Owner.Meta.checks` for a check naming one of the target's own columns."""
     info = target.__bast__
     taken: set[str] = {"id", "created_at", "updated_at", *info.declared_fields, *info.declared_relations}
     meta = _Meta(table=info.table_name, plural=info.plural, global_model=True, expose=(), requires=(), excluded_by=())

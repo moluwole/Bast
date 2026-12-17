@@ -342,12 +342,13 @@ Read on only to add columns to Bast's `users`, `organizations` or `memberships` 
 
 See [Adding fields to User, Organization and Membership](../models.md#adding-fields-to-user-organization-and-membership).
 
-### Factory defaults are checked at first use
+### Defaults of User, Organization and Membership factories are checked at first use
 
-**Likelihood of impact: low**, for a test that expects the error when a factory is declared. A factory default
-that names no field of the model is now a `TypeError` at the factory's first `build` or `create`, not when the
-class is declared, because it may name a field an extension adds, which exists only once the app is built. The
-error is the same; only when it is raised moved. See [Factories](../testing/factories.md).
+**Likelihood of impact: low**, for a test that expects the error when a factory of `User`, `Organization` or
+`Membership` is declared. A default of such a factory that names no field of the model is now a `TypeError` at the
+factory's first `build` or `create`, not when the class is declared, because it may name a field an extension
+adds, which exists only once the app is built. The error is the same; only when it is raised moved. A factory of
+any other model is still checked when it is declared. See [Factories](../testing/factories.md).
 
 ### SQL Server: a dropped column with a database default
 

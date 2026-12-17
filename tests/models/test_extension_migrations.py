@@ -246,6 +246,9 @@ def test_adding_extensions_migrates_existing_rows(project: Path) -> None:
 
 
 def test_second_autogenerate_is_empty(project: Path) -> None:
+    """Once the extensions' revision has run, the models and the database agree on the columns, foreign keys,
+    indexes and checks. Database defaults are not compared at all (a changed default writes no revision: see
+    "Defaults and migrations" in docs/models.md), so this says nothing about them."""
     _extend(project)
     _nothing_changed(project, 2)
 

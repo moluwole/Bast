@@ -19,18 +19,24 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   `Membership`, one or a tuple per model: `Bast(model_extensions={User: AccountFields})`. Their fields and
   belongs-tos become columns of the model's own table, after its own fields, and `panther migration:create` adds
   them. There is no `config/app.py` setting. Each field must be nullable or have a default, because Bast creates
-  these rows itself; a belongs-to must be nullable, and may not point at a tenant model. An extension adds new names
-  only, its `Meta` may set only `indexes` and `checks`, and it cannot declare `organization_id`: each of these is a
-  `ConfigurationError` at start-up, as is a key that is not one of the three models, a value that is not an abstract
-  model, or an app without `database` (or without `organizations`, for `Organization` and `Membership`).
+  these rows itself; a belongs-to must be nullable, may not point at a model of one organization (a tenant model, or
+  a global one with an `organization_id`, such as `Membership`, `ApiKey` or `Invitation`), and may not use
+  `on_delete="cascade"`. An extension adds new names only, its `Meta` may set only `indexes` and `checks`, a check
+  may name only extension fields (not the model's own columns), and it cannot declare `organization_id`: each of
+  these is a `ConfigurationError` at start-up, as is a key that is not one of the three models, a value that is not
+  an abstract model, or an app without `database` (or without `auth`, for `User`, or `organizations`, for
+  `Organization` and `Membership`). `panther organizations:backfill` writes each `NOT NULL` extension field's
+  constant default into the organization and memberships it inserts, and refuses a default it cannot write as a
+  constant. `panther migration:create` warns when a revision adds a `NOT NULL` column with no database default to
+  an existing table.
   A `NOT NULL` field whose default is a constant `bool`, `int`, `str` with `max_length`, `Literal` or `str`/`int` enum
   member also gets it as the column's database default, so the migration fills existing rows; other defaults need a
   data step in the migration when the table has rows. The fields are read like any field: as attributes
   (`cast(AccountFields, user).is_test` for pyright), in `User.query().where(is_test=True)`, and in an app action's
   output on REST, GraphQL and MCP, `hidden=True` respected. Bast's own outputs (`list_members`, the tokens of
   `register`, the API-key listings) keep their shape. `client.users.create(..., is_test=True)` and
-  `client.orgs.create(name, **fields)` take extension fields, and a factory's defaults may name them (they are now
-  checked at the factory's first build, not when it is declared). Loading them with the caller comes in a later
+  `client.orgs.create(name, **fields)` take extension fields, and a factory's defaults may name them (a `User`,
+  `Organization` or `Membership` factory's defaults are now checked at its first build, not when it is declared). Loading them with the caller comes in a later
   release. Many-to-many is a tenant sibling model with a unique pair. See
   [Adding fields to User, Organization and Membership](https://bast.readthedocs.io/en/latest/models/#adding-fields-to-user-organization-and-membership).
 - **Money in minor units, and input checks that return problems** (`bast.money`, `bast.validation`, 17tnw2bu95x).

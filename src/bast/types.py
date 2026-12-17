@@ -52,12 +52,17 @@ def parse_bigint(value: object) -> int:
             raise ValueError("A BigInt is an integer, or a string of base-10 digits")
         number = int(value)
     elif isinstance(value, int):
-        number = value
+        number = int(value)  # an `int` subclass (an `IntEnum` member) becomes a plain `int`
     else:
         raise ValueError("A BigInt is an integer, or a string of base-10 digits")  # noqa: TRY004
     if not BIGINT_MIN <= number <= BIGINT_MAX:
         raise ValueError("A BigInt fits 64 bits, as a signed integer")
     return number
+
+
+def bigint_text(value: int) -> str:
+    """A `BigInt` as the base-10 string JSON and GraphQL carry (the function of its JSON-mode serializer)."""
+    return str(value)
 
 
 class _Refused:
@@ -92,7 +97,7 @@ class BigIntSpec(ApiMarker):
         return core_schema.no_info_wrap_validator_function(
             _validate_bigint,
             core_schema.no_info_plain_validator_function(_refuse),
-            serialization=core_schema.plain_serializer_function_ser_schema(str, when_used="json"),
+            serialization=core_schema.plain_serializer_function_ser_schema(bigint_text, when_used="json"),
         )
 
     def __get_pydantic_json_schema__(self, schema: CoreSchema, handler: GetJsonSchemaHandler) -> JsonSchemaValue:

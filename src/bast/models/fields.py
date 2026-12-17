@@ -7,7 +7,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal
-from typing import Any, Final, Literal, Union, get_args, get_origin
+from typing import Annotated, Any, Final, Literal, Union, get_args, get_origin
 
 from sqlalchemy import JSON, BigInteger, Boolean, Date, DateTime, Float, Integer, Numeric, String, Text, func
 from sqlalchemy.dialects import mssql, mysql, oracle
@@ -20,6 +20,7 @@ from sqlalchemy.types import TypeDecorator, TypeEngine
 
 from bast._dialects import MYSQL_FAMILY, NAIVE_UTC
 from bast.errors import ConfigurationError
+from bast.types import ApiMarker, api_marker
 
 DECIMAL_PRECISION: Final = 18
 DECIMAL_SCALE: Final = 2
@@ -126,6 +127,7 @@ class FieldSpec:
     read_only: bool = False  # never client input (ruling R16); set by defaults and action code
     hidden: bool = False  # never output nor a list filter; secrets such as hashes
     requires: str | None = None  # the feature without which the field does not exist
+    api_type: Literal["bigint", "int32", "string"] | None = None  # how a door presents the value (`bast.types`)
 
     @property
     def has_default(self) -> bool:
@@ -251,6 +253,22 @@ def unwrap_optional(annotation: Any) -> tuple[Any, bool]:
             return rest[0], True
         raise UnsupportedType
     return annotation, False
+
+
+def unwrap_field(annotation: Any) -> tuple[Any, bool, ApiMarker | None]:
+    """`unwrap_optional` for a field annotation, through one `Annotated` that carries an `ApiMarker`.
+
+    `BigInt`, `BigInt | None`, `Annotated[int, Int32]` and `Annotated[Decimal, AsString]` give the bare type
+    (`int`, `Decimal`), whether it is optional, and the marker. A marker on any other type is unsupported, and
+    so is an `Annotated` with no marker."""
+    base, nullable = unwrap_optional(annotation)
+    if get_origin(base) is not Annotated:
+        return base, nullable, None
+    marker = api_marker(base)
+    inner = get_args(base)[0]
+    if marker is None or inner is not (Decimal if marker.kind == "string" else int):
+        raise UnsupportedType
+    return inner, nullable, marker
 
 
 def is_json_dict(annotation: Any) -> bool:

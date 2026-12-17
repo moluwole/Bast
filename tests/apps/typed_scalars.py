@@ -1,0 +1,105 @@
+"""A small app (`database`, `mcp`; one global model) whose fields and actions carry the numeric types an API names:
+`BigInt`, `Annotated[int, Int32]` and `Annotated[Decimal, AsString]`, beside plain `int` and `Decimal`.
+
+Every door test of the G39 types serves this module. `Ledger` is listed, read, created and updated; the actions echo
+one value of each type, and `big_int_result` returns a plain `int` that does not fit 32 bits."""
+
+from decimal import Decimal
+from typing import Annotated, Any
+
+from pydantic import BaseModel
+
+from bast import Action, BigInt, Context, Model, policy
+from bast._context import Actor
+from bast.types import AsString, Int32
+
+
+class Ledger(Model):
+    """A row of money and counts."""
+
+    minor: BigInt
+    maybe_minor: BigInt | None = None
+    count: int = 0
+    small: Annotated[int, Int32] = 0
+    amount: Decimal
+    shown: Annotated[Decimal, AsString] = Decimal("0")
+
+    class Meta:
+        global_model = True
+        expose = ["list", "get", "create", "update"]
+        tools = ["list", "get", "create", "update"]
+
+
+@policy("ledgers.list")
+@policy("ledgers.get")
+@policy("ledgers.create")
+@policy("ledgers.update")
+def _anyone(actor: Actor, record: Any | None) -> bool:
+    return True
+
+
+class LedgerLine(BaseModel):
+    """One line of a ledger, as an action's input and output."""
+
+    minor: BigInt
+    amount: Decimal
+
+
+class EchoDecimal(Action):
+    """Answer the decimal sent."""
+
+    policy = "public"
+    tool = True
+
+    async def handle(self, ctx: Context, value: Decimal) -> Decimal:
+        return value
+
+
+class EchoBigint(Action):
+    """Answer the `BigInt` sent."""
+
+    policy = "public"
+    tool = True
+
+    async def handle(self, ctx: Context, value: BigInt) -> BigInt:
+        return value
+
+
+class EchoBigints(Action):
+    """Answer the list of `BigInt`s sent."""
+
+    policy = "public"
+    tool = True
+
+    async def handle(self, ctx: Context, values: list[BigInt]) -> list[BigInt]:
+        return values
+
+
+class EchoInt(Action):
+    """Answer the `int` sent."""
+
+    policy = "public"
+    tool = True
+
+    async def handle(self, ctx: Context, value: int) -> int:
+        return value
+
+
+class BigIntResult(Action):
+    """Answer a plain `int` that does not fit 32 bits."""
+
+    policy = "public"
+    tool = True
+
+    async def handle(self, ctx: Context) -> int:
+        return 2**40
+
+
+class Entry(Action):
+    """Answer the ledger line sent."""
+
+    policy = "public"
+    tool = True
+
+    async def handle(self, ctx: Context, item: LedgerLine) -> LedgerLine:
+        return item

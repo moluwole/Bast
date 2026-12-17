@@ -293,6 +293,13 @@ _JSON_ONLY: Final = ("json", "json-unless-none")
 _SER_JSON_DEFAULTS: Final = {"ser_json_timedelta": "iso8601", "ser_json_temporal": "iso8601", "ser_json_bytes": "utf8", "ser_json_inf_nan": "null"}
 
 
+def _is_bigint_serializer(serializer: dict[str, Any]) -> bool:
+    """`BigInt`'s own JSON-mode serializer: a typed result keeps the `int` in Python mode, and a door writes it as a string."""
+    from bast.types import bigint_text
+
+    return serializer.get("function") is bigint_text
+
+
 def json_only_serializer(core_schema: Any) -> str | None:
     """What, in the core schema of a declared type, Pydantic applies only in JSON mode, which a typed result does
     not (it is dumped in Python mode, then turned into JSON values by `json_values`): a `field_serializer`,
@@ -325,7 +332,11 @@ def json_only_serializer(core_schema: Any) -> str | None:
         serialization = schema.get("serialization")
         if isinstance(serialization, dict):
             serializer = cast(dict[str, Any], serialization)
-            if serializer.get("type") in _SERIALIZERS and serializer.get("when_used") in _JSON_ONLY:
+            if (
+                serializer.get("type") in _SERIALIZERS
+                and serializer.get("when_used") in _JSON_ONLY
+                and not _is_bigint_serializer(serializer)
+            ):
                 where = owner or type_label_of(core_schema)
                 return (
                     f"{where} has a serializer with when_used={serializer['when_used']!r}, which Pydantic applies in "

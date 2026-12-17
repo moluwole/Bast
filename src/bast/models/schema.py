@@ -8,6 +8,7 @@ from pydantic import AwareDatetime, BaseModel, BeforeValidator, ConfigDict, Fiel
 
 from bast._redaction import MODEL_TAG
 from bast.models.fields import DECIMAL_PRECISION, DECIMAL_SCALE, FieldSpec
+from bast.types import BigInt
 
 if TYPE_CHECKING:
     from bast.models.base import Model
@@ -31,7 +32,7 @@ def input_type(spec: FieldSpec, model: "type[Model] | None" = None) -> Any:
     scale, a `datetime` must be timezone-aware, and a belongs-to's `<name>_id` of `model` names its
     target as the target's records are named (`bast.models.ids.record_ref`: its public id when it has one).
     """
-    tp: Any = spec.python_type
+    tp: Any = BigInt if spec.api_type == "bigint" else spec.python_type
     relation = None if model is None or spec.relation is None else model.__bast__.relations.get(spec.relation)
     if relation is not None and relation.target is not None:
         from bast.models.ids import record_ref
@@ -48,7 +49,7 @@ def input_type(spec: FieldSpec, model: "type[Model] | None" = None) -> Any:
 
 
 def _output_type(spec: FieldSpec) -> Any:
-    tp: Any = _OutputDecimal if spec.python_type is Decimal else spec.python_type
+    tp: Any = BigInt if spec.api_type == "bigint" else _OutputDecimal if spec.python_type is Decimal else spec.python_type
     return tp | None if spec.nullable else tp
 
 

@@ -71,6 +71,7 @@ from bast.models.fields import (
     literal_values,
     server_utc_now,
     string_type,
+    unwrap_field,
     unwrap_optional,
 )
 
@@ -810,7 +811,7 @@ def _parse(
             continue
 
         try:
-            inner, nullable = unwrap_optional(annotation)
+            inner, nullable, marker = unwrap_field(annotation)
         except UnsupportedType:
             raise ConfigurationError(f"{where}: unsupported field type {raw!r}") from None
 
@@ -890,6 +891,7 @@ def _parse(
             read_only=options.hidden if options.read_only is None else options.read_only,
             hidden=options.hidden,
             requires=options.requires,
+            api_type=None if marker is None else marker.kind,
         )
 
     clashes = (set(fields) & set(relations)) | (set(fields) & reserved)

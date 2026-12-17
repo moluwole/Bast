@@ -79,3 +79,23 @@ def test_api_marker() -> None:
     assert api_marker(int) is None
     with pytest.raises(ConfigurationError):
         api_marker(Annotated[int, Int32, AsString])
+
+
+def test_bigint_from_an_int_subclass_is_a_plain_int() -> None:
+    import enum
+
+    class Level(enum.IntEnum):
+        HIGH = 5
+
+    result = BIGINT.validate_python(Level.HIGH)
+    assert result == 5
+    assert type(result) is int
+
+
+def test_bigint_validates_json_string_and_number() -> None:
+    assert BIGINT.validate_json('"9223372036854775807"') == 2**63 - 1
+    assert BIGINT.validate_json("9223372036854775807") == 2**63 - 1
+
+
+def test_bigint_dumps_json_as_a_string() -> None:
+    assert BIGINT.dump_json(2**63 - 1) == b'"9223372036854775807"'

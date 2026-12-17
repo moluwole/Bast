@@ -1,5 +1,6 @@
-"""The GraphQL `Decimal` scalar (tests/apps/typed_scalars.py, served over the GraphQL door)."""
+"""The GraphQL `Decimal`, `BigInt` and `Int` scalars (tests/apps/typed_scalars.py, served over the GraphQL door)."""
 
+import logging
 import os
 import sys
 from collections.abc import AsyncIterator
@@ -121,7 +122,8 @@ async def test_schema_has_bigint_scalar(client: httpx.AsyncClient) -> None:
     line = await _fields(client, "LedgerLineInput", "inputFields")
     assert _named(line["minor"]) == ("BigInt", True)
     body = await gql(
-        client, '{ __schema { mutationType { fields { name args { name type { kind name ofType { kind name ofType { kind name ofType { name } } } } } } } } }'
+        client, '{ __schema { mutationType { fields { name type { kind name ofType { kind name ofType { name } } } '
+        'args { name type { kind name ofType { kind name ofType { kind name ofType { name } } } } } } } } }'
     )
     fields = {f["name"]: f for f in body["data"]["__schema"]["mutationType"]["fields"]}
     echo = fields["echoBigints"]["args"][0]["type"]
@@ -130,6 +132,10 @@ async def test_schema_has_bigint_scalar(client: httpx.AsyncClient) -> None:
     assert echo["ofType"]["ofType"]["kind"] == "NON_NULL"
     assert echo["ofType"]["ofType"]["ofType"]["name"] == "BigInt"
     assert _named(fields["echoBigint"]["args"][0]["type"]) == ("BigInt", True)
+    out = fields["echoBigints"]["type"]  # a root field is nullable: `[BigInt!]`
+    assert out["kind"] == "LIST"
+    assert out["ofType"]["kind"] == "NON_NULL"
+    assert out["ofType"]["ofType"]["name"] == "BigInt"
 
 
 async def test_list_filter_uses_bigint(client: httpx.AsyncClient) -> None:
@@ -158,6 +164,9 @@ async def test_bigint_round_trip(client: httpx.AsyncClient) -> None:
     assert listed["data"]["ledgers"]["items"][0]["minor"] == "9223372036854775807"
     filtered = await gql(client, '{ ledgers(minor: "9223372036854775807") { items { minor } } }')
     assert [row["minor"] for row in filtered["data"]["ledgers"]["items"]] == ["9223372036854775807"]
+    small = await gql(client, 'mutation { createLedger(minor: 1, amount: "1") { minor } }')
+    assert small.get("errors") is None, small
+    assert small["data"]["createLedger"]["minor"] == "1"
 
 
 @pytest.mark.parametrize("sent", ['"9223372036854775808"', "1.5", '"1.0"', '"1e3"', "true"])
@@ -181,3 +190,163 @@ def test_bigint_scalar_refusal_holds_no_value() -> None:
         _parse_bigint("98765432109876543210")
     assert "98765432109876543210" not in caught.value.reason
     assert caught.value.scalar == "BigInt"
+
+
+_INT_RULE = "an Int is a whole number from -2147483648 to 2147483647"
+_DECIMAL_RULE = "a Decimal is a decimal string or an integer"
+_BIGINT_RULE = "a BigInt is a whole number from -9223372036854775808 to 9223372036854775807, as a string or an integer"
+
+
+def _only_error(body: dict[str, Any]) -> dict[str, Any]:
+    assert body.get("data") is None, body
+    assert len(body["errors"]) == 1, body
+    error: dict[str, Any] = body["errors"][0]
+    assert error["extensions"]["code"] == "bad_request"
+    return error
+
+
+@pytest.mark.parametrize(
+    ("field", "scalar", "literal", "variable", "rule", "secret"),
+    [
+        ("echoInt", "Int!", "3000000000", 3000000000, _INT_RULE, "3000000000"),
+        ("echoDecimal", "Decimal!", "1.5", 1.5, _DECIMAL_RULE, "1.5"),
+        ("echoBigint", "BigInt!", '"98765432109876543210"', "98765432109876543210", _BIGINT_RULE, "98765432109876543210"),
+    ],
+)
+async def test_int_refusals_name_argument(
+    client: httpx.AsyncClient, field: str, scalar: str, literal: str, variable: Any, rule: str, secret: str
+) -> None:
+    sent = await gql(client, f"mutation {{ {field}(value: {literal}) }}")
+    error = _only_error(sent)
+    assert error["message"] == f"Argument 'value': {rule}"
+    assert secret not in str(sent)
+    sent = await gql(client, f"mutation($v: {scalar}) {{ {field}(value: $v) }}", v=variable)
+    error = _only_error(sent)
+    assert error["message"] == f"Variable '$v': {rule}"
+    assert secret not in str(sent)
+
+
+async def test_refusal_in_input_object_names_argument(client: httpx.AsyncClient) -> None:
+    sent = await gql(client, 'mutation { entry(item: {minor: "98765432109876543210", amount: "1"}) { minor } }')
+    assert _only_error(sent)["message"] == f"Argument 'item': {_BIGINT_RULE}"
+    assert "98765432109876543210" not in str(sent)
+    sent = await gql(client, 'mutation { echoBigints(values: ["1", "98765432109876543210"]) }')
+    assert _only_error(sent)["message"] == f"Argument 'values': {_BIGINT_RULE}"
+    sent = await gql(
+        client,
+        "mutation($i: LedgerLineInput!) { entry(item: $i) { minor } }",
+        i={"minor": "98765432109876543210", "amount": "1"},
+    )
+    assert _only_error(sent)["message"] == f"Variable '$i': {_BIGINT_RULE}"
+    assert "98765432109876543210" not in str(sent)
+    sent = await gql(client, 'mutation { createLedger(amount: "1", minor: "98765432109876543210") { id } }')
+    assert _only_error(sent)["message"] == f"Argument 'minor': {_BIGINT_RULE}"
+    sent = await gql(client, "mutation($v: Int! = 3000000000) { echoInt(value: $v) }")
+    assert _only_error(sent)["message"] == f"Variable '$v': {_INT_RULE}"
+    assert "3000000000" not in str(sent)
+
+
+async def test_int_refusal_beside_other_arguments(client: httpx.AsyncClient) -> None:
+    sent = await gql(client, 'mutation { createLedger(minor: "1", amount: "1", count: 3000000000) { id } }')
+    assert _only_error(sent)["message"] == f"Argument 'count': {_INT_RULE}"
+    assert "3000000000" not in str(sent)
+
+
+async def test_int_refusal_of_a_list_names_no_argument(client: httpx.AsyncClient) -> None:
+    """graphql-core coerces a list or object literal for a scalar from a copy that has no location: the message is
+    the rule alone, still without the value."""
+    sent = await gql(client, "mutation { echoInt(value: [3000000000]) }")
+    assert _only_error(sent)["message"] == _INT_RULE[:1].upper() + _INT_RULE[1:]
+    assert "3000000000" not in str(sent)
+
+
+async def test_refused_variable_used_twice(client: httpx.AsyncClient) -> None:
+    sent = await gql(client, "mutation($v: Int!) { a: echoInt(value: $v) b: echoInt(value: $v) }", v=3000000000)
+    assert _only_error(sent)["message"] == f"Variable '$v': {_INT_RULE}"
+    assert "3000000000" not in str(sent)
+
+
+async def test_int_output_past_32_bits(client: httpx.AsyncClient, caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level(logging.WARNING, logger="bast.graphql"):
+        body = await gql(client, "{ bigIntResult }")
+    assert body["data"] == {"bigIntResult": None}
+    assert len(body["errors"]) == 1, body
+    error = body["errors"][0]
+    assert error["extensions"]["code"] == "internal_error"
+    assert error["message"] == "The value of Query.bigIntResult does not fit Int"
+    assert str(2**40) not in str(body)
+    warnings = [r for r in caplog.records if r.name == "bast.graphql" and r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "Query.bigIntResult" in warnings[0].getMessage()
+    assert str(2**40) not in caplog.text
+
+
+async def test_bigint_output_past_64_bits(client: httpx.AsyncClient, caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level(logging.WARNING, logger="bast.graphql"):
+        body = await gql(client, "{ bigIntOverflow }")
+    assert body["data"] == {"bigIntOverflow": None}
+    assert len(body["errors"]) == 1, body
+    error = body["errors"][0]
+    assert error["extensions"]["code"] == "internal_error"
+    assert error["message"] == "The value of Query.bigIntOverflow does not fit BigInt"
+    assert str(2**63) not in str(body)
+    assert "Query.bigIntOverflow" in caplog.text
+    assert str(2**63) not in caplog.text
+
+
+async def test_int_input_coercions_unchanged(client: httpx.AsyncClient) -> None:
+    for sent in ("1", "-1", "2147483647", "-2147483648"):
+        body = await gql(client, f"mutation {{ echoInt(value: {sent}) }}")
+        assert body.get("errors") is None, body
+        assert body["data"]["echoInt"] == int(sent)
+    body = await gql(client, "mutation($v: Int!) { echoInt(value: $v) }", v=2147483647)
+    assert body["data"]["echoInt"] == 2147483647
+    error = _only_error(await gql(client, "mutation { echoInt(value: 1.0) }"))
+    assert error["message"] == f"Argument 'value': {_INT_RULE}"
+    error = _only_error(await gql(client, 'mutation { echoInt(value: "1") }'))
+    assert error["message"] == f"Argument 'value': {_INT_RULE}"
+
+
+async def test_int_stays_built_in(client: httpx.AsyncClient) -> None:
+    body = await gql(client, '{ __type(name: "Int") { kind name description specifiedByURL } }')
+    assert body["data"]["__type"] == {
+        "kind": "SCALAR",
+        "name": "Int",
+        "description": (
+            "The `Int` scalar type represents non-fractional signed whole numeric values. "
+            "Int can represent values between -(2^31) and 2^31 - 1."
+        ),
+        "specifiedByURL": None,
+    }
+    transport: Any = client._transport  # pyright: ignore[reportPrivateUsage]
+    sdl: str = transport.app.graphql_schema.as_str()
+    assert "scalar Int" not in sdl
+    assert "count: Int!" in sdl
+
+
+def test_graphql_core_int_wording_is_pinned() -> None:
+    """Bast recognises graphql-core's `Int` refusals by their opening words (`_INT_REFUSED`): an upgrade that
+    rewords them fails here, not silently in the doors."""
+    from graphql import GraphQLError, GraphQLInt, parse_const_value
+
+    from bast.graphql import _INT_REFUSED  # pyright: ignore[reportPrivateUsage]
+
+    coerce_input = GraphQLInt.coerce_input_value
+    coerce_literal = GraphQLInt.coerce_input_literal
+    coerce_output = GraphQLInt.coerce_output_value
+    assert coerce_input is not None and coerce_literal is not None and coerce_output is not None
+    refusals = [
+        lambda: coerce_input(3000000000),
+        lambda: coerce_input(1.5),
+        lambda: coerce_input("1"),
+        lambda: coerce_literal(parse_const_value("3000000000")),
+        lambda: coerce_literal(parse_const_value("1.0")),
+        lambda: coerce_literal(parse_const_value('"1"')),
+        lambda: coerce_output(2**40),
+        lambda: coerce_output("abc"),
+    ]
+    for refuse in refusals:
+        with pytest.raises(GraphQLError) as caught:
+            refuse()
+        assert caught.value.message.startswith(_INT_REFUSED), caught.value.message
+        assert caught.value.original_error is None

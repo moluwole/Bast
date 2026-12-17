@@ -147,15 +147,23 @@ from weakref import WeakKeyDictionary
 import strawberry
 from cross_web import HTTPException as StrawberryHTTPException
 from graphql import (
+    BREAK,
     FieldNode,
     FragmentSpreadNode,
     GraphQLError,
     InlineFragmentNode,
     IntValueNode,
+    Node,
     OperationDefinitionNode,
     SelectionSetNode,
     StringValueNode,
+    TokenKind,
+    TypeInfo,
+    TypeInfoVisitor,
     ValidationRule,
+    VariableDefinitionNode,
+    Visitor,
+    visit,
 )
 from cross_web import AsyncHTTPRequestAdapter
 from pydantic_core import PydanticSerializationError
@@ -296,12 +304,38 @@ def _serialize_upload(value: object) -> NoReturn:
 
 
 class ScalarRefused(ValueError):
-    """A value one of Bast's scalars refuses: the scalar's name and the rule it broke. Neither holds the value sent."""
+    """A value one of Bast's scalars refuses: the scalar's name and the rule it broke. Neither holds the value sent.
+    The client is told the rule with the argument or variable it came in (`_refusal_message`)."""
 
     def __init__(self, scalar: str, reason: str) -> None:
         super().__init__(reason)
         self.scalar = scalar
         self.reason = reason
+
+
+class ScalarUnfit(TypeError):
+    """A result one of Bast's scalars cannot represent (a `BigInt` past 64 bits): the scalar's name only. Its field
+    fails as an internal error naming the field's schema coordinate (`_Schema.process_errors`)."""
+
+    def __init__(self, scalar: str) -> None:
+        super().__init__(f"A value does not fit {scalar}")
+        self.scalar = scalar
+
+
+_INT_RULE: Final = "an Int is a whole number from -2147483648 to 2147483647"
+_INT_REFUSED: Final = "Int cannot represent"
+"""How graphql-core's own `Int` (`graphql.type.scalars`) begins every refusal, of an argument, a variable or a
+result. `Int` stays graphql-core's (a type named `Int` cannot be redefined), so its refusals are recognised by this
+wording, which holds no part of the value (`_int_refused`); a test calling graphql-core pins it."""
+
+
+def _int_refused(error: GraphQLError) -> bool:
+    """Whether `error` is graphql-core's `Int` refusing a value: its `original_error` chain ends in a
+    `GraphQLError` (no other exception under it) whose message begins `_INT_REFUSED`."""
+    last = error
+    while isinstance(last.original_error, GraphQLError):
+        last = last.original_error
+    return last.original_error is None and last.message.startswith(_INT_REFUSED)
 
 
 _DECIMAL_RULE: Final = "a Decimal is a decimal string or an integer"
@@ -322,9 +356,7 @@ def _parse_decimal(value: object) -> str:
 
 
 def _parse_decimal_literal(node: Any, variables: Mapping[str, Any] | None = None) -> str:
-    if isinstance(node, IntValueNode):
-        return _parse_decimal(int(node.value))
-    if isinstance(node, StringValueNode):
+    if isinstance(node, IntValueNode | StringValueNode):  # an integer literal's digits, kept as text
         return _parse_decimal(node.value)
     raise ScalarRefused("Decimal", _DECIMAL_RULE)
 
@@ -341,7 +373,9 @@ def _serialize_decimal(value: object) -> str:
     raise TypeError(f"Expected a Decimal, got {type(value).__name__}")
 
 
-_BIGINT_RULE: Final = "a BigInt is an integer, or a string of base-10 digits, that fits 64 bits"
+_BIGINT_RULE: Final = (
+    "a BigInt is a whole number from -9223372036854775808 to 9223372036854775807, as a string or an integer"
+)
 
 
 def _parse_bigint(value: object) -> int:
@@ -353,9 +387,7 @@ def _parse_bigint(value: object) -> int:
 
 
 def _parse_bigint_literal(node: Any, variables: Mapping[str, Any] | None = None) -> int:
-    if isinstance(node, IntValueNode):
-        return _parse_bigint(int(node.value))
-    if isinstance(node, StringValueNode):
+    if isinstance(node, IntValueNode | StringValueNode):  # an integer literal's digits, read as a string's
         return _parse_bigint(node.value)
     raise ScalarRefused("BigInt", _BIGINT_RULE)
 
@@ -367,7 +399,7 @@ def _serialize_bigint(value: object) -> str:
             return bigint_text(parse_bigint(value))
         except ValueError:
             pass
-    raise TypeError("Expected a BigInt")
+    raise ScalarUnfit("BigInt")
 
 
 DateTimeScalar = NewType("DateTimeScalar", str)
@@ -1127,10 +1159,78 @@ def _copy_error(error: GraphQLError) -> GraphQLError:
     return GraphQLError(error.message, extensions=dict(error.extensions or {}))
 
 
+_CLOSERS: Final = frozenset({TokenKind.BRACE_R, TokenKind.BRACKET_R})
+_OPENERS: Final = frozenset({TokenKind.BRACE_L, TokenKind.BRACKET_L})
+
+
+def _input_holding(node: Node) -> str | None:
+    """`Argument '<name>'` or `Variable '$<name>'` (a default value) holding a value node, read from the tokens
+    before it: the key of each container the walk leaves, up to the argument list (or the variable definition)."""
+    if node.loc is None:
+        return None
+    token = node.loc.start_token.prev
+    depth = 0  # containers closed before the node and not yet reopened
+    keyed = False  # the key of the value the walk is in has been read
+    name: str | None = None
+    while token is not None:
+        kind = token.kind
+        if kind in _CLOSERS:
+            depth += 1
+        elif kind in _OPENERS:
+            if depth:
+                depth -= 1
+            else:  # out of a container: the next key at this level is the container's
+                keyed = False
+        elif depth == 0 and kind == TokenKind.COLON and not keyed:
+            keyed = True
+            name = None if token.prev is None else token.prev.value
+        elif depth == 0 and kind == TokenKind.EQUALS and not keyed:  # a variable's default value
+            while token is not None and token.kind != TokenKind.DOLLAR:
+                token = token.prev
+            following = None if token is None else token.next
+            return None if following is None else f"Variable '${following.value}'"
+        elif depth == 0 and kind == TokenKind.PAREN_L:
+            return None if name is None else f"Argument '{name}'"
+        token = token.prev
+    return None
+
+
+def _refusal_message(error: GraphQLError) -> str | None:
+    """The message for a value one of Bast's scalars (`ScalarRefused`) or graphql-core's `Int` (`_int_refused`)
+    refused, else None: the rule, after the argument or variable the value came in, never graphql-core's
+    `found: <value>`. A value inside an input object or a list names the argument or variable holding it; a list or
+    object literal sent for an `Int` names none, as graphql-core refuses a copy of it with no location. graphql-core keeps the refusal as `original_error`: a
+    literal's error is on its value node (its argument read from the tokens before it), a variable's wraps the one
+    about its value and is on the variable's definition."""
+    if error.path is not None:  # a result's, or a resolver's: not a value the client sent
+        return None
+    refusal: BaseException | None = error.original_error
+    while isinstance(refusal, GraphQLError):
+        refusal = refusal.original_error
+    if isinstance(refusal, ScalarRefused):
+        reason = refusal.reason
+    elif _int_refused(error):
+        reason = _INT_RULE
+    else:
+        return None
+    node = error.nodes[0] if error.nodes else None
+    if isinstance(node, VariableDefinitionNode):
+        return f"Variable '${node.variable.name.value}': {reason}"
+    holder = None if node is None else _input_holding(node)
+    if holder is not None:
+        return f"{holder}: {reason}"
+    return reason[:1].upper() + reason[1:]
+
+
 def _format_error(error: GraphQLError) -> dict[str, Any]:
     formatted = dict(error.formatted)
     code = (error.extensions or {}).get("code")
     if code is not None:
+        return formatted
+    refused = _refusal_message(error)
+    if refused is not None:
+        formatted["message"] = refused
+        formatted["extensions"] = {"code": public_code("bad_request")}
         return formatted
     if error.path is None:
         # The request itself is wrong (syntax, validation, variables): GraphQL's message is about
@@ -1218,13 +1318,61 @@ def _root_field_limit(max_root_fields: int) -> type[ValidationRule]:
     return RootFieldLimit
 
 
+def _unfit_scalar(error: GraphQLError) -> str | None:
+    """The scalar a field's result does not fit (`Int` or `BigInt`), if that is what `error` is, else None."""
+    if error.path is None:
+        return None
+    if isinstance(error.original_error, ScalarUnfit):
+        return error.original_error.scalar
+    return "Int" if _int_refused(error) else None
+
+
 class _Schema(strawberry.Schema):
     def process_errors(self, errors: list[GraphQLError], execution_context: ExecutionContext | None = None) -> None:
-        """Log only errors that escaped every resolver (the resolvers log their own)."""
+        """Log only errors that escaped every resolver (the resolvers log their own). A result a scalar cannot
+        represent (`_unfit_scalar`) becomes an internal error naming the field's schema coordinate, logged as a
+        warning with the coordinate only."""
         for error in errors:
             original = error.original_error
+            unfit = _unfit_scalar(error)
+            if unfit is not None:
+                where = self._coordinate(error, execution_context)
+                logger.warning("The value of %s does not fit %s", where, unfit)
+                error.message = f"The value of {where} does not fit {unfit}"
+                error.extensions = _internal_error().extensions
+                continue
             if error.path is not None and original is not None and not isinstance(original, GraphQLError):
                 logger.error("Unhandled error at %s", ".".join(str(key) for key in error.path), exc_info=original)
+
+    def _coordinate(self, error: GraphQLError, execution_context: ExecutionContext | None) -> str:
+        """`Type.field` of the field `error` is on, found by walking the document with the schema's types."""
+        document = None if execution_context is None else execution_context.graphql_document
+        target = error.nodes[0] if error.nodes else None
+        if document is not None and isinstance(target, FieldNode):
+            info = TypeInfo(self._schema)
+            finder = _FieldCoordinate(info, target)
+            visit(document, TypeInfoVisitor(info, finder))
+            if finder.found is not None:
+                return finder.found
+        return "this field"
+
+
+class _FieldCoordinate(Visitor):
+    """Finds the schema coordinate (`Type.field`) of one field node of a document."""
+
+    def __init__(self, info: TypeInfo, target: FieldNode) -> None:
+        super().__init__()
+        self.info = info
+        self.target = target
+        self.found: str | None = None
+
+    def enter_field(self, node: FieldNode, *_args: Any) -> object:
+        if node is self.target:
+            parent = self.info.get_parent_type()
+            if parent is not None:
+                self.found = f"{parent.name}.{node.name.value}"
+            return BREAK
+        return None
 
 
 def _root_key(path: Any) -> str:

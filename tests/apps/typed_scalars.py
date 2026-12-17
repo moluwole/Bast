@@ -2,7 +2,8 @@
 `BigInt`, `Annotated[int, Int32]` and `Annotated[Decimal, AsString]`, beside plain `int` and `Decimal`.
 
 Every door test of the G39 types serves this module. `Ledger` is listed, read, created and updated; the actions echo
-one value of each type, and `big_int_result` returns a plain `int` that does not fit 32 bits."""
+one value of each type, `big_int_result` returns a plain `int` that does not fit 32 bits and `big_int_overflow` a
+`BigInt` that does not fit 64."""
 
 from decimal import Decimal
 from typing import Annotated, Any
@@ -90,9 +91,21 @@ class BigIntResult(Action):
 
     policy = "public"
     tool = True
+    mutates = False
 
     async def handle(self, ctx: Context) -> int:
         return 2**40
+
+
+class BigIntOverflow(Action):
+    """Answer a `BigInt` that does not fit 64 bits."""
+
+    policy = "public"
+    tool = True
+    mutates = False
+
+    async def handle(self, ctx: Context) -> BigInt:
+        return 2**63
 
 
 class Entry(Action):

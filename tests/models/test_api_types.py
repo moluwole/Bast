@@ -117,3 +117,52 @@ async def test_bigint_field_round_trips_extremes(ledger_tables: Any) -> None:
     async with context(actor=system("t"), org=None):
         assert (await ledger_tables.find_or_fail(high_id)).minor == 2**63 - 1
         assert (await ledger_tables.find_or_fail(low_id)).minor == -(2**63)
+
+
+def test_output_model_spells_bigint_as_a_string_in_json_mode(ledger: Any) -> None:
+    from datetime import UTC, datetime
+
+    now = datetime(2026, 1, 2, tzinfo=UTC)
+    record = ledger(id=1, minor=2**63 - 1, maybe_minor=-(2**63), amount=Decimal("1"), created_at=now, updated_at=now)
+    dumped = ledger.output_model().model_validate(record, from_attributes=True)
+    assert dumped.model_dump(mode="json")["minor"] == "9223372036854775807"
+    assert dumped.model_dump(mode="json")["maybe_minor"] == "-9223372036854775808"
+    assert dumped.model_dump(mode="python")["minor"] == 2**63 - 1
+
+
+def test_list_filter_takes_a_bigint_string(ledger: Any) -> None:
+    from pydantic import TypeAdapter
+
+    from bast.crud import _filter_type  # pyright: ignore[reportPrivateUsage]
+
+    adapter = TypeAdapter(_filter_type(ledger, ledger.__bast__.fields["minor"]))
+    assert adapter.validate_python("9223372036854775807") == 2**63 - 1
+    assert adapter.validate_python(None) is None
+    with pytest.raises(ValidationError):
+        adapter.validate_python(1.5)
+
+
+def test_bigint_passes_the_json_only_serializer_check() -> None:
+    from pydantic import BaseModel, TypeAdapter
+
+    from bast.serialization import json_only_serializer
+    from bast.types import BigInt
+
+    class Holds(BaseModel):
+        n: BigInt
+
+    for tp in (BigInt, list[BigInt], BigInt | None, Holds):
+        assert json_only_serializer(TypeAdapter(tp).core_schema) is None, tp
+
+
+def test_another_json_only_serializer_is_still_refused_beside_a_bigint() -> None:
+    from pydantic import BaseModel, PlainSerializer, TypeAdapter
+
+    from bast.serialization import json_only_serializer
+    from bast.types import BigInt
+
+    class Mixed(BaseModel):
+        n: BigInt
+        other: Annotated[int, PlainSerializer(str, return_type=str, when_used="json")]
+
+    assert json_only_serializer(TypeAdapter(Mixed).core_schema) is not None

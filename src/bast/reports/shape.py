@@ -2,7 +2,7 @@
 `shape`, which turns the rows a report's query produced into that.
 
 Only declared columns leave a report, each value coerced to its column's type and spelled as every
-Bast value is (`to_jsonable`: a Decimal as a string, a date in ISO-8601). A value that does not fit
+Bast value is (`to_jsonable`: a Decimal as a string without an exponent, a date in ISO-8601). A value that does not fit
 its column (NaN or infinity included: JSON has no spelling for them), or a row without one of the
 columns, is a bug in the report: ConfigurationError, never a guess, and the message names the
 report, the column and the value's type, never the value.
@@ -21,7 +21,7 @@ from pydantic import BaseModel, ConfigDict, SerializerFunctionWrapHandler, model
 from bast import _json
 from bast._lazy import is_model_instance
 from bast.errors import ConfigurationError
-from bast.serialization import _datetime, stored_jsonable  # pyright: ignore[reportPrivateUsage]
+from bast.serialization import _datetime, decimal_text, stored_jsonable  # pyright: ignore[reportPrivateUsage]
 
 type ColumnType = Literal["string", "integer", "number", "decimal", "boolean", "date", "datetime"]
 
@@ -250,7 +250,7 @@ def _as_is(value: Any) -> Any:
 
 
 def _decimal(value: Decimal) -> str:
-    return str(value)
+    return decimal_text(value)  # as every door writes a Decimal: never an exponent
 
 
 def _date(value: date) -> str:
@@ -262,7 +262,8 @@ _EMITTERS: Final[Mapping[str, Callable[[Any], Any]]] = {
     "date": _date,
     "datetime": _datetime,
 }
-"""How a coerced value of each column type is written, as `to_jsonable` writes it; a type not here
+"""How a coerced value of each column type is written, as a door writes it (a Decimal by
+`serialization.decimal_text`, never with an exponent; a datetime by `serialization._datetime`); a type not here
 (integer, number, boolean, string) is already a JSON value."""
 
 

@@ -4,6 +4,7 @@ The table tests run on whichever database `TEST_DATABASE_URL` names (SQLite in `
 one); CI runs them on all four."""
 
 import asyncio
+import contextlib
 import os
 import subprocess
 import sys
@@ -328,6 +329,43 @@ async def _read_committed_snapshot(url: str) -> bool:
             return bool((await conn.execute(text(query))).scalar_one())
     finally:
         await engine.dispose()
+
+
+@pytest.mark.skipif(
+    not os.environ.get("TEST_DATABASE_URL", "").startswith("mssql"), reason="needs a SQL Server TEST_DATABASE_URL"
+)
+def test_worker_database_url_turns_snapshot_isolation_on_in_an_existing_sql_server_database() -> None:
+    from sqlalchemy import text
+
+    url = make_url(os.environ["TEST_DATABASE_URL"])
+    name = f"{url.database}_gw98"
+    master = create_engine(url.set(database="master"), isolation_level="AUTOCOMMIT")
+    snapshot = text("SELECT is_read_committed_snapshot_on FROM sys.databases WHERE name = :name")
+
+    async def snapshot_on(off: bool) -> bool:
+        try:
+            async with master.connect() as conn:
+                if off:
+                    await conn.execute(text(f"IF DB_ID(N'{name}') IS NULL CREATE DATABASE [{name}]"))
+                    await conn.execute(text(f"ALTER DATABASE [{name}] SET READ_COMMITTED_SNAPSHOT OFF WITH NO_WAIT"))
+                return bool((await conn.execute(snapshot, {"name": name})).scalar_one())
+        finally:
+            await master.dispose()
+
+    async def drop() -> None:
+        try:
+            async with master.connect() as conn:
+                await conn.execute(text(f"IF DB_ID(N'{name}') IS NOT NULL DROP DATABASE [{name}]"))
+        finally:
+            await master.dispose()
+
+    try:
+        assert not asyncio.run(snapshot_on(off=True))
+        worker_database_url(url.render_as_string(hide_password=False), "gw98")
+        assert asyncio.run(snapshot_on(off=False))
+    finally:
+        with contextlib.suppress(Exception):  # cleanup only: never hide the test's own failure
+            asyncio.run(drop())  # a long-lived local server keeps no `_gw98` from it
 
 
 async def test_wait_for_full_text_returns_at_once_without_a_full_text_catalog(monkeypatch: pytest.MonkeyPatch) -> None:

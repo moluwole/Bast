@@ -4,6 +4,7 @@ The table tests run on whichever database `TEST_DATABASE_URL` names (SQLite in `
 one); CI runs them on all four."""
 
 import asyncio
+import contextlib
 import os
 import subprocess
 import sys
@@ -363,7 +364,8 @@ def test_worker_database_url_turns_snapshot_isolation_on_in_an_existing_sql_serv
         worker_database_url(url.render_as_string(hide_password=False), "gw98")
         assert asyncio.run(snapshot_on(off=False))
     finally:
-        asyncio.run(drop())  # a long-lived local server keeps no `_gw98` from it
+        with contextlib.suppress(Exception):  # cleanup only: never hide the test's own failure
+            asyncio.run(drop())  # a long-lived local server keeps no `_gw98` from it
 
 
 async def test_wait_for_full_text_returns_at_once_without_a_full_text_catalog(monkeypatch: pytest.MonkeyPatch) -> None:

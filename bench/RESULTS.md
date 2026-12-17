@@ -648,8 +648,15 @@ CI runs. It was high at rungs 2, 5 and 6 approve, and low at jobs/s at concurren
 
 - **Rung 5:** from run [49779904703](https://github.com/moluwole/Bast/actions/runs/49779904703) (2026-12-16,
   commit `789fc40`).
-- **Rung 2 and rung 6 approve:** from run
-  [49801957491](https://github.com/moluwole/Bast/actions/runs/49801957491) (2026-12-16, commit `a2edb38`).
+- **Rung 2:** from run [49801957491](https://github.com/moluwole/Bast/actions/runs/49801957491) (2026-12-16,
+  commit `a2edb38`). Rung 6 approve came from that run too (0.911) until it was re-taken below.
+- **Rungs 3 and 4:** from run [49928404460](https://github.com/moluwole/Bast/actions/runs/49928404460) (2026-12-16,
+  commit `9cf45a1`; see "Rungs 3 and 4" below).
+- **Rung 6 approve:** from run [49928375178](https://github.com/moluwole/Bast/actions/runs/49928375178) (2026-12-16,
+  commit `9cf45a1`, an AMD EPYC 7763), 0.911 → **0.983** (17tnw2bug9n). It is the median of the three runs dispatched
+  together at `9cf45a1` (0.975, 0.983, 1.021). 0.911 had been read on `a2edb38`, before #183 won back part of the
+  shared path's cost, and sat about 7% below what main now reads. Only `results["6"]` came from that run; that
+  run's rung 2 list read low (0.732), and nothing else of it is in the baseline.
 - **Jobs/s at concurrency 1:** from run [49808723367](https://github.com/moluwole/Bast/actions/runs/49808723367)
   (the same commit).
 - **Jobs/s at concurrency 4:** kept from run 47636681660 on purpose. Its reading in run 49801957491 (0.880) drew

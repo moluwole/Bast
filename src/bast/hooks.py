@@ -372,8 +372,8 @@ class Hooks:
     callers: tuple[CallerStep, ...] = ()
     tool_callers: tuple[CallerStep, ...] | None = None
     tools: "Mapping[str, ActionSpec]" = field(default_factory=lambda: {})
-    """Installed by `mcp`: the marked actions the app serves (`Bast.specs`, so none `auth_actions` turns off), by
-    tool name."""
+    """Installed by `mcp`: the marked actions the app serves (`Bast.specs`, so none `auth_actions` or
+    `organization_actions` turns off), by tool name."""
     audit: AuditSink | None = None
     jobs: JobRuntime | None = None
     actors: ActorResolver | None = None

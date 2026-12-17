@@ -71,6 +71,15 @@ auth_actions = {"login": False, "register": False}  # True (the default) serves 
 
 The names, and what start-up refuses: [Turning built-in actions off](features/auth.md#turning-built-in-actions-off).
 
+An app with the `organizations` feature that has its own invitation or member actions does the same with a fourth
+name, `organization_actions` (`Bast(organization_actions=...)`). It is separate from `auth_actions`:
+
+```python
+organization_actions = {"invite_member": False, "accept_invitation": False}  # True (the default) serves them all, False none
+```
+
+The names, and what start-up refuses: [Turning built-in actions off](features/organizations.md#turning-built-in-actions-off).
+
 ### Turning on the database and sign-in
 
 The notes app needs somewhere to keep notes and a way to know who wrote them, so it needs

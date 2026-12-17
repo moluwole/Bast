@@ -20,7 +20,8 @@ class McpModule(Module):
         from bast.mcp.tools import check_tools
 
         marked = check_tools(actions.candidates(), app.features)  # a marked action that is not served stops startup here
-        # Only what the app serves: a built-in `auth_actions` turned off is no tool, and a displaced one that is served is.
+        # Only what the app serves: a built-in `auth_actions` or `organization_actions` turned off is no tool, and a
+        # displaced one that is served is.
         served = {spec.name: spec for spec in app.specs}
         tools = tuple(spec for spec in marked if served.get(spec.name) is spec)
         hooks.tools = {spec.name: spec for spec in tools}

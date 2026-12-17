@@ -45,6 +45,7 @@ INVITATION_TTL: Final = timedelta(days=7)
 class InviteMember(Action):
     """Invite someone by email to join the current organization with a role (the invitation lasts 7 days)."""
 
+    __bast_switch__ = "invite_member"
     policy = "members.invite"
     requires = ("auth", "organizations", "mail")
     path = "/auth/invitations"
@@ -133,6 +134,7 @@ class AcceptInvitation(Action):
     invitation unspent. An account it creates is stored with its email verified; an existing account's
     verification is unchanged."""
 
+    __bast_switch__ = "accept_invitation"
     policy = "public"
     requires = ("auth", "organizations", "mail")
     path = "/auth/invitations/accept"
@@ -186,6 +188,7 @@ class ListMembers(Action):
     Audited although it only reads: it returns every member's email, so a read by a leaked admin API key,
     say, leaves a trace."""
 
+    __bast_switch__ = "list_members"
     policy = "members.manage"
     requires = ("auth", "organizations")
     path = "/auth/members/list"
@@ -418,6 +421,7 @@ class RemoveMember(Action):
     their own row, out of that order, so the removal is refused with `Busy` instead: nothing is changed,
     and a retry reads them as an owner and takes the ordered path."""
 
+    __bast_switch__ = "remove_member"
     policy = "members.manage"
     requires = ("auth", "organizations")
     path = "/auth/members/remove"
@@ -514,6 +518,7 @@ class SuspendMember(Action):
     re-checks that member's open connections in the organization at once, which closes them (4442). A request or
     job already running finishes as it started."""
 
+    __bast_switch__ = "suspend_member"
     policy = "members.manage"
     requires = ("auth", "organizations")
     path = "/auth/members/suspend"
@@ -531,6 +536,7 @@ class ReinstateMember(Action):
     not a member here is "Member not found". Reinstating an active member succeeds and changes nothing. Emits
     "member.reinstated" (`organization_id`, `user_id`, `role`)."""
 
+    __bast_switch__ = "reinstate_member"
     policy = "members.manage"
     requires = ("auth", "organizations")
     path = "/auth/members/reinstate"

@@ -106,6 +106,20 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   An app action under a built-in's name keeps that name's built-in rate limits, and `sign_in` shares counters
   with Bast's `login` only. `Bast.auth_actions_off` lists the names turned off. See
   [turning built-in actions off](https://bast.readthedocs.io/en/latest/features/auth/#turning-built-in-actions-off).
+- **Turning Bast's built-in organization actions off** (`organization_actions` in `config/app.py`, or
+  `Bast(organization_actions=...)`, 17tnw2bujpn). An app with its own invitation flow serves its own
+  `invite_member`, `accept_invitation`, `list_members`, `remove_member`, `suspend_member` and `reinstate_member`
+  under the same names: `True` (the default) serves Bast's, `False` serves none, and a dict of names to `True` or
+  `False` turns the names set to `False` off. It is separate from `auth_actions`: `auth_actions=False` does not
+  turn organization actions off. A turned-off action is gone from REST, GraphQL, MCP, realtime and the test client;
+  an app action may take its name and is served once Bast's is off, and while both would be served start-up refuses
+  with a message naming `organization_actions`. Start-up also refuses an unknown name or value,
+  `organization_actions` without the `organizations` feature, and `accept_invitation` off while Bast's
+  `invite_member` stays on with no `accept_invitation` of the app's own, since the invitation mail carries a token
+  nothing could accept, and logs a warning for `invite_member` off with Bast's `accept_invitation` still on. To drop
+  Bast's invitation flow, turn both off. The `Invitation` model, the `invitations` table and its migration stay whatever the switch
+  says. `Bast.organization_actions_off` lists the names turned off. See
+  [turning built-in actions off](https://bast.readthedocs.io/en/latest/features/organizations/#turning-built-in-actions-off).
 - **User errors returned in a result** (`bast.ErrorCodes`, `bast.Problem`, `bast.UserError`, `bast.user_errors`,
   17tnw2bu95w). An action returns the problems a person can fix in a form, field by field, inside its typed
   result: `errors=user_errors([Problem(ErrorCode.SKU_TAKEN, "That SKU is already used", field="sku")])`. Codes

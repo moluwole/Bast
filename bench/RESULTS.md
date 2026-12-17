@@ -645,8 +645,8 @@ stays. Its requests/s ratios are within 4% of the median of the seven CI runs be
 **Rungs 3 and 4** (17tnw2bug9n) come from workflow_dispatch run
 [49928404460](https://github.com/moluwole/Bast/actions/runs/49928404460) on main at `9cf45a1` (2026-12-16; rung 3 on an
 Intel Xeon 6975P-C, rung 4 on an AMD EPYC 7763), one of three dispatched together (49928375178, 49928389774). It is
-the one of the three closest to their per-row median on all four rows (within 0.4%; the other two are off by up to
-2.2%). Rung 3 approve 1.060 → **0.973**, rung 3 list 1.029 → **0.974**, rung 4 approve 1.054 → **1.053**, rung 4
+the one of the three closest to their per-row median on all four rows (within 0.5%; the other two are off by up to
+3.6%). Rung 3 approve 1.060 → **0.973**, rung 3 list 1.029 → **0.974**, rung 4 approve 1.054 → **1.053**, rung 4
 list 0.989 → **1.044**. The old rung 3 values were the 2026-12-06 draw, about 7% above where the code has read since
 2026-12-13. Rung 4 list is tighter, at the level of every run since #186 (median 1.048 there).
 
@@ -775,10 +775,10 @@ Why, in numbers (300 bench.yml runs, 2026-12-05 to 2026-12-16; 114 since 2026-12
   | the second draw counts | 0.4% | 26% / 73% / 91% |
   | geometric mean of the two | 1.6% | 41% / 80% / 94% |
   With each baseline 3% too high (a single dispatch run's error), the false alarms become 19.3%, 1.6% and 4.1%.
-  Too slow in both attempts, per row, has the second rule's catch rate and a lower false alarm. It was chosen over
+  Too slow in both attempts, per row, is the second rule applied row by row: the same catch rate. It was chosen over
   the geometric mean because it holds up better against baseline error and against one -36% reading (Vera,
   17tnw2bug9n). The cost: a drop of exactly 12% is caught about a quarter of the time. A real regression shows on
-  every push and every main run, while a tail reading does not.
+  every push to the pull request, while a tail reading does not.
 - **The cost in time.** A clean shard spends about a minute in its `retry` leg. A shard that trips is measured
   twice, 10 to 15 minutes more, at about the trip rate: 6% of runs with the baselines below, so 3% more runner time.
 

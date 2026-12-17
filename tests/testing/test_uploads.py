@@ -337,3 +337,21 @@ async def test_a_decimal_number_in_a_multipart_body_is_read_exactly(client: Test
     response = await view.rest.request(route.method, route.path, content=body, headers={"Content-Type": content_type})
     assert response.status_code == 200, response.text
     assert response.json() == {"text": CSV.decode(), "price": fields[0][1].split(": ")[-1].rstrip("}")}
+
+
+async def test_the_too_costly_refusal_in_a_multipart_body_repeats_no_value(
+    client: TestClient, caplog: pytest.LogCaptureFixture
+) -> None:
+    from bast._json import TOO_COSTLY_MESSAGE
+    from bast.testing.doors import multipart_body, rest_routes
+
+    caplog.set_level("DEBUG")
+    view, _, _ = await _member(client)
+    route = rest_routes(client.app)["priced_upload"]
+    costly = '{"price": 987654.321987, "pad": [' + ",".join(["[[0.5]]"] * 70000) + "]}"
+    body, content_type = multipart_body([("_json", costly)], [("file", TestFile(CSV, "text/csv", "people.csv"))])
+    response = await view.rest.request(route.method, route.path, content=body, headers={"Content-Type": content_type})
+    assert response.status_code == 422, response.text[:300]
+    assert response.json()["error"]["message"] == TOO_COSTLY_MESSAGE
+    assert "987654" not in response.text
+    assert "987654" not in caplog.text

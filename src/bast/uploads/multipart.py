@@ -57,10 +57,6 @@ thread hop (a hop per chunk would cost more than the write)."""
 MAX_PARTS: Final = 1000
 """The most parts one multipart body may have."""
 BASE_FIELD: Final = "_json"
-TOO_COSTLY_MESSAGE: Final = "The request body holds too many values to read its decimals exactly"
-"""The refusal of a body (or a form field) for an action taking a `Decimal` that holds more containers and fractions
-than are read exactly within the cost bound (`bast._json.JSONTooCostly`): REST, its multipart fields and MCP give it
-alike, rather than read a decimal through a float."""
 DEFAULT_PART_TYPE: Final = "application/octet-stream"
 MAX_FILENAME_BYTES: Final = 1024
 """The longest filename a file part may give, in bytes of UTF-8 (any real filename is far shorter):
@@ -277,19 +273,17 @@ def _value(name: str, text: str, max_depth: int, exact: bool = False) -> Any:
     """A form field's value: its JSON when it parses, else the string itself; InvalidInput for JSON nested
     past `max_depth` (`REQUEST_MAX_JSON_DEPTH`), before it is decoded. With `exact` (an action whose input holds a
     `Decimal`), each number with a fraction keeps its text (`bast._json.JsonNumber`), and JSON too costly to read
-    so is refused (`TOO_COSTLY_MESSAGE`)."""
+    so is refused (`bast._json.TOO_COSTLY_MESSAGE`)."""
     if too_deep(text, max_depth):
         raise InvalidInput(too_deep_message(max_depth), details={name: "Nested too deeply"})
-    costly = False
     try:
         return _json.loads(text, exact_fractions=exact)
     except _json.JSONTooCostly:
-        costly = True
+        pass
     except _json.JSONDecodeError:
         return text
-    if costly:  # raised outside the `except`, so the exception has no __context__ (the field)
-        raise InvalidInput(TOO_COSTLY_MESSAGE, details={name: "Too many values"})
-    return text
+    # too costly to read exactly; raised outside the `except`, so the exception has no __context__ (the field)
+    raise InvalidInput(_json.TOO_COSTLY_MESSAGE, details={name: "Too many values"})
 
 
 async def _flush(collector: _Collector, *, final: bool = False) -> None:

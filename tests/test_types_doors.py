@@ -538,3 +538,76 @@ async def test_only_rest_and_mcp_calls_walk_for_json_numbers(
     result = await client.call("echo_decimal", {"value": "1.5"}, via=via)
     assert result.ok() == "1.5"
     assert bool(calls) is walked
+
+
+SECRET = b"987654.321987"
+COSTLY_SECRET = b'{"value": ' + SECRET + b', "extra": {"x": [' + b",".join([b"[[0.5]]"] * 70000) + b']}, "amount": 1.5}'
+
+
+async def test_the_too_costly_refusal_repeats_no_value(client: TestClient, caplog: pytest.LogCaptureFixture) -> None:
+    """The refusal names no value of the body, on REST and MCP: message, details, body and log (the owner's ruling)."""
+    from bast._json import TOO_COSTLY_MESSAGE
+
+    caplog.set_level("DEBUG")
+    rest = await _rest_raw(client, "float_kinds", COSTLY_SECRET)
+    assert rest.status_code == 422
+    assert rest.json()["error"]["message"] == TOO_COSTLY_MESSAGE
+    assert rest.json()["error"]["details"] in (None, {})
+    tool = await _tool_raw(client, "float_kinds", COSTLY_SECRET)
+    assert tool.status_code == 400
+    assert tool.json()["error"]["message"] == TOO_COSTLY_MESSAGE
+    for answer in (rest, tool):
+        assert b"987654" not in answer.content
+    assert "987654" not in caplog.text
+
+
+async def test_the_mcp_too_costly_refusal_echoes_the_request_id(client: TestClient) -> None:
+    from bast.mcp import PATH
+    from bast.testing.doors import MCP_HEADERS
+
+    head = b'{"jsonrpc": "2.0", "id": "call-7", "method": "tools/call", "params": {"name": "float_kinds", "arguments": '
+    response = await client.rest.post(PATH, content=head + COSTLY + b"}}", headers=MCP_HEADERS)
+    assert response.status_code == 400, response.text
+    assert response.json()["id"] == "call-7"
+    assert response.json()["error"]["code"] == -32602
+    notification = head.replace(b'"id": "call-7", ', b"")
+    assert (await client.rest.post(PATH, content=notification + COSTLY + b"}}", headers=MCP_HEADERS)).json()["id"] is None
+
+
+async def test_mcp_answers_a_body_the_exact_read_refuses_with_the_parse_error(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Should the exact read ever refuse a body the envelope's `loads` read, the answer is the parse error, not a 500."""
+    from bast import _json
+
+    loads = _json.loads
+
+    def refusing(data: Any, *, exact_fractions: bool = False) -> Any:
+        if exact_fractions:
+            raise _json.JSONDecodeError("The text is not valid JSON")
+        return loads(data)
+
+    monkeypatch.setattr(_json, "loads", refusing)
+    response = await _tool_raw(client, "echo_decimal", b'{"value": 1.5}')
+    assert response.status_code == 400, response.text
+    assert response.json()["error"]["code"] == -32700
+
+
+def _at_the_cap(extra: int, *, outer: int) -> bytes:
+    """`"values": [...]` of `1.10`s whose containers (`outer` of them around the list) and fractions come to
+    `_EXACT_MOST + extra`."""
+    from bast import _json
+
+    count = _json._EXACT_MOST + extra - outer  # pyright: ignore[reportPrivateUsage]
+    return b'{"values": [' + b",".join([b"1.10"] * count) + b"]}"
+
+
+async def test_the_cap_at_a_door(client: TestClient) -> None:
+    from bast._json import TOO_COSTLY_MESSAGE
+
+    at = await _rest_raw(client, "echo_decimals", _at_the_cap(0, outer=2))
+    assert at.status_code == 200, at.text[:200]
+    assert set(at.json()) == {"1.10"}
+    past = await _rest_raw(client, "echo_decimals", _at_the_cap(1, outer=2))
+    assert past.status_code == 422
+    assert past.json()["error"]["message"] == TOO_COSTLY_MESSAGE

@@ -65,6 +65,10 @@ class JSONDecodeError(ValueError):
     """The text is not one JSON value. The message never quotes the text."""
 
 
+TOO_COSTLY_MESSAGE: Final = "The request body holds too many values to read its decimals exactly"
+"""What REST (a JSON body or a multipart field) and MCP answer a body `JSONTooCostly` refuses: it names no value."""
+
+
 class JSONTooCostly(JSONDecodeError):
     """The text is JSON, but holds more containers and numbers than `loads(..., exact_fractions=True)` reads exactly
     (`_EXACT_MOST`). It is refused rather than read through a float."""

@@ -876,21 +876,44 @@ def test_the_exact_path_reads_or_refuses_a_deep_text_as_loads_does(text: bytes) 
         assert _json.loads(text, exact_fractions=True) == expected
 
 
-@pytest.mark.parametrize("text", [b'{"a": [1, 2, {"b": "x"}], "c": 9223372036854775807}', b'"1.5"', b'["0.5e3"]'])
+@pytest.mark.parametrize(
+    "text",
+    [
+        b'{"a": [1, 2, {"b": "x"}], "c": 9223372036854775807}',
+        b'{"name": "Ada", "ok": true, "none": null, "list": [-3, 0, 42]}',
+        b'["one", "two", {"three": [3]}]',
+        b"12345",
+    ],
+)
 def test_a_text_with_no_fraction_or_exponent_is_read_by_pydantic_core(text: bytes, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Only a text that may hold a number with a fraction or an exponent, or an integer past 64 bits, is read by the
-    standard library: anything else is what `loads` reads (strings that only look like such numbers may go either
-    way: the result is the same)."""
+    """A text with no number with a fraction or an exponent, and no integer that may be past 64 bits, is what `loads`
+    reads: pydantic_core alone, never the standard library."""
     import json
 
     expected = _json.loads(text)
+    called: list[bool] = []
 
     def stdlib(*args: Any, **kwargs: Any) -> Any:
+        called.append(True)
         raise AssertionError("read by the standard library")
 
-    if b"0." not in text.translate(bytes.maketrans(b"123456789", b"000000000")) and b"e" not in text:
-        monkeypatch.setattr(json, "loads", stdlib)
+    monkeypatch.setattr(json, "loads", stdlib)
     assert _json.loads(text, exact_fractions=True) == expected
+    assert called == []
+
+
+@pytest.mark.parametrize(("extra", "refused"), [(-1, False), (0, False), (1, True)])
+def test_the_cap_on_the_exact_read(extra: int, refused: bool) -> None:
+    """Exactly `_EXACT_MOST` containers and fractions are read, each fraction exactly; one more is refused."""
+    count = _json._EXACT_MOST + extra - 1  # pyright: ignore[reportPrivateUsage]  (one list around them)
+    text = b"[" + b",".join([b"1.10"] * count) + b"]"
+    if refused:
+        with pytest.raises(_json.JSONTooCostly):
+            _json.loads(text, exact_fractions=True)
+        return
+    found = _json.loads(text, exact_fractions=True)
+    assert len(found) == count
+    assert {str(item) for item in found} == {"1.10"}
 
 
 def test_a_text_too_costly_to_read_exactly_is_refused_as_such() -> None:

@@ -75,7 +75,7 @@ from bast.hooks import get_hooks
 from bast.json_depth import too_deep, too_deep_message
 from bast.serialization import renderer_of
 from bast.settings import Settings
-from bast.uploads.multipart import INCOMPLETE_BODY, TOO_COSTLY_MESSAGE, close_spools, parse_multipart
+from bast.uploads.multipart import INCOMPLETE_BODY, close_spools, parse_multipart
 from bast.uploads.upload import SpooledPart, media_type
 
 logger = logging.getLogger("bast.rest")
@@ -422,7 +422,7 @@ def _json_object(body: bytes, max_depth: int, *, exact: bool = False) -> dict[st
     except _json.JSONDecodeError:
         invalid = True
     if costly:  # raised outside the `except`, so the exception has no __context__ (the body)
-        raise InvalidInput(TOO_COSTLY_MESSAGE)
+        raise InvalidInput(_json.TOO_COSTLY_MESSAGE)
     if invalid:
         raise InvalidInput("The request body is not valid JSON")
     if not isinstance(parsed, dict):

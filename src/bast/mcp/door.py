@@ -57,7 +57,6 @@ from bast.json_depth import too_deep
 from bast.mcp.tools import declares_output_schema, tool_definitions
 from bast.rest import error_body, json_response
 from bast.serialization import renderer_of
-from bast.uploads.multipart import TOO_COSTLY_MESSAGE
 from bast.settings import Settings
 
 logger = logging.getLogger("bast.mcp")
@@ -66,11 +65,7 @@ _INTERNAL_MESSAGE: Final = "Internal server error"
 _UNAVAILABLE_MESSAGE: Final = "Service unavailable"
 _PARSE_ERROR: Final = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}}
 _INVALID_REQUEST: Final = {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}}
-_TOO_COSTLY: Final = {
-    "jsonrpc": "2.0",
-    "id": None,
-    "error": {"code": -32602, "message": TOO_COSTLY_MESSAGE, "data": {"code": public_code("validation_error")}},
-}
+
 
 type _Ctx = ServerRequestContext[dict[str, Any]]
 
@@ -166,10 +161,16 @@ async def _checked(endpoint: ASGIApp, scope: Scope, receive: Receive, send: Send
     if rejection is not None:
         await json_response(rejection, 400)(scope, receive, send)
         return
+    exact: tuple[str, Any] | None = None
+    refusal: dict[str, Any] | None = None
     try:
         exact = _exact_arguments(body, message)
     except _json.JSONTooCostly:
-        await json_response(_TOO_COSTLY, 400)(scope, receive, send)
+        refusal = _too_costly(message)
+    except _json.JSONDecodeError:  # never (it refuses what `loads` refuses, and `loads` read the body): no 500 if so
+        refusal = _PARSE_ERROR
+    if refusal is not None:  # outside the handler: the error is not kept
+        await json_response(refusal, 400)(scope, receive, send)
         return
     if exact is not None:
         scope = {**scope, _EXACT_ARGUMENTS: exact}
@@ -190,6 +191,20 @@ def _too_large(exc: TooLarge) -> dict[str, Any]:
             "code": -32600,
             "message": "Request body too large",
             "data": {"code": public_code(exc.code), "max_bytes": exc.max_bytes},
+        },
+    }
+
+
+def _too_costly(message: dict[str, object] | None) -> dict[str, Any]:
+    """The JSON-RPC error for arguments too costly to read exactly (`bast._json.JSONTooCostly`): Invalid params, its
+    data naming `validation_error`, under the request's id (the envelope check took it: a string or an integer)."""
+    return {
+        "jsonrpc": "2.0",
+        "id": None if message is None else message.get("id"),
+        "error": {
+            "code": -32602,
+            "message": _json.TOO_COSTLY_MESSAGE,
+            "data": {"code": public_code("validation_error")},
         },
     }
 

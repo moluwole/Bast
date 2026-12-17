@@ -39,7 +39,6 @@ class ReadUploads(Action):
         return [{"filename": file.filename, "text": (await file.read()).decode()} for file in files]
 
 
-
 class PricedUpload(Action):
     """Say what file arrived, and the price sent with it."""
 

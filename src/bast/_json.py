@@ -18,6 +18,13 @@ the two libraries differ are closed here:
   decoded once too. No 1 MiB body costs much more than the costliest ordinary one (tests/test_json_cost.py).
 - **Not-a-number.** `NaN` and `Infinity` are refused on the way in and written as `null` on the way out.
 - **Text with a lone surrogate** is refused as not JSON (pydantic_core raises a `TypeError` for it).
+- **Exact fractions** (`loads(data, exact_fractions=True)`, for an action whose input holds a `Decimal`:
+  `ActionSpec.takes_decimal`): each number with a fraction or an exponent, and each integer past 64 bits, is read
+  as a `JsonNumber`, the float `loads` reads that keeps its text, so a `Decimal` reads it exactly (decision D1).
+  The decoder is the standard library's (pydantic_core keeps no number's text), with `loads`'s rules: `NaN` and
+  `Infinity` refused, a number past a float's range refused (looked for only in a text that may hold one, as
+  `loads` looks), strict UTF-8. A text with an escaped surrogate is also read by `loads`, so a lone one is refused
+  as `loads` refuses it. Every other request keeps `loads` (tests/test_json_cost.py bounds both).
 - **No shared string cache.** Strings decoded for one request are never kept for the next
   (`cache_strings=False`).
 - **Sorted keys** (`dumps(value, sort_keys=True)`): dict keys are sorted at every level before encoding, for the
@@ -48,7 +55,7 @@ from uuid import UUID
 
 from pydantic_core import PydanticSerializationError, SchemaValidator, core_schema, from_json, to_json
 
-__all__ = ["JSONDecodeError", "JSONEncodeError", "canonical", "dumps", "loads", "loads_exact"]
+__all__ = ["JSONDecodeError", "JSONEncodeError", "JsonNumber", "canonical", "dumps", "loads", "loads_exact"]
 
 
 class JSONDecodeError(ValueError):
@@ -57,6 +64,21 @@ class JSONDecodeError(ValueError):
 
 class JSONEncodeError(TypeError):
     """The value cannot be written as JSON."""
+
+
+class JsonNumber(float):
+    """A JSON number read by `loads(..., exact_fractions=True)`: the float `loads` reads, keeping the number's text,
+    which `str()` gives. Pydantic reads a float into a `Decimal` by `str()`, so a `Decimal` gets the number exactly;
+    a `float` field gets a plain float, and the pipeline makes one of any left where the input takes anything
+    (`bast.pipeline`)."""
+
+    __slots__ = ("text",)
+
+    def __init__(self, text: str) -> None:  # pyright: ignore[reportInconsistentConstructor]  (`float.__new__` reads `text`)
+        self.text = text
+
+    def __str__(self) -> str:
+        return self.text
 
 
 _INT_MIN: Final = -(2**63)
@@ -100,6 +122,7 @@ _FINITE: Final = SchemaValidator(core_schema.list_schema(core_schema.float_schem
 """Every number of a text, as a list of floats: refused when one is past a float's range."""
 _INFINITY: Final = float("inf")
 _TOO_DEEP: Final = object()
+_UNREAD: Final = object()
 
 
 def loads_exact(data: bytes) -> Any:
@@ -112,8 +135,12 @@ def loads_exact(data: bytes) -> Any:
     raise JSONDecodeError("The text is not valid JSON")  # outside the handler: the error holding the text is not kept
 
 
-def loads(data: bytes | bytearray | memoryview | str) -> Any:
-    """The JSON value `data` holds (UTF-8 bytes, or text); `JSONDecodeError` for anything that is not one."""
+def loads(data: bytes | bytearray | memoryview | str, *, exact_fractions: bool = False) -> Any:
+    """The JSON value `data` holds (UTF-8 bytes, or text); `JSONDecodeError` for anything that is not one. With
+    `exact_fractions`, each number with a fraction or an exponent, and each integer past 64 bits, is a `JsonNumber`
+    (`_exact`)."""
+    if exact_fractions:
+        return _exact(data)
     # On every request: no isinstance checks and no extra calls on the way through. Text, bytes, a bytearray and a
     # memoryview are told apart by the error each raises.
     raw: Any = data
@@ -134,6 +161,48 @@ def loads(data: bytes | bytearray | memoryview | str) -> Any:
             raise JSONDecodeError("The text is not valid JSON") from None
         value = _TOO_DEEP  # read below, outside the handler: a refusal there keeps no error behind it
     return _deep(data) if value is _TOO_DEEP else value
+
+
+def _exact(data: bytes | bytearray | memoryview | str) -> Any:
+    """`data` read by the standard library's decoder, each number with a fraction or an exponent, and each integer
+    past 64 bits, as a `JsonNumber`; refused exactly where `loads` refuses it. Only a text that may hold a number past
+    a float's range has each such number checked, and only one that may hold an integer past 64 bits has its
+    integers read through Python, as `loads` looks only where it may have to. A text with an escaped surrogate is
+    read by `loads` first, which refuses a lone one (in a key, or under a key that is repeated, too). How deeply the
+    text nests is the doors' check, made before, as for `loads` (`REQUEST_MAX_JSON_DEPTH`, at most 200 levels); a
+    text past what the standard library's decoder recurses to is refused."""
+    raw: Any = data if isinstance(data, bytes | bytearray) else _other(data)
+    zeroed = raw.translate(_DIGITS_AS_ZERO)
+    if b"\\ud" in raw or b"\\uD" in raw:
+        loads(raw)  # refuses a lone surrogate as `loads` does
+    past_a_float = _PAST_A_FLOAT[0] in zeroed or _PAST_A_FLOAT[1] in zeroed
+    past_64_bits = _PAST_64_BITS[0] in zeroed or _PAST_64_BITS[1] in zeroed
+    value: Any = _UNREAD
+    try:
+        value = json.loads(
+            raw.decode("utf-8"),
+            parse_float=_finite_number if past_a_float else JsonNumber,
+            parse_int=_exact_int if past_64_bits else None,
+            parse_constant=_no_constant,
+        )
+    except (ValueError, RecursionError):
+        pass
+    if value is _UNREAD:  # outside the handler: the error holding the text is not kept
+        _refused()
+    return value
+
+
+def _finite_number(text: str) -> JsonNumber:
+    number = JsonNumber(text)
+    if number in (_INFINITY, -_INFINITY):
+        raise ValueError("A number in the text is too large")
+    return number
+
+
+def _exact_int(text: str) -> int | JsonNumber:
+    """An integer within 64 bits as an int; past them, the float `loads` reads, keeping its text (a `JsonNumber`)."""
+    value = int(text)
+    return value if _INT_MIN <= value <= _INT_MAX else _finite_number(text)
 
 
 def _other(data: Any) -> bytes:
@@ -413,6 +482,8 @@ def _canonical(value: Any, default: Callable[[Any], Any], non_str_keys: bool) ->
         return _canonical(value.value, default, non_str_keys)
     if value is None or isinstance(value, bool) or type(value) is float:
         return value
+    if type(value) is JsonNumber:  # a number read exactly is spelled as the float `loads` reads
+        return float(value)
     if isinstance(value, str):
         return str.__str__(value)
     if isinstance(value, int):

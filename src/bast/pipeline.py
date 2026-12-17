@@ -30,6 +30,7 @@ callers: the session provider's `translate_error` turns constraint and data erro
 """
 
 import asyncio
+import dataclasses
 import logging
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any, Final, Literal, cast
@@ -37,6 +38,7 @@ from typing import Any, Final, Literal, cast
 from pydantic import BaseModel, ValidationError
 
 from bast import policies
+from bast._json import JsonNumber
 from bast._lazy import is_model_instance
 from bast._redaction import audit_inputs
 from bast.actions import ActionSpec, runs_with
@@ -126,6 +128,8 @@ async def run_action(
         details = exc.errors(include_url=False, include_context=False, include_input=False)
     if validated is None:  # raised outside the `except`, so the exception has no __context__ (the input values)
         raise InvalidInput(details=details)
+    if spec.takes_decimal:  # REST and MCP read its JSON exactly: a `Decimal` has its number; anything else, a float
+        _plain_floats(validated)
     if spec.organization_argument is not None:
         await _check_organization_argument(spec, validated, actor, organization_id, via, credential, client_address)
     # The audited inputs, as received (dumped before `handle` can touch them); with no audit
@@ -596,3 +600,34 @@ async def _write_audit(
             client_address=client_address,
         )
     )
+
+
+def _plain_floats(value: Any) -> Any:
+    """`value` with each `JsonNumber` left in it (where the input takes anything: `Any`, `dict[str, Any]`) made the
+    plain float `loads` reads, in place in models, dataclasses, dicts and lists; a tuple or a set is made again (a
+    named tuple, or another subclass, is left as it is). A `float` field already holds a plain float, and a `Decimal`
+    its number exactly."""
+    if type(value) is JsonNumber:
+        return float(value)
+    if isinstance(value, BaseModel):
+        fields = cast(dict[str, Any], value.__dict__)
+        for name, item in fields.items():
+            fields[name] = _plain_floats(item)
+        extra = value.__pydantic_extra__
+        if extra:
+            for name, item in extra.items():
+                extra[name] = _plain_floats(item)
+    elif isinstance(value, dict):
+        mapping = cast(dict[Any, Any], value)
+        for key, item in mapping.items():
+            mapping[key] = _plain_floats(item)
+    elif isinstance(value, list):
+        items = cast(list[Any], value)
+        for at, item in enumerate(items):
+            items[at] = _plain_floats(item)
+    elif type(value) in (tuple, set, frozenset):  # not a named tuple, which is made from its fields
+        return type(value)(_plain_floats(item) for item in cast(tuple[Any, ...], value))
+    elif dataclasses.is_dataclass(value) and not isinstance(value, type):
+        for field in dataclasses.fields(value):
+            object.__setattr__(value, field.name, _plain_floats(getattr(value, field.name)))
+    return cast(Any, value)

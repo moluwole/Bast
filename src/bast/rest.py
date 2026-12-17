@@ -384,7 +384,11 @@ def _read_input(  # noqa: PLR0917
     if method in _BODY_METHODS:
         if received.refused is not None:
             raise received.refused
-        raw = received.raw if received.raw is not None else _json_object(received.data, max_json_depth)
+        raw = (
+            received.raw
+            if received.raw is not None
+            else _json_object(received.data, max_json_depth, exact=route.spec.takes_decimal)
+        )
     else:
         raw = {}
         for key, value in request.query_params.multi_items():
@@ -401,7 +405,9 @@ def _read_input(  # noqa: PLR0917
     return raw
 
 
-def _json_object(body: bytes, max_depth: int) -> dict[str, Any]:
+def _json_object(body: bytes, max_depth: int, *, exact: bool = False) -> dict[str, Any]:
+    """The JSON object `body` holds; with `exact` (an action whose input holds a `Decimal`), each number with a
+    fraction keeps its text (`bast._json.JsonNumber`), so a decimal sent as a number is read exactly."""
     if not body.strip():
         return {}
     if too_deep(body, max_depth):  # before the decode, and before anything after it recurses on the value
@@ -409,7 +415,7 @@ def _json_object(body: bytes, max_depth: int) -> dict[str, Any]:
     parsed: object = None
     invalid = False
     try:
-        parsed = _json.loads(body)
+        parsed = _json.loads(body, exact_fractions=exact)
     except _json.JSONDecodeError:
         invalid = True
     if invalid:  # raised outside the `except`, so the exception has no __context__ (the body)

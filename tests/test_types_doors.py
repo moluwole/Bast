@@ -362,3 +362,130 @@ def test_typed_result_past_64_bits_is_refused_on_both_paths(output_type: Any) ->
         with pytest.raises(ResultMismatch) as caught:
             path(value)
         assert "922337203685477580" not in str(caught.value)
+
+
+# --- REST and MCP read a decimal sent as a JSON number exactly (decision D1) ---------------------------------------
+
+
+async def _rest_raw(client: TestClient, action: str, body: bytes) -> Any:
+    from bast.testing.doors import rest_routes
+
+    route = rest_routes(client.app)[action]
+    response = await client.rest.request(route.method, route.path, content=body, headers={"Content-Type": "application/json"})
+    return response
+
+
+async def _tool_raw(client: TestClient, name: str, arguments: bytes) -> Any:
+    from bast.mcp import PATH
+    from bast.testing.doors import MCP_HEADERS
+
+    body = b'{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "' + name.encode() + b'", "arguments": '
+    return await client.rest.post(PATH, content=body + arguments + b"}}", headers=MCP_HEADERS)
+
+
+def _tool_answer(response: Any) -> Any:
+    assert response.status_code == 200, response.text
+    result = response.json()["result"]
+    assert not result.get("isError"), result
+    import json
+
+    return json.loads(result["content"][0]["text"])
+
+
+EXACT_CASES = [
+    ("echo_decimal", b'{"value": 12345678901234567.89}', DECIMAL),
+    ("echo_decimal", b'{"value": 1.50}', "1.50"),
+    ("echo_decimal", b'{"value": 1E+3}', "1000"),
+    ("echo_decimal", b'{"value": 18446744073709551616123}', "18446744073709551616123"),
+    ("entry", b'{"item": {"minor": "1", "amount": 12345678901234567.89}}', {"minor": "1", "amount": DECIMAL}),
+    ("echo_decimals", b'{"values": [12345678901234567.89, 0.10, 7]}', [DECIMAL, "0.10", "7"]),
+]
+
+
+@pytest.mark.parametrize(("action", "body", "expected"), EXACT_CASES)
+async def test_rest_decimal_number_exact(client: TestClient, action: str, body: bytes, expected: Any) -> None:
+    response = await _rest_raw(client, action, body)
+    assert response.status_code == 200, response.text
+    assert response.json() == expected
+
+
+@pytest.mark.parametrize(("action", "body", "expected"), EXACT_CASES)
+async def test_mcp_decimal_number_exact(client: TestClient, action: str, body: bytes, expected: Any) -> None:
+    assert _tool_answer(await _tool_raw(client, action, body)) == expected
+
+
+async def test_rest_create_ledger_decimal_number_exact(client: TestClient) -> None:
+    response = await _rest_raw(client, "create_ledger", b'{"minor": "1", "amount": 1234567.89}')
+    assert response.status_code in (200, 201), response.text
+    assert response.json()["amount"] == "1234567.89"
+
+
+@pytest.mark.parametrize(
+    "body", [b'{"value": NaN}', b'{"value": Infinity}', b'{"value": 1e400}', b'{"value": "\\ud800"}', b'{"value": 1.5,}']
+)
+async def test_exact_path_refusals_on_rest(client: TestClient, body: bytes) -> None:
+    response = await _rest_raw(client, "echo_decimal", body)
+    assert response.status_code == 422, response.text
+    assert response.json()["error"]["message"] == "The request body is not valid JSON"
+
+
+@pytest.mark.parametrize("body", [b'{"value": NaN}', b'{"value": 1e400}', b'{"value": "\\ud800"}'])
+async def test_exact_path_refusals_on_mcp(client: TestClient, body: bytes) -> None:
+    response = await _tool_raw(client, "echo_decimal", body)
+    assert response.status_code == 400, response.text
+    assert response.json()["error"]["code"] == -32700
+
+
+@pytest.mark.parametrize("action", ["echo_decimal", "echo_int"])
+async def test_a_body_too_deep_is_refused_before_either_decode(client: TestClient, action: str) -> None:
+    body = b'{"value": 1, "deep": ' + b"[" * 300 + b"]" * 300 + b"}"
+    rest = await _rest_raw(client, action, body)
+    assert rest.status_code == 422, rest.text
+    assert "nested more deeply" in rest.json()["error"]["message"]
+    tool = await _tool_raw(client, action, b'{"value": 1, "deep": ' + b"[" * 300 + b"]" * 300 + b"}")
+    assert tool.status_code == 400 and tool.json()["error"]["data"]["max_depth"] > 0, tool.text
+
+
+FLOAT_KINDS = b'{"value": 1.10, "extra": {"x": 2.50, "more": [3.25]}, "amount": 12345678901234567.89}'
+FLOAT_KINDS_ANSWER = {"value": "float", "extra": "float", "nested": "float", "amount": DECIMAL}
+
+
+async def test_float_fields_unchanged(client: TestClient) -> None:
+    response = await _rest_raw(client, "float_kinds", FLOAT_KINDS)
+    assert response.status_code == 200, response.text
+    assert response.json() == FLOAT_KINDS_ANSWER
+    assert _tool_answer(await _tool_raw(client, "float_kinds", FLOAT_KINDS)) == FLOAT_KINDS_ANSWER
+
+
+def test_only_decimal_actions_take_it(client: TestClient) -> None:
+    from bast.testing.doors import find_spec
+
+    takes = {name: find_spec(client.app, name).takes_decimal for name in (
+        "echo_decimal", "echo_decimals", "entry", "float_kinds", "create_ledger", "update_ledger", "echo_shown",
+        "echo_int", "echo_bigint", "echo_bigints", "big_int_result", "touch_ledger", "get_ledger",
+    )}
+    assert takes == {
+        "echo_decimal": True, "echo_decimals": True, "entry": True, "float_kinds": True, "create_ledger": True,
+        "update_ledger": True, "echo_shown": True, "echo_int": False, "echo_bigint": False, "echo_bigints": False,
+        "big_int_result": False, "touch_ledger": False, "get_ledger": False,
+    }
+
+
+@pytest.mark.parametrize("via", ["rest", "tool"])
+async def test_only_decimal_actions_decode_exactly(client: TestClient, via: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    from bast import _json
+
+    exact: list[bool] = []
+    loads = _json.loads
+
+    def spy(data: Any, *, exact_fractions: bool = False) -> Any:
+        exact.append(exact_fractions)
+        return loads(data, exact_fractions=exact_fractions)
+
+    monkeypatch.setattr(_json, "loads", spy)
+    send = _rest_raw if via == "rest" else _tool_raw
+    await send(client, "echo_int", b'{"value": 7}')
+    assert True not in exact
+    exact.clear()
+    await send(client, "echo_decimal", b'{"value": 1.5}')
+    assert True in exact

@@ -4,7 +4,9 @@
 Every door test of the G39 types serves this module. `Ledger` is listed, read, created and updated; the actions echo
 one value of each type, `big_int_result` returns a plain `int` that does not fit 32 bits and `big_int_overflow` a
 `BigInt` that does not fit 64. `touch_ledger` tells a ledger's realtime subscribers it changed, and `Ledger` has the
-`updated` GraphQL subscription. `bigint_or_text`, `bigint_or_int`, `bigint_or_line` and `bigint_pair` hold a `BigInt` in
+`updated` GraphQL subscription. `echo_decimals` echoes a list of decimals and `float_kinds` names the types a `float` and
+a `dict[str, Any]` parameter receive beside a `Decimal` (REST and MCP read a decimal sent as a JSON number exactly).
+`bigint_or_text`, `bigint_or_int`, `bigint_or_line` and `bigint_pair` hold a `BigInt` in
 a union or a fixed tuple; `bigint_none` answers `None` where a `BigInt` is declared."""
 
 from decimal import Decimal
@@ -130,6 +132,31 @@ class Entry(Action):
 
     async def handle(self, ctx: Context, item: LedgerLine) -> LedgerLine:
         return item
+
+
+class EchoDecimals(Action):
+    """Answer the list of decimals sent."""
+
+    policy = "public"
+    tool = True
+
+    async def handle(self, ctx: Context, values: list[Decimal]) -> list[Decimal]:
+        return values
+
+
+class FloatKinds(Action):
+    """Name the types a `float` and a `dict[str, Any]` parameter received, beside the `Decimal` sent."""
+
+    policy = "public"
+    tool = True
+
+    async def handle(self, ctx: Context, value: float, extra: dict[str, Any], amount: Decimal) -> dict[str, str]:
+        return {
+            "value": type(value).__name__,
+            "extra": type(extra["x"]).__name__,
+            "nested": type(extra["more"][0]).__name__,
+            "amount": str(amount),
+        }
 
 
 class ExponentDecimals(Action):

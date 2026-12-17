@@ -145,3 +145,26 @@ def test_a_flood_of_64_bit_ids_costs_no_more_than_the_costliest_ordinary_body() 
     ids = b"[" + b",".join(str(18446744073709551615 - 7919 * i).encode() for i in range(50000)) + b"]"
     nested = _body(MiB, CHUNK, b"1")
     _assert_at_most(CEILING, lambda: _json.loads(ids), lambda: _json.loads(nested))
+
+
+@pytest.mark.parametrize(
+    "unit",
+    [
+        CHUNK,
+        b"1.5,",
+        b"12345678901234567.89,",
+        b"1,",
+        TRIGGER + b",",
+        b"1e300,",
+        ROW,
+        b'"\\ud83d\\ude00", 1.5,',
+        b'{"minor": "1", "amount": 0.25},',
+    ],
+)
+def test_no_body_read_exactly_costs_much_more_than_the_costliest_ordinary_body(unit: bytes) -> None:
+    """The exact path (`exact_fractions`, for an action whose input holds a `Decimal`: decision D1) within the same
+    bound: the standard library's decoder, a `JsonNumber` for each number with a fraction, and the checks `loads`
+    makes only where the text may need them."""
+    body, nested = _body(MiB, unit, b"1"), _body(MiB, CHUNK, b"1")
+    _json.loads(body, exact_fractions=True)
+    _assert_at_most(CEILING, lambda: _json.loads(body, exact_fractions=True), lambda: _json.loads(nested))

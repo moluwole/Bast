@@ -107,6 +107,9 @@ class ActionSpec:
     None: the organization header does."""
     switch: str | None = None
     """The `auth_actions` name that turns this built-in off (Bast's own actions only); None: not switchable."""
+    takes_decimal: bool = False
+    """The input holds a `Decimal` somewhere (a parameter, a nested model, a list): REST and MCP read its JSON with
+    each number's text kept (`bast._json.loads(..., exact_fractions=True)`), so a decimal sent as a number is exact."""
 
 
 class Action:
@@ -332,7 +335,23 @@ def _build_spec(cls: type[Action]) -> ActionSpec:
         cached=_cached(cls, label, policy, resource, record_params, bool(cls.mutates), upload_params),
         organization_argument=organization_argument,
         switch=_switch(cls, label),
+        takes_decimal=_holds_decimal(input_model.__pydantic_core_schema__),
     )
+
+
+def _holds_decimal(schema: Any) -> bool:
+    """Whether a Pydantic core schema validates a `Decimal` anywhere in it (nested models, lists, unions and
+    definitions included): computed once, when the action is read."""
+    stack: list[Any] = [schema]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            if node.get("type") == "decimal":  # pyright: ignore[reportUnknownMemberType]
+                return True
+            stack.extend(node.values())  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]
+        elif isinstance(node, list | tuple):
+            stack.extend(node)  # pyright: ignore[reportUnknownArgumentType]
+    return False
 
 
 def _switch(cls: type[Action], label: str) -> str | None:

@@ -13,7 +13,8 @@ their record parameters as `<param>Id`. Two fields or types with the same name a
 `ConfigurationError` when the schema is built.
 
 Types: a model is an object type named after it, with its output fields (`Decimal` as the `Decimal` scalar,
-datetimes as `DateTime` in the REST spelling, JSON dicts as `JSON`, `Literal` as `String`), plus a
+`bast.types.BigInt` as the `BigInt` scalar, `int` as `Int`, `AsString` as `String`, datetimes as `DateTime` in
+the REST spelling, JSON dicts as `JSON`, `Literal` as `String`), plus a
 field per relation whose target model is itself served through `get` or `list`: belongs-to as a
 nullable object, has-many as a nullable list (at most `max_page_size` records, by id). Every
 root field is nullable, so one failing field never erases its siblings' data. An action returning `None` answers `true`.
@@ -38,6 +39,15 @@ follow stays `JSON` whole, dumped as REST dumps it: a custom serializer, a name 
 GraphQL name, a camelCase clash, a renamed dataclass or TypedDict field. So do unions of several
 classes, and every other result that is not a model, a page or a scalar. A type name taken twice
 is a `ConfigurationError`.
+
+Numbers: `Decimal` is sent as a decimal string, never with an exponent (`format(d, "f")`), and takes a decimal
+string or an integer; a float, as a literal or a variable, is refused. `BigInt` is sent as a string of base-10
+digits and takes one or an integer, within 64 bits. `Int` stays graphql-core's 32-bit scalar. A value one of them
+refuses is `bad_request` with the rule after the argument or variable it came in ("Argument 'total': a Decimal is a
+decimal string or an integer"), never the value (`_refusal_message`). A result `Int` or `BigInt` cannot hold fails
+its field as `internal_error`, "The value of <Type.field> does not fit Int" (or `BigInt`), logged as a warning with the
+coordinate only (`_Schema.process_errors`). When the app serves this door, each model field declared plain `int`
+logs a warning once per process (`_warn_plain_int`): keys, hidden fields, `BigInt` and `Int32` are left out.
 
 Input types: an argument annotated with a Pydantic model (not a Bast model, not a `RootModel`) or a
 `TypedDict` is an input object type named `<ClassName>Input` (`list[CheckoutItem]` ->

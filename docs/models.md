@@ -108,10 +108,13 @@ Every model also gets three columns you do not declare:
 | Annotation | Column | JSON |
 |---|---|---|
 | `str` | text, or `VARCHAR(n)` with `max_length=n` | string |
-| `int` | 64-bit integer | number |
+| `int` | 64-bit integer | number; GraphQL `Int`, which holds 32 bits (see [Numbers](#numbers-bigint-int32-and-asstring)) |
+| `BigInt` (`from bast import BigInt`) | 64-bit integer | string of digits, such as `"9223372036854775807"`; GraphQL `BigInt` |
+| `Annotated[int, Int32]` | 64-bit integer | number; GraphQL `Int`, with no start-up warning |
 | `bool` | boolean | `true` / `false` |
 | `float` | floating point | number |
-| `Decimal` | `NUMERIC(18, 2)` | string, such as `"13.50"`, so no precision is lost |
+| `Decimal` | `NUMERIC(18, 2)` | string, such as `"13.50"`, never with an exponent, so no precision is lost; GraphQL `Decimal` |
+| `Annotated[Decimal, AsString]` | `NUMERIC(18, 2)` | string, as for `Decimal`; GraphQL `String` |
 | `datetime` | timestamp, stored in UTC | ISO 8601 ending in `Z`. Input must include a time zone |
 | `date` | date | `"2026-12-04"` |
 | `UUID` | `uuid` on PostgreSQL, a 36-character string elsewhere | string, such as `"0b7e…-…"` (36 characters) |
@@ -123,6 +126,62 @@ Every model also gets three columns you do not declare:
 Add `| None` to make a field nullable: `due: date | None = None`. Without `| None`, a field is
 `NOT NULL`, and a value is required unless the field has a default. Other unions, lists, enums
 and bytes are not supported: use a `Literal`, a JSON `dict` or a separate model instead.
+
+### Numbers: `BigInt`, `Int32` and `AsString`
+
+A JSON number loses integers past 2^53 in JavaScript, and GraphQL's `Int` holds only 32 bits
+(-2,147,483,648 to 2,147,483,647). A plain `int` field is a 64-bit column, so an `int` field can hold a
+value GraphQL cannot send. `bast.types` has three ways to say what the API should do. None of them changes
+the column: every one is the same 64-bit integer (or `NUMERIC`) column as before, so switching costs no
+migration.
+
+```python title="models/ledger.py"
+from decimal import Decimal
+from typing import Annotated
+
+from bast import BigInt, Model
+from bast.types import AsString, Int32
+
+
+class Ledger(Model):
+    balance_minor: BigInt  # GraphQL BigInt; a string on every door
+    line_count: Annotated[int, Int32] = 0  # GraphQL Int: the app accepts the 32-bit limit
+    rate: Annotated[Decimal, AsString] = Decimal("0")  # GraphQL String, for a client that has no Decimal
+```
+
+- **`BigInt`** is a Python `int` in your code, from -2^63 to 2^63 - 1. Every door sends it as a string of
+  base-10 digits (`"9223372036854775807"`): REST, MCP, the WebSocket and GraphQL's `BigInt` scalar. It
+  accepts a JSON integer or a string of digits with an optional leading `-`; a float, a boolean, `+`, spaces,
+  underscores, an exponent and a number outside 64 bits are refused without repeating the value. Its JSON
+  Schema (the MCP tool schemas) is `{"type": "string", "format": "int64", "pattern": "^-?[0-9]+$"}`. It also
+  works on an action's parameters and results (`-> BigInt`, `list[BigInt]`, a field of a result class).
+- **`Annotated[int, Int32]`** changes nothing on the wire. It says the field fits 32 bits, so the start-up
+  warning below does not name it.
+- **`Annotated[Decimal, AsString]`** shows a `Decimal` as a GraphQL `String` instead of the `Decimal`
+  scalar, for a client whose tooling has no custom scalars. REST and MCP send it as they send any `Decimal`.
+  It is the one explicit conversion of a number to a string: no door does it on its own. On a model it goes
+  on a `Decimal` field only.
+
+`Int32` and `AsString` are provisional names: they may change before 2.0.0, and only `bast.types` holds them.
+
+**The start-up warning.** When the GraphQL door is on, each model field declared plain `int` logs one
+warning on the `bast.graphql` logger, once per process, and the app starts as usual:
+
+```text
+Ledger.count is a 64-bit int shown as GraphQL Int (32 bits): declare it bast.types.BigInt, or Int32 to accept the limit
+```
+
+Declare the field `BigInt` if it can grow past 2,147,483,647 (its value is then a string on REST and MCP
+too), or `Annotated[int, Int32]` if it cannot. `id`, `organization_id`, a relation's `<name>_id`, hidden
+fields and `BigInt` or `Int32` fields are never named. A key is still GraphQL `Int` when the model has no
+[public id](#public-ids): see [Known limitations](limitations.md#graphql).
+
+A value GraphQL's `Int` cannot hold is never cut short or sent as a float. Sent in, it is refused
+(`bad_request`, "Argument 'count': an Int is a whole number from -2147483648 to 2147483647"). Sent out, the
+field fails with `internal_error` and "The value of Ledger.count does not fit Int", and the server logs a
+warning naming the field. REST, MCP and the WebSocket send a plain `int` of any size as a number.
+
+How each door reads and writes a `Decimal` is in [Numbers on each door](architecture/doors.md#numbers-on-each-door).
 
 ### Field options
 

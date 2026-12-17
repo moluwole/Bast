@@ -113,6 +113,49 @@ Everything after the caller is resolved is the pipeline. The consequence is the 
 Bast: **there is no second code path for a policy to be missing from.** If a rule holds over REST, it
 holds over GraphQL, because both reach the same `policies.check` call.
 
+## Numbers on each door
+
+A number keeps its type on every door, and no door rounds it, cuts it short or turns it into a float
+without telling you. The type is chosen by the annotation (see [Numbers](../models.md#numbers-bigint-int32-and-asstring)
+on the models page):
+
+| Python | GraphQL | Sent out (every door) | Taken in |
+|---|---|---|---|
+| `int` | `Int` (32 bits) | a JSON number; on GraphQL a value past 32 bits fails the field (`internal_error`, naming `Type.field`) | a JSON integer; on GraphQL past 32 bits is refused (`bad_request`) |
+| `BigInt` | `BigInt` | a string of base-10 digits, from -2^63 to 2^63 - 1 | a string of digits or a JSON integer, within 64 bits |
+| `Decimal` | `Decimal` | a decimal string, never with an exponent (`Decimal("1E+3")` is `"1000"`) | a decimal string or an integer; see below for a JSON number with a fraction |
+| `Annotated[Decimal, AsString]` | `String` | a decimal string, as for `Decimal` | as for `Decimal` on REST and MCP; a string on GraphQL |
+
+A refusal names the argument or variable and the rule, never the value: "Argument 'total': a Decimal is a
+decimal string or an integer", "Variable '$count': an Int is a whole number from -2147483648 to 2147483647".
+
+### One type, three doors: a decimal sent as a JSON number
+
+The schemas document a decimal string: GraphQL's `Decimal` scalar, and `{"type": "string", "format":
+"decimal"}` in an MCP tool's `inputSchema` and `outputSchema`. Send `"12.50"`. The doors differ only in what
+they do with a JSON number that has a fraction, such as `12.50`:
+
+- **GraphQL refuses it**, as a literal (`total: 12.50`) or in a variable. An integer (`total: 12`) is
+  accepted. A variable for a `Decimal` argument is declared `Decimal`, not `String`.
+- **REST and MCP accept it and read it exactly, from its text**, never through a float:
+  `12345678901234567.89` arrives as `Decimal("12345678901234567.89")`. This holds for a JSON body, a
+  multipart body's `_json` part and its form fields, and MCP tool arguments, for an action whose input holds
+  a `Decimal` anywhere (a parameter, a nested model, a list). A `float` field, and an `Any` or `dict` value, in
+  the same input still receives a float. An action that takes no `Decimal` reads its body as before.
+- **The realtime WebSocket's `call`** reads a JSON number through a float, as before: send a string there.
+
+The action always receives an exact `Decimal`.
+
+**The exact read has a limit.** For an action that takes a `Decimal`, a body may hold at most 131,072
+containers (`{` and `[`) plus decimals (a digit followed by `.`, `e` or `E`). Bast counts them on the raw text
+before it reads it, so a decimal sent as a string (`"12.50"`) counts too, as does such text inside any other
+string; when the body holds an integer too long for 64 bits, every number counts. That is roughly 65,000
+ledger lines of `{"amount": "12.50"}`. Past it the body is refused, never read through a float: REST answers
+422 `validation_error`, MCP error `-32602`, both with "The request body holds too many values to read its
+decimals exactly". The refusal repeats no value from the body. The limit keeps the exact read no slower than reading
+the costliest ordinary 1 MiB body, and it is not a setting: send fewer lines per call. A body with no decimal in its
+text is not counted, and neither is the body of an action that takes no `Decimal`.
+
 ## REST
 
 Every route is under `/api`. `{plural}` and `{name}` are kebab-cased (`order_items` becomes
@@ -175,8 +218,10 @@ Every root field is nullable, so one failing field does not erase the data of it
 
 ### Types
 
-- A model is an object type with its output fields. `Decimal` is `String`, datetimes are `DateTime`
-  in the REST spelling, JSON dicts are `JSON`, a `Literal` is `String`.
+- A model is an object type with its output fields. `Decimal` is the `Decimal` scalar, `BigInt` the
+  `BigInt` scalar, `int` is `Int` (32 bits), datetimes are `DateTime` in the REST spelling, JSON dicts are
+  `JSON`, a `Literal` is `String`. Arguments, input object fields, filters and typed results use the same
+  scalars. See [Numbers on each door](#numbers-on-each-door).
 - A relation becomes a field when the target model is itself served through a `get` or `list`:
   belongs-to as a nullable object, has-many as a nullable list of at most `max_page_size` records.
 - **Typed results.** A Pydantic model (not a Bast model or a `RootModel`), a dataclass or a `TypedDict` in an

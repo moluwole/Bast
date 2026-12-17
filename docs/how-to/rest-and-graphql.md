@@ -146,6 +146,9 @@ kebab-case (`order_items` becomes `order-items`).
 - A pydantic model, dataclass or `TypedDict` result becomes an object type named after the class, so the query
   selects its fields. A `dict` result is the `JSON` scalar. See [typed results](#typed-results-payloads-value-objects-and-read-models).
 - A record parameter becomes `<param>Id` on an action (`pinNote(noteId: 1)`) and `id` on a model's `get`.
+- A `Decimal` is the `Decimal` scalar, sent as a decimal string (`"12.50"`); a variable for one is declared
+  `Decimal!`, and a float is refused. A `BigInt` is the `BigInt` scalar, a string of digits. An `int` is `Int`,
+  32 bits. See [Numbers on each door](../architecture/doors.md#numbers-on-each-door).
 - The query is `POST /graphql` with a JSON body holding `query` and optionally `variables`.
 - With the `realtime` feature, a model that sets `Meta.subscriptions` also has `Subscription` fields
   (`noteCreated`, `noteUpdated(id)`, `noteDeleted(id)`), served over a WebSocket at `/graphql`. See below.
@@ -377,7 +380,7 @@ model from the dict, because that would run its validators while the answer is w
 ### REST, MCP and the WebSocket
 
 REST sends the JSON of the declared type, so the body has the declared fields and nothing else: snake_case
-keys, a `Decimal` as a string, datetimes in ISO 8601. A datetime is spelled as in any other result, on every
+keys, a `Decimal` as a string without an exponent, a `BigInt` as a string of digits, datetimes in ISO 8601. A datetime is spelled as in any other result, on every
 door: a naive one is taken as UTC and written with `Z` (`2026-01-01T00:00:00Z`), an aware one in UTC with `Z`,
 any other offset as it is. GraphQL's `DateTime` fields and `JSON` leaves use the same spelling.
 
@@ -400,7 +403,13 @@ JSON as the text item. This holds when the return type is one object class. A to
 - A Pydantic model with `extra="allow"` sends its extra fields over REST, but they cannot be selected on
   GraphQL: the type has the declared fields only.
 - GraphQL's `Int` is 32 bits, as it is for a model's fields. An `int` field beyond that range fails over
-  GraphQL. REST, MCP and the WebSocket send it as a number, of any size (beyond 64 bits too).
+  GraphQL (`internal_error`, "The value of Count.total does not fit Int"). REST, MCP and the WebSocket send it
+  as a number, of any size (beyond 64 bits too). Declare a field that can grow past 2,147,483,647 `BigInt`.
+- An action with **no return annotation** that returns a Pydantic model or a dataclass is written as Pydantic
+  writes it, not by the declared type, so a `Decimal` in it may keep an exponent (`"1E+3"`). Declare the return
+  type (`-> Invoice`) and it is written as `"1000"`, as on every other path.
+- A `BigInt` in a union is sent as a string, except when it sits inside one of two members that both dump to
+  an object: Bast cannot tell which member the value is, and a `BigInt` there may be sent as a number.
 - A serializer that runs only in JSON mode, and a `ser_json_*` setting, are refused in a result class (see
   above), not applied.
 
@@ -490,6 +499,9 @@ Both calls above answer `imported: 2` and the notes appear in `GET /api/notes`.
 | `422` with `extra_forbidden` | A parameter the action does not take. Check the name and spelling |
 | `422` `... is given by the URL and may not be sent again` | Take the id out of the body |
 | GraphQL `bad_request`: `Field ... must have a selection of subfields` | The action returns a model, dataclass or `TypedDict`, which is an object type. Select its fields: `jobStatus(jobId: "...") { state }` |
+| GraphQL `bad_request`: `Variable '$x' of type 'String!' used in position expecting type 'Decimal!'` | The argument is a `Decimal`. Declare the variable `Decimal!` and send a decimal string |
+| GraphQL `bad_request`: `Argument 'x': a Decimal is a decimal string or an integer` | A float was sent for a `Decimal`. Send `"12.50"`, not `12.50` |
+| GraphQL `internal_error`: `The value of Type.field does not fit Int` | An `int` result is past 32 bits. Declare it `BigInt` |
 | GraphQL `bad_request`: `Cannot query field ...` | The field is not in the schema. Names are camelCase, and a write is under `mutation` |
 | GraphQL `200` but `data` is `null` | The field failed. Read `errors[0].extensions.code` |
 | A subscription WebSocket closes `4406`, or fails at once in a browser | The client did not offer `graphql-transport-ws`. Use the `graphql-ws` library, not `subscriptions-transport-ws` |

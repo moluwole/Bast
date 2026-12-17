@@ -1,7 +1,8 @@
 """Money as exact integer minor units: cents, pence, kobo, yen. A float cannot hold 0.1 and a `Decimal`
 is exact but is not what a database column or a payment API takes, so an amount is kept as a whole number
 of the currency's smallest unit and turned back into a `Decimal` only to show it. An amount a client sends
-arrives as a string, read by `clean_amount`, because a JSON number is read through a float.
+arrives as a string, read by `clean_amount`, because a JSON number is read through a float in an action that
+takes no `Decimal`.
 
 `ISO_4217` is the table that says how many decimal places each currency has (USD 2, JPY 0, KWD 3, CLF 4).
 It is ISO 4217 List One published 2026-09-17: every active code that has a numeric minor unit, funds
@@ -25,8 +26,8 @@ from bast.problems import ErrorCodes, Problem
 
 MINOR_UNITS_MAX: Final = 2**63 - 1
 """The largest amount, in minor units, that fits a signed 64-bit database column (`BIGINT`). GraphQL's `Int` is
-32-bit (at most 2,147,483,647), so return a larger amount on that door as a `Decimal` (`from_minor`), which it
-sends as a `String`."""
+32-bit (at most 2,147,483,647), so declare a larger amount `bast.BigInt`, sent as a string of digits, or return
+it as a `Decimal` (`from_minor`), which that door sends as its `Decimal` scalar."""
 
 _CODE: Final = re.compile(r"[A-Z]{3}")
 _COUNTRY: Final = re.compile(r"[A-Z]{2}")

@@ -1,13 +1,15 @@
 """Money as exact integer minor units: cents, pence, kobo, yen. A float cannot hold 0.1 and a `Decimal`
 is exact but is not what a database column or a payment API takes, so an amount is kept as a whole number
-of the currency's smallest unit and turned back into a `Decimal` only to show it.
+of the currency's smallest unit and turned back into a `Decimal` only to show it. An amount a client sends
+arrives as a string, read by `clean_amount`, because a JSON number is read through a float.
 
 `ISO_4217` is the table that says how many decimal places each currency has (USD 2, JPY 0, KWD 3, CLF 4).
 It is ISO 4217 List One published 2026-09-17: every active code that has a numeric minor unit, funds
 codes included (CLF, USN, CHE...). It leaves out the codes with no minor unit (the metals XAU XAG XPD XPT,
 XDR, the XB* bond units, XTS, XXX, XSU, XUA) and the codes ISO has withdrawn (BGN, CUC, HRK, ANG, ZWL, SLL, VEF,
-MRO, STD, BYR, LTL, LVL). Names are kept in ASCII, so accents are dropped (Bolivar, Pa'anga). `Currencies` is the subset an app supports. Nothing here rounds: an amount with more
-places than its currency has is refused, because a silent round is a silent wrong charge.
+MRO, STD, BYR, LTL, LVL). Names are kept in ASCII, so accents are dropped (Bolivar, Pa'anga). `Currencies`
+is the subset an app supports. Nothing here rounds: an amount with more places than its currency has is
+refused, because a silent round is a silent wrong charge.
 
 Imports only the standard library, `bast.errors` and `bast.problems`."""
 
@@ -22,7 +24,9 @@ from bast.errors import ConfigurationError
 from bast.problems import ErrorCodes, Problem
 
 MINOR_UNITS_MAX: Final = 2**63 - 1
-"""The largest amount, in minor units, that fits a signed 64-bit database column (`BIGINT`)."""
+"""The largest amount, in minor units, that fits a signed 64-bit database column (`BIGINT`). GraphQL's `Int` is
+32-bit (at most 2,147,483,647), so return a larger amount on that door as a `Decimal` (`from_minor`), which it
+sends as a `String`."""
 
 _CODE: Final = re.compile(r"[A-Z]{3}")
 _COUNTRY: Final = re.compile(r"[A-Z]{2}")

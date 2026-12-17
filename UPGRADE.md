@@ -229,8 +229,9 @@ Testing helpers follow: `client.call(..., via="graphql")` selects a typed result
 **Likelihood of impact: none.** It adds modules and changes nothing that exists. There is no migration. Read on
 only to use them.
 
-- `bast.money` holds amounts as whole minor units (`to_minor`, `from_minor`), the ISO 4217 table (`ISO_4217`,
-  `currency`) and `Currencies`, the currencies an app supports.
+- `bast.money` holds amounts as whole minor units (`to_minor`, `from_minor`), reads an amount a client sent as
+  a string (`clean_amount`), and has the ISO 4217 table (`ISO_4217`, `currency`) and `Currencies`, the
+  currencies an app supports.
 - `bast.validation` has `clean_text` and `clean_phone_number`, which return `(value, problems)` for an action to
   answer as `user_errors`.
 

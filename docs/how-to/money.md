@@ -26,7 +26,7 @@ on, a database or a running app.
     ```
 
     A database `BIGINT` holds up to `MINOR_UNITS_MAX`, which is 2^63 - 1. Both functions below refuse a
-    bigger amount.
+    bigger amount. GraphQL's `Int` holds far less; see [GraphQL and large amounts](#graphql-and-large-amounts).
 
 2. **Turn an amount into minor units with `to_minor`.** It takes a `Decimal` or an `int`, and a code or a
    `Currency`:
@@ -54,6 +54,7 @@ on, a database or a running app.
         to_minor(Decimal("NaN"), "USD")
     with pytest.raises(TypeError):
         to_minor(12.34, "USD")  # a float, a str and a bool are refused
+    assert to_minor(Decimal("-12.34"), "USD") == -1234  # the sign is kept
     with pytest.raises(ValueError, match="Unknown currency"):
         to_minor(1, "usd")  # codes match exactly
     ```
@@ -92,22 +93,46 @@ on, a database or a running app.
     ```
 
     A mistake in the list stops the app when it is built, with a `ConfigurationError` that names the code:
-    an unknown or repeated currency, an empty list, a fallback or default that is not in the list, or a
-    country that is not two capital letters. `CURRENCIES.get("EUR")` raises `ValueError("Unsupported
+    one string in place of a list, an unknown or repeated currency, an empty list, a fallback or default that is not in the list, or a
+    country that is not two capital letters. The fallback and each default may also be a `Currency` from the
+    list. `CURRENCIES.get("EUR")` raises `ValueError("Unsupported
     currency")`.
 
-5. **Check a code a client sent with `clean`, in an action that returns problems.** `clean` returns the
-   code and a list of problems. The list is empty when the code is supported. `clean_text` does the same for
-   a name or a memo. Both return problems and do not raise for bad input, so an action can answer them as
-   [`user_errors`](../tutorial/validation-and-errors.md#return-a-problem-the-form-can-show):
+5. **Read what a client sent with `clean_amount` and `clean`, in an action that returns problems.** Take
+   the amount as a `str`. A JSON number is read through a float, which holds only 15 to 17 significant digits,
+   so `99999999999999.99` can arrive as `99999999999999.98` before Bast sees it. A client sends amounts as
+   strings, `"12.50"`, and `clean_amount` reads the string into minor units exactly:
 
     ```python
-    from decimal import Decimal
+    from bast.money import clean_amount
 
+    assert clean_amount("12.50", "USD") == (1250, [])
+    assert clean_amount("99999999999999.99", "USD") == (9999999999999999, [])
+
+    minor, problems = clean_amount("12.345", "USD")
+    assert minor is None
+    assert problems[0].message == "Enter at most 2 decimal places for USD."
+    ```
+
+    It accepts ASCII digits with an optional sign and an optional fraction, up to 64 characters. An exponent,
+    `NaN`, `Infinity`, an underscore, a comma, `.5` and `5.` are refused with "Enter an amount, such as
+    "12.50"."; more places than the currency has with "Enter at most N decimal places for CODE." (or "Enter
+    a whole amount for CODE."); an amount beyond `MINOR_UNITS_MAX` with "Enter a smaller amount."; and a
+    negative amount, unless you pass `allow_negative=True`, with "Enter an amount that is not negative." A
+    value that is not a `str` gets "Enter the amount as text, such as "12.50"." Every problem is
+    `INVALID_INPUT` on `field` (`"amount"` unless you say otherwise), and none repeats the input. An unknown
+    currency is a bug in your app and raises `ValueError`.
+
+    `clean` returns a currency code and a list of problems, empty when the code is supported. `clean_text`
+    does the same for a name or a memo. These return problems for bad input rather than raising, so an action
+    can answer them as [`user_errors`](../tutorial/validation-and-errors.md#return-a-problem-the-form-can-show).
+    They still raise `TypeError` for a value of the wrong type, such as `None` for `clean_text`, because
+    that is a bug in your code:
+
+    ```python
     from pydantic import BaseModel
 
-    from bast import Action, Context, Problem, UserError, user_errors
-    from bast.problems import ErrorCodes
+    from bast import Action, Context, UserError, user_errors
     from bast.validation import clean_text
 
 
@@ -124,26 +149,38 @@ on, a database or a running app.
         policy = "payments.create"
         path = "/payments"
 
-        async def handle(self, ctx: Context, amount: Decimal, currency: str, memo: str) -> RecordPaymentPayload:
+        async def handle(self, ctx: Context, amount: str, currency: str, memo: str) -> RecordPaymentPayload:
             code, problems = CURRENCIES.clean(currency)
             memo, more = clean_text(memo, field="memo", label="a memo", max_length=80)
             problems += more
-            minor = 0
+            minor = None
             if not problems:
-                try:
-                    minor = to_minor(amount, code)
-                except ValueError as error:
-                    problems.append(Problem(ErrorCodes.INVALID_INPUT, str(error), field="amount"))
-            if problems:
+                minor, more = clean_amount(amount, code)
+                problems += more
+            if problems or minor is None:
                 return RecordPaymentPayload(payment_id=None, errors=user_errors(problems))
             payment = Payment(amount_minor=minor, currency=code)
             await payment.save()
             return RecordPaymentPayload(payment_id=payment.id, errors=[])
     ```
 
+    The action checks the currency before the amount, because the currency says how many decimal places the
+    amount may have. A JSON number sent for `amount` never reaches `handle`: REST, the MCP tool door, the
+    `/realtime` WebSocket and an internal call refuse it as a `validation_error` ("Input should be a valid
+    string"), and GraphQL answers with an error ("String cannot represent a non string value"), so it is
+    never rounded into a charge.
+
     A currency that is not supported comes back as `INVALID_INPUT` on `currency` with the message "Choose a
     supported currency." A value that is not a string comes back with `""` in place of the code. The call
     succeeds and its transaction commits, as the tutorial explains. Check the problems before you write.
+
+## GraphQL and large amounts
+
+GraphQL's `Int` holds at most 2,147,483,647, and Bast types every `int` as `Int` on the GraphQL door. An
+action that returns a larger `int` fails there, though REST and the other doors return it. So an action
+returns an amount as a `Decimal`, `from_minor(minor, code)`, which GraphQL sends as a `String` and the other
+doors send as a string. A model's `amount_minor: int` field exposed through GraphQL has the same limit: hide
+it with `field(hidden=True)` and return the amount from an action, or keep amounts below the limit.
 
 ## A currency that is not in the table
 
@@ -204,7 +241,9 @@ for what each function accepts and refuses.
 - **`ValueError: USD allows 2 decimal places`.** The amount has more places than the currency. Round it
   yourself, in the way your business needs, then call `to_minor`.
 - **`TypeError: amount must be a Decimal or an int`.** You passed a float or a str. Build the `Decimal` from
-  a string, `Decimal("12.34")`, never from a float.
+  a string, `Decimal("12.34")`, never from a float. For a string a client sent, use `clean_amount`.
+- **A GraphQL error saying `Int cannot represent non 32-bit signed integer value`.** An amount in minor units
+  is above 2,147,483,647. Return it as a `Decimal`; see [GraphQL and large amounts](#graphql-and-large-amounts).
 - **`ConfigurationError` when the app starts.** The message names the currency or country in your
   `Currencies(...)` that is wrong.
 

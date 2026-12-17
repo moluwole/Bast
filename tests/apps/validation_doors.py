@@ -1,5 +1,5 @@
-"""A small app (`mcp`, `realtime`) whose actions return the problems `bast.validation` finds as `UserError`s, so every door can
-be compared (tests/test_validation_doors.py).
+"""A small app (`mcp`, `realtime`) whose actions return the problems `bast.validation` and `clean_amount` find as
+`UserError`s, so every door can be compared (tests/test_validation_doors.py).
 
 - `check_name` takes a `name` and runs `clean_text` on it;
 - `check_phone` takes a `phone_number` and runs `clean_phone_number` on it;

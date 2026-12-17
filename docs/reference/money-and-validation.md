@@ -18,6 +18,8 @@ problems the checks return are [`Problem`](errors.md#a-problem-problem) values.
 
 ::: bast.money.from_minor
 
+::: bast.money.clean_amount
+
 ::: bast.money.Currencies
 
 ## Validation

@@ -22,14 +22,19 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   `ISO_4217` is a read-only table of `Currency` objects (code, name, minor units) holding ISO 4217 List One
   published 2026-09-17: the active codes that have a minor unit, funds codes included, and not the withdrawn ones.
   `currency()` looks a code up, and you can pass your own `Currency` anywhere a code goes. `Currencies` holds the
-  currencies an app supports, a fallback and a default per country, raises `ConfigurationError` for a mistake in
-  that setting, and has `clean`, which returns an `INVALID_INPUT` problem for a code that is not supported.
+  currencies an app supports, a fallback and a default per country (each a code or a `Currency`), raises
+  `ConfigurationError` for a mistake in that setting, and has `clean`, which returns an `INVALID_INPUT` problem for
+  a code that is not supported.
   `clean_text` strips a required single-line value, normalises it to NFC, and refuses one that is empty, too long
   (counted in NFC), or could display as something it is not: control characters, lone surrogates, line and
   paragraph separators, every format character except ZWNJ and ZWJ (direction controls and marks, zero-width
   spaces, the BOM, soft hyphens, tags), private-use and unassigned code points, Hangul fillers, or no letter or
   digit. A character newer than the running Python's Unicode database counts as unassigned and is refused.
-  `clean_phone_number` returns E.164 form and an `INVALID_PHONE_NUMBER` problem when it cannot. Each returns
+  `clean_amount` reads an amount a client sent as a string (`"12.50"`) into minor units exactly, and returns an
+  `INVALID_INPUT` problem, never echoing the input, for anything but plain ASCII decimal text, too many decimal
+  places, an amount beyond `MINOR_UNITS_MAX`, or a negative amount unless allowed; a client sends amounts as
+  strings, because a JSON number is read through a float. `clean_phone_number` returns the number in E.164 form,
+  or an `INVALID_PHONE_NUMBER` problem; only whitespace, `-`, `.` and round brackets are removed. Each returns
   `(value, problems)` for an action to answer as `user_errors`. See
   [Store and check money](https://bast.readthedocs.io/en/latest/how-to/money/) and
   [Checking text and phone numbers](https://bast.readthedocs.io/en/latest/tutorial/validation-and-errors/#checking-text-and-phone-numbers).

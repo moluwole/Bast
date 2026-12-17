@@ -1,0 +1,116 @@
+"""Numeric types an API names: `BigInt`, and the `Int32` and `AsString` markers.
+
+This module owns three rows of the type table. `BigInt` is a 64-bit integer (`-2**63` to `2**63 - 1`): a
+Python `int` in code, and a base-10 string in JSON and GraphQL, because a JSON number loses integers past
+`2**53`. `Int32` marks an `int` field as a 32-bit integer (`-2**31` to `2**31 - 1`). `AsString` marks a field
+whose value is carried as a string. `AsString` is the one explicit conversion: nothing else turns a number
+into a string, and no door does it silently.
+
+`Int32` and `AsString` are markers: `Annotated[int, Int32]`. They carry no behaviour here; a door reads one
+with `api_marker`. Their names are provisional and live only in this module.
+
+This module imports no engine.
+"""
+
+from dataclasses import dataclass
+from typing import Annotated, Any, Final, Literal, TypeAlias, get_args, get_origin
+
+from pydantic import (
+    GetCoreSchemaHandler,
+    GetJsonSchemaHandler,
+    ValidatorFunctionWrapHandler,
+)
+from pydantic.json_schema import JsonSchemaValue
+from pydantic_core import CoreSchema, core_schema
+
+from bast.errors import ConfigurationError
+
+BIGINT_MIN: Final = -(2**63)
+BIGINT_MAX: Final = 2**63 - 1
+INT32_MIN: Final = -(2**31)
+INT32_MAX: Final = 2**31 - 1
+
+
+@dataclass(frozen=True)
+class ApiMarker:
+    """A marker in an `Annotated` that tells a door how to present the value: `kind` is `"bigint"`, `"int32"`
+    or `"string"`."""
+
+    kind: Literal["bigint", "int32", "string"]
+
+
+def parse_bigint(value: object) -> int:
+    """The `int` a `BigInt` takes from an `int` or from a string of base-10 digits (an optional leading `-`).
+
+    A `bool`, a float, a string with spaces, a sign `+`, an underscore or an exponent, and a number outside
+    64 bits are refused with a `ValueError` that holds no part of the value."""
+    if isinstance(value, bool):
+        raise ValueError("A BigInt is an integer, not a boolean")  # noqa: TRY004 (Pydantic turns a ValueError into the refusal)
+    if isinstance(value, str):
+        digits = value.removeprefix("-")
+        if not (digits.isascii() and digits.isdigit()):
+            raise ValueError("A BigInt is an integer, or a string of base-10 digits")
+        number = int(value)
+    elif isinstance(value, int):
+        number = value
+    else:
+        raise ValueError("A BigInt is an integer, or a string of base-10 digits")  # noqa: TRY004
+    if not BIGINT_MIN <= number <= BIGINT_MAX:
+        raise ValueError("A BigInt fits 64 bits, as a signed integer")
+    return number
+
+
+class _Refused:
+    """Stands in for a refused value in the validation error, so Pydantic's `input_value` shows no part of it."""
+
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+
+    def __repr__(self) -> str:
+        return "<refused>"
+
+
+def _refuse(value: object) -> int:
+    assert isinstance(value, _Refused)
+    raise ValueError(value.reason)
+
+
+def _validate_bigint(value: object, handler: ValidatorFunctionWrapHandler) -> int:
+    try:
+        return parse_bigint(value)
+    except ValueError as exc:
+        return handler(_Refused(str(exc)))  # raises: the error then names the stand-in, not the value
+
+
+@dataclass(frozen=True)
+class BigIntSpec(ApiMarker):
+    """The `ApiMarker` of `BigInt`, which also teaches Pydantic to validate and serialize it."""
+
+    kind: Literal["bigint", "int32", "string"] = "bigint"
+
+    def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> CoreSchema:
+        return core_schema.no_info_wrap_validator_function(
+            _validate_bigint,
+            core_schema.no_info_plain_validator_function(_refuse),
+            serialization=core_schema.plain_serializer_function_ser_schema(str, when_used="json"),
+        )
+
+    def __get_pydantic_json_schema__(self, schema: CoreSchema, handler: GetJsonSchemaHandler) -> JsonSchemaValue:
+        return {"type": "string", "format": "int64", "pattern": r"^-?[0-9]+$"}
+
+
+BigInt: TypeAlias = Annotated[int, BigIntSpec()]  # noqa: UP040 (`api_marker` reads an `Annotated`, not a `type` alias)
+Int32: Final = ApiMarker("int32")
+AsString: Final = ApiMarker("string")
+
+
+def api_marker(annotation: Any) -> ApiMarker | None:
+    """The one `ApiMarker` in an `Annotated` annotation, or `None` when it holds none (or is not `Annotated`).
+
+    Two markers on one annotation are a `ConfigurationError`."""
+    if get_origin(annotation) is not Annotated:
+        return None
+    found = [meta for meta in get_args(annotation)[1:] if isinstance(meta, ApiMarker)]
+    if len(found) > 1:
+        raise ConfigurationError("An annotation carries one of BigInt, Int32 and AsString, not several")
+    return found[0] if found else None

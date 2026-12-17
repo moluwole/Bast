@@ -38,6 +38,7 @@ if TYPE_CHECKING:
     from bast.problems import ErrorCodes, Problem, UserError, user_errors
     from bast.rate_limits import RateLimit
     from bast.settings import Settings
+    from bast.types import BigInt
     from bast.uploads import Accept, Upload
 
 __version__ = "2.0.0a1"
@@ -53,6 +54,7 @@ _EXPORTS: Final[dict[str, str]] = {
     "AuditEntry": "bast.audit",
     "Bast": "bast.app",
     "BastError": "bast.errors",
+    "BigInt": "bast.types",
     "CallNext": "bast._action_chain",
     "Check": "bast.models",
     "ConfigurationError": "bast.errors",
@@ -139,6 +141,7 @@ __all__ = [
     "AuditEntry",
     "Bast",
     "BastError",
+    "BigInt",
     "CallNext",
     "Check",
     "ConfigurationError",

@@ -352,13 +352,14 @@ jobs:
           sudo ACCEPT_EULA=Y apt-get install -y msodbcsql18
           odbcinst -q -d -n "ODBC Driver 18 for SQL Server"
       - name: Build SQL Server with its Full-Text Search component
-        # Microsoft's and Ubuntu's apt mirrors sometimes stall or fail mid-sync: three tries, each bounded, so a
-        # stall costs minutes, not the whole job.
+        # Microsoft's and Ubuntu's apt mirrors sometimes stall or fail mid-sync. apt gives up on a stalled download
+        # after 30 s (the Dockerfile), and a failed build is tried again; each try is capped at 15 minutes (a slow mirror
+        # has taken 8), so a hang costs one try, not the whole job.
         shell: bash
-        timeout-minutes: 25
+        timeout-minutes: 30
         run: |
           for attempt in 1 2 3; do
-            timeout 480 docker build -t bast-mssql-fts scripts/docker/mssql-fts && exit 0
+            timeout 900 docker build -t bast-mssql-fts scripts/docker/mssql-fts && exit 0
             echo "docker build attempt $attempt failed" >&2
             sleep 15
           done

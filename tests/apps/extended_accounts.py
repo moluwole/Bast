@@ -6,7 +6,8 @@
 - `MemberFields` (on Membership): `all_locations`, and a nullable `region`, a global `XaRegion`.
 - `XaMembershipZone`, the documented many-to-many pattern: a tenant model linking a membership and a tenant
   `XaZone`, with a unique pair.
-- `me_user`, `my_membership` and `test_users`, tools any signed-in user may call, which read the extension fields.
+- `me_user`, `my_membership` and `test_users` (the test accounts among the caller's organization's members), tools
+  any signed-in user may call, which read the extension fields.
 
 It declares its models itself, so it is built with the `fresh_process` fixture.
 """
@@ -98,11 +99,14 @@ class MyMembership(Action):
 
 
 class TestUsers(Action):
-    """The users marked as test accounts, oldest first."""
+    """The members of the caller's organization marked as test accounts, oldest first. User is shared by every
+    organization, so its query is not scoped: the action keeps to the organization's members itself."""
 
     policy = "xa.user"
     mutates = False
     tool = True
 
     async def handle(self, ctx: Context) -> list[User]:
-        return await User.query().where(is_test=True).order_by("id").get()
+        members = await Membership.where(organization_id=ctx.organization_id).get()
+        member_ids = [member.user_id for member in members]
+        return await User.query().where(id__in=member_ids, is_test=True).order_by("id").get()

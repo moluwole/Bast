@@ -289,12 +289,14 @@ async def test_reading_extension_fields(client: TestClient) -> None:
         assert (mine["all_locations"], mine["region_id"]) == (False, region.id), (via, mine)
         assert (await client.as_user(ada).call("test_users", {}, via=via)).ok() == [], via
 
+    elsewhere = await client.orgs.create("Elsewhere")
+    await client.users.create(email="eve@example.test", org=elsewhere, is_test=True)  # a test account, not a member
     async with context(actor=SYSTEM, org=None):
         marked: Any = await User.find_or_fail(bob.id)
         marked.is_test = True
         await marked.save()
 
-    for via in ALL_DOORS:
+    for via in ALL_DOORS:  # User is not scoped to an organization: the action keeps to the caller's members
         found = (await client.as_user(ada).call("test_users", {}, via=via)).ok()
         assert [(row["id"], row["is_test"]) for row in found] == [(bob.id, True)], (via, found)
         assert "secret_note" not in found[0], via
@@ -339,3 +341,77 @@ async def test_sibling_table_pattern(client: TestClient) -> None:
     async with context(actor=SYSTEM, org=other.id):
         assert await app.XaMembershipZone.query().get() == []
         assert await app.XaMembershipZone.find(link.id) is None
+
+
+async def test_sibling_table_refuses_a_duplicate_pair(client: TestClient) -> None:
+    """The sibling's unique (membership_id, zone_id) index is the database's: a second link of the same pair is
+    refused, and the first stays the only one."""
+    app = _app()
+    acme = await client.orgs.create("Acme")
+    ada = await client.users.create(email="ada@example.test", org=acme)
+    membership = await _stored_membership(ada.id, acme.id)
+    async with context(actor=SYSTEM, org=acme.id):
+        zone = app.XaZone(name="Dock")
+        await zone.save()
+        await app.XaMembershipZone(membership_id=membership.id, zone_id=zone.id).save()
+    with pytest.raises(InvalidInput):
+        async with context(actor=SYSTEM, org=acme.id):
+            await app.XaMembershipZone(membership_id=membership.id, zone_id=zone.id).save()
+    async with context(actor=SYSTEM, org=acme.id):
+        assert len(await app.XaMembershipZone.query().get()) == 1
+
+
+async def test_extension_relations_load_and_set_null(client: TestClient) -> None:
+    """An extension's belongs-to loads through `related()` like a declared one, and `on_delete="set_null"` clears
+    it when the row it points at goes: the membership and the organization stay."""
+    app = _app()
+    org = await client.orgs.create("Linked")
+    ada = await client.users.create(email="ada@example.test", org=org)
+    founder = await client.users.create(email="founder@example.test")  # no membership: nothing else points at it
+    async with context(actor=SYSTEM, org=None):
+        region = app.XaRegion(name="North")
+        await region.save()
+        membership: Any = await Membership.where(user_id=ada.id).first_or_fail()
+        membership.region_id = region.id
+        await membership.save()
+        stored_org: Any = await Organization.find_or_fail(org.id)
+        stored_org.created_by_id = founder.id
+        await stored_org.save()
+
+        loaded: Any = await membership.related("region")
+        assert (loaded.id, loaded.name) == (region.id, "North")
+        creator: Any = await stored_org.related("created_by")
+        assert (creator.id, creator.email) == (founder.id, "founder@example.test")
+
+        await region.delete()
+        await (await User.find_or_fail(founder.id)).delete()
+        after_membership: Any = await Membership.find_or_fail(membership.id)
+        after_org: Any = await Organization.find_or_fail(org.id)
+    assert after_membership.region_id is None
+    assert after_org.created_by_id is None
+
+
+async def test_users_grant_with_extensions(client: TestClient) -> None:
+    """`panther users:grant --organization` (its `_grant`) makes the membership with the extensions' defaults and
+    leaves the user's extension fields as they were."""
+    from bast.cli import _grant  # pyright: ignore[reportPrivateUsage]
+
+    org = await client.orgs.create("Granted", onboarding_step=1)
+    ada = await client.users.create(email="ada@example.test", is_test=True, nickname="ada")
+    message = await _grant(client.app, "ada@example.test", "admin", org.slug)
+    assert message == f"Granted admin to ada@example.test in {org.slug}"
+    membership = await _stored_membership(ada.id, org.id)
+    assert (membership.role, membership.all_locations, membership.region_id) == ("admin", True, None)
+    user = await _stored_user("ada@example.test")
+    assert (user.is_test, user.nickname) == (True, "ada")
+
+
+async def test_users_grant_app_wide_with_a_user_extension(plain_client: TestClient) -> None:
+    from bast.auth.models import UserRole
+    from bast.cli import _grant  # pyright: ignore[reportPrivateUsage]
+
+    ada = await plain_client.users.create(email="ada@example.test", is_test=True)
+    assert await _grant(plain_client.app, "ada@example.test", "editor", None) == "Granted editor to ada@example.test"
+    async with context(actor=SYSTEM, org=None):
+        assert [row.role for row in await UserRole.where(user_id=ada.id).get()] == ["editor"]
+    assert (await _stored_user("ada@example.test")).is_test is True

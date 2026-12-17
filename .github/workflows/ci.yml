@@ -353,15 +353,16 @@ jobs:
           odbcinst -q -d -n "ODBC Driver 18 for SQL Server"
       - name: Build SQL Server with its Full-Text Search component
         # Microsoft's and Ubuntu's apt mirrors sometimes stall or fail mid-sync. apt gives up on a stalled download
-        # after 30 s (the Dockerfile), and a failed build is tried again; each try is capped at 15 minutes (a slow mirror
-        # has taken 8), so a hang costs one try, not the whole job.
+        # after 30 s and retries it (the Dockerfile); a build that still fails or hangs gets one more try. Budget: 2 tries
+        # of at most 12 minutes (the slowest build seen took 8 and finished) and a 15 s pause fit the step's 25, so one
+        # hung try plus a normal build still leaves the ~20 minutes of tests inside the job's 45.
         shell: bash
-        timeout-minutes: 30
+        timeout-minutes: 25
         run: |
-          for attempt in 1 2 3; do
-            timeout 900 docker build -t bast-mssql-fts scripts/docker/mssql-fts && exit 0
-            echo "docker build attempt $attempt failed" >&2
-            sleep 15
+          for attempt in 1 2; do
+            timeout 720 docker build -t bast-mssql-fts scripts/docker/mssql-fts && exit 0
+            echo "docker build attempt $attempt failed or took over 12 minutes" >&2
+            [ "$attempt" = 2 ] || sleep 15
           done
           exit 1
       - name: Start SQL Server

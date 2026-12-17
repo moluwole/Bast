@@ -351,9 +351,19 @@ def test_worker_database_url_turns_snapshot_isolation_on_in_an_existing_sql_serv
         finally:
             await master.dispose()
 
-    assert not asyncio.run(snapshot_on(off=True))
-    worker_database_url(url.render_as_string(hide_password=False), "gw98")
-    assert asyncio.run(snapshot_on(off=False))
+    async def drop() -> None:
+        try:
+            async with master.connect() as conn:
+                await conn.execute(text(f"IF DB_ID(N'{name}') IS NOT NULL DROP DATABASE [{name}]"))
+        finally:
+            await master.dispose()
+
+    try:
+        assert not asyncio.run(snapshot_on(off=True))
+        worker_database_url(url.render_as_string(hide_password=False), "gw98")
+        assert asyncio.run(snapshot_on(off=False))
+    finally:
+        asyncio.run(drop())  # a long-lived local server keeps no `_gw98` from it
 
 
 async def test_wait_for_full_text_returns_at_once_without_a_full_text_catalog(monkeypatch: pytest.MonkeyPatch) -> None:

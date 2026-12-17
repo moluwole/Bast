@@ -1,7 +1,7 @@
 """Every workflow cancels a pull request's superseded runs, and only those.
 
 A newer push to a pull request cancels its older run, so runs do not queue behind each other for the
-repository's runners. A push, a tag, a schedule or a manual run is never cancelled: `cancel-in-progress` is
+repository's runners. A running push, tag, schedule or manual run is never cancelled: `cancel-in-progress` is
 true only when the event is a pull request.
 """
 

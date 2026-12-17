@@ -163,7 +163,8 @@ It is a baseline, not a promise. See [Performance](../architecture/performance.m
 
 Yes: the test suite runs on every pull request on SQLite, PostgreSQL, MySQL, MariaDB and SQL Server
 (one Python each; the full matrix of 3.12 and 3.13 runs on every push to `main`), with Redis for
-the jobs tests. See [Contributing](contributing.md).
+the jobs tests. A docs-only pull request runs SQLite alone; one that only changes the benchmark runs
+SQLite and PostgreSQL. See [Contributing](contributing.md).
 
 ### How do I get notified of a release?
 

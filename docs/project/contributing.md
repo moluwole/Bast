@@ -66,10 +66,18 @@ and SQLite. A pull request runs each database on one Python: SQLite and MariaDB 
 3.12. A push to `main`, the Sunday schedule and a manual run (Actions > CI > Run workflow, on any branch)
 run both 3.12 and 3.13 on every database.
 
-A pull request that changes only `docs/`, `bench/`, `overrides/`, `mkdocs.yml` or Markdown files runs the
-suite on SQLite alone and skips the other databases. Any other change runs them all. The list of Pythons
-and light paths lives in
-[`scripts/ci_plan.py`](https://github.com/moluwole/Bast/blob/main/scripts/ci_plan.py).
+A pull request that changes only `docs/`, `bench/`, `overrides/`, `mkdocs.yml` or Markdown files
+(outside `src/` and `tests/`, where Markdown can be package data or a test fixture) runs the suite on
+SQLite alone and skips the other databases. A change to the benchmark's code (`bench/`, not Markdown) also
+runs PostgreSQL, where the benchmark's parity tests run. Any other change runs them all. The list of
+Pythons and light paths lives in
+[`scripts/ci_plan.py`](https://github.com/moluwole/Bast/blob/main/scripts/ci_plan.py). CI plans a pull
+request with the base branch's copy of that script, so a change to it takes effect once merged; its unit
+tests prove it before then.
+
+A running CI on `main` is never cancelled, but GitHub keeps only one pending run per concurrency group: a
+queued `main` run is replaced by a newer push. So `main` tests its latest commit, and a commit squeezed
+between two quick merges may only be tested as part of the next one.
 
 The Release dry run is not a required check. A pull request runs it only when it changes the package
 (`src/`, `pyproject.toml`, `uv.lock`, the packaged text files, the smoke script or the workflow). A newer

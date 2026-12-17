@@ -3,8 +3,9 @@ name: CI
 # Branch pushes are tested through their pull request, so only `main` runs on push: testing both doubled the
 # jobs per push and left them queueing for runners. A newer push to a pull request cancels its older run.
 # A pull request runs each database on one Python (scripts/ci_plan.py's PR_PYTHON) and skips the database suites
-# when it only changes docs or benchmarks; push to main, the weekly schedule and a manual run (Actions > CI > Run
-# workflow, on any branch) take the whole matrix. The repository has 20 runners at once on the free plan.
+# when it only changes docs or benchmarks (a benchmark code change still runs Postgres, where the ladder's parity
+# tests run); push to main, the weekly schedule and a manual run (Actions > CI > Run workflow, on any branch) take
+# the whole matrix. The repository has 20 runners at once on the free plan.
 # No workflow-level `paths`: it would leave the required checks "Expected" on a pull request it filtered out.
 on:
   push:
@@ -14,6 +15,9 @@ on:
     - cron: "23 3 * * 0"  # Sundays 03:23 UTC: the full matrix even in a week nothing merges
   workflow_dispatch:
 
+# Off pull requests a running run is never cancelled, but GitHub keeps only one pending run per concurrency group:
+# a queued main run is replaced by a newer push even without cancel-in-progress. So main tests its latest commit,
+# and a commit squeezed between two quick merges may only be tested as part of the next one.
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -37,6 +41,7 @@ jobs:
     outputs:
       full: ${{ steps.plan.outputs.full }}
       suites: ${{ steps.plan.outputs.suites }}
+      postgres: ${{ steps.plan.outputs.postgres }}
       mysql: ${{ steps.plan.outputs.mysql }}
       mariadb: ${{ steps.plan.outputs.mariadb }}
       mssql: ${{ steps.plan.outputs.mssql }}
@@ -50,13 +55,25 @@ jobs:
         shell: bash
         run: |
           : > changed.txt
+          script=scripts/ci_plan.py
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
-            # An unreadable diff runs everything.
-            git diff --name-only --no-renames HEAD^1 HEAD > changed.txt || export CI_PLAN_DIFF_FAILED=1
+            # An unreadable diff runs everything. core.quotePath=false prints a non-ASCII path as itself, not
+            # quoted and escaped, which would no longer start with docs/ and so on.
+            git -c core.quotePath=false diff --name-only --no-renames HEAD^1 HEAD > changed.txt || export CI_PLAN_DIFF_FAILED=1
             echo "changed files:"
             cat changed.txt
+            # Plan with the base branch's copy of the script, so a pull request cannot edit it to skip its own
+            # required suites: a change to ci_plan.py takes effect once merged. Until the base has one (the pull
+            # request that adds it), the checkout's copy is the only one. stdin is the diff, so the base copy is
+            # written to a file rather than piped. Its outputs may lag a new key the jobs read; a missing key
+            # is empty, and every gated job runs on empty (fail open).
+            if git cat-file -e HEAD^1:scripts/ci_plan.py 2>/dev/null; then
+              git show HEAD^1:scripts/ci_plan.py > "$RUNNER_TEMP/ci_plan.py"
+              script="$RUNNER_TEMP/ci_plan.py"
+            fi
           fi
-          python3 scripts/ci_plan.py < changed.txt >> "$GITHUB_OUTPUT"
+          echo "planning with $script"
+          python3 "$script" < changed.txt >> "$GITHUB_OUTPUT"
           cat "$GITHUB_OUTPUT"
 
   # The repository checks that need no database, on one runner: the lockfile, known advisories, the architecture
@@ -127,8 +144,9 @@ jobs:
   # its required name (`test-sqlite (3.12)` and so on). The legs share their services and steps through YAML
   # anchors; each sets its Python in `PYTHON_VERSION`. The pull request's SQLite leg (3.13) runs on every event,
   # docs-only pull requests included: many tests read the docs and benchmarks, so one database still runs the
-  # whole suite. The pull request's Postgres leg (3.12) runs when the database suites do; the other two legs only
-  # on the full matrix.
+  # whole suite. The pull request's Postgres leg (3.12) runs when the database suites do, and also when the
+  # benchmark's code changes (the plan's `postgres`), because the ladder's parity tests run on Postgres; the other
+  # two legs only on the full matrix.
   test-sqlite-313:
     name: test-sqlite (3.13)
     runs-on: ubuntu-latest
@@ -178,7 +196,7 @@ jobs:
   test-postgres-312:
     name: test-postgres (3.12)
     needs: plan
-    if: ${{ !cancelled() && needs.plan.outputs.suites != 'false' }}
+    if: ${{ !cancelled() && needs.plan.outputs.postgres != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30  # a hang fails the job, not six hours later
     services: &postgres-services
@@ -404,13 +422,15 @@ jobs:
           odbcinst -q -d -n "ODBC Driver 18 for SQL Server"
       # The image is cached as a tarball. The Dockerfile pins the base image digest and every package version, so a
       # cached image is the one a fresh build makes; the key changes whenever anything in scripts/docker/mssql-fts does.
-      # Only main (push, schedule, manual run) writes the cache: a pull request's cache is scoped to its own ref, so
-      # saving there would only evict main's, and no pull request can poison the image other runs load.
+      # One leg writes the cache: shard 1 on 3.12 of a run on main (a push, the schedule or a manual run on main),
+      # after it built the image itself. A pull request's cache is scoped to its own ref, so saving there would only
+      # evict main's, and no pull request or other branch can poison the image other runs load. Keys are immutable,
+      # so a bad entry is never overwritten: delete it (`gh cache delete <key>`) or bump the key's v1.
       - name: Restore the SQL Server image from the cache
         id: mssql-image-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
-          key: mssql-fts-${{ runner.os }}-${{ hashFiles('scripts/docker/mssql-fts/**') }}
+          key: mssql-fts-v1-${{ runner.os }}-${{ hashFiles('scripts/docker/mssql-fts/**') }}
           path: ${{ runner.temp }}/mssql-fts.tar
       - name: Load the cached SQL Server image
         id: mssql-image-load
@@ -436,17 +456,18 @@ jobs:
           done
           exit 1
       - name: Export the built SQL Server image for the cache
-        if: ${{ github.event_name != 'pull_request' && steps.mssql-image-build.outcome == 'success' }}
+        if: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && matrix.shard == 1 && matrix.python-version == '3.12' && steps.mssql-image-build.outcome == 'success' }}
+        continue-on-error: true  # the cache is a speed-up: failing to fill it must not fail the tests
         env:
           IMAGE_TAR: ${{ runner.temp }}/mssql-fts.tar
         run: docker save bast-mssql-fts -o "$IMAGE_TAR"
       - name: Save the SQL Server image to the cache
-        if: ${{ github.event_name != 'pull_request' && steps.mssql-image-build.outcome == 'success' }}
-        # Several main shards build at once and race to save the same key: the losers warn, the job does not fail.
+        if: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && matrix.shard == 1 && matrix.python-version == '3.12' && steps.mssql-image-build.outcome == 'success' }}
+        # A failed save (say another main run saved the key first, or the export failed) warns; the job does not fail.
         continue-on-error: true
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
-          key: mssql-fts-${{ runner.os }}-${{ hashFiles('scripts/docker/mssql-fts/**') }}
+          key: mssql-fts-v1-${{ runner.os }}-${{ hashFiles('scripts/docker/mssql-fts/**') }}
           path: ${{ runner.temp }}/mssql-fts.tar
       - name: Start SQL Server
         shell: bash

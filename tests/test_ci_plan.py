@@ -34,7 +34,7 @@ BOTH = '["3.12","3.13"]'
 
 @pytest.mark.parametrize(
     "path",
-    ["docs/index.md", "docs/a/b/c.png", "bench/ladder/x.py", "bench/RESULTS.md", "README.md", "a/b/NOTE.md", "mkdocs.yml", "overrides/main.html"],
+    ["docs/index.md", "docs/a/b/c.png", "docs/café notes.md", "bench/ladder/x.py", "bench/RESULTS.md", "README.md", "a/b/NOTE.md", "mkdocs.yml", "overrides/main.html"],
 )
 def test_light_paths(path: str) -> None:
     assert ci_plan.is_light(path) is True
@@ -48,6 +48,19 @@ def test_heavy_paths(path: str) -> None:
     assert ci_plan.is_light(path) is False
 
 
+@pytest.mark.parametrize("path", ["src/bast/templates/email.md", "src/README.md", "tests/fixtures/page.md", "tests/NOTES.md"])
+def test_markdown_under_src_or_tests_is_code(path: str) -> None:
+    """A Markdown file shipped as package data, or read by a test, can change what the suites test."""
+    assert ci_plan.is_light(path) is False
+    assert ci_plan.plan("pull_request", [path])["suites"] == "true"
+
+
+def test_a_unicode_docs_path_alone_is_light() -> None:
+    result = ci_plan.plan("pull_request", ["docs/café notes.md"])
+    assert result["suites"] == "false"
+    assert result["postgres"] == "false"
+
+
 def test_light_only_pr_skips_suites() -> None:
     result = ci_plan.plan("pull_request", ["docs/a.md", "bench/b.py", "README.md", "mkdocs.yml", "overrides/x.html"])
     assert result["full"] == "false"
@@ -59,6 +72,38 @@ def test_heavy_pr_runs_suites(path: str) -> None:
     result = ci_plan.plan("pull_request", [path])
     assert result["full"] == "false"
     assert result["suites"] == "true"
+
+
+# The benchmark ladder's parity tests (tests/bench) run on Postgres and SQLite, and bench/ladder/models.py has
+# Postgres-only columns: a change to the benchmark's code runs the Postgres PR leg, though not the other databases.
+def test_a_bench_code_pr_runs_postgres_alone() -> None:
+    result = ci_plan.plan("pull_request", ["bench/ladder/models.py"])
+    assert result["full"] == "false"
+    assert result["suites"] == "false"
+    assert result["postgres"] == "true"
+
+
+def test_bench_markdown_does_not_run_postgres() -> None:
+    result = ci_plan.plan("pull_request", ["bench/RESULTS.md"])
+    assert result["suites"] == "false"
+    assert result["postgres"] == "false"
+
+
+def test_docs_and_bench_code_run_postgres() -> None:
+    result = ci_plan.plan("pull_request", ["docs/a.md", "README.md", "bench/ladder/models.py"])
+    assert result["suites"] == "false"
+    assert result["postgres"] == "true"
+
+
+def test_docs_only_pr_skips_postgres() -> None:
+    assert ci_plan.plan("pull_request", ["docs/a.md", "README.md"])["postgres"] == "false"
+
+
+@pytest.mark.parametrize("paths", [["src/a.py"], [], None])
+def test_postgres_runs_whenever_the_suites_do(paths: list[str] | None) -> None:
+    result = ci_plan.plan("pull_request", paths)
+    assert result["suites"] == "true"
+    assert result["postgres"] == "true"
 
 
 def test_mixed_pr_runs_suites() -> None:
@@ -81,6 +126,7 @@ def test_other_events_are_full(event: str) -> None:
     result = ci_plan.plan(event, ["docs/a.md"])
     assert result["full"] == "true"
     assert result["suites"] == "true"
+    assert result["postgres"] == "true"
     for key in ("mysql", "mariadb", "mssql"):
         assert result[key] == BOTH
 
@@ -105,13 +151,18 @@ def _run(event: str, stdin: str, *, diff_failed: bool = False) -> dict[str, str]
         env["CI_PLAN_DIFF_FAILED"] = "1"
     done = subprocess.run([sys.executable, "scripts/ci_plan.py"], input=stdin, capture_output=True, text=True, cwd=ROOT, env=env, check=True)
     lines = done.stdout.splitlines()
-    assert [line.split("=", 1)[0] for line in lines] == ["full", "suites", "mysql", "mariadb", "mssql"]
+    assert [line.split("=", 1)[0] for line in lines] == ["full", "suites", "postgres", "mysql", "mariadb", "mssql"]
     return dict(line.split("=", 1) for line in lines)
 
 
 def test_cli_docs_only_pr() -> None:
     out = _run("pull_request", "docs/a.md\n\n  README.md  \n")
-    assert out == {"full": "false", "suites": "false", "mysql": '["3.12"]', "mariadb": '["3.13"]', "mssql": '["3.12"]'}
+    assert out == {"full": "false", "suites": "false", "postgres": "false", "mysql": '["3.12"]', "mariadb": '["3.13"]', "mssql": '["3.12"]'}
+
+
+def test_cli_bench_only_pr() -> None:
+    out = _run("pull_request", "bench/ladder/models.py\nbench/RESULTS.md\n")
+    assert (out["suites"], out["postgres"]) == ("false", "true")
 
 
 def test_cli_code_pr() -> None:

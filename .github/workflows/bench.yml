@@ -34,7 +34,8 @@ on:
       - ".github/workflows/bench.yml"
   workflow_dispatch:
 
-# A newer push to a pull request cancels its older ladder run; a manual run is never cancelled.
+# A newer push to a pull request cancels its older ladder run. A running manual run is not cancelled, but
+# GitHub keeps one pending run per group: a manual run still waiting for a runner is replaced by a newer one.
 concurrency:
   group: bench-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -80,6 +81,7 @@ jobs:
         # Unquoted on purpose, to split the flags; `set -f` stops any pattern in them from expanding.
         run: |
           set -f
+          # shellcheck disable=SC2086  # SHARD_ARGS is split into its flags on purpose (above)
           python -m bench.ladder.run --runs 3 --duration 15 --connections 64 $SHARD_ARGS --out bench-results.json
       - name: Upload the shard's results
         if: always()
@@ -159,6 +161,7 @@ jobs:
           echo "check --shard of the first attempt: exit $status" >> "$status_file"
           if [ "$status" -eq 3 ]; then
             echo "::notice::only too-slow rows failed: measuring the shard once more on this runner"
+            # shellcheck disable=SC2086  # SHARD_ARGS is split into its flags on purpose; set -f above
             python -m bench.ladder.run --runs 3 --duration 15 --connections 64 $SHARD_ARGS --out retry-attempt.json
           elif [ "$status" -ne 0 ]; then
             echo "::warning::the shard is broken (exit $status): not measured again, the ladder job fails on it"

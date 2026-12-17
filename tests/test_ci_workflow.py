@@ -4,8 +4,8 @@ The repository is public on the free plan, so at most 20 jobs run at once. A ``p
 request's changed files (scripts/ci_plan.py) and the other jobs read its outputs:
 
 - A pull request runs each database on one Python (``PR_PYTHON``); push to main, the weekly schedule and a manual
-  run take the whole ``PYTHONS`` matrix. A pull request that only touches docs or benchmarks runs typecheck,
-  ``checks`` and the SQLite leg alone.
+  run take the whole ``PYTHONS`` matrix. A pull request that only touches docs runs typecheck, ``checks`` and the
+  SQLite leg alone; one that also changes the benchmark's code adds the Postgres leg, where its parity tests run.
 - Branch protection requires five checks by name. The SQLite and Postgres legs are explicit jobs, not a matrix,
   because GitHub reports a job skipped by a job-level ``if`` as passing under its ``name:``, while a skipped
   matrix leg loses its expanded name. Workflow-level ``paths`` would leave required checks "Expected" forever.
@@ -20,7 +20,11 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import re
+import shutil
+import subprocess
+import sys
 from pathlib import Path
 from types import ModuleType
 from typing import Any, cast
@@ -40,6 +44,7 @@ GONE = ("lockfile", "audit", "architecture", "docs", "test-s3", "docker", "test-
 
 SUITES_IF = "${{ !cancelled() && needs.plan.outputs.suites != 'false' }}"
 FULL_IF = "${{ !cancelled() && needs.plan.outputs.full != 'false' }}"
+POSTGRES_IF = "${{ !cancelled() && needs.plan.outputs.postgres != 'false' }}"
 MATRIX_RE = re.compile(r"""\$\{\{ fromJSON\(needs\.plan\.outputs\.(\w+) \|\| '(\[[^']*\])'\) \}\}""")
 
 
@@ -79,6 +84,8 @@ def _runs(job_if: str | None, outputs: dict[str, str]) -> bool:
         return outputs.get("suites", "") != "false"
     if job_if == FULL_IF:
         return outputs.get("full", "") != "false"
+    if job_if == POSTGRES_IF:
+        return outputs.get("postgres", "") != "false"
     raise AssertionError(f"an `if` the tests do not know: {job_if!r}")
 
 
@@ -136,9 +143,11 @@ def test_the_plan_job() -> None:
     (step,) = [step for step in job["steps"] if "ci_plan.py" in str(step.get("run", ""))]
     script = step["run"]
     assert "${{" not in script, "values reach the script through env, not expressions"
-    assert "git diff --name-only --no-renames HEAD^1 HEAD" in script
+    assert "git -c core.quotePath=false diff --name-only --no-renames HEAD^1 HEAD" in script
     assert "CI_PLAN_DIFF_FAILED=1" in script
-    assert re.search(r'python3 scripts/ci_plan\.py.*>> "\$GITHUB_OUTPUT"', script)
+    assert "git cat-file -e HEAD^1:scripts/ci_plan.py" in script
+    assert 'git show HEAD^1:scripts/ci_plan.py > "$RUNNER_TEMP/ci_plan.py"' in script
+    assert re.search(r'python3 "\$script" < changed\.txt >> "\$GITHUB_OUTPUT"', script)
     keys = list(ci_plan.plan("push", None))
     assert job["outputs"] == {key: f"${{{{ steps.{step['id']}.outputs.{key} }}}}" for key in keys}
 
@@ -150,7 +159,7 @@ def test_every_job_that_reads_the_plan_fails_open() -> None:
             continue
         if "needs" in job:
             assert job["needs"] == "plan", key
-            assert job["if"] in (SUITES_IF, FULL_IF), key
+            assert job["if"] in (SUITES_IF, FULL_IF, POSTGRES_IF), key
         else:
             assert "if" not in job, key
 
@@ -176,6 +185,15 @@ def test_a_docs_only_pull_request_reports_every_required_check() -> None:
     assert running == {"plan", "checks", "typecheck", f"test-sqlite-{ci_plan.PR_PYTHON['sqlite'].replace('.', '')}"}
 
 
+def test_a_bench_only_pull_request_adds_the_postgres_leg() -> None:
+    """The ladder's parity tests run on Postgres and SQLite: a benchmark code change runs both PR legs, no more."""
+    outputs = ci_plan.plan("pull_request", ["bench/ladder/models.py", "bench/RESULTS.md"])
+    assert outputs["full"] == "false" and outputs["suites"] == "false" and outputs["postgres"] == "true"
+    sqlite = f"test-sqlite-{ci_plan.PR_PYTHON['sqlite'].replace('.', '')}"
+    postgres = f"test-postgres-{ci_plan.PR_PYTHON['postgres'].replace('.', '')}"
+    assert _running(outputs) == {"plan", "checks", "typecheck", sqlite, postgres}
+
+
 def test_a_code_pull_request_runs_one_python_per_database() -> None:
     outputs = ci_plan.plan("pull_request", ["src/bast/app.py"])
     jobs = _jobs()
@@ -199,7 +217,7 @@ def test_other_events_run_the_whole_matrix(event: str) -> None:
 
 @pytest.mark.parametrize("database", sorted(EXPLICIT))
 def test_the_explicit_legs_match_pr_python(database: str) -> None:
-    """One leg per Python. The PR leg (`PR_PYTHON`) is gated on `suites` (SQLite's not at all); the other on `full`."""
+    """One leg per Python. The PR leg (`PR_PYTHON`) is gated on `postgres` (SQLite's not at all); the other on `full`."""
     jobs = _jobs()
     legs = {jobs[key]["env"]["PYTHON_VERSION"]: jobs[key] for key in EXPLICIT[database]}
     assert sorted(legs) == sorted(ci_plan.PYTHONS)
@@ -208,7 +226,7 @@ def test_the_explicit_legs_match_pr_python(database: str) -> None:
         uv = [step for step in job["steps"] if str(step.get("uses", "")).startswith("astral-sh/setup-uv@")]
         assert len(uv) == 1 and uv[0]["with"]["python-version"] == "${{ env.PYTHON_VERSION }}"
         if version == ci_plan.PR_PYTHON[database]:
-            assert job.get("if") == (None if database == "sqlite" else SUITES_IF), version
+            assert job.get("if") == (None if database == "sqlite" else POSTGRES_IF), version
         else:
             assert job["if"] == FULL_IF, version
 
@@ -253,7 +271,7 @@ def test_integration_runs_each_section_on_its_python() -> None:
 
 
 CACHE_SHA = "55cc8345863c7cc4c66a329aec7e433d2d1c52a9"  # actions/cache v6.1.0
-MSSQL_KEY = "mssql-fts-${{ runner.os }}-${{ hashFiles('scripts/docker/mssql-fts/**') }}"
+MSSQL_KEY = "mssql-fts-v1-${{ runner.os }}-${{ hashFiles('scripts/docker/mssql-fts/**') }}"
 MSSQL_TAR = "${{ runner.temp }}/mssql-fts.tar"
 
 
@@ -302,17 +320,23 @@ def test_the_mssql_image_loads_on_a_hit_and_builds_on_a_miss_or_a_failed_load() 
     assert steps.index(restore) < steps.index(load) < steps.index(build) < steps.index(start)
 
 
-def test_the_mssql_image_is_saved_only_off_pull_requests_after_a_build() -> None:
+def test_the_mssql_image_is_saved_by_one_main_leg_after_a_build() -> None:
+    """One writer per run, and only main: shard 1 on 3.12, never a pull request, only after its own build."""
     steps = _mssql_steps()
     build = _one_run("docker build -t bast-mssql-fts scripts/docker/mssql-fts")
     assert "id" in build
     built = f"steps.{build['id']}.outcome == 'success'"
-    gate = f"${{{{ github.event_name != 'pull_request' && {built} }}}}"
+    gate = (
+        "${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && matrix.shard == 1"
+        f" && matrix.python-version == '3.12' && {built} }}}}"
+    )
     export = _one_run('docker save bast-mssql-fts -o "$IMAGE_TAR"')
     (save,) = _uses("actions/cache/save@")
     assert export["if"] == gate and save["if"] == gate
     assert export["env"] == {"IMAGE_TAR": MSSQL_TAR} and "${{" not in export["run"]
-    assert save["continue-on-error"] is True, "shards racing to save the same key must not fail the job"
+    assert export["continue-on-error"] is True, "a failed export must not fail the tests"
+    assert save["continue-on-error"] is True, "a failed save must not fail the tests"
+    assert "3.12" in ci_plan.PYTHONS and 1 in _jobs()["test-mssql"]["strategy"]["matrix"]["shard"]
     assert steps.index(build) < steps.index(export) < steps.index(save)
 
 
@@ -330,3 +354,155 @@ def test_integration_clears_the_s3_settings_after_the_s3_section() -> None:
     assert step["if"] == "${{ !cancelled() }}"
     assert "scripts/test-s3 stop" in step["run"]
     assert 'echo "TEST_S3_URL=" >> "$GITHUB_ENV"' in step["run"]
+
+
+# The plan step's shell, run for real: the YAML checks above cannot see a wrong git flag, a quoting slip or
+# the base copy of the script being skipped. Each case builds a base commit on `main`, a pull request commit on
+# `pr` and a `--no-ff` merge of the two, checks out the merge (as actions/checkout does for a pull request) and
+# runs the step's `run:` script under bash the way GitHub does (`bash -eo pipefail`).
+
+# A plan script that says "skip everything" whatever changed: when it is the one that runs, suites=false shows it.
+FORCED_SKIP = 'print("full=false\\nsuites=false\\npostgres=false\\nmysql=[]\\nmariadb=[]\\nmssql=[]")\n'
+needs_shell = pytest.mark.skipif(shutil.which("git") is None or shutil.which("bash") is None, reason="needs git and bash")
+
+
+def _plan_script() -> str:
+    (step,) = [step for step in _jobs()["plan"]["steps"] if "ci_plan.py" in str(step.get("run", ""))]
+    return str(step["run"])
+
+
+def _git_env(home: Path) -> dict[str, str]:
+    """A git with no user or system config (no signing hooks, no aliases), and the test's Python first on PATH."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "GITHUB_", "CI_PLAN_"))}
+    env.update(HOME=str(home), GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, PATH=f"{Path(sys.executable).parent}{os.pathsep}{env.get('PATH', '')}")
+    return env
+
+
+def _git(repo: Path, env: dict[str, str], *args: str) -> None:
+    subprocess.run(["git", *args], cwd=repo, env=env, check=True, capture_output=True)
+
+
+def _write(repo: Path, files: dict[str, str | None]) -> None:
+    for name, text in files.items():
+        path = repo / name
+        if text is None:
+            path.unlink()
+        else:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+
+
+def _merge_repo(tmp_path: Path, pr: dict[str, str | None], *, base_has_script: bool = True, renames: tuple[tuple[str, str], ...] = ()) -> tuple[Path, dict[str, str]]:
+    """A repo checked out at the merge of a `pr` branch (these file changes, then these `git mv`s) into `main`."""
+    repo, home = tmp_path / "repo", tmp_path / "home"
+    repo.mkdir()
+    home.mkdir()
+    env = _git_env(home)
+    _git(repo, env, "init", "-q", "-b", "main")
+    _git(repo, env, "config", "user.name", "CI plan test")
+    _git(repo, env, "config", "user.email", "ci-plan@example.invalid")
+    base: dict[str, str | None] = {"src/bast/a.py": "A = 1\n", "docs/index.md": "# Docs\n", "README.md": "# Bast\n"}
+    if base_has_script:
+        base["scripts/ci_plan.py"] = SCRIPT.read_text(encoding="utf-8")
+    _write(repo, base)
+    _git(repo, env, "add", "-A")
+    _git(repo, env, "commit", "-q", "-m", "base")
+    _git(repo, env, "checkout", "-q", "-b", "pr")
+    _write(repo, pr)
+    for old, new in renames:
+        (repo / new).parent.mkdir(parents=True, exist_ok=True)
+        _git(repo, env, "mv", old, new)
+    _git(repo, env, "add", "-A")
+    _git(repo, env, "commit", "-q", "-m", "pull request")
+    _git(repo, env, "checkout", "-q", "main")
+    # An unrelated commit on main, so the merge is a real two-parent commit whose first parent is main's tip.
+    _write(repo, {"docs/other.md": "# Other\n"})
+    _git(repo, env, "add", "-A")
+    _git(repo, env, "commit", "-q", "-m", "main moves on")
+    _git(repo, env, "merge", "-q", "--no-ff", "-m", "merge", "pr")
+    _git(repo, env, "checkout", "-q", "--detach", "HEAD")
+    return repo, env
+
+
+def _run_plan_step(repo: Path, env: dict[str, str], event: str = "pull_request") -> dict[str, str]:
+    runner_temp = repo.parent / "runner-temp"
+    runner_temp.mkdir(exist_ok=True)
+    output = repo.parent / "github-output"
+    output.write_text("", encoding="utf-8")
+    env = {**env, "GITHUB_OUTPUT": str(output), "RUNNER_TEMP": str(runner_temp), "GITHUB_EVENT_NAME": event}
+    subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", _plan_script()], cwd=repo, env=env, check=True, capture_output=True, text=True)
+    return dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines() if line)
+
+
+@needs_shell
+def test_the_plan_step_skips_the_suites_for_a_docs_only_pull_request(tmp_path: Path) -> None:
+    repo, env = _merge_repo(tmp_path, {"docs/index.md": "# Docs, edited\n", "README.md": "# Bast, edited\n"})
+    out = _run_plan_step(repo, env)
+    assert (out["full"], out["suites"], out["postgres"]) == ("false", "false", "false")
+
+
+@needs_shell
+def test_the_plan_step_reads_a_unicode_path_as_light(tmp_path: Path) -> None:
+    """Without core.quotePath=false git prints `"docs/caf\\303\\251 notes.md"`, quoted, which is not under docs/."""
+    repo, env = _merge_repo(tmp_path, {"docs/café notes.md": "# Notes\n"})
+    out = _run_plan_step(repo, env)
+    assert (out["full"], out["suites"]) == ("false", "false")
+
+
+@needs_shell
+def test_the_plan_step_runs_the_suites_for_a_code_change(tmp_path: Path) -> None:
+    repo, env = _merge_repo(tmp_path, {"src/bast/a.py": "A = 2\n"})
+    out = _run_plan_step(repo, env)
+    assert (out["full"], out["suites"]) == ("false", "true")
+
+
+@needs_shell
+def test_the_plan_step_runs_postgres_for_a_bench_change(tmp_path: Path) -> None:
+    repo, env = _merge_repo(tmp_path, {"bench/ladder/models.py": "X = 1\n"})
+    out = _run_plan_step(repo, env)
+    assert (out["suites"], out["postgres"]) == ("false", "true")
+
+
+@needs_shell
+def test_the_plan_step_sees_a_rename_out_of_src(tmp_path: Path) -> None:
+    """`--no-renames` lists both sides of a move, so moving code into docs/ still counts the src/ side."""
+    repo, env = _merge_repo(tmp_path, {}, renames=(("src/bast/a.py", "docs/a.py"),))
+    assert _run_plan_step(repo, env)["suites"] == "true"
+
+
+@needs_shell
+def test_the_plan_step_sees_a_deleted_src_file(tmp_path: Path) -> None:
+    repo, env = _merge_repo(tmp_path, {"src/bast/a.py": None})
+    assert _run_plan_step(repo, env)["suites"] == "true"
+
+
+@needs_shell
+def test_the_plan_step_fails_open_without_the_base_commit(tmp_path: Path) -> None:
+    """A clone too shallow to hold HEAD^1 cannot diff: CI_PLAN_DIFF_FAILED makes the plan run everything."""
+    repo, env = _merge_repo(tmp_path, {"docs/index.md": "# Docs, edited\n"})
+    shallow = tmp_path / "shallow"
+    _git(tmp_path, env, "clone", "-q", "--depth", "1", "--branch", "main", repo.resolve().as_uri(), str(shallow))
+    out = _run_plan_step(shallow, env)
+    assert (out["full"], out["suites"], out["postgres"]) == ("true", "true", "true")
+
+
+@needs_shell
+def test_the_plan_step_runs_the_base_branchs_script(tmp_path: Path) -> None:
+    """A pull request that rewrites ci_plan.py to skip its suites is still planned by main's copy."""
+    repo, env = _merge_repo(tmp_path, {"scripts/ci_plan.py": FORCED_SKIP, "src/bast/a.py": "A = 2\n"})
+    out = _run_plan_step(repo, env)
+    assert (out["full"], out["suites"]) == ("false", "true")
+
+
+@needs_shell
+def test_the_plan_step_runs_the_pull_requests_script_when_the_base_has_none(tmp_path: Path) -> None:
+    """Before ci_plan.py is on main (the pull request that adds it), the checkout's copy is the only one."""
+    repo, env = _merge_repo(tmp_path, {"scripts/ci_plan.py": FORCED_SKIP, "src/bast/a.py": "A = 2\n"}, base_has_script=False)
+    assert _run_plan_step(repo, env)["suites"] == "false"
+
+
+@needs_shell
+def test_the_plan_step_runs_everything_on_a_push(tmp_path: Path) -> None:
+    repo, env = _merge_repo(tmp_path, {"docs/index.md": "# Docs, edited\n"})
+    out = _run_plan_step(repo, env, event="push")
+    assert (out["full"], out["suites"], out["postgres"]) == ("true", "true", "true")

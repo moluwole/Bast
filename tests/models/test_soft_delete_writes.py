@@ -17,7 +17,7 @@ from sqlalchemy import event
 from bast import Model, SoftDelete, field
 from bast._context import context, open_context, system
 from bast.database import Database
-from bast.errors import ConfigurationError, InvalidInput
+from bast.errors import ConfigurationError, InvalidInput, PolicyDenied
 from bast.models import registry
 from bast.models.table_schema import Index
 from bast.organizations import Organization
@@ -191,6 +191,7 @@ async def test_repeat_soft_delete_and_restore_of_live_row_write_nothing_and_emit
             again = await item.only_deleted().where(id=record.id).first()
             await again.soft_delete()
         assert len(statements) == 1
+        assert ctx.published_changes == set()  # the events themselves: tests/subscriptions/test_soft_delete_events.py
     finally:
         event.remove(sync, "before_cursor_execute", seen)
 
@@ -199,6 +200,19 @@ async def test_soft_delete_of_an_unsaved_row_is_refused(models: dict[str, Any], 
     async with context(actor=SYSTEM, org=None):
         with pytest.raises(InvalidInput, match="has not been saved, so it cannot be deleted"):
             await models["item"](sku="new").soft_delete()
+
+
+@pytest.mark.parametrize("mode", ["soft", "hard"])
+@pytest.mark.parametrize("method", ["delete", "soft_delete", "restore"])
+async def test_an_unsaved_instance_of_another_organization_is_denied_not_unsaved(
+    models: dict[str, Any], database: Database, settings: Settings, monkeypatch: pytest.MonkeyPatch, mode: str, method: str
+) -> None:
+    monkeypatch.setattr(settings, "delete_mode", mode)
+    mine, theirs = await _org("mine"), await _org("theirs")
+    async with context(actor=SYSTEM, org=mine):
+        foreign = models["shop"](name="theirs", organization_id=theirs)
+        with pytest.raises(PolicyDenied):
+            await getattr(foreign, method)()
 
 
 async def test_soft_delete_is_refused_in_a_read_only_context(models: dict[str, Any], database: Database) -> None:

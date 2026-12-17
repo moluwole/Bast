@@ -97,3 +97,43 @@ async def test_force_delete_of_a_live_row_emits_deleted(capture: RecordingBroker
     async with context(actor=system("t"), org=org, label="t"):
         await (await _memo().find_or_fail(memo_id)).force_delete()
     assert capture.changes == [_change(org, "deleted", memo_id)]
+
+
+async def test_a_repeated_soft_delete_and_a_restore_of_a_live_row_publish_nothing_more(capture: RecordingBroker) -> None:
+    org = await _org("acme")
+    memo_id = await _saved(org)
+    capture.messages.clear()
+    async with context(actor=system("t"), org=org, label="t"):
+        live = await _memo().find_or_fail(memo_id)
+        await live.restore()  # live already
+    assert capture.changes == []
+    async with context(actor=system("t"), org=org, label="t"):
+        memo = await _memo().find_or_fail(memo_id)
+        await memo.soft_delete()
+        await memo.soft_delete()
+    async with context(actor=system("t"), org=org, label="t"):
+        await (await _memo().only_deleted().where(id=memo_id).first()).soft_delete()
+    assert capture.changes == [_change(org, "deleted", memo_id)]
+
+
+async def test_force_delete_after_an_unsaved_flag_emits_deleted(capture: RecordingBroker) -> None:
+    """The row was never announced deleted: only its saved flag counts, not one app code set and never saved."""
+    org = await _org("acme")
+    memo_id = await _saved(org)
+    capture.messages.clear()
+    async with context(actor=system("t"), org=org, label="t"):
+        memo = await _memo().find_or_fail(memo_id)
+        memo.is_deleted = True
+        await memo.force_delete()
+    assert capture.changes == [_change(org, "deleted", memo_id)]
+
+
+async def test_a_soft_deleted_row_does_not_exist_for_realtime_delivery(capture: RecordingBroker) -> None:
+    """`_exists` tells a record a subscriber lost sight of from one deleted meanwhile: a soft-deleted one is deleted."""
+    runtime: Any = get_hooks().realtime
+    org = await _org("acme")
+    kept, gone = await _saved(org), await _saved(org)
+    async with context(actor=system("t"), org=org, label="t"):
+        await (await _memo().find_or_fail(gone)).soft_delete()
+    assert await runtime._exists(_memo(), org, kept) is True
+    assert await runtime._exists(_memo(), org, gone) is False

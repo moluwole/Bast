@@ -121,6 +121,13 @@ async def save(obj: Model) -> None:
         record_change(obj, change)
 
 
+def _saved_deleted(state: InstanceState[Any]) -> bool:
+    """Whether the row's saved `is_deleted` (not one set since and never saved) says deleted."""
+    history = state.attrs["is_deleted"].history
+    saved = history.unchanged or history.deleted
+    return bool(saved[0]) if saved else False
+
+
 def _change(obj: Model) -> Literal["created", "updated", "deleted"] | None:
     """The realtime event a save of `obj` is: `created` or `updated`, except on a soft-delete model, where flagging
     a row deleted is `deleted`, flagging it live again is `created` (it is back in every list), and a change to a row
@@ -161,7 +168,7 @@ async def delete(obj: Model) -> None:
     session = ctx.session
     was_attached = obj in session
     # Read before the flush: afterwards it may be gone. A soft-deleted row's `deleted` went out when it was flagged.
-    announced = is_soft_delete(type(obj)) and bool(state.dict.get("is_deleted"))
+    announced = is_soft_delete(type(obj)) and _saved_deleted(state)
     record_id = obj.id if type(obj).__bast__.subscriptions and not announced else None
     await session.delete(obj)
     refused: DatabaseRefusal | None = None
@@ -184,7 +191,10 @@ async def delete(obj: Model) -> None:
 async def set_deleted(obj: Model, deleted: bool) -> None:
     """Flag a saved record of a soft-delete model deleted (or live again) and save it: `SoftDelete.soft_delete()` and
     `restore()`. Nothing, no write and no event, when the flag already says so."""
-    if sa_inspect(obj).key is None:
+    state: InstanceState[Any] = sa_inspect(obj)
+    if state.key is None:
+        if type(obj).__bast__.tenant:
+            _check_organization(current_context(), obj, state)  # a foreign instance is denied, as `delete()` does
         raise InvalidInput(f"This {type(obj).__name__} has not been saved, so it cannot be deleted")
     if getattr(obj, "is_deleted") == deleted:  # noqa: B009  (declared on SoftDelete, not on Model)
         return

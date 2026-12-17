@@ -427,10 +427,11 @@ class Realtime:
         """Whether the record `record_id` of `model` still exists, whoever may see it: read as the system in `org`
         (the published record's own organization), with no scope or policy. Asked only when a subscriber of that
         record could not re-read it, to tell a record they lost sight of from one deleted meanwhile; the answer
-        is never sent to anyone."""
+        is never sent to anyone. A soft-deleted record is gone too: its `deleted` message follows."""
         from sqlalchemy import select
 
         from bast._context import current_context, system
+        from bast.models.soft_delete import is_soft_delete
 
         async with open_context(
             actor=system("graphql.push"), org=org, via="websocket", label="graphql.push",
@@ -438,7 +439,10 @@ class Realtime:
             statement_timeout=self.statement_timeout,
         ):
             table = model.__table__
-            statement = select(table.c.id).where(table.c.id == record_id).limit(1)
+            conditions = [table.c.id == record_id]
+            if is_soft_delete(model):
+                conditions.append(table.c.is_deleted == False)  # noqa: E712  (a SQL comparison: "= false", "= 0")
+            statement = select(table.c.id).where(*conditions).limit(1)
             return (await current_context().session.execute(statement)).first() is not None
 
     def _recheck(self, published: dict[str, Any]) -> None:

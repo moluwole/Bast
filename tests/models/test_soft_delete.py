@@ -22,10 +22,10 @@ from bast.errors import ConfigurationError, NotFound
 from bast.models import registry
 from bast.models.aggregate import Count, Sum
 from bast.models.persistence import load_related
-from bast.organizations import Organization
-from bast.policies import scope
 from bast.models.query import Query
 from bast.models.soft_delete import is_soft_delete
+from bast.organizations import Organization
+from bast.policies import scope
 from bast.settings import Settings
 from tests.conftest import ALL_FEATURES
 

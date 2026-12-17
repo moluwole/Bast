@@ -3,10 +3,10 @@ is exact but is not what a database column or a payment API takes, so an amount 
 of the currency's smallest unit and turned back into a `Decimal` only to show it.
 
 `ISO_4217` is the table that says how many decimal places each currency has (USD 2, JPY 0, KWD 3, CLF 4).
-It is ISO 4217 List One as amended through 2026: every active code that has a numeric minor unit, funds
+It is ISO 4217 List One published 2026-09-17: every active code that has a numeric minor unit, funds
 codes included (CLF, USN, CHE...). It leaves out the codes with no minor unit (the metals XAU XAG XPD XPT,
 XDR, the XB* bond units, XTS, XXX, XSU, XUA) and the codes ISO has withdrawn (BGN, CUC, HRK, ANG, ZWL, SLL, VEF,
-MRO, STD, BYR, LTL, LVL). `Currencies` is the subset an app supports. Nothing here rounds: an amount with more
+MRO, STD, BYR, LTL, LVL). Names are kept in ASCII, so accents are dropped (Bolivar, Pa'anga). `Currencies` is the subset an app supports. Nothing here rounds: an amount with more
 places than its currency has is refused, because a silent round is a silent wrong charge.
 
 Imports only the standard library, `bast.errors` and `bast.problems`."""
@@ -214,6 +214,7 @@ VES 2 Bolivar Soberano
 VND 0 Dong
 VUV 0 Vatu
 WST 2 Tala
+XAD 2 Arab Accounting Dinar
 XAF 0 CFA Franc BEAC
 XCD 2 East Caribbean Dollar
 XCG 2 Caribbean Guilder
@@ -224,7 +225,7 @@ ZAR 2 Rand
 ZMW 2 Zambian Kwacha
 ZWG 2 Zimbabwe Gold
 """)
-"""Every currency in use, by its code: ISO 4217 List One as amended through 2026, read-only."""
+"""Every currency in use, by its code: ISO 4217 List One published 2026-09-17, read-only."""
 
 
 def currency(code: str | Currency) -> Currency:

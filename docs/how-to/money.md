@@ -171,7 +171,7 @@ disagree with the table.
 
 ## The table and where it comes from
 
-`ISO_4217` is ISO 4217 List One as amended through 2026. It holds every active code that has a minor unit,
+`ISO_4217` is ISO 4217 List One published 2026-09-17. It holds every active code that has a minor unit,
 including the funds codes (CLF, USN, CHE and others). It leaves out the codes with no minor unit (the metals
 XAU, XAG, XPD and XPT, XDR, the XB* bond units, XTS, XXX, XSU and XUA) and the codes ISO has withdrawn (BGN,
 CUC, HRK, ANG, ZWL, SLL, VEF, MRO, STD, BYR, LTL and LVL). `Currencies` is the part of the table your app

@@ -19,8 +19,8 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   USD is 1234, 500 JPY is 500) and `from_minor` turns it back into a `Decimal` with the currency's decimal places.
   `to_minor` never rounds: more decimal places than the currency has, a non-finite amount, or one beyond
   `MINOR_UNITS_MAX` (a signed 64-bit column) is a `ValueError`, and a float, str or bool is a `TypeError`.
-  `ISO_4217` is a read-only table of `Currency` objects (code, name, minor units) holding ISO 4217 List One as
-  amended through 2026: the active codes that have a minor unit, funds codes included, and not the withdrawn ones.
+  `ISO_4217` is a read-only table of `Currency` objects (code, name, minor units) holding ISO 4217 List One
+  published 2026-09-17: the active codes that have a minor unit, funds codes included, and not the withdrawn ones.
   `currency()` looks a code up, and you can pass your own `Currency` anywhere a code goes. `Currencies` holds the
   currencies an app supports, a fallback and a default per country, raises `ConfigurationError` for a mistake in
   that setting, and has `clean`, which returns an `INVALID_INPUT` problem for a code that is not supported.

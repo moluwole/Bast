@@ -82,7 +82,7 @@ def test_the_table_pins_known_minor_units() -> None:
     for code, entry in ISO_4217.items():
         want = 0 if code in zero else 3 if code in three else 4 if code in four else 2
         assert entry.minor_units == want, code
-    for code in zero | three | four | {"XCG", "ZWG", "VED", "SLE", "MRU", "MGA"}:
+    for code in zero | three | four | {"XAD", "XCG", "ZWG", "VED", "SLE", "MRU", "MGA"}:
         assert code in ISO_4217
     for code in ("BGN", "XAG", "XPD", "XPT", "XDR", "XBA", "XBB", "XBC", "XBD", "XTS", "XXX", "XSU", "XUA",
                  "ANG", "ZWL", "SLL", "VEF", "MRO", "STD", "BYR", "LTL", "LVL"):
@@ -246,7 +246,11 @@ def test_the_table_is_today_s_list() -> None:
     assert "CUC" not in ISO_4217
     assert "BGN" not in ISO_4217
     assert "EUR" in ISO_4217
-    assert len(ISO_4217) == 164
+    assert len(ISO_4217) == 165
+
+
+def test_the_arab_accounting_dinar_is_listed() -> None:
+    assert ISO_4217["XAD"] == Currency("XAD", "Arab Accounting Dinar", 2)
 
 
 def test_a_duplicated_table_row_is_refused() -> None:

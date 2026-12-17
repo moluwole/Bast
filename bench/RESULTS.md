@@ -640,7 +640,53 @@ runner's CPU model, so absolute numbers can be compared like with like by hand.
 [47636681660](https://github.com/moluwole/Bast/actions/runs/47636681660) (2026-12-06, commit `253c64c`, all six
 rungs, `--jobs 10000`, an AMD EPYC 7763 runner with 4 CPUs), committed as is: it has no `provisional` flag, so slower
 ratios fail the build. That job took **47 minutes** of its 90 (rungs 1 to 5 alone take 21 to 23), so `--jobs 10000`
-stays. Its requests/s ratios are within 4% of the median of the seven CI runs below at every row.
+stays. As first committed, its requests/s ratios were within 4% of the median of the seven CI runs below at every row.
+
+Some rows have since been re-taken, each copied as is from a `workflow_dispatch` run on main
+(rows measured together come from one run), with the owner's approval. At those rows the first baseline sat away from the medians of 28
+CI runs. It was high at rungs 2, 5 and 6 approve, and low at jobs/s at concurrency 1.
+
+- **Rung 5:** from run [49779904703](https://github.com/moluwole/Bast/actions/runs/49779904703) (2026-12-16,
+  commit `789fc40`).
+- **Rung 2 and rung 6 approve:** from run
+  [49801957491](https://github.com/moluwole/Bast/actions/runs/49801957491) (2026-12-16, commit `a2edb38`).
+- **Jobs/s at concurrency 1:** from run [49808723367](https://github.com/moluwole/Bast/actions/runs/49808723367)
+  (the same commit).
+- **Jobs/s at concurrency 4:** kept from run 47636681660 on purpose. Its reading in run 49801957491 (0.880) drew
+  high: the gate it implied would have failed 7 of those 28 CI runs, against none for the kept 0.736.
+
+`meta.sources` in the baseline names the run behind each part; the rest of `meta` still describes run 47636681660.
+
+**Rungs 3 and 4** (17tnw2bug9n) come from workflow_dispatch run
+[49928404460](https://github.com/moluwole/Bast/actions/runs/49928404460) on main at `9cf45a1` (2026-12-16; rung 3 on an
+Intel Xeon 6975P-C, rung 4 on an AMD EPYC 7763), one of three dispatched together (49928375178, 49928389774). It is
+the one of the three closest to their per-row median on all four rows (within 0.5%; the other two are off by up to
+3.6%). Rung 3 approve 1.060 → **0.973**, rung 3 list 1.029 → **0.974**, rung 4 approve 1.054 → **1.053**, rung 4
+list 0.989 → **1.044**. The old rung 3 values were the 2026-12-06 draw, about 7% above where the code has read since
+2026-12-13. Rung 4 list is tighter, at the level of every run since #186 (median 1.048 there).
+
+**The approve misses of December (17tnw2bug9n).** PRs #144, #145 (bench files only) and #147 (docs only) failed the
+gate on `POST /api/orders/{id}/approve` at rungs 3, 4, 5 or 6 by 12% to 16%, and re-runs passed. Over 300 bench.yml
+runs (2026-12-05 to 2026-12-16):
+- **No single merge caused it.** Grouped by the main commit each run measured, the approve ratio (rungs 3 to 6, each
+  over its median) drifts from 1.03-1.04 on 2026-12-05/06 to 0.98-0.99 on 2026-12-11/14 and 0.94-0.96 on 2026-12-15/16.
+  It recovers to 1.00-1.02 after #183 (the membership query built once). No merge moves it more than the noise, #143
+  and #144 included. The list ratio drifts the same way, so the cost sits on the shared request path, and the drift
+  shows on every CPU model alike (EPYC 7763 rung 3 approve 1.057 to about 1.00).
+- **On Bast's side.** On EPYC 7763 between 2026-12-05/07 and 2026-12-13 on, Bast's median requests/s fell 6% at rung 3
+  approve and 3% at rung 4, against FastAPI -1.4% and +0.3% (Vera). That fits the many feature merges of that week
+  on the shared path, but it is a hypothesis, not a bisect.
+- **The approve baselines sat high.** Against the readings since 2026-12-13, the 2026-12-06 baseline was 6.5% to 8.2%
+  above the median at rungs 2, 3, 4 and 6 approve. So the gate tripped about 5% below where the code sat, not 12%.
+  With main's baselines, 30% of those 114 runs tripped somewhere on rungs 2 to 6. With #185's rung 2 and rung 6
+  values, 18% would trip; with rungs 3 and 4 as above as well, 6%. The rest is the tail noise that the second
+  attempt deals with ("A second attempt on a fresh runner").
+- **FastAPI is not pinned.** The ladder installs `.[dev]` with pip, so the rival's version moved under the ratio:
+  FastAPI 0.165.2 to 2026-12-08, 0.167.0 and 0.168.0 from 2026-12-11, and 0.168.1 from 2026-12-14. The per-run
+  `meta.versions` record it.
+
+The data (one row per run, shard and endpoint, with CPU model and commit) and the scripts behind these numbers are
+kept with the ticket.
 
 **Why a ratio and not absolute numbers.** Seven bench.yml runs on 2026-12-06 (runs 47628259521, 47629248492,
 47630703962, 47632090645, 47633248200, 47636681660, 47638035812) landed on three CPU models, and the CPU alone moves
@@ -714,21 +760,48 @@ EPYC 7763, EPYC 9V45, Xeon Platinum 8370C) with no shard retried.
 rung 6 approve 0.99 (0.99 in run 47704903306), jobs/s at concurrency 1 0.66 (0.66) and at 4 0.73 (0.74). The baseline
 was not re-taken for the split.
 
-**Noisy runners.** Each run now lands on four runners, so it meets a noisy one more often. In the first three
+**Noisy runners.** Each run now lands on five runners, so it meets a noisy one more often. In the first three
 sharded runs every shard on an AMD EPYC 9V74 was noisy, and two of them failed the gate on one row each (rung 5
-approve -24%, rung 6 approve -27%) while the other shards, on EPYC 7763, EPYC 9V45 and Intel runners, gave tight
-runs. The failing rows' runs spread by 37% to 56% (max minus min over the median, Bast 150, 166, 220 requests/s
-and 153, 179, 252), every healthy row by 19% at most. So `check` calls a too-slow row whose runs spread by more
-than **30%** for either app `NOISY` (it still fails, and the line names the spreads), prints the runners' CPU
-models first, and exits 3 when every failure is a noisy row. Each shard checks its own rows (`check --shard`)
-and on exit 3 measures once more on the same runner, keeping the first attempt as `noisy-attempt.json` in its
-artifact; a regression on steady runs is not retried. A clean run costs nothing more; a retried shard about
-doubles its time (about 30 minutes for the longest). The cost: on a noisy runner a real regression gets a second
-draw, and only the second counts; but a 12% drop on a runner whose runs move by 37-56% was never resolvable there.
+approve -24%, rung 6 approve -27%), with runs spreading by 37% to 56% (max minus min over the median). `check` still
+labels a too-slow row whose runs spread by more than **30%** for either app `NOISY`, but the label no longer decides
+anything: the tails are wider than one draw can tell from a regression, on steady runs as well as spread ones (below).
+
+**A second attempt on a fresh runner.** Since 17tnw2bug9n, `check --shard` exits **3** when too-slow rows are all
+that is wrong with a shard (1 when anything is broken), and the `retry` job then measures that shard once more on a
+runner of its own; the `ladder` job joins the second attempts apart (`retry-attempts.json` in the `bench-results`
+artifact, next to the first attempts) and runs `check --retry`. **A row fails only when it is too slow in both
+attempts**, or when its shard was not measured again. A row too slow only in the second attempt does not fail (its
+first reading was within the limit). A broken shard (partial, rungs missing, a rise of non-2xx responses) is never
+re-measured; it fails, and so does a second attempt that fails or is partial. The check's lines, both ratios of each
+tripped row included, go to the job summary. Before this, a shard was measured again only when every too-slow row
+was NOISY, on the same runner, and only the second draw counted.
+
+Why, in numbers (300 bench.yml runs, 2026-12-05 to 2026-12-16; 114 since 2026-12-13, on rungs 2 to 6):
+- **Single readings have heavy tails.** Since 2026-12-13 a row's readings sit within 2.3-3.5% (median absolute
+  deviation) of its median, but its lowest fall 14% to 36% below. A run of PR #185 (baseline data only, no code
+  change) read rung 4 approve 0.806 and rung 5 approve 1.221. With every row baselined at its own median, **8% of runs
+  would still trip** somewhere.
+- **The same runner is a poor second draw.** Of 8 same-runner retries whose first attempt tripped an approve or list
+  row, 4 came back clean, while full re-runs (fresh runners) usually passed.
+- **Simulated on those readings** (rows at their medians; a shard re-drawn from the readings of other runs):
+  | rule | false alarm per run | catches a 12% / 15% / 20% drop of one row |
+  |---|---|---|
+  | one draw (before) | 8.7% | 53% / 86% / 96% |
+  | the second draw counts | 0.4% | 26% / 73% / 91% |
+  | geometric mean of the two | 1.6% | 41% / 80% / 94% |
+  With each baseline 3% too high (a single dispatch run's error), the false alarms become 19.3%, 1.6% and 4.1%.
+  Too slow in both attempts, per row, is the second rule applied row by row: the same catch rate. It was chosen over
+  the geometric mean because it holds up better against baseline error and against one -36% reading (Vera,
+  17tnw2bug9n). The cost: a drop of exactly 12% is caught about a quarter of the time. A real regression shows on
+  every push to the pull request, while a tail reading does not.
+- **The cost in time.** A clean shard spends about a minute in its `retry` leg. A shard that trips is measured
+  twice, 10 to 15 minutes more, at about the trip rate: 6% of runs with the baselines below, so 3% more runner time.
 
 To re-baseline: run bench.yml on the integration branch (`workflow_dispatch`), download the `bench-results` artifact
 of that run (never of a pull request's run, whose numbers come from the pull request's code) and commit its
-`bench-results.json` as `bench/ladder/baseline.json`.
+`bench-results.json` as `bench/ladder/baseline.json`. That replaces `meta.sources`, so remove the list of
+re-taken rows under "The baseline". To re-take only part, copy whole measurement groups (a rung, or a jobs row)
+from such a run into the baseline as is, then update `meta.sources` and that list.
 
 A failed run is not lost: the results gathered so far are written next to `--out` as `<name>.partial.json` (for
 example `bench/ladder/results.partial.json`), marked `"partial": true` with the error in `meta`, and `--out` is left

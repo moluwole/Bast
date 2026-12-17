@@ -20,7 +20,8 @@ written in the factory body (`def`, `@classmethod`, `@staticmethod`, `@property`
 defaults, and one named like a field is a TypeError. Overrides replace the defaults and are used as
 given; they may also set `id`, `created_at` and `updated_at`. A name that is no field or belongs-to
 relation of the model is a TypeError, at class definition for the defaults and at the call for the
-overrides. No data library
+overrides; for User, Organization and Membership, whose fields an app can extend, a default is checked at
+the factory's first use instead, once the app's extensions are configured. No data library
 is involved: values come from sequences and callables you write.
 """
 
@@ -76,9 +77,10 @@ class Factory[M: Model]:
         cls._model = model
         cls._count = 0
         cls._checked_against = None
-        # Only what the model's own declaration answers is checked here: a factory is defined at import, before
-        # an app configures the registry with its extensions (`bast.models.extensions`), so a default naming
-        # anything else may be an extension field. `_check_defaults` checks those at first use.
+        # A factory is defined at import, before an app configures the registry with its extensions
+        # (`bast.models.extensions`): for a model an app can extend, a default naming no declared field may be
+        # an extension field, and `_check_defaults` checks those at first use. Any other model is checked here.
+        extendable = _extendable(model)
         allowed, relations = _settable(model, extensions=False)
         declared: dict[str, Any] = {}
         for klass in reversed(cls.__mro__):
@@ -96,6 +98,8 @@ class Factory[M: Model]:
                         )
         cls._declared = declared
         for name, value in declared.items():
+            if name not in allowed and not extendable:
+                raise TypeError(f"{cls.__name__}.{name}: {model.__name__} has no field or relation {name!r}")
             if name in allowed and isinstance(value, SubFactory) and name not in relations:
                 raise TypeError(f"{cls.__name__}.{name}: a SubFactory needs a belongs-to relation, {name!r} is not a relation")
         if all(name in allowed for name in declared):
@@ -219,6 +223,14 @@ def _settable(model: type[Model], *, extensions: bool = True) -> tuple[set[str],
     declared = info.declared_relations | (info.extension_relations if extensions else {})
     relations = {name for name, relation in declared.items() if relation.kind == "belongs_to"}
     return fields | relations, relations
+
+
+def _extendable(model: type[Model]) -> bool:
+    """Whether an app can add fields to `model` (`Bast(model_extensions=...)`): User, Organization, Membership."""
+    from bast.auth.models import User
+    from bast.organizations.models import Membership, Organization
+
+    return any(model is target for target in (User, Organization, Membership))
 
 
 def _extension_state(model: type[Model]) -> tuple[object, object]:

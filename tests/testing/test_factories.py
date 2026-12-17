@@ -141,17 +141,12 @@ def test_callable_default_sees_earlier_fields() -> None:
     assert Probe.build().name == "mappingproxy"  # read-only
 
 
-def test_unknown_attribute_fails_at_first_use() -> None:
-    """A default the model does not declare may be an app's extension field, which exists only once the app
-    configures the registry: it is checked at the factory's first use, with the same message."""
-
-    class BadFactory(Factory[Customer]):
-        colour = "red"
-
+def test_unknown_attribute_fails_at_class_definition() -> None:
+    """Customer is no model an app can extend, so its factory's defaults are all checked where it is declared."""
     with pytest.raises(TypeError, match=r"BadFactory\.colour: Customer has no field or relation 'colour'"):
-        BadFactory.build()
-    with pytest.raises(TypeError, match=r"BadFactory\.colour: Customer has no field or relation 'colour'"):
-        BadFactory.build(name="Ada")  # every use refuses it, not only the first
+
+        class BadFactory(Factory[Customer]):
+            colour = "red"
 
     with pytest.raises(TypeError, match="colour"):
         CustomerFactory.build(colour="red")
@@ -162,13 +157,27 @@ def test_unknown_attribute_fails_at_first_use() -> None:
             name = SubFactory(CustomerFactory)
 
 
-async def test_unknown_attribute_fails_at_first_create(database: Database) -> None:
-    class TypoFactory(Factory[Customer]):
-        name = "Ada"
+def test_unknown_attribute_of_an_extendable_model_fails_at_first_use() -> None:
+    """A User, Organization or Membership default the model does not declare may be an app's extension field,
+    which exists only once the app configures the registry: it is checked at the factory's first use."""
+
+    class TypoUserFactory(Factory[User]):
+        email = "a@example.test"
         is_tset = True
 
-    with pytest.raises(TypeError, match=r"TypoFactory\.is_tset: Customer has no field or relation 'is_tset'"):
-        await TypoFactory.create()
+    with pytest.raises(TypeError, match=r"TypoUserFactory\.is_tset: User has no field or relation 'is_tset'"):
+        TypoUserFactory.build()
+    with pytest.raises(TypeError, match=r"TypoUserFactory\.is_tset: User has no field or relation 'is_tset'"):
+        TypoUserFactory.build(name="Ada")  # every use refuses it, not only the first
+
+
+async def test_unknown_attribute_of_an_extendable_model_fails_at_first_create(database: Database) -> None:
+    class TypoOrgFactory(Factory[Organization]):
+        name = "Acme"
+        is_tset = True
+
+    with pytest.raises(TypeError, match=r"TypoOrgFactory\.is_tset: Organization has no field or relation 'is_tset'"):
+        await TypoOrgFactory.create()
 
 
 def test_helper_methods_are_not_defaults() -> None:

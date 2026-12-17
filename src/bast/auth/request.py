@@ -12,7 +12,7 @@ from starlette.datastructures import Headers as RequestHeaders
 from bast._context import ANONYMOUS, Actor, Context, current_context, open_context, shared_caller_lookup, system
 from bast.actions import ActionSpec
 from bast.actors import ActorRef, builtin_actor, check_organizations_enabled
-from bast.auth.models import ApiKey, User, UserRole
+from bast.auth.models import ApiKey, User, UserRole, account_columns, account_live
 from bast.auth.tokens import decode_access_claims, hash_token, parse_api_key
 from bast.doors import API_KEY_HEADER, organizations_disabled, user_check_deferred
 from bast.errors import ConfigurationError, InvalidInput, Unauthenticated
@@ -35,6 +35,8 @@ __all__ = [
     "CallerDenied",
     "Headers",
     "STORED_ACTOR_LOOKUP_LABEL",
+    "account_columns",  # re-exported from bast.auth.models, beside account_usable
+    "account_live",
     "confirm_user",
     "invalid_access_token",
     "lookup",
@@ -184,20 +186,6 @@ async def _active_user_roles(user_id: int, generation: int | None) -> frozenset[
     if not rows or not account_usable(rows[0], generation):
         raise invalid_access_token()
     return frozenset(row.role for row in rows if row.role is not None)
-
-
-def account_live(row: Any) -> bool:
-    """Whether a user row (or a loaded `User`) is an account that may sign in or act at all: active and not
-    soft-deleted (`is_active`, `is_deleted`). The one account check every user read makes, raw statements and
-    loaded rows alike: a soft-deleted account is refused wherever, and exactly as, an inactive one is, so neither
-    the answer nor the path taken tells the two apart. A raw statement selects both columns
-    (``account_columns`); a flag set by raw SQL, which runs no hook, is so still refused at the next request."""
-    return bool(row.is_active) and not row.is_deleted
-
-
-def account_columns(users: Any) -> tuple[Any, ...]:
-    """The columns of `users` (the users table) that `account_live` reads."""
-    return users.c.is_active, users.c.is_deleted
 
 
 def account_usable(row: Any, generation: int | None) -> bool:

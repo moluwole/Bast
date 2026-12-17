@@ -35,9 +35,8 @@ from sqlalchemy.exc import IntegrityError
 
 from bast.actions import Action
 from bast.database.dialect import for_update
-from bast.auth.models import ApiKey, PasswordReset, RefreshToken, User, UserRole, email_verified
+from bast.auth.models import ApiKey, PasswordReset, RefreshToken, User, UserRole, account_live, email_verified
 from bast.auth.passwords import hash_password, verify_password
-from bast.auth.request import account_live
 from bast.auth.tokens import hash_token, issue_access_token, new_api_key, new_opaque_token
 from bast._context import Actor, Context, system
 from bast._naming import slugify
@@ -220,10 +219,15 @@ async def locked_user(ctx: Context, user_id: int) -> User | None:
     ResetPassword (its reset row, the user's other reset rows by id, the refresh tokens, then user), ConfirmEmail
     (its verification row, for a change the user's reset rows, the refresh tokens, then user), AcceptInvitation
     proving control (its invitation row, then user); Login: the user alone. The user row is never
-    locked before a token row, so no two of them wait on each other through it. Two deadlocks remain possible,
+    locked before a token row, so no two of them wait on each other through it. Three deadlocks remain possible,
     and are accepted (the database detects them, one request fails, and the data stays consistent): two links
-    of one account confirmed at once, and a confirmed address change racing a password reset while the account
-    has several unused reset links (see `bast.auth.verification`). Every token is issued under this lock, and
+    of one account confirmed at once; a confirmed address change racing a password reset while the account
+    has several unused reset links (see `bast.auth.verification`); and a soft delete of the user racing a refresh,
+    reset or verification of the same account. The soft delete is the one path that takes the order the other way
+    round: its flip (an UPDATE of the user row) locks the row, then its hook (`revoke_deleted_account`) locks the
+    token rows. On MySQL, MariaDB and SQL Server the database rolls back the deadlock victim's whole transaction,
+    not just the hook's savepoint, so a soft delete that loses fails its context, whose session then refuses any
+    further use (catching the error inside the context does not save it). Every token is issued under this lock, and
     every sign-out increments the generation under it, so a token always carries the generation that was
     current when it was issued.
 
@@ -283,7 +287,17 @@ async def revoke_deleted_account(ctx: Context, user_id: int) -> None:
     A restore revives none of them: the account signs in again with its password. Runs inside the hook's savepoint,
     so a failure here takes back the soft delete with everything above. The user row is already locked by the flip
     (its UPDATE), so here, unlike every other path, the token rows are locked after it: a concurrent refresh or reset
-    of the same account may deadlock with it, which the database detects (one of the two fails, nothing is half done)."""
+    of the same account may deadlock with it, which the database detects (one of the two fails, nothing is half done;
+    see `locked_user`).
+
+    - `CREDENTIALS_CHANGED` is emitted here, inside the savepoint. When the hook fails after it and the caller catches
+      the error, the flip and every write are taken back, but the event may still be delivered once the context
+      commits: realtime re-checks the user's connections (harmless), and an app's own handlers of the event run too.
+      A handler must therefore read the account again rather than assume it was soft-deleted.
+    - A flag set by raw SQL runs no hook, so nothing is revoked, but the account checks refuse it at the next use.
+      One difference from an inactive account follows: `ResetPassword` looks the user up through the scoped query,
+      which hides a soft-deleted user, so a reset token the user already holds is refused ("Invalid or expired reset
+      token"), whereas an inactive user can still complete one (the reset does not check `is_active`)."""
     now = utcnow()
     await _spend_unused_resets(ctx, user_id, now)
     from bast.auth.verification import spend_unused_links  # verification imports this module

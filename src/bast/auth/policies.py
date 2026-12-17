@@ -16,8 +16,7 @@ from sqlalchemy import select
 
 from bast._context import Actor, current_context
 from bast.auth.actions import user_id_of
-from bast.auth.models import User
-from bast.auth.request import account_columns, account_live
+from bast.auth.models import User, account_columns, account_live
 from bast.policies import register_builtin
 
 MANAGER_ROLES = ("owner", "admin")

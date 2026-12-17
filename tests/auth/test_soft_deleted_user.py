@@ -396,6 +396,42 @@ async def test_email_verified_policy_refuses_a_soft_deleted_user(client: TestCli
         assert await is_verified(actor) is False
 
 
+async def test_email_verified_policy_refuses_an_inactive_user(client: TestClient) -> None:
+    """The policy reads the account through `account_live`: an inactive, verified user is refused too."""
+    _, ada, _ = await users(client)
+    await set_verified(ada.id, True)
+    await deactivate(ada.id)
+    async with context(actor=SEED, org=None):
+        assert await is_verified(Actor(type="user", id=str(ada.id))) is False
+
+
+# --- where the account predicate lives ----------------------------------------------------------------
+
+ACCOUNT_CHECKERS: Final = (
+    "bast.auth.actions",
+    "bast.auth.verification",
+    "bast.auth.policies",
+    "bast.organizations.actions",
+    "bast.views.signin",
+)
+
+
+def test_the_account_predicate_lives_with_the_user_model_and_request_re_exports_it() -> None:
+    import bast.auth.models as models
+    import bast.auth.request as request
+
+    assert request.account_live is models.account_live
+    assert request.account_columns is models.account_columns
+
+
+def test_the_account_checkers_take_the_predicate_from_the_models_not_the_door_layer() -> None:
+    """The actions, policies and sign-in that check an account do not pull in `bast.auth.request` (door side)."""
+    from tests.architecture._bast import bast_imports, describe
+
+    pulling = [describe(e) for e in bast_imports() if e.source in ACCOUNT_CHECKERS and e.target == "bast.auth.request"]
+    assert pulling == []
+
+
 # --- restore ------------------------------------------------------------------------------------------
 
 

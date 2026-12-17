@@ -10,7 +10,7 @@ Memberships and invitations are the `organizations` feature's (`bast.organizatio
 """
 
 from datetime import datetime
-from typing import TYPE_CHECKING, ClassVar, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 from bast.models.base import Model
 from bast.models.fields import field
@@ -60,6 +60,21 @@ class User(SoftDelete):
         from bast.auth.actions import revoke_deleted_account  # the actions import this module
 
         await revoke_deleted_account(ctx, self.id)
+
+
+def account_live(row: Any) -> bool:
+    """Whether a user row (or a loaded `User`) is an account that may sign in or act at all: active and not
+    soft-deleted (`is_active`, `is_deleted`). The one account check every user read makes, raw statements and
+    loaded rows alike: a soft-deleted account is refused wherever, and exactly as, an inactive one is, so neither
+    the answer nor the path taken tells the two apart. A raw statement selects both columns (`account_columns`); a
+    flag set by raw SQL, which runs no hook, is so still refused at the next request. Re-exported by
+    `bast.auth.request`, beside `account_usable`."""
+    return bool(row.is_active) and not row.is_deleted
+
+
+def account_columns(users: Any) -> tuple[Any, ...]:
+    """The columns of `users` (the users table) that `account_live` reads."""
+    return users.c.is_active, users.c.is_deleted
 
 
 def email_verified(user: User) -> bool:

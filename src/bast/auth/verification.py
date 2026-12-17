@@ -55,8 +55,7 @@ from bast.auth.actions import (
 )
 from bast.auth.actions import _sign_out_everywhere  # pyright: ignore[reportPrivateUsage]  # the one sign-out
 from bast.auth.actions import _verify  # pyright: ignore[reportPrivateUsage]  # argon2, off the event loop
-from bast.auth.models import EmailVerification, PasswordReset, User, email_verified
-from bast.auth.request import account_live
+from bast.auth.models import EmailVerification, PasswordReset, User, account_live, email_verified
 from bast.auth.tokens import hash_token, new_opaque_token
 from bast.errors import InvalidInput, PolicyDenied
 from bast.settings import get_settings

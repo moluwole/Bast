@@ -32,8 +32,7 @@ from bast.auth.actions import (
     utcnow,
     verify_password_async,
 )
-from bast.auth.models import User
-from bast.auth.request import account_live
+from bast.auth.models import User, account_live
 from bast.auth.tokens import hash_token, new_opaque_token
 from bast.database.dialect import for_update
 from bast.errors import Busy, InvalidInput, NotFound, PolicyDenied

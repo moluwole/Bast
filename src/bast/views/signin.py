@@ -30,7 +30,7 @@ from pydantic import Field
 from bast._context import Context
 from bast.actions import Action
 from bast.auth.actions import Password, generation_of, locked_user, signed_in_user, user_id_of
-from bast.auth.request import account_live
+from bast.auth.models import account_live
 from bast.errors import InvalidInput, PolicyDenied, Unauthenticated
 from bast.hooks import get_hooks
 from bast.models.query import BIGINT_MAX

@@ -463,3 +463,119 @@ async def test_list_members_and_notifications_skip_deleted_memberships(client: T
         table = InAppNotification.__table__
         sent = (await ctx.session.execute(select(table.c.user_id).order_by(table.c.id))).scalars().all()
     assert list(sent) == [dee.id]
+
+
+# --- fix round 1 ----------------------------------------------------------------------------------------
+
+
+async def test_soft_deleting_an_org_closes_its_realtime_connections_at_once(auth_app: AppFactory) -> None:
+    """One organization-keyed re-check: a member's socket and an API key's socket in it close at once (the periodic
+    re-check is an hour away); a socket in another organization stays open."""
+    async with auth_app(realtime_recheck_interval=3600) as client:
+        acme, ada, _, cy = await people(client)
+        key = await client.api_keys.create(org=acme, role="admin")
+        elsewhere = await only_organization(cy.id)
+        async with (
+            client.as_user(ada, org=acme).websocket() as member,
+            client.as_api_key(key).websocket() as api_key,
+            client.as_user(cy, org=elsewhere).websocket() as bystander,
+        ):
+            await soft_delete_org(acme.id)
+            assert await member.closed(timeout=3) == CloseCode.REMOVED
+            assert await api_key.closed(timeout=3) == CloseCode.REMOVED
+            assert (await bystander.ping("p"))["type"] == "pong"
+
+
+async def test_an_invitation_into_a_soft_deleted_org_is_refused_as_an_invalid_one(client: TestClient) -> None:
+    """On every door: the answer of an unknown token, nothing written (the invitation stays unspent, no account, no
+    membership)."""
+    acme, _, bo, _ = await people(client)
+    await soft_delete_membership(bo.id, acme.id)
+    tokens = {via: (await invitation(acme.id, bo.email, "member"), await invitation(acme.id, f"new-{via}@example.com", "member"))
+              for via in doors_for(client.app, "accept_invitation")}
+    await soft_delete_org(acme.id)
+    for via, (existing, fresh) in tokens.items():
+        unknown = await client.anonymous().call("accept_invitation", {"token": "x" * 43, "password": PASSWORD}, via=via)
+        for token in (existing, fresh):
+            payload = {"token": token, "password": PASSWORD, "name": "Someone"}
+            refused = await client.anonymous().call("accept_invitation", payload, via=via)
+            assert answer(refused) == answer(unknown), via
+            assert refused.message == "Invalid or expired invitation", via
+    async with context(actor=SEED, org=None):
+        assert await Invitation.where(organization_id=acme.id).count() == 2 * len(tokens)
+        assert all(i.accepted_at is None for i in await Invitation.where(organization_id=acme.id).get())
+        assert await User.where(email__contains="new-").count() == 0
+    assert (await membership_of(bo.id, acme.id)).is_deleted is True
+
+
+async def owners_world(client: TestClient) -> tuple[Organization, User, User, User]:
+    """Acme's owners: Ada (live), Bo (owner membership soft-deleted), Cy (owner, a soft-deleted user)."""
+    acme, ada, bo, cy = await people(client)
+    async with context(actor=SEED, org=None):
+        row = await Membership.where(user_id=bo.id, organization_id=acme.id).first_or_fail()
+        row.role = "owner"
+        await row.save()
+    await soft_delete_membership(bo.id, acme.id)
+    await add_membership(cy.id, acme.id, "owner")
+    await soft_delete_user(cy.id)
+    return acme, ada, bo, cy
+
+
+async def test_lock_owners_returns_only_the_live_owner(client: TestClient) -> None:
+    from bast.organizations.actions import _lock_owners  # pyright: ignore[reportPrivateUsage]
+
+    acme, ada, _, _ = await owners_world(client)
+    ada_row = await membership_of(ada.id, acme.id)
+    async with context(actor=SEED, org=None) as ctx:
+        assert await _lock_owners(ctx, acme.id) == [ada_row.id]
+
+
+async def test_owners_left_counts_only_the_live_owner(client: TestClient) -> None:
+    from bast.organizations.actions import _owners_left  # pyright: ignore[reportPrivateUsage]
+
+    acme, *_ = await owners_world(client)
+    async with context(actor=SEED, org=None) as ctx:
+        assert await _owners_left(ctx, acme.id) == 1
+
+
+@pytest.mark.parametrize("mode", ["hard", "soft"])
+async def test_refusing_the_last_owner_writes_no_delete_or_update(auth_app: AppFactory, mode: str) -> None:
+    from sqlalchemy import event
+
+    async with auth_app(delete_mode=mode) as client:
+        acme, ada, _, _ = await owners_world(client)
+        key = await client.api_keys.create(org=acme, role="owner")
+        writes: list[str] = []
+
+        def seen(_conn: object, _cursor: object, statement: str, *_: object) -> None:
+            if statement.lstrip().upper().startswith(("DELETE", "UPDATE")):
+                writes.append(statement)
+
+        engine = client.app.database.engine.sync_engine
+        event.listen(engine, "before_cursor_execute", seen)
+        try:
+            refused = await client.as_api_key(key).call("remove_member", {"user_id": ada.id})
+        finally:
+            event.remove(engine, "before_cursor_execute", seen)
+        assert refused.message == "An organization must keep at least one owner"
+        assert writes == []
+
+
+async def test_signing_in_leaves_out_a_soft_deleted_organization(tmp_path: Path) -> None:
+    """The owner of A and B, with B soft-deleted: signed in, the browser acts in A (their one live organization);
+    switching to B answers as a switch to an organization they are not in."""
+    from tests.views.support import post_form, session_cookie
+
+    async for app in built_app(tmp_path):
+        world = await make_world()
+        await soft_delete_org(world.other_org)
+        async with browser(app) as owner, browser(app) as solo:
+            await sign_in(owner, "owner@x.io")
+            assert listed_customers((await owner.get("/customers")).text) == ["Ada"]
+            before = session_cookie(owner)
+            switched = await post_form(owner, "/organization", {"organization": str(world.other_org)})
+            assert session_cookie(owner) == before
+            await sign_in(solo, "solo@x.io")
+            not_member = await post_form(solo, "/organization", {"organization": str(world.other_org)})
+        assert switched.status_code == not_member.status_code == 403
+        assert switched.text == not_member.text

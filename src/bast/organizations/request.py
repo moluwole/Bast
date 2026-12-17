@@ -311,6 +311,27 @@ def _statement(kind: str, by_key: bool) -> Executable:
     return statement
 
 
+async def live_memberships(user_id: int, organization_id: int | None = None, limit: int | None = None) -> list[Any]:
+    """The user's memberships they may act through (`organization_id`, `role`), oldest first: active, live, of a live
+    organization, read as the organization step reads them (`live_membership_join`), in
+    one query. A soft-deleted organization or membership is none."""
+    from bast._context import current_context
+    from bast.models import registry
+
+    memberships = Membership.__table__
+    statement = (
+        select(memberships.c.organization_id, memberships.c.role)
+        .select_from(live_membership_join(memberships, registry.models["Organization"].__table__))
+        .where(memberships.c.user_id == user_id, live_membership(memberships))
+        .order_by(memberships.c.id)
+    )
+    if organization_id is not None:
+        statement = statement.where(memberships.c.organization_id == organization_id)
+    if limit is not None:
+        statement = statement.limit(limit)
+    return list((await current_context().session.execute(statement)).all())
+
+
 async def _account_and_membership(
     user_id: int, organization: Any, generation: int | None, *, by_key: bool
 ) -> tuple[str | None, int | None]:

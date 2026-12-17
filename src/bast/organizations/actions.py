@@ -126,6 +126,16 @@ async def _spend(ctx: Context, invitation: Invitation, now: datetime) -> None:
         raise InvalidInput("Invalid or expired invitation", details={"token": "Invalid or expired"})
 
 
+async def _organization_deleted(ctx: Context, organization_id: int) -> bool:
+    """Whether the organization is soft-deleted (or gone): an invitation into it is refused as an invalid one, so
+    nothing tells a deleted organization apart. One unlocked read, after the invitation's own lock: joined into the
+    locking statement, InnoDB would lock the organization row too."""
+    table = Organization.__table__
+    found = await ctx.session.execute(select(table.c.is_deleted).where(table.c.id == organization_id))
+    deleted = found.scalar_one_or_none()
+    return deleted is None or bool(deleted)
+
+
 async def restore_membership(user_id: int, organization_id: int, role: str) -> tuple[Membership, bool]:
     """The user's membership in the organization, made if they have none: `(membership, changed)`.
 
@@ -169,7 +179,12 @@ class AcceptInvitation(Action):
         # then), checked for an existing one (which may predate the minimum).
         invitation = await locked_by_hash(ctx, Invitation, hash_token(token))
         now = utcnow()
-        if invitation is None or invitation.accepted_at is not None or invitation.expires_at <= now:
+        if (
+            invitation is None
+            or invitation.accepted_at is not None
+            or invitation.expires_at <= now
+            or await _organization_deleted(ctx, invitation.organization_id)
+        ):
             raise InvalidInput("Invalid or expired invitation", details={"token": "Invalid or expired"})
         # A soft-deleted account's too: its address is still its own, and it is refused as an inactive one is.
         user = await email_holder(invitation.email)

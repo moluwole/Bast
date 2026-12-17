@@ -25,7 +25,8 @@ class Organization(SoftDelete):
     A soft-deleted organization is refused at once wherever one is acted in (`bast.organizations.request`): its
     members and API keys get the configured `ORGANIZATION_REFUSAL`, so its tenant rows are unreachable through
     every door; the scheduler queues no per-organization fire for it, and the job runner refuses its queued jobs.
-    Its soft delete revokes nothing, so restoring it brings back its memberships and API keys as they were."""
+    Its soft delete revokes nothing, so restoring it brings back its memberships and API keys as they were; it closes
+    the realtime connections acting in it at once (`_bast_soft_deleted`)."""
 
     name: str
     slug: str = field(unique=True, max_length=100)
@@ -33,6 +34,13 @@ class Organization(SoftDelete):
     class Meta:
         global_model = True
         requires = ("organizations",)
+
+    async def _bast_soft_deleted(self, ctx: "Context") -> None:
+        """Run by `save()` when this organization is flagged soft-deleted, in the same transaction: emit
+        "organization.deleted" (`organization_id`), so that after the commit realtime re-checks every connection
+        acting in it at once (one message for the organization, not one per member) and closes them (4442). It
+        revokes nothing: a restore runs no hook, and its members and API keys act again."""
+        ctx.emit("organization.deleted", {"organization_id": self.id})
 
 
 class MembershipStatus:

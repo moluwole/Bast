@@ -448,12 +448,19 @@ class Realtime:
 
     def _recheck(self, published: dict[str, Any]) -> None:
         """Re-check, now, this process's connections of the actor a credential change names (in the
-        organization it names, when it names one)."""
+        organization it names, when it names one). With no actor, every connection acting in the organization it
+        names (a soft-deleted organization: one message for all of them, whoever the actor)."""
         actor_type, actor_id = published.get("actor_type"), published.get("actor_id")
-        if not isinstance(actor_type, str) or not isinstance(actor_id, str):
-            return
         organization = published.get("organization")
-        for connection in self.hub.of_actor(actor_type, actor_id):
+        if actor_type is None and actor_id is None:
+            if not isinstance(organization, int) or isinstance(organization, bool):
+                return
+            connections = self.hub.connections()
+        elif isinstance(actor_type, str) and isinstance(actor_id, str):
+            connections = self.hub.of_actor(actor_type, actor_id)
+        else:
+            return
+        for connection in connections:
             if organization is None or connection.caller.organization_id == organization:
                 connection.recheck_soon(force=True)
                 task = connection.rechecking  # the one just started, or the one running, which runs again

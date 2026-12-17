@@ -19,8 +19,8 @@ import inspect
 from collections.abc import Awaitable, Callable, Iterable
 from typing import Any, Literal
 
-import orjson
 
+from bast import _json
 from bast._context import current_context
 from bast.cache.runtime import CacheRuntime, Where, check_key, check_ttl
 from bast.cache.store import StoreUnavailable
@@ -42,7 +42,7 @@ def _runtime() -> CacheRuntime:
 def encode_value(value: object) -> tuple[bytes, Any]:
     """`value`'s JSON form and its bytes (TypeError for a value JSON cannot hold, a secret included)."""
     plain = to_jsonable(value)
-    return orjson.dumps(plain), plain
+    return _json.dumps(plain), plain
 
 
 class Cache:
@@ -94,7 +94,7 @@ class Cache:
         except StoreUnavailable as exc:
             runtime.unavailable(where.store_name, exc)
             return None
-        return None if payload is None else orjson.loads(payload)
+        return None if payload is None else _json.loads(payload)
 
     async def set(self, key: str, value: object, *, ttl: float, tags: Iterable[Any] = ()) -> bool:
         """Store `value` under `key` for `ttl` seconds; True when stored (False: over the size cap, or the store
@@ -150,7 +150,7 @@ class Cache:
                 result = await result
             return encode_value(result)
 
-        return await runtime.remember(where, full, tag_keys, seconds, produce, orjson.loads)
+        return await runtime.remember(where, full, tag_keys, seconds, produce, _json.loads)
 
     async def increment(self, key: str, by: int = 1, *, ttl: float) -> int | None:
         """Add `by` to the counter under `key` atomically and return it (a new counter starts at 0 and expires

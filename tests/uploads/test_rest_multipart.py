@@ -10,11 +10,10 @@ from tempfile import SpooledTemporaryFile
 from typing import Any
 
 import httpx
-import orjson
 import pytest
 from pydantic import SecretStr
 
-from bast import Bast, Settings
+from bast import Bast, Settings, _json
 from bast.errors import ConfigurationError
 from bast.hooks import get_hooks
 from bast.storage.disks import Disks
@@ -114,7 +113,7 @@ async def test_multipart_with_json_part_and_fields(client: httpx.AsyncClient) ->
     response = await client.post(
         "/api/store-file",
         files={"file": ("a.txt", b"hi", "text/plain")},
-        data={"_json": orjson.dumps({"note": "from json"}).decode(), "tags": '["a", "b"]'},
+        data={"_json": _json.dumps({"note": "from json"}).decode(), "tags": '["a", "b"]'},
     )
     assert response.status_code == 200, response.text
     body = response.json()
@@ -171,7 +170,7 @@ async def test_content_length_over_cap_413_without_reading(app: Bast, tmp_path: 
     }  # fmt: skip
     await app(scope, receive, send)
     assert sent[0]["status"] == 413
-    assert orjson.loads(sent[1]["body"]) == TOO_LARGE
+    assert _json.loads(sent[1]["body"]) == TOO_LARGE
     assert received == []
     assert stored(tmp_path) == []
 
@@ -238,7 +237,7 @@ async def test_multipart_on_non_upload_route_refuses_the_caller_first(client: ht
 async def test_single_upload_in_json_and_as_a_part_still_sent_more_than_once(client: httpx.AsyncClient) -> None:
     response = await client.post(
         "/api/store-file",
-        data={"_json": orjson.dumps({"file": reference()}).decode()},
+        data={"_json": _json.dumps({"file": reference()}).decode()},
         files={"file": ("a.txt", b"a", "text/plain")},
     )
     assert response.status_code == 422, response.text
@@ -332,7 +331,7 @@ def test_too_large_error_rendered() -> None:
 
     response = error_response(TooLarge())
     assert response.status_code == 413
-    assert orjson.loads(response.body) == error("too_large", "The request body is too large")
+    assert _json.loads(response.body) == error("too_large", "The request body is too large")
 
 
 async def test_file_past_spool_memory_reaches_handler_whole(
@@ -392,7 +391,7 @@ async def test_disconnect_mid_part_closes_spools_quietly(
     assert len(spools) == 1 and spools[0].closed
     assert [r for r in caplog.records if r.levelno >= logging.ERROR] == []
     assert sent[0]["status"] == 400
-    assert orjson.loads(sent[1]["body"])["error"]["code"] == "bad_request"
+    assert _json.loads(sent[1]["body"])["error"]["code"] == "bad_request"
 
 
 async def test_disconnect_mid_json_body_quiet(
@@ -414,7 +413,7 @@ async def test_disconnect_mid_json_body_quiet(
     with caplog.at_level(logging.DEBUG):
         await app(_scope("/api/store-file", b"application/json"), receive, send)
     assert sent[0]["status"] == 400
-    assert orjson.loads(sent[1]["body"]) == error("bad_request", "The request body was not complete")
+    assert _json.loads(sent[1]["body"]) == error("bad_request", "The request body was not complete")
     assert [r for r in caplog.records if r.levelno >= logging.ERROR] == []
     assert all(s.closed for s in spools)  # a JSON body makes none
 

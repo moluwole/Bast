@@ -1,4 +1,5 @@
-"""`bast.validation`'s problems are the same on every door: code, field and message on REST, GraphQL and MCP."""
+"""`bast.validation`'s problems are the same on every door: code, field and message on REST, GraphQL, MCP, the
+`/realtime` WebSocket and an internal call."""
 
 import sys
 from collections.abc import AsyncIterator
@@ -12,7 +13,7 @@ from bast.testing import TestClient
 from bast.testing.result import Via
 
 APP = "tests.apps.validation_doors"
-DOORS: tuple[Via, ...] = ("rest", "graphql", "tool")
+DOORS: tuple[Via, ...] = ("rest", "graphql", "tool", "websocket", "internal")
 SELECTION = "value errors { code field message }"
 
 NAME_PROBLEM: dict[str, Any] = {
@@ -30,7 +31,7 @@ PHONE_PROBLEM: dict[str, Any] = {
 @pytest.fixture
 async def client(settings: Settings, fresh_process: None) -> AsyncIterator[TestClient]:
     sys.modules.pop(APP, None)
-    app = Bast(modules=[APP], features=("mcp",), settings=settings)
+    app = Bast(modules=[APP], features=("mcp", "realtime"), settings=settings)
     async with TestClient(app) as running:
         yield running
 

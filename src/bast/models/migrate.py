@@ -13,6 +13,7 @@ import warnings
 from collections.abc import Callable
 from typing import Any, Final, Literal, cast
 
+from alembic.autogenerate import render as alembic_render
 from alembic.autogenerate import renderers
 from alembic.autogenerate.compare import comparators
 from alembic.operations import ops as alembic_ops
@@ -228,32 +229,33 @@ def drop_tables_whole(script: Any) -> None:
     check_public_id_repeats(script)
 
 
-class DropColumnWithDefaultOp(alembic_ops.DropColumnOp):
-    """A `drop_column` of a column that has a database default, rendered with `mssql_drop_default=True`.
-
-    SQL Server keeps a default as a constraint of its own, named by the server when the column was added, and
-    refuses to drop a column one is on (error 5074); with the flag Alembic drops that constraint first. The other
-    databases ignore the flag, so the revision runs on every one."""
+# Alembic's own renderer, from its module: through the dispatcher a second import of this module would find ours.
+_alembic_drop_column = alembic_render._drop_column  # pyright: ignore[reportPrivateUsage]  # noqa: SLF001
 
 
 def _drop_column_defaults(operations: list[Any]) -> list[Any]:
-    kept: list[Any] = []
+    """Mark each drop of a column that has a database default with `mssql_drop_default=True`, in place.
+
+    SQL Server keeps a default as a constraint of its own, named by the server when the column was added, and
+    refuses to drop a column one is on (error 5074); with the flag Alembic drops that constraint first. The other
+    databases ignore the flag, so the revision runs on every one. The op stays a `DropColumnOp`, its `if_exists`
+    and other keywords kept: every project's env.py lists a revision's drops by that exact class name, for the
+    data-loss warning of `panther migration:create`."""
     for op in operations:
         if isinstance(op, alembic_ops.ModifyTableOps):
-            op.ops = _drop_column_defaults(op.ops)
-        elif type(op) is alembic_ops.DropColumnOp:
-            column = op.to_column()  # the column as it was (from the database, or the revision's own add)
-            if column.server_default is not None:
-                op = DropColumnWithDefaultOp.from_column_and_tablename(op.schema, op.table_name, column)  # noqa: PLW2901
-        kept.append(op)
-    return kept
+            _drop_column_defaults(op.ops)
+        elif isinstance(op, alembic_ops.DropColumnOp) and op.to_column().server_default is not None:
+            op.kw["mssql_drop_default"] = True
+    return operations
 
 
-@renderers.dispatch_for(DropColumnWithDefaultOp)
-def _render_drop_column_with_default(autogen_context: Any, op: DropColumnWithDefaultOp) -> str:
-    plain = alembic_ops.DropColumnOp(op.table_name, op.column_name, schema=op.schema, if_exists=op.if_exists)
-    text: str = renderers.dispatch(plain)(autogen_context, plain)
-    return f"{text[:-1]}, mssql_drop_default=True)"
+@renderers.dispatch_for(alembic_ops.DropColumnOp, replace=True)
+def _render_drop_column(autogen_context: Any, op: alembic_ops.DropColumnOp) -> str:
+    """Alembic's `drop_column`, with the op's keywords (Alembic's own renderer leaves them out)."""
+    text: str = _alembic_drop_column(autogen_context, op)
+    if not op.kw:
+        return text
+    return text[:-1] + "".join(f", {name}={value!r}" for name, value in op.kw.items()) + ")"
 
 
 class PublicIdRepeatsCheckOp(alembic_ops.MigrateOperation):

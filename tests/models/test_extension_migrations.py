@@ -258,3 +258,44 @@ def test_downgrade_round_trip(project: Path) -> None:
     assert all(ADDED[table] <= found for table, found in _columns(url).items())
     assert _stored(url) == (False, 0, None, True)
     _nothing_changed(project, 2)
+
+
+WITHOUT_ACCOUNT_FIELDS_APP = """
+from bast import Bast, Settings
+from bast.organizations.models import Membership, Organization
+
+from xmodels import MemberFields, OrgFields
+
+app = Bast(modules=["xmodels"], settings=Settings(), model_extensions={Organization: OrgFields, Membership: MemberFields})
+"""
+
+
+def test_removing_an_extension_column_warns_and_upgrades(project: Path) -> None:
+    """A later revision that drops `users.is_test` (a column with a database default) names it in the data-loss
+    warning, and upgrades on every database: SQL Server refuses to drop a column its default constraint is on
+    (error 5074) unless the drop takes the constraint with it."""
+    url = os.environ["DATABASE_URL"]
+    _extend(project)
+    before = set(_revisions(project))
+    (project / "xapp.py").write_text(WITHOUT_ACCOUNT_FIELDS_APP)
+    third = ok("migration:create", "-m", "no account fields")
+    assert "WARNING: this migration drops data: column users.is_test" in third.output, third.output
+    [revision] = set(_revisions(project)) - before
+    upgrade = revision.read_text().split("def downgrade", 1)[0]
+    assert re.search(r"drop_column\(('\w+', )?'is_test', mssql_drop_default=True\)", upgrade), upgrade
+    ok("migration:run")
+    assert "is_test" not in _columns(url)["users"]
+    assert _stored_organization_and_membership(url) == (0, None, True)
+    _nothing_changed(project, 3)
+
+
+def _stored_organization_and_membership(url: str) -> tuple[Any, ...]:
+    def read(conn: Connection) -> tuple[Any, ...]:
+        metadata = MetaData()
+        metadata.reflect(conn, only=["organizations", "memberships"])
+        organizations, memberships = metadata.tables["organizations"], metadata.tables["memberships"]
+        [(step, created_by)] = conn.execute(select(organizations.c.onboarding_step, organizations.c.created_by_id)).all()
+        [all_locations] = conn.execute(select(memberships.c.all_locations)).scalars().all()
+        return (step, created_by, bool(all_locations))
+
+    return _on_database(url, read)

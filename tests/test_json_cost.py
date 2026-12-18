@@ -267,10 +267,11 @@ WORST_IDS: Final = [
 ]
 
 
-def _at_the_cap(first: bytes, number: bytes) -> tuple[bytes, int]:
-    """A 1 MiB body of as many numbers as the cap admits (`first`, then `number`), in a list under `values`,
-    padded with a string; and the length of the part before the string."""
-    count = _json._EXACT_MOST - 3  # pyright: ignore[reportPrivateUsage]  # the object, the list, and `pad`'s none
+def _at_the_cap(first: bytes, number: bytes, count: int | None = None) -> tuple[bytes, int]:
+    """A 1 MiB body of as many numbers as the cap admits (`first`, then `number`), or `count` of them, in a list
+    under `values`, padded with a string; and the length of the part before the string."""
+    if count is None:
+        count = _json._EXACT_MOST - 3  # pyright: ignore[reportPrivateUsage]  # the object, the list, and `pad`'s none
     numbers = b'{"values": [' + b",".join([first] + [number] * (count - 1)) + b'], "pad": "'
     return numbers + b"a" * (MiB - len(numbers) - 2) + b'"}', len(numbers)
 
@@ -345,3 +346,49 @@ def test_numbers_read_exactly_for_a_float_cost_well_within_the_bound(first: byte
 
     read()
     _assert_at_most(CEILING / 2, read, lambda: ordinary.model_validate(_json.loads(nested)))
+
+
+def _same(value: object) -> object:
+    return value
+
+
+KEPT_SHAPES: Final = ["Decimal | int", "Decimal | str", "float | Decimal", "Decimal, before-validator"]
+
+
+@pytest.mark.parametrize("shape", KEPT_SHAPES)
+@pytest.mark.parametrize("number", [b"0.5", b"2e-308"], ids=["fraction", "slow-parse"])
+def test_the_worst_body_for_a_union_or_a_validator_costs_no_more_than_the_costliest_ordinary_request(
+    shape: str, number: bytes
+) -> None:
+    """A `list` of a union holding a `Decimal`, or of a `Decimal` with a validator before it: validation may see
+    each number itself, so each is a `JsonNumber` (its float made from its text, one Python call each, and
+    `float()` takes up to half a microsecond for `2e-308`) and Pydantic decides as it did (review round 6, Vera
+    H1: 2.06 to 2.85 at the cap). Such numbers are counted against their own budget (`bast._json._KEEP_MOST`):
+    the worst body holds that many, and one more is refused (tests/test_exact_input.py). Measured about 0.2 to 0.7 on an
+    arm64 host, against CEILING."""
+    from decimal import Decimal
+    from typing import Annotated, Any
+
+    from pydantic import BeforeValidator, create_model
+
+    from bast.pipeline import _read_numbers  # pyright: ignore[reportPrivateUsage]
+
+    types: dict[str, Any] = {
+        "Decimal | int": Decimal | int,
+        "Decimal | str": Decimal | str,
+        "float | Decimal": float | Decimal,
+        "Decimal, before-validator": Annotated[Decimal, BeforeValidator(_same)],
+    }
+    most: int = getattr(_json, "_KEEP_MOST", _json._EXACT_MOST - 3)  # pyright: ignore[reportPrivateUsage]
+    worst, _ = _at_the_cap(number, number, most)
+    listed: Any = list.__class_getitem__(types[shape])
+    model = create_model("Kept", values=(listed, ...), pad=(str, ...))
+    ordinary = create_model("Ordinary", t=(Any, ...), x=(Any, ...))
+    nested = _body(MiB, CHUNK, b"1")
+
+    def read() -> None:
+        validated: Any = model.model_validate(_json.exact_input(model, _json.loads(worst, exact_fractions=True)))
+        assert _read_numbers(validated) is None
+
+    read()
+    _assert_at_most(CEILING, read, lambda: ordinary.model_validate(_json.loads(nested)))

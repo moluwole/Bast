@@ -326,13 +326,24 @@ class _Floats:
     makes, bit for bit (subnormals, halfway cases and integers past 64 bits included: tests/test_exact_input.py), in
     Rust, with no work for each in Python, where `float()` takes up to half a microsecond for a short number such as
     `2e-308` (dtoa's slow path: review round 5, Vera H1). `places` holds each number's place (a dict or a list and
-    its key, or a list all of whose items are numbers, and None); `texts` each number, in the same order."""
+    its key, or a list all of whose items are numbers, and None); `texts` each number, in the same order. `kept`
+    counts the `JsonNumber`s made instead (`keep`)."""
 
-    __slots__ = ("places", "texts")
+    __slots__ = ("kept", "places", "texts")
 
     def __init__(self) -> None:
         self.places: list[tuple[Any, Any]] = []
         self.texts: list[str] = []
+        self.kept = 0
+
+    def keep(self, text: str) -> "JsonNumber":
+        """`text` as a `JsonNumber`, counted: one Python call each, whose float `float()` makes (up to half a
+        microsecond for `2e-308`), and validation of a union or a validator then sees each (review round 6, Vera
+        H1); past `_KEEP_MOST` of them the input is refused (`JSONTooCostly`), as a body past the cap is."""
+        self.kept += 1
+        if self.kept > _KEEP_MOST:
+            raise JSONTooCostly("The text holds too many values to read its numbers exactly")
+        return JsonNumber(text)
 
     def made(self) -> None:
         if not self.texts:
@@ -384,7 +395,7 @@ def _settle(plan: Any, value: Any, floats: _Floats) -> Any:  # noqa: C901, PLR09
                 try:
                     items[:] = map(Decimal, items)
                 except InvalidOperation:  # one `Decimal` cannot hold: each read alone (`_decimal`)
-                    items[:] = map(_decimal, items)
+                    items[:] = [_decimal(item, floats) for item in items]
             else:
                 floats.places.append((items, None))
                 floats.texts.extend(items)
@@ -396,23 +407,23 @@ def _settle(plan: Any, value: Any, floats: _Floats) -> Any:  # noqa: C901, PLR09
     return value
 
 
-def _decimal(text: str) -> Decimal | JsonNumber:
+def _decimal(text: str, floats: "_Floats | None" = None) -> Decimal | JsonNumber:
     """The `Decimal` of a number's text; for one with an exponent past what `Decimal` holds
     (`1e-99999999999999999999`, which a float holds as 0.0: review round 5, Shadow M1), the `JsonNumber` it was
-    before, which validation refuses (`decimal_parsing`), naming no value, as it did."""
+    before, which validation refuses (`decimal_parsing`), naming no value, as it did; counted (`_Floats.keep`)."""
     try:
         return Decimal(text)
     except InvalidOperation:
-        return JsonNumber(text)
+        return JsonNumber(text) if floats is None else floats.keep(text)
 
 
 def _settle_at(plan: Any, container: Any, key: Any, item: Any, floats: _Floats) -> None:
     """`item`, at `key` in `container`, settled by `plan`."""
     if type(item) is NumberText:
         if plan is _DECIMAL:
-            container[key] = _decimal(item)
+            container[key] = _decimal(item, floats)
         elif plan is _KEEP:
-            container[key] = JsonNumber(item)
+            container[key] = floats.keep(item)
         else:
             floats.places.append((container, key))
             floats.texts.append(item)
@@ -517,6 +528,13 @@ _EXACT_MOST: Final = 1 << 17
 past 64 bits), outside its strings, a text read exactly may hold: the standard library reads it, at up to about
 half what the costliest ordinary 1 MiB body costs `loads` here, so that a CPU where it is twice as slow (#180) stays
 under the bound (tests/test_json_cost.py). Counted in C before the read; past it the text is refused (`JSONTooCostly`)."""
+_KEEP_MOST: Final = 1 << 15
+"""The most numbers an input settled exactly (`exact_input`) may hold where validation sees the number itself (a
+union holding a `Decimal`, a validator before its type: `_KEEP`), or that `Decimal` cannot hold: each is a
+`JsonNumber`, made in Python, whose float `float()` makes, and Pydantic's union reads each in turn, so a body
+of them at the cap costs up to about 2.8 times the costliest ordinary 1 MiB request (review round 6, Vera H1).
+A quarter of the cap keeps the worst such body within the bound (tests/test_json_cost.py); past it the input is
+refused (`JSONTooCostly`), as a text past the cap is."""
 _CHECKED_DEPTH: Final = 200
 """Past this many levels a text read exactly is first read by `loads`, which refuses it as it refuses any text
 nested too deeply for it (about 255 levels)."""

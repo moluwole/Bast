@@ -357,3 +357,31 @@ def test_an_overrides_extra_decimal_that_decimal_cannot_hold_is_left_for_validat
         with pytest.raises(ValidationError) as refused:
             model.model_validate(read)
         assert {error["type"] for error in refused.value.errors()} == {"decimal_parsing"}
+
+
+@pytest.mark.parametrize("target", [Decimal | int, Decimal | str, float | Decimal, Annotated[Decimal, BeforeValidator(lambda v: v)]])
+def test_numbers_validation_sees_are_counted_and_past_their_budget_refused(target: Any) -> None:
+    """Each number read for a union holding a `Decimal`, or a validator before it, is a `JsonNumber` made in Python
+    (review round 6, Vera H1): at most `_KEEP_MOST` of them are read, and one more is refused (`JSONTooCostly`), so
+    the worst body stays within the cost bound (tests/test_json_cost.py). Pydantic decides each as before."""
+    most = _json._KEEP_MOST  # pyright: ignore[reportPrivateUsage]
+    listed: Any = list.__class_getitem__(target)
+    model = create_model("Input", values=(listed, ...))
+    at_most = b'{"values": [' + b",".join([b"0.5"] * most) + b"]}"
+    read = _json.exact_input(model, _json.loads(at_most, exact_fractions=True))
+    validated: Any = model.model_validate(read)
+    expected = {Decimal | int: Decimal, Decimal | str: Decimal, float | Decimal: float}.get(target, Decimal)
+    assert {type(value) for value in validated.values} == {expected}
+    past = b'{"values": [' + b",".join([b"0.5"] * (most + 1)) + b"]}"
+    with pytest.raises(_json.JSONTooCostly):
+        _json.exact_input(model, _json.loads(past, exact_fractions=True))
+
+
+def test_numbers_decimal_cannot_hold_count_against_the_same_budget() -> None:
+    most = _json._KEEP_MOST  # pyright: ignore[reportPrivateUsage]
+    model = create_model("Input", values=(list[Decimal], ...))
+    past = b'{"values": [' + b",".join([b"1e-99999999999999999999"] * (most + 1)) + b"]}"
+    with pytest.raises(_json.JSONTooCostly):
+        _json.exact_input(model, _json.loads(past, exact_fractions=True))
+    ints = b'{"values": [' + b",".join([b"7"] * (most + 1)) + b"]}"  # an integer is never counted
+    assert len(_json.exact_input(create_model("Ints", values=(list[Decimal | int], ...)), _json.loads(ints, exact_fractions=True))["values"]) == most + 1

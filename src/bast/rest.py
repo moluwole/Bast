@@ -421,6 +421,8 @@ def _json_object(body: bytes, max_depth: int, *, exact: type[BaseModel] | None =
     invalid = costly = False
     try:
         parsed = _json.loads(body, exact_fractions=exact is not None)
+        if exact is not None and isinstance(parsed, dict):
+            parsed = _json.exact_input(exact, parsed)  # too costly past `_KEEP_MOST` numbers validation sees
     except _json.JSONTooCostly:
         costly = True
     except _json.JSONDecodeError:
@@ -431,7 +433,7 @@ def _json_object(body: bytes, max_depth: int, *, exact: type[BaseModel] | None =
         raise InvalidInput("The request body is not valid JSON")
     if not isinstance(parsed, dict):
         raise InvalidInput("The request body must be a JSON object")
-    return cast(dict[str, Any], parsed if exact is None else _json.exact_input(exact, parsed))
+    return cast(dict[str, Any], parsed)
 
 
 # --- responses ------------------------------------------------------------------------------------

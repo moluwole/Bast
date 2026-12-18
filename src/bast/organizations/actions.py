@@ -40,6 +40,7 @@ from bast.errors import Busy, ConfigurationError, InvalidInput, NotFound, Policy
 from bast.hooks import get_hooks
 from bast.models.base import Model
 from bast.models.ids import key_of, shown_column, shown_id, shown_key, shown_value
+from bast.models.on_delete import run_actions_before_delete
 from bast.organizations.models import Invitation, Membership, MembershipStatus, Organization
 from bast.settings import get_settings
 
@@ -492,6 +493,7 @@ async def _delete_membership(ctx: Context, membership: Membership) -> None:
     role changed in place on the same row (by `users:grant --organization`, or an owner demoted concurrently), which
     is never deleted on the strength of the role that was checked."""
     table = Membership.__table__
+    await run_actions_before_delete(ctx.session, Membership, [membership.id])  # the row is locked
     removed = await ctx.session.execute(
         delete(table).where(
             table.c.id == membership.id,
@@ -532,9 +534,25 @@ async def _soft_delete_membership(ctx: Context, membership: Membership) -> None:
 async def _delete_by_id(ctx: Context, table: Any, ids: list[int], *guards: ColumnElement[bool]) -> None:
     """Delete these rows of `table` by primary key, REVOKE_BATCH to a statement (SQL Server takes at most
     2100 parameters), and only those that still meet every guard: the ids were read without a lock, so a
-    guard re-asserts what the read selected on (as `_revoke_refresh_tokens` re-asserts `revoked_at`)."""
+    guard re-asserts what the read selected on (as `_revoke_refresh_tokens` re-asserts `revoked_at`).
+
+    A table whose model has referrers (an app's tenant row linking to an invitation, say) first has the rows that
+    still meet the guards read again, and its referrers' `on_delete` actions run for them where the database does
+    not run them (`run_actions_before_delete`). Not locked: removing and suspending a member call this holding
+    their locked membership row, and locking invitations after it would invert the invitation, then membership
+    order `AcceptInvitation` takes; an account's soft delete or restore (`cancel_sent_invitations`) takes no lock
+    either. An invitation accepted between the read and the delete stays, its links emptied (`set_null`) where
+    Bast runs the action, which fails closed; the database's own action runs only with the DELETE."""
+    model = next((each for each in (Invitation, Membership) if each.__table__ is table), None)
     for start in range(0, len(ids), REVOKE_BATCH):
-        await ctx.session.execute(delete(table).where(table.c.id.in_(ids[start : start + REVOKE_BATCH]), *guards))
+        chunk = ids[start : start + REVOKE_BATCH]
+        if model is not None and model.__bast__.referrers:
+            still = await ctx.session.execute(select(table.c.id).where(table.c.id.in_(chunk), *guards))
+            chunk = list(still.scalars().all())
+            await run_actions_before_delete(ctx.session, model, chunk)
+            if not chunk:
+                continue
+        await ctx.session.execute(delete(table).where(table.c.id.in_(chunk), *guards))
 
 
 async def cancel_sent_invitations(ctx: Context, user_id: int) -> None:

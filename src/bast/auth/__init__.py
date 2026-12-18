@@ -27,6 +27,15 @@ Declare it global (`Meta.global_model = True`) for data shared across organizati
 a tenant model for per-organization data. Load it with `Profile.where(user_id=...).first()`.
 """
 
+from bast.auth.password_policy import (
+    CommonPassword,
+    MaximumLength,
+    MinimumLength,
+    NumericPassword,
+    PasswordValidator,
+    UserAttributeSimilarity,
+    check_new_password,
+)
 from bast.auth.actions import (
     AssignRole,
     ChangePassword,
@@ -66,6 +75,13 @@ from bast.auth.tokens import (
 )
 
 __all__ = [
+    "CommonPassword",
+    "MaximumLength",
+    "MinimumLength",
+    "NumericPassword",
+    "PasswordValidator",
+    "UserAttributeSimilarity",
+    "check_new_password",
     "BUILTIN_CREDENTIALS",
     "MANAGER_ROLES",
     "ApiKey",

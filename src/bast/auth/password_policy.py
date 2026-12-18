@@ -14,11 +14,15 @@ An app gives its own list as `Bast(password_policy=[...])`; without one the poli
 """
 
 import gzip
+import inspect
 import re
 from collections.abc import Awaitable, Callable
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Final
+
+from bast.errors import InvalidInput
+from bast.hooks import get_hooks
 
 PASSWORD_MAX_LENGTH: Final = 1024
 """The longest password any door accepts (`NewPassword`, `Password`): a policy may go lower, never higher."""
@@ -120,7 +124,30 @@ class NumericPassword:
         return "Must not be entirely numeric" if password.isdigit() else None
 
 
+_POLICY_REFUSED: Final = "The password does not meet the password policy"
+_DEFAULT_POLICY: Final = (MinimumLength(12),)
+
+
+async def check_new_password(password: str, user: object | None = None) -> None:
+    """Check a password being set against the installed policy (`Bast(password_policy=...)`, else
+    `[MinimumLength(12)]`): every rule runs, in order, async ones awaited. `InvalidInput` with
+    `details={"password": [message, ...]}` (each failing rule's message, never the password) if any fail. A rule
+    that raises is a bug in the app and raises through. `user` is what the rules read the user's attributes from:
+    the account, or an unsaved `User` holding the inputs given."""
+    rules = get_hooks().password_policy
+    failures: list[str] = []
+    for rule in _DEFAULT_POLICY if rules is None else rules:
+        message = rule(password, user)
+        if inspect.isawaitable(message):
+            message = await message
+        if message is not None:
+            failures.append(str(message))
+    if failures:
+        raise InvalidInput(_POLICY_REFUSED, details={"password": failures})
+
+
 __all__ = [
+    "check_new_password",
     "COMMON_PASSWORDS_PATH",
     "PASSWORD_MAX_LENGTH",
     "CommonPassword",

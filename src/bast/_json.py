@@ -188,9 +188,9 @@ def loads(data: bytes | bytearray | memoryview | str, *, exact_fractions: bool =
 
 _EXACT_MOST: Final = 1 << 17
 """The most containers and numbers with a fraction or an exponent (all numbers, in a text that may hold an integer
-past 64 bits), outside its strings, a text read exactly may hold: the standard library reads it, at up to about half what the costliest
-ordinary 1 MiB body costs `loads` here, so that a CPU where it is twice as slow (#180) stays under the bound
-(tests/test_json_cost.py). Counted in C before the read; past it the text is refused (`JSONTooCostly`)."""
+past 64 bits), outside its strings, a text read exactly may hold: the standard library reads it, at up to about
+half what the costliest ordinary 1 MiB body costs `loads` here, so that a CPU where it is twice as slow (#180) stays
+under the bound (tests/test_json_cost.py). Counted in C before the read; past it the text is refused (`JSONTooCostly`)."""
 _CHECKED_DEPTH: Final = 200
 """Past this many levels a text read exactly is first read by `loads`, which refuses it as it refuses any text
 nested too deeply for it (about 255 levels)."""
@@ -206,14 +206,15 @@ def _exact(data: bytes | bytearray | memoryview | str) -> Any:
     alone. Any other is read by the standard library's decoder (pydantic_core keeps no number's text), unless it
     holds more than `_EXACT_MOST` containers and such numbers: then it is refused (`JSONTooCostly`), once `loads`
     has refused it if it is not JSON. Only a text that may hold a number past a float's range has each such number
-    checked, and only one that may hold an integer past 64 bits has its integers read through Python, as `loads`
-    looks only where it may have to. A text with an escaped surrogate, or nested past `_CHECKED_DEPTH`, is read by
-    `loads` first: it refuses a lone surrogate (in a key, or under a key that is repeated, too) and a text nested too
-    deeply as it refuses them everywhere. Past the count on the raw text, it is counted again outside its strings: a
-    decimal sent as a string needs no exact read, so a text whose numbers outside strings have no fraction is what
-    `loads` reads, and only one with too many containers and such numbers outside strings is refused."""
+    checked (a few one by one before the read, `_few_and_finite`; past them, each of the read's numbers), and only
+    one that may hold an integer past 64 bits has its integers read through Python, as `loads` looks only where it
+    may have to. A text with an escaped surrogate, or nested past `_CHECKED_DEPTH`, is read by `loads` first: it
+    refuses a lone surrogate (in a key, or under a key that is repeated, too) and a text nested too deeply as it
+    refuses them everywhere. Past the count on the raw text, it is counted again outside its strings: a decimal sent
+    as a string needs no exact read, so a text whose numbers outside strings have no fraction is what `loads` reads,
+    and only one with too many containers and such numbers outside strings is refused."""
     raw: Any = data if isinstance(data, bytes | bytearray) else _other(data)
-    zeroed = raw.translate(_DIGITS_AS_ZERO)
+    zeroed = whole = raw.translate(_DIGITS_AS_ZERO)
     past_64_bits = _PAST_64_BITS[0] in zeroed or _PAST_64_BITS[1] in zeroed
     fractions = zeroed.count(b"0.") + zeroed.count(b"0e")  # `E` and `+` are `e` there: `1E+5` is `0ee0`
     if not fractions and not past_64_bits:
@@ -235,6 +236,8 @@ def _exact(data: bytes | bytearray | memoryview | str) -> Any:
     if b"\\ud" in raw or b"\\uD" in raw or too_deep(raw, _CHECKED_DEPTH):
         loads(raw)  # refuses a lone surrogate, or a text nested too deeply, as `loads` does
     past_a_float = _PAST_A_FLOAT[0] in zeroed or _PAST_A_FLOAT[1] in zeroed
+    if past_a_float and _few_and_finite(bytes(raw), whole):
+        past_a_float = False  # each looked at already: none of the read's numbers is checked again
     value: Any = _UNREAD
     try:
         value = json.loads(
@@ -262,6 +265,31 @@ def _outside_strings(text: bytes) -> bytes:
     if b"\\" in text:
         text = text.replace(b"\\\\", _ESCAPED_BACKSLASH).replace(b'\\"', _ESCAPED_QUOTE)
     return b" ".join(text.split(b'"')[0::2])
+
+
+def _few_and_finite(data: bytes, zeroed: bytes) -> bool:
+    """Whether `data` (`zeroed`, digit-zeroed) holds few numbers that may be past a float's range (by
+    `_PAST_A_FLOAT`), as `_careful` counts few, each looked at one by one and within it: then the read checks none of
+    its numbers (`_finite_number`, a call in Python for each, as slow as the read itself on a body of fractions). One
+    outside a string past it is refused, as `loads` refuses it; what looks like one in a string is passed over, by
+    the count of the quotes before it. False past the few: the read then checks each."""
+    few = max(_FEW, len(data) // _BYTES_A_NUMBER)
+    if zeroed.count(_PAST_A_FLOAT[0]) + zeroed.count(_PAST_A_FLOAT[1]) > few:  # in C: no finding them one by one
+        return False
+    bounds = data.translate(_BOUNDS)
+    numbers: dict[int, bytes] = {}
+    for needle in _PAST_A_FLOAT:  # what both find counts once
+        numbers.update(_numbers_at(data, zeroed, bounds, needle, few + 1))
+    if len(numbers) > few:
+        return False
+    text = data.replace(b"\\\\", _ESCAPED_BACKSLASH).replace(b'\\"', _ESCAPED_QUOTE) if b"\\" in data else data
+    quotes = before = 0
+    for start in sorted(numbers):
+        quotes += text.count(b'"', before, start)
+        before = start
+        if not quotes % 2 and not _finite(numbers[start]):
+            return _refused()  # past a float's range, or not a number
+    return True
 
 
 def _finite_number(text: str) -> JsonNumber:

@@ -253,14 +253,14 @@ def test_the_worst_body_the_cap_admits_costs_no_more_than_the_costliest_ordinary
     first: bytes, number: bytes
 ) -> None:
     """End to end for the input, short of the action: a `list[Decimal]` input of as many numbers as the cap admits
-    (a fraction, or an exponent form, whose `str` keeps its exponent: the walk's slower kind; `1e-995`, 997
-    characters written out, is past the walk's quick bound and has its length counted; a `1e300` first turns on
-    the decode's check of each number), padded with a string to 1 MiB, decoded exactly, validated into `Decimal`s and walked for their length (`bast.pipeline._read_numbers`),
-    against the costliest ordinary 1 MiB request (10-deep chunks, decoded and validated as `Any`). Measured about
-    0.6 on an idle arm64 host for each form, the decode half of it (the standard library's, which is about twice
-    as slow on CI's x86 runners, #180), validation a third and the walk a fifth: CEILING leaves room for that CPU
-    and a loaded host. Against the costliest request of only the same size (half a MiB) it is about 1.5, reported
-    here and not bounded."""
+    (a fraction, or an exponent form, whose `str` keeps its exponent; `1e-995` is 997 characters written out,
+    each counted from its `str` and `adjusted()`; a `1e300` first is looked at before the read, which then checks
+    no number one by one), padded with a string to 1 MiB, decoded exactly, validated into `Decimal`s and walked
+    for their length (`bast.pipeline._read_numbers`), against the costliest ordinary 1 MiB request (10-deep
+    chunks, decoded and validated as `Any`). Measured about 0.6 to 0.75 on an idle arm64 host, the decode about
+    half of it (the standard library's, which is about twice as slow on CI's x86 runners, #180), validation a
+    third and the walk a fifth: CEILING leaves room for that CPU and a loaded host. Against the costliest request
+    of only the same size (half a MiB) it is about 1.5, reported here and not bounded."""
     from decimal import Decimal
     from typing import Any
 

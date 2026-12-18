@@ -962,6 +962,57 @@ def test_a_text_too_costly_to_read_exactly_is_refused_as_such() -> None:
     assert _json.loads(b"[" + b",".join([b"[5]"] * 200000) + b"]", exact_fractions=True)[0] == [5]
 
 
+@pytest.mark.parametrize(
+    ("text", "refused"),
+    [
+        (b"[1e300, " + b", ".join([b"0.5"] * 1000) + b"]", False),
+        (b"[1e308, -1.5E+300, " + b"9" * 250 + b", 0.5]", False),
+        (b"[0.5, 1e309]", True),
+        (b'{"a": 1e999, "a": 0.5}', True),
+        (b"[0.5, " + b"9" * 400 + b"]", True),
+        (b"[0.5, " + b"9" * 400 + b".5]", True),
+        (b'["1e999", 0.5, "\\\\", 1e300]', False),
+        (b'["\\\\\\"1e999", 0.5]', False),
+        (b'["\\\\", 1e999, 0.5]', True),
+    ],
+)
+def test_the_exact_path_looks_at_a_few_large_numbers_one_by_one(
+    monkeypatch: pytest.MonkeyPatch, text: bytes, refused: bool
+) -> None:
+    """A text with few numbers that may be past a float's range (by `_PAST_A_FLOAT`) has each looked at before the
+    read, as `loads` looks at them, outside strings: one past it is refused, and no number of the read is then
+    checked one by one (`_finite_number`, a call in Python for each)."""
+    checked: list[str] = []
+    finite_number = _json._finite_number  # pyright: ignore[reportPrivateUsage]
+
+    def spy(number: str) -> _json.JsonNumber:
+        checked.append(number)
+        return finite_number(number)
+
+    monkeypatch.setattr(_json, "_finite_number", spy)
+    if refused:
+        with pytest.raises(_json.JSONDecodeError) as caught:
+            _json.loads(text, exact_fractions=True)
+        assert caught.value.__cause__ is None
+        assert caught.value.__suppress_context__ or caught.value.__context__ is None
+    else:
+        assert _json.loads(text, exact_fractions=True) == _json.loads(text)
+    assert [number for number in checked if "." in number or "e" in number.lower()] == []
+
+
+@pytest.mark.parametrize("past", [False, True])
+def test_the_exact_path_checks_each_number_when_many_may_be_past_a_floats_range(past: bool) -> None:
+    """Past the few looked at one by one, each number of the read is checked (`_finite_number`): one past a float's
+    range among many large ones is refused, and many within it are read."""
+    many = [b"1e300"] * 2000 + ([b"1e309"] if past else [])
+    text = b"[" + b", ".join(many) + b", 0.5]"
+    if past:
+        with pytest.raises(_json.JSONDecodeError):
+            _json.loads(text, exact_fractions=True)
+    else:
+        assert _json.loads(text, exact_fractions=True) == _json.loads(text)
+
+
 @pytest.mark.parametrize("text", ['"\ud800"', '{"\ud800": 1}', b'{"a": "\\ud800", "a": 1}', b'{"\\udc00": 1.5}'])
 def test_the_exact_path_refuses_a_lone_surrogate(text: str | bytes) -> None:
     with pytest.raises(_json.JSONDecodeError):

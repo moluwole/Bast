@@ -1422,11 +1422,12 @@ class _Schema(strawberry.Schema):
         if unfit:
             coordinates = self._coordinates([error for error, _ in unfit], execution_context)
             counts: dict[tuple[str, str], int] = {}
+            code = public_code("internal_error")
             for error, scalar in unfit:
                 target = error.nodes[0] if error.nodes else None
                 where = coordinates.get(id(target), "this field")
                 error.message = f"The value of {where} does not fit {scalar}"
-                error.extensions = _internal_error().extensions
+                error.extensions = {"code": code}  # `_internal_error`'s, without a `GraphQLError` made for each
                 counts[where, scalar] = counts.get((where, scalar), 0) + 1
             for (where, scalar), count in counts.items():
                 if count == 1:

@@ -563,15 +563,15 @@ async def test_many_values_past_int_cost_about_what_graphql_itself_spends_on_the
     a value in range. Before, each error walked the whole document: 28.5 s and 30,000 warnings."""
     import time
 
+    from bast import graphql as door
+
     aliases = " ".join(f"c{n}: count" for n in range(300))
 
     async def timed(big: bool) -> float:
-        best = float("inf")
-        for _ in range(3):
-            started = time.perf_counter()
-            await gql(client, f"{{ countRows(big: {'true' if big else 'false'}) {{ {aliases} }} }}")
-            best = min(best, time.perf_counter() - started)
-        return best
+        """This process's CPU time for the query (the app runs in it), so time spent waiting for a CPU is not counted."""
+        started = time.process_time()
+        await gql(client, f"{{ countRows(big: {'true' if big else 'false'}) {{ {aliases} }} }}")
+        return time.process_time() - started
 
     with caplog.at_level(logging.WARNING, logger="bast.graphql"):
         caplog.clear()
@@ -583,20 +583,26 @@ async def test_many_values_past_int_cost_about_what_graphql_itself_spends_on_the
     assert str(2**40) not in str(past)
     assert warnings == ["The value of CountRow.count does not fit Int (30000 values)"]
     assert str(2**40) not in caplog.text
-    plain, refused = await timed(False), await timed(True)
-    from bast import graphql as door
 
     def unnamed(self: Any, errors: Any, context: Any = None) -> None:
         """graphql-core's errors as they are: no coordinate, no warning."""
 
-    monkeypatch.setattr(door._Schema, "process_errors", unnamed)  # pyright: ignore[reportPrivateUsage]
-    floor = await timed(True)
-    ratio = refused / floor
+    named = door._Schema.process_errors  # pyright: ignore[reportPrivateUsage]
+    plain: list[float] = []  # best of three, the three timed in turn so that load falls on each
+    refused: list[float] = []
+    floor: list[float] = []
+    for _ in range(3):
+        plain.append(await timed(False))
+        refused.append(await timed(True))
+        monkeypatch.setattr(door._Schema, "process_errors", unnamed)  # pyright: ignore[reportPrivateUsage]
+        floor.append(await timed(True))
+        monkeypatch.setattr(door._Schema, "process_errors", named)  # pyright: ignore[reportPrivateUsage]
+    ratio = min(refused) / min(floor)
     print(
-        f"GraphQL 30,000 Int refusals: {refused:.3f}s; graphql-core alone {floor:.3f}s (ratio {ratio:.2f}); "
-        f"the same values in range {plain:.3f}s (ratio {refused / plain:.1f})"
+        f"GraphQL 30,000 Int refusals: {min(refused):.3f}s; graphql-core alone {min(floor):.3f}s (ratio {ratio:.2f}); "
+        f"the same values in range {min(plain):.3f}s (ratio {min(refused) / min(plain):.1f})"
     )
-    assert ratio < 2, f"30,000 Int refusals cost {ratio:.2f} times what graphql-core spends on them ({refused:.3f}s)"
+    assert ratio < 2, f"30,000 Int refusals cost {ratio:.2f} times what graphql-core spends on them ({min(refused):.3f}s)"
 
 
 def test_two_models_of_one_name_each_warn(warned_once: None, caplog: pytest.LogCaptureFixture) -> None:

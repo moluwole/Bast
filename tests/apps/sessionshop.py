@@ -8,7 +8,7 @@ step (`Bast(credential_steps=...)`), on every door.
 - `queue_who` queues `RecordWho`, which records who it ran as and its credential id (in `runs`), and needs
   the role "owner";
 - `public_who` (public) answers who is calling, and `raise_alert` raises the GraphQL subscription
-  `alerts.raised`;
+  `alerts.raised` (the realtime topic `shop.alerts` is for signed-in callers too);
 - `own_denial` has a policy that refuses with an error of its own (`OwnDenial`), for anyone;
 - `refusal_seen` (public) answers the code of the refused credential it came with (`ctx.credential_refusal`), and
   `peek`'s policy records what `bast.auth.credential_refusal()` answers inside it (in `peeked`), then allows.
@@ -25,12 +25,14 @@ from bast import Action, Context, Job, Model, field, policy
 from bast.errors import PolicyDenied
 from bast._context import Actor
 from bast.events import CREDENTIALS_CHANGED
+from bast.realtime import channel
 from bast.subscriptions import subscription
 
 runs: list[tuple[Actor, int | None, str | None]] = []
 peeked: list[str | None] = []
 
 subscription("alerts.raised", policy="authenticated")
+channel("shop.alerts", policy="authenticated")  # a realtime topic for signed-in callers
 
 
 class AppSession(Model):

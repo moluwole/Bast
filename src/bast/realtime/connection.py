@@ -497,6 +497,11 @@ class BaseConnection:
             # stalled database never make a revoked credential wait. The bound covers the wait for the turn.
             async with turn(self._runtime.credential_slots, self._runtime.event_timeout):
                 caller = await self._runtime.resolve(self.headers, RECHECK_SPEC, client=self.client)
+            kept = caller.actor.credential_refusal
+            if kept is not None and self.caller.actor.type != "anonymous":
+                # A credential step kept the refusal (`refusal_is_anonymous`): a signed-in connection never turns
+                # anonymous; it is refused as without the opt-in.
+                raise kept
         except Unauthenticated as refused:
             expired = self.expires_at is not None and time.time() >= self.expires_at
             if expired or isinstance(refused, CredentialExpired):  # an app's step may say so itself

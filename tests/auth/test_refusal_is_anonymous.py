@@ -13,14 +13,17 @@ import pytest
 
 from bast._context import context
 from bast.auth import BUILTIN_CREDENTIALS, Credential, User
-from bast.errors import ConfigurationError, Unauthenticated
+from bast.errors import ConfigurationError, CredentialExpired, Unauthenticated
+from bast.realtime import CloseCode
 from tests.auth.test_credential_steps import (  # noqa: F401  # pyright: ignore[reportUnusedImport]  # fixtures
     DOORS,
     SEED,
     SHOP,
     AppSessions,
+    SessionExpired,
     ShopFactory,
     bearer,
+    end,
     shop,
     sign_in,
 )
@@ -264,3 +267,58 @@ async def test_a_kept_refusal_on_a_websocket_call_is_audited_as_the_rest_door_au
             entries = await AuditEntry.where(action="end_session").order_by("id").get()
     expected = ("anonymous", None, None, "end_session", "websocket", None, {"claimed_organization": None}, "denied", "Unauthenticated", None, None)
     assert [tuple(getattr(entry, name) for name in AUDITED) for entry in entries] == [expected, expected]
+
+
+# --- the WebSocket: an anonymous connection opens; a signed-in one never turns anonymous ------------------------
+
+
+async def test_a_socket_opens_as_anonymous_and_its_guarded_subscriptions_answer_the_kept_refusal(
+    shop: ShopFactory,
+) -> None:
+    async with shop(steps=[AnonymousSessions()]) as client:
+        acme = await client.orgs.create("Acme")
+        ada = await client.users.create(org=acme, role="owner")
+        expired, _ = await sign_in(ada, expires_in=timedelta(seconds=-1))
+        view = client.with_headers(bearer(expired))
+        async with view.websocket() as ws:
+            answer = await ws.call("public_who")
+            assert answer["data"]["type"] == "anonymous", answer
+            refused = await ws.subscribe("shop.alerts")
+        async with view.graphql_socket() as socket:
+            subscription = await socket.subscribe("subscription { alertsRaised }")
+    assert refused["error"]["code"] == "SESSION_EXPIRED", refused
+    # A refused subscription is answered by its root resolver: a `next` carrying the error, then `complete`.
+    errors = subscription.error or [error for event in subscription.events for error in event.get("errors", [])]
+    assert [error["extensions"]["code"] for error in errors] == ["SESSION_EXPIRED"], (subscription.events, subscription.error)
+
+
+class ExpiringAnonymousSessions(AnonymousSessions):
+    """`AnonymousSessions`, refusing a session past its expiry with Bast's own `CredentialExpired`."""
+
+    async def authenticate(self, headers: Mapping[str, str]) -> Credential | None:
+        try:
+            return await super().authenticate(headers)
+        except SessionExpired:
+            raise CredentialExpired() from None
+
+
+async def test_a_signed_in_socket_whose_session_expires_still_closes_4440(shop: ShopFactory) -> None:
+    async with shop(steps=[ExpiringAnonymousSessions()], realtime_recheck_interval=1) as client:
+        acme = await client.orgs.create("Acme")
+        ada = await client.users.create(org=acme, role="owner")
+        for org in (None, acme.id):
+            token, _ = await sign_in(ada, expires_in=timedelta(seconds=2))
+            async with client.with_headers(bearer(token, org)).websocket() as ws:
+                assert await ws.closed(timeout=8) == CloseCode.EXPIRED == 4440, org
+                assert ws.close_reason == "Token expired"
+
+
+async def test_a_signed_in_socket_whose_session_ends_still_closes_4441(shop: ShopFactory) -> None:
+    async with shop(steps=[AnonymousSessions()], realtime_recheck_interval=1) as client:
+        acme = await client.orgs.create("Acme")
+        ada = await client.users.create(org=acme, role="owner")
+        token, uid = await sign_in(ada)
+        async with client.with_headers(bearer(token)).websocket() as ws:
+            await end(uid)
+            assert await ws.closed(timeout=6) == CloseCode.REVOKED == 4441
+            assert ws.close_reason == "Credential revoked"

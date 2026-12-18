@@ -348,6 +348,51 @@ Registering an address that exists is refused (`An account with this email alrea
 tells a caller the account exists. With the [`rate_limits`](rate-limiting.md) feature on, registration is limited per address; without it, put a limiter
 in front of the app ([reverse proxy](../deployment/reverse-proxy.md)).
 
+### Extending sign-in
+
+An app subclasses `Login` with `override=True` to accept a credential of its own beside the password. The override is
+served as `login`, and the cookie sign-in (`views`) runs its hooks too.
+
+```python title="myapp/signin.py"
+import hmac
+
+from bast import Context
+from bast.auth import Login, LoginCredential, User, hash_token
+
+
+class CodeLogin(Login, override=True):
+    """Sign in with a password or the account's access code."""
+
+    async def credentials(self, ctx: Context, user: User, password: str, password_ok: bool) -> LoginCredential | None:
+        if password_ok:
+            return LoginCredential.PASSWORD
+        stored = user.access_code_hash  # an extension field: the sha256 of a long random code
+        if stored is not None and hmac.compare_digest(hash_token(password), stored):
+            return LoginCredential("access_code")
+        return None
+
+    async def confirm(self, ctx: Context, user: User, credential: LoginCredential) -> bool:
+        return credential in (LoginCredential.PASSWORD, LoginCredential("access_code"))
+```
+
+| Hook | When | Default |
+|---|---|---|
+| `credentials(ctx, user, password, password_ok)` | after Bast's one argon2 verify, for an existing, active account | `PASSWORD` when the password verified, else None |
+| `confirm(ctx, user, credential)` | on the locked user row | True for `PASSWORD`, else False |
+| `admit(ctx, user, credential)` | after the credential is confirmed and after Bast's `EMAIL_VERIFICATION=required` rule | nothing |
+
+- **One verify.** Bast always runs exactly one argon2 verify: against the account's hash, or a dummy for an unknown
+  or inactive account, whose hooks never run. `credentials` gets the result: keep it to cheap, constant-time checks
+  (`hmac.compare_digest` against a stored sha256), or the answer's timing tells an existing account from an unknown
+  address.
+- **One answer.** An unknown email, an inactive account, no credential, a credential `confirm` does not confirm,
+  and an exception or a wrongly typed answer from either hook (logged by its type) are all
+  `Unauthenticated("Invalid email or password")`. `PASSWORD` holds only when the password verified and the locked row
+  still has that hash, whatever the hooks return.
+- **`admit`** may refuse with an answer of its own: it runs only after the credential was right. Bast's
+  email-verification rule runs first and is not the hook's to skip.
+- `Login` takes no `Extra`: sign-in input stays email and password.
+
 ### Turning built-in actions off
 
 An app with its own sign-in rules (its own codes, its own lockout, its own password policy) keeps Bast's users,

@@ -12,9 +12,12 @@ dropping the table or a trigger, skip them: append-only stops the app and its da
 administrator, so the runtime role gets INSERT and SELECT only and must not own the table.
 """
 
-from typing import Any, Final, Self
+from collections.abc import Mapping
+from typing import Any, Final, Self, cast
 
 from bast._context import current_context
+from bast._redaction import REDACTED, hidden_names_of_class, is_sensitive_name
+from bast.audit import _clean  # pyright: ignore[reportPrivateUsage]  # the audit log's JSON cleaning, shared
 from bast.models.base import Model
 from bast.models.changes import AppendOnly
 from bast.models.fields import field
@@ -144,3 +147,49 @@ class ChangeEntry(AppendOnly):
     def for_record(cls, record: Model) -> Query[Self]:
         """The entries of one row (`record`'s table and id), oldest first."""
         return cls.query().where(target_type=type(record).__bast__.table_name, target_id=getattr(record, "id")).order_by("id")  # noqa: B009
+
+
+def diff(
+    model: type[Model] | None, before: Mapping[str, Any] | None, after: Mapping[str, Any] | None
+) -> dict[str, Any]:
+    """`{"before": ..., "after": ...}` for a change from `before` to `after` (either may be None: a row created or
+    deleted, kept whole), as plain JSON.
+
+    With both, only the keys whose values differ are kept, compared once both are plain JSON (so `Decimal("1.50")`
+    and itself are no change). Then, and only then, values are masked as `"[redacted]"`: a top-level key that is a
+    hidden field of `model` (`field(hidden=True)`, whatever it is called), and a key at any depth whose name is a
+    secret's (`bast._redaction.SENSITIVE_NAME`). A changed secret so still shows as changed, masked on both sides."""
+    plain_before = None if before is None else _plain(before)
+    plain_after = None if after is None else _plain(after)
+    if plain_before is not None and plain_after is not None:
+        keys = [key for key in {**plain_before, **plain_after} if plain_before.get(key) != plain_after.get(key)]
+        plain_before = {key: plain_before.get(key) for key in keys}
+        plain_after = {key: plain_after.get(key) for key in keys}
+    hidden = hidden_names_of_class(model) if model is not None else frozenset[str]()
+    changes: dict[str, Any] = {}
+    if plain_before is not None:
+        changes["before"] = _masked(plain_before, hidden)
+    if plain_after is not None:
+        changes["after"] = _masked(plain_after, hidden)
+    return changes
+
+
+def _plain(values: Mapping[str, Any]) -> dict[str, Any]:
+    """`values` as plain JSON, nothing masked yet."""
+    return {str(key): _clean(value, names=False) for key, value in values.items()}
+
+
+def _masked(values: dict[str, Any], hidden: frozenset[str]) -> dict[str, Any]:
+    return {key: REDACTED if key in hidden else _mask_names(key, value) for key, value in values.items()}
+
+
+def _mask_names(key: str, value: Any) -> Any:
+    """`value`, under `key`, with every secret-named key masked at any depth (the value is plain JSON already)."""
+    if is_sensitive_name(key):
+        return REDACTED
+    if isinstance(value, dict):
+        mapping = cast("dict[str, Any]", value)
+        return {inner: _mask_names(inner, item) for inner, item in mapping.items()}
+    if isinstance(value, list):
+        return [_mask_names("", item) for item in cast("list[Any]", value)]
+    return value

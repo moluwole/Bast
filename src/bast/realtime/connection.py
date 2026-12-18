@@ -40,6 +40,7 @@ from pydantic import BaseModel
 from starlette.datastructures import Headers
 from starlette.websockets import WebSocket
 
+from bast import _json
 from bast.actions import Action, ActionSpec
 from bast.doors import API_KEY_HEADER, audit_refused_caller, error_details, resolve_caller, retry_after, run_served
 from bast.errors import (
@@ -47,6 +48,7 @@ from bast.errors import (
     BastError,
     Busy,
     CredentialExpired,
+    InvalidInput,
     PolicyDenied,
     RateLimitUnavailable,
     Unauthenticated,
@@ -55,7 +57,7 @@ from bast.hooks import Caller, OrganizationNotFound, get_hooks
 from bast.realtime import CloseCode
 from bast._client import address_bucket
 from bast.realtime.hub import ActorKey
-from bast.realtime.protocol import Auth, Call, Ping, ProtocolError, Subscribe, error, message, parse, result
+from bast.realtime.protocol import Auth, Call, Ping, ProtocolError, Subscribe, error, exact_input, message, parse, result
 from bast.serialization import renderer_of
 
 if TYPE_CHECKING:
@@ -655,7 +657,7 @@ class Connection(BaseConnection):
             self.send(message("pong", id=received.id))
             return
         if isinstance(received, Call):
-            await self._call(received)
+            await self._call(received, text)
             return
         if isinstance(received, Subscribe):
             await self._subscribe(received)
@@ -694,12 +696,14 @@ class Connection(BaseConnection):
         self.subscriptions.discard(channel)
         self._runtime.hub.unsubscribe(channel, self)
 
-    async def _call(self, call: Call) -> None:
+    async def _call(self, call: Call, text: str) -> None:
         """Run `call` as the REST door runs a request (`bast.rest.handle`): one request session (with
         `database`), the caller resolved again from the connection's headers (so an expired, revoked or removed
         caller is refused here even before a re-check closes the connection), a refused caller audited, then
         `run_served(..., via="websocket")`, whose result is rendered inside the action's context. Errors are
-        REST's error body."""
+        REST's error body. For an action whose input holds a `Decimal`, the input is read again from the frame
+        `text` exactly, as REST and MCP read it (`bast._json.JsonNumber`); a frame too costly to read so is
+        answered with a call error and the connection stays open."""
         spec = self._runtime.specs.get(call.action)
         if spec is None:
             self.send(error(call.id, "not_found", "Unknown action", None))
@@ -707,6 +711,18 @@ class Connection(BaseConnection):
         if spec.upload_params:  # files arrive as multipart, which only REST takes
             self.send(error(call.id, "unsupported_media_type", "This action takes file uploads: call it over REST", None))
             return
+        if spec.takes_decimal:
+            costly = False
+            try:
+                call = dataclasses.replace(call, input=exact_input(text))
+            except _json.JSONTooCostly:
+                costly = True
+            except ProtocolError as exc:
+                self.send(error(call.id, "bad_request", exc.message, None))
+                return
+            if costly:  # outside the handler: the error is not kept
+                self._send_error(call.id, InvalidInput(_json.TOO_COSTLY_MESSAGE), spec.name)
+                return
         provider = get_hooks().session
         # As on REST: a read-only action's request session starts read-only (no extra round trip on PostgreSQL).
         session: AbstractAsyncContextManager[None] = (

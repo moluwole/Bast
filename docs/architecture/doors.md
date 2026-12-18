@@ -124,7 +124,7 @@ on the models page):
 | `int` | `Int` (32 bits) | a JSON number; on GraphQL a value past 32 bits fails the field (`internal_error`, naming `Type.field`) | a JSON integer; on GraphQL past 32 bits is refused (`bad_request`) |
 | `BigInt` | `BigInt` | a string of base-10 digits, from -2^63 to 2^63 - 1 | a string of digits or a JSON integer, within 64 bits |
 | `Decimal` | `Decimal` | a decimal string, never with an exponent (`Decimal("1E+3")` is `"1000"`) | a decimal string or an integer; see below for a JSON number with a fraction |
-| `Annotated[Decimal, AsString]` | `String` | a decimal string, as for `Decimal` | as for `Decimal` on REST and MCP; a string on GraphQL |
+| `Annotated[Decimal, AsString]` | `String` | a decimal string, as for `Decimal` | as for `Decimal` on REST, MCP and the WebSocket; a string on GraphQL |
 
 A refusal names the argument or variable and the rule, never the value: "Argument 'total': a Decimal is a
 decimal string or an integer", "Variable '$count': an Int is a whole number from -2147483648 to 2147483647".
@@ -137,12 +137,13 @@ they do with a JSON number that has a fraction, such as `12.50`:
 
 - **GraphQL refuses it**, as a literal (`total: 12.50`) or in a variable. An integer (`total: 12`) is
   accepted. A variable for a `Decimal` argument is declared `Decimal`, not `String`.
-- **REST and MCP accept it and read it exactly, from its text**, never through a float:
-  `12345678901234567.89` arrives as `Decimal("12345678901234567.89")`. This holds for a JSON body, a
-  multipart body's `_json` part and its form fields, and MCP tool arguments, for an action whose input holds
-  a `Decimal` anywhere (a parameter, a nested model, a list). A `float` field, and an `Any` or `dict` value, in
-  the same input still receives a float. An action that takes no `Decimal` reads its body as before.
-- **The realtime WebSocket's `call`** reads a JSON number through a float, as before: send a string there.
+- **REST, MCP and the realtime WebSocket accept it and read it exactly, from its text**, never through a
+  float: `12345678901234567.89` arrives as `Decimal("12345678901234567.89")`. This holds for a JSON body, a
+  multipart body's `_json` part and its form fields, MCP tool arguments, and the `input` of a WebSocket `call`,
+  for an action whose input holds a `Decimal` anywhere (a parameter, a nested model, a list). A `float` field,
+  and an `Any` or `dict` value, in the same input still receives a float. An action that takes no `Decimal`
+  reads its body as before, and so does every other WebSocket message.
+- A query-string or path parameter is text, so a `Decimal` there is read exactly too.
 
 The action always receives an exact `Decimal`.
 
@@ -150,9 +151,10 @@ The action always receives an exact `Decimal`.
 containers (`{` and `[`) plus JSON numbers with a fraction or an exponent (`12.50`, `1E+3`), counted outside its
 strings. A decimal sent as a string (`"12.50"`) does not count, nor does any text inside a string; when the body
 holds an integer too long for 64 bits, every number counts. That is roughly 65,000 ledger lines of
-`{"amount": 12.50}`. Past it the body is refused, never read through a float: REST answers 422
-`validation_error`, MCP error `-32602`, both with "The request body holds too many values to read its
-decimals exactly". The refusal repeats no value from the body. The limit keeps the exact read no slower than reading
+`{"amount": 12.50}`. The WebSocket counts the whole `call` message. Past it the body is refused, never read through
+a float: REST answers 422 `validation_error`, MCP error `-32602`, and the WebSocket an `error` answering that
+call (`validation_error`, the connection stays open), all with "The request body holds too many values to read its
+decimals exactly". The refusal repeats no value from the body or message. The limit keeps the exact read no slower than reading
 the costliest ordinary 1 MiB body, and it is not a setting: send fewer lines per call, or send the decimals as
 strings. A body with no such number outside its strings is read as any other body, whatever it holds, and so is the
 body of an action that takes no `Decimal`.

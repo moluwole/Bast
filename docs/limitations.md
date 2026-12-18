@@ -42,7 +42,7 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
   `items`) are typed as `<Class>Input` with camelCase fields. Their constraints are still checked by
   the action, with the same errors as REST. A value the schema rejects (wrong type, unknown field,
   missing required field) is `bad_request`; a Decimal field is the `Decimal` scalar there, so a float such as
-  `1.5` is refused while REST and MCP accept it and read it exactly
+  `1.5` is refused while REST, MCP and the WebSocket accept it and read it exactly
   ([one type, three doors](architecture/doors.md#one-type-three-doors-a-decimal-sent-as-a-json-number)). A model with `extra="allow"`, or a before-validator that
   accepts other shapes, only receives the declared shape over GraphQL. A few aliasing configurations
   keep the field as `JSON`, and so does the field closing a cycle of required object fields (such

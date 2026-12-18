@@ -602,9 +602,9 @@ async def _write_audit(
     )
 
 
-_EXACT_DOORS: Final = ("rest", "tool")
-"""The doors that read a decimal-taking action's JSON exactly (`bast._json.JsonNumber`): REST and MCP. No other door
-or caller hands an action a `JsonNumber`, so no other walks its input."""
+_EXACT_DOORS: Final = ("rest", "tool", "websocket")
+"""The doors that read a decimal-taking action's JSON exactly (`bast._json.JsonNumber`): REST, MCP and the realtime
+WebSocket's `call`. No other door or caller hands an action a `JsonNumber`, so no other walks its input."""
 
 
 def _plain_floats(value: Any) -> Any:

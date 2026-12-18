@@ -246,11 +246,12 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   column: `Decimal("1E+3")` is `"1000"`. Cache keys, cached values and audit entries keep `str()`. An action with
   no return annotation that returns a Pydantic model or dataclass is still written as Pydantic writes it:
   declare its return type.
-- **REST and MCP read a decimal sent as a JSON number exactly** (17tnw2bujnp), for an action whose input holds
-  a `Decimal`: JSON bodies, a multipart body's `_json` part and form fields, and MCP tool arguments. The number
+- **REST, MCP and the realtime WebSocket read a decimal sent as a JSON number exactly** (17tnw2bujnp), for an
+  action whose input holds a `Decimal`: JSON bodies, a multipart body's `_json` part and form fields, MCP tool
+  arguments, and a WebSocket `call`'s `input`. The number
   is read from its text, never through a float; `float`, `Any` and `dict` values still get a float. Such a body
-  may hold at most 131,072 containers plus decimals (counted on its text); past that it is refused (REST 422
-  `validation_error`, MCP `-32602`, "The request body holds too many values to read its decimals exactly"),
+  may hold at most 131,072 containers plus decimals (counted outside its strings); past that it is refused (REST
+  422 `validation_error`, MCP `-32602`, a WebSocket call error, "The request body holds too many values to read its decimals exactly"),
   never read through a float. GraphQL still refuses a float, and the schemas still document a decimal string.
 - **MCP tool schemas give a `Decimal` as `{"type": "string", "format": "decimal"}`** (17tnw2bujnp), in input
   and output schemas, where the input schema was `anyOf [number, string]`.

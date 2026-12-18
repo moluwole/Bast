@@ -521,7 +521,9 @@ async def test_mcp_refuses_a_body_too_costly_to_read_exactly(client: TestClient)
     assert error["message"] == "The request body holds too many values to read its decimals exactly"
 
 
-@pytest.mark.parametrize(("via", "walked"), [("rest", True), ("tool", True), ("internal", False), ("graphql", False)])
+@pytest.mark.parametrize(
+    ("via", "walked"), [("rest", True), ("tool", True), ("websocket", True), ("internal", False), ("graphql", False)]
+)
 async def test_only_rest_and_mcp_calls_walk_for_json_numbers(
     client: TestClient, via: Via, walked: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -639,3 +641,116 @@ async def test_strings_past_the_cap_beside_number_fractions_are_read_exactly(cli
         values = _tool_answer(await _tool_raw(client, "echo_decimals", MIXED))
     assert len(values) == 140002 and set(values[:-2]) == {"1.10"}
     assert values[-2:] == [DECIMAL, "0.10"]
+
+
+# --- the realtime WebSocket's `call` reads a decimal sent as a number exactly too (fix round 4) --------------------
+
+
+@pytest.fixture
+async def roomy(tmp_path: Path, settings: Settings, fresh_process: None) -> AsyncIterator[TestClient]:
+    """`client`, with realtime frames of up to 4 MiB: room for a frame at the exact read's cap."""
+    sys.modules.pop(APP, None)
+    update = {"database_url": test_database_url(tmp_path), "realtime_max_message_bytes": 4 * 1024 * 1024}
+    app = Bast(modules=[APP], features=FEATURES, settings=settings.model_copy(update=update))
+    engine = app.database.engine
+    try:
+        await create_tables(engine)
+        async with TestClient(app) as running:
+            yield running
+    finally:
+        try:
+            await drop_tables(engine)
+        finally:
+            await engine.dispose()
+            bast_db.reset()
+
+
+def _frame(action: str, input: bytes, id: str = "w1") -> str:
+    return '{"type": "call", "id": "' + id + '", "action": "' + action + '", "input": ' + input.decode() + "}"
+
+
+async def _ws_answer(socket: Any, action: str, input: bytes, id: str = "w1") -> dict[str, Any]:
+    await socket.send_text(_frame(action, input, id))
+    return await socket._answer(id)  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.parametrize(("action", "body", "expected"), EXACT_CASES)
+async def test_websocket_decimal_number_exact(client: TestClient, action: str, body: bytes, expected: Any) -> None:
+    async with client.websocket() as socket:
+        answer = await _ws_answer(socket, action, body)
+    assert answer["type"] == "result", answer
+    assert answer["data"] == expected
+
+
+async def test_websocket_float_fields_unchanged(client: TestClient) -> None:
+    async with client.websocket() as socket:
+        answer = await _ws_answer(socket, "float_kinds", FLOAT_KINDS)
+    assert answer["data"] == FLOAT_KINDS_ANSWER
+
+
+async def test_websocket_only_decimal_calls_decode_exactly(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every frame is read by `loads`; only a call of an action taking a `Decimal` is read again exactly."""
+    from bast import _json
+
+    exact: list[bool] = []
+    loads = _json.loads
+
+    def spy(data: Any, *, exact_fractions: bool = False) -> Any:
+        exact.append(exact_fractions)
+        return loads(data, exact_fractions=exact_fractions)
+
+    async with client.websocket() as socket:
+        monkeypatch.setattr(_json, "loads", spy)
+        assert (await _ws_answer(socket, "echo_int", b'{"value": 7}'))["data"] == 7
+        assert (await socket.ping("p1"))["type"] == "pong"
+        assert True not in exact
+        assert (await _ws_answer(socket, "echo_decimal", b'{"value": 1.5}', "w2"))["data"] == "1.5"
+        assert True in exact
+
+
+async def test_websocket_cap(roomy: TestClient) -> None:
+    """The frame's outer object, `input` and the list: 3 containers; the rest fractions."""
+    from bast import _json
+    from bast._json import TOO_COSTLY_MESSAGE
+
+    count = _json._EXACT_MOST - 3  # pyright: ignore[reportPrivateUsage]
+    async with roomy.websocket() as socket:
+        at = await _ws_answer(socket, "echo_decimals", b'{"values": [' + b",".join([b"1.10"] * count) + b"]}")
+        assert at["type"] == "result" and len(at["data"]) == count and set(at["data"]) == {"1.10"}
+        past = await _ws_answer(socket, "echo_decimals", b'{"values": [' + b",".join([b"1.10"] * (count + 1)) + b"]}", "w2")
+        assert past["type"] == "error"
+        assert past["error"]["message"] == TOO_COSTLY_MESSAGE
+
+
+async def test_websocket_too_costly_is_a_call_error_and_repeats_no_value(
+    roomy: TestClient, caplog: pytest.LogCaptureFixture
+) -> None:
+    from bast._json import TOO_COSTLY_MESSAGE
+
+    caplog.set_level("DEBUG")
+    async with roomy.websocket() as socket:
+        await socket.send_text(_frame("float_kinds", COSTLY_SECRET, "w1"))
+        text = await socket.receive_text()
+        answer = _json_of(text)
+        assert answer == {
+            "type": "error", "id": "w1", "error": {"code": "validation_error", "message": TOO_COSTLY_MESSAGE, "details": None}
+        }
+        assert "987654" not in text
+        again = await _ws_answer(socket, "echo_decimal", b'{"value": 1.25}', "w2")  # the connection stays open
+        assert again["type"] == "result" and again["data"] == "1.25"
+    assert "987654" not in caplog.text
+
+
+def _json_of(text: str) -> Any:
+    import json
+
+    return json.loads(text)
+
+
+async def test_rest_query_parameter_decimal_is_text(client: TestClient) -> None:
+    """A query parameter is text: a decimal there was never read through a float (`list_ledgers`' `amount` filter)."""
+    for amount in ("1.25", "1.26"):
+        assert (await client.call("create_ledger", {"minor": "1", "amount": amount}, via="rest")).ok()
+    response = await client.rest.get("/api/ledgers", params={"amount": "1.250"})
+    assert response.status_code == 200, response.text
+    assert [item["amount"] for item in response.json()["items"]] == ["1.25"]

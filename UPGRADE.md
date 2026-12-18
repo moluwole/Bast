@@ -343,17 +343,18 @@ new refusals. No column changes, so there is no migration. See
 - **MCP's input schema for a `Decimal` is `{"type": "string", "format": "decimal"}`.** It was Pydantic's
   `anyOf [number, string]`, which told a client a float would do. Output schemas add `"format": "decimal"`. A
   `BigInt` is `{"type": "string", "format": "int64", "pattern": "^-?[0-9]+$"}`.
-- **REST and MCP read a decimal sent as a JSON number exactly.** For an action whose input holds a `Decimal`
+- **REST, MCP and the realtime WebSocket read a decimal sent as a JSON number exactly.** For an action whose input holds a `Decimal`
   anywhere (a parameter, a nested model, a list), a number such as `12345678901234567.89` is read from its
   text, never through a float, and arrives as `Decimal("12345678901234567.89")`. Before, it arrived rounded to
-  the nearest float. This covers JSON bodies, a multipart body's `_json` part and form fields, and MCP tool
-  arguments. A `float` field, and an `Any` or `dict` value, in the same input still receives a float, and an
+  the nearest float. This covers JSON bodies, a multipart body's `_json` part and form fields, MCP tool
+  arguments, and the `input` of a WebSocket `call`. A `float` field, and an `Any` or `dict` value, in the same input still receives a float, and an
   action that takes no `Decimal` reads its body as before.
 - **Such a body has a limit, and past it is refused.** For an action that takes a `Decimal`, a body may hold
   at most 131,072 containers (`{` and `[`) plus JSON numbers with a fraction or an exponent, counted outside
   its strings (a decimal sent as a string, `"12.50"`, does not count; every number counts when the body holds an
   integer too long for 64 bits). That is roughly 65,000 ledger lines of `{"amount": 12.50}`. Past it, REST
-  answers 422 `validation_error` and MCP error `-32602`, both with "The request body holds too many values to read
+  answers 422 `validation_error`, MCP error `-32602`, and the WebSocket an `error` answering that call
+  (`validation_error`; the connection stays open), all with "The request body holds too many values to read
   its decimals exactly", and nothing from the body is repeated. Before, such a body was read through a float. It
   is not a setting: send fewer lines per call, or send the decimals as strings.
 - **`Int` refusals have new messages.** A value outside -2147483648 to 2147483647 sent to an `Int` is still
@@ -372,8 +373,8 @@ new refusals. No column changes, so there is no migration. See
 
 **One type, three doors.** Every door's schema documents a `Decimal` as a decimal string: GraphQL's `Decimal`
 scalar and MCP's `{"type": "string", "format": "decimal"}` (REST publishes no schema). Send `"12.50"`. They
-differ only for a JSON number with a fraction: GraphQL refuses it; REST and MCP accept it and read it exactly
-from its text. The realtime WebSocket's `call` reads it through a float, as before.
+differ only for a JSON number with a fraction: GraphQL refuses it; REST, MCP and the realtime WebSocket's `call`
+accept it and read it exactly from its text.
 
 See [Numbers](docs/models.md#numbers-bigint-int32-and-asstring) for `BigInt`, `Int32` and `AsString`.
 

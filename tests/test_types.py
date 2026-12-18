@@ -119,11 +119,14 @@ def test_a_long_string_of_digits_is_refused_before_it_is_read(monkeypatch: pytes
     previous = sys.get_int_max_str_digits()
     sys.set_int_max_str_digits(0)
     try:
-        for text in ("9" * 10_000, "-" + "9" * 10_000, "0" * 21 + "1"):
+        for text in ("9" * 10_000, "-" + "9" * 10_000, "1" + "0" * 20, "-" + "0" * 3 + "9" * 21):
             with pytest.raises(ValueError, match="^A BigInt fits 64 bits, as a signed integer$"):
                 parse_bigint(text)
     finally:
         sys.set_int_max_str_digits(previous)
     assert read == []
     assert parse_bigint("0" * 19 + "1") == 1  # 20 digits: read
+    assert parse_bigint("0" * 21 + "1") == 1  # leading zeros are not counted
+    assert parse_bigint("-" + "0" * 5000 + "9223372036854775808") == -(2**63)
+    assert parse_bigint("0" * 5000) == 0
     assert parse_bigint("-9223372036854775808") == -(2**63)

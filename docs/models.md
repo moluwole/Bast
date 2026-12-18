@@ -152,7 +152,9 @@ class Ledger(Model):
 - **`BigInt`** is a Python `int` in your code, from -2^63 to 2^63 - 1. Every door sends it as a string of
   base-10 digits (`"9223372036854775807"`): REST, MCP, the WebSocket and GraphQL's `BigInt` scalar. It
   accepts a JSON integer or a string of digits with an optional leading `-`; a float, a boolean, `+`, spaces,
-  underscores, an exponent and a number outside 64 bits are refused without repeating the value. Its JSON
+  underscores, an exponent and a number outside 64 bits are refused without repeating the value. Leading zeros
+  are allowed (`"007"` is 7) and not counted; past them, a string of more than 20 digits is refused for not
+  fitting 64 bits, on its length, before it is read. Its JSON
   Schema (the MCP tool schemas) is `{"type": "string", "format": "int64", "pattern": "^-?[0-9]+$"}`. It also
   works on an action's parameters and results (`-> BigInt`, `list[BigInt]`, a field of a result class).
 - **`Annotated[int, Int32]`** says the field fits 32 bits, so the start-up warning below does not name it, and

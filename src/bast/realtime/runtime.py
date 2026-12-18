@@ -429,7 +429,7 @@ class Realtime:
         (the published record's own organization), with no scope or policy. Asked only when a subscriber of that
         record could not re-read it, to tell a record they lost sight of from one deleted meanwhile; the answer
         is never sent to anyone. A soft-deleted record is gone too: its `deleted` message follows."""
-        from sqlalchemy import false, select
+        from sqlalchemy import select
 
         from bast._context import current_context, system
         from bast.models.soft_delete import is_soft_delete
@@ -442,7 +442,9 @@ class Realtime:
             table = model.__table__
             conditions = [table.c.id == record_id]
             if is_soft_delete(model):
-                conditions.append(table.c.is_deleted == false())
+                # `== False`, not `false()`: this push-side module may import only `select` from SQLAlchemy
+                # (tests/architecture/test_doors.py). A SQL comparison: "= false", "= 0".
+                conditions.append(table.c.is_deleted == False)  # noqa: E712
             statement = select(table.c.id).where(*conditions).limit(1)
             return (await current_context().session.execute(statement)).first() is not None
 

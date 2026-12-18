@@ -503,20 +503,6 @@ def organization_claim_value(value: object) -> OrganizationClaim | None:
     return None
 
 
-def organization_condition(claim: OrganizationClaim, column: Any) -> Any:
-    """A SQL condition: `column` (an `organization_id` column) holds the organization `claim` names. For a
-    public id, a subquery on the organizations table inside the caller's own query (no extra round trip)."""
-    from sqlalchemy import select
-
-    from bast.models import registry
-
-    public = organization_public_id()
-    if public is None:
-        return column == claim
-    table = registry.models["Organization"].__table__
-    return column.in_(select(table.c.id).where(table.c[public] == claim).scalar_subquery())
-
-
 def organization_pk_statement(claim: OrganizationClaim) -> Any:
     """The statement reading the primary key of the organization `claim` (a public id) names: run it in the
     caller's lookup. None for a primary key claim (no query needed)."""

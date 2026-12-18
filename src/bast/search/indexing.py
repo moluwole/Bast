@@ -7,7 +7,10 @@ A listener on `BastSession`'s `after_flush` finds the searchable records the flu
   written when every searched field is empty;
 - updated with a change to a searched (`Meta.search` text) field: its entry is replaced from its current values,
   or removed when every searched field is now empty (`entry_writes`);
-- deleted: its entries are deleted.
+- deleted: its entries are deleted;
+- on a soft-delete model (`bast.SoftDelete`), flagged deleted: its entries are deleted, as for a deleted row; flagged
+  live again: its entry is written from its current values. A row that stays deleted is never indexed, whatever
+  changed: no search can find it (the scoped select hides it).
 
 Each flush writes one statement per model for the deletes and one insert (an `executemany`) for every row.
 
@@ -41,6 +44,7 @@ from bast._dialects import MYSQL_FAMILY
 from bast._lazy import is_model_class
 from bast.database.dialect import dialect_name, for_update
 from bast.hooks import get_hooks
+from bast.models.soft_delete import is_soft_delete
 from bast.search.declaration import SearchSpec
 from bast.search.drivers import Entry, EntryKey
 from bast.search.sql import TABLE, TEXT_COLUMNS
@@ -150,6 +154,16 @@ def _changed(obj: object, spec: SearchSpec, external: bool) -> bool:
     return any(state.attrs[name].history.has_changes() for name in names)
 
 
+def _soft_deleted(obj: object) -> bool:
+    """`obj` is a row of a soft-delete model flagged deleted."""
+    return is_soft_delete(type(cast("Model", obj))) and bool(attributes.instance_state(obj).dict.get("is_deleted"))
+
+
+def _flag_flipped(obj: object) -> bool:
+    """This flush flagged `obj` (a row of a soft-delete model) deleted or live again."""
+    return is_soft_delete(type(cast("Model", obj))) and attributes.instance_state(obj).attrs["is_deleted"].history.has_changes()
+
+
 def _external(session: Session) -> Context | None:
     """The context owning `session`, when the installed backend is an external one."""
     ctx = _owning(session)
@@ -201,13 +215,20 @@ def _after_flush(session: Session, flush_context: UOWTransaction) -> None:
     assert runtime is not None
     external = runtime.driver.kind == "external"
     written: list[tuple[Model, SearchSpec]] = []
+    removed: list[Model] = []
     for obj in session.new:
-        if (found := _searched(obj)) is not None:
+        if (found := _searched(obj)) is not None and not _soft_deleted(obj):
             written.append(found)
     for obj in session.dirty:
-        if (found := _searched(obj)) is not None and _changed(obj, found[1], external):
+        if (found := _searched(obj)) is None:
+            continue
+        flipped = _flag_flipped(obj)
+        if _soft_deleted(obj):
+            if flipped:
+                removed.append(found[0])
+        elif flipped or _changed(obj, found[1], external):
             written.append(found)
-    removed = [found[0] for found in map(_searched, session.deleted) if found is not None]
+    removed += [found[0] for found in map(_searched, session.deleted) if found is not None]
     if not (written or removed):
         return
     if external:

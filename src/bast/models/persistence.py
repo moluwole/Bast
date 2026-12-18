@@ -12,8 +12,8 @@ with the `organizations` feature; without it only the read-only rule applies.
 - nothing at all is written in a read-only context (an action declared `mutates = False`):
   ConfigurationError;
 - every new or changed belongs-to id pointing at a tenant model must exist in the context's
-  organization (else InvalidInput naming the field); with no organization in the context such a
-  reference is PolicyDenied, whichever model holds it;
+  organization, and not be soft-deleted (else InvalidInput naming the field); with no organization in the
+  context such a reference is PolicyDenied, whichever model holds it;
 - the same holds for a tenant row's belongs-to a global model whose rows each belong to one organization
   (one that declares an `organization_id` or a belongs-to `Organization`: `Membership`, `Invitation`, an
   app's own): the row it points at must be of the tenant row's organization (17tnw2bux86). A global row's
@@ -27,10 +27,10 @@ organization rule without I/O, so a foreign instance is refused even when it has
 back their own change to the session, so a caught error leaves nothing behind to be committed.
 """
 
-from collections.abc import Iterable, Sequence
-from typing import Any, Final, cast
+from collections.abc import Callable, Iterable, Sequence
+from typing import Any, Final, Literal, cast
 
-from sqlalchemy import ColumnElement, column, event, select, union_all
+from sqlalchemy import ColumnElement, column, event, false, select, union_all
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -59,6 +59,7 @@ from bast.models.base import Model
 from bast.models.extensions import organization_column
 from bast.models.on_delete import emulate_delete_actions, fix_up_after_flush, run_delete_actions
 from bast.models.query import _execute  # pyright: ignore[reportPrivateUsage]
+from bast.models.soft_delete import is_soft_delete
 from bast.settings import get_settings
 from bast.subscriptions import record_change
 
@@ -119,7 +120,9 @@ async def save(obj: Model) -> None:
     session = ctx.session
     was_attached = obj in session
     watched = bool(type(obj).__bast__.subscriptions)
-    created = watched and sa_inspect(obj).key is None
+    change = _change(obj) if watched else None  # read before the flush, which forgets what changed
+    flip = _flip(obj)
+    hook = getattr(type(obj), flip, None) if flip is not None else None
     refused: DatabaseRefusal | None = None
     gone = False
     try:
@@ -128,7 +131,10 @@ async def save(obj: Model) -> None:
             # changes, which the flush would otherwise skip silently.
             _check_organization(ctx, obj, sa_inspect(obj))
         session.add(obj)
-        await session.flush()
+        if hook is None:
+            await session.flush()
+        else:
+            await _flush_with_hook(ctx, obj, hook)
         await _load_public_references(session, obj)
     except BastError:
         await _undo_save(session, obj, was_attached)
@@ -143,8 +149,190 @@ async def save(obj: Model) -> None:
         raise NotFound("A record this save writes no longer exists")
     if refused is not None:  # raised outside the `except`: no __cause__ or __context__ (the row's values)
         raise refused_input(f"This {type(obj).__name__} conflicts with existing data or is missing a required value", refused)
-    if watched:
-        record_change(obj, "created" if created else "updated")
+    if change is not None:
+        record_change(obj, change)
+
+
+async def _flush_with_hook(ctx: Context, obj: Model, hook: Any) -> None:
+    """Flush `obj`'s flip of `is_deleted` and run its hook (`_bast_soft_deleted` or `_bast_restored`) in one savepoint
+    inside the context's transaction, so a hook that fails, even one whose error the caller catches, leaves neither
+    the flip nor anything it wrote behind to be committed (`obj` is then read back as saved), and a context that fails
+    later takes back both. Only saves that flip the flag of a model defining the hook pay for the savepoint.
+
+    - Starting a savepoint flushes whatever else is pending first, outside it. So `obj`'s own unsaved column values
+      and belongs-to assignments are set back to their saved ones for that moment, and put again inside the
+      savepoint: they go or stay with the hook. A value set on an expired attribute has no saved value in memory:
+      those are read first (one query).
+    - SQLite's driver sends no BEGIN until the first write, and a SAVEPOINT outside a transaction opens one that its
+      RELEASE commits: the transaction is begun explicitly first (`_begin_sqlite`).
+    - After a failed hook, every other record written inside the savepoint is expired, not read back: read it
+      again (`find`) before using it in the same context. A record the hook added is no longer in the session.
+    - The events the hook emitted and the realtime changes recorded inside the savepoint go or stay with it
+      (`_buffer_marks`): after a failed hook none of them is delivered, even when the caller commits.
+    - A database error inside the savepoint (a refused row, a deadlock) fails the context as a whole, exactly as
+      one in a save without a hook does (`_fail_transaction`); only a Bast error the hook raises leaves the context
+      usable."""
+    session = ctx.session
+    state: InstanceState[Any] = sa_inspect(obj)
+    table = type(obj).__table__
+    columns = set(table.c.keys())
+    await _load_unsaved_originals(session, obj, state, columns)
+    if not state.attrs["is_deleted"].history.has_changes():  # read back: the flag already said so, no flip
+        await session.flush()
+        return
+    held: dict[str, Any] = {}
+    for attr in state.attrs:
+        history = attr.history
+        if attr.key in columns and history.has_changes() and history.deleted:
+            held[attr.key] = state.dict.get(attr.key)
+            setattr(obj, attr.key, history.deleted[0])
+    # A belongs-to assigned on this save is written to its column only by the flush, so it is held too: expiring
+    # it drops the pending assignment (no saved value is needed, nothing is read), and it is assigned again inside.
+    # Has-many relations are view-only: they write nothing.
+    relations = [
+        relation.key for relation in state.mapper.relationships
+        if not relation.viewonly and state.attrs[relation.key].history.has_changes()
+    ]
+    for key in relations:
+        held[key] = state.dict.get(key)
+    if relations:
+        session.expire(obj, relations)
+    connection = await session.connection()
+    if connection.dialect.name == "sqlite":
+        await connection.run_sync(_begin_sqlite)
+    nested = await session.begin_nested()
+    undo_buffers = _buffer_marks(ctx)
+    try:
+        for key, value in held.items():
+            setattr(obj, key, value)
+        await session.flush()
+        await hook(obj, ctx)
+    except BaseException as exc:
+        # A database error, raised as one or turned into a Bast error by a `save()` inside the hook (whose failed
+        # flush deactivated the savepoint), fails the context as a whole, as on a save without a hook.
+        # A vanished row (StaleDataError) too: there is nothing to read `obj` back from.
+        refused = isinstance(exc, (DBAPIError, StaleDataError)) or not nested.is_active
+        await nested.rollback()  # expunges what the hook added, expires what was written inside the savepoint
+        undo_buffers()
+        if refused:
+            await session.run_sync(_fail_transaction, exc)
+        else:
+            with session.no_autoflush:
+                await session.refresh(obj)
+        raise
+    await nested.commit()
+
+
+def _buffer_marks(ctx: Context) -> Callable[[], None]:
+    """A function that cuts `ctx`'s event buffers back to what they hold now: the events emitted since (app events,
+    queued deliveries, the commit's realtime batch when it was started since) and the realtime changes recorded since
+    (the batch's messages, its dropped count, the changes seen). Run when the hook's savepoint rolls back, so a caller
+    that catches the error and commits delivers none of what the savepoint took back, as search forgets its changes
+    (`bast.search.indexing`)."""
+    events = len(ctx.pending_events)
+    batch = ctx.publish_batch
+    messages = len(batch["messages"]) if batch is not None else 0
+    dropped = batch["dropped"] if batch is not None else 0
+    seen = set(ctx.published_changes)
+
+    def undo() -> None:
+        del ctx.pending_events[events:]
+        ctx.publish_batch = batch
+        if batch is not None:
+            del batch["messages"][messages:]
+            batch["dropped"] = dropped
+        ctx.published_changes = seen
+
+    return undo
+
+
+def _fail_transaction(session: Session, error: BaseException) -> None:
+    """Roll the session's transaction back and leave it failed by `error`, as SQLAlchemy does when a flush outside a
+    savepoint fails: every later use of the session, its commit included, raises PendingRollbackError until it is
+    rolled back. A database error inside the hook's savepoint (a refused row, a deadlock) would otherwise roll back
+    only the savepoint, and a caller that caught it could go on writing and commit. Uses `Session._autobegin_t`,
+    `SessionTransaction._begin` and `rollback(_capture_exception=True)`, SQLAlchemy's own flush-failure path (private
+    API, pinned by tests/test_builtin_soft_delete.py)."""
+    transaction = session._autobegin_t()._begin()  # pyright: ignore[reportPrivateUsage]
+    try:
+        raise error
+    except BaseException:
+        transaction.rollback(_capture_exception=True)
+
+
+async def _load_unsaved_originals(
+    session: AsyncSession, obj: Model, state: InstanceState[Any], columns: set[str]
+) -> None:
+    """Give each changed column of `obj` whose saved value is not in memory (set on an expired attribute) that saved
+    value, read from its row, keeping the value set: its history then says what changed, as for a loaded one. A row
+    deleted since it was loaded raises StaleDataError (`save()`: NotFound) and fails the context, as a flush whose
+    UPDATE matches nothing does."""
+    unknown = [
+        attr.key for attr in state.attrs
+        if attr.key in columns and attr.history.has_changes() and not attr.history.deleted
+    ]
+    if not unknown:
+        return
+    table = type(obj).__table__
+    with session.no_autoflush:
+        result = await session.execute(select(*(table.c[key] for key in unknown)).where(table.c.id == obj.id))
+    saved = result.one_or_none()
+    if saved is None:  # deleted since it was loaded: NotFound and a failed context, as for an UPDATE matching nothing
+        gone = StaleDataError(f"The {type(obj).__name__} row being saved no longer exists")
+        await session.run_sync(_fail_transaction, gone)
+        raise gone
+    for key, value in zip(unknown, saved, strict=True):
+        current = state.dict.get(key)
+        set_committed_value(obj, key, value)
+        setattr(obj, key, current)
+
+
+def _begin_sqlite(connection: Any) -> None:
+    """Begin the transaction SQLite's driver has not begun yet (it waits for the first write), so a savepoint is
+    inside it. A plain `BEGIN` is not a write (`bast.database._writes`)."""
+    if not connection.connection.driver_connection.in_transaction:
+        connection.exec_driver_sql("BEGIN")
+
+
+def _saved_deleted(state: InstanceState[Any]) -> bool:
+    """Whether the row's saved `is_deleted` (not one set since and never saved) says deleted."""
+    history = state.attrs["is_deleted"].history
+    saved = history.unchanged or history.deleted
+    return bool(saved[0]) if saved else False
+
+
+def _flip(obj: Model) -> Literal["_bast_soft_deleted", "_bast_restored"] | None:
+    """The hook a save of `obj` runs, read before the flush: `_bast_soft_deleted` when it flags a saved row of a
+    soft-delete model deleted, `_bast_restored` when it flags one live again, none otherwise (a new row, a row whose
+    flag does not change, a model without the mixin). A model defines either hook as `async def (self, ctx)`; `save()`
+    runs it with the flip in one savepoint (`_flush_with_hook`). When the hook fails, the records it wrote are
+    expired, not read back: read one again before using it in the same context.
+
+    Only `save()` runs the hooks, and so `soft_delete()` and `restore()`. A flip written without `save()`, by an
+    autoflush or the commit of an attribute set by hand, or by raw SQL, runs none: every read that checks the
+    flag (the scoped queries, and the resolve-time checks of a user, membership or organization) still goes by it."""
+    if not is_soft_delete(type(obj)):
+        return None
+    state: InstanceState[Any] = sa_inspect(obj)
+    if state.key is None or not state.attrs["is_deleted"].history.has_changes():
+        return None
+    return "_bast_soft_deleted" if state.dict.get("is_deleted") else "_bast_restored"
+
+
+def _change(obj: Model) -> Literal["created", "updated", "deleted"] | None:
+    """The realtime event a save of `obj` is: `created` or `updated`, except on a soft-delete model, where flagging
+    a row deleted is `deleted`, flagging it live again is `created` (it is back in every list), and a change to a row
+    that stays deleted, or a new row saved deleted, is none: nobody can see it."""
+    state: InstanceState[Any] = sa_inspect(obj)
+    created = state.key is None
+    if not is_soft_delete(type(obj)):
+        return "created" if created else "updated"
+    deleted = bool(state.dict.get("is_deleted"))
+    if not created and state.attrs["is_deleted"].history.has_changes():
+        return "deleted" if deleted else "created"
+    if deleted:
+        return None
+    return "created" if created else "updated"
 
 
 async def _load_public_references(session: AsyncSession, obj: Model) -> None:
@@ -170,7 +358,9 @@ async def delete(obj: Model) -> None:
         raise InvalidInput(f"This {type(obj).__name__} has not been saved, so it cannot be deleted")
     session = ctx.session
     was_attached = obj in session
-    record_id = obj.id if type(obj).__bast__.subscriptions else None  # before the flush: afterwards it may be gone
+    # Read before the flush: afterwards it may be gone. A soft-deleted row's `deleted` went out when it was flagged.
+    announced = is_soft_delete(type(obj)) and _saved_deleted(state)
+    record_id = obj.id if type(obj).__bast__.subscriptions and not announced else None
     await session.delete(obj)
     refused: DatabaseRefusal | None = None
     try:
@@ -187,6 +377,20 @@ async def delete(obj: Model) -> None:
         raise refused_input(f"This {type(obj).__name__} is still referenced by other records", refused)
     if record_id is not None:
         record_change(obj, "deleted", record_id=record_id)
+
+
+async def set_deleted(obj: Model, deleted: bool) -> None:
+    """Flag a saved record of a soft-delete model deleted (or live again) and save it: `SoftDelete.soft_delete()` and
+    `restore()`. Nothing, no write and no event, when the flag already says so."""
+    state: InstanceState[Any] = sa_inspect(obj)
+    if state.key is None:
+        if type(obj).__bast__.tenant:
+            _check_organization(current_context(), obj, state)  # a foreign instance is denied, as `delete()` does
+        raise InvalidInput(f"This {type(obj).__name__} has not been saved, so it cannot be deleted")
+    if getattr(obj, "is_deleted") == deleted:  # noqa: B009  (declared on SoftDelete, not on Model)
+        return
+    setattr(obj, "is_deleted", deleted)  # noqa: B010
+    await save(obj)  # a refused save puts the flag back (`_undo_save`)
 
 
 async def related(obj: Model, name: str) -> Any:
@@ -356,12 +560,90 @@ def _before_flush(session: Session, flush_context: UOWTransaction, instances: It
                 if state.key is None and state.dict.get("organization_id") is None:
                     setattr(obj, "organization_id", org)  # noqa: B010  (not declared on every model)
             _check_references(session, ctx, obj, state)
+    _stamp(session, ctx)  # global and tenant models alike, once every check let the flush through
     run_delete_actions(session)  # last: only a flush every check let through records its delete actions
 
 
 event.listen(BastSession, "before_flush", _before_flush)
 event.listen(BastSession, "after_flush_postexec", fix_up_after_flush)
 event.listen(Model, "before_delete", emulate_delete_actions, propagate=True)
+
+
+_MAX_KEY: Final = 2**63
+"""One past the largest id a key column holds: a larger digit string is not a user's id."""
+
+
+def stamp_user_id(ctx: Context | None) -> int | None:
+    """The user id a write in `ctx` stamps (`ModelInfo.stamps`): the actor's id when it is a user whose id is ASCII
+    digits (a user's primary key), None for every other actor (system, API key, agent, anonymous) and without a
+    context."""
+    actor = None if ctx is None else ctx.actor
+    if actor is None or actor.type != "user" or actor.id is None:
+        return None
+    if not (actor.id.isascii() and actor.id.isdigit()):
+        return None
+    user_id = int(actor.id)
+    return user_id if user_id < _MAX_KEY else None
+
+
+def _stamp(session: Session, ctx: Context | None) -> None:
+    """Stamp the acting user (`stamp_user_id`) on every row the flush writes whose model has stamps:
+    a new row's unset `created_by` and `updated_by`, and a changed row's `updated_by` (`session.is_modified`: a row
+    with nothing to write keeps it). A stamp app code set itself is kept: on a new row, either the `<name>_id` column
+    or the relation holding a record; on a saved row, `updated_by` changed since it was loaded. See `bast.auth.stamps`."""
+    user_id: int | None = None
+    resolved = False
+    deleted = set(session.deleted)
+    for obj in [*session.new, *session.dirty]:
+        if not isinstance(obj, Model) or obj in deleted:
+            continue
+        info = type(obj).__bast__
+        if not info.stamps:
+            continue
+        state: InstanceState[Any] = sa_inspect(obj)
+        new = state.key is None
+        # Only the row's own columns count: a has-many collection changed in memory is not a change. Bast's has-many
+        # relations are view-only, which record no history, so `include_collections=False` is defensive: it keeps
+        # that so if a writable collection is ever mapped (tests/auth/test_stamps.py pins the behaviour, not the flag).
+        if not new and not session.is_modified(obj, include_collections=False):
+            continue
+        if not resolved:
+            user_id, resolved = stamp_user_id(ctx), True
+        for name in ("created_by", "updated_by") if new else ("updated_by",):
+            relation = info.relations.get(name) if name in info.stamps else None
+            if relation is None or relation.column is None:
+                continue
+            if new and (state.dict.get(relation.column) is not None or state.dict.get(name) is not None):
+                continue  # set by app code
+            if not new and _changed(state, relation.column, name):
+                continue  # set by app code on this save
+            _drop_held(session, state, name, user_id)
+            setattr(obj, relation.column, user_id)
+
+
+def _drop_held(session: Session, state: InstanceState[Any], name: str, user_id: int | None) -> None:
+    """Forget the record (or None) relation `name` holds when it would disagree with the id the stamp writes (and, on
+    a new row, write its own over it): it is read again on use, as for a row just loaded. A held None with no user to
+    stamp agrees, and is kept."""
+    if name not in state.dict:
+        return
+    if state.dict[name] is None and user_id is None:
+        return
+    if state.key is not None:
+        session.expire(state.obj(), [name])
+        return
+    # A pending row has nothing to expire to, so the held value is dropped by hand. `InstanceState.committed_state`
+    # is SQLAlchemy-internal (pinned below 2.2): an upgrade that changes it must break
+    # tests/auth/test_stamps.py::test_sqlalchemy_internal_pin_*, not production. The public alternatives do not work
+    # here: `del_attribute` records a change to None, whose many-to-one sync clears the FK the stamp just wrote, and
+    # `set_committed_value` leaves the relation reading None while the column names the user.
+    del state.dict[name]
+    state.committed_state.pop(name, None)
+
+
+def _changed(state: InstanceState[Any], *keys: str) -> bool:
+    """Whether any of `keys` (attributes of `state`'s object) changed since it was loaded."""
+    return any(key in state.attrs and state.attrs[key].history.has_changes() for key in keys)
 
 
 def _check_organization(ctx: Context | None, obj: Model, state: InstanceState[Any]) -> int:
@@ -490,10 +772,11 @@ def _check_reference(
     if ctx.organization_id is None:
         raise PolicyDenied(f"{where}: a reference to a {target.__name__} requires an organization context")
     table = target.__table__
+    conditions = [table.c.id == target_id, table.c[scope] == ctx.organization_id]
+    if is_soft_delete(target):  # a soft-deleted row is refused as a missing one is
+        conditions.append(table.c.is_deleted == false())
     with session.no_autoflush:
-        found = session.scalar(
-            select(table.c.id).where(table.c.id == target_id, table.c[scope] == ctx.organization_id)
-        )
+        found = session.scalar(select(table.c.id).where(*conditions))
     if found is None:
         raise missing
 

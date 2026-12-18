@@ -303,7 +303,7 @@ async def _new_organization(name: str, **fields: Any) -> "Organization":
 
     base = slugify(name)
     slug, n = base, 1
-    while await Organization.where(slug=slug).first() is not None:
+    while await Organization.with_deleted().where(slug=slug).first() is not None:  # a soft-deleted one's too
         n += 1
         slug = f"{base}-{n}"
     organization = Organization(name=name, slug=slug, **fields)

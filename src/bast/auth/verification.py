@@ -45,6 +45,7 @@ from bast.auth.actions import (
     Password,
     Token,
     _normalise_email,  # pyright: ignore[reportPrivateUsage]
+    email_holder,
     generation_of,
     locked_by_hash,
     locked_user,
@@ -54,7 +55,7 @@ from bast.auth.actions import (
 )
 from bast.auth.actions import _sign_out_everywhere  # pyright: ignore[reportPrivateUsage]  # the one sign-out
 from bast.auth.actions import _verify  # pyright: ignore[reportPrivateUsage]  # argon2, off the event loop
-from bast.auth.models import EmailVerification, PasswordReset, User, email_verified
+from bast.auth.models import EmailVerification, PasswordReset, User, account_live, email_verified
 from bast.auth.tokens import hash_token, new_opaque_token
 from bast.errors import InvalidInput, PolicyDenied
 from bast.settings import get_settings
@@ -117,6 +118,12 @@ async def _spend_unused(ctx: Context, user_id: int, now: datetime, *, purpose: P
     if purpose is not None:
         unused = unused.where(table.c.purpose == purpose)
     await _spend_by_id(ctx, table, unused, now)
+
+
+async def spend_unused_links(ctx: Context, user_id: int, now: datetime) -> None:
+    """Mark every unused verification link of the user (either purpose) used at `now`: the account was soft-deleted
+    (`bast.auth.actions.revoke_deleted_account`)."""
+    await _spend_unused(ctx, user_id, now)
 
 
 async def _spend_by_id(ctx: Context, table: Table, unused: Select[Any], now: datetime) -> None:
@@ -245,7 +252,7 @@ async def _confirm_registration(ctx: Context, row: EmailVerification, now: datet
     if not await _sign_out_everywhere(ctx, row.user_id):
         raise _refused()
     user = await locked_user(ctx, row.user_id)
-    if user is None or not user.is_active or row.email != user.email:
+    if user is None or not account_live(user) or row.email != user.email:
         raise _refused()  # gone, disabled, or its address changed meanwhile
     user.email_verified = True
     await user.save()
@@ -264,7 +271,7 @@ async def _confirm_change(ctx: Context, row: EmailVerification, now: datetime) -
     refuses it, with Register's answer, and nothing changes."""
     # Before any lock on the user: a plain read. An account registered with the address after it is refused by
     # the unique constraint on `users.email`, below, with the same answer.
-    holder = await user_by_email(row.email)
+    holder = await email_holder(row.email)  # a soft-deleted account's address is still taken
     if holder is not None and holder.id != row.user_id:
         raise _taken()
     # Before the user's refresh tokens and row: `ResetPassword` locks its reset rows, then the user's refresh
@@ -274,7 +281,7 @@ async def _confirm_change(ctx: Context, row: EmailVerification, now: datetime) -
     if not await _sign_out_everywhere(ctx, row.user_id):
         raise _refused()
     user = await locked_user(ctx, row.user_id)
-    if user is None or not user.is_active or row.email == user.email:
+    if user is None or not account_live(user) or row.email == user.email:
         raise _refused()  # gone, disabled, or already moved to this address
     # The sign-out above moved the generation on by one, under this lock. Any other difference is a sign-out
     # everywhere since the request (a password reset, reuse detection, a confirmed link): it cancelled it.
@@ -328,7 +335,7 @@ class RequestEmailVerification(Action):
         except ValueError:
             return {"ok": True}
         user = await user_by_email(email)
-        if user is None or not user.is_active or email_verified(user):
+        if user is None or not account_live(user) or email_verified(user):
             return {"ok": True}
         try:
             await start_verification(user, user.email)  # the stored address, never the typed one
@@ -364,7 +371,7 @@ class ChangeEmail(Action):
             raise InvalidInput("Incorrect password", details={"password": "Incorrect password"})
         if new_email == user.email:
             raise InvalidInput("This is already the account's email", details={"new_email": "Unchanged"})
-        if await user_by_email(new_email) is not None:
+        if await email_holder(new_email) is not None:  # a soft-deleted account's too
             return {"ok": True}  # confirming would be refused; a signed-in caller learns nothing new from it
         # A mail that cannot be handed over fails the action: the caller asked for it and can try again.
         await start_verification(user, new_email)
@@ -384,7 +391,7 @@ async def _signed_in_user(ctx: Context) -> User:
     if user_id is None:
         raise denied
     user = await User.find(user_id)
-    if user is None or not user.is_active:
+    if user is None or not account_live(user):
         raise denied
     return user
 

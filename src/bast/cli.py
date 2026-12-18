@@ -387,8 +387,18 @@ def migration_create(ctx: click.Context, message: str | None, allow_drop_tables:
     directory = Path.cwd() / MIGRATIONS_DIR
     _scaffold(directory)
     config = _alembic_config(spec, skip_empty=True, allow_drop_tables=allow_drop_tables)
+    from bast.models.migrate import unfilled_columns
+
+    unfilled: list[str] = []
+
+    def find_unfilled(context: Any, revision: Any, directives: list[Any]) -> None:
+        # Alembic runs this before env.py's own hook, so every project gets the warning, whatever its env.py.
+        unfilled[:] = unfilled_columns(directives)
+
     try:
-        revisions = command.revision(config, message=message, autogenerate=True)
+        revisions = command.revision(
+            config, message=message, autogenerate=True, process_revision_directives=find_unfilled
+        )
     except CommandError as exc:
         raise _command_error(exc) from exc
     except SQLAlchemyError as exc:
@@ -403,6 +413,12 @@ def migration_create(ctx: click.Context, message: str | None, allow_drop_tables:
     if drops:
         click.echo("WARNING: this migration drops data: " + ", ".join(drops), err=True)
         click.echo("Review it before running `panther migration:run`.", err=True)
+    # An env.py that kept the `_unfilled` hook of an earlier build reports the same columns: each is said once.
+    for column in dict.fromkeys([*unfilled, *config.attributes.get("unfilled", [])]):
+        click.echo(
+            f"WARNING: existing rows need a value for {column}: give it a database default or fill it in the revision",
+            err=True,
+        )
 
 
 def _run_migration(spec: str, step: Callable[["Config"], None], what: str) -> None:

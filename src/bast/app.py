@@ -141,6 +141,47 @@ def _configured_features(modules: Sequence[str], config_package: str = "config")
     return ()
 
 
+def _checked_model_extensions(
+    given: "Mapping[type[Model], type[Model] | Sequence[type[Model]]] | None", features: frozenset[str]
+) -> "dict[type[Model], tuple[type[Model], ...]]":
+    """`given` as each target's abstract models in a tuple; `ConfigurationError` for a key that is not `User`,
+    `Organization` or `Membership` (or one whose feature is off), a value that is not an abstract model, a
+    model attached twice to one target, or an app without the `database` feature."""
+    if not given:
+        return {}
+    if "database" not in features:
+        raise ConfigurationError("model_extensions adds columns to tables: it needs the 'database' feature")
+    from bast.auth.models import User
+    from bast.models.base import Model, is_abstract
+    from bast.organizations.models import Membership, Organization
+
+    targets: dict[type[Model], str] = {User: "auth", Organization: "organizations", Membership: "organizations"}
+    checked: dict[type[Model], tuple[type[Model], ...]] = {}
+    for key, value in given.items():
+        if not any(key is target for target in targets):
+            raise ConfigurationError(
+                f"model_extensions: {key!r} is not a model Bast lets an app extend; extend User, Organization or Membership"
+            )
+        needed = targets[key]
+        if needed not in features:
+            raise ConfigurationError(
+                f"model_extensions: {key.__name__} needs the {needed!r} feature, which is off"
+            )
+        values: list[object] = list(value) if isinstance(value, Sequence) and not isinstance(value, str) else [value]
+        for each in values:
+            if not (isinstance(each, type) and issubclass(each, Model) and is_abstract(each)):
+                raise ConfigurationError(
+                    f"model_extensions[{key.__name__}]: {each!r} is not an abstract model; "
+                    "declare it as class X(Model, abstract=True)"
+                )
+        models = cast("list[type[Model]]", values)
+        for index, each in enumerate(models):
+            if each in models[:index]:
+                raise ConfigurationError(f"model_extensions[{key.__name__}]: {each.__name__} is attached twice")
+        checked[key] = tuple(models)
+    return checked
+
+
 def _checked_membership_check(check: MembershipCheck | None, features: frozenset[str]) -> MembershipCheck | None:
     """`check`, if the app may have it: it needs `organizations` and must be async (a function or a callable
     object whose `__call__` is); `ConfigurationError` otherwise."""
@@ -170,6 +211,9 @@ class Bast:
     public_ids: str | None
     """The field every model has as its public id (`config/app.py`'s `public_ids`, or `Bast(public_ids=...)`):
     clients see it as `id` and never a primary key (`bast.models.ids`). None: each model's own `Meta.public_id`."""
+    model_extensions: "dict[type[Model], tuple[type[Model], ...]]"
+    """The abstract models the app attached to Bast's own `User`, `Organization` and `Membership`
+    (`Bast(model_extensions=...)`), as checked: each target's models as a tuple, in order. Empty when none."""
     membership_check: MembershipCheck | None
     """The app's membership check (`Bast(membership_check=...)`, see `bast.organizations.request.allowed_role`);
     None: a member acts while their membership is active."""
@@ -215,6 +259,7 @@ class Bast:
         mcp_caller_steps: Sequence[CallerStep] | None = None,
         credential_steps: "Sequence[CredentialStep | BuiltinCredentials] | None" = None,
         public_ids: str | None = None,
+        model_extensions: "Mapping[type[Model], type[Model] | Sequence[type[Model]]] | None" = None,
         membership_check: MembershipCheck | None = None,
         doors: Sequence[str] | AbstractSet[str] | None = None,
         auth_actions: bool | Mapping[str, bool] | None = None,
@@ -285,8 +330,9 @@ class Bast:
         if public_ids is None and self.config_package is not None:
             public_ids = find_public_ids(self.config_package)
         self.public_ids = public_ids
+        self.model_extensions = _checked_model_extensions(model_extensions, self.features)
         if "database" in self.features:
-            _configure_models(self.features, public_ids)
+            _configure_models(self.features, public_ids, self.model_extensions)
         elif public_ids is not None:
             raise ConfigurationError("public_ids names a field of every model: it needs the 'database' feature")
         else:
@@ -491,11 +537,15 @@ def _import_tree(name: str) -> None:
         importlib.import_module(info.name)
 
 
-def _configure_models(features: frozenset[str], public_ids: str | None = None) -> None:
+def _configure_models(
+    features: frozenset[str],
+    public_ids: str | None = None,
+    extensions: "Mapping[type[Model], tuple[type[Model], ...]] | None" = None,
+) -> None:
     from bast.crud import generate_crud
     from bast.models import registry
 
-    registry.configure(features=features, public_ids=public_ids)
+    registry.configure(features=features, public_ids=public_ids, extensions=extensions)
     if any(model.__bast__.public_id is not None for model in registry.models.values() if model.__bast__.enabled(features)):
         from bast.models.ids import check_cursor_sealing
 

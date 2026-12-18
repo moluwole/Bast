@@ -517,6 +517,11 @@ the backfill refuses if other organizations already hold rows. The step-by-step 
   a context cannot act in organization ... (add 'organizations' to features in config/app.py, or pass org=None)`.
   See [scripts and seeds](../how-to/scripts-and-seeds.md).
 - **A different header name:** set `ORGANIZATION_HEADER`.
+- **Your own fields on organizations and memberships.** Pass
+  `Bast(model_extensions={Organization: OrganizationFields, Membership: MembershipFields})` to add columns to
+  their tables. To link a membership to many of its organization's records (the warehouses a member works in),
+  use a tenant model with `membership: Membership`, the record, and a unique pair. Both are in
+  [Adding fields to User, Organization and Membership](../models.md#adding-fields-to-user-organization-and-membership).
 
 ### Your own membership check
 

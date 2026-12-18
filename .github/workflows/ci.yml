@@ -2,11 +2,22 @@ name: CI
 
 # Branch pushes are tested through their pull request, so only `main` runs on push: testing both doubled the
 # jobs per push and left them queueing for runners. A newer push to a pull request cancels its older run.
+# A pull request runs each database on one Python (scripts/ci_plan.py's PR_PYTHON) and skips the database suites
+# when it only changes docs or benchmarks (a benchmark code change still runs Postgres, where the ladder's parity
+# tests run); push to main, the weekly schedule and a manual run (Actions > CI > Run workflow, on any branch) take
+# the whole matrix. The repository has 20 runners at once on the free plan.
+# No workflow-level `paths`: it would leave the required checks "Expected" on a pull request it filtered out.
 on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: "23 3 * * 0"  # Sundays 03:23 UTC: the full matrix even in a week nothing merges
+  workflow_dispatch:
 
+# Off pull requests a running run is never cancelled, but GitHub keeps only one pending run per concurrency group:
+# a queued main run is replaced by a newer push even without cancel-in-progress. So main tests its latest commit,
+# and a commit squeezed between two quick merges may only be tested as part of the next one.
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -15,69 +26,63 @@ concurrency:
 permissions:
   contents: read
 
+# How a job is gated on `plan`: a job-level `if`, never a matrix leg or a workflow-level filter. GitHub reports a
+# job skipped by its `if` as passing a required check, under its `name:`; a skipped matrix leg is never expanded,
+# so it loses its name and the check waits forever. Each gated job runs on `!cancelled()` and compares the plan's
+# outputs with `!= 'false'`: if `plan` fails, its outputs are empty and every gated job runs (fail open), so a
+# broken plan can never turn a required check into a silent skip.
 jobs:
-  lockfile:
+  # Which suites this event runs, from the pull request's changed files (scripts/ci_plan.py, standard library only:
+  # it runs on the runner's bare python3). On a pull request the checkout is the merge commit, so HEAD^1 is the
+  # base branch's tip.
+  plan:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      full: ${{ steps.plan.outputs.full }}
+      suites: ${{ steps.plan.outputs.suites }}
+      postgres: ${{ steps.plan.outputs.postgres }}
+      mysql: ${{ steps.plan.outputs.mysql }}
+      mariadb: ${{ steps.plan.outputs.mariadb }}
+      mssql: ${{ steps.plan.outputs.mssql }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
-      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
         with:
-          version: "0.11.21"
-          enable-cache: true
-          cache-dependency-glob: uv.lock
-      - name: uv.lock is up to date with pyproject.toml
-        run: uv lock --check
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Decide which suites and Pythons run
+        id: plan
+        shell: bash
+        run: |
+          : > changed.txt
+          script=scripts/ci_plan.py
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            # An unreadable diff runs everything. core.quotePath=false prints a non-ASCII path as itself, not
+            # quoted and escaped, which would no longer start with docs/ and so on.
+            git -c core.quotePath=false diff --name-only --no-renames HEAD^1 HEAD > changed.txt || export CI_PLAN_DIFF_FAILED=1
+            # Indented: GitHub reads a log line starting `::` as a workflow command, and a file name is the PR's to choose.
+            echo "changed files:"
+            sed 's/^/  /' changed.txt
+            # Plan with the base branch's copy of the script, so an edit to ci_plan.py alone cannot relax its own
+            # pull request's plan; a change to this file itself can, so workflow changes need a reviewer's eye
+            # (CODEOWNERS covers .github/). A change to ci_plan.py takes effect once merged. Until the base has one (the pull
+            # request that adds it), the checkout's copy is the only one. stdin is the diff, so the base copy is
+            # written to a file rather than piped. Its outputs may lag a new key the jobs read; a missing key
+            # is empty, and every gated job runs on empty (fail open).
+            if git cat-file -e HEAD^1:scripts/ci_plan.py 2>/dev/null; then
+              git show HEAD^1:scripts/ci_plan.py > "$RUNNER_TEMP/ci_plan.py"
+              script="$RUNNER_TEMP/ci_plan.py"
+            fi
+          fi
+          echo "planning with $script"
+          python3 "$script" < changed.txt >> "$GITHUB_OUTPUT"
+          cat "$GITHUB_OUTPUT"
 
-  # Known advisories in what a user can install (every extra: `all`, plus mssql, oracle and testing; no dev tools), from uv.lock with hashes: a new
-  # advisory against any of them fails the build (17tnw2bu3tw). pip-audit is pinned in the `audit` group.
-  audit:
+  # The repository checks that need no database, on one runner: the lockfile, known advisories, the architecture
+  # rules and the docs. Every step after the first runs after an earlier failure too, so each still reports.
+  checks:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
-      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
-        with:
-          version: "0.11.21"
-          enable-cache: true
-          cache-dependency-glob: uv.lock
-      - name: Export what a user can install
-        run: uv export --locked --no-dev --no-emit-project --extra all --extra mssql --extra oracle --extra testing -o audit-requirements.txt
-      - name: Audit it for known advisories
-        run: uv run --locked --only-group audit pip-audit --strict --require-hashes --disable-pip -r audit-requirements.txt
-
-  # One leg is enough: pyright checks against `pythonVersion = "3.12"` (pyproject.toml) whatever runs it.
-  typecheck:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
-      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
-        with:
-          version: "0.11.21"
-          python-version: "3.12"
-          enable-cache: true
-          cache-dependency-glob: uv.lock
-      - run: uv sync --locked --extra dev --extra postgres
-      - run: uv run pyright
-
-  # The architecture rules on their own (tests/architecture/__init__.py): a conftest elsewhere in tests/
-  # cannot deselect them here. They read source only, so no database or Redis.
-  architecture:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
-      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
-        with:
-          version: "0.11.21"
-          python-version: "3.12"
-          enable-cache: true
-          cache-dependency-glob: uv.lock
-      - run: uv sync --locked --extra dev
-      - run: uv run pytest tests/architecture -q -p no:cacheprovider
-
-  docs:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15  # a hung example fails the job, not six hours later
+    timeout-minutes: 20  # a hung example fails the job, not six hours later
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
         with:
@@ -89,28 +94,67 @@ jobs:
           python-version: "3.12"
           enable-cache: true
           cache-dependency-glob: uv.lock
-      - run: uv sync --locked --extra dev  # the examples import every feature
+      - name: uv.lock is up to date with pyproject.toml
+        run: uv lock --check
+      - run: uv sync --locked --extra dev  # the docs examples import every feature
+        if: ${{ !cancelled() }}
+      # The architecture rules on their own (tests/architecture/__init__.py): a conftest elsewhere in tests/
+      # cannot deselect them here. They read source only, so no database or Redis.
+      - name: The architecture rules
+        if: ${{ !cancelled() }}
+        run: uv run pytest tests/architecture -q -p no:cacheprovider
       - name: Build the docs site (fails on any warning, such as a broken link)
+        if: ${{ !cancelled() }}
         run: uv run zensical build --strict
       - name: Check the docs site's upgrade page still matches UPGRADE.md's release sections
+        if: ${{ !cancelled() }}
         run: uv run python scripts/check_upgrade_copy.py
       - name: Run the docs' complete Python examples (partial ones are skipped, with the reason)
+        if: ${{ !cancelled() }}
         run: uv run pytest docs -n auto -rs -q
+      # Known advisories in what a user can install (every extra: `all`, plus mssql, oracle and testing; no dev tools), from uv.lock with hashes: a new
+      # advisory against any of them fails the build (17tnw2bu3tw). pip-audit is pinned in the `audit` group.
+      - name: Export what a user can install
+        if: ${{ !cancelled() }}
+        run: uv export --locked --no-dev --no-emit-project --extra all --extra mssql --extra oracle --extra testing -o audit-requirements.txt
+      - name: Audit it for known advisories
+        if: ${{ !cancelled() }}
+        run: uv run --locked --only-group audit pip-audit --strict --require-hashes --disable-pip -r audit-requirements.txt
       - name: Remind about feature pages a PR's code changes did not touch (warns, never fails)
-        if: github.event_name == 'pull_request'
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
         continue-on-error: true
         env:
           BASE_REF: ${{ github.base_ref }}
         run: git -c core.quotePath=false diff --name-only --no-renames "origin/${BASE_REF}...HEAD" | uv run python scripts/docs_reminder.py
 
-  test-sqlite:
+  # One leg is enough: pyright checks against `pythonVersion = "3.12"` (pyproject.toml) whatever runs it.
+  typecheck:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
+        with:
+          version: "0.11.21"
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - run: uv sync --locked --extra dev --extra postgres
+      - run: uv run pyright
+
+  # SQLite and Postgres: one explicit job per Python, not a matrix, so the leg a pull request skips still reports
+  # its required name (`test-sqlite (3.12)` and so on). The legs share their services and steps through YAML
+  # anchors; each sets its Python in `PYTHON_VERSION`. The pull request's SQLite leg (3.13) runs on every event,
+  # docs-only pull requests included: many tests read the docs and benchmarks, so one database still runs the
+  # whole suite. The pull request's Postgres leg (3.12) runs when the database suites do, and also when the
+  # benchmark's code changes (the plan's `postgres`), because the ladder's parity tests run on Postgres; the other
+  # two legs only on the full matrix.
+  test-sqlite-313:
+    name: test-sqlite (3.13)
     runs-on: ubuntu-latest
     timeout-minutes: 30  # a hang fails the job, not six hours later
-    strategy:
-      matrix:
-        python-version: ["3.12", "3.13"]
-    services:
-      redis:
+    services: &sqlite-services
+      redis: &redis-service
         image: redis@sha256:6b645a37f49b0546582468706b32e71a8b7fbb5ba4583d0f9e27a8004716b738  # redis:7 (7.4.12)
         ports:
           - 6379:6379
@@ -120,13 +164,14 @@ jobs:
           --health-timeout 5s
           --health-retries 10
     env:
-      TEST_REDIS_URL: redis://127.0.0.1:6379/0
-    steps:
+      PYTHON_VERSION: "3.13"
+      TEST_REDIS_URL: &redis-url redis://127.0.0.1:6379/0
+    steps: &sqlite-steps
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
         with:
           version: "0.11.21"
-          python-version: ${{ matrix.python-version }}
+          python-version: ${{ env.PYTHON_VERSION }}
           enable-cache: true
           cache-dependency-glob: uv.lock
       - run: uv sync --locked --extra dev --extra postgres
@@ -138,13 +183,25 @@ jobs:
         if: ${{ !cancelled() }}  # after a failure in the parallel step too: its result is still worth seeing
         run: uv run pytest -m serial
 
-  test-postgres:
+  test-sqlite-312:
+    name: test-sqlite (3.12)
+    needs: plan
+    if: ${{ !cancelled() && needs.plan.outputs.full != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30  # a hang fails the job, not six hours later
-    strategy:
-      matrix:
-        python-version: ["3.12", "3.13"]
-    services:
+    services: *sqlite-services
+    env:
+      PYTHON_VERSION: "3.12"
+      TEST_REDIS_URL: *redis-url
+    steps: *sqlite-steps
+
+  test-postgres-312:
+    name: test-postgres (3.12)
+    needs: plan
+    if: ${{ !cancelled() && needs.plan.outputs.postgres != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30  # a hang fails the job, not six hours later
+    services: &postgres-services
       postgres:
         image: postgres@sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a  # postgres:16 (16.16)
         env:
@@ -157,24 +214,17 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
-      redis:
-        image: redis@sha256:6b645a37f49b0546582468706b32e71a8b7fbb5ba4583d0f9e27a8004716b738  # redis:7 (7.4.12)
-        ports:
-          - 6379:6379
-        options: >-
-          --health-cmd "redis-cli ping"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
+      redis: *redis-service
     env:
-      TEST_DATABASE_URL: postgresql+asyncpg://postgres:postgres@localhost:5432/bast_test
-      TEST_REDIS_URL: redis://127.0.0.1:6379/0
-    steps:
+      PYTHON_VERSION: "3.12"
+      TEST_DATABASE_URL: &postgres-url postgresql+asyncpg://postgres:postgres@localhost:5432/bast_test
+      TEST_REDIS_URL: *redis-url
+    steps: &postgres-steps
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
         with:
           version: "0.11.21"
-          python-version: ${{ matrix.python-version }}
+          python-version: ${{ env.PYTHON_VERSION }}
           enable-cache: true
           cache-dependency-glob: uv.lock
       # The fixtures create and drop every table for each test, so the suite waits mostly on disk syncs.
@@ -195,15 +245,32 @@ jobs:
         if: ${{ !cancelled() }}  # after a failure in the parallel step too: its result is still worth seeing
         run: uv run pytest -m serial
 
+  test-postgres-313:
+    name: test-postgres (3.13)
+    needs: plan
+    if: ${{ !cancelled() && needs.plan.outputs.full != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30  # a hang fails the job, not six hours later
+    services: *postgres-services
+    env:
+      PYTHON_VERSION: "3.13"
+      TEST_DATABASE_URL: *postgres-url
+      TEST_REDIS_URL: *redis-url
+    steps: *postgres-steps
+
+  # MySQL, MariaDB and SQL Server are not required checks, so they keep a matrix: its Python list comes from `plan`
+  # (one version on a pull request, both otherwise), and falls back to both when `plan` has no output.
   # Two shards, each on its own runner: this job's suite takes longest (tests/conftest.py's --shard).
   test-mysql:
+    needs: plan
+    if: ${{ !cancelled() && needs.plan.outputs.suites != 'false' }}
     name: test-mysql (${{ matrix.python-version }}, shard ${{ matrix.shard }}/2)
     runs-on: ubuntu-latest
     timeout-minutes: 30  # a hang fails the job, not six hours later
     strategy:
       fail-fast: false  # one failing shard must not cancel the others: each shows its own result
       matrix:
-        python-version: ["3.12", "3.13"]
+        python-version: ${{ fromJSON(needs.plan.outputs.mysql || '["3.12", "3.13"]') }}
         shard: [1, 2]  # each runs about half the suite (a hash of the test id)
     services:
       mysql:
@@ -249,11 +316,13 @@ jobs:
         run: uv run pytest -m serial --shard ${{ matrix.shard }}/2
 
   test-mariadb:
+    needs: plan
+    if: ${{ !cancelled() && needs.plan.outputs.suites != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30  # a hang fails the job, not six hours later
     strategy:
       matrix:
-        python-version: ["3.12", "3.13"]
+        python-version: ${{ fromJSON(needs.plan.outputs.mariadb || '["3.12", "3.13"]') }}
     services:
       mariadb:
         image: mariadb@sha256:221c31c85c2243416cd7067326bc803694243bcf1d1edd3e655bee3e3124a476  # mariadb:11.4 (11.4.14)
@@ -298,6 +367,8 @@ jobs:
 
   # Two shards, each on its own runner: this job's suite takes longest (tests/conftest.py's --shard).
   test-mssql:
+    needs: plan
+    if: ${{ !cancelled() && needs.plan.outputs.suites != 'false' }}
     name: test-mssql (${{ matrix.python-version }}, shard ${{ matrix.shard }}/2)
     # Pinned: Microsoft's apt repository fails its signature check on newer runner images.
     runs-on: ubuntu-24.04
@@ -307,7 +378,7 @@ jobs:
     strategy:
       fail-fast: false  # one failing shard must not cancel the others: each shows its own result
       matrix:
-        python-version: ["3.12", "3.13"]
+        python-version: ${{ fromJSON(needs.plan.outputs.mssql || '["3.12", "3.13"]') }}
         shard: [1, 2]  # each runs about half the suite (a hash of the test id)
     # SQL Server is not a service container: search needs its Full-Text Search component, which Microsoft's image
     # leaves out, so a step builds scripts/docker/mssql-fts (FROM the pinned 2022-latest image, 2022 CU27 GDR2,
@@ -351,7 +422,28 @@ jobs:
           sudo apt-get update
           sudo ACCEPT_EULA=Y apt-get install -y msodbcsql18
           odbcinst -q -d -n "ODBC Driver 18 for SQL Server"
+      # The image is cached as a tarball. The Dockerfile pins the base image digest and every package version, so a
+      # cached image is the one a fresh build makes; the key changes whenever anything in scripts/docker/mssql-fts does.
+      # One leg writes the cache: shard 1 on 3.12 of a run on main (a push, the schedule or a manual run on main),
+      # after it built the image itself. A pull request's cache is scoped to its own ref, so saving there would only
+      # evict main's, and no pull request or other branch can poison the image other runs load. Keys are immutable,
+      # so a bad entry is never overwritten: delete it (`gh cache delete <key>`) or bump the key's v1.
+      - name: Restore the SQL Server image from the cache
+        id: mssql-image-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          key: mssql-fts-v1-${{ runner.os }}-${{ hashFiles('scripts/docker/mssql-fts/**') }}
+          path: ${{ runner.temp }}/mssql-fts.tar
+      - name: Load the cached SQL Server image
+        id: mssql-image-load
+        if: ${{ steps.mssql-image-cache.outputs.cache-hit == 'true' }}
+        continue-on-error: true  # a bad tarball falls back to the build below
+        env:
+          IMAGE_TAR: ${{ runner.temp }}/mssql-fts.tar
+        run: docker load -i "$IMAGE_TAR"
       - name: Build SQL Server with its Full-Text Search component
+        id: mssql-image-build
+        if: ${{ steps.mssql-image-cache.outputs.cache-hit != 'true' || steps.mssql-image-load.outcome == 'failure' }}
         # Microsoft's and Ubuntu's apt mirrors sometimes stall or fail mid-sync. apt gives up on a stalled download
         # after 30 s and retries it (the Dockerfile); a build that still fails or hangs gets one more try. Budget: 2 tries
         # of at most 12 minutes (the slowest build seen took 8 and finished) and a 15 s pause fit the step's 25, so one
@@ -365,6 +457,20 @@ jobs:
             [ "$attempt" = 2 ] || sleep 15
           done
           exit 1
+      - name: Export the built SQL Server image for the cache
+        if: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && matrix.shard == 1 && matrix.python-version == '3.12' && steps.mssql-image-build.outcome == 'success' }}
+        continue-on-error: true  # the cache is a speed-up: failing to fill it must not fail the tests
+        env:
+          IMAGE_TAR: ${{ runner.temp }}/mssql-fts.tar
+        run: docker save bast-mssql-fts -o "$IMAGE_TAR"
+      - name: Save the SQL Server image to the cache
+        if: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && matrix.shard == 1 && matrix.python-version == '3.12' && steps.mssql-image-build.outcome == 'success' }}
+        # A failed save (say another main run saved the key first, or the export failed) warns; the job does not fail.
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          key: mssql-fts-v1-${{ runner.os }}-${{ hashFiles('scripts/docker/mssql-fts/**') }}
+          path: ${{ runner.temp }}/mssql-fts.tar
       - name: Start SQL Server
         shell: bash
         run: |
@@ -419,57 +525,42 @@ jobs:
           read -ra proofs <<< "$SQL_SERVER_PROOFS"
           uv run pytest -m serial --shard ${{ matrix.shard }}/2 "${proofs[@]/#/--deselect=}"
 
-  # CPython 3.12.3 is Ubuntu 24.04's system Python; its email parser differs from later 3.12 releases
-  # (it crashes on some malformed addresses and accepts domain literals), so the address rule runs on it too.
-  test-mail-py3123:
+  # The suites with a service of their own, in turn on one runner: S3 (SeaweedFS), the generated Docker image and
+  # stacks, and the mail rules on CPython 3.12.3. Each section syncs its own Python and runs after an earlier
+  # section's failure too, so each still reports.
+  integration:
+    needs: plan
+    if: ${{ !cancelled() && needs.plan.outputs.suites != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30  # a hang fails the job, not six hours later
     services:
-      redis:
-        image: redis@sha256:6b645a37f49b0546582468706b32e71a8b7fbb5ba4583d0f9e27a8004716b738  # redis:7 (7.4.12)
-        ports:
-          - 6379:6379
-        options: >-
-          --health-cmd "redis-cli ping"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
-    env:
-      TEST_REDIS_URL: redis://127.0.0.1:6379/0
+      redis: *redis-service
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      # No python-version here: each section asks for its own with `uv sync --python`, and uv downloads it.
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
         with:
           version: "0.11.21"
-          python-version: "3.12.3"
           enable-cache: true
           cache-dependency-glob: uv.lock
-      - run: uv sync --locked --extra dev
-      - run: uv run pytest -v tests/test_address.py tests/mail tests/auth tests/jobs/test_mail_send.py
 
-  test-s3:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30  # a hang fails the job, not six hours later
-    # SeaweedFS is started by a step, not a service container: it needs a command flag
-    # (-s3.autoCreateBucket=false), which service containers cannot take. The image digest and the
-    # throwaway credentials live in scripts/test-s3.
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
-      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
-        with:
-          version: "0.11.21"
-          python-version: "3.12"
-          enable-cache: true
-          cache-dependency-glob: uv.lock
-      - run: uv sync --locked --extra dev
-      - name: Start SeaweedFS
+      # S3: SeaweedFS is started by a step, not a service container: it needs a command flag
+      # (-s3.autoCreateBucket=false), which service containers cannot take. The image digest and the
+      # throwaway credentials live in scripts/test-s3.
+      - name: "S3: Python 3.12"
+        run: uv sync --locked --extra dev --python 3.12
+      - name: "S3: start SeaweedFS"
+        id: seaweedfs
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           set -eo pipefail
           line=$(scripts/test-s3 start)
           line=${line#export }
           echo "${line//\'/}" >> "$GITHUB_ENV"
-      - name: Run the S3 tests (none may fail, error or be skipped)
+      - name: "S3: run the S3 tests (none may fail, error or be skipped)"
+        id: s3
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           set -eo pipefail
@@ -485,31 +576,32 @@ jobs:
           print(f"s3 tests: {tests} run, {failures} failed, {errors} errors, {skipped} skipped")
           sys.exit(0 if tests > 0 and failures == 0 and errors == 0 and skipped == 0 else 1)
           PY
-      - name: SeaweedFS logs
-        if: failure()
+      - name: "S3: SeaweedFS logs"
+        if: ${{ !cancelled() && (steps.seaweedfs.outcome == 'failure' || steps.s3.outcome == 'failure') }}
         run: docker logs "${BAST_TEST_PREFIX:-bast}-test-s3" || true
+      # A value in GITHUB_ENV cannot be unset, so the later sections get an empty TEST_S3_URL, which the s3 tests
+      # read as not set (`skipif(not URL)`), and SeaweedFS is stopped.
+      - name: "S3: stop SeaweedFS and clear its settings for the later sections"
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          scripts/test-s3 stop || true
+          echo "TEST_S3_URL=" >> "$GITHUB_ENV"
 
-  # Builds the Dockerfile and compose.yaml `panther docker` writes and runs them (tests/docker). Every
-  # image there is pinned by digest. Bast goes into the images as a wheel of this commit, served from the
-  # runner (see tests/docker/conftest.py).
-  docker:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30  # a hang fails the job, not six hours later
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
-      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
-        with:
-          version: "0.11.21"
-          python-version: "3.13"
-          enable-cache: true
-          cache-dependency-glob: uv.lock
-      - run: uv sync --locked --extra dev
+      # Docker: builds the Dockerfile and compose.yaml `panther docker` writes and runs them (tests/docker). Every
+      # image there is pinned by digest. Bast goes into the images as a wheel of this commit, served from the
+      # runner (see tests/docker/conftest.py).
+      - name: "Docker: Python 3.13"
+        if: ${{ !cancelled() }}
+        run: uv sync --locked --extra dev --python 3.13
       # The tests need Compose 2.24 or later (`!override`, `--wait` with one-shot services) and BuildKit.
-      - name: Docker and Compose versions
+      - name: "Docker: Docker and Compose versions"
+        if: ${{ !cancelled() }}
         run: |
           docker version
           docker compose version
-      - name: Build and run the generated image and stacks (none may be skipped, except for an image pull rate limit)
+      - name: "Docker: build and run the generated image and stacks (none may be skipped, except for an image pull rate limit)"
+        if: ${{ !cancelled() }}
         shell: bash
         env:
           BAST_DOCKER_TESTS: "1"
@@ -518,3 +610,14 @@ jobs:
           # The -rs summary lines (`SKIPPED [n] file: reason`) carry the whole reason; the -v lines may not.
           # The patterns are tests/docker/conftest.py's PULL_LIMIT_PATTERNS (test_pull_limit.py checks they agree).
           if grep "^SKIPPED \[" docker.txt | grep -v -E "429 Too Many Requests|toomanyrequests"; then echo "a docker test was skipped" >&2; exit 1; fi
+
+      # Mail: CPython 3.12.3 is Ubuntu 24.04's system Python; its email parser differs from later 3.12 releases
+      # (it crashes on some malformed addresses and accepts domain literals), so the address rule runs on it too.
+      - name: "Mail: Python 3.12.3"
+        if: ${{ !cancelled() }}
+        run: uv sync --locked --extra dev --python 3.12.3
+      - name: "Mail: the address rule and mail tests"
+        if: ${{ !cancelled() }}
+        env:
+          TEST_REDIS_URL: *redis-url
+        run: uv run pytest -v tests/test_address.py tests/mail tests/auth tests/jobs/test_mail_send.py

@@ -5,6 +5,7 @@
 credential, so only the two publish jobs may have it, each behind its protected environment.
 """
 
+import importlib.util
 import re
 from pathlib import Path
 from typing import Any
@@ -155,10 +156,45 @@ def test_only_a_pull_request_run_can_be_cancelled() -> None:
     assert _release()["concurrency"]["cancel-in-progress"] == "${{ github.event_name == 'pull_request' }}"
 
 
+def _ci_plan_pythons() -> tuple[str, ...]:
+    """The Pythons CI tests, read from scripts/ci_plan.py (loaded by path: `scripts` is not a package)."""
+    path = ROOT / "scripts" / "ci_plan.py"
+    spec = importlib.util.spec_from_file_location("ci_plan", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return tuple(module.PYTHONS)
+
+
+def test_the_smoke_job_is_one_job_with_no_matrix() -> None:
+    assert "strategy" not in _release()["jobs"]["smoke"]
+
+
 def test_the_smoke_job_runs_the_smoke_script_on_the_installed_wheel() -> None:
     steps = _steps("smoke")
     installs = [s["run"] for s in steps if "uv pip install" in s.get("run", "")]
     assert len(installs) == 1 and '"${wheels[0]}[sqlite,testing]"' in installs[0]
     smokes = [s["run"] for s in steps if "smoke_wheel.py" in s.get("run", "")]
-    assert smokes == ['"$VENV/bin/python" "$GITHUB_WORKSPACE/scripts/smoke_wheel.py" "$VERSION"']
-    assert _release()["jobs"]["smoke"]["strategy"]["matrix"]["python-version"] == ["3.12", "3.13"]
+    assert len(smokes) == 1
+    assert '"$VENV/bin/python" "$GITHUB_WORKSPACE/scripts/smoke_wheel.py" "$VERSION"' in smokes[0]
+
+
+def test_the_smoke_job_loops_over_every_python_ci_tests() -> None:
+    """Each Python gets its own clean venv outside the checkout, its own install and its own smoke run."""
+    pythons = _ci_plan_pythons()
+    assert pythons == ("3.12", "3.13")
+    script = "\n".join(s["run"] for s in _steps("smoke") if "run" in s)
+    loop = re.search(r"for \w+ in ([\d. ]+)[;\n]", script)
+    assert loop is not None
+    assert tuple(loop.group(1).split()) == pythons
+    assert script.count("uv venv") == 1 and script.count("uv pip install") == 1
+    envs = [s.get("env", {}) for s in _steps("smoke") if "uv venv" in s.get("run", "")]
+    assert envs[0]["VENV_ROOT"] == "${{ runner.temp }}", "the venvs must live outside the checkout"
+    assert 'smoke-venv-$python"' in script, "each Python gets its own venv"
+
+
+def test_the_release_dry_run_runs_only_when_the_package_changes() -> None:
+    paths = _release()["on"]["pull_request"]["paths"]
+    assert "src/**" in paths and "pyproject.toml" in paths
+    assert ".github/workflows/release.yml" in paths
+    assert "paths-ignore" not in _release()["on"]["pull_request"]

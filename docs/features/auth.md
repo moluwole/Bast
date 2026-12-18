@@ -653,10 +653,14 @@ class Sessions:
 - **Everything else answers the kept refusal.** A policy that refuses the anonymous caller answers the step's own
   error, with its code, message and 401, in place of `forbidden`. So does an organization header. The client sees
   exactly what it sees without the opt-in. A policy that raises an error of its own keeps it. The audit log
-  records it as without the opt-in: "denied" as `Unauthenticated`, with none of the inputs.
+  records it as without the opt-in: "denied" as `Unauthenticated`, with none of the inputs, and only when the
+  request sent an `Authorization` or `X-API-Key` header. A realtime push that the policy refuses is not
+  delivered.
 - **Reading the mark.** `ctx.credential_refusal` in an action, and `bast.auth.credential_refusal()` in a policy
   (or an action), give the kept refusal: `refusal.code` tells `session_expired` from `unauthenticated`. Both are
-  None for every other caller.
+  None for every other caller. Every anonymous caller counts as the same actor, mark or not: a cached action's
+  answer is shared between them, and a realtime push is checked once for all of them. So neither a cached
+  action nor a subscription's policy should answer differently by the mark.
 - **On every door.** REST, GraphQL (each field on its own), the MCP tool door and the realtime WebSocket. A socket
   whose `auth` token is refused opens as anonymous, and its guarded subscriptions answer the kept refusal. A
   socket that opened signed in never turns anonymous: once its session ends or expires, the re-check closes it

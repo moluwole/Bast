@@ -30,7 +30,7 @@ from typing import TYPE_CHECKING, Final, Protocol, final
 
 from bast._context import Actor
 from bast.doors import API_KEY_HEADER, user_check_deferred
-from bast.errors import ConfigurationError, InvalidInput, Unauthenticated
+from bast.errors import ConfigurationError, InvalidInput, Unauthenticated, bare_copy
 from bast.hooks import Caller, CallerStep, get_hooks
 
 if TYPE_CHECKING:
@@ -141,6 +141,10 @@ def check_credential_steps(steps: Sequence[object]) -> tuple["CredentialStep | B
             raise ConfigurationError(
                 f"credential step {type(step).__name__}: refusal_is_anonymous must be True or False, not {flag!r}"
             )
+        if flag:
+            from bast.policies import track_checked_actors
+
+            track_checked_actors()  # `credential_refusal()` in a policy names the checked actor's
     return checked  # pyright: ignore[reportReturnType]  # each one checked above
 
 
@@ -155,7 +159,7 @@ class AppCredentialSteps:
     checked here. Without `organizations`, the account and the user's app-wide roles are checked and loaded
     here, in one query. The caller carries the credential's id (`Caller.credential_id`).
     A step with `refusal_is_anonymous` that raises `Unauthenticated` ends the chain with an anonymous caller carrying
-    the refusal (`Actor.credential_refusal`, its traceback cleared); no later step is asked.
+    the refusal (`Actor.credential_refusal`, a copy with no traceback or chain); no later step is asked.
     `BUILTIN_CREDENTIALS` (last) hands the request to Bast's own step (`builtin`). No step answering: the caller
     it was given (anonymous), unless the request carries an `Authorization` or `X-API-Key` header no step
     recognised (`Unauthenticated`, as Bast's own step refuses a token it cannot read).
@@ -190,7 +194,7 @@ class AppCredentialSteps:
                 if not anonymous:
                     raise
                 # Anonymous, keeping the refusal: a policy that refuses anonymous answers it (`bast.policies.check`).
-                return Caller(Actor(type="anonymous", id=None, credential_refusal=refused.with_traceback(None)))
+                return Caller(Actor(type="anonymous", id=None, credential_refusal=bare_copy(refused)))
             if credential is None:
                 continue
             if not isinstance(credential, Credential):  # pyright: ignore[reportUnnecessaryIsInstance]

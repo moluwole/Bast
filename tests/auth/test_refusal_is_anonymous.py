@@ -5,15 +5,17 @@ door. The app here is tests/apps/sessionshop.py, as in tests/auth/test_credentia
 """
 
 import sys
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any
 from datetime import timedelta
 
 import pytest
+from starlette.datastructures import Headers
 
 from bast._context import context
 from bast.auth import BUILTIN_CREDENTIALS, Credential, User
-from bast.errors import ConfigurationError, CredentialExpired, Unauthenticated
+from bast.errors import ConfigurationError, CredentialExpired, InvalidInput, Unauthenticated
+from bast.hooks import get_hooks
 from bast.realtime import CloseCode
 from tests.auth.test_credential_steps import (  # noqa: F401  # pyright: ignore[reportUnusedImport]  # fixtures
     DOORS,
@@ -322,3 +324,191 @@ async def test_a_signed_in_socket_whose_session_ends_still_closes_4441(shop: Sho
             await end(uid)
             assert await ws.closed(timeout=6) == CloseCode.REVOKED == 4441
             assert ws.close_reason == "Credential revoked"
+
+
+# --- review round 1 ------------------------------------------------------------------------------------------
+
+
+class KeywordRefusal(Unauthenticated):
+    """An app's refusal whose `__init__` takes keywords only: it cannot be rebuilt from its args."""
+
+    code = "KEYWORD_REFUSAL"
+
+    def __init__(self, *, user: str) -> None:
+        super().__init__(f"Session of {user} refused")
+
+
+class KeywordSessions:
+    refusal_is_anonymous = True
+
+    async def authenticate(self, headers: Mapping[str, str]) -> Credential | None:
+        if not headers.get("authorization", "").startswith("Bearer app_"):
+            return None
+        try:
+            raise LookupError("the token row: Bearer app_secret")  # the step's own inner error, chained
+        except LookupError:
+            raise KeywordRefusal(user="ada")  # noqa: B904  # chained on purpose: the chain must not be kept
+
+
+@pytest.mark.parametrize("via", DOORS)
+async def test_an_app_refusal_with_its_own_init_is_answered_on_every_door(shop: ShopFactory, via: str) -> None:
+    async with shop(steps=[KeywordSessions()]) as client:
+        acme = await client.orgs.create("Acme")
+        for headers in (bearer("app_x"), bearer("app_x", acme.id)):
+            result = await client.with_headers(headers).call("who_am_i", via=via)  # type: ignore[arg-type]
+            assert result.failed_with("KEYWORD_REFUSAL"), (headers, result)
+            assert result.message == "Session of ada refused"
+
+
+async def test_the_kept_refusal_carries_no_chain_or_traceback(shop: ShopFactory) -> None:
+    from bast.auth.credentials import AppCredentialSteps
+    from bast.doors import run_caller_steps
+
+    async with shop(steps=[KeywordSessions()]):
+        steps = [step for step in get_hooks().callers if isinstance(step, AppCredentialSteps)]
+        caller = await run_caller_steps(None, Headers(headers=bearer("app_x")), steps)  # type: ignore[arg-type]  # unread
+    kept = caller.actor.credential_refusal
+    assert isinstance(kept, KeywordRefusal)
+    assert (kept.__context__, kept.__cause__, kept.__traceback__) == (None, None, None)
+
+
+@pytest.mark.parametrize("via", ["rest", "graphql", "tool"])
+async def test_the_kept_refusal_keeps_its_status(shop: ShopFactory, via: str) -> None:
+    async with shop(steps=[AnonymousSessions()]) as client:
+        result = await client.with_headers(bearer("app_nope")).call("who_am_i", via=via)  # type: ignore[arg-type]
+    assert result.failed_with("unauthenticated")
+    if via == "rest":
+        assert result.status == 401
+
+
+@pytest.mark.parametrize("via", ["rest", "graphql"])
+async def test_a_stale_session_does_not_get_in_the_way_of_signing_in(shop: ShopFactory, via: str) -> None:
+    async with shop(steps=[AnonymousSessions(), BUILTIN_CREDENTIALS]) as client:
+        acme = await client.orgs.create("Acme")
+        ada = await client.users.create(org=acme, role="owner")
+        expired, _ = await sign_in(ada, expires_in=timedelta(seconds=-1))
+        stale = client.with_headers(bearer(expired))
+        signed_in = await stale.call("login", {"email": ada.email, "password": "password-for-tests"}, via=via)  # type: ignore[arg-type]
+    assert "access_token" in signed_in.ok()
+
+
+class NotFoundSessions:
+    """Opted in, but refuses with an error that is no `Unauthenticated`."""
+
+    refusal_is_anonymous = True
+
+    async def authenticate(self, headers: Mapping[str, str]) -> Credential | None:
+        raise InvalidInput("Malformed session")
+
+
+async def test_an_opted_in_step_raising_another_bast_error_is_still_refused_with_it(shop: ShopFactory) -> None:
+    async with shop(steps=[NotFoundSessions()]) as client:
+        result = await client.with_headers(bearer("app_x")).call("public_who")
+    assert result.failed_with("validation_error")
+    assert result.message == "Malformed session"
+
+
+class PassingSessions:
+    """Opted in, recognises nothing: the next step is asked."""
+
+    refusal_is_anonymous = True
+
+    async def authenticate(self, headers: Mapping[str, str]) -> Credential | None:
+        return None
+
+
+@pytest.mark.parametrize(
+    ("steps", "anonymous"),
+    [
+        (lambda: [AppSessions(), AnonymousSessions()], False),  # the plain step answers first: refused
+        (lambda: [PassingSessions(), AppSessions()], False),  # an opted-in step passing on: the plain one refuses
+        (lambda: [PassingSessions(), AnonymousSessions()], True),  # passing on to an opted-in one: kept
+    ],
+    ids=["plain_first", "opted_in_passes_to_plain", "opted_in_passes_to_opted_in"],
+)
+async def test_only_an_opted_in_steps_own_refusal_is_kept(
+    shop: ShopFactory, steps: Callable[[], list[Any]], anonymous: bool
+) -> None:
+    async with shop(steps=steps()) as client:
+        result = await client.with_headers(bearer("app_nope")).call("public_who")
+    if anonymous:
+        assert result.ok() == ANONYMOUS_ANSWER
+    else:
+        assert result.failed_with("unauthenticated")
+
+
+@pytest.mark.parametrize("via", DOORS)
+async def test_bast_still_refuses_an_inactive_user_a_step_answered_for(shop: ShopFactory, via: str) -> None:
+    """Out of scope by design: only the step's own refusal is kept. A step that answers a `Credential` for an
+    inactive account (it does not check the account itself) is refused by Bast, as without the opt-in."""
+
+    class Unchecking(AppSessions):
+        refusal_is_anonymous = True
+
+    async with shop(steps=[Unchecking()]) as client:
+        acme = await client.orgs.create("Acme")
+        ada = await client.users.create(org=acme, role="owner")
+        token, _ = await sign_in(ada)
+        await _deactivate(ada)
+        result = await client.with_headers(bearer(token)).call("public_who", via=via)  # type: ignore[arg-type]
+    assert result.failed_with("unauthenticated")
+
+
+async def test_both_credential_headers_are_still_a_validation_error(shop: ShopFactory) -> None:
+    async with shop(steps=[AnonymousSessions()]) as client:
+        result = await client.with_headers({"Authorization": "Bearer app_nope", "X-API-Key": "k"}).call("public_who")
+    assert result.failed_with("validation_error")
+
+
+async def test_an_anonymous_socket_stays_open_across_a_recheck(shop: ShopFactory) -> None:
+    import asyncio
+
+    async with shop(steps=[AnonymousSessions()], realtime_recheck_interval=1) as client:
+        async with client.with_headers(bearer("app_nope")).websocket() as ws:
+            await asyncio.sleep(2.5)  # two re-checks at least
+            assert (await ws.call("public_who"))["data"]["type"] == "anonymous"
+
+
+async def test_a_kept_refusal_from_another_header_is_audited_as_without_the_opt_in(shop: ShopFactory) -> None:
+    """The doors audit a refused credential only when an `Authorization` or `X-API-Key` header was sent: a
+    refusal kept from a cookie is not audited, as it is not without the opt-in."""
+    from bast.audit import AuditEntry
+
+    class CookieRefusals:
+        refusal_is_anonymous = True
+
+        async def authenticate(self, headers: Mapping[str, str]) -> Credential | None:
+            if "cookie" not in headers:
+                return None
+            raise SessionExpired()
+
+    async with shop(steps=[CookieRefusals()]) as client:
+        result = await client.with_headers({"Cookie": "session=stale"}).call("end_session")
+        async with context(actor=SEED, org=None):
+            entries = await AuditEntry.where(action="end_session").get()
+    assert result.failed_with("SESSION_EXPIRED")
+    assert entries == []
+
+
+# --- realtime pushes: a policy refusing the marked caller at push time drops the push, as PolicyDenied does ----
+
+
+async def test_a_push_the_marked_callers_policy_refuses_is_dropped_not_an_error(
+    shop: ShopFactory, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+
+    async with shop(steps=[AnonymousSessions()]) as client:
+        sessionshop = sys.modules[SHOP]
+        sessionshop.flips_open[0] = True
+        stale = client.with_headers(bearer("app_nope"))
+        async with stale.graphql_socket() as socket:
+            subscribed = await socket.subscribe("subscription { flipsRaised }")
+            assert (await stale.call("raise_flip", {"text": "open"})).ok()
+            assert (await subscribed.next())["data"] == {"flipsRaised": {"text": "open"}}
+            sessionshop.flips_open[0] = False
+            with caplog.at_level(logging.ERROR):
+                assert (await stale.call("raise_flip", {"text": "closed"})).ok()
+                with pytest.raises(TimeoutError):
+                    await subscribed.next(timeout=1.5)  # refused at the push: not delivered
+    assert [record.getMessage() for record in caplog.records if record.levelno >= logging.ERROR] == []

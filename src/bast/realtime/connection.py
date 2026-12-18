@@ -52,6 +52,7 @@ from bast.errors import (
     PolicyDenied,
     RateLimitUnavailable,
     Unauthenticated,
+    bare_copy,
 )
 from bast.hooks import Caller, OrganizationNotFound, get_hooks
 from bast.realtime import CloseCode
@@ -501,7 +502,7 @@ class BaseConnection:
             if kept is not None and self.caller.actor.type != "anonymous":
                 # A credential step kept the refusal (`refusal_is_anonymous`): a signed-in connection never turns
                 # anonymous; it is refused as without the opt-in.
-                raise kept
+                raise bare_copy(kept)
         except Unauthenticated as refused:
             expired = self.expires_at is not None and time.time() >= self.expires_at
             if expired or isinstance(refused, CredentialExpired):  # an app's step may say so itself

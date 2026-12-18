@@ -11,7 +11,9 @@ step (`Bast(credential_steps=...)`), on every door.
   `alerts.raised` (the realtime topic `shop.alerts` is for signed-in callers too);
 - `own_denial` has a policy that refuses with an error of its own (`OwnDenial`), for anyone;
 - `refusal_seen` (public) answers the code of the refused credential it came with (`ctx.credential_refusal`), and
-  `peek`'s policy records what `bast.auth.credential_refusal()` answers inside it (in `peeked`), then allows.
+  `peek`'s policy records what `bast.auth.credential_refusal()` answers inside it (in `peeked`), then allows;
+- `raise_flip` (public) raises the GraphQL subscription `flips.raised`, whose policy allows anyone while
+  `flips_open[0]` is True and no one otherwise (checked again at each push).
 
 A session stores the user's `session_generation` at sign-in, so signing out everywhere ends it.
 
@@ -30,8 +32,10 @@ from bast.subscriptions import subscription
 
 runs: list[tuple[Actor, int | None, str | None]] = []
 peeked: list[str | None] = []
+flips_open: list[bool] = [True]
 
 subscription("alerts.raised", policy="authenticated")
+subscription("flips.raised", policy="sessions.flip")
 channel("shop.alerts", policy="authenticated")  # a realtime topic for signed-in callers
 
 
@@ -189,4 +193,19 @@ class Peek(Action):
     tool = True
 
     async def handle(self, ctx: Context) -> dict[str, bool]:
+        return {"ok": True}
+
+
+@policy("sessions.flip")
+def _flip(actor: Actor, record: Any | None) -> bool:
+    return flips_open[0]
+
+
+class RaiseFlip(Action):
+    """Raise the `flips.raised` subscription, for anyone."""
+
+    policy = "public"
+
+    async def handle(self, ctx: Context, text: str) -> dict[str, bool]:
+        ctx.emit("flips.raised", {"text": text})
         return {"ok": True}

@@ -1,6 +1,5 @@
 """Named policies (the one permission check every door uses) and per-model list scopes."""
 
-import copy
 import inspect
 from collections.abc import Awaitable, Callable, Generator, Iterable
 from contextlib import contextmanager
@@ -8,7 +7,7 @@ from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
 from bast._context import Actor
-from bast.errors import ConfigurationError, PolicyDenied
+from bast.errors import ConfigurationError, PolicyDenied, bare_copy
 
 if TYPE_CHECKING:
     from bast.models.base import Model
@@ -18,13 +17,24 @@ type PolicyFn = Callable[[Actor, Any | None], bool | Awaitable[bool]]
 type ScopeFn = Callable[[Actor, Any], Any]
 
 _policies: dict[str, PolicyFn] = {}
+_scopes: dict[type, list[ScopeFn]] = {}
 _checked: ContextVar[Actor | None] = ContextVar("bast_policy_actor", default=None)
+_tracking = False
+"""Whether `check` records the actor it checks (`checked_actor`): only once a credential step opts in to
+`refusal_is_anonymous`, so an app with none pays nothing for it on every request."""
+
+
+def track_checked_actors() -> None:
+    """Framework-internal (`bast.auth.check_credential_steps`, for a step with `refusal_is_anonymous`): from now on
+    `check` records the actor whose policy it asks, for `bast.auth.credential_refusal()`."""
+    global _tracking
+    _tracking = True
 
 
 def checked_actor() -> Actor | None:
-    """Framework-internal (`bast.auth.credential_refusal`): the actor whose policy `check` is asking, while it runs."""
+    """Framework-internal (`bast.auth.credential_refusal`): the actor whose policy `check` is asking, while it runs
+    (once `track_checked_actors` was called; None before)."""
     return _checked.get()
-_scopes: dict[type, list[ScopeFn]] = {}
 
 
 def _public(actor: Actor, record: Any | None) -> bool:
@@ -130,19 +140,20 @@ async def check(name: str, actor: Actor, record: Any | None = None) -> None:
     fn = _policies.get(name)
     if fn is None:
         raise ConfigurationError(f"Unknown policy {name!r}")
-    token = _checked.set(actor)
+    token = _checked.set(actor) if _tracking else None
     try:
         result = fn(actor, record)
         # A bool is the answer as it is (no awaitable check on every request); anything else as before.
         allowed = result if result is True or result is False else await result if inspect.isawaitable(result) else result
     finally:
-        _checked.reset(token)
+        if token is not None:
+            _checked.reset(token)
     if not isinstance(allowed, bool):  # pyright: ignore[reportUnnecessaryIsInstance]
         raise ConfigurationError(f"Policy {name!r} must return a bool, got {type(allowed).__name__}")
     if not allowed:
         refusal = actor.credential_refusal if actor.type == "anonymous" else None
         if refusal is not None:
-            raise copy.copy(refusal)  # a copy: one request may answer it from several fields at once
+            raise bare_copy(refusal)  # a fresh exception each time: one request may answer it from several fields
         raise PolicyDenied()
 
 

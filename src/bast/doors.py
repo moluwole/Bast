@@ -3,7 +3,6 @@ how an action is run (`run_served`: inside the action middleware), and what an e
 """
 
 import asyncio
-import copy
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -16,7 +15,7 @@ from bast._action_chain import ActionCall, run_chain
 from bast._context import ANONYMOUS, Actor, Via, caller_lookup, user_agent_of
 from bast._redaction import audit_inputs
 from bast.actions import ActionSpec, runs_with
-from bast.errors import BastError, ConfigurationError, CredentialExpired, InvalidInput, PolicyDenied, Unauthenticated
+from bast.errors import BastError, ConfigurationError, CredentialExpired, InvalidInput, PolicyDenied, Unauthenticated, bare_copy
 from bast.hooks import (
     AuditRecord,
     Caller,
@@ -293,7 +292,7 @@ async def fold_caller_steps(
             kept = caller.actor.credential_refusal if caller.actor.type == "anonymous" else None
             if kept is None:
                 raise
-            raise copy.copy(kept) from None
+            raise bare_copy(kept) from None
     return caller
 
 
@@ -400,7 +399,7 @@ async def run_served(
         return await run_action(
             spec, raw, actor=caller.actor, organization_id=caller.organization_id, via=via, render=render,
             credential=caller.credential, credential_id=caller.credential_id, client_address=address,
-            user_agent=agent,
+            user_agent=agent, headers=headers,
         )
     call = ActionCall(
         action=spec.name,
@@ -417,7 +416,7 @@ async def run_served(
         return run_action(
             spec, raw, actor=caller.actor, organization_id=caller.organization_id, via=via, render=render,
             credential=caller.credential, credential_id=caller.credential_id, client_address=address,
-            user_agent=agent,
+            user_agent=agent, headers=headers,
         )
 
     return await run_chain(entries, call, action, mutates=spec.mutates)

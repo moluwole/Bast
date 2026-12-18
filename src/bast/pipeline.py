@@ -94,6 +94,7 @@ async def run_action(
     credential_id: str | None = None,
     client_address: str | None = None,
     user_agent: str | None = None,
+    headers: Mapping[str, str] | None = None,
 ) -> Any:
     """Run the action described by `spec` for `actor` in `organization_id`; return what `handle`
     returns, or with `render`, `render(` that `)`, computed inside the action's context before its
@@ -111,7 +112,10 @@ async def run_action(
     `client_address` is the caller's address after the trusted proxies, as the doors resolve it (`run_served`):
     the action reads it as `ctx.client_address`, and so do the follow-ups of a failed action. None (a job,
     code) means no network caller. `user_agent` is the caller's `User-Agent` as the door read it (`run_served`):
-    `ctx.user_agent`, for the action and its follow-ups; None likewise.
+    `ctx.user_agent`, for the action and its follow-ups; None likewise. `headers`, the request's as a door read
+    them (`run_served`), decide only whether a credential a step kept as refused (`refusal_is_anonymous`) and the
+    policy answered is audited: as the doors audit a refused credential, only when an `Authorization` or
+    `X-API-Key` header was sent (the doors' `API_KEY_HEADER`). None (code, a job): it is.
 
     `audited_inputs`, when given, are what the audit entries record in place of the validated inputs
     (still redacted by the secret names): the job runner gives a job's public copy, redacted where each
@@ -282,6 +286,8 @@ async def run_action(
             # A credential a step kept as refused (`refusal_is_anonymous`), answered by the policy: audited as the
             # doors audit a refused credential (`bast.doors.audit_refused_caller`), none of the inputs recorded.
             async def audit_refused() -> None:
+                if headers is not None and "authorization" not in headers and "x-api-key" not in headers:
+                    return  # as `audit_refused_caller`: a credential from another header is not audited
                 await record_audit(
                     spec, ANONYMOUS, None, via, None, {"claimed_organization": None}, "denied", "Unauthenticated",
                     credential=getattr(exc, "credential", None), client_address=client_address,

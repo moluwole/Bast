@@ -14,6 +14,7 @@ from pydantic import AliasChoices, BaseModel
 
 from bast.actions import ActionSpec, is_bast_spec
 from bast.errors import ConfigurationError
+from bast.output_types import bare
 from bast.rate_limits.limits import Fail, RateLimit
 from bast.rate_limits.store import Store
 
@@ -191,10 +192,12 @@ def decimal_input_keys(model: type[BaseModel]) -> frozenset[str]:
 
 
 def _takes_a_decimal(annotation: Any) -> bool:
+    """`Decimal` or `Decimal | None`, through any `Annotated` (`condecimal`, `Field(...)`), outside or in the union."""
+    annotation = bare(annotation)
     if annotation is Decimal:
         return True
     if get_origin(annotation) in (Union, UnionType):
-        return set(get_args(annotation)) == {Decimal, type(None)}
+        return {bare(arg) for arg in get_args(annotation)} == {Decimal, type(None)}
     return False
 
 

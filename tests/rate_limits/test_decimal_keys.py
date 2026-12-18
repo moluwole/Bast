@@ -147,3 +147,62 @@ def test_only_fields_that_take_just_a_decimal_are_counted_by_value() -> None:
         note=(str, ...),
     )
     assert decimal_input_keys(model) == {"amount", "maybe", "bounded", "Aliased", "aka"}
+
+
+async def test_an_optional_constrained_decimal_is_counted_by_value(settings: Settings, fresh_process: None) -> None:
+    """`Optional[Annotated[Decimal, Field(...)]]` and `Optional[condecimal(...)]` take a `Decimal` too (review round
+    5, Shadow L1): every spelling of 12.5 shares one counter."""
+    from typing import Annotated, Optional
+
+    from pydantic import Field, condecimal
+
+    from bast.testing.doors import rest_routes
+
+    class RlOptional(Action):
+        """Answer, at most six times a minute per amount."""
+
+        policy = "public"
+        mutates = False
+        rate_limits = (RateLimit(f"{COUNT}/minute", by="input:amount"), RateLimit(f"{COUNT}/minute", by="input:price"))
+
+        async def handle(
+            self,
+            ctx: Context,
+            amount: Optional[Annotated[Decimal, Field(gt=0)]] = None,
+            price: Optional[condecimal(gt=0)] = None,  # pyright: ignore[reportInvalidTypeForm, reportUnknownParameterType]
+        ) -> dict[str, bool]:
+            return {"ok": True}
+
+    del RlOptional
+    app = Bast(features=("rate_limits",), settings=settings.model_copy(update={"rate_limit_store": "memory"}))
+    async with TestClient(app) as client:
+        route = rest_routes(client.app)["rl_optional"]
+        for field in ("amount", "price"):
+            codes: list[int] = []
+            for amount in TWELVE_AND_A_HALF:
+                body = b'{"' + field.encode() + b'": ' + amount + b"}"
+                response = await client.rest.request(route.method, route.path, content=body, headers={"Content-Type": "application/json"})
+                codes.append(response.status_code)
+            assert codes == [200] * COUNT + [429] * (len(TWELVE_AND_A_HALF) - COUNT), (field, codes)
+
+
+def test_the_optional_spellings_of_a_decimal_take_a_decimal() -> None:
+    from typing import Annotated, Optional
+
+    from pydantic import Field, condecimal, create_model
+
+    from bast.rate_limits.table import decimal_input_keys
+
+    positive: Any = Annotated[Decimal, Field(gt=0)]
+    constrained: Any = condecimal(gt=0)
+    optional_positive: Any = positive | None
+    optional_constrained: Any = Optional[constrained]
+    model = create_model(
+        "Input",
+        a=(Optional[Annotated[Decimal, Field(gt=0)]], None),
+        b=(optional_positive, None),
+        c=(optional_constrained, None),
+        d=(Annotated[Decimal | None, Field(description="d")], None),
+        e=(Optional[Annotated[Decimal | str, Field(description="e")]], None),
+    )
+    assert decimal_input_keys(model) == {"a", "b", "c", "d"}

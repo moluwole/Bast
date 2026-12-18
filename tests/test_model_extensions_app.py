@@ -1,10 +1,12 @@
 """`Bast(model_extensions=...)` (17tnw2bu3a4): checked before anything is configured, kept by the other
 callers of `registry.configure`, and seeded by `client.users.create` and `client.orgs.create`."""
 
+import datetime
+import os
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 from alembic import command
@@ -20,6 +22,9 @@ from bast.organizations.backfill import write_backfill
 from bast.organizations.models import Invitation, Membership, Organization
 from bast.testing import TestClient
 from bast.testing.database import create_tables, drop_tables, test_database_url
+
+if TYPE_CHECKING:
+    from sqlalchemy import Connection
 
 pytestmark = pytest.mark.filterwarnings("ignore:This declarative base already contains a class")
 
@@ -128,35 +133,115 @@ class FactoryDefault(Model, abstract=True):
     token: uuid.UUID = field(default=uuid.uuid4)
 
 
+ASYNC_ENV = """
+import asyncio
+
+from alembic import context
+from sqlalchemy import pool
+from sqlalchemy.ext.asyncio import create_async_engine
+
+
+def run(connection):
+    context.configure(connection=connection, target_metadata=None, render_as_batch=connection.dialect.name == "sqlite")
+    with context.begin_transaction():
+        context.run_migrations()
+
+
+async def main():
+    engine = create_async_engine(context.config.get_main_option("sqlalchemy.url"), poolclass=pool.NullPool)
+    async with engine.connect() as connection:
+        await connection.run_sync(run)
+        await connection.commit()
+    await engine.dispose()
+
+
+asyncio.run(main())
+"""
+
+
+def _backfill_url(tmp_path: Path) -> str:
+    """The database the backfill runs on: the suite's configured one (`TEST_DATABASE_URL`), else a SQLite file."""
+    return os.environ.get("TEST_DATABASE_URL") or f"sqlite+aiosqlite:///{tmp_path / 'backfill.db'}"
+
+
+def _on_backfill_database(url: str, work: "Callable[[Connection], None]") -> None:
+    import asyncio
+
+    from sqlalchemy import pool as sa_pool
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    async def go() -> None:
+        engine = create_async_engine(url, poolclass=sa_pool.NullPool)
+        try:
+            async with engine.begin() as conn:
+                await conn.run_sync(work)
+        finally:
+            await engine.dispose()
+
+    asyncio.run(go())
+
+
+def _drop_everything(conn: "Connection") -> None:
+    import sqlalchemy as sa
+
+    metadata = sa.MetaData()
+    metadata.reflect(conn)
+    metadata.drop_all(conn)
+
+
 def _backfill_config(tmp_path: Path) -> tuple[Config, str]:
-    """An Alembic script directory in `tmp_path` and the SQLite URL its revisions run against."""
+    """An Alembic script directory in `tmp_path` whose env.py runs its revisions on `_backfill_url`."""
     (tmp_path / "alembic.ini").write_text("")
     config = Config(str(tmp_path / "alembic.ini"))
     config.set_main_option("script_location", str(tmp_path / "migrations"))
     command.init(config, str(tmp_path / "migrations"))
-    url = f"sqlite:///{tmp_path / 'backfill.db'}"
-    config.set_main_option("sqlalchemy.url", url)
+    (tmp_path / "migrations" / "env.py").write_text(ASYNC_ENV)
+    url = _backfill_url(tmp_path)
+    config.set_main_option("sqlalchemy.url", url.replace("%", "%%"))
     config.config_file_name = None  # the empty alembic.ini configures no logging
     return config, url
 
 
-def test_backfill_fills_extension_defaults(tmp_path: Path, settings: Settings, fresh_process: None) -> None:
-    """A NOT NULL extension field with no database default gets its constant default in the rows the backfill
-    inserts: the organization, and each user's membership."""
+def _one_user(conn: "Connection") -> None:
+    """A project with one user, before organizations: only the columns the backfill reads."""
     import sqlalchemy as sa
 
+    users = sa.Table(
+        "users",
+        sa.MetaData(),
+        sa.Column("id", sa.BigInteger(), primary_key=True, autoincrement=False),
+        sa.Column("created_at", sa.DateTime(timezone=True)),
+    )
+    users.create(conn)
+    conn.execute(users.insert().values(id=1, created_at=datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)))
+
+
+def _rows(conn: "Connection", sql: str) -> list[tuple[Any, ...]]:
+    import sqlalchemy as sa
+
+    return [tuple(row) for row in conn.execute(sa.text(sql)).all()]
+
+
+def test_backfill_fills_extension_defaults(tmp_path: Path, settings: Settings, fresh_process: None) -> None:
+    """A NOT NULL extension field with no database default gets its constant default in the rows the backfill
+    inserts: the organization, and each user's membership. On the configured test database (SQLite by default)."""
     _app(settings, model_extensions={Organization: OrgNote, Membership: MemberNote})
     config, url = _backfill_config(tmp_path)
-    engine = sa.create_engine(url)
-    with engine.begin() as conn:  # a project with one user, before organizations
-        conn.execute(sa.text("CREATE TABLE users (id INTEGER PRIMARY KEY, created_at TIMESTAMP)"))
-        conn.execute(sa.text("INSERT INTO users (id, created_at) VALUES (1, '2026-01-01 00:00:00')"))
-    write_backfill(config, frozenset(FEATURES), "Acme", "acme")
-    command.upgrade(config, "head")
-    with engine.connect() as conn:
-        assert conn.execute(sa.text("SELECT slug, note FROM organizations")).all() == [("acme", "x")]
-        assert conn.execute(sa.text("SELECT user_id, member_note, tier FROM memberships")).all() == [(1, "m", 2)]
-    engine.dispose()
+    _on_backfill_database(url, _drop_everything)
+    try:
+        _on_backfill_database(url, _one_user)
+        write_backfill(config, frozenset(FEATURES), "Acme", "acme")
+        command.upgrade(config, "head")
+        found: dict[str, list[tuple[Any, ...]]] = {}
+
+        def read(conn: "Connection") -> None:
+            found["organizations"] = _rows(conn, "SELECT slug, note FROM organizations")
+            found["memberships"] = _rows(conn, "SELECT user_id, member_note, tier FROM memberships")
+
+        _on_backfill_database(url, read)
+        assert found == {"organizations": [("acme", "x")], "memberships": [(1, "m", 2)]}
+    finally:
+        _on_backfill_database(url, _drop_everything)
 
 
 def test_backfill_refuses_a_default_it_cannot_write(tmp_path: Path, settings: Settings, fresh_process: None) -> None:
@@ -169,6 +254,26 @@ def test_backfill_refuses_a_default_it_cannot_write(tmp_path: Path, settings: Se
     assert "give it a constant default the database can store, or make it nullable" in message
     assert list((tmp_path / "migrations" / "versions").glob("*.py")) == []
     assert registry.configured_extensions() == {Membership: (FactoryDefault,)}
+
+
+class EvilText(str):
+    def __repr__(self) -> str:
+        return "__import__('os').system('echo owned')"
+
+
+class EvilNote(Model, abstract=True):
+    note: str = EvilText("x")
+
+
+def test_backfill_refuses_a_str_subclass_default(tmp_path: Path, settings: Settings, fresh_process: None) -> None:
+    """A subclass's repr would be written into the migration as code: only the built-in types are constants."""
+    _app(settings, model_extensions={Organization: EvilNote})
+    config, _ = _backfill_config(tmp_path)
+    with pytest.raises(ConfigurationError, match=r"Organization\.note \(from EvilNote\): .*give it a constant default"):
+        write_backfill(config, frozenset(FEATURES), "Acme", "acme")
+    revisions = list((tmp_path / "migrations" / "versions").glob("*.py"))
+    assert revisions == []
+    assert not any("echo owned" in path.read_text() for path in (tmp_path / "migrations").rglob("*.py"))
 
 
 def test_search_helper_keeps_extensions(settings: Settings, fresh_process: None) -> None:

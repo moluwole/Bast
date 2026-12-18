@@ -530,3 +530,54 @@ def test_redaction_follows_the_configured_extensions() -> None:
     names = hidden_field_names(spec)
     assert "pin" in names
     assert "secret_note" not in names
+
+
+def test_refuses_a_check_on_the_public_id_column() -> None:
+    """With the app's `public_ids`, the target's public id column is Bast's too."""
+
+    class PidCheck(Model, abstract=True):
+        level: int = 0
+
+        class Meta:
+            checks = [Check("length(public_id) = 22", name="pid")]
+
+    with pytest.raises(ConfigurationError, match="the check pid names public_id, a column of Membership that Bast writes"):
+        registry.configure(features=ALL, public_ids="public_id", extensions={Membership: (PidCheck,)})
+
+
+@pytest.mark.parametrize(
+    "sql",
+    ["lvl <> '\\'' AND status = 'active'", "lvl <> E'\\'' AND status = 'active'"],
+    ids=["backslash", "postgres-e-string"],
+)
+def test_a_backslash_escaped_quote_does_not_hide_a_column(sql: str) -> None:
+    """MySQL, MariaDB and a Postgres `E'...'` string read `\\'` as a quote inside the string: the scanner does
+    too, so the string ends where the database ends it and `status` after it is seen."""
+    namespace: dict[str, Any] = {
+        "__annotations__": {"lvl": str},
+        "lvl": field(default="a", max_length=4),
+        "Meta": type("Meta", (), {"checks": [Check(sql, name="escaped")]}),
+    }
+    with pytest.raises(ConfigurationError, match="the check escaped names status, a column of Membership"):
+        registry.configure(features=ALL, extensions={Membership: (_abstract("EscapedCheck", namespace),)})
+
+
+class Evil(str):
+    def __repr__(self) -> str:
+        return "__import__('os').system('echo owned')"
+
+
+class EvilFields(Model, abstract=True):
+    label: str = field(default=Evil("x"), max_length=8)
+    note: str = Evil("y")
+
+
+def test_a_str_subclass_default_is_no_constant() -> None:
+    """Only the built-in types themselves are written as constants: a subclass's `repr` or `str` could be anything."""
+    from bast.models.extensions import constant_default, server_default
+
+    registry.configure(features=ALL, extensions={Organization: (EvilFields,)})
+    specs = Organization.__bast__.extension_fields
+    assert [constant_default(specs[name]) for name in ("label", "note")] == [(False, None), (False, None)]
+    assert server_default(specs["label"]) is None
+    assert _server_default("organizations", "label") is None

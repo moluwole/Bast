@@ -192,7 +192,7 @@ def configure(
             )
     from bast.models.extensions import check_extension_targets, parse_extension
 
-    parsed = {model: parse_extension(model, attached[model]) for model in pending if model in attached}
+    parsed = {model: parse_extension(model, attached[model], public_ids) for model in pending if model in attached}
     for model in pending:
         _set_extensions(model, parsed.get(model))
         model.__bast__.apply_features(features, public_ids)

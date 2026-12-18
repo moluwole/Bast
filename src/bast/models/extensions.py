@@ -69,7 +69,9 @@ def entries(extension: type[Model]) -> list[Entry]:
     return list(found.values())
 
 
-def parse_extension(target: type[Model], extensions: tuple[type[Model], ...]) -> ParsedExtension:
+def parse_extension(
+    target: type[Model], extensions: tuple[type[Model], ...], public_ids: str | None = None
+) -> ParsedExtension:
     """The fields, relations, schema and database defaults `extensions` add to `target`, checked.
 
     Raises `ConfigurationError` naming `Target.attr (from Owner)` for a name the target or an earlier
@@ -84,7 +86,9 @@ def parse_extension(target: type[Model], extensions: tuple[type[Model], ...]) ->
     indexes: list[Index] = []
     checks: list[Check] = []
     check_names = {check.name for check in info.table_schema.checks}
-    builtin_columns = {column.lower(): column for column in ("id", "created_at", "updated_at", *info.declared_fields)}
+    public_id = info.declared_public_id or public_ids  # the app's public id column is Bast's too
+    own = ("id", "created_at", "updated_at", *info.declared_fields, *([public_id] if public_id else []))
+    builtin_columns = {column.lower(): column for column in own}
     owner_names: dict[str, str] = {}
     for extension in extensions:
         found = entries(extension)
@@ -141,16 +145,23 @@ def parse_extension(target: type[Model], extensions: tuple[type[Model], ...]) ->
     return ParsedExtension(fields, relations, TableSchema(tuple(indexes), tuple(checks)), server_defaults, owner_names)
 
 
-_QUOTED: Final = re.compile(r"'(?:[^']|'')*'")
+_QUOTED: Final = (
+    re.compile(r"'(?:[^']|'')*'"),  # standard SQL: a backslash is a character, '' is a quote
+    re.compile(r"(?:\b[Ee])?'(?:[^'\\]|\\.|'')*'"),  # MySQL, MariaDB and Postgres E'...': \' is a quote too
+)
+"""Quoted strings, read both ways: the database's way is not known here, so a name outside a string in either
+reading counts."""
 _IDENTIFIER: Final = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 
 def _refuse_builtin_columns(target: type[Model], extension: type[Model], check: Check, builtin: dict[str, str]) -> None:
     """Refuse an extension check that names a column the target itself has: Bast writes those columns, and
     a condition on them would refuse rows Bast's own actions insert or update. Best effort: every identifier
-    in the SQL outside a quoted string is compared with the target's own column names, case ignored."""
+    in the SQL outside a quoted string (read with and without backslash escapes) is compared with the target's
+    own column names and its public id column, case ignored."""
     texts = [check.sql] if isinstance(check.sql, str) else list(check.sql.values())  # one per dialect
-    for token in (token for text in texts for token in _IDENTIFIER.findall(_QUOTED.sub("", text))):
+    unquoted = [quoted.sub(" ", text) for text in texts for quoted in _QUOTED]
+    for token in (token for text in unquoted for token in _IDENTIFIER.findall(text)):
         column = builtin.get(token.lower())
         if column is not None:
             raise ConfigurationError(
@@ -184,14 +195,10 @@ def server_default(spec: FieldSpec) -> str | None:
         return None
     if spec.python_type is str and spec.max_length is None:  # TEXT: no literal DEFAULT on MySQL / MariaDB
         return None
-    value = spec.default
-    if isinstance(value, enum.Enum):
-        value = value.value
-        if isinstance(value, bool) or not isinstance(value, int | str):
-            return None
-    if isinstance(value, bool):
+    value = spec.default.value if isinstance(spec.default, enum.Enum) else spec.default
+    if type(value) is bool:  # exact types only: a subclass's str() could be anything
         return "1" if value else "0"
-    if isinstance(value, int | str):
+    if type(value) in (int, str):
         return str(value)
     return None
 
@@ -203,8 +210,8 @@ def constant_default(spec: FieldSpec) -> tuple[bool, object]:
     if not spec.has_default or spec.default_is_factory:
         return False, None
     value = spec.default.value if isinstance(spec.default, enum.Enum) else spec.default
-    if value is None or isinstance(value, bool | int | str) or (isinstance(value, float) and math.isfinite(value)):
-        return True, value
+    if value is None or type(value) in (bool, int, str) or (type(value) is float and math.isfinite(value)):
+        return True, value  # exact types only: a subclass's repr, written into the migration, could be anything
     return False, None
 
 

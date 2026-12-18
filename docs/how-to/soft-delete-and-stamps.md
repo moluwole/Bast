@@ -222,7 +222,10 @@ Bast's built-in `User`, with `on_delete="set_null"`.
     - A save that changes a saved row moves `updated_by` to the acting user. A soft delete and a restore are
       changes. A save that changes nothing writes nothing, and `updated_by` stays.
     - Only a user is recorded. `updated_by` names the last *user* to change the row. NULL means the last change
-      came from a job, an API key or the system. The [audit log](../features/audit.md) records which.
+      came from a job the system queued (the scheduler, or `system("dispatch")`), an API key or the system. The
+      [audit log](../features/audit.md) records which.
+    - A job runs as the actor that queued it. A job a user queued is stamped with that user, as their own save
+      would be.
     - So a script that runs as the system (`bast.system(...)`) and edits stamped rows sets their `updated_by` to
       NULL. Run it as the user it acts for to keep a name there.
 

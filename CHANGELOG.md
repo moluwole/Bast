@@ -30,8 +30,8 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   17tnw2bu95x). `CreatedBy` adds `created_by` and `UserStamps` adds `created_by` and `updated_by`: nullable
   belongs-to fields to the built-in `User` with `on_delete="set_null"`, on global and tenant models alike. A new
   row's unset stamps take the acting user, and a save that changes a row moves `updated_by`, a soft delete and a
-  restore included. Only a user is recorded: NULL means the last change came from a job, an API key or the system,
-  and the audit log records which. App code may set either stamp and keeps its value; no door takes one, so a
+  restore included. Only a user is recorded: NULL means the last change came from a system-queued job, an API key
+  or the system, and the audit log records which; a job a user queued runs as that user and stamps them. App code may set either stamp and keeps its value; no door takes one, so a
   client that sends one gets the unknown-field answer. Output shows `created_by_id` and `updated_by_id`.
   Hard-deleting the user sets them to NULL; soft-deleting it leaves them. A stamp overridden with another shape is
   a `ConfigurationError`. See

@@ -31,7 +31,8 @@ today's behaviour; set `DELETE_MODE=soft` to make plain deletes soft on opted-in
 
 `created_by` and `updated_by` are nullable belongs-to fields to Bast's built-in `User`, with
 `on_delete="set_null"`. Bast sets them when a row is written; `updated_by` names the last *user* to change the
-row, and NULL means a job, an API key or the system made the last change. No door takes either one. Output shows
+row, and NULL means a system-queued job, an API key or the system made the last change. A job runs as the actor
+that queued it, so a job a user queued is stamped with that user. No door takes either one. Output shows
 `created_by_id` and `updated_by_id`. An override of another shape raises `ConfigurationError` when the class is
 defined. See [Stamps](../how-to/soft-delete-and-stamps.md#stamps).
 

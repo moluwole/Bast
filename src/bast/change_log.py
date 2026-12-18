@@ -12,15 +12,18 @@ dropping the table or a trigger, skip them: append-only stops the app and its da
 administrator, so the runtime role gets INSERT and SELECT only and must not own the table.
 """
 
+import re
 from collections.abc import Mapping
-from typing import Any, Final, Self, cast
+from enum import Enum
+from typing import Any, Final, Literal, Self, cast
 
 from bast._context import USER_AGENT_LENGTH as _USER_AGENT_LENGTH
 from bast._context import Context, current_context
 from bast._redaction import REDACTED, hidden_names_of_class, is_sensitive_name
 from bast.audit import _clean  # pyright: ignore[reportPrivateUsage]  # the audit log's JSON cleaning, shared
+from bast.errors import InvalidInput, PolicyDenied
 from bast.models.base import Model
-from bast.models.changes import AppendOnly, Change, set_writer
+from bast.models.changes import AppendOnly, Change, is_saved, log_entry, set_writer
 from bast.models.fields import field
 from bast.models.query import Query
 from bast.models.table_schema import Index, Trigger
@@ -37,6 +40,16 @@ USER_AGENT_LENGTH: Final = _USER_AGENT_LENGTH
 
 AUTOMATIC_ACTIONS: Final = frozenset({"created", "updated", "deleted", "soft_deleted", "restored"})
 """The actions Bast records for a change to a `ChangeLogged` row; `record_event` refuses them."""
+EVENT_ACTION: Final = re.compile(r"[A-Za-z][A-Za-z0-9_.:-]{0,63}")
+"""A `record_event` action: 1 to 64 characters of ASCII letters, digits and `_.:-`, starting with a letter."""
+
+
+class _Unset(Enum):
+    UNSET = "UNSET"
+
+
+UNSET: Final = _Unset.UNSET
+"""`record_event`'s `organization` when not given: the context's."""
 
 _REFUSED: Final = f"{TABLE} is append-only"
 
@@ -194,6 +207,73 @@ def _mask_names(key: str, value: Any) -> Any:
     if isinstance(value, list):
         return [_mask_names("", item) for item in cast("list[Any]", value)]
     return value
+
+
+async def record_event(
+    action: str,
+    target: Model | None = None,
+    *,
+    before: Mapping[str, Any] | None = None,
+    after: Mapping[str, Any] | None = None,
+    metadata: Mapping[str, Any] | None = None,
+    organization: int | None | Literal[_Unset.UNSET] = UNSET,
+) -> ChangeEntry:
+    """Record a business event (an invitation sent, an export started) in the change log, in the current context's
+    transaction: it commits or rolls back with the caller's work, and a read-only context refuses it.
+
+    `action` is 1 to 64 characters of ASCII letters, digits and `_.:-`, starting with a letter, and not one of the
+    automatic names (`AUTOMATIC_ACTIONS`): `InvalidInput`. `target` is a saved record, or None for an event about no
+    row. `before` and `after` are diffed and masked as an automatic entry's (the target's hidden fields included), and
+    `metadata` has its secret-named keys masked at any depth.
+
+    The entry's organization is the context's. Passing another is `PolicyDenied`; passing None records none, except for
+    a tenant target, which needs the context's organization and must belong to it (`PolicyDenied` otherwise)."""
+    ctx = current_context()
+    if ctx.read_only:
+        raise ctx.refuse_write()
+    if action in AUTOMATIC_ACTIONS:
+        raise InvalidInput(f"{action!r} is an automatic change log action: record_event takes another name")
+    if not isinstance(action, str) or EVENT_ACTION.fullmatch(action) is None:  # pyright: ignore[reportUnnecessaryIsInstance]
+        raise InvalidInput(
+            "A change log action is 1 to 64 letters, digits and _.:- characters, starting with a letter"
+        )
+    model = None if target is None else type(target)
+    if target is not None and not is_saved(target):
+        raise InvalidInput(f"This {type(target).__name__} has not been saved: record_event needs a saved record")
+    organization_id = _event_organization(ctx, target, organization)
+    values = diff(model, before, after) if before is not None or after is not None else {}
+    row = _row(
+        ctx,
+        action,
+        "" if model is None else model.__bast__.table_name,
+        None if target is None else getattr(target, "id"),  # noqa: B009  (declared on every saved model)
+        organization_id,
+        values,
+        _masked(_plain(metadata or {}), frozenset()),
+    )
+    entry = ChangeEntry(**row)
+    await entry.save()
+    log_entry(row)
+    return entry
+
+
+def _event_organization(ctx: Context, target: Model | None, organization: int | None | _Unset) -> int | None:
+    """The organization a `record_event` entry carries (see `record_event`)."""
+    current = ctx.organization_id
+    if target is not None and type(target).__bast__.tenant:
+        name = type(target).__name__
+        if current is None:
+            raise PolicyDenied(f"A {name} belongs to an organization, and this context has none")
+        if getattr(target, "organization_id") != current:  # noqa: B009  (declared on every tenant model)
+            raise PolicyDenied(f"This {name} belongs to another organization")
+        if organization is not UNSET and organization != current:
+            raise PolicyDenied(f"An event about a {name} is recorded in its organization, this context's")
+        return current
+    if organization is UNSET:
+        return current
+    if organization is not None and organization != current:
+        raise PolicyDenied("A change log entry is recorded in the context's organization, or in none")
+    return organization
 
 
 def _rows(ctx: Context, changes: list[Change]) -> list[dict[str, Any]]:

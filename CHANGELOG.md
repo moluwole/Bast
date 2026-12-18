@@ -294,9 +294,6 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   may hold at most 131,072 containers plus decimals (counted outside its strings); past that it is refused (REST
   422 `validation_error`, MCP `-32602`, a WebSocket call error, "The request body holds too many values to read its decimals exactly"),
   never read through a float. GraphQL still refuses a float, and the schemas still document a decimal string.
-- **A rate limit keyed on a `Decimal` input groups equal values** (17tnw2bujnp): `RateLimit(by="input:<name>")`
-  on a field that takes a `Decimal` counts by value, so `12.5`, `12.50` and `1.25E+1`, as numbers or strings,
-  share one counter, as do `0`, `-0` and `0E+5`. Before, rewriting the number gave it a fresh counter.
 - **A `Decimal` is at most 1,000 characters written out** (17tnw2bujnp), sign and point included, computed from
   its digits and exponent without writing it: an input past it is refused on every door (`validation_error`;
   GraphQL's scalar `bad_request`), and a result past it is an `internal_error`, neither repeating the value. Before,
@@ -343,6 +340,9 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Security
 
+- **A rate limit keyed on a `Decimal` input groups equal values** (17tnw2bujnp): `RateLimit(by="input:<name>")`
+  on a field that takes a `Decimal` counts by value, so `12.5`, `12.50` and `1.25E+1`, as numbers or strings,
+  share one counter, as do `0`, `-0` and `0E+5`. Before, rewriting the number gave it a fresh counter.
 - **orjson is gone** (17tnw2bu3tw). orjson 3.13.0, Bast's JSON library, has four advisories with no fixed
   release (PYSEC-2026-4403, -4404, -4405 and -4406: heap overflows in `dumps`, a key-hash collision and a
   use-after-free in `loads`), and Bast decoded request bodies with it. Every module now goes through one

@@ -226,8 +226,9 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   loses integers past 2^53. It takes a JSON integer or a string of digits, refuses anything else without
   repeating the value, is the new GraphQL `BigInt` scalar, and has the JSON Schema `{"type": "string",
   "format": "int64", "pattern": "^-?[0-9]+$"}`. `Annotated[int, Int32]` accepts GraphQL's 32-bit `Int` for a
-  field, and refuses a value outside 32 bits on every input door (`validation_error`), so a stored row always fits
-  it; and `Annotated[Decimal, AsString]` shows a `Decimal` as a GraphQL `String`, the one explicit
+  field, and refuses a value outside 32 bits sent through any door or job, or passed to an action
+  (`validation_error`; GraphQL's `Int` answers `bad_request`). A value the app saves itself in code is not
+  checked. And `Annotated[Decimal, AsString]` shows a `Decimal` as a GraphQL `String`, the one explicit
   conversion. `api_marker` reads the marker of an annotation and `parse_bigint` reads a `BigInt`. They work on
   model fields, action parameters and results; no column changes. `AsString` on any type but `Decimal`, and a
   marker beside other `Annotated` metadata on a model field, are a `ConfigurationError`. `Int32` and `AsString` are provisional names.

@@ -399,10 +399,13 @@ new refusals. No column changes, so there is no migration. See
 - **An `Int32` field or parameter refuses a value outside 32 bits, on every door.** A model field or an action
   parameter declared `Annotated[int, Int32]` takes -2,147,483,648 to 2,147,483,647 only: past either end, REST,
   MCP, the WebSocket, a call from code and a queued job refuse it with `validation_error` ("An Int32 is a whole
-  number from -2147483648 to 2147483647", repeating no value), as GraphQL's `Int` already did. So a stored row
-  can never break a GraphQL read of that field. Before, those doors stored any 64-bit value. A row stored past
-  the range before the deploy still reads on REST, and still fails that field on GraphQL: find such rows with a
-  query, and declare the field `BigInt` if they are real. Its MCP input schema gains `minimum` and `maximum`. A
+  number from -2147483648 to 2147483647", repeating no value). GraphQL refuses it at its `Int` type with
+  `bad_request`, as before and as any GraphQL type error. Before, the other doors stored any 64-bit value. The
+  check covers a value sent through a door or a job, or passed to an action: a row the app builds and saves
+  itself in code (`Model(...).save()`), or writes with SQL, is not checked, and a value past the range there
+  still fails that field on GraphQL. A row stored past the range before the deploy still reads on REST, and
+  still fails that field on GraphQL: find such rows with a query, and declare the field `BigInt` if they are
+  real. Its MCP input schema gains `minimum` and `maximum`. A
   plain `int` is unchanged.
 
 **One type, three doors.** Every door's schema documents a `Decimal` as a decimal string: GraphQL's `Decimal`

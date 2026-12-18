@@ -63,7 +63,7 @@ def input_type(spec: FieldSpec, model: "type[Model] | None" = None) -> Any:
         tp = Annotated[str, Field(max_length=spec.max_length)]
     if spec.api_type == "string":
         tp = Annotated[tp, AsString]
-    elif spec.api_type == "int32":  # refused outside 32 bits, so a stored value always fits GraphQL's `Int`
+    elif spec.api_type == "int32":  # refused outside 32 bits when sent, to fit GraphQL's `Int`
         tp = Annotated[tp, Int32]
     return tp | None if spec.nullable else tp
 

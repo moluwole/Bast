@@ -148,8 +148,9 @@ def _validate_int32(value: object, handler: ValidatorFunctionWrapHandler) -> int
 @dataclass(frozen=True)
 class Int32Spec(ApiMarker):
     """The `ApiMarker` of `Int32`, which also teaches Pydantic to refuse an `int` outside 32 bits on the way in, on
-    every input door (a model field and an action parameter alike), so a stored value always fits GraphQL's `Int`.
-    The refusal holds no part of the value."""
+    every input door (a model field and an action parameter alike): a value sent through a door or a job, or passed
+    to an action, then fits GraphQL's `Int`. A value the app saves itself is not checked. The refusal holds no part
+    of the value."""
 
     kind: Literal["bigint", "int32", "string"] = "int32"
 

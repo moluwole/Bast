@@ -87,7 +87,9 @@ what each door sends and takes.
   and on GraphQL it is the `BigInt` scalar.
 - **`Int32`**: a marker, `Annotated[int, Int32]`. The value stays a GraphQL `Int` and a JSON number; the
   marker records that the field fits 32 bits, so the start-up warning about plain `int` fields leaves it out,
-  and Pydantic refuses a value outside 32 bits on the way in (`INT32_RULE`, repeating no value).
+  and Pydantic refuses a value outside 32 bits on the way in (`INT32_RULE`, repeating no value): sent through
+  REST, MCP, the WebSocket or a job, or passed to an action. GraphQL refuses it first, at its `Int` type
+  (`bad_request`). A value the app sets on a model and saves itself is not checked.
 - **`AsString`**: a marker, `Annotated[Decimal, AsString]`. The value is a GraphQL `String`, not the
   `Decimal` scalar, in a model's field, its create and update arguments and its list filter; REST, MCP and the
   WebSocket send it as any `Decimal`. It is the one explicit conversion of a number to a

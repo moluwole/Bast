@@ -110,7 +110,7 @@ Every model also gets three columns you do not declare:
 | `str` | text, or `VARCHAR(n)` with `max_length=n` | string |
 | `int` | 64-bit integer | number; GraphQL `Int`, which holds 32 bits (see [Numbers](#numbers-bigint-int32-and-asstring)) |
 | `BigInt` (`from bast import BigInt`) | 64-bit integer | string of digits, such as `"9223372036854775807"`; GraphQL `BigInt` |
-| `Annotated[int, Int32]` | 64-bit integer | number, refused outside 32 bits on every door; GraphQL `Int`, with no start-up warning |
+| `Annotated[int, Int32]` | 64-bit integer | number, refused outside 32 bits when sent; GraphQL `Int`, with no start-up warning |
 | `bool` | boolean | `true` / `false` |
 | `float` | floating point | number |
 | `Decimal` | `NUMERIC(18, 2)` | string, such as `"13.50"`, never with an exponent, so no precision is lost; GraphQL `Decimal` |
@@ -158,9 +158,12 @@ class Ledger(Model):
   Schema (the MCP tool schemas) is `{"type": "string", "format": "int64", "pattern": "^-?[0-9]+$"}`. It also
   works on an action's parameters and results (`-> BigInt`, `list[BigInt]`, a field of a result class).
 - **`Annotated[int, Int32]`** says the field fits 32 bits, so the start-up warning below does not name it, and
-  holds it to that: a value outside -2,147,483,648 to 2,147,483,647 is refused on every door (`validation_error`,
-  repeating no value), on a model field and an action parameter alike, so a stored row always fits GraphQL's
-  `Int`. It is a number on the wire, as an `int` is; its JSON Schema adds `minimum` and `maximum`.
+  holds what clients send to that: a value outside -2,147,483,648 to 2,147,483,647 sent through REST, MCP, the
+  WebSocket or a job, or passed to an action from code, is refused (`validation_error`, repeating no value), on
+  a model field and an action parameter alike. GraphQL refuses it at its `Int` type, with `bad_request`, as any
+  GraphQL type error. A value the app sets on a model itself and saves (`Model(...).save()`), or writes with
+  SQL, is not checked: past the range, it fails that field on GraphQL. It is a number on the wire, as an `int`
+  is; its JSON Schema adds `minimum` and `maximum`.
 - **`Annotated[Decimal, AsString]`** shows a `Decimal` as a GraphQL `String` instead of the `Decimal`
   scalar, for a client whose tooling has no custom scalars: in the field, in create and update, and in the list
   filter alike (the action still gets a `Decimal`). REST, MCP and the WebSocket send it as they send any `Decimal`.

@@ -220,6 +220,7 @@ def drop_tables_whole(script: Any) -> None:
     - `key_app_wide_ai_limits`: the app-wide `bast_ai_limits` rows merged into one keyed 0;
     - `check_public_id_repeats`: a check for public ids held by more than one row, before a public id's key across
       the whole table is added;
+    - `check_email_lower`: a check for emails that are not lower-case, before `ck_users_email_lower` is added;
     - `_drop_column_defaults`: a dropped column that has a database default is dropped with it on SQL Server.
     """
     for container in (*script.upgrade_ops_list, *script.downgrade_ops_list):
@@ -227,6 +228,7 @@ def drop_tables_whole(script: Any) -> None:
         container.ops = _drop_column_defaults(container.ops)
     key_app_wide_ai_limits(script)
     check_public_id_repeats(script)
+    check_email_lower(script)
 
 
 def unfilled_columns(directives: list[Any]) -> list[str]:
@@ -448,6 +450,77 @@ def _adds_before_drops(operations: list[Any], column: str) -> list[Any]:
     if first_drop is None:
         return operations
     return [*rest[:first_drop], *adds, *rest[first_drop:]]
+
+
+_EMAIL_LOWER_GUIDE = "An account's email must be lower-case. See 'Lower-case emails in users' in UPGRADE.md."
+
+
+class EmailLowerCheckOp(alembic_ops.MigrateOperation):
+    """Stop the upgrade, before any change, if a row of `table` (the users table) has an `email` that is not
+    lower-case by the database's own `lower()`, which is what `ck_<table>_email_lower` refuses: one Alembic
+    `CommandError` naming the table and how many rows, never an address (migration output ends up in CI and deploy
+    logs), then a line pointing to UPGRADE.md, which gives the queries that list them. Soft-deleted rows count: the
+    check covers every row. Rendered as plain Alembic code (`_render_email_lower_check`): a revision imports nothing
+    from Bast."""
+
+    def __init__(self, table: str, column: str = "email") -> None:
+        self.table = table
+        self.column = column
+
+    def reverse(self) -> alembic_ops.MigrateOperation:
+        # `check_email_lower` adds it to an upgrade after autogenerate has made the downgrade, so nothing reverses
+        # it; the downgrade drops the check and needs none.
+        raise NotImplementedError("an email lower-case check has no reverse: the downgrade needs none")
+
+    def to_diff_tuple(self) -> tuple[Any, ...]:
+        return ("check_email_lower", self.table, self.column)
+
+
+@renderers.dispatch_for(EmailLowerCheckOp)
+def _render_email_lower_check(autogen_context: Any, op: EmailLowerCheckOp) -> list[str]:
+    autogen_context.imports.add("from alembic.util import CommandError")
+    table, column = op.table, op.column
+    comment = f"Bast: count the {table} rows whose {column} is not lower-case, and stop before any change if any is"
+    note = f"{_braces_kept(table)}: {{bast_mixed}} row(s) have an email that is not lower-case\n"
+    # As `_render_public_id_repeats_check`: no indentation here, Mako's printer indents after a line ending in `:`.
+    return [
+        f"# {comment.encode('unicode_escape').decode('ascii')}",
+        "bast_quote = op.get_bind().dialect.identifier_preparer.quote",
+        "bast_mixed = op.get_bind().exec_driver_sql(",
+        f"    'SELECT COUNT(*) FROM ' + bast_quote({table!r}) + ' WHERE ' + bast_quote({column!r})",
+        f"    + ' <> lower(' + bast_quote({column!r}) + ')'",
+        ").scalar()",
+        "if bast_mixed:",
+        f"raise CommandError(f{note!r} + {_EMAIL_LOWER_GUIDE!r})",
+        "",
+        "",
+    ]
+
+
+def check_email_lower(script: Any) -> None:
+    """Count the users rows whose email is not lower-case before a revision's upgrade adds `ck_<users>_email_lower`
+    (ticket 17tnw2bv189) to an existing table, and stop if there are any.
+
+    The check comes as a `SchemaObjectOp` (`_check_ops`); where an upgrade adds it and does not create the table in
+    the same revision (a new table has no rows), this puts an `EmailLowerCheckOp` at the top of the upgrade: before
+    any change, as on MySQL and MariaDB each DDL statement commits. The downgrade is left as it is (it drops the
+    check). Not idempotent, so it has one caller, `drop_tables_whole`. `script` is the `MigrationScript` Alembic
+    hands `process_revision_directives`; it is changed in place."""
+    from bast.models import registry  # here: the registry imports the models, which this module's callers load
+
+    user = registry.models.get("User")  # by name: importing `bast.auth` needs the `auth` extra; a model name is unique
+    if user is None or user.__module__ != "bast.auth.models":
+        return
+    table = user.__bast__.table_name
+    name = f"ck_{table}_email_lower"
+    for container in script.upgrade_ops_list:
+        created = any(isinstance(op, alembic_ops.CreateTableOp) and op.table_name == table for op in container.ops)
+        adds = any(
+            isinstance(op, SchemaObjectOp) and (op.table, op.kind, op.name, op.action) == (table, "check", name, "add")
+            for op in container.ops
+        )
+        if adds and not created:
+            container.ops = [EmailLowerCheckOp(table), *container.ops]
 
 
 _AI_LIMITS = "bast_ai_limits"

@@ -160,6 +160,15 @@ class ModelInfo:
     schemas: dict[str, type[BaseModel]] = dataclass_field(default_factory=lambda: {})
     adapters: dict[str, "TypeAdapter[Any]"] = dataclass_field(default_factory=lambda: {})
     """Cached pydantic adapters over the output model (`output_adapter`, `output_list_adapter`)."""
+    extension_fields: dict[str, FieldSpec] = dataclass_field(default_factory=lambda: {})
+    """Fields the app's extensions add after the declared ones (`bast.models.extensions`), set by
+    `registry.configure()` before `apply_features` and cleared when it starts over."""
+    extension_relations: dict[str, Relation] = dataclass_field(default_factory=lambda: {})
+    """Relations the app's extensions add after the declared ones, set and cleared as `extension_fields`."""
+    extension_schema: TableSchema = dataclass_field(default_factory=TableSchema)
+    """The extensions' `Meta.indexes` and `checks`, built after the model's own (`build_table`)."""
+    extension_server_defaults: dict[str, str] = dataclass_field(default_factory=lambda: {})
+    """Database defaults of the extensions' NOT NULL constant columns (column name to value)."""
 
     def __post_init__(self) -> None:
         self.fields = dict(self.declared_fields)
@@ -186,21 +195,23 @@ class ModelInfo:
 
     def apply_features(self, features: frozenset[str], public_ids: str | None = None) -> None:
         """Set `fields`, `relations`, `tenant` and `public_id` to what exists with `features` and the app's
-        `public_ids` (the field name every model's public id has, or None).
+        `public_ids` (the field name every model's public id has, or None). The app's extensions
+        (`extension_fields`, `extension_relations`) count as declared, after the model's own.
 
         A field or belongs-to whose `requires` is off is left out; such a belongs-to's `<name>_id`
         stays as a plain column if the model annotates it. With `public_ids` and no `Meta.public_id`, the
         model's public id is its field of that name, generated when it declares none (`public_id_field`)."""
+        declared_relations = self.declared_relations | self.extension_relations
         fields: dict[str, FieldSpec] = {}
-        for name, spec in self.declared_fields.items():
+        for name, spec in (self.declared_fields | self.extension_fields).items():
             if spec.requires is None or spec.requires in features:
                 fields[name] = spec
-            elif spec.relation is not None and self.declared_relations[spec.relation].keeps_column:
+            elif spec.relation is not None and declared_relations[spec.relation].keeps_column:
                 fields[name] = replace(spec, relation=None, requires=None)
         self.fields = fields
         self.relations = {
             name: relation
-            for name, relation in self.declared_relations.items()
+            for name, relation in declared_relations.items()
             if relation.requires is None or relation.requires in features
         }
         self.tenant = not self.global_model and "organizations" in features
@@ -746,10 +757,13 @@ def _declare(cls: type[Model], *, abstract: bool = False) -> None:
     registry.register(cls)
 
 
-def _where(cls: type, entry: Entry) -> str:
-    """`<Model>.<field>` for error messages, naming the abstract base an inherited field comes from."""
+def _where(cls: type, entry: Entry, *, extension: bool = False) -> str:
+    """`<Model>.<field>` for error messages, naming the abstract base an inherited field comes from (or, for an
+    extension of a built-in model, the extension it comes from)."""
     where = f"{cls.__name__}.{entry.attr}"
-    return where if entry.owner is cls else f"{where} (inherited from {entry.owner.__name__})"
+    if entry.owner is cls:
+        return where
+    return f"{where} ({'from' if extension else 'inherited from'} {entry.owner.__name__})"
 
 
 def _options(value: Any) -> FieldOptions:
@@ -757,10 +771,13 @@ def _options(value: Any) -> FieldOptions:
 
 
 def _parse(
-    cls: type, entries: list[Entry], meta: _Meta, *, abstract: bool = False
+    cls: type, entries: list[Entry], meta: _Meta, *, abstract: bool = False, extension: bool = False
 ) -> "tuple[dict[str, FieldSpec], dict[str, Relation], SearchSpec | None, TableSchema]":
     """The fields, relations, search and table-level schema `entries` (every attribute `cls` declares or inherits,
     base first) and `meta` declare, checked. Records nothing.
+
+    With `extension`, `entries` are an extension's, parsed in the context of the built-in model `cls`
+    (`bast.models.extensions`): errors name them `Model.field (from Extension)`.
 
     `organization_id` on a global model is a plain field only when a concrete model declares it itself: an
     abstract base's, or an inherited one, is refused (every child would inherit a column only tenants have)."""
@@ -774,7 +791,7 @@ def _parse(
 
     for entry in entries:
         attr, raw = entry.attr, entry.raw
-        where = _where(cls, entry)
+        where = _where(cls, entry, extension=extension)
         try:
             annotation = _evaluate(entry.owner, raw)
         except Exception as exc:
@@ -900,7 +917,7 @@ def _parse(
             explicit = by_attr.get(relation.column)
             if explicit is not None:  # an annotated FK column must match the relation
                 _check_generated_annotation(
-                    _where(cls, explicit),
+                    _where(cls, explicit, extension=extension),
                     _evaluate(explicit.owner, explicit.raw),
                     _options(explicit.value),
                     nullable=relation.nullable,
@@ -954,7 +971,9 @@ def build_table(model: type[Model], metadata: MetaData) -> Table:
     Bast's own models use private class attributes instead, internal and kept because their constraint names are
     in existing databases: extra unique column sets in `_bast_unique_together`, extra
     indexes in a private `_bast_indexes` one (see `_index`), and database defaults for columns in a private
-    `_bast_server_defaults` one (column name to value), so a migration can add a NOT NULL column to rows.
+    `_bast_server_defaults` one (column name to value), so a migration can add a NOT NULL column to rows. The
+    app's extensions (`bast.models.extensions`) add their columns after the model's own fields, their database
+    defaults (`extension_server_defaults`), and their indexes and checks after the model's own.
     Only `organization_id`, when the `organizations` feature that its field requires is off, is left out of a set (a set left empty
     is a `ConfigurationError`); any other column the features leave out fails as an unknown column.
     On SQLite the table is AUTOINCREMENT: without it SQLite hands out a deleted row's id again, and stored
@@ -984,7 +1003,7 @@ def build_table(model: type[Model], metadata: MetaData) -> Table:
         # A tenant model's public id is unique across the whole table: its column's own key (`_columns`).
         if spec.unique and (spec.nullable or (info.tenant and spec.name != info.public_id)):
             keys.append(("organization_id", spec.name) if info.tenant else (spec.name,))
-    server_defaults: dict[str, str] = getattr(model, "_bast_server_defaults", {})
+    server_defaults: dict[str, str] = {**getattr(model, "_bast_server_defaults", {}), **info.extension_server_defaults}
     table = Table(
         info.table_name, metadata, *_columns(info.fields, info.tenant, keyed, server_defaults, public_id=info.public_id),
         sqlite_autoincrement=True
@@ -993,7 +1012,14 @@ def build_table(model: type[Model], metadata: MetaData) -> Table:
         _unique_key(table, columns)
     for columns, null in indexes:
         _index(table, kept(columns, "_bast_indexes"), null)
-    add_table_schema(model.__name__, table, info.table_schema, kept, tenant=info.tenant)
+    schema = info.table_schema
+    if info.extension_schema.indexes or info.extension_schema.checks:  # an app's extensions add theirs after
+        schema = replace(
+            schema,
+            indexes=schema.indexes + info.extension_schema.indexes,
+            checks=schema.checks + info.extension_schema.checks,
+        )
+    add_table_schema(model.__name__, table, schema, kept, tenant=info.tenant)
     return table
 
 

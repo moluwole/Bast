@@ -77,6 +77,77 @@ def test_upgrade_ops_are_cleaned_too() -> None:
     assert [type(op).__name__ for op in script.upgrade_ops_list[0].ops] == ["DropTableOp"]
 
 
+def _column_drops() -> tuple[ops.DropColumnOp, ops.DropColumnOp]:
+    """A drop of a column with a database default (with an `if_exists` and a keyword of its own), and one without."""
+    with_default = ops.DropColumnOp.from_column_and_tablename(
+        None, "orders", Column("is_archived", Integer, nullable=False, server_default="0")
+    )
+    with_default.if_exists = True
+    with_default.kw["mysql_extra"] = "x"
+    plain = ops.DropColumnOp.from_column_and_tablename(None, "orders", Column("note", String(10)))
+    return with_default, plain
+
+
+def test_a_dropped_column_with_a_default_is_dropped_with_it_and_stays_a_drop_column_op() -> None:
+    """SQL Server refuses to drop a column its default constraint is on (error 5074): the drop carries
+    `mssql_drop_default=True`. The op stays a `DropColumnOp`: every project's env.py lists a revision's drops by
+    that exact class name, for `panther migration:create`'s data-loss warning."""
+    with_default, plain = _column_drops()
+    script = _script()
+    script.upgrade_ops_list[0].ops = [ops.ModifyTableOps("orders", [with_default, plain])]
+    drop_tables_whole(script)
+    [table] = script.upgrade_ops_list[0].ops
+    assert isinstance(table, ops.ModifyTableOps)
+    first, second = table.ops
+    assert type(first).__name__ == "DropColumnOp" and type(second).__name__ == "DropColumnOp"
+    assert isinstance(first, ops.DropColumnOp) and isinstance(second, ops.DropColumnOp)
+    assert first.kw == {"mysql_extra": "x", "mssql_drop_default": True}
+    assert first.if_exists is True
+    assert second.kw == {}
+
+
+def _rendered_drops(*, batch: bool) -> str:
+    from alembic.autogenerate import render_python_code
+
+    with_default, plain = _column_drops()
+    with_default.kw.pop("mysql_extra")
+    with_default.if_exists = None
+    script = _script()
+    script.upgrade_ops_list[0].ops = [ops.ModifyTableOps("orders", [with_default, plain])]
+    drop_tables_whole(script)
+    return render_python_code(script.upgrade_ops_list[0], render_as_batch=batch)
+
+
+def test_the_drop_renders_the_flag() -> None:
+    code = _rendered_drops(batch=False)
+    assert "op.drop_column('orders', 'is_archived', mssql_drop_default=True)" in code, code
+    assert "op.drop_column('orders', 'note')" in code, code
+
+
+def test_the_batch_drop_renders_the_flag() -> None:
+    code = _rendered_drops(batch=True)
+    assert "batch_op.drop_column('is_archived', mssql_drop_default=True)" in code, code
+    assert "batch_op.drop_column('note')" in code, code
+
+
+def test_the_drop_renders_only_the_flag_bast_sets() -> None:
+    """Another keyword on the op (one Alembic leaves out, whose value may not even be a literal) is not
+    written into the revision: only `mssql_drop_default`, which Bast sets, is."""
+    from alembic.autogenerate import render_python_code
+
+    with_default, plain = _column_drops()
+    with_default.if_exists = None
+    with_default.kw["mssql_other"] = object()
+    plain.kw["mysql_extra"] = "y"
+    script = _script()
+    script.upgrade_ops_list[0].ops = [ops.ModifyTableOps("orders", [with_default, plain])]
+    drop_tables_whole(script)
+    code = render_python_code(script.upgrade_ops_list[0])
+    assert "op.drop_column('orders', 'is_archived', mssql_drop_default=True)" in code, code
+    assert "op.drop_column('orders', 'note')" in code, code
+    assert "mysql_extra" not in code and "mssql_other" not in code, code
+
+
 def _rebuilt_sql(conn: Connection, name: str) -> str:
     """Create `name` with a `CREATE TABLE`, rebuild it with an Alembic batch operation, return its SQL."""
     with Operations.context(MigrationContext.configure(conn)) as operations:

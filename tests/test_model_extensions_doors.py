@@ -1,0 +1,419 @@
+"""Model extensions through every door (17tnw2bu3a4), on tests/apps/extended_accounts.py and the test database, so
+CI covers all five databases.
+
+Bast's own auth and organization actions keep working with extension fields attached to User, Organization and
+Membership, and the rows they create carry the extensions' defaults. App actions that return a User or a
+Membership show the extension fields (never a hidden one) through REST, GraphQL, the MCP tool door, the WebSocket
+door and internal calls. The built-in outputs keep their fixed shape.
+"""
+
+import importlib
+import sys
+from collections.abc import AsyncIterator, Callable, Sequence
+from contextlib import asynccontextmanager
+from pathlib import Path
+from types import ModuleType
+from typing import Any
+
+import pytest
+
+import bast.mcp.tokens  # noqa: F401  # McpToken registered at collection, as in the full suite (see the report)
+from bast import Bast, Settings
+from bast._context import context, system
+from bast.auth.models import User
+from bast.database import engine as bast_db
+from bast.errors import InvalidInput
+from bast.organizations.models import Membership, Organization
+from bast.testing import TestClient, doors_for
+from bast.testing.database import create_tables, drop_tables, test_database_url
+from bast.testing.result import ALL_DOORS
+from tests.auth.test_auth_actions import outbox, token_in
+
+pytestmark = pytest.mark.filterwarnings("ignore:This declarative base already contains a class")
+
+APP = "tests.apps.extended_accounts"
+FEATURES = ("database", "auth", "organizations", "mail", "mcp", "realtime")
+PLAIN_FEATURES = ("database", "auth", "mail", "mcp", "realtime")
+SYSTEM = system("test")
+PASSWORD = "password-for-tests"
+NEW_PASSWORD = "a brand new passphrase"
+MEMBER_KEYS = {"user_id", "name", "email", "role", "status", "joined_at"}
+
+
+@asynccontextmanager
+async def built_app(
+    features: Sequence[str],
+    tmp_path: Path,
+    settings: Settings,
+    extensions: Callable[[ModuleType], dict[Any, Any]],
+) -> AsyncIterator[Bast]:
+    """tests/testing/conftest.py's `built_app`, with `model_extensions` read from the freshly imported app module."""
+    sys.modules.pop(APP, None)
+    module = importlib.import_module(APP)
+    url = test_database_url(tmp_path)
+    built = Bast(
+        modules=[APP],
+        features=tuple(features),
+        settings=settings.model_copy(update={"database_url": url}),
+        model_extensions=extensions(module),
+    )
+    engine = built.database.engine
+    try:
+        await create_tables(engine)
+        yield built
+    finally:
+        try:
+            await drop_tables(engine)
+        finally:
+            await engine.dispose()
+            bast_db.reset()
+
+
+@pytest.fixture
+async def client(tmp_path: Path, settings: Settings, fresh_process: None) -> AsyncIterator[TestClient]:
+    async with built_app(FEATURES, tmp_path, settings, lambda m: m.EXTENSIONS) as built, TestClient(built) as c:
+        yield c
+
+
+@pytest.fixture
+async def plain_client(tmp_path: Path, settings: Settings, fresh_process: None) -> AsyncIterator[TestClient]:
+    """The app without `organizations`, extending User alone."""
+    async with built_app(PLAIN_FEATURES, tmp_path, settings, lambda m: {User: m.AccountFields}) as built, TestClient(
+        built
+    ) as c:
+        yield c
+
+
+def _app() -> Any:
+    import tests.apps.extended_accounts as app
+
+    return app
+
+
+def _doors(client: TestClient, action: str) -> tuple[Any, ...]:
+    doors = doors_for(client.app, action)
+    assert "rest" in doors and "graphql" in doors and "internal" in doors, (action, doors)
+    return doors
+
+
+async def _stored_user(email: str) -> Any:
+    async with context(actor=SYSTEM, org=None):
+        return await User.where(email=email).first_or_fail()
+
+
+async def _stored_membership(user_id: int, organization_id: int | None = None) -> Any:
+    async with context(actor=SYSTEM, org=None):
+        query = Membership.where(user_id=user_id)
+        if organization_id is not None:
+            query = Membership.where(user_id=user_id, organization_id=organization_id)
+        return await query.first_or_fail()
+
+
+def _token_mailed_to(email: str) -> str:
+    [message] = [message for message in outbox() if email in str(message.to)]
+    return token_in(message.text or "")
+
+
+# --- Bast's own actions ----------------------------------------------------------------------------
+
+
+async def test_register_fills_the_defaults(client: TestClient) -> None:
+    for via in _doors(client, "register"):
+        email = f"reg-{via}@example.test"
+        inputs = {"email": email, "password": PASSWORD, "name": "Reg", "organization_name": f"Org {via}"}
+        data = (await client.anonymous().call("register", inputs, via=via)).ok()
+        assert set(data) == {"access_token", "refresh_token", "token_type", "organization_id"}, via
+
+        user = await _stored_user(email)
+        assert (user.is_test, user.nickname, user.secret_note) == (False, None, None), via
+        membership = await _stored_membership(user.id)
+        assert (membership.all_locations, membership.region_id, membership.role) == (True, None, "owner"), via
+        async with context(actor=SYSTEM, org=None):
+            organization: Any = await Organization.find_or_fail(membership.organization_id)
+        assert (organization.onboarding_step, organization.created_by_id) == (0, None), via
+
+
+async def test_register_without_organizations_fills_the_defaults(plain_client: TestClient) -> None:
+    for via in _doors(plain_client, "register_without_organizations"):  # served as "register" (path and GraphQL)
+        email = f"plain-{via}@example.test"
+        inputs = {"email": email, "password": PASSWORD, "name": "Plain"}
+        data = (await plain_client.anonymous().call("register_without_organizations", inputs, via=via)).ok()
+        assert set(data) == {"access_token", "refresh_token", "token_type"}, via
+        user = await _stored_user(email)
+        assert (user.is_test, user.nickname) == (False, None), via
+
+
+async def test_login_refresh_logout(client: TestClient) -> None:
+    anonymous = client.anonymous()
+    for via in _doors(client, "login"):
+        email = f"login-{via}@example.test"
+        await client.users.create(email=email, password=PASSWORD, is_test=True, nickname="lo")
+        tokens = (await anonymous.call("login", {"email": email, "password": PASSWORD}, via=via)).ok()
+        assert set(tokens) == {"access_token", "refresh_token", "token_type"}, via
+        renewed = (await anonymous.call("refresh", {"refresh_token": tokens["refresh_token"]}, via=via)).ok()
+        assert set(renewed) == {"access_token", "refresh_token", "token_type"}, via
+        assert (await anonymous.call("logout", {"refresh_token": renewed["refresh_token"]}, via=via)).ok() == {"ok": True}
+        (await anonymous.call("refresh", {"refresh_token": renewed["refresh_token"]}, via=via)).assert_error(
+            "unauthenticated"
+        )
+        user = await _stored_user(email)
+        assert (user.is_test, user.nickname) == (True, "lo"), via
+
+
+async def test_password_reset_and_change(client: TestClient) -> None:
+    anonymous = client.anonymous()
+    for via in _doors(client, "reset_password"):
+        email = f"reset-{via}@example.test"
+        await client.users.create(email=email, password=PASSWORD, is_test=True)
+        assert (await anonymous.call("request_password_reset", {"email": email}, via=via)).ok() == {"ok": True}
+        token = _token_mailed_to(email)
+        assert (await anonymous.call("reset_password", {"token": token, "password": NEW_PASSWORD}, via=via)).ok() == {
+            "ok": True
+        }
+        (await anonymous.call("login", {"email": email, "password": NEW_PASSWORD}, via="internal")).ok()
+        assert (await _stored_user(email)).is_test is True, via
+
+    for via in _doors(client, "change_password"):
+        email = f"change-{via}@example.test"
+        user = await client.users.create(email=email, password=PASSWORD, nickname="ch")
+        inputs = {"current_password": PASSWORD, "new_password": NEW_PASSWORD}
+        assert (await client.as_user(user).call("change_password", inputs, via=via)).ok() == {"ok": True}
+        (await anonymous.call("login", {"email": email, "password": NEW_PASSWORD}, via="internal")).ok()
+        assert (await _stored_user(email)).nickname == "ch", via
+
+
+async def test_api_keys_create_list_revoke(client: TestClient) -> None:
+    for via in _doors(client, "create_api_key"):
+        owner = await client.users.create(email=f"keys-{via}@example.test", org=f"Keys {via}")
+        caller = client.as_user(owner)
+        created = (await caller.call("create_api_key", {"name": f"key {via}", "role": "member"}, via=via)).ok()
+        listed = (await caller.call("list_api_keys", {}, via=via)).ok()
+        assert [row["id"] for row in listed] == [created["id"]], via
+        assert set(listed[0]) == {"id", "name", "prefix", "role", "last_used_at", "created_at", "organization_id"}, via
+        assert (await caller.call("revoke_api_key", {"id": created["id"]}, via=via)).ok() == {"ok": True}
+        assert (await caller.call("list_api_keys", {}, via=via)).ok() == [], via
+
+
+async def test_invite_and_accept(client: TestClient) -> None:
+    for via in _doors(client, "accept_invitation"):
+        owner = await client.users.create(email=f"inviter-{via}@example.test", org=f"Invite {via}")
+        organization_id = (await _stored_membership(owner.id)).organization_id
+        email = f"invited-{via}@example.test"
+        invited = (await client.as_user(owner).call("invite_member", {"email": email, "role": "member"}, via=via)).ok()
+        assert invited["email"] == email, via
+        inputs = {"token": _token_mailed_to(email), "password": PASSWORD, "name": "Invited"}
+        accepted = (await client.anonymous().call("accept_invitation", inputs, via=via)).ok()
+        assert accepted["ok"] is True, via
+
+        user = await _stored_user(email)
+        assert (user.is_test, user.nickname) == (False, None), via
+        membership = await _stored_membership(user.id, organization_id)
+        assert (membership.all_locations, membership.region_id, membership.role) == (True, None, "member"), via
+
+
+async def test_assign_role(plain_client: TestClient) -> None:
+    for via in _doors(plain_client, "assign_role"):
+        owner = await plain_client.users.create(email=f"granter-{via}@example.test", roles=["owner"])
+        target = await plain_client.users.create(email=f"granted-{via}@example.test", is_test=True)
+        inputs = {"user_id": target.id, "role": "admin"}
+        assert (await plain_client.as_user(owner).call("assign_role", inputs, via=via)).ok() == {
+            "user_id": target.id,
+            "role": "admin",
+        }, via
+
+
+async def _owner_and_member(client: TestClient, label: str) -> tuple[User, User, int]:
+    org = await client.orgs.create(f"Team {label}", onboarding_step=2)
+    owner = await client.users.create(email=f"owner-{label}@example.test", org=org, role="owner")
+    member = await client.users.create(email=f"member-{label}@example.test", org=org, role="member", is_test=True)
+    return owner, member, org.id
+
+
+async def test_suspend_and_reinstate(client: TestClient) -> None:
+    for via in _doors(client, "suspend_member"):
+        owner, member, org_id = await _owner_and_member(client, f"suspend-{via}")
+        caller = client.as_user(owner)
+        suspended = (await caller.call("suspend_member", {"user_id": member.id}, via=via)).ok()
+        assert suspended == {"ok": True, "user_id": member.id, "status": "suspended"}, via
+        reinstated = (await caller.call("reinstate_member", {"user_id": member.id}, via=via)).ok()
+        assert reinstated == {"ok": True, "user_id": member.id, "status": "active"}, via
+        membership = await _stored_membership(member.id, org_id)
+        assert (membership.status, membership.all_locations) == ("active", True), via
+
+
+async def test_remove_member(client: TestClient) -> None:
+    for via in _doors(client, "remove_member"):
+        owner, member, org_id = await _owner_and_member(client, f"remove-{via}")
+        removed = (await client.as_user(owner).call("remove_member", {"user_id": member.id}, via=via)).ok()
+        assert removed == {"ok": True, "user_id": member.id}, via
+        async with context(actor=SYSTEM, org=None):
+            assert await Membership.where(user_id=member.id, organization_id=org_id).first() is None, via
+
+
+async def test_list_members_shape_unchanged(client: TestClient) -> None:
+    owner, member, _ = await _owner_and_member(client, "list")
+    for via in _doors(client, "list_members"):
+        rows = (await client.as_user(owner).call("list_members", {}, via=via)).ok()
+        assert [row["user_id"] for row in rows] == [owner.id, member.id], via
+        assert all(set(row) == MEMBER_KEYS for row in rows), (via, rows)
+
+
+# --- app actions that read the extension fields ------------------------------------------------------
+
+
+async def test_reading_extension_fields(client: TestClient) -> None:
+    app = _app()
+    async with context(actor=SYSTEM, org=None):
+        region = app.XaRegion(name="North")
+        await region.save()
+    org = await client.orgs.create("Readers")
+    ada = await client.users.create(email="ada@example.test", org=org, nickname="ada")
+    bob = await client.users.create(email="bob@example.test", org=org, role="member")
+    async with context(actor=SYSTEM, org=None):
+        membership: Any = await Membership.where(user_id=ada.id).first_or_fail()
+        membership.region_id = region.id
+        membership.all_locations = False
+        await membership.save()
+        stored: Any = await User.find_or_fail(ada.id)
+        stored.secret_note = "never shown"
+        await stored.save()
+
+    for action in ("me_user", "my_membership", "test_users"):
+        assert doors_for(client.app, action) == ALL_DOORS, action
+
+    for via in ALL_DOORS:
+        me = (await client.as_user(ada).call("me_user", {}, via=via)).ok()
+        assert (me["id"], me["is_test"], me["nickname"]) == (ada.id, False, "ada"), via
+        assert "secret_note" not in me and "password_hash" not in me, (via, me)
+        mine = (await client.as_user(ada).call("my_membership", {}, via=via)).ok()
+        assert (mine["all_locations"], mine["region_id"]) == (False, region.id), (via, mine)
+        assert (await client.as_user(ada).call("test_users", {}, via=via)).ok() == [], via
+
+    elsewhere = await client.orgs.create("Elsewhere")
+    await client.users.create(email="eve@example.test", org=elsewhere, is_test=True)  # a test account, not a member
+    async with context(actor=SYSTEM, org=None):
+        marked: Any = await User.find_or_fail(bob.id)
+        marked.is_test = True
+        await marked.save()
+
+    for via in ALL_DOORS:  # User is not scoped to an organization: the action keeps to the caller's members
+        found = (await client.as_user(ada).call("test_users", {}, via=via)).ok()
+        assert [(row["id"], row["is_test"]) for row in found] == [(bob.id, True)], (via, found)
+        assert "secret_note" not in found[0], via
+
+
+async def test_graphql_types_carry_extension_fields(client: TestClient) -> None:
+    schema = await client.graphql("{ __schema { queryType { fields { name type { name kind ofType { name } } } } } }")
+    [me_user] = [entry for entry in schema["data"]["__schema"]["queryType"]["fields"] if entry["name"] == "meUser"]
+    type_name = me_user["type"]["name"] or me_user["type"]["ofType"]["name"]
+    found = await client.graphql(
+        "query ($name: String!) { __type(name: $name) { fields { name type { name kind ofType { name } } } } }",
+        {"name": type_name},
+    )
+    fields = {entry["name"]: entry["type"] for entry in found["data"]["__type"]["fields"]}
+    is_test = fields["isTest"]
+    assert "Boolean" in (is_test["name"], (is_test["ofType"] or {}).get("name")), is_test
+    assert "nickname" in fields
+    assert "secretNote" not in fields and "passwordHash" not in fields
+
+
+async def test_check_enforced(client: TestClient) -> None:
+    with pytest.raises(InvalidInput):
+        async with context(actor=SYSTEM, org=None):
+            await Organization(name="Bad", slug="bad", onboarding_step=-1).save()  # pyright: ignore[reportCallIssue]
+    async with context(actor=SYSTEM, org=None):
+        assert await Organization.where(slug="bad").first() is None
+
+
+async def test_sibling_table_pattern(client: TestClient) -> None:
+    app = _app()
+    acme = await client.orgs.create("Acme")
+    other = await client.orgs.create("Other")
+    ada = await client.users.create(email="ada@example.test", org=acme)
+    membership = await _stored_membership(ada.id, acme.id)
+    async with context(actor=SYSTEM, org=acme.id):
+        zone = app.XaZone(name="Dock")
+        await zone.save()
+        link = app.XaMembershipZone(membership_id=membership.id, zone_id=zone.id)
+        await link.save()
+        found = await app.XaMembershipZone.where(membership_id=membership.id).get()
+    assert [(row.membership_id, row.zone_id) for row in found] == [(membership.id, zone.id)]
+    async with context(actor=SYSTEM, org=other.id):
+        assert await app.XaMembershipZone.query().get() == []
+        assert await app.XaMembershipZone.find(link.id) is None
+
+
+async def test_sibling_table_refuses_a_duplicate_pair(client: TestClient) -> None:
+    """The sibling's unique (membership_id, zone_id) index is the database's: a second link of the same pair is
+    refused, and the first stays the only one."""
+    app = _app()
+    acme = await client.orgs.create("Acme")
+    ada = await client.users.create(email="ada@example.test", org=acme)
+    membership = await _stored_membership(ada.id, acme.id)
+    async with context(actor=SYSTEM, org=acme.id):
+        zone = app.XaZone(name="Dock")
+        await zone.save()
+        await app.XaMembershipZone(membership_id=membership.id, zone_id=zone.id).save()
+    with pytest.raises(InvalidInput):
+        async with context(actor=SYSTEM, org=acme.id):
+            await app.XaMembershipZone(membership_id=membership.id, zone_id=zone.id).save()
+    async with context(actor=SYSTEM, org=acme.id):
+        assert len(await app.XaMembershipZone.query().get()) == 1
+
+
+async def test_extension_relations_load_and_set_null(client: TestClient) -> None:
+    """An extension's belongs-to loads through `related()` like a declared one, and `on_delete="set_null"` clears
+    it when the row it points at goes: the membership and the organization stay."""
+    app = _app()
+    org = await client.orgs.create("Linked")
+    ada = await client.users.create(email="ada@example.test", org=org)
+    founder = await client.users.create(email="founder@example.test")
+    async with context(actor=SYSTEM, org=None):
+        region = app.XaRegion(name="North")
+        await region.save()
+        membership: Any = await Membership.where(user_id=ada.id).first_or_fail()
+        membership.region_id = region.id
+        await membership.save()
+        stored_org: Any = await Organization.find_or_fail(org.id)
+        stored_org.created_by_id = founder.id
+        await stored_org.save()
+
+        loaded: Any = await membership.related("region")
+        assert (loaded.id, loaded.name) == (region.id, "North")
+        creator: Any = await stored_org.related("created_by")
+        assert (creator.id, creator.email) == (founder.id, "founder@example.test")
+
+        await region.delete()
+        for own in await Membership.where(user_id=founder.id).get():  # their own organization's: it would refuse
+            await own.delete()
+        await (await User.find_or_fail(founder.id)).delete()
+        after_membership: Any = await Membership.find_or_fail(membership.id)
+        after_org: Any = await Organization.find_or_fail(org.id)
+    assert after_membership.region_id is None
+    assert after_org.created_by_id is None
+
+
+async def test_users_grant_with_extensions(client: TestClient) -> None:
+    """`panther users:grant --organization` (its `_grant`) makes the membership with the extensions' defaults and
+    leaves the user's extension fields as they were."""
+    from bast.cli import _grant  # pyright: ignore[reportPrivateUsage]
+
+    org = await client.orgs.create("Granted", onboarding_step=1)
+    ada = await client.users.create(email="ada@example.test", is_test=True, nickname="ada")
+    message = await _grant(client.app, "ada@example.test", "admin", org.slug)
+    assert message == f"Granted admin to ada@example.test in {org.slug}"
+    membership = await _stored_membership(ada.id, org.id)
+    assert (membership.role, membership.all_locations, membership.region_id) == ("admin", True, None)
+    user = await _stored_user("ada@example.test")
+    assert (user.is_test, user.nickname) == (True, "ada")
+
+
+async def test_users_grant_app_wide_with_a_user_extension(plain_client: TestClient) -> None:
+    from bast.auth.models import UserRole
+    from bast.cli import _grant  # pyright: ignore[reportPrivateUsage]
+
+    ada = await plain_client.users.create(email="ada@example.test", is_test=True)
+    assert await _grant(plain_client.app, "ada@example.test", "editor", None) == "Granted editor to ada@example.test"
+    async with context(actor=SYSTEM, org=None):
+        assert [row.role for row in await UserRole.where(user_id=ada.id).get()] == ["editor"]
+    assert (await _stored_user("ada@example.test")).is_test is True

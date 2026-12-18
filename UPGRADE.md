@@ -330,6 +330,45 @@ only to use them.
 
 See [Store and check money](docs/how-to/money.md).
 
+### Your own fields on User, Organization and Membership (`model_extensions`)
+
+**Likelihood of impact: none.** Nothing changes for an app that does not pass `Bast(model_extensions=...)`.
+Read on only to add columns to Bast's `users`, `organizations` or `memberships` tables.
+
+- An app that attaches extensions migrates once: run `panther migration:create` and `panther migration:run`
+  before you deploy the code that reads the new fields.
+- A `NOT NULL` field whose default is a constant `bool`, `int`, `str` with `max_length`, `Literal` or `str`/`int` enum
+  member gets that value as its database default, so the migration fills the rows already there. Any other default (a `str`
+  with no `max_length`, a factory, a `Decimal`, a `float`, a date, JSON) is not written to the database: on a
+  table with rows, edit the migration to add the column nullable, fill it, then make it `NOT NULL`.
+
+See [Adding fields to User, Organization and Membership](docs/models.md#adding-fields-to-user-organization-and-membership).
+
+### Defaults of User, Organization and Membership factories are checked at first use
+
+**Likelihood of impact: low**, for a test that expects the error when a factory of `User`, `Organization` or
+`Membership` is declared. A default of such a factory that names no field of the model is now a `TypeError` at the
+factory's first `build` or `create`, not when the class is declared, because it may name a field an extension
+adds, which exists only once the app is built. The error is the same; only when it is raised moved. A factory of
+any other model is still checked when it is declared. See [Factories](docs/testing/factories.md).
+
+### A warning for a NOT NULL column added with nothing to fill existing rows
+
+**Likelihood of impact: none.** `panther migration:create` now warns, for every project, when a revision adds a NOT
+NULL column with no database default to a table that already exists, because nothing would fill the rows already
+there. Nothing needs changing in `migrations/env.py`.
+
+### SQL Server: a dropped column with a database default
+
+**Likelihood of impact: low**, and only on SQL Server. A migration written from now on that drops a column with
+a database default says `op.drop_column(..., mssql_drop_default=True)`, so SQL Server drops the default's
+constraint first instead of refusing the drop (error 5074). The other databases ignore the flag. Revisions
+already written are not changed.
+
+- If you edited an earlier revision by hand to drop the constraint, leave it as it is.
+- The flag comes from the `drop_tables_whole` hook in `migrations/env.py`. A project made before that hook
+  existed adds it as in [Migrations](docs/features/database.md#migrations) ("MySQL rollbacks of an old project").
+
 ## 2.0.0a1
 
 These changes are between the development snapshots of `main` and 2.0.0a1. A project started on 2.0.0a1

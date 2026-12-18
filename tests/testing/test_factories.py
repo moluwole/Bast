@@ -6,9 +6,13 @@ from decimal import Decimal
 import pytest
 
 import bast
+from bast import Model
+from bast.auth.models import User
 from bast.database.engine import Database
+from bast.models import registry
 from bast.organizations.models import Organization
 from bast.testing.factories import Factory, Sequence, SubFactory, reset_all_sequences
+from tests.conftest import ALL_FEATURES
 from tests.support.shop_models import Country, Customer, Order
 
 
@@ -138,7 +142,8 @@ def test_callable_default_sees_earlier_fields() -> None:
 
 
 def test_unknown_attribute_fails_at_class_definition() -> None:
-    with pytest.raises(TypeError, match="colour"):
+    """Customer is no model an app can extend, so its factory's defaults are all checked where it is declared."""
+    with pytest.raises(TypeError, match=r"BadFactory\.colour: Customer has no field or relation 'colour'"):
 
         class BadFactory(Factory[Customer]):
             colour = "red"
@@ -150,6 +155,29 @@ def test_unknown_attribute_fails_at_class_definition() -> None:
 
         class NotRelation(Factory[Customer]):
             name = SubFactory(CustomerFactory)
+
+
+def test_unknown_attribute_of_an_extendable_model_fails_at_first_use() -> None:
+    """A User, Organization or Membership default the model does not declare may be an app's extension field,
+    which exists only once the app configures the registry: it is checked at the factory's first use."""
+
+    class TypoUserFactory(Factory[User]):
+        email = "a@example.test"
+        is_tset = True
+
+    with pytest.raises(TypeError, match=r"TypoUserFactory\.is_tset: User has no field or relation 'is_tset'"):
+        TypoUserFactory.build()
+    with pytest.raises(TypeError, match=r"TypoUserFactory\.is_tset: User has no field or relation 'is_tset'"):
+        TypoUserFactory.build(name="Ada")  # every use refuses it, not only the first
+
+
+async def test_unknown_attribute_of_an_extendable_model_fails_at_first_create(database: Database) -> None:
+    class TypoOrgFactory(Factory[Organization]):
+        name = "Acme"
+        is_tset = True
+
+    with pytest.raises(TypeError, match=r"TypoOrgFactory\.is_tset: Organization has no field or relation 'is_tset'"):
+        await TypoOrgFactory.create()
 
 
 def test_helper_methods_are_not_defaults() -> None:
@@ -250,3 +278,114 @@ def test_names_are_exported_lazily() -> None:
     assert bast.testing.Sequence is Sequence
     assert bast.testing.SubFactory is SubFactory
     assert bast.testing.reset_all_sequences is reset_all_sequences
+
+
+class FactoryAccountFields(Model, abstract=True):
+    is_test: bool = False
+
+
+class EarlyUserFactory(Factory[User]):
+    """Declared at import, before any app configures the registry with its extensions, as an app's test
+    factories are."""
+
+    email = Sequence(lambda n: f"early{n}@example.test")
+    password_hash = "x"
+    name = "Ada"
+    is_test = True
+
+
+def test_a_factory_declared_before_configure_takes_an_extension_field() -> None:
+    registry.configure(features=frozenset(ALL_FEATURES), extensions={User: (FactoryAccountFields,)})
+
+    assert getattr(EarlyUserFactory.build(), "is_test") is True
+    assert getattr(EarlyUserFactory.build(is_test=False), "is_test") is False
+
+
+async def test_a_factory_declared_before_configure_creates_with_an_extension_default(database: Database) -> None:
+    registry.configure(features=frozenset(ALL_FEATURES), extensions={User: (FactoryAccountFields,)})
+    async with database.engine.begin() as conn:
+        await conn.run_sync(registry.metadata.drop_all)
+        await conn.run_sync(registry.metadata.create_all)
+
+    user = await EarlyUserFactory.create()
+    async with bast.context(actor=bast.system("test"), org=None):
+        found = await User.query().where(is_test=True).get()
+    assert [record.id for record in found] == [user.id]
+
+
+def test_an_extension_default_is_refused_without_the_extension() -> None:
+    with pytest.raises(TypeError, match=r"EarlyUserFactory\.is_test: User has no field or relation 'is_test'"):
+        EarlyUserFactory.build()
+
+
+def _user_factory() -> type[Factory[User]]:
+    """A User factory naming an extension field: declared once the extension is configured, as an app's
+    factories are once its app is built."""
+
+    class ExtendedUserFactory(Factory[User]):
+        email = Sequence(lambda n: f"user{n}@example.test")
+        password_hash = "x"
+        name = "Ada"
+        is_test = True
+
+    return ExtendedUserFactory
+
+
+def test_a_factory_takes_an_extension_field() -> None:
+    registry.configure(features=frozenset(ALL_FEATURES), extensions={User: (FactoryAccountFields,)})
+    factory = _user_factory()
+
+    assert getattr(factory.build(), "is_test") is True
+    assert getattr(factory.build(is_test=False), "is_test") is False
+
+
+async def test_a_factory_creates_a_record_with_an_extension_field(database: Database) -> None:
+    registry.configure(features=frozenset(ALL_FEATURES), extensions={User: (FactoryAccountFields,)})
+    async with database.engine.begin() as conn:
+        await conn.run_sync(registry.metadata.drop_all)
+        await conn.run_sync(registry.metadata.create_all)
+    factory = _user_factory()
+
+    user = await factory.create(is_test=False)
+    async with bast.context(actor=bast.system("test"), org=None):
+        found = await User.query().where(is_test=False).get()
+    assert [record.id for record in found] == [user.id]
+
+
+def test_factories_import_no_builtin_model() -> None:
+    """Defining a factory imports neither `bast.auth.models` nor `bast.organizations.models`: an app with auth
+    off may declare its own `User`, and a factory for it is checked at class definition like any other."""
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    code = (
+        "import sys\n"
+        "from bast import Model, field\n"
+        "from bast.testing.factories import Factory\n"
+        "class Plain(Model):\n"
+        "    name: str = field(max_length=40)\n"
+        "    class Meta:\n"
+        "        global_model = True\n"
+        "class PlainFactory(Factory[Plain]):\n"
+        "    name = 'x'\n"
+        "loaded = [m for m in ('bast.auth.models', 'bast.organizations.models') if m in sys.modules]\n"
+        "assert not loaded, loaded\n"
+        "class User(Model):\n"
+        "    handle: str = field(max_length=40)\n"
+        "    class Meta:\n"
+        "        global_model = True\n"
+        "class UserFactory(Factory[User]):\n"
+        "    handle = 'x'\n"
+        "try:\n"
+        "    class TypoFactory(Factory[User]):\n"
+        "        handel = 'x'\n"
+        "except TypeError as exc:\n"
+        "    assert 'has no field or relation' in str(exc), exc\n"
+        "else:\n"
+        "    raise AssertionError('an app User is not extendable: its typo is refused at class definition')\n"
+        "assert 'bast.auth.models' not in sys.modules\n"
+    )
+    repo = Path(__file__).resolve().parents[2]
+    done = subprocess.run([sys.executable, "-c", code], cwd=repo, capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr

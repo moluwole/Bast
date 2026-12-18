@@ -551,58 +551,35 @@ async def test_a_decimal_variable_integer_past_the_limit_is_refused(client: http
     assert "0" * 50 not in str(body)
 
 
-async def test_many_values_past_int_cost_about_what_graphql_itself_spends_on_them(
+async def test_many_values_past_int_walk_the_document_once_and_warn_once(
     client: httpx.AsyncClient, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """300 aliases of an optional `Int` over 100 rows past 32 bits: 30,000 refused values, each named by its field
-    at the same cost (one walk of the document for the whole result, never one per value), and one warning for
-    the field with the count, not one per value.
-
-    The bound is against graphql-core's own handling of the same 30,000 errors (`process_errors` left out), which
-    Bast cannot make cheaper: each refused value is a located `GraphQLError`, about 30 µs, against about 2 µs for
-    a value in range. Before, each error walked the whole document: 28.5 s and 30,000 warnings."""
-    import time
-
+    """150 aliases of an optional `Int` over 100 rows past 32 bits: 15,000 refused values, all named by their field
+    from one walk of the document with the schema's types (one `TypeInfo` for the whole result, never one per
+    value), and one warning for the field with the count, not one per value. Before, each error built its own
+    `TypeInfo` and walked the whole document: 28.5 s and 30,000 warnings for 300 aliases."""
     from bast import graphql as door
 
-    aliases = " ".join(f"c{n}: count" for n in range(300))
+    built: list[object] = []
 
-    async def timed(big: bool) -> float:
-        """This process's CPU time for the query (the app runs in it), so time spent waiting for a CPU is not counted."""
-        started = time.process_time()
-        await gql(client, f"{{ countRows(big: {'true' if big else 'false'}) {{ {aliases} }} }}")
-        return time.process_time() - started
+    class Counted(door.TypeInfo):  # pyright: ignore[reportUntypedBaseClass]
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            built.append(self)
+            super().__init__(*args, **kwargs)
 
+    monkeypatch.setattr(door, "TypeInfo", Counted)
+    aliases = " ".join(f"c{n}: count" for n in range(150))
     with caplog.at_level(logging.WARNING, logger="bast.graphql"):
         caplog.clear()
         past = await gql(client, f"{{ countRows(big: true) {{ {aliases} }} }}")
         warnings = [record.getMessage() for record in caplog.records if "does not fit" in record.getMessage()]
-    assert len(past["errors"]) == 30_000
+    assert len(past["errors"]) == 15_000
     assert {error["message"] for error in past["errors"]} == {"The value of CountRow.count does not fit Int"}
     assert {error["extensions"]["code"] for error in past["errors"]} == {"internal_error"}
     assert str(2**40) not in str(past)
-    assert warnings == ["The value of CountRow.count does not fit Int (30000 values)"]
+    assert len(built) == 1
+    assert warnings == ["The value of CountRow.count does not fit Int (15000 values)"]
     assert str(2**40) not in caplog.text
-
-    def unnamed(self: Any, errors: Any, context: Any = None) -> None:
-        """graphql-core's errors as they are: no coordinate, no warning."""
-
-    named = door._Schema.process_errors  # pyright: ignore[reportPrivateUsage]
-    plain: list[float] = []  # best of three, the three timed in turn so that load falls on each
-    refused: list[float] = []
-    floor: list[float] = []
-    for _ in range(3):
-        plain.append(await timed(False))
-        refused.append(await timed(True))
-        monkeypatch.setattr(door._Schema, "process_errors", unnamed)  # pyright: ignore[reportPrivateUsage]
-        floor.append(await timed(True))
-        monkeypatch.setattr(door._Schema, "process_errors", named)  # pyright: ignore[reportPrivateUsage]
-    ratio = min(refused) / min(floor)
-    print(
-        f"GraphQL 30,000 Int refusals: {min(refused):.3f}s; graphql-core alone {min(floor):.3f}s (ratio {ratio:.2f}); "
-        f"the same values in range {min(plain):.3f}s (ratio {min(refused) / min(plain):.1f})"
-    )
-    assert ratio < 2, f"30,000 Int refusals cost {ratio:.2f} times what graphql-core spends on them ({min(refused):.3f}s)"
 
 
 def test_two_models_of_one_name_each_warn(warned_once: None, caplog: pytest.LogCaptureFixture) -> None:

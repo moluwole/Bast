@@ -89,7 +89,8 @@ what each door sends and takes.
 - **`AsString`**: a marker, `Annotated[Decimal, AsString]`. The value is a GraphQL `String`, not the
   `Decimal` scalar, in a model's field, its create and update arguments and its list filter; REST, MCP and the
   WebSocket send it as any `Decimal`. It is the one explicit conversion of a number to a
-  string.
+  string. On any type but `Decimal` it is a `ConfigurationError`, on a model field and on an action's parameter
+  or result alike.
 
 The names `Int32` and `AsString` are provisional and may change before 2.0.0. An annotation carries at most one
 of the three: `api_marker` raises `ConfigurationError` for two.

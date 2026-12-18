@@ -160,8 +160,12 @@ class Ledger(Model):
 - **`Annotated[Decimal, AsString]`** shows a `Decimal` as a GraphQL `String` instead of the `Decimal`
   scalar, for a client whose tooling has no custom scalars: in the field, in create and update, and in the list
   filter alike (the action still gets a `Decimal`). REST, MCP and the WebSocket send it as they send any `Decimal`.
-  It is the one explicit conversion of a number to a string: no door does it on its own. On a model it goes
-  on a `Decimal` field only.
+  It is the one explicit conversion of a number to a string: no door does it on its own. It goes on a
+  `Decimal` only: on any other type, a model field, an action's parameter or its result (a nested class's field
+  included) stops the app at start-up with a `ConfigurationError`.
+
+A marker is the one item of its `Annotated`: `Annotated[int, Int32, Field(ge=0)]` on a model field is refused,
+as `Annotated[int, Field(ge=0)]` is, since the `Field` would be lost.
 
 `Int32` and `AsString` are provisional names: they may change before 2.0.0, and only `bast.types` holds them.
 

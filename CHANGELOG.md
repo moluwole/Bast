@@ -228,7 +228,8 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   "format": "int64", "pattern": "^-?[0-9]+$"}`. `Annotated[int, Int32]` accepts GraphQL's 32-bit `Int` for a
   field, and `Annotated[Decimal, AsString]` shows a `Decimal` as a GraphQL `String`, the one explicit
   conversion. `api_marker` reads the marker of an annotation and `parse_bigint` reads a `BigInt`. They work on
-  model fields, action parameters and results; no column changes. `Int32` and `AsString` are provisional names.
+  model fields, action parameters and results; no column changes. `AsString` on any type but `Decimal`, and a
+  marker beside other `Annotated` metadata on a model field, are a `ConfigurationError`. `Int32` and `AsString` are provisional names.
   See [Numbers](https://bast.readthedocs.io/en/latest/models/#numbers-bigint-int32-and-asstring).
 - **A start-up warning for model `int` fields GraphQL shows as `Int`** (17tnw2bujnp). With the GraphQL door on,
   each model field declared plain `int` (a 64-bit column) logs one warning on `bast.graphql`, once per process,

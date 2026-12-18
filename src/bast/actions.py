@@ -28,6 +28,7 @@ import typing
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, field, is_dataclass
+from decimal import Decimal
 from typing import (
     TYPE_CHECKING,
     Annotated,
@@ -284,8 +285,10 @@ def _build_spec(cls: type[Action]) -> ActionSpec:
             fields[field_name] = (ref | None, None) if optional else (ref, ...)
         else:
             _refuse_held_record(annotation, where)
+            _refuse_misplaced_as_string(annotation, where)
             field_name = param.name
             fields[field_name] = (annotation, ... if param.default is param.empty else param.default)
+    _refuse_misplaced_as_string(hints["return"], f"{label}.handle return type")
     names = [f"{p}_id" if p in record_params else p for p in (param.name for param in params[2:])]
     duplicates = sorted({n for n in names if names.count(n) > 1})
     if duplicates:
@@ -819,6 +822,52 @@ def _held_record(annotation: Any, holder: type | None, seen: set[type]) -> tuple
         if found is not None:
             return found
     return None
+
+
+def _refuse_misplaced_as_string(annotation: Any, where: str) -> None:
+    """ConfigurationError when `AsString` marks anything but a `Decimal` in a parameter's or result's type (in a
+    union, a container or a field of an object class, at any depth), as a model field refuses it: on an `int` it
+    would make the GraphQL type `String` while every other door sends the number."""
+    if _as_string_misplaced(annotation, set()):
+        raise ConfigurationError(
+            f"{where}: AsString marks a Decimal only (`Annotated[Decimal, AsString]`), not any other type"
+        )
+
+
+def _shown_as_string(metadata: Any) -> bool:
+    from bast.types import ApiMarker  # on use: the kernel takes no feature module at import
+
+    return any(isinstance(item, ApiMarker) and item.kind == "string" for item in metadata)
+
+
+def _as_string_misplaced(annotation: Any, seen: set[type]) -> bool:
+    """Whether `AsString` marks a type other than `Decimal` anywhere inside `annotation`: through unions,
+    containers, `Annotated`, type aliases and the fields of object classes (each class walked once; a Bast model's
+    own fields are checked when it is declared)."""
+    from bast import output_types  # on use: the kernel takes no feature module at import
+
+    if isinstance(annotation, typing.TypeAliasType):
+        return _as_string_misplaced(annotation.__value__, seen)
+    origin = get_origin(annotation)
+    if origin is Literal:
+        return False
+    args = get_args(annotation)
+    if origin is Annotated:
+        if _shown_as_string(annotation.__metadata__) and args[0] is not Decimal:
+            return True
+        args = args[:1]
+    if any(_as_string_misplaced(arg, seen) for arg in args):
+        return True
+    if _is_model(annotation) or not output_types.is_object_output(annotation) or annotation in seen:
+        return False
+    cls = cast(type, annotation)
+    seen.add(cls)
+    for item in output_types.object_fields(cls) or ():  # None: unresolvable, reported elsewhere
+        if _shown_as_string(getattr(item.info, "metadata", None) or ()) and item.annotation is not Decimal:
+            return True  # a Pydantic field's own `Annotated` items are in its `FieldInfo`
+        if _as_string_misplaced(item.annotation, seen):
+            return True
+    return False
 
 
 def _words(name: str) -> list[str]:

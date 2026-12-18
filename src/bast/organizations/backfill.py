@@ -34,7 +34,7 @@ import re
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from alembic.autogenerate import render_python_code
 from alembic.config import Config
@@ -47,8 +47,12 @@ from sqlalchemy import Column, Table, UniqueConstraint
 from sqlalchemy.types import TypeEngine
 
 from bast._dialects import NAIVE_UTC
+from bast.errors import ConfigurationError
 from bast.models import registry
 from bast.models.migrate import is_utc_now_default, render_item, utc_now_sql
+
+if TYPE_CHECKING:
+    from bast.models.extensions import Extensions
 
 ORGANIZATION_COLUMN = "organization_id"
 MESSAGE = "organizations backfill"
@@ -61,11 +65,14 @@ def write_backfill(config: Config, features: frozenset[str], name: str, slug: st
     `features` are the app's (with `organizations`); the registry is configured for them again on
     return, with the app's public ids."""
     public_ids = registry.configured_public_ids()
+    extensions = registry.configured_extensions()
     try:
-        before = _tables(features - {"organizations"}, public_ids)
-        after = _tables(features, public_ids)
+        before = _tables(features - {"organizations"}, public_ids, extensions)
+        after = _tables(features, public_ids, extensions)
     finally:
-        registry.configure(features=features, public_ids=public_ids)
+        registry.configure(features=features, public_ids=public_ids, extensions=extensions)
+    organization_values = _extension_values("Organization", extensions)
+    membership_values = _extension_values("Membership", extensions)
     upgrade, downgrade, tenant_tables = _bodies(before, after)
     script = ScriptDirectory.from_config(config).generate_revision(rev_id(), MESSAGE, head="head")
     assert script is not None  # generate_revision returns None only from a revision hook
@@ -80,6 +87,10 @@ def write_backfill(config: Config, features: frozenset[str], name: str, slug: st
         preferred_roles=PREFERRED_ROLES,
         naive_utc=sorted(NAIVE_UTC),
         utc_now_sql=utc_now_sql(),
+        organization_values=organization_values,
+        membership_values=membership_values,
+        organization_columns=_columns_code(organization_values),
+        membership_columns=_columns_code(membership_values),
         upgrade=_indent(upgrade),
         downgrade=_indent(downgrade),
     )
@@ -87,9 +98,47 @@ def write_backfill(config: Config, features: frozenset[str], name: str, slug: st
     return path
 
 
-def _tables(features: frozenset[str], public_ids: str | None = None) -> dict[str, Table]:
-    """The tables (in dependency order) of the registry configured for `features` (and `public_ids`)."""
-    registry.configure(features=features, public_ids=public_ids)
+def _extension_values(name: str, extensions: "Extensions") -> dict[str, object]:
+    """The values the migration writes into the extension columns of the `name` rows it inserts (the
+    organization, the memberships): each NOT NULL column with no database default gets its constant Python
+    default. A default the migration cannot write as a constant (a factory, a Decimal, a date, JSON...) is
+    refused with a `ConfigurationError` naming the field, before anything is written."""
+    from bast.models.extensions import constant_default, entries
+
+    model = registry.models.get(name)
+    if model is None:
+        return {}
+    info = model.__bast__
+    values: dict[str, object] = {}
+    for column, spec in info.extension_fields.items():
+        if spec.nullable or column in info.extension_server_defaults:
+            continue
+        found, value = constant_default(spec)
+        if not found:
+            owner = next(
+                (each.__name__ for each in extensions.get(model, ()) if any(entry.attr == column for entry in entries(each))),
+                "an extension",
+            )
+            raise ConfigurationError(
+                f"{name}.{column} (from {owner}): the backfill inserts {name} rows and must write this NOT NULL "
+                f"field's default as a constant; give it a constant default the database can store, or make it "
+                "nullable"
+            )
+        values[column] = value
+    return values
+
+
+def _columns_code(values: dict[str, object]) -> str:
+    """The `sa.column(...)` arguments naming the extension columns the migration writes (after the others)."""
+    return "".join(f"\n    sa.column({column!r})," for column in values)
+
+
+def _tables(
+    features: frozenset[str], public_ids: str | None = None, extensions: "Extensions | None" = None
+) -> dict[str, Table]:
+    """The tables (in dependency order) of the registry configured for `features` (and `public_ids`, and the
+    app's `extensions`: a target whose feature is off is skipped)."""
+    registry.configure(features=features, public_ids=public_ids, extensions=extensions)
     return {table.name: table for table in registry.metadata.sorted_tables}
 
 
@@ -281,6 +330,9 @@ ORGANIZATION_SLUG = {organization_slug!r}
 TENANT_TABLES = {tenant_tables!r}
 PREFERRED_ROLES = {preferred_roles!r}
 DEFAULT_ROLE = "member"
+# The app's extension fields with no database default, and the constant each inserted row gets.
+ORGANIZATION_VALUES = {organization_values!r}
+MEMBERSHIP_VALUES = {membership_values!r}
 # Dialect facts, written when this migration was (it imports nothing from Bast).
 NAIVE_UTC = frozenset({naive_utc!r})  # timestamps are stored as naive UTC
 UTC_NOW_SQL = {utc_now_sql!r}  # the database's current UTC time, per dialect
@@ -314,7 +366,7 @@ organizations = sa.table(
     sa.column("name", sa.String()),
     sa.column("slug", sa.String()),
     sa.column("created_at", sa.DateTime(timezone=True)),
-    sa.column("updated_at", sa.DateTime(timezone=True)),
+    sa.column("updated_at", sa.DateTime(timezone=True)),{organization_columns}
 )
 memberships = sa.table(
     "memberships",
@@ -322,7 +374,7 @@ memberships = sa.table(
     sa.column("organization_id", sa.BigInteger()),
     sa.column("role", sa.String()),
     sa.column("created_at", sa.DateTime(timezone=True)),
-    sa.column("updated_at", sa.DateTime(timezone=True)),
+    sa.column("updated_at", sa.DateTime(timezone=True)),{membership_columns}
 )
 users = sa.table("users", sa.column("id", sa.BigInteger()), sa.column("created_at", sa.DateTime(timezone=True)))
 user_roles = sa.table(
@@ -355,7 +407,7 @@ def _insert_organization() -> int:
     bind = op.get_bind()
     bind.execute(
         organizations.insert().values(
-            name=ORGANIZATION_NAME, slug=ORGANIZATION_SLUG, created_at=now, updated_at=now
+            name=ORGANIZATION_NAME, slug=ORGANIZATION_SLUG, created_at=now, updated_at=now, **ORGANIZATION_VALUES
         )
     )
     return bind.execute(
@@ -389,7 +441,7 @@ def _memberships_for_users(organization_id: int, existing: set[str]) -> None:
             dropped = ", ".join(sorted(r for r in held if r != role))
             print(f"User {{user_id}} keeps the role {{role}} in the organization (dropped: {{dropped}})")
         rows.append({{"user_id": user_id, "organization_id": organization_id, "role": role,
-                      "created_at": now, "updated_at": now}})
+                      "created_at": now, "updated_at": now, **MEMBERSHIP_VALUES}})
     if rows:
         bind.execute(memberships.insert(), rows)
         # Each membership is its user's original one: it dates from the user, so it is no newer than the

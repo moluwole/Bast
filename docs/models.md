@@ -371,6 +371,267 @@ A public id declared on a base is inherited like any field: declare
 `uid` instead of generating one. Other unique fields of a tenant model are unique per organization,
 but a public id is unique across the whole table; see [Public ids](#public-ids).
 
+## Adding fields to User, Organization and Membership
+
+`User` (the [`auth`](features/auth.md) feature), `Organization` and `Membership` (the
+[`organizations`](features/organizations.md) feature) are Bast's models, and you cannot subclass them. You can
+add columns to their tables: declare the fields on an abstract model, and attach it with
+`Bast(model_extensions=...)`.
+
+```python
+# models/accounts.py
+from datetime import datetime
+
+from bast import Check, Model, field
+from bast.auth.models import User
+
+
+class AccountFields(Model, abstract=True):
+    is_test: bool = False
+    phone_number: str | None = field(default=None, max_length=32)
+
+
+class OrganizationFields(Model, abstract=True):
+    created_by: User | None = field(on_delete="set_null")
+    onboarding_step: int = 0
+
+    class Meta:
+        checks = [Check("onboarding_step >= 0", name="onboarding_step_positive")]
+
+
+class MembershipFields(Model, abstract=True):
+    all_locations: bool = True
+    last_active_at: datetime | None = None
+```
+
+<!-- skip: next "needs the project's models, policies and actions packages" -->
+```python
+# app.py
+from bast import Bast
+from bast.auth.models import User
+from bast.organizations.models import Membership, Organization
+from models.accounts import AccountFields, MembershipFields, OrganizationFields
+
+app = Bast(
+    modules=["models", "policies", "actions"],
+    model_extensions={User: AccountFields, Organization: OrganizationFields, Membership: MembershipFields},
+)
+```
+
+The `users` table now has `is_test` and `phone_number`, `organizations` has `created_by_id` and
+`onboarding_step`, and `memberships` has `all_locations` and `last_active_at`. Run `panther migration:create`
+to add them. A value can also be a tuple or list of abstract models: their fields come after the model's own,
+in that order.
+
+There is no `config/app.py` setting for this: that file is read before your models are imported. Pass the
+argument to `Bast()`; `panther run` and the migrations load that app, so both see it.
+
+### Rules for extension fields
+
+- **The keys are `User`, `Organization` and `Membership` themselves**, imported from `bast.auth.models` and
+  `bast.organizations.models`. Any other key is refused. `User` needs the `auth` feature, `Organization` and
+  `Membership` need `organizations`, and all three need `database`:
+  `model_extensions: User needs the 'auth' feature, which is off`.
+- **A value is an abstract model** (`class X(Model, abstract=True)`). A concrete model, a plain class, or one
+  model attached twice to the same key is refused.
+- **An extension adds new names only.** A name the model already has (a field, a relation, a `<relation>_id`
+  column), or that another of its extensions already added, is refused, even when declared the same way:
+  `User.email (from AccountFields): User already has email; an extension adds new fields only`.
+- **Every field is nullable or has a default.** Bast creates these rows itself, and knows nothing of your
+  fields: `register` (a user, and with `organizations` an organization and a membership), `accept_invitation`
+  (a user, and a membership), `panther users:grant` (a membership) and the test seed `client.users.create`. A
+  `NOT NULL` field without a default, such as `phone: str`, is refused, and so is a belongs-to without `| None`:
+  `User.phone (from AccountFields): an extension field must be nullable or have a default, because Bast creates
+  User rows itself`.
+- **`Meta` holds only `indexes` and `checks`.** They are added after the model's own, and their names are made
+  from its table (`ck_organizations_onboarding_step_positive`). Any other option belongs to the model:
+  `AccountFields.Meta.expose: an extension can set only indexes and checks; User owns expose`.
+- **A check names only your fields.** A check on one of the model's own columns would refuse rows Bast's own
+  actions write, so it is refused: `OnlyActive.Meta.checks: the check only_active names status, a column of
+  Membership that Bast writes; an extension check may name only extension fields`. The model's public id
+  column counts as its own. The check is best effort: its SQL is read word by word, outside quoted strings
+  (with and without backslash escapes), so `status` in `tier <> 'status'` is fine, but a function or keyword
+  spelled like one of the model's columns is refused too, and SQL it cannot read as words is not checked.
+- **No `organization_id`.** All three models are shared by every organization, so it is refused.
+- **A belongs-to can point at a global model or another of Bast's models** (`created_by: User | None` above),
+  but not at a model whose rows belong to one organization: a tenant model, or a global model with an
+  `organization_id` or a belongs-to `Organization` (`Membership`, `ApiKey`, `Invitation`, or one of yours). See
+  [Linking to an organization's records](#linking-to-an-organizations-records). The check looks only at the
+  target's own declaration: a direct `organization_id` or belongs-to `Organization`. A target that reaches one
+  organization only through another model (a global `Badge` with `membership: Membership`, say) is not refused, so
+  check such links yourself.
+- **No `on_delete="cascade"`.** Deleting one row it points at would delete `User`, `Organization` or
+  `Membership` rows, which every organization shares: `Organization.created_by (from OrganizationFields):
+  on_delete='cascade' is refused: deleting one User would delete Organization rows, which every organization
+  shares; use on_delete='set_null' or on_delete='restrict'`. Use `set_null` or `restrict`.
+- **A plain `<name>_id: int` column is not checked.** It is a number with no foreign key, so none of the
+  belongs-to rules above apply to it, and nothing keeps it pointing at a row.
+
+### Defaults and migrations
+
+`panther migration:create` adds the columns to the existing tables. A `NOT NULL` field whose default is a
+constant also gets that value as its database default, so the migration fills the rows already there: every
+existing user gets `is_test` false. That holds for a `bool`, an `int`, a `str` with `max_length` and a `Literal`, and for an enum member
+whose value is an `int` or a `str` (`kind: str = field(default=Kind.RETAIL, max_length=16)`).
+
+The other defaults are not written to the database: a `str` with no `max_length` (a `TEXT` column, on which
+MySQL and MariaDB refuse a default), a factory such as `uuid4`, a `Decimal`, a `float`, a date and JSON. Bast
+still fills them on the rows it creates. But adding such a `NOT NULL` column to a table that has rows fails, so
+the migration needs a data step: add the column nullable, fill it, then make it `NOT NULL`. The last step goes
+through `batch_alter_table`, because SQLite cannot change a column in place; the other databases run it as a
+plain `ALTER`.
+
+```python
+# migrations/versions/..._add_organization_notes.py, edited by hand
+import sqlalchemy as sa
+from alembic import op
+
+
+def upgrade() -> None:
+    op.add_column("organizations", sa.Column("notes", sa.Text(), nullable=True))
+    op.execute("UPDATE organizations SET notes = ''")
+    with op.batch_alter_table("organizations") as batch:
+        batch.alter_column("notes", existing_type=sa.Text(), nullable=False)
+```
+
+`panther migration:create` warns when the revision adds such a column with nothing to fill the rows already
+there: `WARNING: existing rows need a value for column organizations.notes: give it a database default or fill
+it in the revision`. Every project gets it, whatever its `migrations/env.py`.
+
+Changing an extension's constant default later writes no migration: autogenerate does not compare database
+defaults. Change the column's database default by hand in a revision
+(`op.alter_column("users", "is_test", server_default="1")`), or leave it: Bast fills the new default on the rows
+it creates either way.
+
+If a `User` extension links to `Organization` and an `Organization` extension links to `User` (as
+`created_by` above does), the two tables point at each other. A migration that creates both tables (a new
+project's first) then has a foreign-key cycle, and SQLAlchemy warns that it cannot sort them. Move one of the two
+foreign keys out of its `create_table` into an `op.create_foreign_key` after both tables by hand (what
+`use_alter=True` does), or add one of the links in a later migration. Adding the links to tables that already
+exist has no cycle: each is its own `add_column` and foreign key.
+
+**Turning `organizations` on later.** [`panther organizations:backfill`](features/organizations.md) writes the migration that inserts the
+first organization and a membership for every user. A `NOT NULL` extension field of `Organization` or
+`Membership` with no database default gets its Python default in those rows, written into the migration as a
+constant: a `bool`, an `int`, a `float`, a `str`, None or an enum member's value. Any other default (a factory, a
+`Decimal`, a date, JSON) is refused when the migration is written:
+`Membership.token (from MembershipFields): the backfill inserts Membership rows and must write this NOT NULL
+field's default as a constant; give it a constant default the database can store, or make it nullable`.
+
+Taking an extension or a field away drops its column at the next `migration:create`, with the usual warning.
+
+### Reading the fields
+
+The fields are fields of the model, in code and on every door:
+
+- **As attributes.** `user.is_test` works on any loaded `User`. Your type checker does not know about it, so
+  write `cast(AccountFields, user).is_test` for pyright.
+- **In queries.** `User.query().where(is_test=True)`, `order_by("onboarding_step")` and the rest take them
+  like any field. `User`, `Organization` and `Membership` are shared by every organization, so their queries
+  are not scoped to the caller's organization: an action must filter by `ctx.organization_id` itself, as below.
+- **In your actions' outputs.** An action that returns a `User`, a `Membership` or a list of them shows the
+  fields on REST, GraphQL and MCP. A field declared `hidden=True` is never shown.
+
+```python
+from typing import cast
+
+from bast import Action, Actor, Context, policy
+from bast.auth.models import User
+from bast.organizations.models import Membership
+
+
+@policy("users.test_accounts")
+def see_test_accounts(actor: Actor, record: object | None = None) -> bool:
+    return actor.has_role("owner")
+
+
+class TestAccounts(Action):
+    """The members of the caller's organization marked as test accounts, oldest first."""
+
+    policy = "users.test_accounts"
+    mutates = False
+
+    async def handle(self, ctx: Context) -> list[User]:
+        members = await Membership.where(organization_id=ctx.organization_id).get()
+        member_ids = [member.user_id for member in members]
+        return await User.query().where(id__in=member_ids, is_test=True).order_by("id").get()
+
+
+def is_test_account(user: User) -> bool:
+    return cast(AccountFields, user).is_test
+```
+
+Bast's own outputs keep their shape: `list_members`, the tokens `register` and `login` answer, and the API-key
+listings show none of your fields. Loading your fields with the caller (`ctx.user`, `ctx.membership`), and a
+`membership_check` that receives the `Membership`, come in a later release. Until then, load the row in your
+action: `await User.find_or_fail(int(ctx.actor.id))`.
+
+### Linking to an organization's records
+
+Bast has no many-to-many relation. To link a membership to many records of its organization (the warehouses a
+member may work in, say), declare a tenant model with two belongs-tos and a unique pair. Put the "all of them"
+switch on the `Membership` extension: `all_locations` above.
+
+```python
+from bast import Index, Model, field
+from bast.organizations.models import Membership
+
+
+class Warehouse(Model):
+    name: str = field(max_length=100)
+
+
+class MembershipLocation(Model):
+    membership: Membership
+    warehouse: Warehouse
+
+    class Meta:
+        indexes = [Index("membership_id", "warehouse_id", unique=True, name="uq_membership_locations_pair")]
+```
+
+`MembershipLocation` is a tenant model, so Bast scopes it to the caller's organization like any other, and
+puts `organization_id` first in the index (the generated name would pass the 63-character limit, hence
+`name=`). A tenant model may point at `Membership`, which is global. An action reads it like this:
+
+```python
+from typing import cast
+
+from bast import Action, Actor, Context, policy
+from bast.errors import PolicyDenied
+
+
+@policy("warehouses.open")
+def open_warehouse(actor: Actor, record: object | None = None) -> bool:
+    return actor.type == "user"
+
+
+class OpenWarehouse(Action):
+    """Open a warehouse the caller may work in."""
+
+    policy = "warehouses.open"
+    mutates = False
+
+    async def handle(self, ctx: Context, warehouse: Warehouse) -> Warehouse:
+        assert ctx.actor.id is not None
+        member = await Membership.where(user_id=int(ctx.actor.id), organization_id=ctx.organization_id).first_or_fail()
+        if cast(MembershipFields, member).all_locations:
+            return warehouse
+        if await MembershipLocation.where(membership_id=member.id, warehouse_id=warehouse.id).count() == 0:
+            raise PolicyDenied("You do not work in this warehouse")
+        return warehouse
+```
+
+The other direction, a `warehouse: Warehouse | None` on the `Membership` extension, is refused when the app
+starts. `Membership` is shared by every organization, so nothing would keep the link inside one: a membership of
+Acme could point at another organization's warehouse. Bast says so, and points here:
+
+```text
+ConfigurationError: Membership.warehouse (from MembershipFields): Warehouse belongs to one organization, and
+Membership is shared by all of them, so nothing would keep this link inside one organization. Link them the
+other way: a tenant model with membership: Membership and warehouse: Warehouse (see "Linking to an
+organization's records" in docs/models.md)
+```
+
 ## Exposing a model over the API
 
 A model with no `expose` is internal: your actions can use it, but it has no endpoints. Each

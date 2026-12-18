@@ -428,6 +428,13 @@ leave it empty, on every database. On SQL Server the index is filtered (`WHERE <
 because SQL Server otherwise treats NULL as one value. A tenant model's per-organization key on such a
 field works the same way.
 
+On SQL Server a column's database default is a constraint of its own, and SQL Server refuses to drop a column
+that has one (error 5074). So a migration that drops such a column writes
+`op.drop_column(..., mssql_drop_default=True)`, which drops the constraint first; the other databases ignore
+the flag. This comes from the `drop_tables_whole` hook in `migrations/env.py`: a project made by `panther new`
+has it, and an older project adds it as shown under "MySQL rollbacks of an old project" below.
+Revisions already written are not changed.
+
 **A database made before this release.** None of this is automatic, and `migration:create` writes nothing
 for it:
 

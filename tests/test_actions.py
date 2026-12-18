@@ -143,8 +143,8 @@ def test_bad_handle_signatures_raise() -> None:
     async def id_clash(self: Any, ctx: Context, order: Order, order_id: int) -> None: ...
     def not_async(self: Any, ctx: Context) -> None: ...
 
-    handles: tuple[Any, ...] = (star_args, star_kwargs, unannotated, no_return, no_ctx, list_of_models, model_with_default,
-                                id_clash, not_async)
+    handles: list[Any] = [star_args, star_kwargs, no_return, no_ctx, list_of_models, model_with_default, id_clash, not_async]
+    handles.append(unannotated)  # pyright: ignore[reportUnknownArgumentType]  (the missing annotation under test)
     for handle in handles:
         with pytest.raises(ConfigurationError):
             _declare(handle)

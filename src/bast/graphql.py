@@ -216,7 +216,7 @@ from bast.doors import (
 from bast.errors import BastError, Busy, ConfigurationError, InvalidInput, TooLarge, public_code
 from bast.hooks import Caller, get_hooks
 from bast.json_depth import too_deep, too_deep_message
-from bast.types import ApiMarker, api_marker, bigint_text, parse_bigint
+from bast.types import BIGINT_MAX, BIGINT_MIN, INT32_MAX, INT32_MIN, ApiMarker, api_marker, bigint_text, parse_bigint
 from bast.output_types import bare, contains_object_output, has_serializer, is_object_output, object_fields, reshapes, serializes_itself
 from bast.output_types import typeddict_required_keys, valid_graphql_name
 from bast.output_types import is_typeddict as _is_typeddict
@@ -342,7 +342,7 @@ class ScalarUnfit(TypeError):
         self.scalar = scalar
 
 
-_INT_RULE: Final = "an Int is a whole number from -2147483648 to 2147483647"
+_INT_RULE: Final = f"an Int is a whole number from {INT32_MIN} to {INT32_MAX}"
 _INT_REFUSED: Final = "Int cannot represent"
 """How graphql-core's own `Int` (`graphql.type.scalars`) begins every refusal, of an argument, a variable or a
 result. `Int` stays graphql-core's (a type named `Int` cannot be redefined), so its refusals are recognised by this
@@ -426,9 +426,7 @@ def _serialize_decimal(value: object) -> str:
     raise TypeError(f"Expected a Decimal, got {type(value).__name__}")
 
 
-_BIGINT_RULE: Final = (
-    "a BigInt is a whole number from -9223372036854775808 to 9223372036854775807, as a string or an integer"
-)
+_BIGINT_RULE: Final = f"a BigInt is a whole number from {BIGINT_MIN} to {BIGINT_MAX}, as a string or an integer"
 
 
 def _parse_bigint(value: object) -> int:

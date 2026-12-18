@@ -797,7 +797,7 @@ def _triage_files(baseline_path: Path, folders: list[Path], matrix: Path) -> int
             continue
         try:
             again = needs_second_attempt(json.loads(results.read_text()), baseline)
-        except (ValueError, KeyError, TypeError) as exc:
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:  # not a results file
             _say(f"{leg['name']}: unreadable results ({exc!r}): not measured again")
             continue
         _say(f"{leg['name']}: {'only too-slow rows, so measured once more' if again else 'not measured again'}")

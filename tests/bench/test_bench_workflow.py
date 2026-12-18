@@ -32,9 +32,11 @@ def test_each_shard_names_itself_in_its_artifact() -> None:
 
 def test_retry_legs_can_only_come_from_the_shards_results() -> None:
     jobs = _jobs()
-    assert jobs["retry"]["strategy"]["matrix"] == "${{ fromJSON(needs.triage.outputs.matrix) }}"  # no list of its own
+    # no list of its own (and an empty one if triage died before writing its outputs)
+    assert jobs["retry"]["strategy"]["matrix"] == """${{ fromJSON(needs.triage.outputs.matrix || '{"include": []}') }}"""
     assert set(jobs["retry"]["needs"]) == {"shard", "triage"}
-    assert "needs.triage.outputs.any == 'true'" in jobs["retry"]["if"]
+    assert jobs["retry"]["if"] == "${{ !cancelled() && needs.triage.outputs.any == 'true' }}"
+    assert jobs["triage"]["if"] == "${{ !cancelled() }}"  # after a failed shard the others may still need a retry
     assert jobs["triage"]["needs"] == "shard"
     triage = _step("triage", "Pick the shards to measure once more")
     assert "bench.ladder.report triage" in triage["run"] and "GITHUB_OUTPUT" in triage["run"]
@@ -78,6 +80,6 @@ def test_every_shard_finished(shards: str, triage: str, retries: str, any_: str,
 
 
 def test_the_documented_thresholds_are_the_code_s() -> None:
-    header = WORKFLOW.read_text()
-    assert f"below {report.SLOW_RUNNER:g} of\n# its reference rate" in header
+    header = " ".join(line.lstrip("# ") for line in WORKFLOW.read_text().splitlines() if line.startswith("#"))
+    assert f"below {report.SLOW_RUNNER:g} of its reference rate" in header
     assert f"the drop is at most {report.SLOW_RUNNER_DROP:.0%}" in header

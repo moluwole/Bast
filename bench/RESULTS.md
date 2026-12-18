@@ -828,7 +828,7 @@ model. Rung 1 too slow in both attempts, both on slow runners, prints `SLOW-RUNN
 run, and does not fail. One normal-speed attempt that is too slow, or a drop beyond 15%, still fails. Only rung 1 is
 excused, because only there does the ratio follow the runner's speed (correlation 0.73 with the log of FastAPI's rate;
 -0.24 to +0.27 on the other rows). Nothing is excused when half or more of the first attempt's rows ran below 0.75 of
-their reference (at most 3 of 12 did in those 82 runs): the rates, not the runners, moved (a slower FastAPI release,
+their reference (at most 3 of 12 did in those 82 runs; one slow runner on the rungs 1-3 shard can account for up to 5): the rates, not the runners, moved (a slower FastAPI release,
 which the ladder installs unpinned, or a slower harness), and a NOTE says to re-take them. Without `reference_rates`,
 no runner counts as slow and the gate is as strict as before. Every too-slow line names the rival's rate, its share of
 the reference and the runner's CPU model. `tests/bench/test_ladder_call_budget.py`, which counts Bast's Python calls
@@ -842,7 +842,7 @@ runners per run, against a baseline of 1.077:
   stale or high baseline pick, which is what failed rung 1 in December.
 - **Catch rate on rung 1:** a drop of 12% is caught 17% of the time against 24% without it; 15% and beyond, 78% and
   100% either way. Elsewhere nothing changes. If the second attempt's runner tends to share the first's speed class
-  (the data has too few pairs to say), the loss at 12% grows: about 11% against 28% at a correlation of 0.5.
+  (the data has too few pairs to say), the loss at 12% grows: about 14% against 28% at a correlation of 0.5.
 
 To re-baseline: run bench.yml on the integration branch (`workflow_dispatch`), download the `bench-results` artifact
 of that run (never of a pull request's run, whose numbers come from the pull request's code) and commit its

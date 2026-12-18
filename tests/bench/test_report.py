@@ -1208,3 +1208,16 @@ def test_triage_refuses_a_shard_file_that_is_not_a_leg(tmp_path: Path) -> None:
 def test_triage_matrix_is_one_line(tmp_path: Path) -> None:
     _triage(tmp_path, tight(), _shard_folder(tmp_path, "slow", _halve(tight(), *QUOTE)))
     assert "\n" not in (tmp_path / "matrix.json").read_text().strip()  # it goes to $GITHUB_OUTPUT as one line
+
+
+@pytest.mark.parametrize("content", ["{not json", "[]", "null", json.dumps({"meta": {"kind": "cache"}, "results": {}})])
+def test_triage_skips_unreadable_or_cache_results(tmp_path: Path, content: str) -> None:
+    folder = _shard_folder(tmp_path, "odd", None)
+    (folder / "bench-results.json").write_text(content)
+    assert _triage(tmp_path, tight(), folder) == (0, [])
+
+
+def test_triage_against_a_cache_baseline_measures_nothing_again(tmp_path: Path) -> None:
+    baseline = tight()
+    baseline["meta"]["kind"] = "cache"
+    assert _triage(tmp_path, baseline, _shard_folder(tmp_path, "slow", _halve(tight(), *QUOTE))) == (0, [])

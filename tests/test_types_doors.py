@@ -273,6 +273,7 @@ UNIONS: list[tuple[str, dict[str, Any], str, Any]] = [
     ("bigint_or_line", {}, f'"{LOW}"', str(LOW)),
     ("bigint_or_line", {"line": True}, f'{{"minor":"{LOW}","amount":"1"}}', {"minor": str(LOW), "amount": "1"}),
     ("bigint_pair", {}, f'["{TOP}",7]', [str(TOP), 7]),
+    ("bigint_named", {}, f'["1000","{2**62}"]', ["1000", str(2**62)]),
 ]
 
 
@@ -308,7 +309,7 @@ async def test_graphql_writes_a_bigint_in_a_json_value_as_a_string(
     assert (await client.call(action, {}, via="rest")).ok() == rest
 
 
-@pytest.mark.parametrize("via", ["websocket", "internal"])
+@pytest.mark.parametrize("via", ["websocket", "internal", "graphql"])
 async def test_bigint_in_a_union_or_tuple_on_the_other_doors(client: TestClient, via: Via) -> None:
     for action, inputs, _, data in UNIONS:
         assert (await client.call(action, inputs, via=via)).ok() == data, action

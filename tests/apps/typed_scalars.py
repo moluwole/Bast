@@ -11,7 +11,8 @@ a union or a fixed tuple, `bigint_by_name` in a dict, and `bigint_tallied` in th
 class; `bigint_none` answers `None` where a `BigInt` is declared.
 `echo_small` echoes an `Annotated[int, Int32]`; `count_rows` answers 100 rows of an optional `int`, past 32 bits
 when asked. `computed_decimal` and `computed_line` answer a decimal they compute, of a given length written out (the
-1,000-character limit). `decimal_shapes` takes decimals as dict keys, in a named tuple and in a deque."""
+1,000-character limit). `decimal_shapes` takes decimals as dict keys, in a named tuple and in a deque; `bigint_named` answers a named tuple
+holding a `BigInt`."""
 
 from collections import deque
 from decimal import Decimal
@@ -354,3 +355,21 @@ class DecimalShapes(Action):
         queued: deque[Decimal] | None = None,
     ) -> int:
         return len(keyed or {}) + (0 if pair is None else 2) + len(queued or ())
+
+
+class AmountAndCount(NamedTuple):
+    """A `Decimal` and a `BigInt`, as a named tuple."""
+
+    amount: Decimal
+    tally: BigInt
+
+
+class BigintNamed(Action):
+    """Answer a named tuple of a `Decimal` and a `BigInt`."""
+
+    policy = "public"
+    tool = True
+    mutates = False
+
+    async def handle(self, ctx: Context) -> AmountAndCount:
+        return AmountAndCount(Decimal("1E+3"), 2**62)

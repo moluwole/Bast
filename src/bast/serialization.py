@@ -579,6 +579,8 @@ class _Converter:
             return self.leaf("Decimal")
         if is_model_class(tp):
             return self.leaf("record")
+        if _is_named_tuple(tp):  # written as the fixed tuple of its fields
+            return self.compile(tuple[_named_tuple_fields(tp)])  # pyright: ignore[reportInvalidTypeArguments]
         if isinstance(tp, type) and _plain_json_leaf(tp):
             return self.leaf("json")
         if isinstance(tp, type) and is_object_output(tp):
@@ -856,9 +858,21 @@ def is_bigint_marker(metadata: Any) -> bool:
     return isinstance(metadata, BigIntSpec)
 
 
+def _is_named_tuple(tp: Any) -> bool:
+    return isinstance(tp, type) and hasattr(tp, "_fields") and issubclass(tp, tuple)
+
+
+def _named_tuple_fields(tp: Any) -> tuple[Any, ...]:
+    """The annotations of a named tuple's fields, in order (`Any` for one not annotated: `collections.namedtuple`)."""
+    hints = typing.get_type_hints(tp, include_extras=True)
+    names: tuple[str, ...] = tp._fields
+    return tuple(hints.get(name, Any) for name in names)
+
+
 def holds_bigint(tp: Any) -> bool:
-    """Whether an annotation holds a `BigInt` anywhere outside an object class (at its root, in a `list`, a `dict`
-    or a union): its result is then rendered by a `JsonRenderer`, so a door writes the base-10 string."""
+    """Whether an annotation holds a `BigInt` anywhere outside an object class (at its root, in a `list`, a `dict`,
+    a union or a named tuple): its result is then rendered by a `JsonRenderer`, so a door writes the base-10
+    string."""
     pending: list[Any] = [tp]
     seen: set[int] = set()
     while pending:
@@ -873,6 +887,9 @@ def holds_bigint(tp: Any) -> bool:
             continue
         if isinstance(current, typing.TypeAliasType):
             pending.append(current.__value__)
+            continue
+        if _is_named_tuple(current):
+            pending.extend(_named_tuple_fields(current))
             continue
         pending.extend(typing.get_args(current))
     return False

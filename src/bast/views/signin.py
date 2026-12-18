@@ -37,10 +37,10 @@ from bast.errors import InvalidInput, PolicyDenied, Unauthenticated
 from bast.hooks import get_hooks
 from bast.models.query import BIGINT_MAX
 from bast.settings import get_settings
+from bast.views import sessions as session_clock
 from bast.views.cookies import cookie_header, hash_id
 from bast.views.models import BrowserSession as BrowserSession  # registers the session model with `auth`
 from bast.views.pages import Page, PageSpec, Redirect, Rendered, local_path
-from bast.views import sessions as session_clock
 from bast.views.sessions import new_record, remembered_lifetime, store
 
 SIGN_OUT_PATH: Final = "/sign-out"
@@ -74,13 +74,19 @@ def _calling_user(ctx: Context) -> int:
 
 
 async def _start(
-    ctx: Context, user_id: int, organization_id: int | None, replaced: str | None, *, remember: bool = False
+    ctx: Context,
+    user_id: int,
+    organization_id: int | None,
+    replaced: str | None,
+    *,
+    remember: bool = False,
+    carry: bool = False,
 ) -> StartedSession:
     """Store a new session for the locked user `user_id` in `organization_id`, deleting `replaced` and the user's
     ended sessions; in the current action's transaction. With `remember`, the session lasts `remembered_lifetime`
-    and its cookie persists that long. A remembered `replaced` session of the same user is carried over: the new
-    one is remembered too and keeps its expiry, its cookie persisting for the seconds left (a renewal or a switch
-    never extends a sign-in)."""
+    and its cookie persists that long. With `carry` (a renewal or a switch, never a sign-in), a remembered `replaced`
+    session of the same user is carried over: the new one is remembered too and keeps its expiry, its cookie
+    persisting for the seconds left, so neither extends a sign-in."""
     user = await locked_user(ctx, user_id)
     if user is None or not account_live(user):
         raise Unauthenticated("Invalid email or password")
@@ -88,13 +94,14 @@ async def _start(
     sessions = store()
     now = session_clock.utcnow()
     keeps: datetime | None = None
-    if replaced is not None:
+    if replaced is not None and carry:
         old = await sessions.load(replaced, "organizations" in get_hooks().features)
         if old is not None and old[0].user_id == user_id and old[0].remembered:
             keeps = _aware(old[0].expires_at)
             if keeps <= now:
                 raise Unauthenticated("Your session has ended; sign in again")
             remember = True
+    if replaced is not None:
         await sessions.delete(replaced)
     await sessions.delete_stale(user_id, now, settings.session_idle_timeout, generation_of(user))
     session_id, record = new_record(
@@ -176,7 +183,7 @@ class RenewSession(Action):
     async def handle(
         self, ctx: Context, replaced_session: SessionHash, organization: Annotated[int | None, Field(default=None, ge=1, le=BIGINT_MAX)]
     ) -> StartedSession:
-        return await _start(ctx, _calling_user(ctx), organization, replaced_session)
+        return await _start(ctx, _calling_user(ctx), organization, replaced_session, carry=True)
 
 
 class SwitchOrganization(Action):
@@ -196,7 +203,7 @@ class SwitchOrganization(Action):
         if not found or await allowed_role(user_id, organization, found[0].role) is None:
             # Suspended, soft-deleted, of a soft-deleted organization, or refused: the same as no membership.
             raise PolicyDenied("You are not a member of this organization")
-        return await _start(ctx, user_id, organization, replaced_session)
+        return await _start(ctx, user_id, organization, replaced_session, carry=True)
 
 
 OWN_ACTIONS: Final = ("sign_in", "sign_out", "renew_session", "switch_organization")

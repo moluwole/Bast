@@ -8,9 +8,10 @@ organization pages act in, a CSRF secret, the last-seen time and the absolute ex
 **The cookie** is `__Host-bast_session`, `HttpOnly; Secure; SameSite=Lax; Path=/`, with no `Domain` and no
 `Max-Age` (the server enforces the timeouts), unless the browser was signed in with "keep me signed in"
 (`remember`): then its `Max-Age` is the session's whole life, `REMEMBER_SESSION_MAX_AGE` (or
-`SESSION_ABSOLUTE_TIMEOUT` unset), and so is the session's absolute expiry; such a session is exempt from `SESSION_IDLE_TIMEOUT`. A session that
-replaces one (`renew_session` after a password change, `switch_organization`) keeps a remembered one's expiry and
-"remembered", with `Max-Age` the seconds left, so neither extends a sign-in. Only when `DEBUG` is on and `APP_URL` is plain http on `localhost`,
+`SESSION_ABSOLUTE_TIMEOUT` unset), and so is the session's absolute expiry; such a session is exempt from
+`SESSION_IDLE_TIMEOUT`. A session that replaces one (`renew_session` after a password change,
+`switch_organization`; never a new sign-in) keeps a remembered one's expiry and "remembered", with `Max-Age` the
+seconds left, so neither extends a sign-in. Only when `DEBUG` is on and `APP_URL` is plain http on `localhost`,
 `127.0.0.1` or `[::1]` is it `bast_session` without `Secure`, which a browser refuses for a `__Host-` name. That is
 decided from the settings, never from the request.
 
@@ -236,7 +237,9 @@ class DatabaseSessions:
         table = BrowserSession.__table__
         idle_since = now - timedelta(seconds=idle_timeout)
         result = await current_context().session.execute(
-            delete(table).where((table.c.expires_at <= now) | ((table.c.last_seen_at <= idle_since) & (table.c.remembered == false())))
+            delete(table).where(
+                (table.c.expires_at <= now) | ((table.c.last_seen_at <= idle_since) & (table.c.remembered == false()))
+            )
         )
         return int(getattr(result, "rowcount", 0) or 0)
 

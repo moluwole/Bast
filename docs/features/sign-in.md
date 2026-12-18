@@ -96,7 +96,8 @@ that long. A remembered session is exempt from `SESSION_IDLE_TIMEOUT`: it lasts 
 
 A password change or an organization switch starts a new session for the browser. When the old one was remembered,
 so is the new one, and it keeps the old one's expiry: its cookie's `Max-Age` is the seconds left. Neither ever
-extends a sign-in, so a switch made a second before the end still ends with it.
+extends a sign-in, so a switch made a second before the end still ends with it. A new sign-in in the same browser starts afresh: it
+is remembered only if its own box is ticked, and then for a full `REMEMBER_SESSION_MAX_AGE`.
 
 ## The audit log
 

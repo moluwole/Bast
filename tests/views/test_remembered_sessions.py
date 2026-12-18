@@ -51,6 +51,8 @@ def clock(monkeypatch: pytest.MonkeyPatch) -> Iterator[Clock]:
 
 async def _sign_in(page: httpx.AsyncClient, email: str = "owner@x.io", remember: bool = True) -> httpx.Response:
     form = await page.get("/sign-in")
+    if form.status_code != 200:  # signed in already: the sign-in page sends the browser on; any form has a token
+        form = await page.get("/change-password")
     data = {"email": email, "password": PASSWORD, "next": "/", "_csrf": csrf_from(form.text)}
     if remember:
         data["remember"] = "on"
@@ -223,3 +225,37 @@ async def test_a_password_change_keeps_remembered_and_the_expiry(tmp_path: Path,
             max_age = _max_age(changed)
             assert max_age is not None and max_age <= REMEMBER - 600 + 2
 
+
+
+# --- a fresh sign-in starts afresh, whatever cookie the browser still holds ---------------------------------------
+
+
+async def test_an_unticked_sign_in_over_a_remembered_cookie_is_not_remembered(tmp_path: Path) -> None:
+    async for app in built_app(tmp_path, remember_session_max_age=REMEMBER, session_idle_timeout=IDLE):
+        await make_world()
+        async with browser(app) as page:
+            await _sign_in(page, remember=True)
+            again = await _sign_in(page, remember=False)
+            [session] = await _sessions()
+            assert not session.remembered and _max_age(again) is None
+
+
+async def test_a_ticked_sign_in_over_a_remembered_cookie_gets_a_fresh_lifetime(tmp_path: Path, clock: Clock) -> None:
+    async for app in built_app(tmp_path, remember_session_max_age=REMEMBER, session_idle_timeout=IDLE):
+        await make_world()
+        async with browser(app) as page:
+            await _sign_in(page, remember=True)
+            clock.advance(3600)
+            again = await _sign_in(page, remember=True)
+            [session] = await _sessions()
+            assert session.remembered and _max_age(again) == REMEMBER
+
+
+async def test_a_sign_in_over_an_expired_remembered_cookie_signs_in(tmp_path: Path, clock: Clock) -> None:
+    async for app in built_app(tmp_path, remember_session_max_age=REMEMBER, session_idle_timeout=IDLE):
+        await make_world()
+        async with browser(app) as page:
+            await _sign_in(page, remember=True)
+            clock.advance(REMEMBER + 5)
+            await _sign_in(page, remember=False)  # a correct password is never refused for an old cookie
+            assert "owner@x.io" in (await page.get("/")).text

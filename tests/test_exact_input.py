@@ -299,3 +299,15 @@ def test_a_field_of_a_form_is_settled_for_its_own_type() -> None:
     assert (type(amount), str(amount)) == (Decimal, "0.10")
     assert (type(rate), rate) == (float, 2e-308)
     assert [type(item) for item in unknown] == [float]
+
+
+def test_a_multipart_json_part_is_settled_for_the_whole_input() -> None:
+    """The `_json` part holds the input's own fields, so it is settled as a whole body is, not as one field."""
+    from bast.uploads.multipart import BASE_FIELD, _value  # pyright: ignore[reportPrivateUsage]
+
+    model = create_model("Input", amount=(Decimal, ...), rate=(float, ...))
+    whole = _value(BASE_FIELD, '{"amount": 12345678901234567.89, "rate": 2e-308}', 64, model)
+    field = _value("amount", "0.10", 64, model)
+    assert (type(whole["amount"]), str(whole["amount"])) == (Decimal, "12345678901234567.89")
+    assert (type(whole["rate"]), whole["rate"]) == (float, 2e-308)
+    assert (type(field), str(field)) == (Decimal, "0.10")

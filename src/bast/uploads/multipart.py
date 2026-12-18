@@ -274,13 +274,16 @@ def _value(name: str, text: str, max_depth: int, exact: "type[BaseModel] | None"
     """A form field's value: its JSON when it parses, else the string itself; InvalidInput for JSON nested
     past `max_depth` (`REQUEST_MAX_JSON_DEPTH`), before it is decoded. With `exact`, the input model of an action
     whose input holds a `Decimal`, each number with a fraction is read from its text into what the model reads for
-    the field `name` (`bast._json.exact_field`), and JSON too costly to read so is refused
-    (`bast._json.TOO_COSTLY_MESSAGE`)."""
+    the field `name` (`bast._json.exact_field`; for the `_json` part, the whole input: `exact_input`), and JSON
+    too costly to read so is refused (`bast._json.TOO_COSTLY_MESSAGE`)."""
     if too_deep(text, max_depth):
         raise InvalidInput(too_deep_message(max_depth), details={name: "Nested too deeply"})
     try:
         value = _json.loads(text, exact_fractions=exact is not None)
-        return value if exact is None else _json.exact_field(exact, name, value)
+        if exact is None:
+            return value
+        # the `_json` part holds the input's fields themselves; any other field is one of them
+        return _json.exact_input(exact, value) if name == BASE_FIELD else _json.exact_field(exact, name, value)
     except _json.JSONTooCostly:
         pass
     except _json.JSONDecodeError:

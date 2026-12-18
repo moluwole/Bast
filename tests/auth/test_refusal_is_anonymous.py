@@ -516,10 +516,9 @@ async def test_a_push_the_marked_callers_policy_refuses_is_dropped_not_an_error(
     assert [record.getMessage() for record in caplog.records if record.levelno >= logging.ERROR] == []
 
 
-
 @pytest.mark.parametrize("first", [True, False], ids=["after_an_opted_in_app", "first"])
 def test_each_app_build_decides_whether_policies_track_the_checked_actor(
-    settings: Settings, tmp_path: Path, first: bool
+    settings: Settings, tmp_path: Path, fresh_process: None, first: bool
 ) -> None:
     """Only an app with an opted-in step pays for `credential_refusal()` in policies; one built after it in the
     same process does not inherit it (the rung 1 call budget, tests/bench/test_ladder_call_budget.py)."""

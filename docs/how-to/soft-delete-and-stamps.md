@@ -336,8 +336,30 @@ Bast's own `User`, `Organization` and `Membership` are `SoftDelete` models. Each
 
     - Its members and API keys are refused on every door with the configured `ORGANIZATION_REFUSAL`, so its
       rows cannot be reached. Open realtime connections in it close at once.
-    - Its API keys are refused while it is deleted. Restoring the organization brings them back as they were,
-      with its memberships. Revoke a key yourself if it should not come back. This may change before 2.0.0.
+    - Its API keys are kept, and refused while it is deleted. So are its members' sessions, refresh tokens and
+      MCP tokens there. A restore turns them all back on at once, as they were, with its memberships.
+    - To restore it without its old API keys and MCP tokens working, delete them before the restore. No door can
+      do this, because every caller acting in a deleted organization is refused, so do it in code that runs as
+      the system:
+
+      ```python
+      from bast import context, system
+      from bast.auth import ApiKey
+      from bast.mcp.tokens import McpToken
+      from bast.organizations import Organization
+
+
+      async def restore_without_old_keys(organization_id: int) -> None:
+          async with context(actor=system("restore"), org=None):
+              organization = await Organization.only_deleted().where(id=organization_id).first_or_fail()
+              for key in await ApiKey.where(organization_id=organization_id).get():
+                  await key.delete()
+              for token in await McpToken.where(organization_id=organization_id).get():
+                  await token.delete()
+              await organization.restore()
+      ```
+
+      Leave out the `McpToken` loop in an app without the `mcp` feature. Issue new keys after the restore.
     - Under `ORGANIZATION_REFUSAL=forbidden`, an API key of a deleted organization gets "This API key's
       organization has been deleted". Only a holder of the key sees it. Under `not_found` the answer is the
       usual one.

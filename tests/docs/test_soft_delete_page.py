@@ -196,3 +196,74 @@ def test_the_force_delete_blockers_named_on_the_pages_are_every_built_in_key_wit
         text = " ".join((REPO / page).read_text(encoding="utf-8").split())
         missing += [(page, phrase) for phrase in wanted if phrase not in text]
     assert missing == []
+
+
+RESTORE_APP = '''
+from bast import Bast, Settings
+
+app = Bast(
+    modules=["restoring"],
+    features=["database", "auth", "organizations", "mcp"],
+    settings=Settings(database_url="sqlite+aiosqlite:///docs.db", app_key="docs-restore-key-at-least-32-bytes-long!"),
+)
+'''
+
+RESTORE_RUN = '''
+import asyncio, json
+from bast import context
+from bast._context import system
+from bast.auth import ApiKey, User, new_api_key
+from bast.mcp.tokens import McpToken
+from bast.models import registry
+from bast.organizations import Membership, Organization
+from app import app
+from restoring import restore_without_old_keys
+
+SYSTEM = system("docs")
+
+
+async def main():
+    async with app.database.engine.begin() as conn:
+        await conn.run_sync(registry.metadata.create_all)
+    async with context(actor=SYSTEM, org=None):
+        ada = User(email="ada@example.com", password_hash="x", name="Ada")
+        await ada.save()
+        acme = Organization(name="Acme", slug="acme")
+        await acme.save()
+        await Membership(user_id=ada.id, organization_id=acme.id, role="owner").save()
+        _, prefix, secret_hash = new_api_key()
+        key = ApiKey(name="ci", prefix=prefix, secret_hash=secret_hash, role="owner", organization_id=acme.id)
+        await key.save()
+        await McpToken(user_id=ada.id, organization_id=acme.id, name="laptop", prefix="mcpx1", secret_hash="0" * 64).save()
+        await acme.soft_delete()
+    await restore_without_old_keys(acme.id)
+    async with context(actor=SYSTEM, org=None):
+        live = not (await Organization.find_or_fail(acme.id)).is_deleted
+        keys = await ApiKey.where(organization_id=acme.id).count()
+        tokens = await McpToken.where(organization_id=acme.id).count()
+        members = await Membership.where(organization_id=acme.id).count()
+    print(json.dumps([live, keys, tokens, members]))
+
+
+asyncio.run(main())
+'''
+
+
+def _restore_example() -> str:
+    blocks = [b for b in UNTITLED_BLOCK.findall(PAGE.read_text(encoding="utf-8")) if "def restore_without_old_keys(" in b]
+    assert len(blocks) == 1, "step 24 shows how to restore an organization without its old keys once"
+    lines = blocks[0].splitlines()
+    indent = min(len(line) - len(line.lstrip()) for line in lines if line.strip())
+    return "\n".join(line[indent:] for line in lines) + "\n"
+
+
+def test_the_restore_without_old_keys_example_deletes_them_before_the_restore(tmp_path: Path) -> None:
+    """No door can act in a deleted organization, so the page's system-context snippet is the way to revoke its API
+    keys and members' MCP tokens there before a restore turns them back on: run as it stands on the page."""
+    (tmp_path / "restoring.py").write_text(_restore_example(), encoding="utf-8")
+    (tmp_path / "app.py").write_text(RESTORE_APP, encoding="utf-8")
+    (tmp_path / "run.py").write_text(RESTORE_RUN, encoding="utf-8")
+    result = subprocess.run([sys.executable, "run.py"], capture_output=True, text=True, cwd=tmp_path, timeout=120)
+    assert result.returncode == 0, result.stderr
+    live, keys, tokens, members = json.loads(result.stdout.strip().splitlines()[-1])
+    assert (live, keys, tokens, members) == (True, 0, 0, 1)

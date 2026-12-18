@@ -45,8 +45,10 @@ of these tables now selects or filters on it.
   read only `email_verified`. Inactive callers were already refused before any policy ran, so only code that
   calls `bast.auth.is_verified` itself sees the change.
 - **An organization's API keys come back with it.** A soft delete of an organization revokes nothing: its API keys
-  are refused while it is deleted, and work again, as they were, once it is restored. Revoke a key yourself if
-  it should not come back. This may change before 2.0.0.
+  are kept and refused while it is deleted, and a restore turns them back on at once, as they were, with its
+  members' sessions and tokens. To restore an organization without its old keys working, delete them first, in
+  code that runs as the system: no door can act in a deleted organization. See
+  [The built-in models](docs/how-to/soft-delete-and-stamps.md#the-built-in-models).
 
 See [The built-in models](docs/how-to/soft-delete-and-stamps.md#the-built-in-models).
 

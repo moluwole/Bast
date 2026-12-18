@@ -270,6 +270,20 @@ async def test_a_typed_result_is_the_same_type_on_a_hit(shop: ModuleType):
         assert result.amount == Decimal("10.50")
 
 
+async def test_a_bigint_result_is_an_int_on_a_hit(shop: ModuleType):
+    from bast._context import Actor
+    from bast.actions import registry as actions
+    from bast.pipeline import run_action
+
+    org, _ = await make_member("ada@x.io")
+    owner = Actor(type="user", id="1", roles=frozenset({"owner"}))
+    first = await run_action(actions["memo_big_total"], {}, actor=owner, organization_id=org, via="internal")
+    second = await run_action(actions["memo_big_total"], {}, actor=owner, organization_id=org, via="internal")
+    assert shop.CALLS["big_total"] == 1
+    assert [type(first), type(second)] == [int, int]
+    assert first == second == 2**63 - 1
+
+
 async def _run_twice(shop: ModuleType, name: str) -> list[Any]:
     from bast._context import Actor
     from bast.actions import registry as actions

@@ -14,7 +14,8 @@ import math
 import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
-from typing import Any, Final
+from decimal import Decimal
+from typing import Any, Final, cast
 
 from bast import _json
 from bast._action_chain import ActionCall, ActionMiddleware, CallNext
@@ -26,7 +27,7 @@ from bast.errors import RateLimited, RateLimitUnavailable
 from bast.hooks import AuditRecord, get_hooks
 from bast.rate_limits.limits import RateLimit
 from bast.rate_limits.store import MICROS, Hit, StoreUnavailable
-from bast.rate_limits.table import LimiterConfig
+from bast.rate_limits.table import LimiterConfig, decimal_input_keys
 
 logger = logging.getLogger("bast.rate_limits")
 
@@ -53,6 +54,8 @@ class CallInfo:
     """The client's address the door resolved through the trusted proxies: what `by="ip"` counts."""
     input: Mapping[str, Any] = field(repr=False)
     audited: bool
+    decimal_inputs: frozenset[str] = frozenset()
+    """The input keys of fields that take a `Decimal` (`table.decimal_input_keys`): counted by value."""
 
 
 def _header(headers: Mapping[str, str], name: str) -> str | None:
@@ -89,6 +92,41 @@ def _encode(value: object) -> str:
         return json.dumps(value, sort_keys=True, default=str)
     except (TypeError, ValueError):
         return f"repr:{value!r}"
+
+
+def decimal_key(value: Decimal) -> str:
+    """One text for each value however it is written (the owner's ruling, G39 round 5: a limit keyed on an input
+    groups requests, so `12.5`, `12.50` and `1.25E+1` must not count apart, nor `0`, `-0` and `0E+5`): the
+    digits with trailing zeros dropped, in `str`'s form, which keeps an exponent rather than writing it out
+    (`1E+999`), so the text is never longer than the value's own digits and exponent. No context is used:
+    nothing is rounded, however many digits."""
+    if value.is_zero():
+        return "0"
+    sign, digits, exponent = value.as_tuple()
+    end = len(digits)
+    while digits[end - 1] == 0:
+        end -= 1
+    return str(Decimal((sign, digits[:end], cast(int, exponent) + len(digits) - end)))
+
+
+def _as_decimal(raw: object) -> Decimal | None:
+    """`raw`, an input sent for a field that takes a `Decimal`, as the finite `Decimal` validation reads it
+    from (the exact `Decimal` a door read from a JSON number, a decimal string, an integer, a float); None for
+    anything else, which is then counted as any value is."""
+    try:
+        if isinstance(raw, Decimal):
+            value = raw
+        elif isinstance(raw, str):
+            value = Decimal(raw.strip())
+        elif isinstance(raw, int) and not isinstance(raw, bool):
+            value = Decimal(raw)
+        elif isinstance(raw, float):
+            value = Decimal(str(raw))
+        else:
+            return None
+    except (ArithmeticError, ValueError):
+        return None
+    return value if value.is_finite() else None
 
 
 def limit_timings(limit: RateLimit) -> tuple[float, float]:
@@ -149,6 +187,10 @@ class _Parts:
         raw = self._call.input.get(name)
         if raw is None:
             return None
+        if name in self._call.decimal_inputs:
+            value = _as_decimal(raw)
+            if value is not None:
+                return (part, decimal_key(value))
         if isinstance(raw, str):
             return (part, raw.strip().casefold())
         return (part, _encode(raw))
@@ -263,8 +305,11 @@ def rate_limit_middleware(limiter: Limiter, specs: Iterable[ActionSpec]) -> Acti
 
     It refuses only before `call_next()`: a refusal raised after it would not be answered for an action that
     mutates (it has committed). Whether a refusal is audited is read from the served specs once, here, so a
-    call costs a dict lookup."""
-    audited = {spec.name: spec.mutates or spec.audit_reads for spec in specs}
+    call costs a dict lookup; so are the input keys of each action's `Decimal` fields, counted by value."""
+    served = tuple(specs)
+    audited = {spec.name: spec.mutates or spec.audit_reads for spec in served}
+    decimals = {spec.name: keys for spec in served if (keys := decimal_input_keys(spec.input_model))}
+    none: frozenset[str] = frozenset()
 
     async def rate_limit(call: ActionCall, call_next: CallNext) -> Any:
         await limiter.check(
@@ -278,6 +323,7 @@ def rate_limit_middleware(limiter: Limiter, specs: Iterable[ActionSpec]) -> Acti
                 client_address=call.client_address,
                 input=call.input,
                 audited=audited.get(call.action, True),  # doors run served specs only; unknown: audit
+                decimal_inputs=decimals.get(call.action, none),
             )
         )
         return await call_next()

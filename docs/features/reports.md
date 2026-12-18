@@ -109,7 +109,7 @@ field. A report an MCP client may use is marked as any action is (`tool = True`)
 
 The answer is a `ReportData`. It always has `report` (the report's name), `kind`, `generated_at`,
 `truncated` and `columns` (the key, label and type of each column). A value of each column is spelled
-as everywhere in Bast: a decimal as a string, a date in ISO-8601. The rest depends on the shape.
+as everywhere in Bast: a decimal as a string without an exponent (`"1000"`, not `"1E+3"`), a date in ISO-8601. The rest depends on the shape.
 
 ### Rows
 

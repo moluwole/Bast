@@ -4,6 +4,7 @@ subscribers of that id; events keep their order; and a subscription that falls b
 1013."""
 
 import asyncio
+import logging
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -1005,3 +1006,47 @@ async def test_a_batch_received_is_cut_to_what_one_sender_message_holds(
         await until(lambda: len(held) == 1)
         assert held[0]["messages"] == alerts[:2]
         assert "cut to 2" in caplog.text
+
+
+# --- a value past its scalar's range ----------------------------------------------------------------
+
+
+async def test_an_int_past_32_bits_fails_its_field_by_name(client: TestClient, caplog: pytest.LogCaptureFixture) -> None:
+    """An event whose `Int` field holds a value GraphQL's `Int` cannot represent fails that field as the named
+    `internal_error` (`Order.ownerId`), as over HTTP: the value is in neither the frame nor the log."""
+    owner, buyer, _ = await team(client)
+    order = await place(client, buyer, "tea")
+    async with graphql(client, owner) as socket:
+        id = await socket.subscribed("subscription { orderUpdated { id ownerId } }")
+        with caplog.at_level(logging.WARNING, logger="bast.graphql"):
+            await call(client, owner, "reassign_order", order_id=order, owner_id=2**40)
+            received = await socket.frame()
+    assert received["type"] == "next" and received["id"] == id, received
+    (error,) = received["payload"]["errors"]
+    assert error["extensions"]["code"] == "internal_error"
+    assert error["message"] == "The value of Order.ownerId does not fit Int"
+    assert str(2**40) not in str(received)
+    assert "Order.ownerId" in caplog.text
+    assert str(2**40) not in caplog.text
+
+
+async def test_each_event_past_32_bits_logs_one_warning(client: TestClient, caplog: pytest.LogCaptureFixture) -> None:
+    """The field under 50 aliases, over two events: each event's frame names the field, and each event logs one
+    warning (`_Schema.process_errors` runs once per event), never one per alias."""
+    owner, buyer, _ = await team(client)
+    order = await place(client, buyer, "tea")
+    aliases = " ".join(f"o{n}: ownerId" for n in range(50))
+    async with graphql(client, owner) as socket:
+        await socket.subscribed(f"subscription {{ orderUpdated {{ id {aliases} }} }}")
+        with caplog.at_level(logging.WARNING, logger="bast.graphql"):
+            caplog.clear()
+            frames: list[dict[str, Any]] = []
+            for owner_id in (2**40, 2**41):
+                await call(client, owner, "reassign_order", order_id=order, owner_id=owner_id)
+                frames.append(await socket.frame())
+    for received in frames:
+        (error,) = received["payload"]["errors"]  # the field is non-null: its first error ends the event's data
+        assert error["message"] == "The value of Order.ownerId does not fit Int"
+    assert str(2**40) not in str(frames) and str(2**41) not in str(frames)
+    warnings = [record.getMessage() for record in caplog.records if "does not fit" in record.getMessage()]
+    assert warnings == ["The value of Order.ownerId does not fit Int"] * 2

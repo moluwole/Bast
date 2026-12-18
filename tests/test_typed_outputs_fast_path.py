@@ -93,7 +93,7 @@ def cases() -> list[tuple[str, Any, Any]]:
     wide: dict[str, Any] = {
         "ratio": 2.5, "count": 3, "flag": True, "big": 2**70, "colour": Colour.RED, "level": Level.HIGH, "ident": UUID(int=5),
         "took": timedelta(days=1, seconds=1, microseconds=5), "blob": b"bytes", "clock": time(3, 4, 5),
-        "secret": SecretStr("never"), "choice": "a", "price": Decimal("1E+3"), "tags": {"t"},
+        "secret": SecretStr("never"), "choice": "a", "price": Decimal("1000.5"), "tags": {"t"},
         "stamps": frozenset({datetime(2026, 1, 2, tzinfo=UTC)}),
     }
     found.append(("wide", Wide, Wide(**wide)))
@@ -114,6 +114,16 @@ def test_the_fast_and_slow_paths_give_the_same_bytes(declared: Any, value: Any) 
     assert render.fast, "every datetime position of this type is seen by the checker"
     assert render.takes_fast_path(value), "no naive datetime: the fast path is taken"
     assert render(value) == render.slow(value) == TypeAdapter(declared).dump_json(value)
+
+
+def test_a_decimal_with_an_exponent_takes_the_slow_path() -> None:
+    """Pydantic's JSON writes `str(Decimal("1E+3"))`; every door writes it without the exponent (`decimal_text`)."""
+    render = JsonRenderer(Wide)
+    wide = next(value for name, _, value in CASES if name == "wide")
+    value = wide.model_copy(update={"price": Decimal("1E+3")})
+    assert not render.takes_fast_path(value)
+    assert b'"price":"1000"' in render(value)
+    assert render(value) == render.slow(value)
 
 
 def test_a_record_is_written_the_same_on_both_paths(store: Any) -> None:

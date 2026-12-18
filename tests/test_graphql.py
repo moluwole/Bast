@@ -211,9 +211,7 @@ async def test_error_extensions_code(client: httpx.AsyncClient) -> None:
 
     _, owner = await make_member("owner@shop.io")
     invalid = await gql(client, 'mutation { checkout(customerId: 1, total: "lots") { id } }', owner)
-    assert codes(invalid) == ["validation_error"]
-    details = invalid["errors"][0]["extensions"]["details"]
-    assert [d["loc"] for d in details] == [["total"]]
+    assert codes(invalid) == ["bad_request"]  # the `Decimal` scalar refuses it before the action runs (validation_error: test_graphql_inputs)
 
     unauthenticated = await gql(client, "{ countOrders }", {"Authorization": "Bearer nope"})
     assert codes(unauthenticated) == ["unauthenticated"]
@@ -961,7 +959,7 @@ def test_schema_shape(app: Bast) -> None:
     sdl = app.graphql_schema.as_str()
     for expected in (
         "type Order {",
-        "total: String!",
+        "total: Decimal!",
         "createdAt: DateTime!",
         "customer: Customer",
         "items: [OrderItem!]",
@@ -970,13 +968,13 @@ def test_schema_shape(app: Bast) -> None:
         "type OrderPage {",
         "items: [Order!]!",
         "nextCursor: String",
-        "orders(first: Int, after: String, customerId: Int, total: String, status: String): OrderPage\n",
+        "orders(first: Int, after: String, customerId: Int, total: Decimal, status: String): OrderPage\n",
         "orderItems(first: Int, after: String): OrderItemPage\n",
         "order(id: Int!): Order\n",
         "countOrders: Int\n",
         "approveOrder(orderId: Int!, note: String): Order\n",
         "createOrderNote(orderId: Int!, text: String!): String\n",
-        "checkout(customerId: Int!, total: String!): Order\n",
+        "checkout(customerId: Int!, total: Decimal!): Order\n",
         "deleteCustomer(id: Int!): Boolean\n",
         "ping(message: String): JSON\n",
         "login(email: String!, password: String!): JSON\n",

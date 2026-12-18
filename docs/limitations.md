@@ -41,8 +41,9 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
 - GraphQL object inputs (a Pydantic model or `TypedDict`, alone or in a list, such as a checkout's
   `items`) are typed as `<Class>Input` with camelCase fields. Their constraints are still checked by
   the action, with the same errors as REST. A value the schema rejects (wrong type, unknown field,
-  missing required field) is `bad_request`; a Decimal field is a `String` there, so a JSON number such as
-  `1.5` is refused while REST accepts it. A model with `extra="allow"`, or a before-validator that
+  missing required field) is `bad_request`; a Decimal field is the `Decimal` scalar there, so a float such as
+  `1.5` is refused while REST, MCP and the WebSocket accept it and read it exactly
+  ([one type, three doors](architecture/doors.md#one-type-three-doors-a-decimal-sent-as-a-json-number)). A model with `extra="allow"`, or a before-validator that
   accepts other shapes, only receives the declared shape over GraphQL. A few aliasing configurations
   keep the field as `JSON`, and so does the field closing a cycle of required object fields (such
   as `next: "Chain"` on `Chain`, which GraphQL cannot type): its value is written with REST keys.
@@ -59,11 +60,27 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
 - A typed GraphQL result (a Pydantic model, dataclass or `TypedDict` an action returns) is an object type, but
   a class with a custom serializer, a union of object classes, and a dataclass or `TypedDict` that renames
   fields by an alias stay `JSON`. A model with `extra="allow"` sends its extra fields over REST, and they
-  cannot be selected on GraphQL. GraphQL's `Int` is 32 bits, as for model fields. A result class with a
+  cannot be selected on GraphQL. A `BigInt` inside one of two union members that both dump to an object may be
+  sent as a number, not a string, and so may one in a named tuple that holds itself (`next: "Chain | None"`),
+  past its first level, or in a named tuple whose annotations cannot be resolved at run time. A Pydantic model
+  or dataclass returned inside the result of an action declared `-> Any` or `-> dict` is written as Pydantic
+  writes it, so a `Decimal` in it may keep an exponent: declare the return type. A result class with a
   serializer that runs only in JSON mode (`when_used="json"`) or a `ser_json_*` setting is refused when the app
   starts: a typed result is dumped in Python mode. See [typed results](how-to/rest-and-graphql.md#typed-results-payloads-value-objects-and-read-models).
 - The relation-load limit counts relation fields resolved, not queries, and there is no finer cost
   analysis.
+- **GraphQL's `Int` is 32 bits** (-2,147,483,648 to 2,147,483,647), and a plain `int` is `Int` there, though
+  its column holds 64 bits. A value past the range is refused coming in and fails its field going out
+  (`internal_error`); it is never cut short. Declare a field that can grow `BigInt` (a string of digits on every
+  door) or accept the limit with `Annotated[int, Int32]`: the start-up warning names each plain `int` model
+  field ([numbers](models.md#numbers-bigint-int32-and-asstring)).
+- A float sent to an `Annotated[Decimal, AsString]` argument is refused by GraphQL's `String` with graphql-core's
+  own message, which repeats the value ("String cannot represent a non string value: 1.5"); so is any wrong
+  value for another built-in scalar. Removing the value from those messages is planned.
+- **Keys are `Int` when the model has no public id.** `id`, `organization_id`, a relation's `<name>_id` and
+  record arguments (`noteId`) are GraphQL `Int`, though the columns are 64-bit, and the start-up warning does
+  not name them. A key past 2,147,483,647 cannot be sent or read over GraphQL. With
+  [public ids](models.md#public-ids) on, they are `ID`. Typing keys without a public id is planned.
 
 ## Realtime
 

@@ -112,7 +112,7 @@ allows 5 at once, then one every 6 minutes.
 | `"credential"` | the exact credential presented: each access token, MCP token or API key counts separately, so a refreshed access token starts a new count. An anonymous caller falls back to the client address. |
 | `"ip"` | the client address ([below](#client-addresses-and-trusted-proxies)) |
 | `"organization"` | the organization of the call (see [Organizations](organizations.md)) |
-| `"input:<name>"` | the value of one of the action's inputs, such as `"input:email"`. Text is trimmed and compared without regard to case. |
+| `"input:<name>"` | the value of one of the action's inputs, such as `"input:email"`. Text is trimmed and compared without regard to case. A field that takes a `Decimal` is counted by its value: `12.5`, `12.50` and `1.25E+1`, sent as numbers or as strings, count as one, and so do `0`, `-0` and `0E+5`. |
 
 Choose `caller` unless you have a reason. It follows the person, not the token: signing in again or
 refreshing mints a new access token, and a limit counted per token would start from zero each time.

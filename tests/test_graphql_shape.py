@@ -348,7 +348,7 @@ async def test_documents_at_the_bounds_are_validated_quickly(http: httpx.AsyncCl
     operations = "\n" * 50000 + " ".join("query Q { __typename }" for _ in range(119))  # 595 selections
     directives = "{ __typename" + "\n" * 60000 + " @skip(if: false)" * 140 + " }"  # 983 tokens
     expected = (
-        "root fields", "Int cannot", "Cannot query field", "error limit reached", "only one", "can only be used",
+        "root fields", "Int is a whole number", "Cannot query field", "error limit reached", "only one", "can only be used",
         "must have a selection of subfields",  # `quote` answers a `QuoteOut` object: no tokens are left to select into it
     )
     for query in (chained, wide, repeated, merged, literals, padded, unused, operations, directives):

@@ -300,9 +300,9 @@ A public id declared on a base is inherited like any field: declare
 `uid` instead of generating one. Other unique fields of a tenant model are unique per organization,
 but a public id is unique across the whole table; see [Public ids](#public-ids).
 
-## Adding fields to User, Organization and Membership
+## Adding fields to Bast's own models
 
-`User` (the [`auth`](features/auth.md) feature), `Organization` and `Membership` (the
+`User` (the [`auth`](features/auth.md) feature), `Organization`, `Membership` and `Invitation` (the
 [`organizations`](features/organizations.md) feature) are Bast's models, and you cannot subclass them. You can
 add columns to their tables: declare the fields on an abstract model, and attach it with
 `Bast(model_extensions=...)`.
@@ -349,7 +349,24 @@ app = Bast(
 
 The `users` table now has `is_test` and `phone_number`, `organizations` has `created_by_id` and
 `onboarding_step`, and `memberships` has `all_locations` and `last_active_at`. Run `panther migration:create`
-to add them. A value can also be a tuple or list of abstract models: their fields come after the model's own,
+to add them.
+
+`Invitation` takes an extension the same way, for what your app records about an invitation before it is
+accepted:
+
+```python
+from bast import Model, field
+
+
+class InvitationFields(Model, abstract=True):
+    all_locations: bool = True
+    note: str | None = field(default=None, hidden=True, max_length=200)
+```
+
+Attach it with `model_extensions={..., Invitation: InvitationFields}`, `Invitation` imported from
+`bast.organizations.models`. `invite_member` saves each new invitation with these defaults; set the fields in your
+own action afterwards. To link an invitation to many records (the warehouses the new member will work in), see
+[Linking to an organization's records](#linking-to-an-organizations-records). A value can also be a tuple or list of abstract models: their fields come after the model's own,
 in that order.
 
 There is no `config/app.py` setting for this: that file is read before your models are imported. Pass the
@@ -357,9 +374,9 @@ argument to `Bast()`; `panther run` and the migrations load that app, so both se
 
 ### Rules for extension fields
 
-- **The keys are `User`, `Organization` and `Membership` themselves**, imported from `bast.auth.models` and
-  `bast.organizations.models`. Any other key is refused. `User` needs the `auth` feature, `Organization` and
-  `Membership` need `organizations`, and all three need `database`:
+- **The keys are `User`, `Organization`, `Membership` and `Invitation` themselves**, imported from
+  `bast.auth.models` and `bast.organizations.models`. Any other key is refused. `User` needs the `auth` feature,
+  `Organization`, `Membership` and `Invitation` need `organizations`, and all of them need `database`:
   `model_extensions: User needs the 'auth' feature, which is off`.
 - **A value is an abstract model** (`class X(Model, abstract=True)`). A concrete model, a plain class, or one
   model attached twice to the same key is refused.
@@ -368,7 +385,8 @@ argument to `Bast()`; `panther run` and the migrations load that app, so both se
   `User.email (from AccountFields): User already has email; an extension adds new fields only`.
 - **Every field is nullable or has a default.** Bast creates these rows itself, and knows nothing of your
   fields: `register` (a user, and with `organizations` an organization and a membership), `accept_invitation`
-  (a user, and a membership), `panther users:grant` (a membership) and the test seed `client.users.create`. A
+  (a user, and a membership), `invite_member` (an invitation), `panther users:grant` (a membership) and the test
+  seed `client.users.create`. A
   `NOT NULL` field without a default, such as `phone: str`, is refused, and so is a belongs-to without `| None`:
   `User.phone (from AccountFields): an extension field must be nullable or have a default, because Bast creates
   User rows itself`.
@@ -381,7 +399,8 @@ argument to `Bast()`; `panther run` and the migrations load that app, so both se
   column counts as its own. The check is best effort: its SQL is read word by word, outside quoted strings
   (with and without backslash escapes), so `status` in `tier <> 'status'` is fine, but a function or keyword
   spelled like one of the model's columns is refused too, and SQL it cannot read as words is not checked.
-- **No `organization_id`.** All three models are shared by every organization, so it is refused.
+- **No `organization_id`.** `User` and `Organization` are shared by every organization, and `Membership` and
+  `Invitation` already have one, so it is refused.
 - **A belongs-to can point at a global model or another of Bast's models** (`created_by: User | None` above),
   but not at a model whose rows belong to one organization: a tenant model, or a global model with an
   `organization_id` or a belongs-to `Organization` (`Membership`, `ApiKey`, `Invitation`, or one of yours). See
@@ -389,8 +408,8 @@ argument to `Bast()`; `panther run` and the migrations load that app, so both se
   target's own declaration: a direct `organization_id` or belongs-to `Organization`. A target that reaches one
   organization only through another model (a global `Badge` with `membership: Membership`, say) is not refused, so
   check such links yourself.
-- **No `on_delete="cascade"`.** Deleting one row it points at would delete `User`, `Organization` or
-  `Membership` rows, which every organization shares: `Organization.created_by (from OrganizationFields):
+- **No `on_delete="cascade"`.** Deleting one row it points at would delete rows of these tables, which every
+  organization shares: `Organization.created_by (from OrganizationFields):
   on_delete='cascade' is refused: deleting one User would delete Organization rows, which every organization
   shares; use on_delete='set_null' or on_delete='restrict'`. Use `set_null` or `restrict`.
 - **A plain `<name>_id: int` column is not checked.** It is a number with no foreign key, so none of the
@@ -456,9 +475,9 @@ The fields are fields of the model, in code and on every door:
 - **As attributes.** `user.is_test` works on any loaded `User`. Your type checker does not know about it, so
   write `cast(AccountFields, user).is_test` for pyright.
 - **In queries.** `User.query().where(is_test=True)`, `order_by("onboarding_step")` and the rest take them
-  like any field. `User`, `Organization` and `Membership` are shared by every organization, so their queries
+  like any field. `User`, `Organization`, `Membership` and `Invitation` are global models, so their queries
   are not scoped to the caller's organization: an action must filter by `ctx.organization_id` itself, as below.
-- **In your actions' outputs.** An action that returns a `User`, a `Membership` or a list of them shows the
+- **In your actions' outputs.** An action that returns a `User`, a `Membership`, an `Invitation` or a list of them shows the
   fields on REST, GraphQL and MCP. A field declared `hidden=True` is never shown.
 
 ```python
@@ -490,7 +509,7 @@ def is_test_account(user: User) -> bool:
     return cast(AccountFields, user).is_test
 ```
 
-Bast's own outputs keep their shape: `list_members`, the tokens `register` and `login` answer, and the API-key
+Bast's own outputs keep their shape: `list_members`, what `invite_member` answers, the tokens `register` and `login` answer, and the API-key
 listings show none of your fields. Loading your fields with the caller (`ctx.user`, `ctx.membership`), and a
 `membership_check` that receives the `Membership`, come in a later release. Until then, load the row in your
 action: `await User.find_or_fail(int(ctx.actor.id))`.
@@ -549,6 +568,32 @@ class OpenWarehouse(Action):
             raise PolicyDenied("You do not work in this warehouse")
         return warehouse
 ```
+
+An invitation links the same way, so the warehouses are chosen when the member is invited:
+
+```python
+from bast import Index, Model
+from bast.organizations.models import Invitation
+
+
+class InvitationWarehouse(Model):
+    invitation: Invitation
+    warehouse: Warehouse
+
+    class Meta:
+        indexes = [Index("invitation_id", "warehouse_id", unique=True, name="uq_invitation_warehouses_pair")]
+```
+
+**A link stays inside its organization.** `Membership` and `Invitation` are global models, but each row belongs
+to one organization (its `organization_id`). When a tenant row such as a `MembershipLocation` or an
+`InvitationWarehouse` is saved, Bast checks that the membership or invitation it points at is of the row's own
+organization, the caller's. A link to another organization's membership or invitation is refused as if that
+row did not exist: `InvalidInput`, `invitation_id: no Invitation with id 7`, and nothing is written. The check
+runs when the row is created and whenever the link changes, on `save()` and on any other flush of the session. It
+costs one indexed read per link written. It covers any global model of yours that declares an `organization_id`
+or a belongs-to `Organization` too. Like the tenant scope itself, it holds only for what goes through Bast's model
+API: raw SQL and statements you build on the session write what you give them (see
+[Limitations](limitations.md)).
 
 The other direction, a `warehouse: Warehouse | None` on the `Membership` extension, is refused when the app
 starts. `Membership` is shared by every organization, so nothing would keep the link inside one: a membership of

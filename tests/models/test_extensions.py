@@ -386,8 +386,8 @@ def _links(target: type[Model], linked: type[Model]) -> "Extensions":
 
 @pytest.mark.parametrize(
     ("target", "linked"),
-    [(Membership, Membership), (Membership, ApiKey), (User, Invitation)],
-    ids=["membership-membership", "membership-apikey", "user-invitation"],
+    [(Membership, Membership), (Membership, ApiKey), (User, Invitation), (Invitation, Membership)],
+    ids=["membership-membership", "membership-apikey", "user-invitation", "invitation-membership"],
 )
 def test_refuses_a_link_to_a_model_of_one_organization(target: type[Model], linked: type[Model]) -> None:
     with pytest.raises(ConfigurationError) as raised:

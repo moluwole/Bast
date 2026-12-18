@@ -10,7 +10,7 @@ from bast import Model
 from bast.auth.models import User
 from bast.database.engine import Database
 from bast.models import registry
-from bast.organizations.models import Organization
+from bast.organizations.models import Invitation, Organization
 from bast.testing.factories import Factory, Sequence, SubFactory, reset_all_sequences
 from tests.conftest import ALL_FEATURES
 from tests.support.shop_models import Country, Customer, Order
@@ -292,6 +292,26 @@ class EarlyUserFactory(Factory[User]):
     password_hash = "x"
     name = "Ada"
     is_test = True
+
+
+class FactoryInviteFields(Model, abstract=True):
+    all_locations: bool = True
+
+
+class EarlyInvitationFactory(Factory[Invitation]):
+    """An Invitation factory naming an extension field (17tnw2bux86), declared before configure."""
+
+    email = "invited@example.test"
+    role = "member"
+    token_hash = Sequence(lambda n: f"{n:064d}")
+    expires_at = datetime(2030, 1, 1, tzinfo=UTC)
+    all_locations = False
+
+
+def test_an_invitation_factory_declared_before_configure_takes_an_extension_field() -> None:
+    registry.configure(features=frozenset(ALL_FEATURES), extensions={Invitation: (FactoryInviteFields,)})
+
+    assert getattr(EarlyInvitationFactory.build(), "all_locations") is False
 
 
 def test_a_factory_declared_before_configure_takes_an_extension_field() -> None:

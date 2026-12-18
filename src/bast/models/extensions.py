@@ -228,7 +228,7 @@ def check_extension_targets(model: type[Model], parsed: ParsedExtension) -> None
             continue
         if target.__bast__.tenant:
             how = ""
-        elif _scoped_to_one_organization(target):
+        elif organization_column(target) is not None:
             how = " (through its organization_id)"
         else:
             continue
@@ -241,12 +241,16 @@ def check_extension_targets(model: type[Model], parsed: ParsedExtension) -> None
         )
 
 
-def _scoped_to_one_organization(target: type[Model]) -> bool:
-    """Whether a global model's own declaration ties each row to one organization: an `organization_id`
-    column, or a belongs-to `Organization`. Its declaration only: an extension cannot add `organization_id`,
-    and a belongs-to Organization an app adds to User does not make users belong to one organization."""
+def organization_column(target: type[Model]) -> str | None:
+    """The column that ties each row of a global model to one organization, from the model's own declaration:
+    `organization_id`, or the column of a belongs-to `Organization`; None when it declares neither. Its
+    declaration only: an extension cannot add `organization_id`, and a belongs-to Organization an app adds to
+    User does not make users belong to one organization. Also read by the same-organization check
+    (`bast.models.persistence`)."""
     info = target.__bast__
-    return "organization_id" in info.declared_fields or any(
-        relation.kind == "belongs_to" and relation.target_name == "Organization"
-        for relation in info.declared_relations.values()
-    )
+    if "organization_id" in info.declared_fields:
+        return "organization_id"
+    for relation in info.declared_relations.values():
+        if relation.kind == "belongs_to" and relation.target_name == "Organization":
+            return relation.column
+    return None

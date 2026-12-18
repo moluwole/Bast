@@ -13,7 +13,11 @@ with the `organizations` feature; without it only the read-only rule applies.
   ConfigurationError;
 - every new or changed belongs-to id pointing at a tenant model must exist in the context's
   organization (else InvalidInput naming the field); with no organization in the context such a
-  reference is PolicyDenied, whichever model holds it.
+  reference is PolicyDenied, whichever model holds it;
+- the same holds for a tenant row's belongs-to a global model whose rows each belong to one organization
+  (one that declares an `organization_id` or a belongs-to `Organization`: `Membership`, `Invitation`, an
+  app's own): the row it points at must be of the tenant row's organization (17tnw2bux86). A global row's
+  link to such a model is not checked: it belongs to no organization to compare.
 
 Once every check passed, the flush records the deleted models' `on_delete` actions (`bast.models.on_delete`):
 they run where the database does not, and the instances in the session are fixed up after the flush succeeds.
@@ -52,6 +56,7 @@ from bast.errors import (
 )
 from bast.models import registry
 from bast.models.base import Model
+from bast.models.extensions import organization_column
 from bast.models.on_delete import emulate_delete_actions, fix_up_after_flush, run_delete_actions
 from bast.models.query import _execute  # pyright: ignore[reportPrivateUsage]
 from bast.settings import get_settings
@@ -380,18 +385,24 @@ def _check_organization(ctx: Context | None, obj: Model, state: InstanceState[An
 
 
 def _check_references(session: Session, ctx: Context | None, obj: Model, state: InstanceState[Any]) -> None:
-    """Every belongs-to id that may be written must point at a record in the context's org.
+    """Every belongs-to id that may be written must point at a record in the context's org: of a tenant model,
+    or, from a tenant row, of a global model whose rows each belong to one organization (`organization_column`).
 
     Rather than predicting which of the FK column and a held related instance SQLAlchemy will write,
     both are checked whenever either changed; if both changed and disagree, that is rejected.
     """
     is_new = state.key is None
+    from_tenant = type(obj).__bast__.tenant
     for relation in type(obj).__bast__.relations.values():
         if relation.kind != "belongs_to":
             continue
         assert relation.column is not None
         target = _target(relation.target)
-        if not target.__bast__.tenant:
+        if target.__bast__.tenant:
+            scope = "organization_id"
+        elif from_tenant and (owned_by := organization_column(target)) is not None:
+            scope = owned_by
+        else:
             continue
         column_changed = is_new or state.attrs[relation.column].history.has_changes()
         relation_held = relation.name in state.dict
@@ -413,12 +424,19 @@ def _check_references(session: Session, ctx: Context | None, obj: Model, state: 
                     )
                 candidates.append(assigned_id)
         for target_id in dict.fromkeys(candidates):
-            _check_reference(session, ctx, obj, relation.column, target, target_id)
+            _check_reference(session, ctx, obj, relation.column, target, target_id, scope)
 
 
 def _check_reference(
-    session: Session, ctx: Context | None, obj: Model, column: str, target: type[Model], target_id: Any
+    session: Session,
+    ctx: Context | None,
+    obj: Model,
+    column: str,
+    target: type[Model],
+    target_id: Any,
+    scope: str,
 ) -> None:
+    """`target_id` must name a `target` row whose `scope` column is the context's organization."""
     named = "" if target.__bast__.public_id is not None else f" {target_id}"  # a client never sees a public model's key
     missing = InvalidInput(
         f"{column}: no {target.__name__} with id{named}",
@@ -434,7 +452,7 @@ def _check_reference(
     table = target.__table__
     with session.no_autoflush:
         found = session.scalar(
-            select(table.c.id).where(table.c.id == target_id, table.c.organization_id == ctx.organization_id)
+            select(table.c.id).where(table.c.id == target_id, table.c[scope] == ctx.organization_id)
         )
     if found is None:
         raise missing

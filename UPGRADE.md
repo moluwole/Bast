@@ -88,10 +88,10 @@ refuses an account email that is not lower-case.
 
   The message never shows an address. List the rows, and the addresses two rows would share once lower-cased:
 
-```sql
-SELECT id, email FROM users WHERE email <> lower(email);
-SELECT lower(email), COUNT(*) FROM users GROUP BY lower(email) HAVING COUNT(*) > 1;
-```
+  ```sql
+  SELECT id, email FROM users WHERE email <> lower(email);
+  SELECT lower(email), COUNT(*) FROM users GROUP BY lower(email) HAVING COUNT(*) > 1;
+  ```
 
 - **Resolve each shared address by hand** (merge the accounts, or give one another address): two rows cannot hold
   the same lower-cased email. Then lower-case the rest and run the migration again. Nothing rewrites an address for

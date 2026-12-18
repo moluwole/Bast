@@ -415,7 +415,11 @@ def _check_references(session: Session, ctx: Context | None, obj: Model, state: 
             candidates.append(column_value)
         if relation_held and state.dict[relation.name] is not None:
             assigned_state: InstanceState[Any] = sa_inspect(state.dict[relation.name])
-            if assigned_state.key is not None:  # a pending instance is inserted under the same checks
+            if assigned_state.key is None and not target.__bast__.tenant:
+                # A new tenant row is inserted under the same checks; a new row of a global model is not, so
+                # the organization it is about to get must already be the context's.
+                _check_pending_reference(ctx, obj, relation.column, target, assigned_state, scope)
+            if assigned_state.key is not None:
                 assigned_id = assigned_state.key[1][0]
                 if column_changed and relation_changed and column_value not in (None, assigned_id):
                     raise InvalidInput(
@@ -425,6 +429,45 @@ def _check_references(session: Session, ctx: Context | None, obj: Model, state: 
                 candidates.append(assigned_id)
         for target_id in dict.fromkeys(candidates):
             _check_reference(session, ctx, obj, relation.column, target, target_id, scope)
+
+
+def _missing_reference(column: str, target: type[Model], target_id: Any) -> InvalidInput:
+    named = "" if target.__bast__.public_id is not None else f" {target_id}"  # a client never sees a public model's key
+    return InvalidInput(
+        f"{column}: no {target.__name__} with id{named}",
+        details={column: f"No {target.__name__} with this id"},
+    )
+
+
+def _check_pending_reference(
+    ctx: Context | None,
+    obj: Model,
+    column: str,
+    target: type[Model],
+    assigned: InstanceState[Any],
+    scope: str,
+) -> None:
+    """A not yet stored `target` row held in a tenant row's relation must be of the context's organization:
+    its `scope` column, or the stored row its belongs-to holding that column points at. Refused as if it did
+    not exist (no id: it has none yet)."""
+    if ctx is None:
+        raise MissingContextError(f"Writing {type(obj).__name__}.{column} needs a Bast context")
+    if ctx.organization_id is None:
+        raise PolicyDenied(
+            f"{type(obj).__name__}.{column}: a reference to a {target.__name__} requires an organization context"
+        )
+    organization = assigned.dict.get(scope)
+    if organization is None:
+        for relation in target.__bast__.relations.values():
+            held = assigned.dict.get(relation.name) if relation.column == scope else None
+            if held is not None:
+                held_state: InstanceState[Any] = sa_inspect(held)
+                organization = held_state.key[1][0] if held_state.key is not None else None
+    if isinstance(organization, bool) or organization != ctx.organization_id:
+        raise InvalidInput(
+            f"{column}: no {target.__name__} with this id",
+            details={column: f"No {target.__name__} with this id"},
+        )
 
 
 def _check_reference(
@@ -437,11 +480,7 @@ def _check_reference(
     scope: str,
 ) -> None:
     """`target_id` must name a `target` row whose `scope` column is the context's organization."""
-    named = "" if target.__bast__.public_id is not None else f" {target_id}"  # a client never sees a public model's key
-    missing = InvalidInput(
-        f"{column}: no {target.__name__} with id{named}",
-        details={column: f"No {target.__name__} with this id"},
-    )
+    missing = _missing_reference(column, target, target_id)
     if isinstance(target_id, bool) or not isinstance(target_id, int) or not -(2**63) <= target_id < 2**63:
         raise missing
     where = f"{type(obj).__name__}.{column}"

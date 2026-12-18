@@ -277,9 +277,16 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   `organization_id` or a belongs-to `Organization`: `Membership`, `Invitation`, an app's own) was saved whatever
   organization the target row was in. Bast now checks it as it checks a link to a tenant model: on create and
   whenever the link changes, the target must be of the row's own organization, or the save is `InvalidInput`
-  naming the field (`membership_id: no Membership with id 7`) and nothing is written. One indexed read per link
-  written. A global row's link to such a model is not checked. See the upgrade guide.
-
+  naming the field (`membership_id: no Membership with id 7`) and nothing is written. A record built in the same
+  save is checked too, and a target whose organization is NULL is refused (it is no row of the caller's
+  organization). One indexed read per link written. A global row's link to such a model is not checked. See the
+  upgrade guide.
+- **Removing or suspending a member runs the `on_delete` of links to their membership and invitations**
+  (17tnw2bux86). `remove_member` and `suspend_member` delete the membership and invitations with plain statements,
+  so on SQLite and SQL Server, where Bast runs `on_delete` itself, a link declared `on_delete="set_null"` was left
+  pointing at the deleted row. Bast now runs those actions first, as a model delete does. A link with no
+  `on_delete` (the database refuses the delete) still makes the removal fail on the databases that enforce foreign
+  keys: declare links to `Membership` and `Invitation` `| None` with `on_delete="set_null"`, as the docs now show.
 
 - **On SQL Server, a migration that drops a column with a database default runs** (17tnw2bu3a4). SQL Server
   keeps the default as a constraint of its own and refused the drop (error 5074). `panther migration:create` now

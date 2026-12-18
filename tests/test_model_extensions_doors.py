@@ -7,6 +7,7 @@ Membership show the extension fields (never a hidden one) through REST, GraphQL,
 door and internal calls. The built-in outputs keep their fixed shape.
 """
 
+import datetime
 import importlib
 import sys
 from collections.abc import AsyncIterator, Callable, Sequence
@@ -22,7 +23,7 @@ from bast import Bast, Settings
 from bast._context import context, system
 from bast.auth.models import User
 from bast.database import engine as bast_db
-from bast.errors import InvalidInput
+from bast.errors import InvalidInput, PolicyDenied
 from bast.organizations.models import Invitation, Membership, Organization
 from bast.testing import TestClient, doors_for
 from bast.testing.database import create_tables, drop_tables, test_database_url
@@ -255,6 +256,35 @@ async def test_remove_member(client: TestClient) -> None:
             assert await Membership.where(user_id=member.id, organization_id=org_id).first() is None, via
 
 
+async def test_removing_or_suspending_a_member_takes_their_links(client: TestClient) -> None:
+    """Bast deletes a removed member's membership and invitations, and a suspended member's sent invitations,
+    with plain statements; the links to them (`on_delete="set_null"`) are emptied on every database, Bast running
+    the action where the database does not, and the action succeeds (17tnw2bux86, Shadow round 1)."""
+    app = _app()
+    for action in ("remove_member", "suspend_member"):
+        owner, member, org_id = await _owner_and_member(client, f"links-{action}")
+        async with context(actor=SYSTEM, org=None):
+            stored: Any = await Membership.where(user_id=member.id, organization_id=org_id).first_or_fail()
+            stored.role = "admin"
+            await stored.save()
+        sent = await _invitation_in(client, member, f"sent-{action}@example.test")
+        membership = await _stored_membership(member.id, org_id)
+        async with context(actor=SYSTEM, org=org_id):
+            zone = app.XaZone(name="Dock")
+            await zone.save()
+            invitation_link = app.XaInvitationZone(invitation_id=sent.id, zone_id=zone.id)
+            await invitation_link.save()
+            membership_link = app.XaMembershipZone(membership_id=membership.id, zone_id=zone.id)
+            await membership_link.save()
+
+        (await client.as_user(owner).call(action, {"user_id": member.id})).ok()
+
+        async with context(actor=SYSTEM, org=org_id):
+            assert (await app.XaInvitationZone.find_or_fail(invitation_link.id)).invitation_id is None, action
+            linked = (await app.XaMembershipZone.find_or_fail(membership_link.id)).membership_id
+        assert linked == (None if action == "remove_member" else membership.id), action
+
+
 async def test_list_members_shape_unchanged(client: TestClient) -> None:
     owner, member, _ = await _owner_and_member(client, "list")
     for via in _doors(client, "list_members"):
@@ -428,14 +458,14 @@ async def test_a_sibling_row_cannot_point_at_another_organizations_record(client
         await zone.save()
 
     refused = [
-        app.XaInvitationZone(invitation_id=theirs.id, zone_id=zone.id),
-        app.XaMembershipZone(membership_id=their_membership.id, zone_id=zone.id),
+        (app.XaInvitationZone(invitation_id=theirs.id, zone_id=zone.id), "invitation_id", "Invitation"),
+        (app.XaMembershipZone(membership_id=their_membership.id, zone_id=zone.id), "membership_id", "Membership"),
     ]
-    for row in refused:
+    for row, column, model in refused:
         with pytest.raises(InvalidInput) as raised:
             async with context(actor=SYSTEM, org=acme.id):
                 await row.save()
-        assert "No " in str(raised.value.details), raised.value.details
+        assert raised.value.details == {column: f"No {model} with this id"}, raised.value.details
     async with context(actor=SYSTEM, org=acme.id):
         assert await app.XaInvitationZone.query().get() == []
         assert await app.XaMembershipZone.query().get() == []
@@ -457,6 +487,135 @@ async def test_a_sibling_row_cannot_point_at_another_organizations_record(client
     async with context(actor=SYSTEM, org=acme.id):
         assert (await app.XaInvitationZone.find_or_fail(invitation_link.id)).invitation_id == ours.id
         assert (await app.XaMembershipZone.find_or_fail(membership_link.id)).membership_id == our_membership.id
+
+
+async def test_a_sibling_row_cannot_bring_a_new_record_of_another_organization(client: TestClient) -> None:
+    """A Membership or Invitation built in the same save (held in the relation, not yet stored) is checked too:
+    one of another organization is refused, and neither row is written."""
+    app = _app()
+    acme = await client.orgs.create("Acme")
+    other = await client.orgs.create("Other")
+    async with context(actor=SYSTEM, org=acme.id):
+        zone = app.XaZone(name="Dock")
+        await zone.save()
+    foreign = Invitation(
+        organization_id=other.id,
+        email="pending@example.test",
+        role="member",
+        token_hash="f" * 64,
+        expires_at=datetime.datetime(2030, 1, 1, tzinfo=datetime.UTC),
+    )
+    with pytest.raises(InvalidInput) as raised:
+        async with context(actor=SYSTEM, org=acme.id):
+            await app.XaInvitationZone(invitation=foreign, zone=zone).save()
+    assert raised.value.details == {"invitation_id": "No Invitation with this id"}
+    async with context(actor=SYSTEM, org=None):
+        assert await Invitation.where(email="pending@example.test").first() is None
+    async with context(actor=SYSTEM, org=acme.id):
+        assert await app.XaInvitationZone.query().get() == []
+        ours = Invitation(  # one of the row's own organization is fine
+            organization_id=acme.id,
+            email="ours@example.test",
+            role="member",
+            token_hash="a" * 64,
+            expires_at=datetime.datetime(2030, 1, 1, tzinfo=datetime.UTC),
+        )
+        await app.XaInvitationZone(invitation=ours, zone=zone).save()
+        assert len(await app.XaInvitationZone.query().get()) == 1
+
+
+async def test_the_same_organization_check_through_the_relation(client: TestClient) -> None:
+    """Assigning a stored record of another organization to the relation (not the id) is refused too, on create and
+    on a change, and nothing is written."""
+    app = _app()
+    acme = await client.orgs.create("Acme")
+    other = await client.orgs.create("Other")
+    ada = await client.users.create(email="ada@example.test", org=acme, role="owner")
+    eve = await client.users.create(email="eve@example.test", org=other, role="owner")
+    ours = await _invitation_in(client, ada, "ours@example.test")
+    theirs = await _invitation_in(client, eve, "theirs@example.test")
+    async with context(actor=SYSTEM, org=acme.id):
+        zone = app.XaZone(name="Dock")
+        await zone.save()
+    with pytest.raises(InvalidInput):
+        async with context(actor=SYSTEM, org=acme.id):
+            await app.XaInvitationZone(invitation=theirs, zone=zone).save()
+    async with context(actor=SYSTEM, org=acme.id):
+        link = app.XaInvitationZone(invitation=ours, zone=zone)
+        await link.save()
+    with pytest.raises(InvalidInput):
+        async with context(actor=SYSTEM, org=acme.id):
+            stored = await app.XaInvitationZone.find_or_fail(link.id)
+            stored.invitation = theirs
+            await stored.save()
+    async with context(actor=SYSTEM, org=acme.id):
+        assert [row.invitation_id for row in await app.XaInvitationZone.query().get()] == [ours.id]
+
+
+async def test_the_same_organization_check_reads_a_belongs_to_organization(client: TestClient) -> None:
+    """An app's global model tied to one organization through a belongs-to `Organization` of another name is
+    checked by that column."""
+    app = _app()
+    acme = await client.orgs.create("Acme")
+    other = await client.orgs.create("Other")
+    async with context(actor=SYSTEM, org=None):
+        ours = app.XaBranch(name="Ours", home_id=acme.id)
+        await ours.save()
+        theirs = app.XaBranch(name="Theirs", home_id=other.id)
+        await theirs.save()
+    async with context(actor=SYSTEM, org=acme.id):
+        zone = app.XaZone(name="Dock")
+        await zone.save()
+        await app.XaBranchZone(branch_id=ours.id, zone_id=zone.id).save()
+    with pytest.raises(InvalidInput) as raised:
+        async with context(actor=SYSTEM, org=acme.id):
+            await app.XaBranchZone(branch_id=theirs.id, zone_id=zone.id).save()
+    assert raised.value.details == {"branch_id": "No XaBranch with this id"}
+    async with context(actor=SYSTEM, org=acme.id):
+        assert [row.branch_id for row in await app.XaBranchZone.query().get()] == [ours.id]
+
+
+async def test_a_link_to_a_row_of_no_organization_is_refused(client: TestClient) -> None:
+    """A global row of a model tied to one organization but whose organization_id is NULL is no row of the
+    caller's organization, so a tenant row cannot link to it: the check is exact (17tnw2bux86)."""
+    app = _app()
+    acme = await client.orgs.create("Acme")
+    async with context(actor=SYSTEM, org=None):
+        shared = app.XaTemplate(name="Shared")
+        await shared.save()
+        ours = app.XaTemplate(name="Ours", organization_id=acme.id)
+        await ours.save()
+    with pytest.raises(InvalidInput) as raised:
+        async with context(actor=SYSTEM, org=acme.id):
+            await app.XaTemplateUse(template_id=shared.id).save()
+    assert raised.value.details == {"template_id": "No XaTemplate with this id"}
+    async with context(actor=SYSTEM, org=acme.id):
+        await app.XaTemplateUse(template_id=ours.id).save()
+        assert [row.template_id for row in await app.XaTemplateUse.query().get()] == [ours.id]
+
+
+async def test_a_global_row_link_is_not_checked(client: TestClient) -> None:
+    """A global row belongs to no organization, so its link to any organization's invitation is saved as given."""
+    app = _app()
+    acme = await client.orgs.create("Acme")
+    other = await client.orgs.create("Other")
+    eve = await client.users.create(email="eve@example.test", org=other, role="owner")
+    theirs = await _invitation_in(client, eve, "theirs@example.test")
+    async with context(actor=SYSTEM, org=acme.id):
+        log = app.XaInvitationLog(invitation_id=theirs.id)
+        await log.save()
+    async with context(actor=SYSTEM, org=None):
+        assert (await app.XaInvitationLog.find_or_fail(log.id)).invitation_id == theirs.id
+
+
+async def test_a_sibling_link_needs_an_organization_context(client: TestClient) -> None:
+    app = _app()
+    acme = await client.orgs.create("Acme")
+    ada = await client.users.create(email="ada@example.test", org=acme, role="owner")
+    ours = await _invitation_in(client, ada, "ours@example.test")
+    with pytest.raises(PolicyDenied):
+        async with context(actor=SYSTEM, org=None):
+            await app.XaInvitationZone(invitation_id=ours.id, zone_id=1).save()
 
 
 async def test_extension_relations_load_and_set_null(client: TestClient) -> None:

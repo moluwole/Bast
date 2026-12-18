@@ -165,7 +165,8 @@ def _checked_model_extensions(
     for key, value in given.items():
         if not any(key is target for target in targets):
             raise ConfigurationError(
-                f"model_extensions: {key!r} is not a model Bast lets an app extend; extend User, Organization, Membership or Invitation"
+                f"model_extensions: {key!r} is not a model Bast lets an app extend; "
+                "extend User, Organization, Membership or Invitation"
             )
         needed = targets[key]
         if needed not in features:

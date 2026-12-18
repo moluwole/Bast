@@ -6,7 +6,12 @@
 - `MemberFields` (on Membership): `all_locations`, and a nullable `region`, a global `XaRegion`.
 - `InviteFields` (on Invitation, 17tnw2bux86): `all_locations`, and a hidden `access_note`.
 - `XaMembershipZone` and `XaInvitationZone`, the documented many-to-many pattern: tenant models linking a
-  membership, or an invitation, and a tenant `XaZone`, each with a unique pair.
+  membership, or an invitation, and a tenant `XaZone`, each with a unique pair; a link is emptied when its membership or
+  invitation is deleted (`on_delete="set_null"`).
+- `XaBranch` (a global model of one organization through `home: Organization`) with its tenant link
+  `XaBranchZone`, `XaTemplate` (a global model whose `organization_id` may be NULL) with its tenant link
+  `XaTemplateUse`, and `XaInvitationLog` (a global model linking to an invitation), for the same-organization
+  check.
 - `me_user`, `my_membership`, `test_users` (the test accounts among the caller's organization's members) and
   `org_invitations` (the caller's organization's invitations), tools any signed-in user may call, which read the
   extension fields.
@@ -59,7 +64,7 @@ class InviteFields(Model, abstract=True):
 
 
 class XaMembershipZone(Model):
-    membership: Membership
+    membership: Membership | None = field(on_delete="set_null")
     zone: XaZone
 
     class Meta:
@@ -68,12 +73,59 @@ class XaMembershipZone(Model):
 
 
 class XaInvitationZone(Model):
-    invitation: Invitation
+    invitation: Invitation | None = field(on_delete="set_null")
     zone: XaZone
 
     class Meta:
         requires = ("organizations",)
         indexes = [Index("invitation_id", "zone_id", unique=True)]
+
+
+class XaBranch(Model):
+    """A global model of one organization through a belongs-to `Organization` named `home` (17tnw2bux86)."""
+
+    name: str = field(max_length=40)
+    home: Organization
+
+    class Meta:
+        global_model = True
+        requires = ("organizations",)
+
+
+class XaBranchZone(Model):  # a tenant model linking to XaBranch: the same-organization check reads home_id
+    branch: XaBranch
+    zone: XaZone
+
+    class Meta:
+        requires = ("organizations",)
+
+
+class XaTemplate(Model):
+    """A global model whose `organization_id` may be NULL: a template every organization shares, or one's own."""
+
+    name: str = field(max_length=40)
+    organization_id: int | None = None
+
+    class Meta:
+        global_model = True
+        requires = ("organizations",)
+
+
+class XaTemplateUse(Model):  # a tenant model linking to XaTemplate
+    template: XaTemplate
+
+    class Meta:
+        requires = ("organizations",)
+
+
+class XaInvitationLog(Model):
+    """A global model linking to an Invitation: a global row belongs to no organization, so it is not checked."""
+
+    invitation: Invitation
+
+    class Meta:
+        global_model = True
+        requires = ("organizations",)
 
 
 EXTENSIONS: dict[type[Model], type[Model]] = {

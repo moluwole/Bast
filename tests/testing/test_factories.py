@@ -314,6 +314,13 @@ def test_an_invitation_factory_declared_before_configure_takes_an_extension_fiel
     assert getattr(EarlyInvitationFactory.build(), "all_locations") is False
 
 
+def test_an_invitation_factory_refuses_an_unknown_override() -> None:
+    registry.configure(features=frozenset(ALL_FEATURES), extensions={Invitation: (FactoryInviteFields,)})
+
+    with pytest.raises(TypeError, match=r"Invitation has no field or belongs-to relation all_locatons"):
+        EarlyInvitationFactory.build(all_locatons=True)
+
+
 def test_a_factory_declared_before_configure_takes_an_extension_field() -> None:
     registry.configure(features=frozenset(ALL_FEATURES), extensions={User: (FactoryAccountFields,)})
 

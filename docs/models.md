@@ -366,8 +366,10 @@ class InvitationFields(Model, abstract=True):
 Attach it with `model_extensions={..., Invitation: InvitationFields}`, `Invitation` imported from
 `bast.organizations.models`. `invite_member` saves each new invitation with these defaults; set the fields in your
 own action afterwards. To link an invitation to many records (the warehouses the new member will work in), see
-[Linking to an organization's records](#linking-to-an-organizations-records). A value can also be a tuple or list of abstract models: their fields come after the model's own,
-in that order.
+[Linking to an organization's records](#linking-to-an-organizations-records).
+
+A value of `model_extensions` can also be a tuple or list of abstract models: their fields come after the
+model's own, in that order.
 
 There is no `config/app.py` setting for this: that file is read before your models are imported. Pass the
 argument to `Bast()`; `panther run` and the migrations load that app, so both see it.
@@ -530,7 +532,7 @@ class Warehouse(Model):
 
 
 class MembershipLocation(Model):
-    membership: Membership
+    membership: Membership | None = field(on_delete="set_null")
     warehouse: Warehouse
 
     class Meta:
@@ -539,7 +541,11 @@ class MembershipLocation(Model):
 
 `MembershipLocation` is a tenant model, so Bast scopes it to the caller's organization like any other, and
 puts `organization_id` first in the index (the generated name would pass the 63-character limit, hence
-`name=`). A tenant model may point at `Membership`, which is global. An action reads it like this:
+`name=`). A tenant model may point at `Membership`, which is global. Make that link `| None` with
+`on_delete="set_null"`: `remove_member` deletes the membership, and a link that must point at a row (the default,
+which refuses the delete) would make the removal fail on the databases that enforce foreign keys. With
+`set_null` the link is emptied instead, on every database (Bast runs the action where the database does not).
+A tenant model cannot `cascade` to a global model. An action reads it like this:
 
 ```python
 from typing import cast
@@ -569,15 +575,17 @@ class OpenWarehouse(Action):
         return warehouse
 ```
 
-An invitation links the same way, so the warehouses are chosen when the member is invited:
+An invitation links the same way, so the warehouses are chosen when the member is invited. `set_null` for the
+same reason: removing a member deletes the unaccepted invitations sent to them or by them, and suspending one
+deletes those they sent. An accepted invitation stays, with its links.
 
 ```python
-from bast import Index, Model
+from bast import Index, Model, field
 from bast.organizations.models import Invitation
 
 
 class InvitationWarehouse(Model):
-    invitation: Invitation
+    invitation: Invitation | None = field(on_delete="set_null")
     warehouse: Warehouse
 
     class Meta:
@@ -588,12 +596,21 @@ class InvitationWarehouse(Model):
 to one organization (its `organization_id`). When a tenant row such as a `MembershipLocation` or an
 `InvitationWarehouse` is saved, Bast checks that the membership or invitation it points at is of the row's own
 organization, the caller's. A link to another organization's membership or invitation is refused as if that
-row did not exist: `InvalidInput`, `invitation_id: no Invitation with id 7`, and nothing is written. The check
-runs when the row is created and whenever the link changes, on `save()` and on any other flush of the session. It
-costs one indexed read per link written. It covers any global model of yours that declares an `organization_id`
-or a belongs-to `Organization` too. Like the tenant scope itself, it holds only for what goes through Bast's model
-API: raw SQL and statements you build on the session write what you give them (see
-[Limitations](limitations.md)).
+row did not exist: `InvalidInput`, `invitation_id: no Invitation with id 7`, and nothing is written.
+
+- **When it runs:** when the row is created and whenever the link changes, on `save()` and on any other flush of
+  the session, whether you set the id or assign the record. A record you build in the same save
+  (`InvitationWarehouse(invitation=Invitation(...))`) must be of the caller's organization too. It costs one
+  indexed read per link written.
+- **What it covers:** any global model of yours that declares an `organization_id` or a belongs-to
+  `Organization` (whatever its name: `home: Organization` is checked by `home_id`), not only Bast's. A row whose
+  organization is NULL (a record every organization shares) is no row of the caller's organization, so a tenant
+  row cannot link to it.
+- **What it does not cover:** a global row's own links (it belongs to no organization to compare); a target
+  moved to another organization after the link was written (nothing re-checks the link; Bast's own actions never
+  move a membership or an invitation); and, like the tenant scope itself, what does not go through Bast's model
+  API: raw SQL and statements you build on the session write what you give them (see
+  [Limitations](limitations.md)).
 
 The other direction, a `warehouse: Warehouse | None` on the `Membership` extension, is refused when the app
 starts. `Membership` is shared by every organization, so nothing would keep the link inside one: a membership of

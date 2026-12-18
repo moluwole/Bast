@@ -336,13 +336,18 @@ See [Adding fields to Bast's own models](docs/models.md#adding-fields-to-basts-o
 a global model of its own with an `organization_id` (or a belongs-to `Organization`). Saving such a row now checks
 that the row it points at is of the caller's organization, as a link to a tenant model always was: a link to
 another organization's row is `InvalidInput` naming the field, and nothing is written. Rows already stored are not
-checked until the link changes. To find any that point across organizations, compare each link's target
-`organization_id` with the row's own, for example:
+checked until the link changes. A link to a row whose `organization_id` is NULL is refused as well. To find stored
+links that point across organizations, compare each link's target `organization_id` with the row's own. For a
+table `membership_locations` with a `membership_id` (an illustration: use your own table and column):
 
 ```sql
 SELECT l.id FROM membership_locations l JOIN memberships m ON m.id = l.membership_id
 WHERE m.organization_id <> l.organization_id;
 ```
+
+A link to `Membership` or `Invitation` declared without `on_delete` makes `remove_member` (and, for invitations,
+`suspend_member`) fail on the databases that enforce foreign keys, because Bast deletes those rows. Declare it
+`| None` with `on_delete="set_null"`; Bast now empties it on every database.
 
 See [Linking to an organization's records](docs/models.md#linking-to-an-organizations-records).
 

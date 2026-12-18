@@ -243,7 +243,9 @@ def check_extension_targets(model: type[Model], parsed: ParsedExtension) -> None
 
 def organization_column(target: type[Model]) -> str | None:
     """The column that ties each row of a global model to one organization, from the model's own declaration:
-    `organization_id`, or the column of a belongs-to `Organization`; None when it declares neither. Its
+    `organization_id`, or the column of a belongs-to `Organization` (the first one declared, if there are
+    several: a model whose rows belong to two organizations is not one this check understands); None when it
+    declares neither. Its
     declaration only: an extension cannot add `organization_id`, and a belongs-to Organization an app adds to
     User does not make users belong to one organization. Also read by the same-organization check
     (`bast.models.persistence`)."""

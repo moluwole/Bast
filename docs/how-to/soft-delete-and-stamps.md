@@ -401,6 +401,28 @@ Bast's own `User`, `Organization` and `Membership` are `SoftDelete` models. Each
   [action](../actions.md) that calls `restore()` or `force_delete()` where you need one.
 - **`is_test` has no behaviour.** It is a column.
 - **Concurrent restores and re-adds of one membership race.** The last role written wins.
+- **A stale record writes a deleted row.** If you load a record, another writer soft-deletes its row, and you then
+  change and `save()` your copy, the save goes through: the deleted row holds your change, nothing is refused, and
+  realtime may send an `updated` for a row nobody can see. This is the same lost update any stale save makes. Read
+  the record again before a save that must not touch a deleted row.
+- **`is_deleted` needs no index.** Every tenant query already filters on the indexed `organization_id` first, and
+  `is_deleted = false` is a cheap filter on the rows that finds. An index on the flag alone is never used. If a
+  tenant model keeps many more deleted rows than live ones, a partial index over live rows serves its lists best.
+  Bast puts `organization_id` first in a tenant model's index, so this one is `(organization_id, id)` over live
+  rows (PostgreSQL, SQLite and SQL Server; MySQL and MariaDB have none):
+
+    ```python
+    from bast import Index, SoftDelete, field
+
+
+    class Ticket(SoftDelete):
+        title: str = field(max_length=80)
+
+        class Meta:
+            indexes = [
+                Index("id", where={"postgresql": "is_deleted = false", "sqlite": "is_deleted = 0", "mssql": "is_deleted = 0"}),
+            ]
+    ```
 - **A soft delete of a user can deadlock with a refresh of the same account** made at the same moment. The
   database detects it, and one side fails cleanly with nothing half done. Retry it.
 - **Your own MCP caller steps must check the organization.** When an app's own MCP caller steps resolve an API

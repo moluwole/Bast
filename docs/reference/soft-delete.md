@@ -8,6 +8,10 @@ Import `SoftDelete` and `TestFlag` from `bast`. They need the `database` feature
 
 ::: bast.models.soft_delete.TestFlag
 
+`is_test` is a plain field, so any caller allowed to create or update a row can set it on every door: it is your
+app's own marker. If anything depends on it, check it in a policy, or leave `TestFlag` out and declare your own
+`is_test: bool = field(default=False, read_only=True)` (a mixin's field cannot be declared again).
+
 ## Query methods
 
 `with_deleted()`, `only_deleted()` and `alive()` are also on every `Query` of a `SoftDelete` model. The first two
@@ -34,7 +38,9 @@ today's behaviour; set `DELETE_MODE=soft` to make plain deletes soft on opted-in
 row, and NULL means a system-queued job, an API key or the system made the last change. A job runs as the actor
 that queued it, so a job a user queued is stamped with that user. No door takes either one. Output shows
 `created_by_id` and `updated_by_id`. An override of another shape raises `ConfigurationError` when the class is
-defined. See [Stamps](../how-to/soft-delete-and-stamps.md#stamps).
+defined. On a global model every organization's readers see the stamps, so they show user ids across
+organizations; give `User` a public id, or hide the stamps' output, if that matters. See
+[Stamps](../how-to/soft-delete-and-stamps.md#stamps).
 
 ::: bast.auth.stamps.CreatedBy
 

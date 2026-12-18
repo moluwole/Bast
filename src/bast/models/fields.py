@@ -260,13 +260,14 @@ def unwrap_field(annotation: Any) -> tuple[Any, bool, ApiMarker | None]:
 
     `BigInt`, `BigInt | None`, `Annotated[int, Int32]` and `Annotated[Decimal, AsString]` give the bare type
     (`int`, `Decimal`), whether it is optional, and the marker. A marker on any other type is unsupported, and
-    so is an `Annotated` with no marker."""
+    so is an `Annotated` with no marker, or with anything beside its marker (`Annotated[int, Int32, Field(ge=0)]`
+    would lose the `Field`, as `Annotated[int, Field(ge=0)]` would)."""
     base, nullable = unwrap_optional(annotation)
     if get_origin(base) is not Annotated:
         return base, nullable, None
     marker = api_marker(base)
-    inner = get_args(base)[0]
-    if marker is None or inner is not (Decimal if marker.kind == "string" else int):
+    inner, *metadata = get_args(base)
+    if marker is None or len(metadata) != 1 or inner is not (Decimal if marker.kind == "string" else int):
         raise UnsupportedType
     return inner, nullable, marker
 

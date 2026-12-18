@@ -178,3 +178,28 @@ def test_an_as_string_filter_still_takes_a_decimal(ledger: Any) -> None:
     assert adapter.validate_python("2.50") == Decimal("2.50")
     assert type(adapter.validate_python("2.50")) is Decimal
     assert adapter.validate_python(None) is None
+
+
+def test_a_marker_beside_other_metadata_is_refused() -> None:
+    """A marker is the `Annotated`'s one item: a `Field(ge=0)` beside it would be dropped, so it is refused, as
+    `Annotated[int, Field(ge=0)]` is."""
+    from pydantic import Field
+
+    from bast import BigInt
+    from bast.types import AsString, Int32
+
+    with registry._registry_snapshot():  # pyright: ignore[reportPrivateUsage]
+        with pytest.raises(ConfigurationError, match="unsupported field type"):
+
+            class WithInt32(Model):  # pyright: ignore[reportUnusedClass]
+                n: Annotated[int, Int32, Field(ge=0)]
+
+        with pytest.raises(ConfigurationError, match="unsupported field type"):
+
+            class WithAsString(Model):  # pyright: ignore[reportUnusedClass]
+                n: Annotated[Decimal, Field(max_digits=4), AsString]
+
+        with pytest.raises(ConfigurationError, match="unsupported field type"):
+
+            class WithBigInt(Model):  # pyright: ignore[reportUnusedClass]
+                n: Annotated[BigInt, Field(ge=0)] | None = None

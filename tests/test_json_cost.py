@@ -9,7 +9,7 @@ these tests catch a return to work for each value of the body, not a few percent
 import gc
 import time
 import timeit
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 
 import pytest
 
@@ -50,16 +50,42 @@ def _ratio(run: Callable[[], object], against: Callable[[], object]) -> float:
     return min(ours) / min(theirs)
 
 
+_record: list[Callable[[str, object], None]] = []
+"""The running test's `record_property`, set by `_report_ratios`."""
+
+
+@pytest.fixture(autouse=True)
+def _report_ratios(record_property: Callable[[str, object], None]) -> Iterator[None]:
+    """Each measured ratio is kept for the test's report (`record_property`: a JUnit XML property) and printed
+    (shown with `-rP` or `-rA`, and in a failing test's captured output, which is what CI shows)."""
+    _record.append(record_property)
+    try:
+        yield
+    finally:
+        _record.pop()
+
+
+def _report(ratios: list[float], bound: float) -> str:
+    line = f"cost ratio {', '.join(f'{r:.2f}' for r in ratios)} (bound {bound})"
+    print(line)
+    if _record:
+        _record[-1]("cost_ratios", ", ".join(f"{r:.3f}" for r in ratios))
+        _record[-1]("cost_bound", bound)
+    return line
+
+
 def _assert_at_most(bound: float, run: Callable[[], object], against: Callable[[], object]) -> None:
     """`run` costs at most `bound` times `against`: measured up to three times, failing only when every one of them is
     over (review: a busy CI runner put one best-of-9 at 1.7536 against 1.75). A real regression is over each time;
-    the bound itself is not loosened."""
+    the bound itself is not loosened. The ratios measured are reported either way (`_report`), and named in the
+    failure."""
     ratios: list[float] = []
     for _ in range(3):
         ratios.append(_ratio(run, against))
         if ratios[-1] <= bound:
+            _report(ratios, bound)
             return
-    pytest.fail(f"costs {', '.join(f'{r:.2f}' for r in ratios)} times, each over {bound}")
+    pytest.fail(f"{_report(ratios, bound)}: costs {', '.join(f'{r:.2f}' for r in ratios)} times, each over {bound}")
 
 
 @pytest.mark.parametrize("unit", [CHUNK, b"[0],", b"1,", b'"a",'])
@@ -216,3 +242,36 @@ def test_a_body_of_strings_past_the_raw_count_costs_well_within_the_bound(unit: 
     body, nested = _body(MiB, unit, b"1.5"), _body(MiB, CHUNK, b"1")
     _json.loads(body, exact_fractions=True)
     _assert_at_most(CEILING / 2, lambda: _json.loads(body, exact_fractions=True), lambda: _json.loads(nested))
+
+
+def test_the_worst_body_the_cap_admits_costs_no_more_than_the_costliest_ordinary_request() -> None:
+    """End to end for the input, short of the action: a `list[Decimal]` input of as many fractions as the cap admits,
+    padded with a string to 1 MiB, decoded exactly, validated into `Decimal`s and walked for their length
+    (`bast.pipeline._read_numbers`), against the costliest ordinary 1 MiB request (10-deep chunks, decoded and
+    validated as `Any`). Measured about 0.6 on an idle arm64 host, the decode half of it (the standard library's,
+    which is about twice as slow on CI's x86 runners, #180), validation a third and the walk a fifth: CEILING
+    leaves room for that CPU and a loaded host. Against the costliest request of only the same size (half a MiB)
+    it is about 1.5, reported here and not bounded."""
+    from decimal import Decimal
+    from typing import Any
+
+    from pydantic import create_model
+
+    from bast.pipeline import _read_numbers  # pyright: ignore[reportPrivateUsage]
+
+    count = _json._EXACT_MOST - 3  # pyright: ignore[reportPrivateUsage]  # the object, the list, and `pad`'s none
+    numbers = b'{"values": [' + b",".join([b"0.5"] * count) + b'], "pad": "'
+    worst = numbers + b"a" * (MiB - len(numbers) - 2) + b'"}'
+    nested = _body(MiB, CHUNK, b"1")
+    half = _body(len(numbers), CHUNK, b"1")
+    decimals = create_model("Decimals", values=(list[Decimal], ...), pad=(str, ...))
+    ordinary = create_model("Ordinary", t=(Any, ...), x=(Any, ...))
+
+    def read() -> None:
+        validated = decimals.model_validate(_json.loads(worst, exact_fractions=True))
+        assert _read_numbers(validated) is None
+
+    read()
+    same_size = _ratio(read, lambda: ordinary.model_validate(_json.loads(half)))
+    print(f"against the costliest request of the same size: {same_size:.2f}")
+    _assert_at_most(CEILING, read, lambda: ordinary.model_validate(_json.loads(nested)))

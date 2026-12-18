@@ -689,7 +689,11 @@ def _plain_floats(value: Any) -> Any:
         elif isinstance(value, list):
             items = cast(list[Any], value)
             for key, item in enumerate(items):
-                if type(item) not in _LEAVES:
+                kind = type(item)  # pyright: ignore[reportUnknownVariableType]  # of any value
+                if kind is Decimal:  # a `list[Decimal]`: no call for each
+                    if _too_long(item):
+                        raise _TooLong
+                elif kind not in _LEAVES:
                     items[key] = _plain_floats(item)
         elif isinstance(value, deque):  # filled again, in place: indexing a deque is not O(1)
             queued = cast(deque[Any], value)

@@ -166,6 +166,7 @@ async def run_one(
     if not await driver.ack(envelope, status=succeeded):
         _stale(envelope)
         return None
+    await _settled(spec, envelope, True)
     return succeeded
 
 
@@ -190,11 +191,22 @@ async def _failed(driver: QueueDriver, spec: ActionSpec, envelope: Envelope, exc
 async def _park(
     driver: QueueDriver, envelope: Envelope, state: Literal["failed", "denied"], error: str, *, trusted: bool = True
 ) -> bool:
-    """Park the job; False (logged as stale) if this worker no longer holds its delivery."""
+    """Park the job; False (logged as stale) if this worker no longer holds its delivery. A trusted envelope's job is
+    then told its fate is final (`Job.settled`)."""
     if not await driver.park(envelope, state=state, error=error, trusted=trusted):
         _stale(envelope)
         return False
+    if trusted and (spec := _job_spec(envelope.name)) is not None:
+        await _settled(spec, envelope, False)
     return True
+
+
+async def _settled(spec: ActionSpec, envelope: Envelope, succeeded: bool) -> None:
+    """`Job.settled` for the job's final outcome; its failure is logged by type, and changes nothing here."""
+    try:
+        await getattr(spec.action_cls, "settled")(envelope.inputs, succeeded)
+    except Exception as exc:
+        logger.error("Job %s (id %s): settling its outcome failed: %s", spec.name, envelope.job_id, type(exc).__name__)
 
 
 async def _park_audited(

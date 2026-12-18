@@ -597,3 +597,16 @@ async def test_many_values_past_int_cost_about_what_graphql_itself_spends_on_the
         f"the same values in range {plain:.3f}s (ratio {refused / plain:.1f})"
     )
     assert ratio < 2, f"30,000 Int refusals cost {ratio:.2f} times what graphql-core spends on them ({refused:.3f}s)"
+
+
+def test_two_models_of_one_name_each_warn(warned_once: None, caplog: pytest.LogCaptureFixture) -> None:
+    """The once-per-process key is the model's module and qualified name: a second `Ledger` elsewhere is warned
+    about too, and each only once."""
+    from bast.graphql import _warn_plain_int  # pyright: ignore[reportPrivateUsage]
+
+    first = type("Ledger", (), {"__module__": "shop.books"})
+    second = type("Ledger", (), {"__module__": "shop.archive"})
+    with caplog.at_level(logging.WARNING, logger="bast.graphql"):
+        for model in (first, second, first, second):
+            _warn_plain_int(model, "count")  # pyright: ignore[reportArgumentType]
+    assert _graphql_warnings(caplog) == [INT_WARNING.format("Ledger.count")] * 2

@@ -360,20 +360,21 @@ def _int_refused(error: GraphQLError) -> bool:
 
 
 _INT_WARNED: Final[set[str]] = set()
-"""The `Model.field` names already warned about (`_warn_plain_int`): a field is named once per process."""
+"""The fields already warned about (`_warn_plain_int`), by module, qualified model name and field: a field is
+named once per process, and a model of the same name in another module is named too."""
 
 
 def _warn_plain_int(model: "type[Model]", name: str) -> None:
     """Warn, once per process, that a field the app declared plain `int` (a 64-bit column) is GraphQL `Int` (32 bits).
     Keys (`id`, `organization_id`, `<relation>_id`) are not the app's declaration and are left out; `BigInt` and
     `Int32` are how the app answers the warning."""
-    key = f"{model.__name__}.{name}"
+    key = f"{model.__module__}.{model.__qualname__}.{name}"
     if key in _INT_WARNED:
         return
     _INT_WARNED.add(key)
     logger.warning(
         "%s is a 64-bit int shown as GraphQL Int (32 bits): declare it bast.types.BigInt, or Int32 to accept the limit",
-        key,
+        f"{model.__name__}.{name}",
     )
 
 

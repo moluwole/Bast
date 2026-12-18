@@ -39,12 +39,13 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 - **The built-in `User`, `Organization` and `Membership` are soft-deletable** (17tnw2bu95x). Each gains
   `is_deleted`, so every app must run one migration (see the upgrade guide). They follow `DELETE_MODE`, which is
   `hard` by default, so plain deletes and `remove_member` stay hard unless the app sets `DELETE_MODE=soft`.
-  A soft-deleted user is refused everywhere an inactive one is, with the same answer, and loses its sessions,
+  A soft-deleted user is refused everywhere an inactive one is, with the same answer (but a reset token it holds is
+  spent), and loses its sessions,
   refresh tokens, resets, verification links and MCP tokens at once; its email address stays taken until
   `force_delete()`. A soft-deleted organization is refused on every door, its realtime connections close, its
-  invitations are refused, and its scheduled and queued jobs are skipped or denied; its API keys are refused while
-  it is deleted and come back with it. A soft-deleted membership loses access at the next request, and re-adding the
-  member restores the row with the new role. See
+  invitations are refused, its scheduled and queued jobs are skipped or denied, and a notification sent in it
+  writes and sends nothing; its API keys are refused while it is deleted and come back with it. A soft-deleted
+  membership loses access at the next request, and re-adding the member restores the row with the new role. See
   [The built-in models](https://bast.readthedocs.io/en/latest/how-to/soft-delete-and-stamps/#the-built-in-models).
 - **Money in minor units, and input checks that return problems** (`bast.money`, `bast.validation`, 17tnw2bu95x).
   `to_minor` turns a `Decimal` or `int` amount into a whole number of the currency's smallest unit (`Decimal("12.34")`

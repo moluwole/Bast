@@ -249,7 +249,9 @@ Bast's built-in `User`, with `on_delete="set_null"`.
     the user's public id when `User` has one. The user's other columns are never shown.
 
 19. **Deleting the user.** Hard-deleting the user (`force_delete()`) sets its stamps to NULL. Soft-deleting the
-    user leaves them as they are, so a restored user is still named on the rows they wrote.
+    user leaves them as they are, so a restored user is still named on the rows they wrote. Bast's own rows that
+    reference a user do not follow a delete rule, so the hard delete can be refused: see
+    [the built-in models](#the-built-in-models).
 
 20. **A stamp of the wrong shape is refused.** Overriding `created_by` or `updated_by` with anything but a
     nullable belongs-to to Bast's built-in `User`, with `on_delete="set_null"`, raises `ConfigurationError`
@@ -299,19 +301,23 @@ Bast's own `User`, `Organization` and `Membership` are `SoftDelete` models. Each
 
     - cannot sign in, refresh a token, use an access token or an MCP token, or request or complete a password
       reset or an email verification;
-    - gets the same answer an inactive account gets on each of these paths: "Invalid email or password" at
-      sign-in, "Invalid or expired refresh token", "Invalid or expired access token", "Invalid MCP token", a
-      reset or verification request that answers `ok` and mails nothing, and "This account is disabled" for an
-      invitation;
+    - gets the same answer an inactive account gets: "Invalid email or password" at sign-in, "Invalid or
+      expired refresh token", "Invalid or expired access token", "Invalid MCP token", a reset or verification
+      request that answers `ok` and mails nothing, and "This account is disabled" for an invitation;
+    - cannot complete a password reset with a token it already holds: the token is spent, so the answer is
+      "Invalid or expired reset token". Here it differs from an inactive account, which can still complete one;
     - has its credentials revoked at once: its browser sessions, refresh tokens, open password resets, email
       verification links and MCP tokens. Its open realtime connections close.
 
     A restore gives none of these back. The user signs in again with their password.
 
-    - **The email address stays taken** until `force_delete()` removes the row. Registration answers
-      `EMAIL_TAKEN`, and an email change to the address goes no further than one to a live user's address. This
-      is the same on every database. On MySQL and MariaDB, which have no partial unique index, nothing but
-      `force_delete()` can free the address.
+    The rest of Bast treats the user as gone, too:
+
+    - **The email address stays taken** until `force_delete()` removes the row, on every database. Registration
+      answers `EMAIL_TAKEN`, and an email change to the address goes no further than one to a live user's
+      address. On databases that enforce foreign keys (all but SQLite), `force_delete()` of a user is
+      refused while a refresh token, password reset, email verification link, role, membership, MCP token or in-app
+      notification still references it. Delete those first.
     - **The user drops out of member lists, owner counts and notifications.** `list_members` leaves them out,
       they do not count as the owner an organization must keep, and `notify` skips them as it skips an inactive
       user.
@@ -323,7 +329,7 @@ Bast's own `User`, `Organization` and `Membership` are `SoftDelete` models. Each
     - Its members and API keys are refused on every door with the configured `ORGANIZATION_REFUSAL`, so its
       rows cannot be reached. Open realtime connections in it close at once.
     - Its API keys are refused while it is deleted. Restoring the organization brings them back as they were,
-      with its memberships. Whether they should instead be revoked is still open for security review.
+      with its memberships. Revoke a key yourself if it should not come back. This may change before 2.0.0.
     - Under `ORGANIZATION_REFUSAL=forbidden`, an API key of a deleted organization gets "This API key's
       organization has been deleted". Only a holder of the key sees it. Under `not_found` the answer is the
       usual one.
@@ -332,9 +338,11 @@ Bast's own `User`, `Organization` and `Membership` are `SoftDelete` models. Each
     - The scheduler skips its per-organization fires. The job runner refuses its queued jobs and durable events,
       and parks them as denied. They stay denied after a restore and are not queued again. Fires after the
       restore run as usual.
-    - A notification sent with `organization=` set to it is still written, as in-app rows nobody can reach
-      while the organization stays deleted.
-    - Its slug stays taken until `force_delete()`.
+    - A notification sent in it, with `organization=` or as the context's organization, writes and sends
+      nothing on any channel, mail included. It is skipped quietly, as a notification with no recipients is.
+    - Its slug stays taken until `force_delete()`. On databases that enforce foreign keys (all but SQLite),
+      `force_delete()` of an organization is refused while a membership, invitation, API key, MCP token, in-app
+      notification or audit entry still references it. Delete those first.
 
 25. **A soft-deleted membership loses access at the next request.** The member's MCP tokens in that
     organization are deleted, and their realtime connections there close at once. Under `DELETE_MODE=soft`,
@@ -342,8 +350,9 @@ Bast's own `User`, `Organization` and `Membership` are `SoftDelete` models. Each
     `panther users:grant --organization`, restores the row with the new role, an active status and a new join
     date. A suspension from before the removal does not come back, and neither do the old MCP tokens.
 
-26. **Delete rules apply on `force_delete()` only.** A soft delete runs no `on_delete` and no `set_null`. When
-    a parent is force-deleted, a `cascade` child that is itself a `SoftDelete` model is hard-deleted with it.
+26. **Delete rules apply only on a hard delete** (`force_delete()`, or `delete()` under `hard`), as step 13
+    says. When a parent is hard-deleted, a `cascade` child that is itself a `SoftDelete` model is hard-deleted
+    with it.
 
 ## Limits
 

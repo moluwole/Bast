@@ -661,7 +661,7 @@ Also:
 | `APP_KEY must be at least 32 bytes long` | start-up | use a longer key |
 | `'auth' needs 'database': add it to features in config/app.py` | start-up | add `database` before `auth` is useful |
 | `'auth' needs: pip install 'Bast[auth]'` | start-up | install the extra |
-| `401 unauthenticated`: `Invalid email or password` | login | wrong address or password (or an inactive account) |
+| `401 unauthenticated`: `Invalid email or password` | login | wrong address or password (or an inactive or soft-deleted account) |
 | `401 session_expired`: `Your session has expired; sign in again` | any door | the access token was valid and has expired: refresh it or sign in again |
 | `401 unauthenticated`: `Invalid or expired refresh token` | refresh | the token was used, logged out, expired, or from before a sign-out; sign in again |
 | `credential_steps needs the 'auth' feature: ...`, `... needs at least one step ...`, `... needs an async def authenticate(self, headers) method`, `credential_steps takes an instance of each step ...`, `BUILTIN_CREDENTIALS may appear only once ...`, `BUILTIN_CREDENTIALS must be last ...` | start-up | fix `Bast(credential_steps=...)` ([your own credentials](#your-own-credentials)) |

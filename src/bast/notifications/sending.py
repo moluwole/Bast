@@ -69,7 +69,9 @@ async def notify(
     other than the context's: anyone else gets PolicyDenied, before anything is rendered or written. An id is a
     positive 64-bit integer (InvalidInput otherwise) and needs the `organizations` feature (ConfigurationError
     otherwise). With an organization, every in-app recipient must be a member of it, or nothing is sent:
-    `InvalidInput` naming the users who are not (mail-only notifications are not checked).
+    `InvalidInput` naming the users who are not (mail-only notifications are not checked). In a soft-deleted
+    organization nothing is written or sent, on any channel, mail included, and nothing is raised: it is skipped
+    as a notification with no recipients is.
 
     Both channels are rendered for every recipient before anything is written or sent, so a notification that
     fails to render for one user writes and sends nothing. A read-only context cannot send an in-app
@@ -101,6 +103,8 @@ async def notify(
 
 
 async def _notify(ctx: Context, wanted: list["User | int"], notification: Notification, organization: int | None) -> None:
+    if organization is not None and await _organization_deleted(ctx, organization):
+        return  # skipped on every channel, as a notification with no recipients is
     in_app = "in_app" in notification.channels
     if in_app and ctx.read_only:
         ctx.write_refused = True  # audited "failed" like any refused write
@@ -179,6 +183,17 @@ async def _insert(ctx: Context, values: list[dict[str, Any]]) -> list[int]:
 def _returns_many(dialect: Dialect) -> bool:
     """Whether `dialect` returns rows from a many-row INSERT."""
     return bool(dialect.insert_executemany_returning)
+
+
+async def _organization_deleted(ctx: Context, organization: int) -> bool:
+    """Whether `organization` is soft-deleted (one query by id). A notification sent in it writes and sends nothing,
+    on any channel: nobody can reach its in-app rows, and mail about it would reach members of a deleted one. An
+    organization that does not exist is left to the member check, as before."""
+    from bast.organizations.models import Organization
+
+    table = Organization.__table__
+    statement = select(table.c.is_deleted).where(table.c.id == organization)
+    return bool((await ctx.session.execute(statement)).scalar())
 
 
 async def _check_members(ctx: Context, users: list["User"], organization: int) -> None:

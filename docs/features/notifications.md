@@ -308,6 +308,8 @@ A notification sent in an organization goes only to its
 members: if any recipient of an in-app notification is not a member, `notify` sends nothing and raises
 `InvalidInput` naming them, and says that `organization=None` sends a personal notification. It never quietly
 sends a personal one instead. A notification with only the `mail` channel writes no row and is not checked.
+In a [soft-deleted](../how-to/soft-delete-and-stamps.md#the-built-in-models) organization, `notify` writes and
+sends nothing on any channel, mail included, and raises nothing, as for a notification with no recipients.
 Without the `organizations` feature an organization id is a `ConfigurationError`.
 
 Send a notification about one organization in that organization, not as a personal one, so it shows only

@@ -44,14 +44,17 @@ of these tables now selects or filters on it.
   an organization or a membership, and `remove_member`, still remove the row.
 - To make them soft, set `DELETE_MODE=soft`. `soft_delete()`, `restore()` and `force_delete()` work under either
   mode. A soft-deleted user is refused everywhere an inactive one is, with the same answer, and loses every
-  session and token at once. A soft-deleted user's email address, and a soft-deleted organization's slug, stay
-  taken until `force_delete()`.
+  session and token at once, so a reset token it already holds is refused, where an inactive user's still works. A soft-deleted user's email address, and a soft-deleted organization's slug, stay
+  taken until `force_delete()`. On databases that enforce foreign keys (all but SQLite), `force_delete()` of a
+  user is refused while a refresh token, reset, verification link, role, membership, MCP token or in-app
+  notification still references it, and of an organization while a membership, invitation, API key, MCP token,
+  in-app notification or audit entry does. Delete those first.
 - **The `email.verified` policy also refuses an inactive user now**, as it refuses a soft-deleted one. Before, it
   read only `email_verified`. Inactive callers were already refused before any policy ran, so only code that
   calls `bast.auth.is_verified` itself sees the change.
 - **An organization's API keys come back with it.** A soft delete of an organization revokes nothing: its API keys
   are refused while it is deleted, and work again, as they were, once it is restored. Revoke a key yourself if
-  it should not come back. Whether a restore should instead leave them revoked is still open for security review.
+  it should not come back. This may change before 2.0.0.
 
 See [The built-in models](../how-to/soft-delete-and-stamps.md#the-built-in-models).
 

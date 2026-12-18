@@ -159,8 +159,9 @@ class Settings(BaseSettings):
     refresh token still lasts at most `REFRESH_TOKEN_TTL`. The cookie sign-in keeps `SESSION_ABSOLUTE_TIMEOUT`."""
     remember_session_max_age: int | None = Field(default=None, ge=60)
     """Seconds a sign-in with `remember` may last (`REMEMBER_SESSION_MAX_AGE`): a `Login(remember=True)`'s chain of
-    refresh tokens, and the cookie sign-in's persistent cookie and session. Unset, a remembered token sign-in has no
-    cap, and a remembered cookie session lasts `SESSION_ABSOLUTE_TIMEOUT`."""
+    refresh tokens, and the cookie sign-in's persistent cookie and session. Unset, a remembered token sign-in falls back
+    to `SESSION_MAX_AGE` (remember never lifts a cap), and a remembered cookie session lasts
+    `SESSION_ABSOLUTE_TIMEOUT`. A remembered cookie session is exempt from `SESSION_IDLE_TIMEOUT`."""
     login_lockout_attempts: int = Field(default=0, ge=0)
     """Password attempts one subject may make in `LOGIN_LOCKOUT_WINDOW` before it is locked out
     (`LOGIN_LOCKOUT_ATTEMPTS`); 0 (the default) for no lockout. Needs `rate_limits`."""

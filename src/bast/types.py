@@ -139,7 +139,8 @@ def _refuse_stand_in(value: object, handler: ValidatorFunctionWrapHandler) -> in
 
 
 def _validate_int32(value: object, handler: ValidatorFunctionWrapHandler) -> int:
-    number: int = handler(value)  # Pydantic's own `int` rules first (a string of digits in lax mode, never a float part)
+    # Pydantic's own `int` rules first: a string of digits in lax mode, never a float part.
+    number: int = handler(value)
     if INT32_MIN <= number <= INT32_MAX:
         return number
     return handler(_Refused(INT32_RULE))  # raises: the error then names the stand-in, not the value

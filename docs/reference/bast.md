@@ -83,8 +83,9 @@ what each door sends and takes.
 - **`BigInt`** (also `bast.BigInt`): `Annotated[int, ...]`, a Python `int` from -2^63 to 2^63 - 1. It takes
   an `int` or a string of base-10 digits with an optional leading `-` (`parse_bigint`), and in JSON mode it is
   written as that string. Leading zeros are allowed and not counted; past them, a string of more than 20 digits
-  is refused ("A BigInt fits 64 bits, as a signed integer") on its length, before it is read. Its JSON Schema is `{"type": "string", "format": "int64", "pattern": "^-?[0-9]+$"}`,
-  and on GraphQL it is the `BigInt` scalar.
+  is refused ("A BigInt fits 64 bits, as a signed integer") on its length, before it is read. Its JSON Schema
+  is `{"type": "string", "format": "int64", "pattern": "^-?[0-9]+$"}`, and on GraphQL it is the `BigInt`
+  scalar.
 - **`Int32`**: a marker, `Annotated[int, Int32]`. The value stays a GraphQL `Int` and a JSON number; the
   marker records that the field fits 32 bits, so the start-up warning about plain `int` fields leaves it out,
   and Pydantic refuses a value outside 32 bits on the way in (`INT32_RULE`, repeating no value): sent through

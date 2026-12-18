@@ -406,8 +406,8 @@ JSON as the text item. This holds when the return type is one object class. A to
   GraphQL (`internal_error`, "The value of Count.total does not fit Int"). REST, MCP and the WebSocket send it
   as a number, of any size (beyond 64 bits too). Declare a field that can grow past 2,147,483,647 `BigInt`.
 - A Pydantic model or a dataclass returned inside the result of an action declared **`-> Any` or `-> dict`** is
-  written as Pydantic writes it, not by a declared type, so a `Decimal` in it may keep an exponent (`"1E+3"`). Declare the return
-  type (`-> Invoice`) and it is written as `"1000"`, as on every other path.
+  written as Pydantic writes it, not by a declared type, so a `Decimal` in it may keep an exponent
+  (`"1E+3"`). Declare the return type (`-> Invoice`) and it is written as `"1000"`, as on every other path.
 - A `BigInt` in a union, a dict or a tuple is sent as a string on every door, GraphQL included, where such a
   value is `JSON` (`-> BigInt | str`, `-> dict[str, BigInt]`, or a field of a result class typed so). The one
   exception, on every door alike: a `BigInt` inside one of two union members that both dump to an object. Bast

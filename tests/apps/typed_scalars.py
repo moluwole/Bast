@@ -11,8 +11,8 @@ a union or a fixed tuple, `bigint_by_name` in a dict, and `bigint_tallied` in th
 class; `bigint_none` answers `None` where a `BigInt` is declared.
 `echo_small` echoes an `Annotated[int, Int32]`; `count_rows` answers 100 rows of an optional `int`, past 32 bits
 when asked. `computed_decimal` and `computed_line` answer a decimal they compute, of a given length written out (the
-1,000-character limit). `decimal_shapes` takes decimals as dict keys, in a named tuple and in a deque; `bigint_named` answers a named tuple
-holding a `BigInt`."""
+1,000-character limit). `decimal_shapes` takes decimals as dict keys, in a named tuple and in a deque;
+`bigint_named` answers a named tuple holding a `BigInt`."""
 
 from collections import deque
 from decimal import Decimal

@@ -393,8 +393,9 @@ new refusals. No column changes, so there is no migration. See
   form (`cached = Cached(...)`, a result REST sends as JSON) that stored `"1E+3"` before the deploy answers it from
   the cache until the entry's TTL ends; entries written after it answer `"1000"`. Flush the cache to switch at once.
 - **`Int` refusals have new messages.** Any value an `Int` refuses (out of range, a fractional float such as
-  `1.5` or the literal `1.0`, a string such as `"1"`, a boolean; a variable of `1.0` is read as 1, as before) is still `bad_request`, now with "Argument 'count': an Int is a whole
-  number from -2147483648 to 2147483647" (or "Variable '$count': ..."). Before, it was graphql-core's own
+  `1.5` or the literal `1.0`, a string such as `"1"`, a boolean; a variable of `1.0` is read as 1, as before)
+  is still `bad_request`, now with "Argument 'count': an Int is a whole number from -2147483648 to 2147483647"
+  (or "Variable '$count': ..."). Before, it was graphql-core's own
   message ("Int cannot represent non 32-bit signed integer value: ...", "Int cannot represent non-integer
   value: ..."), which quoted the value. A result past the range still fails its field with `internal_error`,
   now with "The value of Query.total does not fit Int" instead of "Internal server error", and a warning in the

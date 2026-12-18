@@ -986,12 +986,16 @@ async def test_an_int32_model_field_takes_its_limits_and_refuses_past_them(clien
         made = (await client.call("create_ledger", {"minor": "1", "amount": "1", "small": value}, via=via)).ok()
         assert made["small"] == value
     for value in INT32_PAST:
-        _int32_refused(await client.call("create_ledger", {"minor": "1", "amount": "1", "small": value}, via=via), via, value)
-        _int32_refused(await client.call("update_ledger", {"ledger_id": made["id"], "small": value}, via=via), via, value)
+        created = await client.call("create_ledger", {"minor": "1", "amount": "1", "small": value}, via=via)
+        _int32_refused(created, via, value)
+        updated = await client.call("update_ledger", {"ledger_id": made["id"], "small": value}, via=via)
+        _int32_refused(updated, via, value)
     assert (await client.call("get_ledger", {"ledger_id": made["id"]}, via=via)).ok()["small"] == INT32_LIMITS[1]
 
 
-async def test_an_int32_job_input_is_refused_past_its_limits(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_an_int32_job_input_is_refused_past_its_limits(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A job's inputs are validated when it is queued (`bast.jobs.job._prepare`), by the same input model."""
     from bast.errors import InvalidInput
     from bast.jobs import job as jobs
@@ -1022,12 +1026,15 @@ async def test_an_int32_job_input_is_refused_past_its_limits(client: TestClient,
 
 @pytest.mark.parametrize("number", [b"-9223372036854775809", b"9223372036854775808", b"99999999999999999999"])
 @pytest.mark.parametrize("via", ["rest", "tool"])
-async def test_a_json_integer_past_64_bits_is_refused_for_not_fitting(client: TestClient, number: bytes, via: Via) -> None:
+async def test_a_json_integer_past_64_bits_is_refused_for_not_fitting(
+    client: TestClient, number: bytes, via: Via
+) -> None:
     """REST reads such an integer as a float (`bast._json.loads`): the refusal still says why, as MCP's does, not that
     a BigInt is an integer. No part of the number is repeated."""
     arguments = b'{"value": ' + number + b"}"
     if via == "rest":
-        response = await client.rest.post("/api/echo-bigint", content=arguments, headers={"content-type": "application/json"})
+        headers = {"content-type": "application/json"}
+        response = await client.rest.post("/api/echo-bigint", content=arguments, headers=headers)
         assert response.status_code == 422, response.text
         text = response.text
     else:

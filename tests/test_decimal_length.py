@@ -64,7 +64,9 @@ def test_decimal_text_writes_a_decimal_at_the_limit(value: Decimal) -> None:
 @pytest.mark.parametrize(
     "value", [Decimal("7" * 1001), Decimal("7E+1000"), Decimal("-7E+999"), Decimal("0." + "7" * 999), Decimal("7E+999999999")]
 )
-def test_decimal_text_refuses_a_decimal_past_the_limit_naming_no_value(value: Decimal, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_decimal_text_refuses_a_decimal_past_the_limit_naming_no_value(
+    value: Decimal, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Refused before it is written: `format` is never called for it."""
     calls = _spied(monkeypatch, "format")
     with pytest.raises(ResultMismatch) as caught:

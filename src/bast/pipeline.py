@@ -40,7 +40,7 @@ from bast import policies
 from bast._lazy import is_model_instance
 from bast._redaction import audit_inputs
 from bast.actions import ActionSpec, ExtraInput, give_extra, runs_with
-from bast._context import NOTHING, Actor, Context, Via, open_context, owned_by_job
+from bast._context import NOTHING, Actor, Context, Via, current_context_or_none, open_context, owned_by_job
 from bast.errors import BastError, ConfigurationError, FollowUp, InvalidInput, NotFound, PolicyDenied
 from bast.events import dispatch
 from bast.serialization import CHECKING_RENDERERS, declared_check
@@ -113,6 +113,10 @@ async def run_action(
     `dict[str, Any]` comes back a plain `str`)."""
     hooks = get_hooks()
     _ensure_available(spec, hooks.features)
+    if (running := current_context_or_none()) is not None and running.parent is not None:
+        raise ConfigurationError(
+            f"{spec.name} cannot run inside a hook's child context (an override's `accepted`): write the rows directly"
+        )
     deadline = None if timeout is None else asyncio.get_running_loop().time() + timeout
     validated: BaseModel | None = None
     details: list[Any] = []

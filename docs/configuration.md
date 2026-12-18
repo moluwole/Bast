@@ -208,7 +208,7 @@ and `SPACES_PATH_STYLE` are not in it). The tables below explain them all.
 | `ACCESS_TOKEN_TTL` | `900` | Seconds an access token is valid (15 minutes) |
 | `REFRESH_TOKEN_TTL` | `2592000` | Seconds a refresh token is valid (30 days) |
 | `SESSION_MAX_AGE` | unset | Seconds a token sign-in may last however often it is refreshed; unset, no cap |
-| `REMEMBER_SESSION_MAX_AGE` | unset | Seconds a sign-in with `remember` may last (tokens, and the cookie sign-in's persistent cookie) |
+| `REMEMBER_SESSION_MAX_AGE` | unset | Seconds a sign-in with `remember` may last (tokens, and the cookie sign-in's persistent cookie); unset, `SESSION_MAX_AGE` for tokens and `SESSION_ABSOLUTE_TIMEOUT` for the cookie |
 | `LOGIN_LOCKOUT_ATTEMPTS` | `0` | Password attempts per email (and address) before a lockout; 0 for none (needs `rate_limits`) |
 | `LOGIN_LOCKOUT_WINDOW` | `900` | Seconds the attempts are counted over |
 | `LOGIN_LOCKOUT_DURATION` | `900` | Seconds a lockout lasts |

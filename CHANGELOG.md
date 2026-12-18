@@ -24,7 +24,8 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   password checks. Off by default.
 - **Remember me and sign-in caps** (`login(remember=...)`, `SESSION_MAX_AGE`, `REMEMBER_SESSION_MAX_AGE`,
   `RefreshToken.session_expires_at` and `credential`, 17tnw2bux88). A sign-in can be capped as a whole: each rotated
-  refresh token expires no later than the sign-in's end, which rotation never moves. The cookie sign-in's "Keep me
+  refresh token expires no later than the sign-in's end, which rotation never moves. `login(remember=true)` falls back to `SESSION_MAX_AGE` when
+  `REMEMBER_SESSION_MAX_AGE` is unset, so remember never lifts a cap. The cookie sign-in's "Keep me
   signed in" box gives a persistent cookie and a session of `REMEMBER_SESSION_MAX_AGE` (`BrowserSession.remembered`),
   exempt from the idle timeout; a password change or an organization switch keeps it remembered and keeps its expiry.
   Both caps are unset by default.

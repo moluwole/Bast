@@ -106,8 +106,17 @@ async def test_remember_uses_the_remember_cap(settings: Settings, tmp_path: Path
         assert _near(row.session_expires_at, datetime.now(UTC) + timedelta(seconds=7200))
 
 
-async def test_remember_without_a_remember_cap_is_uncapped(settings: Settings, tmp_path: Path, fresh_process: None) -> None:
+async def test_remember_without_a_remember_cap_falls_back_to_session_max_age(
+    settings: Settings, tmp_path: Path, fresh_process: None
+) -> None:
     async with _running(settings, tmp_path, session_max_age=3600) as client:
+        user = await client.users.create(password=PASSWORD)
+        row = await _row((await _login(client, user.email, remember=True))["refresh_token"])
+        assert _near(row.session_expires_at, datetime.now(UTC) + timedelta(seconds=3600))  # remember never lifts a cap
+
+
+async def test_remember_with_no_cap_at_all_is_uncapped(settings: Settings, tmp_path: Path, fresh_process: None) -> None:
+    async with _running(settings, tmp_path) as client:
         user = await client.users.create(password=PASSWORD)
         row = await _row((await _login(client, user.email, remember=True))["refresh_token"])
         assert row.session_expires_at is None

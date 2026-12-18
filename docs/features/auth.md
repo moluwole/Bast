@@ -756,9 +756,11 @@ LOGIN_LOCKOUT_ATTEMPTS=5
 
 `login` takes `remember` (default `false`). A refresh token lasts `REFRESH_TOKEN_TTL` from each rotation, so a
 client that keeps refreshing stays signed in for good. Two settings cap a whole sign-in instead:
-`SESSION_MAX_AGE` without `remember` (and for `register`), `REMEMBER_SESSION_MAX_AGE` with it. Both are unset by
-default (no cap). Rotating a refresh token never extends a sign-in: each new token expires at the earlier of
-`REFRESH_TOKEN_TTL` from now and the sign-in's end, and past its end the refresh is refused.
+`SESSION_MAX_AGE` without `remember` (and for `register`), `REMEMBER_SESSION_MAX_AGE` with it, falling back to
+`SESSION_MAX_AGE` when unset, so ticking remember never lifts a cap (the cookie sign-in falls back to
+`SESSION_ABSOLUTE_TIMEOUT` the same way). Both are unset by default (no cap). Rotating a refresh token never
+extends a sign-in: each new token expires at the earlier of `REFRESH_TOKEN_TTL` from now and the sign-in's end,
+and past its end the refresh is refused.
 
 ```sh
 SESSION_MAX_AGE=43200            # 12 hours
@@ -808,7 +810,7 @@ The cookie sign-in has a "Keep me signed in" box; see [Cookie sign-in](sign-in.m
 | `ACCESS_TOKEN_TTL` | `900` | seconds an access token lives |
 | `REFRESH_TOKEN_TTL` | `2592000` | seconds a refresh token lives (thirty days) |
 | `SESSION_MAX_AGE` | unset | seconds a sign-in without `remember` may last however often it is refreshed |
-| `REMEMBER_SESSION_MAX_AGE` | unset | seconds a sign-in with `remember` may last |
+| `REMEMBER_SESSION_MAX_AGE` | unset | seconds a sign-in with `remember` may last; unset, `SESSION_MAX_AGE` |
 | `LOGIN_LOCKOUT_ATTEMPTS` | `0` | password attempts before a [lockout](#lockout); 0 for none. Needs `rate_limits` |
 | `LOGIN_LOCKOUT_WINDOW` | `900` | seconds the attempts are counted over |
 | `LOGIN_LOCKOUT_DURATION` | `900` | seconds a lockout lasts |

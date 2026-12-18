@@ -153,10 +153,11 @@ def generation_of(user: User) -> int:
 
 
 def session_cap(remember: bool) -> datetime | None:
-    """When a sign-in starting now ends however its refresh token is rotated: `REMEMBER_SESSION_MAX_AGE` with
-    `remember`, `SESSION_MAX_AGE` without; None when that one is unset."""
+    """When a sign-in starting now ends however its refresh token is rotated: `SESSION_MAX_AGE`, or with `remember`
+    `REMEMBER_SESSION_MAX_AGE`, falling back to `SESSION_MAX_AGE` when unset (ticking remember never lifts a cap);
+    None when neither applies."""
     settings = get_settings()
-    seconds = settings.remember_session_max_age if remember else settings.session_max_age
+    seconds = (settings.remember_session_max_age if remember else None) or settings.session_max_age
     return None if seconds is None else utcnow() + timedelta(seconds=seconds)
 
 

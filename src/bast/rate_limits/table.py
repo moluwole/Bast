@@ -10,7 +10,7 @@ from typing import Final
 
 from pydantic import AliasChoices, BaseModel
 
-from bast.actions import ActionSpec, is_bast_action
+from bast.actions import ActionSpec, is_bast_spec
 from bast.errors import ConfigurationError
 from bast.rate_limits.limits import Fail, RateLimit
 from bast.rate_limits.store import Store
@@ -43,7 +43,7 @@ BUILT_IN: Final[Mapping[str, tuple[RateLimit, ...]]] = {
 when the store is down an attacker must not get unlimited tries. Keyed by action name."""
 
 SHARED_COUNTERS: Final[Mapping[str, str]] = {"sign_in": "login"}
-"""Actions counted under another action's name, when that action is Bast's own and served (`shared_counters`): a
+"""Actions counted under another action's name, when that action is Bast's own (or an `override=True` of it) and served (`shared_counters`): a
 guess through the sign-in form and one through Bast's login API spend one budget (when their limits match, as the
 built-in ones do)."""
 
@@ -52,7 +52,7 @@ def shared_counters(served: Iterable[ActionSpec]) -> dict[str, str]:
     """The `SHARED_COUNTERS` entries that hold for an app serving `served`: those whose other action is served and
     is Bast's own. An app's own action that took the name counts on its own, and so does an action whose other one
     is not served. Decided at start-up: the limiter reads the result (`LimiterConfig.shared`) with one dict lookup."""
-    bast_served = {spec.name for spec in served if is_bast_action(spec.action_cls)}
+    bast_served = {spec.name for spec in served if is_bast_spec(spec)}
     return {name: other for name, other in SHARED_COUNTERS.items() if other in bast_served}
 
 
@@ -87,7 +87,7 @@ def resolve_table(
     table: dict[str, tuple[RateLimit, ...]] = {}
     for spec in served:
         shares = specs.get(SHARED_COUNTERS.get(spec.name, ""))
-        if shares is not None and not is_bast_action(shares.action_cls):
+        if shares is not None and not is_bast_spec(shares):
             shares = None  # the app's own action took that name: its limits and inputs are its own, not `sign_in`'s
         if spec.name in overrides:
             limits = overrides[spec.name]
@@ -101,7 +101,7 @@ def resolve_table(
             _check_inputs(spec, limits, f"{where} ({shares.name}, which {spec.name} shares)")
         elif spec.name in BUILT_IN:
             limits = BUILT_IN[spec.name]
-            _check_inputs(spec, limits, "built-in limits", took_name=not is_bast_action(spec.action_cls))
+            _check_inputs(spec, limits, "built-in limits", took_name=not is_bast_spec(spec))
         else:
             limits = default
             _check_inputs(spec, limits, f"{where} (default)")

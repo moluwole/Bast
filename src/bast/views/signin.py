@@ -30,7 +30,7 @@ from pydantic import Field
 
 from bast._context import Context
 from bast.actions import Action
-from bast.auth.actions import Password, generation_of, locked_user, signed_in_user, user_id_of
+from bast.auth.actions import Password, generation_of, locked_user, login_flow, signed_in_user, user_id_of
 from bast.errors import InvalidInput, PolicyDenied, Unauthenticated
 from bast.hooks import get_hooks
 from bast.models.query import BIGINT_MAX
@@ -116,7 +116,8 @@ class SignIn(Action):
     async def handle(
         self, ctx: Context, email: Annotated[str, Field(max_length=320)], password: Password, replaced_session: SessionHash
     ) -> StartedSession:
-        user = await signed_in_user(ctx, email, password)
+        views = get_hooks().views
+        user = await signed_in_user(ctx, email, password, login_flow(views.login if views is not None else None))
         return await _start(ctx, user.id, await _only_organization(user.id), replaced_session)
 
 

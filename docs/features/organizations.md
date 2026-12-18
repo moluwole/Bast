@@ -427,7 +427,7 @@ class ShopInvite(InviteMember, override=True):
 
 | Hook | When | Gets |
 |---|---|---|
-| `InviteMember.check` | after Bast's checks (the role ceiling), before the invitation is saved; the organization row is locked | `ctx`, an `InvitationDraft` (organization, email, role, inviter), `extra` |
+| `InviteMember.check` | after Bast's checks (the role ceiling), before the invitation is saved; the organization row is locked, so invites to one organization queue (tenant writes do not) | `ctx`, an `InvitationDraft` (organization, email, role, inviter), `extra` |
 | `InviteMember.created` | after the invitation is saved, before its mail | `ctx`, the saved `Invitation`, `extra` |
 | `AcceptInvitation.check` | once the invitation is live and the account proven, before the invitation is spent | `ctx` (no organization), the `Invitation`, the `User` (unsaved, `id` None, when Bast is about to create it), `extra` |
 | `AcceptInvitation.new_account` | only when Bast creates the account, before it is saved | `ctx`, the `Invitation`, the unsaved `User`, `extra` |
@@ -448,7 +448,8 @@ tenant model that belongs to `Invitation`, filtered by the invitation and its or
 
 **`Extra`.** An override may declare `class Extra(ExtraInput)`: its fields join the action's input on every door,
 documented and validated, and every hook gets them as one `Extra` instance in `extra` (an empty `ExtraInput` when
-the override declares none). Bast's `handle` never sees them. Refused at start-up: a field the built-in already has,
+the override declares none). Bast's `handle` never sees them, and they are validated before Bast's own fields, so
+a validator inside an Extra field's type sees none of Bast's input. Refused at start-up: a field the built-in already has,
 an alias, a validator, serializer or computed field, a `model_config` of its own, and a record or `Upload` type. A
 field typed `Password` or `Token` (`bast.auth.actions`) is redacted from the audit log by its type.
 
@@ -456,7 +457,8 @@ field typed `Password` or `Token` (`bast.auth.actions`) is redacted from the aud
 switch, GraphQL name and the rest. Setting any of them, `handle`, `__init__`, `__new__`, `__getattribute__`,
 `__getattr__`, `__setattr__` or any `__bast_*__` name, on the class or on a mixin before the built-in, is a
 `ConfigurationError` when the class is made, and so is a metaclass of its own. A hook must be a plain `async def`
-with the built-in's parameter names. A second override of the same built-in is refused. This catches mistakes; app
+with the built-in's parameter names. A second override of the same built-in is refused, and so is a subclass of the
+override (its hooks would never run): put every hook on the override itself. This catches mistakes; app
 code is trusted, and a hook that logs or stores a secret itself is the app's to answer for.
 
 **The switch still applies.** `organization_actions={"invite_member": False}` turns the override off too. The

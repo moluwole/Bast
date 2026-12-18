@@ -386,12 +386,16 @@ class CodeLogin(Login, override=True):
   (`hmac.compare_digest` against a stored sha256), or the answer's timing tells an existing account from an unknown
   address.
 - **One answer.** An unknown email, an inactive account, no credential, a credential `confirm` does not confirm,
-  and an exception or a wrongly typed answer from either hook (logged by its type) are all
-  `Unauthenticated("Invalid email or password")`. `PASSWORD` holds only when the password verified and the locked row
+  and an exception or a wrongly typed answer from either hook are all `Unauthenticated("Invalid email or password")`.
+  Bast logs the hook's name and the exception's or the answer's type only, with no message or traceback: either
+  may hold the password. `PASSWORD` holds only when the password verified and the locked row
   still has that hash, whatever the hooks return.
 - **`admit`** may refuse with an answer of its own: it runs only after the credential was right. Bast's
   email-verification rule runs first and is not the hook's to skip.
 - `Login` takes no `Extra`: sign-in input stays email and password.
+- The override keeps the built-in's rate limits, and the sign-in form and the login API still spend one budget.
+  `auth_actions={"login": False}` turns the override off with the built-in: the sign-in form then checks the
+  password alone.
 
 ### Turning built-in actions off
 

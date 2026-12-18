@@ -91,7 +91,40 @@ def test_a_plain_subclass_is_still_a_separate_action() -> None:
     assert actions.registry["invite_member"].action_cls is InviteMember
 
 
+def test_an_override_keeps_the_builtins_shared_rate_limit_counters() -> None:
+    """A guess through the sign-in form and one through the login API spend one budget, an override of login
+    included: else overriding login would double an attacker's guesses per account."""
+    from bast.rate_limits.table import resolve_table, shared_counters
+    import bast.views.signin  # noqa: F401  # registers sign_in
+    from bast.rate_limits.limits import RateLimit
+
+    sign_in = actions.registry["sign_in"]
+
+    class BudgetLogin(Login, override=True):
+        """Login with the built-in's budget."""
+
+    served = (actions.registry["login"], sign_in)
+    assert actions.registry["login"].action_cls is BudgetLogin
+    assert shared_counters(served) == {"sign_in": "login"}
+    tight = (RateLimit("3/hour", by="input:email"),)
+    table = resolve_table(actions.candidates(), served, (), {"login": tight})
+    assert table["sign_in"] == tight
+
+
 # --- refused --------------------------------------------------------------------------------------------------
+
+
+def test_a_plain_subclass_of_an_override_is_refused() -> None:
+    """It would register under its own name with the override's hooks never run: Bast's handle runs them only
+    for the served override. Subclass the built-in, or override the override's hooks in the override."""
+
+    class FirstInvite(InviteMember, override=True):
+        """Served."""
+
+    with _refused("subclass of the override"):
+
+        class SecondInvite(FirstInvite):  # pyright: ignore[reportUnusedClass]
+            """A plain subclass."""
 
 
 def _refused(match: str) -> Any:
@@ -277,3 +310,19 @@ def test_the_link_checks_treat_the_override_as_the_builtin(settings: Settings, t
 
     with _refused("accept_invitation off"):
         _app(settings, tmp_path, organization_actions={"accept_invitation": False})
+
+
+def test_a_page_running_the_builtin_by_class_runs_the_served_override() -> None:
+    from bast.settings import Settings as BastSettings
+    from bast.views.pages import PageDoor
+
+    builtin = _builtin("invite_member")
+
+    class PagedInvite(InviteMember, override=True):
+        """Served to pages too."""
+
+    served = actions.registry["invite_member"]
+    door = PageDoor(runtime=None, settings=BastSettings(), served=[served], own=[])  # type: ignore[arg-type]
+    assert door.find(InviteMember, builtin=False) is served
+    assert door.find(PagedInvite, builtin=False) is served
+    assert served.overrides is builtin

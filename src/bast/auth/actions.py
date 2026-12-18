@@ -32,7 +32,7 @@ from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Final, cast
 from pydantic import AfterValidator, Field, StringConstraints
 from sqlalchemy import CursorResult, Select, delete, or_, select, update
 
-from bast.actions import Action, override_of
+from bast.actions import Action, ActionSpec, override_of
 from bast.database.dialect import for_update
 from bast.auth.models import ApiKey, PasswordReset, RefreshToken, User, UserRole, email_verified
 from bast.auth.passwords import hash_password, verify_password
@@ -437,21 +437,19 @@ class Login(Action):
         return await _issue_tokens(await _signed_in(ctx, email, password, flow))
 
 
-def served_login() -> "Login | None":
-    """An instance of the app's `Login` override, whose hooks the cookie sign-in runs too; None without one."""
-    from bast.actions import registry
-
-    spec = registry.get("login")
+def login_flow(spec: "ActionSpec | None") -> "Login | None":
+    """An instance of `spec`'s class when it is the app's served `Login` override, whose hooks the cookie sign-in
+    runs too; None for no spec (the app serves none: no override, or the login switch off)."""
     if spec is None or spec.overrides is None or spec.overrides.action_cls is not Login:
         return None
     return cast(Login, spec.action_cls())
 
 
-async def signed_in_user(ctx: Context, email: str, password: str) -> User:
+async def signed_in_user(ctx: Context, email: str, password: str, flow: "Login | None" = None) -> User:
     """The account `email` and `password` sign in to, locked (`locked_user`) for the rest of the action: what
-    `Login` and the cookie sign-in (`bast.views`) both check, with the same answers, through the app's `Login`
-    override's hooks when there is one (`_signed_in`)."""
-    return await _signed_in(ctx, email, password, served_login())
+    `Login` and the cookie sign-in (`bast.views`) both check, with the same answers, through `flow`'s hooks (the
+    app's served `Login` override, `login_flow`) when there is one (`_signed_in`)."""
+    return await _signed_in(ctx, email, password, flow)
 
 
 async def _signed_in(ctx: Context, email: str, password: str, flow: "Login | None") -> User:
@@ -499,11 +497,14 @@ async def _signed_in(ctx: Context, email: str, password: str, flow: "Login | Non
 
 async def _hook_credential(flow: Login, ctx: Context, user: User, password: str, password_ok: bool) -> "LoginCredential | None":
     """The override's `credentials` answer; None (no match) for an exception or an answer that is not a
-    `LoginCredential` or None, which is logged (by type only: the value may be a secret)."""
+    `LoginCredential` or None, which is logged (by type only, the exception's too: either may hold a secret)."""
     try:
         found = cast(object, await flow.credentials(ctx, user, password, password_ok))  # an app may return anything
-    except Exception:
-        logger.exception("%s.credentials failed: answered as invalid credentials", type(flow).__qualname__)
+    except Exception as error:
+        # By type only, with no traceback: the message may hold the password (`int(password)`'s ValueError does).
+        logger.error(
+            "%s.credentials raised %s: answered as invalid credentials", type(flow).__qualname__, type(error).__name__
+        )
         return None
     if found is None or isinstance(found, LoginCredential):
         return found
@@ -516,11 +517,15 @@ async def _hook_credential(flow: Login, ctx: Context, user: User, password: str,
 
 
 async def _hook_confirmed(flow: Login, ctx: Context, user: User, credential: LoginCredential) -> bool:
-    """The override's `confirm` answer; False for an exception or an answer that is not True or False (logged)."""
+    """The override's `confirm` answer; False for an exception or an answer that is not True or False (logged by
+    type only)."""
     try:
         confirmed = cast(object, await flow.confirm(ctx, user, credential))  # an app may return anything
-    except Exception:
-        logger.exception("%s.confirm failed: answered as invalid credentials", type(flow).__qualname__)
+    except Exception as error:
+        # By type only, with no traceback: the message may hold the password (`int(password)`'s ValueError does).
+        logger.error(
+            "%s.confirm raised %s: answered as invalid credentials", type(flow).__qualname__, type(error).__name__
+        )
         return False
     if confirmed is True or confirmed is False:
         return confirmed

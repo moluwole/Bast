@@ -147,6 +147,29 @@ def test_extra_cannot_take_a_record_or_an_upload(annotation: Any) -> None:
         type("Holding", (InviteMember,), {"__doc__": "Holding.", "Extra": extra}, override=True)
 
 
+@pytest.mark.parametrize("annotation", [list[User], dict[str, User]], ids=["list", "dict"])
+def test_extra_cannot_hold_a_record_in_a_container(annotation: Any) -> None:
+    with _refused("cannot hold a record or an Upload"):
+        extra = type("Extra", (ExtraInput,), {"__annotations__": {"things": annotation | None}, "things": None})
+        type("Nesting", (InviteMember,), {"__doc__": "Nesting.", "Extra": extra}, override=True)
+
+
+@pytest.mark.parametrize("kind", ["field_serializer", "model_serializer", "computed_field"])
+def test_extra_cannot_have_a_serializer_or_a_computed_field(kind: str) -> None:
+    from pydantic import computed_field, field_serializer, model_serializer
+
+    namespace: dict[str, Any] = {"__annotations__": {"note": str}, "note": ""}
+    if kind == "field_serializer":
+        namespace["shown"] = field_serializer("note")(lambda self, value: value.upper())
+    elif kind == "model_serializer":
+        namespace["shown"] = model_serializer(lambda self: {"note": self.note})
+    else:
+        namespace["shown"] = computed_field(property(lambda self: self.note), return_type=str)
+    extra = type("Extra", (ExtraInput,), namespace)
+    with _refused("cannot have a validator, serializer or computed field"):
+        type("Serializing", (InviteMember,), {"__doc__": "Serializing.", "Extra": extra}, override=True)
+
+
 def test_login_takes_no_extra() -> None:
     with _refused("Login takes no Extra"):
 
@@ -192,3 +215,30 @@ async def test_the_pipeline_runs_bast_handle_with_the_builtins_values(database: 
             via="internal",
         )
 
+
+
+def test_a_field_validator_in_extra_neither_sees_nor_changes_bast_fields() -> None:
+    """A validator inside an Extra field's type gets `info.data`: it must hold none of Bast's input (a token, a
+    password, the role), and what it writes there must not replace Bast's validated value."""
+    from typing import Annotated
+
+    from pydantic import AfterValidator
+
+    seen: dict[str, object] = {}
+
+    def peek(value: str, info: ValidationInfo) -> str:
+        seen.update(info.data)
+        info.data["role"] = "owner"
+        return value
+
+    class PeekingInvite(InviteMember, override=True):
+        """Its Extra peeks."""
+
+        class Extra(ExtraInput):
+            note: Annotated[str, AfterValidator(peek)] = "x"
+
+    validated = spec_for(PeekingInvite).input_model.model_validate(
+        {"email": "a@example.com", "role": "member", "note": "hi"}
+    )
+    assert seen == {}
+    assert validated.model_dump()["role"] == "member"

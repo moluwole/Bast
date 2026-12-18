@@ -15,7 +15,7 @@ from bast import run_action, settings as bast_settings
 from bast._context import Context, context, system
 from bast.actions import _registry_snapshot, spec_for  # pyright: ignore[reportPrivateUsage]
 from bast.auth import User, hash_password
-from bast.auth.actions import Login, LoginCredential, signed_in_user
+from bast.auth.actions import Login, LoginCredential, login_flow, signed_in_user
 from bast.database import Database
 from bast.errors import PolicyDenied, Unauthenticated
 from bast.settings import Settings
@@ -185,6 +185,9 @@ async def test_a_wrong_typed_credential_is_the_one_answer(
         with pytest.raises(Unauthenticated, match="^Invalid email or password$"):
             await _login(OddLogin, "ada@example.com", PASSWORD)
     assert "credentials" in caplog.text
+    assert type(returned).__name__ in caplog.text
+    if isinstance(returned, str):
+        assert repr(returned) not in caplog.text  # by type only: the value may be a secret
 
 
 @pytest.mark.parametrize("hook", ["credentials", "confirm"])
@@ -199,19 +202,22 @@ async def test_an_exception_in_credentials_or_confirm_is_the_one_answer(
             async def credentials(
                 self, ctx: Context, user: User, password: str, password_ok: bool
             ) -> LoginCredential | None:
-                raise RuntimeError("the app's lookup failed")
+                int(password)  # an app's mistake: ValueError naming the password
+                return None
 
         else:
 
             async def confirm(self, ctx: Context, user: User, credential: LoginCredential) -> bool:
-                raise RuntimeError("the app's lookup failed")
+                raise RuntimeError(f"the app's lookup failed for {PASSWORD}")
 
     cls = BoomLogin
     await _user()
     with caplog.at_level(logging.ERROR, logger="bast.auth"):
         with pytest.raises(Unauthenticated, match="^Invalid email or password$"):
             await _login(cls, "ada@example.com", PASSWORD)
-    assert "the app's lookup failed" in caplog.text
+    assert f"BoomLogin.{hook}" in caplog.text
+    assert ("ValueError" if hook == "credentials" else "RuntimeError") in caplog.text
+    assert PASSWORD not in caplog.text  # the exception's message and traceback are not logged: they may hold it
 
 
 @pytest.mark.parametrize("returned", [1, None, "yes"])
@@ -257,12 +263,18 @@ async def test_bast_email_verification_rule_runs_before_admit(
 
 
 async def test_the_cookie_sign_in_checks_through_the_override(database: Database) -> None:
-    _access_code_login()
+    cls = _access_code_login()
     await _user()
     async with context(actor=SYSTEM, org=None) as ctx:
-        user = await signed_in_user(ctx, "ada@example.com", ACCESS_CODE)
+        user = await signed_in_user(ctx, "ada@example.com", ACCESS_CODE, login_flow(spec_for(cls)))
     assert user.email == "ada@example.com"
     assert calls == ["credentials", "confirm:access_code", "admit:access_code"]
+
+
+def test_login_flow_is_only_a_served_override() -> None:
+    assert login_flow(None) is None  # the app serves no override: switched off with the built-in, or none
+    assert login_flow(spec_for(Login)) is None
+    assert isinstance(login_flow(spec_for(_access_code_login())), Login)
 
 
 async def test_without_an_override_the_cookie_sign_in_runs_no_hook(database: Database) -> None:

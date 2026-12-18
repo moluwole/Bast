@@ -180,6 +180,14 @@ class Action:
                 raise ConfigurationError(f"Action {cls.__name__}: an override cannot be abstract (drop one of the two)")
             _register_override(cls)
             return
+        served = next((base for base in cls.__mro__[1:] if "__bast_override_of__" in base.__dict__), None)
+        if served is not None:
+            # Bast's handle runs the hooks only for the served override: a subclass of it would be an action of its
+            # own whose inherited hooks never run.
+            raise ConfigurationError(
+                f"Action {cls.__name__}: a subclass of the override {served.__qualname__} is refused (its hooks would "
+                f"never run); subclass the built-in, or change {served.__qualname__} itself"
+            )
         if abstract:
             return
         spec = _build_spec(cls)
@@ -322,9 +330,10 @@ def _extra_input(cls: type[Action], builtin: ActionSpec, label: str) -> tuple[ty
         raise ConfigurationError(
             f"{where} cannot have a validator, serializer or computed field: none may see or change Bast's fields"
         )
+    # The Extra's fields come first: fields validate in order, and a validator inside an Extra field's type gets
+    # the fields validated before it (`info.data`), so it sees none of Bast's input (a token, a password, the
+    # role), and what it writes there is replaced when Bast's fields validate after it.
     fields: dict[str, Any] = {}
-    for name, info in builtin.input_model.model_fields.items():
-        fields[name] = (info.annotation, info)
     for name, info in extra.model_fields.items():
         if name in builtin.input_model.model_fields:
             raise ConfigurationError(f"{where}: the field {name!r} is already the built-in's input")
@@ -335,6 +344,8 @@ def _extra_input(cls: type[Action], builtin: ActionSpec, label: str) -> tuple[ty
             raise ConfigurationError(f"{where}: the field {name!r} cannot hold a record or an Upload: take an id")
         _refuse_held_record(annotation, f"{where}: the field {name!r}")
         fields[name] = (annotation, info)
+    for name, info in builtin.input_model.model_fields.items():
+        fields[name] = (info.annotation, info)
     try:
         merged = create_model(f"{label}Input", __config__=_INPUT_CONFIG, **fields)
     except Exception as exc:
@@ -377,6 +388,12 @@ def is_bast_action(cls: type) -> bool:
     trust check: any code in the process may name its module `bast.<something>`."""
     module = cls.__module__
     return module == "bast" or module.startswith("bast.")
+
+
+def is_bast_spec(spec: ActionSpec) -> bool:
+    """Whether `spec` is Bast's own action: its class is Bast's, or it is an app's `override=True` of one, served
+    under the built-in's name, limits and shared counters (an override is the built-in, extended)."""
+    return is_bast_action(spec.overrides.action_cls if spec.overrides is not None else spec.action_cls)
 
 
 def spec_for(action_cls: type[Action]) -> ActionSpec:

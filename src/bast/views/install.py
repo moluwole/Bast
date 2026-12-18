@@ -65,7 +65,10 @@ def install(app: "Bast", hooks: Hooks) -> None:
     names = cookie_names(settings)
     if sessions is not None and not names.secure:
         hooks.lifespans = (*hooks.lifespans, _warn_development_cookies)  # said when serving, not by every CLI command
-    runtime = ViewsRuntime(templates=templates, static=static, cookies=names, sessions=sessions, cross_site=cross_site)
+    login = next((spec for spec in app.specs if spec.name == "login" and spec.overrides is not None), None)
+    runtime = ViewsRuntime(
+        templates=templates, static=static, cookies=names, sessions=sessions, cross_site=cross_site, login=login
+    )
     hooks.views = runtime
     app.page_specs = own_specs
 

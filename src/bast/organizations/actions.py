@@ -259,9 +259,11 @@ async def _run_accepted(
 
 
 async def _locked_organization(ctx: Context, organization_id: int) -> Organization:
-    """The organization row, read current and locked for update until the action ends; NotFound if it is gone."""
+    """The organization row, read current and locked until the action ends; NotFound if it is gone. On PostgreSQL
+    FOR NO KEY UPDATE (`key_share`): two invites to the organization still queue (a seat count stays right), but a
+    tenant row's insert, whose foreign key takes FOR KEY SHARE on this row, is not blocked as FOR UPDATE would."""
     table = Organization.__table__
-    statement = for_update(select(Organization).where(table.c.id == organization_id), table)
+    statement = for_update(select(Organization).where(table.c.id == organization_id), table, key_share=True)
     found = (await ctx.session.execute(statement.execution_options(populate_existing=True))).scalars().first()
     if found is None:
         raise NotFound("Organization not found")

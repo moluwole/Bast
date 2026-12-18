@@ -329,7 +329,10 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   the float, `Decimal | str` the exact `Decimal`. Such a body
   may hold at most 131,072 containers plus decimals (counted outside its strings); past that it is refused (REST
   422 `validation_error`, MCP `-32602`, a WebSocket call error, "The request body holds too many values to read its decimals exactly"),
-  never read through a float. GraphQL still refuses a float, and the schemas still document a decimal string.
+  never read through a float. At most 32,768 of the numbers may be read for a union holding a `Decimal` or a
+  `Decimal` with a validator before it; past that the body is refused the same way. A number `Decimal` cannot hold
+  (`1e-99999999999999999999`) is invalid input. GraphQL still refuses a float, and the schemas still document a
+  decimal string.
 - **A `Decimal` is at most 1,000 characters written out** (17tnw2bujnp), sign and point included, computed from
   its digits and exponent without writing it: an input past it is refused on every door (`validation_error`;
   GraphQL's scalar `bad_request`), and a result past it is an `internal_error`, neither repeating the value. Before,

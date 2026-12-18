@@ -169,7 +169,9 @@ decimals exactly". The refusal repeats no value from the body or message. The li
 the costliest ordinary 1 MiB body, and it is not a setting: send fewer lines per call, or send the decimals as
 strings. A body with no such number outside its strings and no integer too long for 64 bits is read as any other
 body and not counted, and so is the body of an action that takes no `Decimal`. An integer too long for 64 bits
-alone sends a body to the exact read, where it is counted.
+alone sends a body to the exact read, where it is counted. Numbers read for a union that holds a `Decimal`
+(`Decimal | int`, `float | Decimal`) or for a `Decimal` with a validator before it cost more to read, so an input
+may hold at most 32,768 of them; past that it is refused with the same answer. An integer is never counted.
 
 **A `Decimal` is at most 1,000 characters written out.** The length is that of the text a door sends for it
 (`1E+3` is `"1000"`), sign and point included, and it is computed from the value's digits and exponent

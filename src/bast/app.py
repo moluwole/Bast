@@ -31,7 +31,8 @@ the app for migrations):
 5. `specs` is what the app exposes: **every imported action that is not `internal`** (ruling R15)
    and whose `requires` features are all on, each guarded by its registered policy (one
    `ConfigurationError` lists every policy missing). With `auth`, the built-in auth actions
-   `auth_actions` turns off (`Bast.auth_actions_off`, `bast.auth.switch`) are left out, and an app
+   `auth_actions` turns off (`Bast.auth_actions_off`) and the organization actions `organization_actions`
+   turns off (`Bast.organization_actions_off`; `bast.auth.switch`) are left out, and an app
    action with a built-in's name is refused while that built-in is on.
 6. The doors are generated from `specs` (a name or route clash is a `ConfigurationError`), the
    enabled modules install themselves (the database engine, which connects on first use, and the
@@ -94,7 +95,14 @@ from bast._client import ClientAddresses
 from bast.actions import ActionSpec, ensure_input_complete, runs_with
 from bast.serialization import renderer_of
 from bast.body_limit import RequestBodyLimit, body_limits
-from bast.config import find_auth_actions, find_doors, find_features, find_middleware, find_public_ids
+from bast.config import (
+    find_auth_actions,
+    find_doors,
+    find_features,
+    find_middleware,
+    find_organization_actions,
+    find_public_ids,
+)
 from bast.cors import CorsLayer, cors_config
 from bast.csrf import CrossSiteGuard, CsrfConfig, csrf_config
 from bast.doors import ACTION_DOORS, checked_doors, served
@@ -185,6 +193,9 @@ class Bast:
     """Bast's built-in auth actions this app turns off (`bast.auth.switch.AUTH_ACTIONS` names): `Bast(auth_actions=...)`,
     else `auth_actions` in `config/app.py`, else none. A turned-off action is in no door; users, sessions and token
     verification stay, and the app may serve its own action under the name."""
+    organization_actions_off: frozenset[str]
+    """Bast's built-in organization actions this app turns off (`bast.auth.switch.ORGANIZATION_ACTIONS` names):
+    `Bast(organization_actions=...)`, else `organization_actions` in `config/app.py`, else none. Like `auth_actions_off`."""
     served_doors: frozenset[str]
     """Every door this app serves (`bast.middleware.DOORS`, the names `Middleware(doors=...)` takes): its action doors,
     `health` always, and `mcp`, `storage` and `realtime` with their features."""
@@ -207,6 +218,7 @@ class Bast:
         membership_check: MembershipCheck | None = None,
         doors: Sequence[str] | AbstractSet[str] | None = None,
         auth_actions: bool | Mapping[str, bool] | None = None,
+        organization_actions: bool | Mapping[str, bool] | None = None,
     ) -> None:
         self.settings = settings if settings is not None else get_settings()
         self.modules = tuple(modules)
@@ -248,6 +260,16 @@ class Bast:
             switch_where = f"{self.config_package.replace('.', '/')}/app.py"
         if switch is not None and "auth" not in self.features:  # checked first: without `auth` its extras may be missing
             raise ConfigurationError("auth_actions turns Bast's built-in auth actions on or off: it needs the 'auth' feature")
+        org_switch: object = organization_actions
+        org_switch_where = "Bast(organization_actions=...)"
+        if org_switch is None and self.config_package is not None:
+            org_switch = find_organization_actions(self.config_package)
+            org_switch_where = f"{self.config_package.replace('.', '/')}/app.py"
+        if org_switch is not None and "organizations" not in self.features:
+            raise ConfigurationError(
+                "organization_actions turns Bast's built-in organization actions on or off: it needs the "
+                "'organizations' feature"
+            )
         app_middleware = request_middleware(middleware or (), served_doors)
         self._action_entries = _action_middleware(action_middleware or ())
         configure_settings(self.settings)
@@ -271,29 +293,34 @@ class Bast:
             _refuse_models()
 
         if "auth" in self.features:
-            from bast.auth.switch import checked_auth_actions, chosen_specs
+            from bast.auth.switch import checked_auth_actions, checked_organization_actions, chosen_specs
 
             self.auth_actions_off = checked_auth_actions(switch, switch_where)
-            runnable = chosen_specs(actions.candidates(), self.features, self.auth_actions_off)
+            self.organization_actions_off = checked_organization_actions(org_switch, org_switch_where)
+            runnable = chosen_specs(
+                actions.candidates(), self.features, self.auth_actions_off | self.organization_actions_off
+            )
         else:  # no built-in auth action runs, so an app action that took one's name is simply the app's
             self.auth_actions_off = frozenset()
+            self.organization_actions_off = frozenset()
             runnable = [spec for spec in actions.candidates() if runs_with(spec, self.features)]
         for spec in runnable:  # a forward reference that never resolves: refused now, not a 500 on every call
             ensure_input_complete(spec)
             renderer_of(spec)  # a return type Pydantic cannot serialize: refused now, naming the action
         policies.ensure_registered(spec.policy for spec in runnable)
         self.specs = served(runnable, self.features)
-        if self.auth_actions_off:  # only with `auth`
+        if self.auth_actions_off or self.organization_actions_off:  # only with `auth`
             from bast.auth.credentials import BUILTIN_CREDENTIALS
             from bast.auth.switch import check_switched_off
 
             check_switched_off(
                 self.specs,
-                self.auth_actions_off,
+                self.auth_actions_off | self.organization_actions_off,
                 features=self.features,
                 settings=self.settings,
                 app_credential_steps=any(step is not BUILTIN_CREDENTIALS for step in self.credential_steps or ()),
                 where=switch_where,
+                organization_where=org_switch_where,
             )
         # Route and name clashes are configuration errors too, raised before any side effect.
         self.graphql_schema = build_schema(

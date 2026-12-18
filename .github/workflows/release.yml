@@ -10,8 +10,21 @@ name: Release
 #
 # The maintainer steps, and the one-time Trusted Publisher setup on pypi.org and test.pypi.org, are in
 # docs/project/release-process.md. tests/release/test_workflows.py checks this file's guarantees.
+# A pull request runs the dry run only when it can change the package or this workflow. Release is not a required
+# check, so a workflow-level `paths` filter is safe here (it would leave a required check "Expected" on CI).
 on:
   pull_request:
+    paths:
+      - "src/**"
+      - "pyproject.toml"
+      - "README.md"
+      - "LICENSE"
+      - "CHANGELOG.md"
+      - "UPGRADE.md"
+      - "uv.lock"
+      - ".github/build-constraints.txt"
+      - "scripts/smoke_wheel.py"
+      - ".github/workflows/release.yml"
   push:
     tags: ["v[0-9]*"]  # version tags only, not v1-final
   workflow_dispatch:
@@ -88,14 +101,12 @@ jobs:
           retention-days: 30
 
   # The built wheel, installed into a clean virtual environment outside the checkout with the extras a
-  # new project uses, on each Python CI tests. scripts/smoke_wheel.py lists the checks.
+  # new project uses, on each Python CI tests. scripts/smoke_wheel.py lists the checks. One job loops over the
+  # Pythons (a matrix would take a runner each); every Python gets a fresh venv, install and smoke run.
   smoke:
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    strategy:
-      matrix:
-        python-version: ["3.12", "3.13"]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
         with:
@@ -110,23 +121,24 @@ jobs:
         with:
           name: dist
           path: ${{ runner.temp }}/dist
-      - name: Install the wheel into a clean virtual environment
+      - name: Install the wheel and smoke test it, on each Python
         shell: bash
         env:
-          PYTHON: ${{ matrix.python-version }}
           DIST: ${{ runner.temp }}/dist
-          VENV: ${{ runner.temp }}/smoke-venv
+          VERSION: ${{ needs.build.outputs.version }}
+          VENV_ROOT: ${{ runner.temp }}
         run: |
           set -euo pipefail
           wheels=("$DIST"/*.whl)
-          uv venv --no-config --python "$PYTHON" "$VENV"
-          VIRTUAL_ENV="$VENV" uv pip install --no-config "${wheels[0]}[sqlite,testing]"
-      - name: Smoke test (import, bast --help, panther --help, a new project's test, panther run)
-        working-directory: ${{ runner.temp }}
-        env:
-          VERSION: ${{ needs.build.outputs.version }}
-          VENV: ${{ runner.temp }}/smoke-venv
-        run: '"$VENV/bin/python" "$GITHUB_WORKSPACE/scripts/smoke_wheel.py" "$VERSION"'
+          for python in 3.12 3.13; do
+            echo "::group::Python $python"
+            VENV="$VENV_ROOT/smoke-venv-$python"
+            uv venv --no-config --python "$python" "$VENV"
+            VIRTUAL_ENV="$VENV" uv pip install --no-config "${wheels[0]}[sqlite,testing]"
+            # Run from outside the checkout, so the source tree cannot shadow the installed package.
+            (cd "$VENV_ROOT" && "$VENV/bin/python" "$GITHUB_WORKSPACE/scripts/smoke_wheel.py" "$VERSION")
+            echo "::endgroup::"
+          done
 
   # Run by hand on main (Actions > Release > Run workflow). A version can be uploaded to TestPyPI once only.
   publish-testpypi:

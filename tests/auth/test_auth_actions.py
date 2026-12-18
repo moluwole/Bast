@@ -159,7 +159,7 @@ async def test_the_lower_case_check_s_real_refusal_is_answered_on_email(database
     if dialect in ("postgresql", "sqlite"):
         assert found.constraint == "ck_users_email_lower"
         assert answer == ("Invalid input", {"email": "Must be an email address"})
-    elif dialect == "mysql":  # MariaDB too
+    elif dialect in ("mysql", "mariadb"):
         assert found.error == "OperationalError"
         assert answer == ("This User conflicts with existing data or is missing a required value", None)
     else:

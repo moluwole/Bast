@@ -59,7 +59,7 @@ async def test_a_direct_save_is_refused_as_invalid_input_naming_the_check(databa
         async with context(actor=system("t"), org=None):
             await _user("Ada@Example.test").save()
     found = refused.value.database
-    mysql = database.engine.dialect.name == "mysql"  # MariaDB too: its dialect's name is mysql
+    mysql = database.engine.dialect.name in ("mysql", "mariadb")  # a CHECK violation: an OperationalError there
     assert found is not None and found.error == ("OperationalError" if mysql else "IntegrityError")
     if database.engine.dialect.name in ("postgresql", "sqlite"):
         assert found.constraint == "ck_users_email_lower"

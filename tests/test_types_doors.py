@@ -284,6 +284,26 @@ async def test_bigint_in_a_union_or_tuple_is_a_string(
     assert text == body
 
 
+GRAPHQL_JSON_BIGINTS: list[tuple[str, str, Any, Any]] = [
+    ("bigint_or_text", "{ bigintOrText }", {"bigintOrText": str(TOP)}, str(TOP)),
+    ("bigint_by_name", "{ bigintByName }", {"bigintByName": {"top": str(TOP)}}, {"top": str(TOP)}),
+    ("bigint_tallied", "{ bigintTallied { byName either } }",
+     {"bigintTallied": {"byName": {"low": str(LOW)}, "either": str(TOP)}}, {"by_name": {"low": str(LOW)}, "either": str(TOP)}),
+]
+
+
+@pytest.mark.parametrize(("action", "document", "data", "rest"), GRAPHQL_JSON_BIGINTS, ids=["union", "dict", "result-fields"])
+async def test_graphql_writes_a_bigint_in_a_json_value_as_a_string(
+    client: TestClient, action: str, document: str, data: Any, rest: Any
+) -> None:
+    """Where GraphQL types a result `JSON` (a union, a dict, such a field of a result class), a `BigInt` in it is the
+    base-10 string REST writes, never a JSON number."""
+    body = await client.graphql(document)
+    assert body.get("errors") is None, body
+    assert body["data"] == data
+    assert (await client.call(action, {}, via="rest")).ok() == rest
+
+
 @pytest.mark.parametrize("via", ["websocket", "internal"])
 async def test_bigint_in_a_union_or_tuple_on_the_other_doors(client: TestClient, via: Via) -> None:
     for action, inputs, _, data in UNIONS:

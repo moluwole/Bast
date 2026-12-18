@@ -7,7 +7,8 @@ one value of each type, `big_int_result` returns a plain `int` that does not fit
 `updated` GraphQL subscription. `echo_decimals` echoes a list of decimals and `float_kinds` names the types a `float` and
 a `dict[str, Any]` parameter receive beside a `Decimal` (REST and MCP read a decimal sent as a JSON number exactly).
 `bigint_or_text`, `bigint_or_int`, `bigint_or_line` and `bigint_pair` hold a `BigInt` in
-a union or a fixed tuple; `bigint_none` answers `None` where a `BigInt` is declared.
+a union or a fixed tuple, `bigint_by_name` in a dict, and `bigint_tallied` in the dict and union fields of a result
+class; `bigint_none` answers `None` where a `BigInt` is declared.
 `computed_decimal` and `computed_line` answer a decimal they compute, of a given length written out (the
 1,000-character limit)."""
 
@@ -235,6 +236,35 @@ class BigintPair(Action):
 
     async def handle(self, ctx: Context) -> tuple[BigInt, int]:
         return (2**63 - 1, 7)
+
+
+class BigintTally(BaseModel):
+    """`BigInt`s a GraphQL object type holds as `JSON` fields: in a dict, and in a union."""
+
+    by_name: dict[str, BigInt]
+    either: BigInt | str
+
+
+class BigintByName(Action):
+    """Answer a dict of `BigInt`s."""
+
+    policy = "public"
+    tool = True
+    mutates = False
+
+    async def handle(self, ctx: Context) -> dict[str, BigInt]:
+        return {"top": 2**63 - 1}
+
+
+class BigintTallied(Action):
+    """Answer a `BigintTally`."""
+
+    policy = "public"
+    tool = True
+    mutates = False
+
+    async def handle(self, ctx: Context) -> BigintTally:
+        return BigintTally(by_name={"low": -(2**63)}, either=2**63 - 1)
 
 
 class BigintNone(Action):

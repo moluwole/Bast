@@ -408,8 +408,10 @@ JSON as the text item. This holds when the return type is one object class. A to
 - An action with **no return annotation** that returns a Pydantic model or a dataclass is written as Pydantic
   writes it, not by the declared type, so a `Decimal` in it may keep an exponent (`"1E+3"`). Declare the return
   type (`-> Invoice`) and it is written as `"1000"`, as on every other path.
-- A `BigInt` in a union is sent as a string, except when it sits inside one of two members that both dump to
-  an object: Bast cannot tell which member the value is, and a `BigInt` there may be sent as a number.
+- A `BigInt` in a union, a dict or a tuple is sent as a string on every door, GraphQL included, where such a
+  value is `JSON` (`-> BigInt | str`, `-> dict[str, BigInt]`, or a field of a result class typed so). The one
+  exception, on every door alike: a `BigInt` inside one of two union members that both dump to an object. Bast
+  cannot tell which member the value is, and a `BigInt` there may be sent as a number.
 - A serializer that runs only in JSON mode, and a `ser_json_*` setting, are refused in a result class (see
   above), not applied.
 

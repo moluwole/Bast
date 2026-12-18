@@ -222,8 +222,10 @@ from bast.output_types import typeddict_required_keys, valid_graphql_name
 from bast.output_types import is_typeddict as _is_typeddict
 from bast.serialization import (
     DECIMAL_TEXT_MOST,
+    JsonRenderer,
     ResultMismatch,
     decimal_text_length,
+    holds_bigint,
     json_values,
     not_utf8,
     result_mismatch,
@@ -1066,6 +1068,8 @@ def _leaf(tp: Any) -> _Present:
     refuses it."""
     if tp is str or tp is int or tp is bool or tp is float:
         return _plain_leaf(tp)
+    if _bigint_in_json(tp):  # each `BigInt` the base-10 string its declared type writes, as REST writes it
+        return _declared_values(tp)
     from pydantic import ConfigDict, TypeAdapter
 
     try:
@@ -1088,6 +1092,28 @@ def _leaf(tp: Any) -> _Present:
             raise result_mismatch(tp, value) from None
         except UnicodeDecodeError:  # (its message names the byte, and it holds the value)
             raise not_utf8(tp) from None
+
+    return present
+
+
+def _bigint_in_json(tp: Any) -> bool:
+    """Whether `tp` holds a `BigInt` GraphQL types `JSON` (in a union, a dict, a tuple), not as its `BigInt` scalar,
+    which writes the string itself."""
+    if not holds_bigint(tp):
+        return False
+    shown = _value_type(bare(tp))
+    while get_origin(shown) is list:
+        shown = _unwrap_optional(get_args(shown)[0])[0]
+    return shown is JSON
+
+
+def _declared_values(tp: Any) -> _Present:
+    """The presenter of a value whose annotation holds a `BigInt` (`serialization.holds_bigint`): REST's JSON values of
+    it (`JsonRenderer.values`), so a `BigInt` in a union or a dict GraphQL types `JSON` is a string, not a number."""
+    values = JsonRenderer(tp).values
+
+    def present(value: Any, caller: _Caller) -> Any:
+        return values(value)
 
     return present
 
@@ -2185,6 +2211,8 @@ class _Builder:
         if contains_object_output(tp):
             graphql_type, present = self.output_type(tp)
             return _nullable(graphql_type, nullable), _Output("typed", present)
+        if _bigint_in_json(tp):  # `BigInt | str`, `dict[str, BigInt]`: REST's values, each BigInt its string
+            return _nullable(_value_type(tp), nullable), _Output("typed", _declared_values(tp))
         return _nullable(_value_type(tp), nullable), _Output("value")
 
     def finish_types(self) -> None:

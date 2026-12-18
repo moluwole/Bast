@@ -16,6 +16,10 @@ from bast.errors import ConfigurationError, MissingContextError
 from bast.events import deliveries, dispatch
 from bast.subscriptions import publication, queue
 
+# Key under which a session's owning Context is kept in `session.info`, read by the flush checks
+# (bast.database.session sets it for an action's own context, `child_context` for a child).
+SESSION_CONTEXT_KEY: Final = "bast_context"
+
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -122,6 +126,12 @@ class Context:
     # Framework-internal state, set by the jobs runtime's chunked loop (see `bast.jobs.chunks`).
     chunks_committed: int | None = field(default=None, repr=False)
     """Committed chunks of the running job's `chunks` loop; None if it never started one."""
+    parent: "Context | None" = field(default=None, repr=False)
+    """For a child context (`child_context`, an override's `accepted` hook): the action's own context, whose
+    transaction it shares; None for every other context."""
+    audit_organization_id: int | None = field(default=None, repr=False)
+    """The organization the running action's audit entry records when it is not the one the action ran in (a public
+    `accept_invitation` whose `accepted` hook wrote in the invitation's organization); None: the action's own."""
 
     @property
     def session(self) -> "AsyncSession":
@@ -259,6 +269,11 @@ def outside_context() -> Generator[None]:
         _current.reset(token)
 
 
+def current_context_or_none() -> Context | None:
+    """Framework-internal: the current context, or None outside one."""
+    return _current.get()
+
+
 def current_context() -> Context:
     ctx = _current.get()
     if ctx is None:
@@ -377,6 +392,57 @@ async def invalidate_committed(ctx: Context) -> bool:
     except Exception:
         _logger.exception("Invalidating the cache after a commit failed; the commit stands")
     return False
+
+
+@asynccontextmanager
+async def child_context(parent: Context, *, actor: Actor, organization_id: int) -> AsyncGenerator[Context]:
+    """Framework-internal: a context in `organization_id`, acting as `actor`, inside `parent`'s transaction (an
+    override's `accepted` hook). It shares the parent's session and every per-commit collection (events, cache tags,
+    search changes, subscription changes), so what it writes commits, invalidates and publishes with the parent, in
+    its own organization. While it is open it is the current context and the session's owner, so the models scope
+    and check writes by it; its pending writes are flushed before it closes, under its own checks. On the way out,
+    whatever happened, the parent is restored as both. No action may run inside it (`run_action` refuses)."""
+    ctx = Context(
+        actor=actor,
+        organization_id=organization_id,
+        pending_events=parent.pending_events,
+        via=parent.via,
+        label=parent.label,
+        features=parent.features,
+        credential_id=None,
+        client_address=parent.client_address,
+        read_only=parent.read_only,
+        invalidates=parent.invalidates,
+        search_changes=parent.search_changes,
+        published_changes=parent.published_changes,
+        publish_batch=parent.publish_batch,
+        declared_invalidates=parent.declared_invalidates,
+        _session=parent._session,  # pyright: ignore[reportPrivateUsage]
+        statement_timeout=parent.statement_timeout,
+        ai_totals=parent.ai_totals,
+        parent=parent,
+    )
+    session = parent._session  # pyright: ignore[reportPrivateUsage]
+    owner_key: str | None = None
+    if session is not None:
+        owner_key = SESSION_CONTEXT_KEY
+        previous_owner = session.info.get(owner_key)
+        session.info[owner_key] = ctx
+    token = _current.set(ctx)
+    try:
+        yield ctx
+        if session is not None:
+            await session.flush()  # under the child's checks: what it wrote is its organization's
+    finally:
+        _current.reset(token)
+        if session is not None and owner_key is not None:
+            session.info[owner_key] = previous_owner  # pyright: ignore[reportPossiblyUnboundVariable]
+        parent.wrote = parent.wrote or ctx.wrote
+        parent.write_refused = parent.write_refused or ctx.write_refused
+        parent.publish_batch = ctx.publish_batch
+        parent.ai_totals = ctx.ai_totals
+        if ctx.invalidates is not parent.invalidates:  # a commit inside replaced the set
+            parent.invalidates |= ctx.invalidates
 
 
 def context(

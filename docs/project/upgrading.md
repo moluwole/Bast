@@ -128,6 +128,20 @@ with its own invite flow does.
 
 See [Turning built-in actions off](../features/organizations.md#turning-built-in-actions-off).
 
+### Extending Bast's invitation and sign-in flows (`override=True`)
+
+**Likelihood of impact: low.** Nothing changes for an app that overrides nothing, except one audit-log detail:
+
+- Fields typed `Password`, `NewPassword` or `Token` (`bast.auth.actions`) are now redacted from the audit log by
+  their type, whatever the field is called. An action of yours with `pin: Password` used to be audited in plain
+  text, because only names such as `password` or `token` were redacted; it now records `"[redacted]"`.
+- To extend `InviteMember`, `AcceptInvitation` or `Login` instead of switching it off and writing your own, subclass
+  it with `override=True` and override its hooks. A subclass without `override=True` stays a separate action under
+  its own name, as before.
+
+See [Extending the invitation flow](../features/organizations.md#extending-the-invitation-flow) and
+[Extending sign-in](../features/auth.md#extending-sign-in).
+
 ### Two default error codes changed, and a setting to rename codes
 
 **Likelihood of impact: medium** for a client that branches on `code`. Two of Bast's default codes changed.

@@ -398,6 +398,73 @@ next periodic re-check (`REALTIME_RECHECK_INTERVAL`, 30 seconds).
 | `An owner cannot be suspended` | 422 | the target is an owner (details: `user_id`) |
 | `Member not found` | 404 | the user is not a member of this organization, or does not exist |
 
+## Extending the invitation flow
+
+An app whose invitations are close to Bast's but not the same subclasses `InviteMember` or `AcceptInvitation` with
+`override=True` and overrides named hooks. The subclass is served under the built-in's name, path and policy, in its
+place; Bast's own `handle` still runs, and calls the hooks at fixed points. A subclass without `override=True` is a
+separate action of its own, as before.
+
+```python title="myapp/team.py"
+from bast import Context, ExtraInput, InvalidInput
+from bast.organizations import InvitationDraft, Invitation, InviteMember
+
+
+class ShopInvite(InviteMember, override=True):
+    """Invite a member of staff to the shop."""
+
+    class Extra(ExtraInput):
+        warehouse_ids: list[int] = []
+
+    async def check(self, ctx: Context, draft: InvitationDraft, extra: ExtraInput) -> None:
+        if await seats_left(ctx, draft.organization_id) == 0:
+            raise InvalidInput("No seats left", details={"email": "No seats left"})
+
+    async def created(self, ctx: Context, invitation: Invitation, extra: ExtraInput) -> None:
+        assert isinstance(extra, ShopInvite.Extra)
+        for warehouse_id in extra.warehouse_ids:
+            await InvitationWarehouse(invitation_id=invitation.id, warehouse_id=warehouse_id).save()
+```
+
+| Hook | When | Gets |
+|---|---|---|
+| `InviteMember.check` | after Bast's checks (the role ceiling), before the invitation is saved; the organization row is locked, so invites to one organization queue (tenant writes do not) | `ctx`, an `InvitationDraft` (organization, email, role, inviter), `extra` |
+| `InviteMember.created` | after the invitation is saved, before its mail | `ctx`, the saved `Invitation`, `extra` |
+| `AcceptInvitation.check` | once the invitation is live and the account proven, before the invitation is spent | `ctx` (no organization), the `Invitation`, the `User` (unsaved, `id` None, when Bast is about to create it), `extra` |
+| `AcceptInvitation.new_account` | only when Bast creates the account, before it is saved | `ctx`, the `Invitation`, the unsaved `User`, `extra` |
+| `AcceptInvitation.accepted` | after the invitation is spent and the account and membership are written | `scoped`, the `Invitation`, the `User`, the `Membership`, `extra` |
+
+Every hook runs inside the action's transaction. To refuse, raise `InvalidInput`, `PolicyDenied`, `NotFound` or
+`Busy`: everything rolls back, Bast's own writes included, and no mail goes out. A hook can add refusals and writes;
+it cannot remove Bast's checks, which run before it.
+
+**`scoped`.** `AcceptInvitation` is public and runs in no organization. `accepted` gets a child context in the
+invitation's organization, acting as the new member with the membership's role, sharing the action's transaction:
+write the app's tenant rows through it (`await Row(...).save()` inside the hook runs under it). Its events, cache
+invalidations and search changes go out with the action's commit, in that organization, and the action's audit
+entry records the invitation's organization. `scoped` is None when the membership is not active (a suspended member
+accepting again): write no tenant rows then. No action can be run from inside it. `check` and `new_account` run
+before anyone is a member: read the invitation's own rows with `invitation_rows(invitation, Model)`, which reads a
+tenant model that belongs to `Invitation`, filtered by the invitation and its organization.
+
+**`Extra`.** An override may declare `class Extra(ExtraInput)`: its fields join the action's input on every door,
+documented and validated, and every hook gets them as one `Extra` instance in `extra` (an empty `ExtraInput` when
+the override declares none). Bast's `handle` never sees them, and they are validated before Bast's own fields, so
+a validator inside an Extra field's type sees none of Bast's input. Refused at start-up: a field the built-in already has,
+an alias, a validator, serializer or computed field, a `model_config` of its own, and a record or `Upload` type. A
+field typed `Password` or `Token` (`bast.auth.actions`) is redacted from the audit log by its type.
+
+**What an override cannot change.** Its spec is the built-in's: the name, policy, path, features, rate limits,
+switch, GraphQL name and the rest. Setting any of them, `handle`, `__init__`, `__new__`, `__getattribute__`,
+`__getattr__`, `__setattr__` or any `__bast_*__` name, on the class or on a mixin before the built-in, is a
+`ConfigurationError` when the class is made, and so is a metaclass of its own. A hook must be a plain `async def`
+with the built-in's parameter names. A second override of the same built-in is refused, and so is a subclass of the
+override (its hooks would never run): put every hook on the override itself. This catches mistakes; app
+code is trusted, and a hook that logs or stores a secret itself is the app's to answer for.
+
+**The switch still applies.** `organization_actions={"invite_member": False}` turns the override off too. The
+registry is process-wide: once the override's module is imported, every app built in that process serves it.
+
 ## Turning built-in actions off
 
 An app with its own invitation flow (its own mails, its own rules for who may invite, its own member screens) keeps

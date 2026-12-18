@@ -27,18 +27,19 @@ import logging
 import re
 from datetime import UTC, datetime, timedelta
 from functools import cache
-from typing import TYPE_CHECKING, Annotated, Any, Final, cast
+from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Final, cast
 
 from pydantic import AfterValidator, Field, StringConstraints
 from sqlalchemy import CursorResult, Select, delete, or_, select, update
 from sqlalchemy.exc import IntegrityError
 
-from bast.actions import Action
+from bast.actions import Action, ActionSpec, override_of
 from bast.database.dialect import for_update
 from bast.auth.models import ApiKey, PasswordReset, RefreshToken, User, UserRole, account_live, email_verified
 from bast.auth.passwords import hash_password, verify_password
 from bast.auth.tokens import hash_token, issue_access_token, new_api_key, new_opaque_token
 from bast._context import Actor, Context, system
+from bast._redaction import SecretText
 from bast._naming import slugify
 from bast._address import check_address
 from bast.hooks import get_hooks
@@ -75,8 +76,10 @@ def _normalise_email(value: str) -> str:
 
 
 Email = Annotated[str, Field(max_length=320), AfterValidator(_normalise_email)]
-NewPassword = Annotated[str, Field(min_length=MIN_PASSWORD_LENGTH, max_length=1024)]
-Password = Annotated[str, Field(min_length=1, max_length=1024)]
+NewPassword = Annotated[str, Field(min_length=MIN_PASSWORD_LENGTH, max_length=1024), SecretText()]
+"""A password being set: redacted from the audit log by its type (`bast._redaction.SecretText`), whatever the field is called."""
+Password = Annotated[str, Field(min_length=1, max_length=1024), SecretText()]
+"""A password being checked: redacted from the audit log by its type, whatever the field is called."""
 _ROLE_RE: Final = re.compile(r"[a-z][a-z0-9_-]{0,63}")
 
 
@@ -95,7 +98,8 @@ def _role(value: str) -> str:
 
 Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200), AfterValidator(_printable)]
 Role = Annotated[str, Field(max_length=64), AfterValidator(_role)]
-Token = Annotated[str, Field(min_length=1, max_length=512)]
+Token = Annotated[str, Field(min_length=1, max_length=512), SecretText()]
+"""A token (an invitation's, a reset link's, a refresh token): redacted from the audit log by its type."""
 
 
 # --- helpers -------------------------------------------------------------------------------------
@@ -435,45 +439,159 @@ class RegisterWithoutOrganizations(Action):
         return await _registered(user)
 
 
+class LoginCredential(str):
+    """What signed a user in: `LoginCredential.PASSWORD` (the account's password), or an app's own, named by a short
+    lower-case word (`LoginCredential("access_code")`), which a `Login` override's `credentials` hook returns."""
+
+    __slots__ = ()
+
+    PASSWORD: "ClassVar[LoginCredential]"
+
+    def __new__(cls, value: str) -> "LoginCredential":
+        if not _CREDENTIAL_RE.fullmatch(value):
+            raise ValueError(f"A credential is a lower-case word of at most 32 letters, digits or '_', got {value!r}")
+        return super().__new__(cls, value)
+
+
+_CREDENTIAL_RE: Final = re.compile(r"[a-z][a-z0-9_]{0,31}")
+LoginCredential.PASSWORD = LoginCredential("password")
+
+
 class Login(Action):
     """Sign in with email and password; returns access and refresh tokens."""
 
     __bast_switch__ = "login"
+    __bast_hooks__: ClassVar[tuple[str, ...]] = ("credentials", "confirm", "admit")
 
     policy = "public"
     requires = ("auth",)
     path = "/auth/login"
 
+    async def credentials(self, ctx: Context, user: User, password: str, password_ok: bool) -> LoginCredential | None:
+        """Hook: which credential `password` is for `user` (an existing, active account), after Bast's one argon2
+        verify against the account's hash (`password_ok`). Return None for no match. Only cheap, constant-time
+        checks belong here (`hmac.compare_digest` against a stored sha256): a slow one makes the answer's timing
+        tell this account from an unknown address. Not locked. An exception is logged and answered as a wrong
+        password."""
+        return LoginCredential.PASSWORD if password_ok else None
+
+    async def confirm(self, ctx: Context, user: User, credential: LoginCredential) -> bool:
+        """Hook: whether `credential` still holds on the locked user row. For `LoginCredential.PASSWORD` Bast also checks
+        the hash is the one it verified (a reset may have committed meanwhile), whatever this returns. False, or an
+        exception, is the one invalid-credentials answer."""
+        return credential == LoginCredential.PASSWORD
+
+    async def admit(self, ctx: Context, user: User, credential: LoginCredential) -> None:
+        """Hook: after the credential is confirmed, with the user row locked, and after Bast's own rule
+        (`EMAIL_VERIFICATION=required`): raise a refusal of the app's own to keep the user out. Its answer may differ
+        from the invalid-credentials one: it follows a correct credential."""
+
     async def handle(
         self, ctx: Context, email: Annotated[str, Field(max_length=320)], password: Password
     ) -> dict[str, Any]:
-        return await _issue_tokens(await signed_in_user(ctx, email, password))
+        # The hooks run only for an app's override (`override=True`); the built-in itself runs none.
+        flow = self if override_of(type(self)) is not None else None
+        return await _issue_tokens(await _signed_in(ctx, email, password, flow))
 
 
-async def signed_in_user(ctx: Context, email: str, password: str) -> User:
+def login_flow(spec: "ActionSpec | None") -> "Login | None":
+    """An instance of `spec`'s class when it is the app's served `Login` override, whose hooks the cookie sign-in
+    runs too; None for no spec (the app serves none: no override, or the login switch off)."""
+    if spec is None or spec.overrides is None or spec.overrides.action_cls is not Login:
+        return None
+    return cast(Login, spec.action_cls())
+
+
+async def signed_in_user(ctx: Context, email: str, password: str, flow: "Login | None" = None) -> User:
     """The account `email` and `password` sign in to, locked (`locked_user`) for the rest of the action: what
-    `Login` and the cookie sign-in (`bast.views`) both check, with the same answers.
+    `Login` and the cookie sign-in (`bast.views`) both check, with the same answers, through `flow`'s hooks (the
+    app's served `Login` override, `login_flow`) when there is one (`_signed_in`)."""
+    return await _signed_in(ctx, email, password, flow)
 
-    `Unauthenticated` ("Invalid email or password") for an unknown email, a wrong password and an inactive
-    account alike, after a password verification in every case (equal timing); `PolicyDenied` ("Email address not
-    verified") under `EMAIL_VERIFICATION=required`, only once the password verified."""
+
+async def _signed_in(ctx: Context, email: str, password: str, flow: "Login | None") -> User:
+    """The account `email` and `password` sign in to, locked for the rest of the action; with `flow` (an override),
+    through its hooks.
+
+    Exactly one argon2 verify, whatever happens: against the account's hash, or a dummy one for an unknown or
+    inactive account (equal timing). `Unauthenticated` ("Invalid email or password") for an unknown email, an
+    inactive account, no credential (`credentials`), a credential not confirmed on the locked row (`confirm`), and
+    an exception or a wrongly typed answer from either hook, alike. `LoginCredential.PASSWORD` holds only when the
+    password verified and the locked row still has that hash (a reset may have committed during the slow verify),
+    whatever the hooks say. Only then: `PolicyDenied` ("Email address not verified") under
+    `EMAIL_VERIFICATION=required`, and the `admit` hook's own refusals."""
     # Any string: an account saved before the mailability rule (`Email`) must still sign in, and an
     # unknown or odd-shaped address gets the answer a wrong password does.
     user = await User.where(email=email.strip().lower()).first()
-    # Verify even for an unknown email, so the response time does not tell whether it exists.
-    verified_hash = user.password_hash if user is not None else _dummy_hash()
-    verified = await _verify(password, verified_hash)
-    if user is None or not verified or not account_live(user):
+    usable = user is not None and account_live(user)
+    # Verify even for an unknown or inactive account, so the response time does not tell which it was.
+    verified_hash = user.password_hash if user is not None and usable else _dummy_hash()
+    password_ok = await _verify(password, verified_hash)
+    if user is None or not usable:
+        raise Unauthenticated(_BAD_CREDENTIALS)
+    if flow is None:
+        credential = LoginCredential.PASSWORD if password_ok else None
+    else:
+        credential = await _hook_credential(flow, ctx, user, password, password_ok)
+    if credential is None or (credential == LoginCredential.PASSWORD and not password_ok):
         raise Unauthenticated(_BAD_CREDENTIALS)
     # Issue under the user lock, and only if the row still has the hash just verified: a password reset
     # that committed during the (slow) verification means this password is no longer the account's.
     locked = await locked_user(ctx, user.id)
-    if locked is None or locked.password_hash != verified_hash or not account_live(locked):
+    if locked is None or not account_live(locked):
         raise Unauthenticated(_BAD_CREDENTIALS)
-    # Only after the password verified, so a wrong password never learns the account is unverified.
+    if credential == LoginCredential.PASSWORD and locked.password_hash != verified_hash:
+        raise Unauthenticated(_BAD_CREDENTIALS)
+    if flow is not None and not await _hook_confirmed(flow, ctx, locked, credential):
+        raise Unauthenticated(_BAD_CREDENTIALS)
+    # Only after the credential held, so a wrong one never learns the account is unverified.
     if get_settings().email_verification == "required" and not email_verified(locked):
         raise PolicyDenied("Email address not verified")
+    if flow is not None:
+        await flow.admit(ctx, locked, credential)
     return locked
+
+
+async def _hook_credential(flow: Login, ctx: Context, user: User, password: str, password_ok: bool) -> "LoginCredential | None":
+    """The override's `credentials` answer; None (no match) for an exception or an answer that is not a
+    `LoginCredential` or None, which is logged (by type only, the exception's too: either may hold a secret)."""
+    try:
+        found = cast(object, await flow.credentials(ctx, user, password, password_ok))  # an app may return anything
+    except Exception as error:
+        # By type only, with no traceback: the message may hold the password (`int(password)`'s ValueError does).
+        logger.error(
+            "%s.credentials raised %s: answered as invalid credentials", type(flow).__qualname__, type(error).__name__
+        )
+        return None
+    if found is None or isinstance(found, LoginCredential):
+        return found
+    logger.error(
+        "%s.credentials returned a %s, not a LoginCredential or None: answered as invalid credentials",
+        type(flow).__qualname__,
+        type(found).__name__,
+    )
+    return None
+
+
+async def _hook_confirmed(flow: Login, ctx: Context, user: User, credential: LoginCredential) -> bool:
+    """The override's `confirm` answer; False for an exception or an answer that is not True or False (logged by
+    type only)."""
+    try:
+        confirmed = cast(object, await flow.confirm(ctx, user, credential))  # an app may return anything
+    except Exception as error:
+        # By type only, with no traceback: the message may hold the password (`int(password)`'s ValueError does).
+        logger.error(
+            "%s.confirm raised %s: answered as invalid credentials", type(flow).__qualname__, type(error).__name__
+        )
+        return False
+    if confirmed is True or confirmed is False:
+        return confirmed
+    logger.error(
+        "%s.confirm returned a %s, not True or False: answered as invalid credentials",
+        type(flow).__qualname__,
+        type(confirmed).__name__,
+    )
+    return False
 
 
 async def _is_reuse(ctx: Context, token: RefreshToken) -> bool:

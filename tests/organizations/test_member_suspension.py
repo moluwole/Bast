@@ -195,13 +195,17 @@ async def test_list_members_shows_each_members_status(database: Database) -> Non
 
 
 async def test_a_suspended_member_who_accepts_a_new_invitation_stays_suspended(database: Database) -> None:
+    """An invitation sent before the address joined stays open (inviting a member, suspended or not, is refused);
+    accepting it leaves the suspension as it is."""
     owner_id, org_id = await _owner_org()
-    member_id = await _member(org_id, "member@example.com", "member")
     actor = user_actor(owner_id, "owner")
-    await run(SuspendMember, {"user_id": member_id}, actor=actor, org=org_id)
-
     await run(InviteMember, {"email": "member@example.com", "role": "admin"}, actor=actor, org=org_id)
     token = token_in(outbox()[-1].text or "")
+    member_id = await _member(org_id, "member@example.com", "member")
+    await run(SuspendMember, {"user_id": member_id}, actor=actor, org=org_id)
+    with pytest.raises(InvalidInput):
+        await run(InviteMember, {"email": "member@example.com", "role": "admin"}, actor=actor, org=org_id)
+
     await run(AcceptInvitation, {"token": token, "password": PASSWORD})
 
     assert await _status(org_id, member_id) == "suspended"
@@ -240,7 +244,8 @@ async def test_suspending_cancels_the_invitations_the_member_sent_so_they_cannot
     joined = await run(AcceptInvitation, {"token": friend_token, "password": PASSWORD, "name": "Friend"})
     assert joined["organization_id"] == org_id  # another member's invitation is untouched
     async with context(actor=SYSTEM, org=None):
-        assert [i.email for i in await Invitation.where(organization_id=org_id).get()] == ["friend@example.com"]
+        rows = await Invitation.where(organization_id=org_id).get()
+        assert [i.email for i in rows if i.cancelled_at is None] == ["friend@example.com"]
 
 
 async def test_a_suspended_owner_does_not_count_as_the_owner_that_must_remain(database: Database) -> None:

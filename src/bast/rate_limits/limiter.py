@@ -25,8 +25,8 @@ from bast._redaction import audit_inputs
 from bast.actions import ActionSpec
 from bast.errors import RateLimited, RateLimitUnavailable
 from bast.hooks import AuditRecord, get_hooks
-from bast.rate_limits.limits import RateLimit
-from bast.rate_limits.store import MICROS, Hit, StoreUnavailable
+from bast.rate_limits.limits import Fail, RateLimit
+from bast.rate_limits.store import MICROS, Hit, Store, StoreUnavailable
 from bast.rate_limits.table import LimiterConfig, decimal_input_keys
 
 logger = logging.getLogger("bast.rate_limits")
@@ -203,6 +203,16 @@ class Limiter:
         self._config = config
         self._clock = clock
         self._outage_logged_at: float | None = None
+
+    @property
+    def store(self) -> Store:
+        """The store the limits count in, for a counter of Bast's own outside the table (the invitation mail caps)."""
+        return self._config.store
+
+    @property
+    def fail(self) -> Fail:
+        """The app's store-outage behaviour (`RATE_LIMIT_FAIL`)."""
+        return self._config.fail
 
     async def check(self, call: CallInfo) -> None:
         """Return if the call may run; raise `RateLimited` if it is over a limit, or `RateLimitUnavailable`

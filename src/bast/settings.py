@@ -165,6 +165,26 @@ class Settings(BaseSettings):
     """Days a personal MCP token lasts when it is created without `expires_in_days` (1-3650; every token expires)."""
     mcp_token_max_per_user: int = Field(default=25, ge=1, le=1000)
     """Live (unexpired) personal MCP tokens one user may hold, per organization when there are any (1-1000)."""
+    invitation_lifetime: int = Field(default=604_800, ge=3600, le=2_592_000)
+    """Seconds an invitation stays valid (`INVITATION_LIFETIME`; seven days, from an hour to 30 days), counted from
+    when its mail is handed over or sent (`INVITATION_EXPIRY_STARTS`). A resend restarts it."""
+    invitation_expiry_starts: Literal["queued", "sent"] = "queued"
+    """When an invitation's lifetime starts (`INVITATION_EXPIRY_STARTS`): `queued`, when its mail is handed over
+    (for an invitation that is not held, when it is created); `sent`, when the provider accepted the mail (its
+    receipt), and until then it has no expiry and cannot be accepted."""
+    invitation_resend_cooldown: int = Field(default=60, ge=0)
+    """Seconds after a delivery before `ResendInvitation` may deliver the invitation again (`INVITATION_RESEND_COOLDOWN`)."""
+    invitation_mails_per_address_per_day: int = Field(default=5, ge=0)
+    """The most invitation mails one organization may send to one address in a rolling 24 hours
+    (`INVITATION_MAILS_PER_ADDRESS_PER_DAY`), counted per delivery (invite, resend, release) in the rate-limit store;
+    0 for none. Needs `rate_limits`: without it the cap is skipped, with a warning at start-up."""
+    invitation_mails_per_organization_per_day: int = Field(default=0, ge=0)
+    """The most invitation mails one organization may send in a rolling 24 hours
+    (`INVITATION_MAILS_PER_ORGANIZATION_PER_DAY`); 0 (the default) for none. Needs `rate_limits`."""
+    invitation_receipt_timeout: int | None = Field(default=None, ge=60)
+    """Seconds after a delivery that an invitation whose mail receipt has not come back reads as failed (`stale`) in
+    `ListInvitations` (`INVITATION_RECEIPT_TIMEOUT`). Unset: `MAIL_JOB_MAX_AGE` plus 600 with the `jobs` feature (a
+    queued mail may still be sent until then), an hour without."""
     organization_header: str = "X-Organization"
     organization_refusal: Literal["forbidden", "not_found"] = "forbidden"
     """How a caller naming an organization in the organization header that is not theirs is refused

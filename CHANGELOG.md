@@ -65,6 +65,26 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   an inactive user counts as the owner an organization must keep, so `remove_member` refuses to remove the last owner
   whose account can sign in. See
   [The built-in models](https://bast.readthedocs.io/en/latest/how-to/soft-delete-and-stamps/#the-built-in-models).
+- **Invitation delivery, resend, cancel and list** (17tnw2bux87). Each invitation records how its mail went
+  (`delivery_status`: `held`, `queued`, `sent` or `failed`, with `delivery_failure`), from the mail's receipt. New
+  organization actions `list_invitations` (`members.manage`), `resend_invitation` and `cancel_invitation`
+  (`members.invite`), switchable with `organization_actions`. `InviteMember` overrides gain the hooks `hold`,
+  `before_delivery`, `credentials`, `message` and `delivered`; `hold` keeps an invitation back until
+  `release_invitations(ctx)`, which delivers each held invitation of the organization after the commit, one
+  transaction (with `jobs`, one `invitations.deliver` job) each. A delivery hook may raise `DeliveryRefused(reason)`.
+  Mail caps with `rate_limits`: `INVITATION_MAILS_PER_ADDRESS_PER_DAY` (default 5, per organization and address) and
+  `INVITATION_MAILS_PER_ORGANIZATION_PER_DAY` (default 0, none); over one, `invitation_mail_limit`.
+  New settings `INVITATION_LIFETIME`, `INVITATION_EXPIRY_STARTS`, `INVITATION_RESEND_COOLDOWN` and
+  `INVITATION_RECEIPT_TIMEOUT`. New public names: `bast.organizations.Credentials`, `DeliveryRefused`,
+  `DeliveryStatus`, `InvitationMail`, `ListInvitations`, `ResendInvitation`, `CancelInvitation` and
+  `release_invitations`. `INVITATION_TTL` stays exported, deprecated: use the `INVITATION_LIFETIME` setting.
+- **Mail receipts** (`bast.mail.send(receipt=...)`, `bast.mail.receipts`, 17tnw2bux87). A receipt names a function
+  registered with `register_receipt(kind, handler)`, which runs once the mail's fate is final, in a context of its
+  own as the system actor: after the commit with the memory and console transports, when the background send
+  finishes without `jobs`, and when the runner acks or parks the `mail.send` job with them. Jobs gain
+  `Job.optional_inputs` (inputs left out of the envelope when `None`) and `Job.settled(inputs, succeeded)`, called
+  once a job's fate is final. Invitation mail always carries a receipt, which a worker on the old code refuses:
+  upgrade workers before, or with, the processes that send invitations.
 - **Extendable invitation and sign-in flows** (`override=True`, 17tnw2bux84). An app subclasses `InviteMember`,
   `AcceptInvitation` or `Login` with `override=True`; the subclass is served in the built-in's place, under its name,
   path, policy and switch, and Bast's own `handle` calls the hooks it overrides: `InviteMember.check` and `created`;
@@ -334,6 +354,13 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Changed
 
+- **Invitations** (17tnw2bux87). Inviting an address that is already a member, or that already has an open
+  invitation in the organization, is refused (`422` on `email`). `InviteMember`'s `expires_at` may be `null` (a held
+  invitation, or `INVITATION_EXPIRY_STARTS=sent`). `RemoveMember` and `SuspendMember` cancel invitations by setting
+  the new `cancelled_at` instead of deleting the rows, and, with `ReinstateMember`, lock the organization row first.
+  `AcceptInvitation` refuses a cancelled, held or unsent invitation, and its spend re-checks the token, cancellation
+  and expiry, so a cancel or resend that commits first wins. A row of yours that links to a cancelled invitation keeps its link.
+  The `invitations` table gains six columns and `expires_at` becomes nullable: run a migration.
 - **The audit log redacts more key names** (17tnw2bu95x). An audited input, or a value at any depth inside one, whose
   key contains `reset_code`, `recovery_code`, `backup_code`, `mfa_code`, `totp`, `invite_link`, `link_token`,
   `signature` (the `_` optional, any case), `passphrase`, `passcode` or `bearer`, whose name ends in the word `mac`,
@@ -408,9 +435,9 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   save is checked too, and a target whose organization is NULL is refused (it is no row of the caller's
   organization). One indexed read per link written. A global row's link to such a model is not checked. See the
   upgrade guide.
-- **Removing or suspending a member runs the `on_delete` of links to their membership and invitations**
-  (17tnw2bux86). `remove_member` and `suspend_member` delete the membership and invitations with plain statements,
-  so on SQLite and SQL Server, where Bast runs `on_delete` itself, a link declared `on_delete="set_null"` was left
+- **Removing a member runs the `on_delete` of links to their membership** (17tnw2bux86). `remove_member` deletes
+  the membership with a plain statement (invitations are cancelled, not deleted, since 17tnw2bux87), so on SQLite
+  and SQL Server, where Bast runs `on_delete` itself, a link declared `on_delete="set_null"` was left
   pointing at the deleted row. Bast now runs those actions first, as a model delete does. A link with no
   `on_delete` (the database refuses the delete) still makes the removal fail on the databases that enforce foreign
   keys: declare links to `Membership` and `Invitation` `| None` with `on_delete="set_null"`, as the docs now show.

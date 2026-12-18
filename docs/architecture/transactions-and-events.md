@@ -113,6 +113,22 @@ rolled back. A client may retry.
 Where Bast itself needs a row lock, it takes it explicitly. The built-in auth actions lock the user
 row (`FOR UPDATE`, or the table hint on SQL Server) before they issue or revoke tokens, in one fixed
 order, so they cannot deadlock each other. Your own actions take no locks unless you write them to.
+
+The built-in actions follow two lock orders, which never cross:
+
+- **Invitations and members:** organization, then invitation, then user, then membership. `InviteMember`,
+  `ResendInvitation`, `CancelInvitation` and the delivery of a held invitation lock the organization row (`FOR NO
+  KEY UPDATE` on PostgreSQL, so tenant rows that reference it are not blocked), then the invitation.
+  `RemoveMember`, `SuspendMember` and `ReinstateMember` lock the organization row before the membership, so a
+  removal and an invitation in one organization take turns. `AcceptInvitation` locks the invitation, then the
+  user, then writes the membership. It takes no organization lock, so an accept never waits behind an owner's
+  invitations.
+- **Sign-in:** refresh token, then user. `Refresh` locks the token, then the user; `ChangePassword` revokes the
+  tokens, then locks the user.
+
+An invitation hook of your own runs with the organization and the invitation already locked: it may lock rows
+that come later in the order (a user, a membership, your own tables), never the organization of another
+invitation.
 Bast gives you no optimistic-locking or version column. Two actions that read then write the same row
 race, and the last one wins.
 

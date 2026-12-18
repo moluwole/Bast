@@ -8,14 +8,17 @@ sha256 hashes.
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Any, ClassVar, Final, cast
+import math
+from typing import TYPE_CHECKING, Any, ClassVar, Final, TypeGuard, cast
 
-from sqlalchemy import ColumnElement, CursorResult, delete, false, func, or_, select, true, update
+from pydantic import ValidationError
+from sqlalchemy import ColumnElement, CursorResult, case, delete, false, func, or_, select, true, update
 
-from bast._context import Actor, Context, child_context
+from bast._context import Actor, Context, child_context, system
 from bast.actions import Action, ExtraInput, extra_of, override_of
 from bast.auth.actions import (
     MIN_PASSWORD_LENGTH,
+    KeyId,
     REVOKE_BATCH,
     Email,
     Name,
@@ -38,13 +41,26 @@ from bast.auth.tokens import hash_token, new_opaque_token
 from bast.database.dialect import for_update
 from bast.errors import Busy, ConfigurationError, InvalidInput, NotFound, PolicyDenied
 from bast.hooks import get_hooks
+from bast.policies import register_builtin as register_policy
 from bast.models.base import Model
-from bast.models.ids import key_of, shown_column, shown_id, shown_key, shown_value
+from bast.models.ids import key_of, model_ref, shown_column, shown_id, shown_key, shown_keys, shown_value
 from bast.models.on_delete import run_actions_before_delete
-from bast.organizations.models import Invitation, Membership, MembershipStatus, Organization
+from bast.mail.receipts import Receipt, register_receipt
+from bast.organizations.delivery import (
+    RECEIPT_KIND,
+    Credentials,
+    DeliveryRefused,
+    InvitationMail,
+    default_mail,
+    deliver,
+    lifetime,
+    served_invite_member,
+)
+from bast.organizations.models import DeliveryStatus, Invitation, Membership, MembershipStatus, Organization
 from bast.settings import get_settings
 
 INVITATION_TTL: Final = timedelta(days=7)
+"""Deprecated: the default of the `INVITATION_LIFETIME` setting, which is what Bast reads. Kept for imports."""
 
 
 @dataclass(frozen=True)
@@ -56,13 +72,27 @@ class InvitationDraft:
     role: str
     invited_by_id: int | None
     """The inviting user's id; None for an API key, an agent or the system."""
+    resend_of: int | None = None
+    """On a resend, the id of the invitation being resent (it already exists: a seat count leaves it out); None on a
+    new invitation."""
 
 
 class InviteMember(Action):
-    """Invite someone by email to join the current organization with a role (the invitation lasts 7 days)."""
+    """Invite someone by email to join the current organization with a role, and mail them a link.
+
+    Refused for an address that is already a member here, or that has an open invitation here (unaccepted,
+    uncancelled, and held or unexpired). The invitation lasts `INVITATION_LIFETIME` (seven days) from when its mail
+    is handed over, or from when it is sent (`INVITATION_EXPIRY_STARTS=sent`; `expires_at` is null until then).
+    Its mail's fate is recorded in `delivery_status` (`ListInvitations`).
+
+    An app's override (`override=True`) adds its checks and rows (`check`, `created`), may hold the mail back
+    until it calls `release_invitations` (`hold`), and shapes each delivery (`before_delivery`, `credentials`,
+    `message`, `delivered`; these also run for `ResendInvitation` and a release)."""
 
     __bast_switch__ = "invite_member"
-    __bast_hooks__: ClassVar[tuple[str, ...]] = ("check", "created")
+    __bast_hooks__: ClassVar[tuple[str, ...]] = (
+        "check", "created", "hold", "before_delivery", "credentials", "message", "delivered",
+    )  # fmt: skip
     policy = "members.invite"
     requires = ("auth", "organizations", "mail")
     path = "/auth/invitations"
@@ -75,47 +105,149 @@ class InviteMember(Action):
         """Hook: after the invitation is saved, before its mail, in the same transaction (write the app's own rows
         for it here). A refusal rolls everything back, and no mail goes out."""
 
+    async def hold(self, ctx: Context, invitation: Invitation) -> bool:
+        """Hook: after `created`, with the organization locked. True keeps the mail back: the invitation stays
+        `held`, with no expiry and no usable token, until `release_invitations` delivers it. Must return a bool."""
+        return False
+
+    async def before_delivery(self, ctx: Context, invitation: Invitation) -> None:
+        """Delivery hook: before a token is minted, with the organization and the invitation locked (in an
+        invitation, a resend and a release). Raise `DeliveryRefused(reason)` to deliver nothing now (before writing
+        anything), or another refusal to refuse the action."""
+
+    async def credentials(self, ctx: Context, invitation: Invitation, credentials: Credentials) -> None:
+        """Delivery hook: `credentials.add(name, value)` the app's own secrets for this mail, next to the token Bast
+        minted. Never store, return or log a plaintext: a hash in a hidden field, at most."""
+
+    async def message(
+        self, ctx: Context, invitation: Invitation, organization: Organization, credentials: Credentials
+    ) -> InvitationMail:
+        """Delivery hook: the mail of this delivery (subject, text, optional HTML), from the organization and the
+        credentials (`credentials.token` is what `AcceptInvitation` takes). Bast sends it to the invitation's
+        address only. By default, Bast's text mail with the token."""
+        return default_mail(invitation, organization, credentials)
+
+    async def delivered(self, ctx: Context, invitation: Invitation) -> None:
+        """Delivery hook: after the delivery is recorded (`queued`) and its mail handed over, in the same
+        transaction. A refusal rolls everything back, the mail included."""
+
     async def handle(self, ctx: Context, email: Email, role: Role) -> dict[str, Any]:
         organization_id = require_organization(ctx)
         check_grantable(ctx, role)
         # The hooks run only for an app's override (`override=True`); the built-in itself runs none.
         hooked = override_of(type(self)) is not None
         extra = extra_of(self)
+        # Organization first (then the invitation): two invitations to one address queue here, so only one is open;
+        # an app's seat count, say, is read and written under it.
+        organization = await _locked_organization(ctx, organization_id)
+        await _check_invitable(ctx, organization_id, email)
         if hooked:
-            # Locked for the hooks: an app's seat count, say, is read and written under it.
-            organization = await _locked_organization(ctx, organization_id)
             draft = InvitationDraft(
                 organization_id=organization_id, email=email, role=role, invited_by_id=user_id_of(ctx.actor)
             )
             await self.check(ctx, draft, extra)
-        else:
-            organization = await Organization.find_or_fail(organization_id)
-        plaintext, token_hash = new_opaque_token()
         invitation = Invitation(
             organization_id=organization_id,
             email=email,
             role=role,
-            token_hash=token_hash,
-            expires_at=utcnow() + INVITATION_TTL,
+            # A token never sent: the column is unique and NOT NULL. Each delivery mints the one it mails.
+            token_hash=new_opaque_token()[1],
+            expires_at=None,
+            delivery_status=DeliveryStatus.HELD,
             # None for an API key, agent or system caller: only the email match cancels it.
             invited_by_id=user_id_of(ctx.actor),
         )
         await invitation.save()
         if hooked:
             await self.created(ctx, invitation, extra)
-        body = (
-            f"You have been invited to join {organization.name} as {role}. To accept, use this invitation\n"
-            f"token: {plaintext}\n\nIt expires in 7 days."
-        )
-        from bast.mail import send  # only apps with the `mail` feature serve this action
-
-        await send(email, f"You are invited to join {organization.name}", body)
+        if not (hooked and _held(await self.hold(ctx, invitation))):
+            await deliver(ctx, self, invitation, organization)
         return {
             "id": shown_id(invitation),
             "email": email,
             "role": role,
-            "expires_at": invitation.expires_at.isoformat(),
+            "expires_at": None if invitation.expires_at is None else invitation.expires_at.isoformat(),
         }
+
+
+async def _invitation_receipt(ctx: Context, receipt: Receipt, sent: bool) -> None:
+    """The `invitation` mail receipt (`bast.organizations.delivery`): record the fate of the invitation's mail, only
+    for the delivery the mail was (`deliveries`), and only while the invitation is open and still `queued`: a resend,
+    a cancel or an accept since then wins. A "sent" receipt starts the expiry under `INVITATION_EXPIRY_STARTS=sent`."""
+    table = Invitation.__table__
+    values: dict[str, Any]
+    if sent:
+        at = utcnow()
+        values = {"delivery_status": DeliveryStatus.SENT, "sent_at": at}
+        if get_settings().invitation_expiry_starts == "sent":
+            values["expires_at"] = at + lifetime()
+    else:
+        values = {"delivery_status": DeliveryStatus.FAILED, "delivery_failure": "mail"}
+    await ctx.session.execute(
+        update(table)
+        .where(
+            table.c.id == receipt.record_id,
+            table.c.deliveries == receipt.attempt,
+            table.c.accepted_at.is_(None),
+            table.c.cancelled_at.is_(None),
+            table.c.delivery_status == DeliveryStatus.QUEUED,
+        )
+        .values(**values)
+    )
+
+
+register_receipt(RECEIPT_KIND, _invitation_receipt)
+
+
+def _held(answer: object) -> bool:
+    if answer is True or answer is False:
+        return answer
+    raise TypeError("InviteMember.hold must return True or False")
+
+
+async def _check_invitable(ctx: Context, organization_id: int, email: str, *, besides: int | None = None) -> None:
+    """InvalidInput on `email` when the address is already a member of the organization (a live membership of a
+    live account, whatever its status), or has an open invitation there (unaccepted, uncancelled, and held, not
+    yet given an expiry, or unexpired), other than the invitation `besides` (the one a resend revives). Read under
+    the organization lock, so two invitations cannot both pass."""
+    memberships, users, invitations = Membership.__table__, User.__table__, Invitation.__table__
+    member = await ctx.session.execute(
+        select(memberships.c.id)
+        .join(users, users.c.id == memberships.c.user_id)
+        .where(
+            memberships.c.organization_id == organization_id,
+            memberships.c.is_deleted == false(),
+            users.c.email == email,
+            users.c.is_deleted == false(),
+        )
+        .limit(1)
+    )
+    if member.first() is not None:
+        raise InvalidInput(
+            "This address is already a member of the organization",
+            details={"email": "This address is already a member of the organization"},
+        )
+    open_invitation = await ctx.session.execute(
+        select(invitations.c.id)
+        .where(
+            invitations.c.organization_id == organization_id,
+            invitations.c.email == email,
+            invitations.c.accepted_at.is_(None),
+            invitations.c.cancelled_at.is_(None),
+            or_(
+                invitations.c.delivery_status == DeliveryStatus.HELD,
+                invitations.c.expires_at.is_(None),
+                invitations.c.expires_at > utcnow(),
+            ),
+            *(() if besides is None else (invitations.c.id != besides,)),
+        )
+        .limit(1)
+    )
+    if open_invitation.first() is not None:
+        raise InvalidInput(
+            "An invitation to this address is already open",
+            details={"email": "An invitation to this address is already open"},
+        )
 
 
 async def _proven(ctx: Context, user: User, password: str | None) -> User:
@@ -154,13 +286,35 @@ async def _spend(ctx: Context, invitation: Invitation, now: datetime) -> None:
 
     The row lock makes a concurrent accept wait and then read the invitation as accepted; this guard covers
     databases without row locks (SQLite), where the loser is refused here and writes nothing (as ConfirmEmail
-    spends its link)."""
+    spends its link). It re-asserts the token presented (a resend replaces it), the cancel and the expiry as well,
+    so a resend or a cancel that committed between accept's read and this write wins there too."""
     table = Invitation.__table__
     spent = await ctx.session.execute(
-        update(table).where(table.c.id == invitation.id, table.c.accepted_at.is_(None)).values(accepted_at=now)
+        update(table)
+        .where(
+            table.c.id == invitation.id,
+            table.c.token_hash == invitation.token_hash,
+            table.c.accepted_at.is_(None),
+            table.c.cancelled_at.is_(None),
+            table.c.expires_at > now,
+        )
+        .values(accepted_at=now)
     )
     if cast(CursorResult[Any], spent).rowcount != 1:
         raise InvalidInput("Invalid or expired invitation", details={"token": "Invalid or expired"})
+
+
+def _acceptable(invitation: Invitation | None, now: datetime) -> TypeGuard[Invitation]:
+    """Whether `invitation` may be accepted at `now`: found, not accepted, not cancelled, delivered (not held) and
+    unexpired. An invitation with no expiry (held, or awaiting its "sent" receipt) is not."""
+    return (
+        invitation is not None
+        and invitation.accepted_at is None
+        and invitation.cancelled_at is None
+        and invitation.delivery_status != DeliveryStatus.HELD
+        and invitation.expires_at is not None
+        and invitation.expires_at > now
+    )
 
 
 async def _organization_deleted(ctx: Context, organization_id: int) -> bool:
@@ -236,12 +390,7 @@ class AcceptInvitation(Action):
         # then), checked for an existing one (which may predate the minimum).
         invitation = await locked_by_hash(ctx, Invitation, hash_token(token))
         now = utcnow()
-        if (
-            invitation is None
-            or invitation.accepted_at is not None
-            or invitation.expires_at <= now
-            or await _organization_deleted(ctx, invitation.organization_id)
-        ):
+        if not _acceptable(invitation, now) or await _organization_deleted(ctx, invitation.organization_id):
             raise InvalidInput("Invalid or expired invitation", details={"token": "Invalid or expired"})
         # A soft-deleted account's too: its address is still its own, and it is refused as an inactive one is.
         user = await email_holder(invitation.email)
@@ -282,6 +431,280 @@ class AcceptInvitation(Action):
         if hooked:
             await _run_accepted(self, ctx, invitation, user, membership, extra)
         return {"ok": True, "organization_id": await shown_key(Organization, organization_id)}
+
+
+if TYPE_CHECKING:
+    InvitationId = Any
+else:
+    InvitationId = model_ref("Invitation", key=KeyId)
+"""An invitation's id as a client sends it: its primary key, or its public id with public ids on."""
+
+_NOT_FOUND: Final = "Invitation not found"
+
+
+async def _locked_invitation(ctx: Context, organization_id: int, invitation_id: Any) -> Invitation:
+    """The invitation `invitation_id` names in this organization, locked until the action ends; "Invitation not
+    found" for an unknown id and another organization's alike.
+
+    Read first without a lock, with the organization (another organization's row is never locked: on InnoDB a
+    locking read filtered by organization would lock it anyway), then locked by primary key, the organization still
+    in the statement. The caller has locked the organization first (the order of design 17tnw2buww3, 3.2)."""
+    return await _locked_invitation_by_key(ctx, organization_id, await key_of(Invitation, invitation_id))
+
+
+async def _locked_invitation_by_key(ctx: Context, organization_id: int, key: int | None) -> Invitation:
+    """`_locked_invitation` for a primary key (None: none named)."""
+    table = Invitation.__table__
+    scope = (table.c.id == key, table.c.organization_id == organization_id)
+    if key is None or (await ctx.session.execute(select(table.c.id).where(*scope))).first() is None:
+        raise NotFound(_NOT_FOUND)
+    statement = for_update(select(Invitation).where(*scope), table).execution_options(populate_existing=True)
+    found = (await ctx.session.execute(statement)).scalars().first()
+    if found is None:
+        raise NotFound(_NOT_FOUND)
+    return found
+
+
+def _resend_extra(inviter: InviteMember) -> ExtraInput:
+    """The `extra` a resend gives the override's `check`: its `Extra` with every field at its default, or an empty
+    `ExtraInput` when it declares none or one with a field that has no default (a resend takes no extra input)."""
+    declared: object = getattr(type(inviter), "Extra", None)
+    if isinstance(declared, type) and issubclass(declared, ExtraInput):
+        try:
+            return declared()
+        except ValidationError:
+            pass
+    return ExtraInput()
+
+
+async def _still_held(inviter: InviteMember, ctx: Context, invitation: Invitation) -> bool:
+    """Whether the served `InviteMember`'s `hold` still keeps `invitation` back: only an override has the hook."""
+    return override_of(type(inviter)) is not None and _held(await inviter.hold(ctx, invitation))
+
+
+def _refuse_closed(invitation: Invitation) -> None:
+    if invitation.accepted_at is not None:
+        raise InvalidInput("This invitation has been accepted", details={"invitation_id": "Already accepted"})
+    if invitation.cancelled_at is not None:
+        raise InvalidInput("This invitation has been cancelled", details={"invitation_id": "Cancelled"})
+
+
+class ResendInvitation(Action):
+    """Deliver an invitation of the current organization again: a new token (the old link stops working), a new
+    expiry, and the delivery hooks of the served `InviteMember` (an app's override's). An expired one gets a new
+    expiry. Refused, as `InviteMember` would refuse it now: for a role the caller may not grant (`PolicyDenied`), and
+    for an address that has become a member or has another open invitation (an expired one revived next to a newer
+    one), and by the override's `check` (its role ceiling or seat count), with the caller as the inviter. Refused for an accepted or cancelled invitation, for a held one while the override's `hold` still answers
+    True (`release_invitations` delivers it), and within `INVITATION_RESEND_COOLDOWN` (60 s) of its last delivery
+    (`Busy`, with the seconds left)."""
+
+    __bast_switch__ = "resend_invitation"
+    policy = "members.invite"
+    requires = ("auth", "organizations", "mail")
+    path = "/auth/invitations/resend"
+
+    async def handle(self, ctx: Context, invitation_id: InvitationId) -> dict[str, Any]:
+        organization_id = require_organization(ctx)
+        organization = await _locked_organization(ctx, organization_id)
+        invitation = await _locked_invitation(ctx, organization_id, invitation_id)
+        _refuse_closed(invitation)
+        check_grantable(ctx, invitation.role)
+        await _check_invitable(ctx, organization_id, invitation.email, besides=invitation.id)
+        inviter = served_invite_member()()
+        if override_of(type(inviter)) is not None:  # the app's own rules (a role ceiling, seats) as on a new invite
+            draft = InvitationDraft(
+                organization_id=organization_id, email=invitation.email, role=invitation.role,
+                invited_by_id=user_id_of(ctx.actor), resend_of=invitation.id,
+            )  # fmt: skip
+            await inviter.check(ctx, draft, _resend_extra(inviter))
+        if invitation.delivery_status == DeliveryStatus.HELD and await _still_held(inviter, ctx, invitation):
+            raise InvalidInput(
+                "This invitation is held until the app releases it", details={"invitation_id": "Held"}
+            )
+        cooldown = get_settings().invitation_resend_cooldown
+        if invitation.last_delivered_at is not None:
+            waited = (utcnow() - invitation.last_delivered_at).total_seconds()
+            if waited < cooldown:
+                busy = Busy("This invitation was just sent; try again shortly")
+                busy.retry_after = max(1, math.ceil(cooldown - waited))
+                raise busy
+        await deliver(ctx, inviter, invitation, organization)
+        return {"ok": True, "expires_at": None if invitation.expires_at is None else invitation.expires_at.isoformat()}
+
+
+class CancelInvitation(Action):
+    """Cancel an invitation of the current organization: its link stops working, and the address may be invited
+    again. Cancelling a cancelled invitation succeeds and changes nothing; an accepted one is refused."""
+
+    __bast_switch__ = "cancel_invitation"
+    policy = "members.invite"
+    requires = ("auth", "organizations")
+    path = "/auth/invitations/cancel"
+
+    async def handle(self, ctx: Context, invitation_id: InvitationId) -> dict[str, Any]:
+        organization_id = require_organization(ctx)
+        await _locked_organization(ctx, organization_id)
+        invitation = await _locked_invitation(ctx, organization_id, invitation_id)
+        if invitation.accepted_at is not None:
+            raise InvalidInput("This invitation has been accepted", details={"invitation_id": "Already accepted"})
+        if invitation.cancelled_at is None:
+            invitation.cancelled_at = utcnow()
+            await invitation.save()
+        return {"ok": True}
+
+
+RELEASE_EVENT: Final = "bast.invitations.release"
+RELEASE_INLINE_LIMIT: Final = 100
+"""Without `jobs`, the most held invitations one release delivers in the caller's request (about 25 ms each, plus
+the app's hooks): the rest stay held for the next `release_invitations`."""
+DELIVERY_ACTOR: Final = system("invitations")
+"""Who delivers a released invitation: the system actor "invitations", in the invitation's organization."""
+
+
+def _system_only(actor: Actor, record: Any | None = None) -> bool:
+    return actor.type == "system"
+
+
+register_policy("invitations.deliver", _system_only)
+"""Only Bast's release delivers a held invitation this way (an Owner resends)."""
+
+
+def release_invitations(ctx: Context) -> None:
+    """Deliver the held invitations of `ctx`'s organization once `ctx` commits: the app's own step (Complete Setup,
+    say) calls it in the same transaction that makes its `hold` hook answer False, so each delivery sees that change.
+
+    After the commit each invitation still held there (unaccepted, uncancelled) is delivered by the internal action
+    `deliver_invitation`, in a transaction of its own, as the system actor "invitations" in that organization, and
+    audited: with the `jobs` feature as one job each (`invitations.deliver`, retried by the job engine), without it
+    one after another before the caller's request ends, at most RELEASE_INLINE_LIMIT (100) a release: the rest
+    stay held for the next call (a warning says how many), so a large backlog wants `jobs`. One failure does not stop the rest; a delivery its
+    `before_delivery` refuses (`DeliveryRefused`) stays held with the reason. A rollback releases nothing. Calling it
+    again delivers whatever is still held, so it is also the recovery after a crash; an invitation is delivered once
+    however many releases (or resends) race for it. ConfigurationError outside an organization."""
+    if ctx.organization_id is None:
+        raise ConfigurationError("release_invitations needs a context acting in an organization")
+    ctx.emit(RELEASE_EVENT, {"organization_id": ctx.organization_id})
+
+
+async def held_invitation_ids(organization_id: int, limit: int | None = None) -> list[int]:
+    """The ids of the organization's invitations still held (at most `limit`), read in a context of its own: those
+    no delivery has refused first, oldest first, then the refused ones."""
+    from bast._context import context
+
+    table = Invitation.__table__
+    async with context(actor=DELIVERY_ACTOR, org=None, label="invitations.release") as ctx:
+        found = await ctx.session.execute(
+            select(table.c.id)
+            .where(
+                table.c.organization_id == organization_id,
+                table.c.delivery_status == DeliveryStatus.HELD,
+                table.c.accepted_at.is_(None),
+                table.c.cancelled_at.is_(None),
+            )
+            # Never tried first: one a delivery refused (`delivery_failure` set) stays held, and must not fill the
+            # window of an inline release ahead of the invitations behind it.
+            .order_by(case((table.c.delivery_failure.is_(None), 0), else_=1), table.c.id)
+            .limit(limit)
+        )
+        return list(found.scalars().all())
+
+
+async def deliver_held(ctx: Context, invitation_id: int) -> dict[str, Any]:
+    """Deliver the held invitation `invitation_id` of the context's organization, if it is still held, unaccepted
+    and uncancelled (a second release, or a resend, may have delivered it): organization, then invitation, locked.
+    One the override's `hold` still keeps back stays held. A `DeliveryRefused` from `before_delivery` leaves it held
+    with the reason as `delivery_failure`; from a later hook it fails the delivery like any refusal (rolled back)."""
+    organization_id = require_organization(ctx)
+    organization = await _locked_organization(ctx, organization_id)
+    invitation = await _locked_invitation_by_key(ctx, organization_id, invitation_id)
+    if invitation.delivery_status != DeliveryStatus.HELD or invitation.accepted_at is not None or invitation.cancelled_at is not None:
+        return {"delivered": False}
+    inviter = served_invite_member()()
+    if await _still_held(inviter, ctx, invitation):  # released too early: it waits for the next release
+        return {"delivered": False}
+    try:
+        await deliver(ctx, inviter, invitation, organization)
+    except DeliveryRefused as refused:  # raised by `before_delivery`, before Bast wrote anything
+        invitation.delivery_failure = refused.reason
+        await invitation.save()
+        return {"delivered": False}
+    return {"delivered": True}
+
+
+class DeliverInvitation(Action):
+    """Deliver one held invitation of the current organization (Bast's release, without the `jobs` feature)."""
+
+    internal = True
+    policy = "invitations.deliver"
+    requires = ("auth", "organizations", "mail")
+
+    async def handle(self, ctx: Context, invitation_id: KeyId) -> dict[str, Any]:
+        return await deliver_held(ctx, invitation_id)
+
+
+def _receipt_timeout() -> int:
+    """`INVITATION_RECEIPT_TIMEOUT`, or its default: a queued mail may still be sent for `MAIL_JOB_MAX_AGE` with
+    `jobs`, so ten minutes past that; an hour without."""
+    settings = get_settings()
+    if settings.invitation_receipt_timeout is not None:
+        return settings.invitation_receipt_timeout
+    return settings.mail_job_max_age + 600 if get_hooks().jobs is not None else 3600
+
+
+class ListInvitations(Action):
+    """List the invitations of the current organization, newest first: each one's id, email, role, delivery status
+    and failure, when its mail was sent, when it expires, was accepted or cancelled, and who sent it (`invited_by`, a
+    user id, or null for an API key or the system). An invitation whose mail receipt has not come back within
+    `INVITATION_RECEIPT_TIMEOUT` reads as `failed` (`stale`): resend it. No token, hash or app field is shown.
+
+    Audited although it only reads: it returns every invited address."""
+
+    __bast_switch__ = "list_invitations"
+    policy = "members.manage"
+    requires = ("auth", "organizations")
+    path = "/auth/invitations/list"
+    mutates = False
+    audit_reads = True
+
+    async def handle(self, ctx: Context) -> list[dict[str, Any]]:
+        organization_id = require_organization(ctx)
+        table = Invitation.__table__
+        found = await ctx.session.execute(
+            select(
+                shown_column(Invitation), table.c.email, table.c.role, table.c.delivery_status, table.c.delivery_failure,
+                table.c.last_delivered_at, table.c.sent_at, table.c.expires_at, table.c.accepted_at,
+                table.c.cancelled_at, table.c.invited_by_id,
+            )  # fmt: skip
+            .where(table.c.organization_id == organization_id)
+            .order_by(table.c.id.desc())
+        )
+        stale_before = utcnow() - timedelta(seconds=_receipt_timeout())
+        rows = found.all()
+        senders = sorted({row.invited_by_id for row in rows if row.invited_by_id is not None})
+        inviters: dict[int, Any] = {}
+        for start in range(0, len(senders), REVOKE_BATCH):  # SQL Server takes at most 2100 parameters
+            inviters |= await shown_keys(User, senders[start : start + REVOKE_BATCH])
+        listed: list[dict[str, Any]] = []
+        for row in rows:
+            status, failure = row.delivery_status, row.delivery_failure
+            open_row = row.accepted_at is None and row.cancelled_at is None
+            if open_row and status == DeliveryStatus.QUEUED and row.last_delivered_at is not None and row.last_delivered_at < stale_before:
+                status, failure = DeliveryStatus.FAILED, "stale"
+            listed.append(
+                {
+                    "id": shown_value(Invitation, row[0]),
+                    "email": row.email,
+                    "role": row.role,
+                    "delivery_status": status,
+                    "delivery_failure": failure,
+                    "sent_at": row.sent_at,
+                    "expires_at": row.expires_at,
+                    "accepted_at": row.accepted_at,
+                    "cancelled_at": row.cancelled_at,
+                    "invited_by": None if row.invited_by_id is None else inviters.get(row.invited_by_id),
+                }
+            )
+        return listed
 
 
 async def _run_accepted(
@@ -531,42 +954,35 @@ async def _soft_delete_membership(ctx: Context, membership: Membership) -> None:
     await membership.soft_delete()
 
 
-async def _delete_by_id(ctx: Context, table: Any, ids: list[int], *guards: ColumnElement[bool]) -> None:
-    """Delete these rows of `table` by primary key, REVOKE_BATCH to a statement (SQL Server takes at most
-    2100 parameters), and only those that still meet every guard: the ids were read without a lock, so a
-    guard re-asserts what the read selected on (as `_revoke_refresh_tokens` re-asserts `revoked_at`).
-
-    A table whose model has referrers (an app's tenant row linking to an invitation, say) first has the rows that
-    still meet the guards read again, and its referrers' `on_delete` actions run for them where the database does
-    not run them (`run_actions_before_delete`). Not locked: removing and suspending a member call this holding
-    their locked membership row, and locking invitations after it would invert the invitation, then membership
-    order `AcceptInvitation` takes; an account's soft delete or restore (`cancel_sent_invitations`) takes no lock
-    either. An invitation accepted between the read and the delete stays, its links emptied (`set_null`) where
-    Bast runs the action, which fails closed; the database's own action runs only with the DELETE."""
-    model = next((each for each in (Invitation, Membership) if each.__table__ is table), None)
+async def _cancel_by_id(ctx: Context, ids: list[int]) -> None:
+    """Cancel these invitations (set `cancelled_at`) by primary key, REVOKE_BATCH to a statement, and only those still
+    open (unaccepted, uncancelled): the ids were read without a lock. The rows stay, as history (`ListInvitations`)."""
+    table = Invitation.__table__
+    at = utcnow()
     for start in range(0, len(ids), REVOKE_BATCH):
-        chunk = ids[start : start + REVOKE_BATCH]
-        if model is not None and model.__bast__.referrers:
-            still = await ctx.session.execute(select(table.c.id).where(table.c.id.in_(chunk), *guards))
-            chunk = list(still.scalars().all())
-            await run_actions_before_delete(ctx.session, model, chunk)
-            if not chunk:
-                continue
-        await ctx.session.execute(delete(table).where(table.c.id.in_(chunk), *guards))
+        await ctx.session.execute(
+            update(table)
+            .where(
+                table.c.id.in_(ids[start : start + REVOKE_BATCH]),
+                table.c.accepted_at.is_(None),
+                table.c.cancelled_at.is_(None),
+            )
+            .values(cancelled_at=at)
+        )
 
 
 async def cancel_sent_invitations(ctx: Context, user_id: int) -> None:
-    """Delete the unaccepted invitations `user_id` sent, in every organization (expired or not); accepted ones are
+    """Cancel the unaccepted invitations `user_id` sent, in every organization (expired or not); accepted ones are
     history and stay. Run when the user is soft-deleted or restored (`bast.auth.actions.revoke_deleted_account`):
     an invitation they handed out, to another mailbox of theirs say, is a way back in, so it is revoked with their
-    credentials and a restore does not bring it back. Read by id, then deleted by id, as `_cancel_invitations`."""
+    credentials and a restore does not bring it back. Read by id, then cancelled by id, as `_cancel_invitations`."""
     table = Invitation.__table__
     found = await ctx.session.execute(
         select(table.c.id)
-        .where(table.c.invited_by_id == user_id, table.c.accepted_at.is_(None))
+        .where(table.c.invited_by_id == user_id, table.c.accepted_at.is_(None), table.c.cancelled_at.is_(None))
         .order_by(table.c.id)
     )
-    await _delete_by_id(ctx, table, list(found.scalars().all()), table.c.accepted_at.is_(None))
+    await _cancel_by_id(ctx, list(found.scalars().all()))
 
 
 async def _cancel_member_invitations(ctx: Context, organization_id: int, user_id: int) -> None:
@@ -578,13 +994,13 @@ async def _cancel_member_invitations(ctx: Context, organization_id: int, user_id
 
 
 async def _cancel_invitations(ctx: Context, organization_id: int, email: str, user_id: int) -> None:
-    """Delete the unaccepted invitations in this organization (expired or not) that are to `email` or that
+    """Cancel the unaccepted invitations in this organization (expired or not) that are to `email` or that
     `user_id` sent, to any address; accepted ones are history and stay. Removing someone so cancels both
     the ways back in they hold (an invitation to their mailbox) and the ones they handed out (to another
     mailbox of theirs, say). An invitation with no recorded inviter (an API key's, or one from before
     `invited_by_id`) is cancelled only if it is to `email`.
 
-    The ids are read first and the delete goes by id, as `_revoke_refresh_tokens` does: a DELETE filtered
+    The ids are read first and the cancel goes by id, as `_revoke_refresh_tokens` does: an UPDATE filtered
     by email makes InnoDB lock every row it scans. An invitation issued concurrently can be missed: this
     is cleanup, and whoever invites the address again meant to (one the removed person sends while being
     removed is the in-flight request `RemoveMember` describes)."""
@@ -595,24 +1011,30 @@ async def _cancel_invitations(ctx: Context, organization_id: int, email: str, us
             table.c.organization_id == organization_id,
             or_(table.c.email == email, table.c.invited_by_id == user_id),
             table.c.accepted_at.is_(None),
+            table.c.cancelled_at.is_(None),
         )
         .order_by(table.c.id)
     )
-    # Still unaccepted at the delete: one accepted since the ids were read is history, and stays.
-    await _delete_by_id(ctx, table, list(found.scalars().all()), table.c.accepted_at.is_(None))
+    # Still unaccepted at the cancel: one accepted since the ids were read is history, and stays.
+    await _cancel_by_id(ctx, list(found.scalars().all()))
 
 
 async def _cancel_sent_invitations(ctx: Context, organization_id: int, user_id: int) -> None:
-    """Delete the unaccepted invitations in this organization that `user_id` sent (by id, as `_cancel_invitations`
+    """Cancel the unaccepted invitations in this organization that `user_id` sent (by id, as `_cancel_invitations`
     does): suspending someone takes away the ways back in they handed out, to another mailbox of theirs, say.
     Those to their own address stay: accepting one never changes an existing membership's status."""
     table = Invitation.__table__
     found = await ctx.session.execute(
         select(table.c.id)
-        .where(table.c.organization_id == organization_id, table.c.invited_by_id == user_id, table.c.accepted_at.is_(None))
+        .where(
+            table.c.organization_id == organization_id,
+            table.c.invited_by_id == user_id,
+            table.c.accepted_at.is_(None),
+            table.c.cancelled_at.is_(None),
+        )
         .order_by(table.c.id)
     )
-    await _delete_by_id(ctx, table, list(found.scalars().all()), table.c.accepted_at.is_(None))
+    await _cancel_by_id(ctx, list(found.scalars().all()))
 
 
 async def _delete_mcp_tokens(ctx: Context, organization_id: int, user_id: int) -> None:
@@ -640,7 +1062,7 @@ class RemoveMember(Action):
     themselves, to any address (`_cancel_invitations`); accepted ones stay, as history. An invitation with
     no recorded inviter (an API key's, or one sent before invitations recorded it) is cancelled only if it
     is to their address, so one they sent before the upgrade, or one an API key sent, stays valid until it
-    expires (INVITATION_TTL). Someone who is not a member of this organization (or does not exist) is
+    expires (INVITATION_LIFETIME). Someone who is not a member of this organization (or does not exist) is
     "Member not found", whichever of the two it is. The event
     "member.removed" (`organization_id`, `user_id`, `role`) records the role removed, which the audit
     entry, holding only the input, does not.
@@ -677,6 +1099,7 @@ class RemoveMember(Action):
                 "You cannot remove yourself from the organization",
                 details={"user_id": "You cannot remove yourself"},
             )
+        await _locked_organization(ctx, organization_id)  # first: the order of every invitation and member flow
         scoped = await _scoped_membership(ctx, organization_id, user_id)
         if scoped is None:
             raise NotFound("Member not found")
@@ -721,6 +1144,7 @@ async def _change_status(ctx: Context, user_id: int, status: str, event: str, *,
     owner made one since the first read is still refused. Owners are never suspended, so the owner rows are
     never locked here and the last-owner rule of `RemoveMember` cannot be broken."""
     organization_id = require_organization(ctx)
+    await _locked_organization(ctx, organization_id)  # first: the order of every invitation and member flow
     scoped = await _scoped_membership(ctx, organization_id, user_id)
     membership = None if scoped is None else await _locked_membership(ctx, organization_id, user_id, scoped[0])
     if membership is None:
@@ -795,9 +1219,13 @@ class ReinstateMember(Action):
 __all__ = [
     "INVITATION_TTL",
     "AcceptInvitation",
+    "CancelInvitation",
+    "ListInvitations",
+    "ResendInvitation",
     "InviteMember",
     "ListMembers",
     "ReinstateMember",
     "RemoveMember",
     "SuspendMember",
+    "release_invitations",
 ]

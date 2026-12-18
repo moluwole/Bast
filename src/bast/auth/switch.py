@@ -55,8 +55,11 @@ ORGANIZATION_ACTIONS: Final[tuple[str, ...]] = (
     "remove_member",
     "suspend_member",
     "reinstate_member",
+    "list_invitations",
+    "resend_invitation",
+    "cancel_invitation",
 )
-"""The names `organization_actions` takes: Bast's six organization built-ins (`bast.organizations.actions`)."""
+"""The names `organization_actions` takes: Bast's nine organization built-ins (`bast.organizations.actions`)."""
 
 SWITCHES: Final[Mapping[str, tuple[str, ...]]] = {
     "auth_actions": AUTH_ACTIONS,
@@ -111,8 +114,14 @@ def checked_auth_actions(value: object, where: str) -> frozenset[str]:
 
 
 def checked_organization_actions(value: object, where: str) -> frozenset[str]:
-    """The names `value` (an `organization_actions` switch, given at `where`) turns off (see `checked_switch`)."""
-    return checked_switch(value, where, "organization_actions")
+    """The names `value` (an `organization_actions` switch, given at `where`) turns off (see `checked_switch`).
+    `resend_invitation` follows `invite_member` unless `value` names it: it delivers through `InviteMember`'s
+    delivery, and an app that drops Bast's invitations with `{"invite_member": False, "accept_invitation": False}`
+    must not be refused for a resend it never asked for."""
+    off = checked_switch(value, where, "organization_actions")
+    if "invite_member" in off and isinstance(value, dict) and "resend_invitation" not in value:
+        return off | {"resend_invitation"}
+    return off
 
 
 def chosen_specs(candidates: Iterable[ActionSpec], features: frozenset[str], off: frozenset[str]) -> list[ActionSpec]:
@@ -172,15 +181,17 @@ def check_switched_off(
             f"Bast's {shown} mail links to it, an action this app does not serve: turn {shown} off too, define your "
             "own `confirm_email` action, or set EMAIL_VERIFICATION=off"
         )
-    if "accept_invitation" in off and "invite_member" in builtins and "accept_invitation" not in names:
+    mailing = [name for name in ("invite_member", "resend_invitation") if name in builtins]
+    if "accept_invitation" in off and mailing and "accept_invitation" not in names:
+        shown = " and ".join(mailing)
         raise ConfigurationError(
-            f"{organization_where or where}: turns Bast's accept_invitation off but serves Bast's invite_member, whose mails link to it: "
-            "turn invite_member off too, or define your own `accept_invitation` action"
+            f"{organization_where or where}: turns Bast's accept_invitation off but serves Bast's {shown}, whose mails link to it: "
+            f"turn {shown} off too, or define your own `accept_invitation` action"
         )
     if "invite_member" in off and "accept_invitation" in builtins:
         logger.warning(
             "%s: organization_actions turns Bast's invite_member off but Bast's accept_invitation is still served, so "
-            "invitations already issued can still be accepted (for up to 7 days): turn accept_invitation off too to "
+            "invitations already issued can still be accepted until they expire: turn accept_invitation off too to "
             "drop Bast's invitation flow",
             organization_where or where,
         )

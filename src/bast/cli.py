@@ -1337,6 +1337,7 @@ _BUILT_IN_POLICIES = frozenset(
         "authenticated",
         "members.invite",
         "members.manage",
+        "invitations.deliver",
         "api_keys.create",
         "api_keys.manage",
         "roles.assign",

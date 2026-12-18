@@ -646,9 +646,10 @@ class OpenWarehouse(Action):
         return warehouse
 ```
 
-An invitation links the same way, so the warehouses are chosen when the member is invited. `set_null` for the
-same reason: removing a member deletes the unaccepted invitations sent to them or by them, and suspending one
-deletes those they sent. An accepted invitation stays, with its links.
+An invitation links the same way, so the warehouses are chosen when the member is invited. Removing a member
+cancels the unaccepted invitations sent to them or by them, and suspending one cancels those they sent: the rows
+stay, with `cancelled_at` set, and so do their links. `set_null` is for when an invitation row is deleted, by
+code of yours or with its organization.
 
 ```python
 from bast import Index, Model, field

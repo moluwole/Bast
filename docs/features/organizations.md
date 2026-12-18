@@ -193,7 +193,7 @@ audit entry as a non-member, from the same single query. Nothing in the answer s
 ## Invitations
 
 An owner or admin invites someone to the current organization. The invitation is mailed (so this needs
-`mail`) and lasts seven days:
+`mail`) and lasts seven days (`INVITATION_LIFETIME`) from when its mail is handed over:
 
 ```sh
 curl -s localhost:8000/api/auth/invitations -H "Authorization: Bearer $TOKEN" -H "X-Organization: 1" \
@@ -201,8 +201,14 @@ curl -s localhost:8000/api/auth/invitations -H "Authorization: Bearer $TOKEN" -H
 # {"id": 1, "email": "clara@example.com", "role": "clerk", "expires_at": "2026-12-11T23:44:30.535856+00:00"}
 ```
 
+Bast refuses an invitation to an address that is already a member of the organization, and a second one to an
+address that already has an open invitation here (unaccepted, uncancelled, and unexpired or held), with `422` on
+`email`: `This address is already a member of the organization` or `An invitation to this address is already
+open`. Resend or cancel the open one instead. An app that gives `members.invite` to a role without
+`members.manage` lets that role learn who is a member this way.
+
 Bast records which user sent each invitation, so [removing that user](#members) cancels it. The
-sender is stored in the `invited_by_id` column and is not shown in any response. An invitation sent with
+sender is stored in the `invited_by_id` column, and `list_invitations` shows it as `invited_by`. An invitation sent with
 an API key, by an agent or by the system records no sender.
 
 The invitee sends the token from the mail to `POST /api/auth/invitations/accept`.
@@ -249,8 +255,10 @@ back. Follow these steps in order:
    this needs a script or another owner.
 5. Accept the invitation.
 
-The token is stored only as a hash and appears only in the mail. An unknown, used or expired token is
-refused with `Invalid or expired invitation`. An invitation works once: if two accepts of the same
+The token is stored only as a hash and appears only in the mail. An unknown, used, expired or cancelled token,
+and the token of an invitation that is held or not yet sent (see [delivery](#delivery-resend-and-cancel)), is
+refused with `Invalid or expired invitation`. A resend gives the invitation a new token, and the old one stops
+working. An invitation works once: if two accepts of the same
 invitation run at the same time, one succeeds and the other gets this error. The invitation role is checked like any grant: only an
 owner can invite an `owner`.
 
@@ -302,7 +310,8 @@ What removal does:
   already running when the membership is deleted finishes with the old role.
 - Their account, their sessions and their memberships in other organizations are untouched.
 - Their personal MCP tokens in this organization are deleted ([MCP tokens](mcp-tokens.md#what-cuts-a-token-off)).
-- Invitations in this organization that were never accepted are cancelled, expired or not, if they are
+- Invitations in this organization that were never accepted are cancelled (`cancelled_at` is set; the rows
+  stay), expired or not, if they are
   to the person's current email address or if the person sent them, to any address. Accepted invitations
   stay as history. Invitations other members sent to other addresses are not touched.
   An invitation the person sent that was already accepted is not undone: whoever accepted it stays a
@@ -329,13 +338,15 @@ What removal does:
     - **Invitations sent before you upgraded.** They have no recorded sender, so only those to the
       person's own address are cancelled. Invitations last seven days, so this applies only during the
       first seven days after the upgrade. In that window, when you remove an owner or admin you do not
-      trust, check the `invitations` table for unaccepted rows in the organization and delete the ones you
-      did not expect. Bast has no action yet to list or revoke invitations.
+      trust, list the organization's invitations (`POST /api/auth/invitations/list`) and cancel the
+      unaccepted ones you did not expect (`POST /api/auth/invitations/cancel`).
     - **Invitations sent with an API key.** A key has no user, so an invitation the person sent with one
       records no sender. API keys stay when a member is removed: review the keys the removed person could
       have used and [revoke](../how-to/api-keys-and-roles.md#revoke-or-rotate-an-api-key) them.
-    - **An invitation sent while the removal is running.** Like any request already running when the
-      membership is deleted, it can finish after the cancelling, and is then missed.
+    - **An invitation sent while the removal is running.** Removal and invitation both lock the organization
+      row first, so they take turns. An invitation that got the lock first commits before the removal and is
+      cancelled by it. One whose permission was checked before the removal committed, but which waited for
+      the lock, is saved after the cancelling and is missed. List and cancel it as above.
 
 | Message | Status | Cause |
 |---|---|---|
@@ -398,6 +409,117 @@ next periodic re-check (`REALTIME_RECHECK_INTERVAL`, 30 seconds).
 | `An owner cannot be suspended` | 422 | the target is an owner (details: `user_id`) |
 | `Member not found` | 404 | the user is not a member of this organization, or does not exist |
 
+### Delivery, resend and cancel
+
+Each invitation records how its mail went, in `delivery_status`:
+
+| Status | Meaning |
+|---|---|
+| `held` | not mailed: the app's `hold` hook kept it back (see [held invitations](#held-invitations)) |
+| `queued` | the mail was handed over and its fate is not known yet |
+| `sent` | the provider accepted the mail |
+| `failed` | the mail could not be sent; `delivery_failure` says why (`mail`), and the invitation can be resent |
+
+The status follows the mail's receipt: after the commit with the memory and console transports, when the
+background send finishes without `jobs`, and when the `mail.send` job succeeds or is parked with `jobs`. A receipt
+that never comes back (a worker that crashed, say) leaves the row `queued`; once `INVITATION_RECEIPT_TIMEOUT` has
+passed since the delivery, the list shows it as `failed` with `stale`, so an owner can resend it.
+
+Three actions manage the invitations of the current organization. An invitation id from another organization is
+`404` `Invitation not found`.
+
+```sh
+curl -s localhost:8000/api/auth/invitations/list -H "Authorization: Bearer $TOKEN" -H "X-Organization: 1" \
+  -H 'content-type: application/json' -d '{}'
+# [{"id": 1, "email": "clara@example.com", "role": "clerk", "delivery_status": "sent", "delivery_failure": null,
+#   "sent_at": "...", "expires_at": "...", "accepted_at": null, "cancelled_at": null, "invited_by": 1}]
+curl -s localhost:8000/api/auth/invitations/resend -H "Authorization: Bearer $TOKEN" -H "X-Organization: 1" \
+  -H 'content-type: application/json' -d '{"invitation_id": 1}'
+# {"ok": true, "expires_at": "..."}
+curl -s localhost:8000/api/auth/invitations/cancel -H "Authorization: Bearer $TOKEN" -H "X-Organization: 1" \
+  -H 'content-type: application/json' -d '{"invitation_id": 1}'
+# {"ok": true}
+```
+
+- **`list_invitations`** (`members.manage`, an audited read) lists every invitation here, newest first, accepted
+  and cancelled ones included, in one answer with no paging: it grows with the organization's history. It never
+  shows a token or its hash.
+- **`resend_invitation`** (`members.invite`) mails the invitation again with a new token, and restarts its
+  lifetime. An expired invitation can be resent; an accepted or cancelled one cannot (`422`). It is refused as
+  `InviteMember` would refuse the invitation now: a role the caller may not grant (`403`, so an admin cannot
+  revive an owner's invitation), an address that has become a member, or one that has another open invitation
+  (`422` on `email`), and an override's `check` (its role ceiling or seat count) with the caller as the inviter. A held invitation is refused (`422`, `Held`) while the override's `hold` still answers
+  `True`. Within `INVITATION_RESEND_COOLDOWN` seconds (60) of the last delivery it is refused with `503` and a
+  `Retry-After` of the seconds left. It runs the same delivery hooks as an invitation (an override's
+  `before_delivery`, `credentials`, `message` and `delivered`).
+
+The cooldown is per invitation. The [mail caps](#mail-caps) are what limit how much mail one address gets.
+
+### Mail caps
+
+Every invitation mail (an invite, a resend, a release) counts against two caps, in a rolling 24 hours:
+
+| Setting | Default | Counts |
+|---|---|---|
+| `INVITATION_MAILS_PER_ADDRESS_PER_DAY` | `5` | the mails one organization sends one address; another organization has its own allowance |
+| `INVITATION_MAILS_PER_ORGANIZATION_PER_DAY` | `0` (none) | every invitation mail of one organization |
+
+Cancelling and inviting again counts as another mail to the same address. The address cap is per organization: there
+is no cap across organizations, so an app that lets anyone create organizations should rate-limit that too. Over a cap, an invite or a resend is
+refused with `422` `invitation_mail_limit` on `email` and nothing is saved; in a release the invitation stays held
+with `delivery_failure` `limit`, and the others go on. The mail is counted after the app's `before_delivery` lets it
+go, and never refunded: a refusal by a later hook, or a failure after it, still counts.
+
+The caps count in the [rate-limit](rate-limiting.md) store (memory, or Redis for more than one process), keyed by an
+HMAC under a key derived from `APP_KEY`, so no address is stored there. They need the `rate_limits` feature: without
+it the address cap is skipped, with a warning at start-up, and a non-zero organization cap stops the app. When the
+store cannot be reached, `RATE_LIMIT_FAIL` decides: `open` lets the mail go, `closed` refuses it with `503`.
+- **`cancel_invitation`** (`members.invite`) sets `cancelled_at`, so the token stops working. Cancelling one
+  already cancelled answers `{"ok": true}` again; an accepted one is refused (`422`).
+
+**Expiry.** `INVITATION_EXPIRY_STARTS=queued` (the default) starts the lifetime when the mail is handed over, which
+for an invitation that is not held is when it is created. `sent` starts it when the provider accepts the mail: until
+the receipt, `expires_at` is null and the invitation cannot be accepted. `InviteMember` answers `expires_at: null` for
+an invitation that is held, or whose lifetime starts at sending. Such an invitation still counts as open, `failed`
+included: the address cannot be invited again until it is resent or cancelled.
+
+### Held invitations
+
+An override's `hold` hook can keep an invitation back: it is saved as `held`, with no mail, no usable token and no
+expiry. Release the held invitations of an organization, once the app is ready for them, with
+`release_invitations(ctx)`, inside the action that makes it ready:
+
+```python title="myapp/setup.py"
+from bast import Action, Context
+from bast.organizations import Invitation, InviteMember, release_invitations
+
+
+class ShopInvite(InviteMember, override=True):
+    async def hold(self, ctx: Context, invitation: Invitation) -> bool:
+        return not await setup_complete(ctx, invitation.organization_id)
+
+
+class CompleteSetup(Action):
+    async def handle(self, ctx: Context) -> dict:
+        await mark_setup_complete(ctx)
+        release_invitations(ctx)
+        return {"ok": True}
+```
+
+After that action commits, each invitation still held in the organization is delivered in a transaction of its
+own, as the internal action `deliver_invitation` (audited, the system actor `invitations`): with `jobs`, one
+`invitations.deliver` job each, retried by the job engine; without, after the commit in the same process, before
+the caller's request ends. One failure does not stop the rest. Each delivery asks `hold` again: one it still keeps
+back stays held, so release only once `hold` answers `False`. An invitation accepted, cancelled or already
+delivered by then is skipped, so calling `release_invitations` again is safe: it delivers what is still held, which
+is the way to recover after a crash. It needs an organization in `ctx` (`ConfigurationError` otherwise).
+
+Without `jobs`, one release delivers at most 100 invitations (each takes a few tens of
+milliseconds plus the hooks) and logs a warning when more are held: the rest wait for the next
+`release_invitations`. Invitations no delivery has refused go first, so ones still refused (over a mail cap, say)
+never hold back the ones behind them. Use `jobs` for a large backlog. With `jobs`, each delivery locks the organization row, so
+the deliveries of one organization run one after another however many workers there are.
+
 ## Extending the invitation flow
 
 An app whose invitations are close to Bast's but not the same subclasses `InviteMember` or `AcceptInvitation` with
@@ -429,13 +551,37 @@ class ShopInvite(InviteMember, override=True):
 | Hook | When | Gets |
 |---|---|---|
 | `InviteMember.check` | after Bast's checks (the role ceiling), before the invitation is saved; the organization row is locked, so invites to one organization queue (tenant writes do not) | `ctx`, an `InvitationDraft` (organization, email, role, inviter), `extra` |
-| `InviteMember.created` | after the invitation is saved, before its mail | `ctx`, the saved `Invitation`, `extra` |
+| `InviteMember.created` | after the invitation is saved (as `held`, with no expiry), before its mail | `ctx`, the saved `Invitation`, `extra` |
+| `InviteMember.hold` | after `created`; return `True` to keep the invitation back, `False` (the default) to mail it now. Anything else is a `TypeError` | `ctx`, the `Invitation` |
+| `InviteMember.before_delivery` | before each delivery: on invite, resend and release; the organization and the invitation are locked | `ctx`, the `Invitation` |
+| `InviteMember.credentials` | after Bast mints the new token, to add values of the app's own to the mail | `ctx`, the `Invitation`, the `Credentials` |
+| `InviteMember.message` | to write the mail; return an `InvitationMail(subject, text, html=None)` (anything else is a `TypeError`). The default is Bast's mail | `ctx`, the `Invitation`, the `Organization`, the `Credentials` |
+| `InviteMember.delivered` | after the mail is handed over and the row saved as `queued` | `ctx`, the `Invitation` |
 | `AcceptInvitation.check` | once the invitation is live and the account proven, before the invitation is spent | `ctx` (no organization), the `Invitation`, the `User` (unsaved, `id` None, when Bast is about to create it), `extra` |
 | `AcceptInvitation.new_account` | only when Bast creates the account, before it is saved | `ctx`, the `Invitation`, the unsaved `User`, `extra` |
 | `AcceptInvitation.accepted` | after the invitation is spent and the account and membership are written | `scoped`, the `Invitation`, the `User`, the `Membership`, `extra` |
 
 Every hook runs inside the action's transaction. To refuse, raise `InvalidInput`, `PolicyDenied`, `NotFound` or
-`Busy`: everything rolls back, Bast's own writes included, and no mail goes out. A hook can add refusals and writes;
+`Busy`: everything rolls back, Bast's own writes included, and no mail goes out. A delivery hook may instead raise
+`DeliveryRefused(reason)` (a reason of up to 64 characters, such as `daily_cap`): on invite and resend it refuses the
+action like `InvalidInput` (`422` on `email`, "The invitation could not be delivered now" unless you pass a message);
+in a release, the invitation stays held with the reason in `delivery_failure`, and the others go on. Raised by
+`credentials`, `message` or `delivered`, after Bast minted the new token, it is an ordinary refusal: the delivery
+rolls back in a release too, and the invitation stays as it was.
+
+The delivery hooks run on resend and release too, which have no `Extra` input, so they get no `extra`. A resend also
+runs `check`, as a new invite would, with an `InvitationDraft` naming the caller as the inviter and `resend_of` the
+id of the invitation being resent (None on a new invite), so a seat count can leave it out; its `extra` is the
+override's `Extra` with every field at its default (an empty `ExtraInput` when a field has none). On release,
+`ctx` is the system actor's (`invitations`), in the invitation's organization. A hook must not lock rows that come before
+the invitation in the [lock order](../architecture/transactions-and-events.md#isolation-and-locking): the
+organization and the invitation are already locked. Every invite, resend, cancel and delivery in the organization
+waits while a delivery hook runs, so keep slow calls (a provider's API, say) out of them.
+
+**`Credentials`** holds the token Bast minted (`credentials.token`, read-only) and the app's own values:
+`credentials.add("pin", "4821")`, `credentials.get("pin")`, `credentials.names()`. A name may be added once; `token`
+and an empty name are refused (`ValueError`). Its `repr` shows the names only. Bast stores none of the values: what
+the app adds is in the mail and nowhere else, unless the app stores it. A hook can add refusals and writes;
 it cannot remove Bast's checks, which run before it.
 
 **`scoped`.** `AcceptInvitation` is public and runs in no organization. `accepted` gets a child context in the
@@ -482,6 +628,9 @@ organization_actions = {
 ```
 
 To drop Bast's invitation flow, turn **both** `invite_member` and `accept_invitation` off, as the example does.
+`resend_invitation` follows `invite_member` unless you name it: it delivers through `InviteMember`'s delivery, so
+turning `invite_member` off turns it off too. `list_invitations` and `cancel_invitation` stay, for the invitations
+already in the table.
 `organization_actions` takes:
 
 - `True`, or nothing (the default): every built-in organization action is served, as before.
@@ -500,17 +649,20 @@ set of names turned off.
 | `remove_member` | `removeMember` | `/auth/members/remove` |
 | `suspend_member` | `suspendMember` | `/auth/members/suspend` |
 | `reinstate_member` | `reinstateMember` | `/auth/members/reinstate` |
+| `list_invitations` | `listInvitations` | `/auth/invitations/list` |
+| `resend_invitation` | `resendInvitation` | `/auth/invitations/resend` |
+| `cancel_invitation` | `cancelInvitation` | `/auth/invitations/cancel` |
 
 The switch is separate from [`auth_actions`](auth.md#turning-built-in-actions-off): `auth_actions=False` does not
 turn an organization action off, and `organization_actions=False` leaves the auth actions alone.
 
 **What stays.** The `Organization` and `Membership` models, the organization header and argument, the membership
 check, and the `Invitation` model with its `invitations` table and migration. The table stays whatever the switch
-says, for three reasons: `remove_member` and `suspend_member` still cancel pending invitations in it; a
+says, for three reasons: `remove_member` and `suspend_member` still cancel open invitations in it; a
 table that appeared and disappeared with a switch would make a migration drop data the day someone flipped it; and
 a table nothing writes to stays empty and costs nothing.
 
-Bast's `remove_member` and `suspend_member` delete only rows in Bast's `invitations` table. An app with its own
+Bast's `remove_member` and `suspend_member` cancel only rows in Bast's `invitations` table. An app with its own
 invitation store cancels its own invitations itself, for example in handlers of the `member.removed` and
 `member.suspended` events.
 
@@ -546,7 +698,7 @@ is what closes their open realtime connections and what handlers of those events
 **What start-up warns about.** `invite_member` off while Bast's `accept_invitation` stays on, and the app has no
 `accept_invitation` of its own, is allowed but logs one warning naming both. Bast's accept stays public, so
 invitations already issued, or rows your own flow writes to `invitations`, can still be accepted, and an invitation
-stays redeemable for up to 7 days. Turn `accept_invitation` off too to drop Bast's invitation flow.
+stays redeemable until it expires (`INVITATION_LIFETIME`, seven days by default). Turn `accept_invitation` off too to drop Bast's invitation flow.
 
 ## Turning organizations on later
 
@@ -634,8 +786,8 @@ app = Bast(membership_check=membership_check)
   (`{"organization_id", "user_id", "role"}`) when it changes, to close the person's connections at once.
 - It needs the `organizations` feature, and must be `async` (`ConfigurationError` otherwise).
 - It refuses the member, not what they handed out. Accepting an invitation does not ask the check about the
-  person who sent it, so when your check starts refusing someone, delete the unaccepted invitations they sent
-  (`Invitation` rows with their `invited_by_id`) as [suspending](#suspending-members) does, or they can bring in
+  person who sent it, so when your check starts refusing someone, cancel the unaccepted invitations they sent
+  (set `cancelled_at` on `Invitation` rows with their `invited_by_id`) as [suspending](#suspending-members) does, or they can bring in
   another account of theirs.
 
 ## Security considerations
@@ -701,7 +853,17 @@ app = Bast(membership_check=membership_check)
 | `Customer not found` | 404 | the id does not exist in this organization, or exists in another |
 | `Turning on organizations for existing tables needs a backfill: run 'panther organizations:backfill ...'` | exit 2 | `migration:create` on a project with rows; run the backfill |
 | `'organizations' needs 'auth': add it to features in config/app.py` | start-up | add `auth` |
-| `Invalid or expired invitation` | 422 | the token is unknown, used or older than seven days |
+| `Invalid or expired invitation` | 422 | the token is unknown, used, replaced by a resend, cancelled, expired, or its invitation is held or not yet sent |
+| `This address is already a member of the organization` | 422 | inviting a member; nothing is saved |
+| `An invitation to this address is already open` | 422 | a second invitation to one address; resend or cancel the open one |
+| `The invitation could not be delivered now` | 422 | a delivery hook raised `DeliveryRefused` |
+| `Too many invitation mails to this address today; try again later` | 422 (`invitation_mail_limit`) | over `INVITATION_MAILS_PER_ADDRESS_PER_DAY` |
+| `This organization has sent too many invitation mails today; try again later` | 422 (`invitation_mail_limit`) | over `INVITATION_MAILS_PER_ORGANIZATION_PER_DAY` |
+| `This invitation has been accepted` | 422 | resending or cancelling an accepted invitation |
+| `This invitation has been cancelled` | 422 | resending a cancelled invitation |
+| `This invitation is held until the app releases it` | 422 | resending a held invitation while the override's `hold` answers `True` |
+| `This invitation was just sent; try again shortly` | 503 | a resend within `INVITATION_RESEND_COOLDOWN` of the last delivery |
+| `Invitation not found` | 404 | the id does not exist in this organization |
 | `This invitation is for an existing account: sign in as that account, or send its password` | 422 | an account has the address and the caller sent no proof |
 | `Incorrect password` | 422 | the password is not the existing account's current password |
 | `The password must be at least 12 characters` | 422 | a new account's password is too short |
@@ -717,6 +879,12 @@ app = Bast(membership_check=membership_check)
 | Setting | Default | Meaning |
 |---|---|---|
 | `ORGANIZATION_HEADER` | `X-Organization` | the request header that names the organization |
+| `INVITATION_LIFETIME` | `604800` | seconds an invitation lasts (seven days), from `3600` to `2592000`; a resend restarts it |
+| `INVITATION_EXPIRY_STARTS` | `queued` | when the lifetime starts: `queued`, when the mail is handed over; `sent`, when the provider accepts it |
+| `INVITATION_MAILS_PER_ADDRESS_PER_DAY` | `5` | invitation mails one organization may send one address in 24 hours ([mail caps](#mail-caps)) |
+| `INVITATION_MAILS_PER_ORGANIZATION_PER_DAY` | `0` | invitation mails one organization may send in 24 hours; 0 for none |
+| `INVITATION_RESEND_COOLDOWN` | `60` | seconds after a delivery before the invitation can be resent |
+| `INVITATION_RECEIPT_TIMEOUT` | unset | seconds after a delivery before a missing receipt reads as `failed` (`stale`); unset, `MAIL_JOB_MAX_AGE` plus 600 with `jobs`, 3600 without |
 | `ORGANIZATION_REFUSAL` | `forbidden` | how the header refuses an organization that is not the caller's: `forbidden` (the default) keeps `403` "You are not a member of this organization"; `not_found` answers `404` `organization_not_found`, "Organization not found", as an organization argument always does |
 
 ## Related

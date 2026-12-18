@@ -257,9 +257,10 @@ async def test_remove_member(client: TestClient) -> None:
 
 
 async def test_removing_or_suspending_a_member_takes_their_links(client: TestClient) -> None:
-    """Bast deletes a removed member's membership and invitations, and a suspended member's sent invitations,
-    with plain statements; the links to them (`on_delete="set_null"`) are emptied on every database, Bast running
-    the action where the database does not, and the action succeeds (17tnw2bux86, Shadow round 1)."""
+    """Bast deletes a removed member's membership with a plain statement; the links to it (`on_delete="set_null"`)
+    are emptied on every database, Bast running the action where the database does not, and the action succeeds
+    (17tnw2bux86, Shadow round 1). The invitations they sent are cancelled, not deleted (17tnw2bux87), so a link to
+    one keeps pointing at the cancelled row."""
     app = _app()
     for action in ("remove_member", "suspend_member"):
         owner, member, org_id = await _owner_and_member(client, f"links-{action}")
@@ -280,7 +281,8 @@ async def test_removing_or_suspending_a_member_takes_their_links(client: TestCli
         (await client.as_user(owner).call(action, {"user_id": member.id})).ok()
 
         async with context(actor=SYSTEM, org=org_id):
-            assert (await app.XaInvitationZone.find_or_fail(invitation_link.id)).invitation_id is None, action
+            assert (await app.XaInvitationZone.find_or_fail(invitation_link.id)).invitation_id == sent.id, action
+            assert (await Invitation.find_or_fail(sent.id)).cancelled_at is not None, action
             linked = (await app.XaMembershipZone.find_or_fail(membership_link.id)).membership_id
         assert linked == (None if action == "remove_member" else membership.id), action
 

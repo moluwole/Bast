@@ -26,4 +26,9 @@ class OrganizationsModule(Module):
         hooks.organization_claims = OrganizationArgumentClaims()
 
 
-MODULE: Final = OrganizationsModule(name="organizations", requires=("auth",), imports=("bast.organizations",))
+MODULE: Final = OrganizationsModule(
+    name="organizations",
+    requires=("auth",),
+    imports=("bast.organizations",),
+    imports_with=(("jobs", "bast.organizations.delivery_job"),),
+)

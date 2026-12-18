@@ -356,6 +356,10 @@ class Bast:
             self.auth_actions_off = frozenset()
             self.organization_actions_off = frozenset()
             runnable = [spec for spec in actions.candidates() if runs_with(spec, self.features)]
+        if "organizations" in self.features:
+            from bast.organizations.mail_cap import check_caps
+
+            check_caps(self.features, self.settings)
         for spec in runnable:  # a forward reference that never resolves: refused now, not a 500 on every call
             ensure_input_complete(spec)
             renderer_of(spec)  # a return type Pydantic cannot serialize: refused now, naming the action

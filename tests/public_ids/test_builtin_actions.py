@@ -193,3 +193,52 @@ async def test_suspending_names_the_member_by_public_id_and_refuses_them_by_the_
     assert reinstated == {"ok": True, "user_id": uid(clerk), "status": "active"}
     assert (await client.post("/api/auth/members/list", json={}, headers=clerk_headers)).status_code == 200
     await _no_pk(guessed.json(), suspended.json(), members, refused.json(), reinstated)
+
+
+
+async def _seed_invitations(owner: Member, prefix: str, inviters: int) -> None:
+    """`inviters` users, each the sender of one invitation in `owner`'s organization."""
+    from bast.auth.tokens import new_opaque_token
+    from bast.organizations import Invitation
+
+    async with context(actor=SYSTEM, org=None):
+        for n in range(inviters):
+            sender = User(email=f"{prefix}{n}@shop.io", password_hash=hash_password(PASSWORD), name="Sender")
+            await sender.save()
+            await Invitation(
+                organization_id=owner.org.id, email=f"{prefix}-guest{n}@shop.io", role="member",
+                token_hash=new_opaque_token()[1], invited_by_id=sender.id,
+            ).save()  # fmt: skip
+
+
+async def _listed_with_statements(client: httpx.AsyncClient, owner: Member) -> tuple[list[Any], int]:
+    from sqlalchemy import event
+
+    from bast.database import get_database
+
+    sent: list[str] = []
+
+    def record(conn: Any, cursor: Any, statement: str, *_: Any) -> None:
+        sent.append(statement)
+
+    engine = get_database().engine.sync_engine
+    event.listen(engine, "before_cursor_execute", record)
+    try:
+        listed = (await _post(client, "/auth/invitations/list", owner)).json()
+    finally:
+        event.remove(engine, "before_cursor_execute", record)
+    return listed, len(sent)
+
+
+async def test_the_invitation_list_names_each_inviter_by_public_id_in_statements_that_do_not_grow(
+    client: httpx.AsyncClient,
+) -> None:
+    few, many = await make_member("few@shop.io"), await make_member("many@shop.io")
+    await _seed_invitations(few, "few", 2)
+    await _seed_invitations(many, "many", 7)
+    few_listed, few_statements = await _listed_with_statements(client, few)
+    many_listed, many_statements = await _listed_with_statements(client, many)
+    assert (len(few_listed), len(many_listed)) == (2, 7)
+    assert all(isinstance(row["invited_by"], str) and len(row["invited_by"]) == 36 for row in few_listed + many_listed)
+    assert many_statements == few_statements  # one batch for the inviters, not one statement each
+    await _no_pk(few_listed, many_listed)

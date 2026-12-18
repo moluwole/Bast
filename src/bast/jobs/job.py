@@ -80,6 +80,9 @@ class Job(Action, abstract=True):
     backoff: ClassVar[float] = 5.0
     timeout: ClassVar[float] = 300.0
     payload_max_bytes: ClassVar[int | None] = None
+    optional_inputs: ClassVar[frozenset[str]] = frozenset()
+    """Inputs left out of the envelope when they are None (their default), so a job can gain an optional input and
+    still queue the envelopes it queued before: a worker on the version before takes them, as they were."""
 
     def __init_subclass__(cls, *, abstract: bool = False, **kwargs: Any) -> None:
         handle = getattr(cls, "handle", None)
@@ -97,6 +100,13 @@ class Job(Action, abstract=True):
         if "jobs" not in cls.requires:
             cls.requires = ("jobs", *cls.requires)
         super().__init_subclass__(abstract=abstract, **kwargs)
+
+    @classmethod
+    async def settled(cls, inputs: Mapping[str, Any], succeeded: bool) -> None:
+        """Called by the runner once a queued job's fate is final, after the run's own context has ended: `succeeded`
+        True once it is acknowledged, False once it is parked (by whichever path parks it); never on a retry, nor for
+        an envelope whose signature did not check. `inputs` are the envelope's public inputs (a secret is
+        "[redacted]"). Nothing by default; an error raised here is logged by type and changes nothing."""
 
     @classmethod
     async def dispatch(cls, *, delay: float = 0, actor: Actor | None = None, **inputs: Any) -> str:
@@ -312,8 +322,13 @@ def _envelope(
 def envelope_inputs(spec: ActionSpec, validated: BaseModel) -> tuple[dict[str, Any], dict[str, Any]]:
     """`split_inputs`, with each upload input put back as its stored form (`{disk, path,
     organization_id}`, never a token or bytes) in both copies: it dumps as "[upload]", and where its
-    file is is not a secret."""
+    file is is not a secret. A job's `optional_inputs` that are None are left out of both."""
     full, public = split_inputs(spec, validated)
+    for name in getattr(spec.action_cls, "optional_inputs", frozenset[str]()):
+        if name in full and full[name] is None:
+            del full[name]
+            if public is not full:
+                public.pop(name, None)
     for field in spec.upload_params:
         stored: Any = getattr(validated, field)
         form = [dict(item) for item in cast(list[dict[str, Any]], stored)] if isinstance(stored, list) else stored

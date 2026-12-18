@@ -164,16 +164,18 @@ def _record_locks(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, bool]]:
     return taken
 
 
-async def test_without_an_override_invite_runs_no_hook_and_takes_no_organization_lock(
+async def test_without_an_override_invite_runs_no_hook_and_still_locks_the_organization(
     database: Database, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """The built-in locks the organization too (design 17tnw2buww3, 3.2): two invitations to one address queue
+    there, so only one is ever open."""
     taken = _record_locks(monkeypatch)
     owner_id, org_id = await _owner_org()
 
     await run(InviteMember, {"email": "new@example.com", "role": "member"}, actor=user_actor(owner_id, "owner"), org=org_id)
 
     assert calls == []
-    assert "organizations" not in {table for table, _ in taken}
+    assert ("organizations", True) in taken
     [invitation] = await _invitations()
     assert (invitation.email, invitation.role) == ("new@example.com", "member")
     assert len(outbox()) == 1
@@ -339,13 +341,13 @@ async def test_a_refusal_in_accepted_rolls_back_bast_writes_too(database: Databa
 async def test_accepted_gets_no_scope_for_a_membership_that_is_not_active(database: Database) -> None:
     cls = _accept_override()
     owner_id, org_id = await _owner_org()
+    token = await _invite(owner_id, org_id, "paused@example.com")  # before the address is a member: then it is refused
     async with context(actor=SYSTEM, org=None):
         member = User(email="paused@example.com", password_hash=hash_password(PASSWORD), name="Paused")
         await member.save()
         await Membership(
             user_id=member.id, organization_id=org_id, role="member", status=MembershipStatus.SUSPENDED
         ).save()
-    token = await _invite(owner_id, org_id, "paused@example.com")
 
     await _accept(cls, {"token": token, "password": PASSWORD})
 

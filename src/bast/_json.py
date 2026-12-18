@@ -566,13 +566,14 @@ _EXACT_MOST: Final = 1 << 17
 past 64 bits), outside its strings, a text read exactly may hold: the standard library reads it, at up to about
 half what the costliest ordinary 1 MiB body costs `loads` here, so that a CPU where it is twice as slow (#180) stays
 under the bound (tests/test_json_cost.py). Counted in C before the read; past it the text is refused (`JSONTooCostly`)."""
-_KEEP_MOST: Final = 1 << 15
+_KEEP_MOST: Final = 1 << 13
 """The most numbers an input settled exactly (`exact_input`) may hold where validation sees the number itself (a
 union holding a `Decimal`, a validator before its type: `_KEEP`), or that `Decimal` cannot hold: each is a
 `JsonNumber`, made in Python, whose float `float()` makes, and Pydantic's union reads each in turn, so a body
 of them at the cap costs up to about 2.8 times the costliest ordinary 1 MiB request (review round 6, Vera H1).
-A quarter of the cap keeps the worst such body within the bound (tests/test_json_cost.py); past it the input is
-refused (`JSONTooCostly`), as a text past the cap is."""
+The budget counts within the cap, beside numbers read for a `Decimal` filling the rest of it (Vera round 6 M1:
+1.43 to 1.57 with a quarter of the cap), so it is a sixteenth: the worst such body stays within the bound
+(tests/test_json_cost.py). Past it the input is refused (`JSONTooCostly`), as a text past the cap is."""
 _CHECKED_DEPTH: Final = 200
 """Past this many levels a text read exactly is first read by `loads`, which refuses it as it refuses any text
 nested too deeply for it (about 255 levels)."""

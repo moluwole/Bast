@@ -364,7 +364,7 @@ def test_the_worst_body_for_a_union_or_a_validator_costs_no_more_than_the_costli
     each number itself, so each is a `JsonNumber` (its float made from its text, one Python call each, and
     `float()` takes up to half a microsecond for `2e-308`) and Pydantic decides as it did (review round 6, Vera
     H1: 2.06 to 2.85 at the cap). Such numbers are counted against their own budget (`bast._json._KEEP_MOST`):
-    the worst body holds that many, and one more is refused (tests/test_exact_input.py). Measured about 0.2 to 0.7 on an
+    the worst body holds that many, and one more is refused (tests/test_exact_input.py). Measured about 0.1 to 0.2 on an
     arm64 host, against CEILING."""
     from decimal import Decimal
     from typing import Annotated, Any
@@ -383,6 +383,37 @@ def test_the_worst_body_for_a_union_or_a_validator_costs_no_more_than_the_costli
     worst, _ = _at_the_cap(number, number, most)
     listed: Any = list.__class_getitem__(types[shape])
     model = create_model("Kept", values=(listed, ...), pad=(str, ...))
+    ordinary = create_model("Ordinary", t=(Any, ...), x=(Any, ...))
+    nested = _body(MiB, CHUNK, b"1")
+
+    def read() -> None:
+        validated: Any = model.model_validate(_json.exact_input(model, _json.loads(worst, exact_fractions=True)))
+        assert _read_numbers(validated) is None
+
+    read()
+    _assert_at_most(CEILING, read, lambda: ordinary.model_validate(_json.loads(nested)))
+
+
+@pytest.mark.parametrize("filler", [b"2e-308", b"9e307"], ids=["slow-parse", "9e307"])
+def test_the_worst_mixed_body_costs_no_more_than_the_costliest_ordinary_request(filler: bytes) -> None:
+    """The budget for numbers validation sees (`bast._json._KEEP_MOST`) sits inside the cap, not beside it: a
+    `list[Decimal | int]` of that many `2e-308`s, and a `list[Decimal]` filling the rest of the cap (review round 6,
+    Vera M1: 1.43 to 1.57 with a budget of 32,768; 1.21 to 1.31 here). Measured about 0.7 with `2e-308`, 0.9 with
+    `9e307` (each a candidate for the float-range check), on an arm64 host, against CEILING."""
+    from decimal import Decimal
+    from typing import Any
+
+    from pydantic import create_model
+
+    from bast.pipeline import _read_numbers  # pyright: ignore[reportPrivateUsage]
+
+    most: int = _json._KEEP_MOST  # pyright: ignore[reportPrivateUsage]
+    rest = _json._EXACT_MOST - 4 - most  # pyright: ignore[reportPrivateUsage]  # the object, two lists, `pad`'s none
+    numbers = (
+        b'{"values": [' + b",".join([b"2e-308"] * most) + b'], "other": [' + b",".join([filler] * rest) + b'], "pad": "'
+    )
+    worst = numbers + b"a" * (MiB - len(numbers) - 2) + b'"}'
+    model = create_model("Mixed", values=(list[Decimal | int], ...), other=(list[Decimal], ...), pad=(str, ...))
     ordinary = create_model("Ordinary", t=(Any, ...), x=(Any, ...))
     nested = _body(MiB, CHUNK, b"1")
 

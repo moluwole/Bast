@@ -448,7 +448,7 @@ new refusals. No column changes, so there is no migration. See
   its decimals exactly", and nothing from the body is repeated. Before, such a body was read through a float. It
   is not a setting: send fewer lines per call, or send the decimals as strings. Numbers read for a union holding a
   `Decimal` (`Decimal | int`, `float | Decimal`) or for a `Decimal` with a validator before it are limited to
-  32,768, refused past that with the same answer.
+  8,192, refused past that with the same answer.
 - **A rate limit keyed on a `Decimal` input counts by value.** `RateLimit(by="input:amount")` on a field that
   takes a `Decimal` now counts `12.5`, `12.50` and `1.25E+1` as one, sent as numbers or as strings, and `0`, `-0`
   and `0E+5` as one. Before, each spelling had its own counter, so a client could dodge the limit by rewriting

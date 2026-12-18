@@ -72,6 +72,9 @@ class InvitationDraft:
     role: str
     invited_by_id: int | None
     """The inviting user's id; None for an API key, an agent or the system."""
+    resend_of: int | None = None
+    """On a resend, the id of the invitation being resent (it already exists: a seat count leaves it out); None on a
+    new invitation."""
 
 
 class InviteMember(Action):
@@ -511,7 +514,7 @@ class ResendInvitation(Action):
         if override_of(type(inviter)) is not None:  # the app's own rules (a role ceiling, seats) as on a new invite
             draft = InvitationDraft(
                 organization_id=organization_id, email=invitation.email, role=invitation.role,
-                invited_by_id=user_id_of(ctx.actor),
+                invited_by_id=user_id_of(ctx.actor), resend_of=invitation.id,
             )  # fmt: skip
             await inviter.check(ctx, draft, _resend_extra(inviter))
         if invitation.delivery_status == DeliveryStatus.HELD and await _still_held(inviter, ctx, invitation):

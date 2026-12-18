@@ -259,3 +259,30 @@ async def test_a_resend_runs_the_overrides_check_with_the_caller_as_inviter(data
         assert len(outbox()) == 1
         await run(ResendInvitation, {"invitation_id": invited["id"]}, actor=owner, org=org_id)
         assert len(outbox()) == 2
+
+
+async def test_a_seat_count_in_check_can_leave_out_the_invitation_being_resent(database: Database) -> None:
+    from bast.actions import _registry_snapshot  # pyright: ignore[reportPrivateUsage]
+    from bast.organizations import InvitationDraft
+
+    with _registry_snapshot():
+
+        class OneSeat(InviteMember, override=True):
+            """One pending invitation at most: a seat."""
+
+            async def check(self, ctx: Any, draft: InvitationDraft, extra: Any) -> None:
+                pending = [
+                    row for row in await Invitation.where(organization_id=draft.organization_id).get()
+                    if row.accepted_at is None and row.cancelled_at is None and row.id != draft.resend_of
+                ]  # fmt: skip
+                if pending:
+                    raise InvalidInput("No seats left", details={"email": "No seats left"})
+
+        owner_id, org_id = await _owner_org()
+        owner = user_actor(owner_id, "owner")
+        invited = await run(OneSeat, {"email": "a@example.com", "role": "member"}, actor=owner, org=org_id)
+        with pytest.raises(InvalidInput):
+            await run(OneSeat, {"email": "b@example.com", "role": "member"}, actor=owner, org=org_id)
+        await _set(last_delivered_at=utcnow() - timedelta(days=1))
+        await run(ResendInvitation, {"invitation_id": invited["id"]}, actor=owner, org=org_id)
+        assert len(outbox()) == 2

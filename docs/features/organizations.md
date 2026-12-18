@@ -464,7 +464,8 @@ Every invitation mail (an invite, a resend, a release) counts against two caps, 
 | `INVITATION_MAILS_PER_ADDRESS_PER_DAY` | `5` | the mails one organization sends one address; another organization has its own allowance |
 | `INVITATION_MAILS_PER_ORGANIZATION_PER_DAY` | `0` (none) | every invitation mail of one organization |
 
-Cancelling and inviting again counts as another mail to the same address. Over a cap, an invite or a resend is
+Cancelling and inviting again counts as another mail to the same address. The address cap is per organization: there
+is no cap across organizations, so an app that lets anyone create organizations should rate-limit that too. Over a cap, an invite or a resend is
 refused with `422` `invitation_mail_limit` on `email` and nothing is saved; in a release the invitation stays held
 with `delivery_failure` `limit`, and the others go on. The mail is counted after the app's `before_delivery` lets it
 go, and never refunded: a refusal by a later hook, or a failure after it, still counts.
@@ -569,7 +570,8 @@ in a release, the invitation stays held with the reason in `delivery_failure`, a
 rolls back in a release too, and the invitation stays as it was.
 
 The delivery hooks run on resend and release too, which have no `Extra` input, so they get no `extra`. A resend also
-runs `check`, as a new invite would, with an `InvitationDraft` naming the caller as the inviter; its `extra` is the
+runs `check`, as a new invite would, with an `InvitationDraft` naming the caller as the inviter and `resend_of` the
+id of the invitation being resent (None on a new invite), so a seat count can leave it out; its `extra` is the
 override's `Extra` with every field at its default (an empty `ExtraInput` when a field has none). On release,
 `ctx` is the system actor's (`invitations`), in the invitation's organization. A hook must not lock rows that come before
 the invitation in the [lock order](../architecture/transactions-and-events.md#isolation-and-locking): the

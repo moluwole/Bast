@@ -4,6 +4,7 @@ refuses anonymous answers the kept refusal, exactly as a step that does not opt 
 door. The app here is tests/apps/sessionshop.py, as in tests/auth/test_credential_steps.py.
 """
 
+import sys
 from collections.abc import Mapping
 from datetime import timedelta
 
@@ -15,6 +16,7 @@ from bast.errors import ConfigurationError, Unauthenticated
 from tests.auth.test_credential_steps import (  # noqa: F401  # pyright: ignore[reportUnusedImport]  # fixtures
     DOORS,
     SEED,
+    SHOP,
     AppSessions,
     ShopFactory,
     bearer,
@@ -174,3 +176,40 @@ async def test_a_policys_own_refusal_is_kept_for_the_marked_caller(shop: ShopFac
     async with shop(steps=[AnonymousSessions()]) as client:
         result = await client.with_headers(bearer("app_nope")).call("own_denial", via=via)  # type: ignore[arg-type]
     assert result.failed_with("own_denial")
+
+
+# --- the mark, as actions and policies read it --------------------------------------------------------------
+
+
+@pytest.mark.parametrize("via", DOORS)
+async def test_an_action_reads_the_kept_refusal_on_every_door(shop: ShopFactory, via: str) -> None:
+    async with shop(steps=[AnonymousSessions()]) as client:
+        acme = await client.orgs.create("Acme")
+        ada = await client.users.create(org=acme, role="owner")
+        expired, _ = await sign_in(ada, expires_in=timedelta(seconds=-1))
+        token, _ = await sign_in(ada)
+        seen = [
+            (await view.call("refusal_seen", via=via)).ok()["refusal"]  # type: ignore[arg-type]
+            for view in (client.with_headers(bearer(expired)), client.with_headers(bearer("app_nope")),
+                         client.with_headers(bearer(token)), client.anonymous())
+        ]
+    assert seen == ["SESSION_EXPIRED", "unauthenticated", None, None]
+
+
+@pytest.mark.parametrize("via", DOORS)
+async def test_a_policy_reads_the_kept_refusal_on_every_door(shop: ShopFactory, via: str) -> None:
+    async with shop(steps=[AnonymousSessions()]) as client:
+        sessionshop = sys.modules[SHOP]  # the app's own copy of the module, imported as it was built
+        acme = await client.orgs.create("Acme")
+        ada = await client.users.create(org=acme, role="owner")
+        expired, _ = await sign_in(ada, expires_in=timedelta(seconds=-1))
+        sessionshop.peeked.clear()
+        assert (await client.with_headers(bearer(expired)).call("peek", via=via)).ok()  # type: ignore[arg-type]
+        assert (await client.anonymous().call("peek", via=via)).ok()  # type: ignore[arg-type]
+        assert sessionshop.peeked == ["SESSION_EXPIRED", None]
+
+
+def test_outside_any_policy_or_context_there_is_no_kept_refusal() -> None:
+    from bast.auth import credential_refusal
+
+    assert credential_refusal() is None

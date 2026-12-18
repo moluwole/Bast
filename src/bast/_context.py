@@ -153,6 +153,13 @@ class Context:
     `accept_invitation` whose `accepted` hook wrote in the invitation's organization); None: the action's own."""
 
     @property
+    def credential_refusal(self) -> Unauthenticated | None:
+        """The refusal of the credential the call came with, when a credential step that opts in
+        (`refusal_is_anonymous`) kept it and the call runs as anonymous (`Actor.credential_refusal`): its `code`
+        tells an expired session from one that never was. None otherwise."""
+        return self.actor.credential_refusal
+
+    @property
     def session(self) -> "AsyncSession":
         """The context's database session; ConfigurationError when the app has no database."""
         if self._session is None:

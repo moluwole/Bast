@@ -4,6 +4,7 @@ import copy
 import inspect
 from collections.abc import Awaitable, Callable, Generator, Iterable
 from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
 from bast._context import Actor
@@ -17,6 +18,12 @@ type PolicyFn = Callable[[Actor, Any | None], bool | Awaitable[bool]]
 type ScopeFn = Callable[[Actor, Any], Any]
 
 _policies: dict[str, PolicyFn] = {}
+_checked: ContextVar[Actor | None] = ContextVar("bast_policy_actor", default=None)
+
+
+def checked_actor() -> Actor | None:
+    """Framework-internal (`bast.auth.credential_refusal`): the actor whose policy `check` is asking, while it runs."""
+    return _checked.get()
 _scopes: dict[type, list[ScopeFn]] = {}
 
 
@@ -123,9 +130,13 @@ async def check(name: str, actor: Actor, record: Any | None = None) -> None:
     fn = _policies.get(name)
     if fn is None:
         raise ConfigurationError(f"Unknown policy {name!r}")
-    result = fn(actor, record)
-    # A bool is the answer as it is (no awaitable check on every request); anything else as before.
-    allowed = result if result is True or result is False else await result if inspect.isawaitable(result) else result
+    token = _checked.set(actor)
+    try:
+        result = fn(actor, record)
+        # A bool is the answer as it is (no awaitable check on every request); anything else as before.
+        allowed = result if result is True or result is False else await result if inspect.isawaitable(result) else result
+    finally:
+        _checked.reset(token)
     if not isinstance(allowed, bool):  # pyright: ignore[reportUnnecessaryIsInstance]
         raise ConfigurationError(f"Policy {name!r} must return a bool, got {type(allowed).__name__}")
     if not allowed:

@@ -40,6 +40,7 @@ __all__ = [
     "Credential",
     "CredentialStep",
     "check_credential_steps",
+    "credential_refusal",
 ]
 
 _LOOKUP_LABEL: Final = "auth.credentials"
@@ -211,3 +212,17 @@ async def _user_caller(credential: Credential) -> Caller:
     async with lookup(_LOOKUP_LABEL):
         roles = await _active_user_roles(credential.user_id, credential.generation)
     return Caller(Actor(type="user", id=actor.id, roles=roles), None, credential_id=credential.id)
+
+
+def credential_refusal() -> Unauthenticated | None:
+    """The refused credential the call runs anonymous with (`Actor.credential_refusal`, kept by a step with
+    `refusal_is_anonymous`): in a policy, the checked actor's; elsewhere, the running context's
+    (`ctx.credential_refusal`). None with no such refusal, and outside any policy and context."""
+    from bast._context import current_context_or_none
+    from bast.policies import checked_actor
+
+    actor = checked_actor()
+    if actor is None:
+        ctx = current_context_or_none()
+        actor = None if ctx is None else ctx.actor
+    return None if actor is None else actor.credential_refusal

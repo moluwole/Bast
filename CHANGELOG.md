@@ -14,6 +14,17 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Added
 
+- **Extendable invitation and sign-in flows** (`override=True`, 17tnw2bux84). An app subclasses `InviteMember`,
+  `AcceptInvitation` or `Login` with `override=True`; the subclass is served in the built-in's place, under its name,
+  path, policy and switch, and Bast's own `handle` calls the hooks it overrides: `InviteMember.check` and `created`;
+  `AcceptInvitation.check`, `new_account` and `accepted` (with a child context in the invitation's organization, and
+  the audit entry recording that organization); `Login.credentials`, `confirm` and `admit`, with exactly one argon2
+  verify and one invalid-credentials answer whatever the hooks do. The cookie sign-in runs the `Login` hooks too. An
+  override may declare `class Extra(ExtraInput)`, whose fields join the action's input and reach every hook. Sealed
+  parts (`handle`, the spec attributes, the instance machinery, every `__bast_*__` name, a metaclass) are refused
+  across the whole class hierarchy when the class is made, so a mixin cannot replace one either. New public names:
+  `bast.ExtraInput`, `bast.auth.LoginCredential`, `bast.organizations.InvitationDraft` and `invitation_rows`.
+
 - **Your own fields on User, Organization and Membership** (`Bast(model_extensions=...)`, 17tnw2bu3a4). An app
   attaches abstract models (`class AccountFields(Model, abstract=True)`) to Bast's `User`, `Organization` and
   `Membership`, one or a tuple per model: `Bast(model_extensions={User: AccountFields})`. Their fields and
@@ -255,6 +266,9 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   [Errors](https://bast.readthedocs.io/en/latest/reference/errors/#your-own-codes).
 
 ### Changed
+
+- **`Password`, `NewPassword` and `Token` are redacted from the audit log by their type** (17tnw2bux84), whatever the
+  field is called, an `Extra` field included; before, only secret-looking names were.
 
 - **On SQL Server, no foreign key keeps an `ON DELETE` clause** (17tnw2bu798), the app's own included: a key a
   migration creates with `ondelete=...` is created `NO ACTION`, and a database migrated before keeps its clause.

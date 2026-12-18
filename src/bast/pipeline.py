@@ -39,7 +39,7 @@ from pydantic import BaseModel, ValidationError
 from bast import policies
 from bast._lazy import is_model_instance
 from bast._redaction import audit_inputs
-from bast.actions import ActionSpec, runs_with
+from bast.actions import ActionSpec, ExtraInput, give_extra, runs_with
 from bast._context import NOTHING, Actor, Context, Via, open_context, owned_by_job
 from bast.errors import BastError, ConfigurationError, FollowUp, InvalidInput, NotFound, PolicyDenied
 from bast.events import dispatch
@@ -194,7 +194,12 @@ async def run_action(
                 if record_id is None and first is not None:
                     record_id = _record_id(first)
                 await policies.check(spec.policy, actor, first)
-                handle = getattr(spec.action_cls(), "handle")
+                instance = spec.action_cls()
+                if spec.overrides is None:
+                    handle = getattr(instance, "handle")
+                else:
+                    handle = _sealed_handle(spec, instance, values)
+                    values = {name: value for name, value in values.items() if name not in _extra_names(spec)}
                 runtime = hooks.cache if spec.cached is not None else None
                 form = None if runtime is None else cached_form(spec, render)
                 if runtime is not None and form is not None:
@@ -287,6 +292,29 @@ async def run_action(
     if events:
         await dispatch(events)
     return result
+
+
+def _extra_names(spec: ActionSpec) -> frozenset[str]:
+    extra = spec.extra_model
+    return frozenset() if extra is None else frozenset(extra.model_fields)
+
+
+def _sealed_handle(spec: ActionSpec, instance: Any, values: Mapping[str, Any]) -> Callable[..., Awaitable[Any]]:
+    """An override's run: Bast's own `handle` (the built-in's function, never one looked up on the override) bound to
+    the override instance, which is handed its `Extra` built from the extra fields of `values`."""
+    builtin = spec.overrides
+    assert builtin is not None
+    extra_model = spec.extra_model
+    if extra_model is None:
+        give_extra(instance, ExtraInput())
+    else:  # validated already, with the rest of the input: built as they are
+        give_extra(instance, extra_model.model_construct(**{name: values[name] for name in extra_model.model_fields}))
+    sealed: Callable[..., Awaitable[Any]] = builtin.action_cls.__dict__["handle"]
+
+    async def handle(*args: Any, **kwargs: Any) -> Any:
+        return await sealed(instance, *args, **kwargs)
+
+    return handle
 
 
 async def _check_organization_argument(

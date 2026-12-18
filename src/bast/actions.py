@@ -111,7 +111,7 @@ class ActionSpec:
     overrides: ActionSpec | None = None
     """For an app's override of a built-in (`class X(InviteMember, override=True)`): the built-in's spec, whose
     `handle` the pipeline runs on the override; None for every other action."""
-    extra_model: type[BaseModel] | None = None
+    extra_model: type[ExtraInput] | None = None
     """An override's `Extra` (an `ExtraInput`): its fields are in `input_model` too; the pipeline takes them off the
     values and hands them to the hooks as one `Extra` instance. None: no `Extra`."""
 
@@ -302,9 +302,59 @@ def _check_sealed(cls: type[Action], builtin: type[Action], label: str) -> None:
             )
 
 
-def _extra_input(cls: type[Action], builtin: ActionSpec, label: str) -> tuple[type[BaseModel] | None, type[BaseModel]]:
+def _extra_input(cls: type[Action], builtin: ActionSpec, label: str) -> tuple[type[ExtraInput] | None, type[BaseModel]]:
     """The override's `Extra` and the input model with its fields; (None, the built-in's) without one."""
-    return None, builtin.input_model
+    declared: object = inspect.getattr_static(cls, "Extra", None)
+    if declared is None:
+        return None, builtin.input_model
+    where = f"Action {label}: Extra"
+    if not (isinstance(declared, type) and issubclass(declared, ExtraInput)) or declared is ExtraInput:
+        raise ConfigurationError(f"{where} must be a subclass of bast.ExtraInput, got {declared!r}")
+    if builtin.name == "login":
+        raise ConfigurationError(f"{where}: Login takes no Extra: sign-in input stays email and password")
+    extra = declared
+    if extra.model_config != ExtraInput.model_config:
+        raise ConfigurationError(f"{where} cannot set model_config: its fields are validated as ExtraInput's")
+    decorators = extra.__pydantic_decorators__
+    if any((decorators.validators, decorators.field_validators, decorators.root_validators,
+            decorators.field_serializers, decorators.model_serializers, decorators.model_validators,
+            decorators.computed_fields)):  # fmt: skip
+        raise ConfigurationError(
+            f"{where} cannot have a validator, serializer or computed field: none may see or change Bast's fields"
+        )
+    fields: dict[str, Any] = {}
+    for name, info in builtin.input_model.model_fields.items():
+        fields[name] = (info.annotation, info)
+    for name, info in extra.model_fields.items():
+        if name in builtin.input_model.model_fields:
+            raise ConfigurationError(f"{where}: the field {name!r} is already the built-in's input")
+        if any(getattr(info, alias) is not None for alias in _ALIASES):
+            raise ConfigurationError(f"{where}: the field {name!r} cannot have an alias: its input key is its name")
+        annotation = info.annotation
+        if _mentions_model(annotation) or _mentions(annotation, lambda tp: tp is Upload or tp is UploadValue):
+            raise ConfigurationError(f"{where}: the field {name!r} cannot hold a record or an Upload: take an id")
+        _refuse_held_record(annotation, f"{where}: the field {name!r}")
+        fields[name] = (annotation, info)
+    try:
+        merged = create_model(f"{label}Input", __config__=_INPUT_CONFIG, **fields)
+    except Exception as exc:
+        raise ConfigurationError(f"{where} has a field that cannot be validated: {exc}") from exc
+    return extra, merged
+
+
+_EXTRA: Final = "__bast_extra__"
+
+
+def extra_of(action: Action) -> ExtraInput:
+    """The `Extra` the pipeline built for this run of an override (an empty `ExtraInput` when it declares none):
+    what Bast's `handle` passes to every hook as `extra`."""
+    found: object = vars(action).get(_EXTRA)
+    return found if isinstance(found, ExtraInput) else ExtraInput()
+
+
+def give_extra(action: Action, extra: ExtraInput) -> None:
+    """Framework-internal (the pipeline): hand `action` the `Extra` of this run."""
+    vars(action)[_EXTRA] = extra
 
 
 def override_of(cls: type) -> type[Action] | None:

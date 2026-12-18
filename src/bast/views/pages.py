@@ -392,7 +392,8 @@ class PageDoor:
                     return spec
             else:
                 for spec in pool.values():
-                    if spec.action_cls is action:
+                    # A built-in's class finds the app's `override=True` of it, served in its place.
+                    if spec.action_cls is action or (spec.overrides is not None and spec.overrides.action_cls is action):
                         return spec
         name = action if isinstance(action, str) else getattr(action, "__qualname__", repr(action))
         raise ConfigurationError(f"page.run: no served action {name!r} (internal actions are never run by a page)")

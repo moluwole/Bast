@@ -96,14 +96,17 @@ def url(tmp_path: Path, name: str) -> str:
     return os.environ.get("TEST_DATABASE_URL") or f"sqlite+aiosqlite:///{tmp_path}/{name}.db"
 
 
-async def built_app(tmp_path: Path, *, features: tuple[str, ...] = FEATURES, **settings: Any) -> AsyncIterator[Bast]:
-    """tests/apps/minishop.py with the test pages and templates, its tables created, dropped afterwards."""
+async def built_app(
+    tmp_path: Path, *, features: tuple[str, ...] = FEATURES, options: dict[str, Any] | None = None, **settings: Any
+) -> AsyncIterator[Bast]:
+    """tests/apps/minishop.py with the test pages and templates, its tables created, dropped afterwards. `options`
+    are passed to `Bast` (`auth_actions`, say)."""
     sys.modules.pop("tests.apps.minishop", None)
     define_pages()
     write_templates(Path.cwd())
     values: dict[str, Any] = {"database_url": url(tmp_path, "views"), "app_key": SECRET, "mail_mailer": "memory"}
     values.update(settings)
-    app = Bast(modules=["tests.apps.minishop"], features=list(features), settings=Settings(**values))
+    app = Bast(modules=["tests.apps.minishop"], features=list(features), settings=Settings(**values), **(options or {}))
     engine = app.database.engine
     try:
         async with engine.begin() as conn:

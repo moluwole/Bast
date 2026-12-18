@@ -63,7 +63,7 @@ from sqlalchemy.orm import Session, SessionTransaction, UOWTransaction
 from sqlalchemy.pool import ConnectionPoolEntry, Pool
 from sqlalchemy.sql.elements import ReleaseSavepointClause, RollbackToSavepointClause, SavepointClause
 
-from bast._context import Context, RequestJoin
+from bast._context import SESSION_CONTEXT_KEY, Context, RequestJoin
 from bast._dialects import MYSQL_FAMILY
 from bast._redaction import audit_inputs
 from bast.database._writes import is_write_sql
@@ -81,8 +81,8 @@ from bast.hooks import AuditRecord, get_hooks
 
 logger = logging.getLogger("bast.database")
 
-# Key under which a session's owning Context is kept in `session.info` (read by the flush checks).
-SESSION_CONTEXT_KEY: Final = "bast_context"
+# SESSION_CONTEXT_KEY (from bast._context): the key under which a session's owning Context is kept in
+# `session.info`, read by the flush checks.
 
 READ_ONLY_KEY: Final = "bast_read_only"
 """`session.info` key: the transactions the session begins for its owner are read-only (PostgreSQL)."""

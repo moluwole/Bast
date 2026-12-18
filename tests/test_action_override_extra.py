@@ -182,6 +182,7 @@ async def test_the_pipeline_runs_bast_handle_with_the_builtins_values(database: 
     )
     assert result["email"] == "new@example.com"
     assert len(outbox()) == 1
+    assert seen == [SeamInvite.Extra(all_locations=False, warehouse_ids=[3, 4])]
     with pytest.raises(InvalidInput):
         await run_action(
             spec_for(SeamInvite),

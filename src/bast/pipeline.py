@@ -288,8 +288,10 @@ async def run_action(
     if auditing or opened.write_refused:
         outcome: Literal["succeeded", "failed"] = "failed" if opened.write_refused else "succeeded"
         error = ConfigurationError.__name__ if opened.write_refused else None
+        # A public action whose hook wrote in another organization (`AcceptInvitation`'s `accepted`) records that one.
+        audited_organization = organization_id if opened.audit_organization_id is None else opened.audit_organization_id
         await record_audit(
-            spec, actor, organization_id, via, record_id, inputs, outcome, error,
+            spec, actor, audited_organization, via, record_id, inputs, outcome, error,
             force=opened.write_refused, credential=credential, chunks=opened.chunks_committed, client_address=client_address,
         )
     await _release_request()

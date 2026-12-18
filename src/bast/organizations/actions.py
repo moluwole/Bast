@@ -12,8 +12,8 @@ from typing import Any, ClassVar, Final, cast
 
 from sqlalchemy import ColumnElement, CursorResult, delete, func, or_, select, update
 
-from bast._context import Context
-from bast.actions import Action, ExtraInput
+from bast._context import Actor, Context, child_context
+from bast.actions import Action, ExtraInput, extra_of, override_of
 from bast.auth.actions import (
     MIN_PASSWORD_LENGTH,
     REVOKE_BATCH,
@@ -35,8 +35,9 @@ from bast.auth.actions import (
 from bast.auth.models import User
 from bast.auth.tokens import hash_token, new_opaque_token
 from bast.database.dialect import for_update
-from bast.errors import Busy, InvalidInput, NotFound, PolicyDenied
+from bast.errors import Busy, ConfigurationError, InvalidInput, NotFound, PolicyDenied
 from bast.hooks import get_hooks
+from bast.models.base import Model
 from bast.models.ids import key_of, shown_column, shown_id, shown_key, shown_value
 from bast.organizations.models import Invitation, Membership, MembershipStatus, Organization
 
@@ -74,7 +75,18 @@ class InviteMember(Action):
     async def handle(self, ctx: Context, email: Email, role: Role) -> dict[str, Any]:
         organization_id = require_organization(ctx)
         check_grantable(ctx, role)
-        organization = await Organization.find_or_fail(organization_id)
+        # The hooks run only for an app's override (`override=True`); the built-in itself runs none.
+        hooked = override_of(type(self)) is not None
+        extra = extra_of(self)
+        if hooked:
+            # Locked for the hooks: an app's seat count, say, is read and written under it.
+            organization = await _locked_organization(ctx, organization_id)
+            draft = InvitationDraft(
+                organization_id=organization_id, email=email, role=role, invited_by_id=user_id_of(ctx.actor)
+            )
+            await self.check(ctx, draft, extra)
+        else:
+            organization = await Organization.find_or_fail(organization_id)
         plaintext, token_hash = new_opaque_token()
         invitation = Invitation(
             organization_id=organization_id,
@@ -86,6 +98,8 @@ class InviteMember(Action):
             invited_by_id=user_id_of(ctx.actor),
         )
         await invitation.save()
+        if hooked:
+            await self.created(ctx, invitation, extra)
         body = (
             f"You have been invited to join {organization.name} as {role}. To accept, use this invitation\n"
             f"token: {plaintext}\n\nIt expires in 7 days."
@@ -209,14 +223,72 @@ class AcceptInvitation(Action):
                 email=invitation.email, password_hash=await hash_new_password(password), name=name, email_verified=True
             )
             created = True
+        # The hooks run only for an app's override (`override=True`); the built-in itself runs none.
+        hooked = override_of(type(self)) is not None
+        extra = extra_of(self)
+        if hooked:
+            await self.check(ctx, invitation, user, extra)
+            if created:
+                await self.new_account(ctx, invitation, user, extra)
         # Spent before anything else is written: a concurrent accept that lost is refused here.
         await _spend(ctx, invitation, now)
         if created:
             await user.save()
         organization_id = invitation.organization_id
-        if await Membership.where(user_id=user.id, organization_id=organization_id).first() is None:
-            await Membership(user_id=user.id, organization_id=organization_id, role=invitation.role).save()
+        membership = await Membership.where(user_id=user.id, organization_id=organization_id).first()
+        if membership is None:
+            membership = Membership(user_id=user.id, organization_id=organization_id, role=invitation.role)
+            await membership.save()
+        if hooked:
+            await _run_accepted(self, ctx, invitation, user, membership, extra)
         return {"ok": True, "organization_id": await shown_key(Organization, organization_id)}
+
+
+async def _run_accepted(
+    action: AcceptInvitation, ctx: Context, invitation: Invitation, user: User, membership: Membership, extra: ExtraInput
+) -> None:
+    """The `accepted` hook, in a child context of the invitation's organization acting as the new member, when the
+    membership is active; with no context (None) otherwise. The action's audit entry then records that organization."""
+    if membership.status != MembershipStatus.ACTIVE:
+        await action.accepted(None, invitation, user, membership, extra)
+        return
+    member = Actor(type="user", id=str(user.id), roles=frozenset({membership.role}))
+    ctx.audit_organization_id = invitation.organization_id
+    async with child_context(ctx, actor=member, organization_id=invitation.organization_id) as scoped:
+        await action.accepted(scoped, invitation, user, membership, extra)
+
+
+async def _locked_organization(ctx: Context, organization_id: int) -> Organization:
+    """The organization row, read current and locked for update until the action ends; NotFound if it is gone."""
+    table = Organization.__table__
+    statement = for_update(select(Organization).where(table.c.id == organization_id), table)
+    found = (await ctx.session.execute(statement.execution_options(populate_existing=True))).scalars().first()
+    if found is None:
+        raise NotFound("Organization not found")
+    return found
+
+
+async def invitation_rows[M: Model](invitation: Invitation, model: type[M]) -> list[M]:
+    """The rows of `model` (a tenant model with a belongs-to `Invitation`) that belong to `invitation`, read in the
+    current context whatever organization it acts in (an `AcceptInvitation` hook runs in none): filtered by the
+    invitation's id and by its organization. Read only: write through `accepted`'s context."""
+    from bast._context import current_context
+
+    info = model.__bast__
+    if not info.tenant:
+        raise ConfigurationError(f"invitation_rows reads a tenant model's rows; {model.__name__} is a global one")
+    columns = [
+        relation.column
+        for relation in info.relations.values()
+        if relation.kind == "belongs_to" and relation.target is Invitation and relation.column
+    ]
+    if not columns:
+        raise ConfigurationError(f"invitation_rows: {model.__name__} has no field that belongs to Invitation")
+    table = model.__table__
+    statement = select(model).where(
+        table.c[columns[0]] == invitation.id, table.c["organization_id"] == invitation.organization_id
+    )
+    return list((await current_context().session.execute(statement)).scalars().all())
 
 
 class ListMembers(Action):

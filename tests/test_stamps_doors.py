@@ -164,6 +164,44 @@ async def test_a_stamp_in_door_input_is_refused_on_every_door(
     assert row is not None and _stamps(row) == (ada.id, ada.id)
 
 
+@EVERY_DOOR
+@MODELS
+async def test_is_deleted_in_door_input_is_refused_on_every_door(client: TestClient, via: Via, singular: str) -> None:
+    """`is_deleted` is read-only on the doors: a client can neither create a row deleted nor soft-delete or restore
+    one through update. It gets the answer any unknown field gets, GraphQL included."""
+    as_ada, _, _, _ = await _world(client)
+    key = f"{singular}_id"
+    unknown = await _answer(as_ada, via, f"create_{singular}", {"name": "u", "no_such_field": True})
+    refused = await _answer(as_ada, via, f"create_{singular}", {"name": "f", "is_deleted": True})
+    assert unknown[0] and unknown[0] not in ([], None)
+    assert refused == unknown
+    assert await _row(singular, "f") is None
+
+    created = (await as_ada.call(f"create_{singular}", {"name": "a"}, via=via)).ok()
+    unknown = await _answer(as_ada, via, f"update_{singular}", {key: created["id"], "no_such_field": True})
+    refused = await _answer(as_ada, via, f"update_{singular}", {key: created["id"], "name": "g", "is_deleted": True})
+    assert refused == unknown
+    row = await _row(singular, "a")
+    assert row is not None and row["is_deleted"] is False
+
+
+@EVERY_DOOR
+@MODELS
+async def test_is_test_is_written_and_shown_on_every_door(client: TestClient, via: Via, singular: str) -> None:
+    """`is_test` is a plain writable field: a client sets it on create and update, and output shows it."""
+    as_ada, _, _, _ = await _world(client)
+    key = f"{singular}_id"
+    created = (await as_ada.call(f"create_{singular}", {"name": "t", "is_test": True}, via=via)).ok()
+    assert created["is_test"] is True
+    assert (await _row(singular, "t"))["is_test"] is True
+    updated = (await as_ada.call(f"update_{singular}", {key: created["id"], "is_test": False}, via=via)).ok()
+    assert updated["is_test"] is False
+    assert (await as_ada.call(f"get_{singular}", {key: created["id"]}, via=via)).ok()["is_test"] is False
+    assert (await _row(singular, "t"))["is_test"] is False
+    plain = (await as_ada.call(f"create_{singular}", {"name": "p"}, via=via)).ok()
+    assert plain["is_test"] is False
+
+
 @MODELS
 async def test_the_stamps_are_output_only_and_graphql_shows_no_user_object(client: TestClient, singular: str) -> None:
     model = _model(singular)

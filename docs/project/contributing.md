@@ -42,7 +42,11 @@ This creates `.venv` from the committed `uv.lock`. If you change dependencies in
 
 ## Run the checks
 
-CI runs these on every pull request, and each must pass.
+CI runs these on every pull request. Five checks are required to merge: `test-sqlite (3.12)`,
+`test-sqlite (3.13)`, `test-postgres (3.12)`, `test-postgres (3.13)` and `typecheck`. They report on every
+pull request, and a skipped required check counts as passing. `checks` (the lockfile, the architecture
+rules, the docs build and its examples, known advisories), `integration` (S3, the Docker image and the
+mail rules), MySQL, MariaDB and SQL Server also run, but they are not required.
 
 ```sh
 uv run pytest -q          # the test suite, on a throwaway SQLite database
@@ -57,8 +61,29 @@ The `zensical` command needs the docs extra: `uv sync --extra docs`. The docs-on
 uv run pytest tests/docs -q
 ```
 
-CI runs the suite on Python 3.12 and 3.13, and on every supported database: PostgreSQL 16, MySQL 8.4,
-MariaDB 11.4 and SQL Server 2022. To run the suite against one of them locally, `scripts/test-db`
+CI runs the suite on every supported database: PostgreSQL 16, MySQL 8.4, MariaDB 11.4, SQL Server 2022
+and SQLite. A pull request runs each database on one Python: SQLite and MariaDB on 3.13, the others on
+3.12. A push to `main`, the Sunday schedule and a manual run (Actions > CI > Run workflow, on any branch)
+run both 3.12 and 3.13 on every database.
+
+A pull request that changes only `docs/`, `bench/`, `overrides/`, `mkdocs.yml` or Markdown files
+(outside `src/` and `tests/`, where Markdown can be package data or a test fixture) runs the suite on
+SQLite alone and skips the other databases. A change to the benchmark's code (`bench/`, not Markdown) also
+runs PostgreSQL, where the benchmark's parity tests run. Any other change runs them all. The list of
+Pythons and light paths lives in
+[`scripts/ci_plan.py`](https://github.com/moluwole/Bast/blob/main/scripts/ci_plan.py). CI plans a pull
+request with the base branch's copy of that script, so a change to it takes effect once merged; its unit
+tests prove it before then.
+
+A running CI on `main` is never cancelled, but GitHub keeps only one pending run per concurrency group: a
+queued `main` run is replaced by a newer push. So `main` tests its latest commit, and a commit squeezed
+between two quick merges may only be tested as part of the next one.
+
+The Release dry run is not a required check. A pull request runs it only when it changes the package
+(`src/`, `pyproject.toml`, `uv.lock`, the packaged text files, the smoke script or the workflow). A newer
+push to a pull request cancels its older CI, Release and Bench runs.
+
+To run the suite against one of them locally, `scripts/test-db`
 starts a throwaway Docker container and prints the URL to use:
 
 ```sh

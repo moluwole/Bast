@@ -52,7 +52,7 @@ a page or an anchor that does not exist:
 uv run zensical build --strict
 ```
 
-CI runs that command (the `docs` job in `.github/workflows/ci.yml`), and Read the Docs builds the
+CI runs that command (the `checks` job in `.github/workflows/ci.yml`), and Read the Docs builds the
 published site with it (`.readthedocs.yaml`).
 
 ## Add a page

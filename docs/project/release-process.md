@@ -22,7 +22,8 @@ else.
   On a tag it checks that the tag is `v` plus the package version and that the tagged commit is on
   `main`. It runs `twine check --strict` and prints the SHA-256 of each file.
 - **`smoke`** installs the built wheel with the `sqlite` and `testing` extras into a clean virtual
-  environment, on Python 3.12 and 3.13, outside the checkout, and runs
+  environment, on Python 3.12 and 3.13 in turn (one job, a fresh environment for each), outside the
+  checkout, and runs
   [`scripts/smoke_wheel.py`](https://github.com/moluwole/Bast/blob/main/scripts/smoke_wheel.py): it
   imports Bast at the expected version, then `bast.search` and `bast.ai` from the same install, runs
   `bast --help` and `panther --help`, makes a project with `panther new`, runs that project's own

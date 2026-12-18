@@ -214,8 +214,8 @@ an API key, by an agent or by the system records no sender.
 The invitee sends the token from the mail to `POST /api/auth/invitations/accept`.
 
 - **No account has the address yet.** Send `{"token": "...", "password": "...", "name": "..."}`. Bast
-  creates the account, stores it as verified, and adds it to the organization. The password needs at
-  least 12 characters.
+  creates the account, stores it as verified, and adds it to the organization. The password must meet
+  the [password policy](auth.md#password-policy) (by default, at least 12 characters).
 - **An account already has the address.** The token alone is not enough, because it proves only who
   reads the mailbox. Someone else may have registered the address first. The caller must prove control
   of that account in one of two ways:
@@ -866,7 +866,7 @@ app = Bast(membership_check=membership_check)
 | `Invitation not found` | 404 | the id does not exist in this organization |
 | `This invitation is for an existing account: sign in as that account, or send its password` | 422 | an account has the address and the caller sent no proof |
 | `Incorrect password` | 422 | the password is not the existing account's current password |
-| `The password must be at least 12 characters` | 422 | a new account's password is too short |
+| `The password does not meet the password policy` | 422 | a new account's password fails the [password policy](auth.md#password-policy); `details.password` lists why |
 | `A password and a name are needed to create the account` | 422 | no account has the address and `password` or `name` is missing |
 | `This account is disabled` | 422 | the account with the invited address is deactivated |
 | `organization_actions turns Bast's built-in organization actions on or off: it needs the 'organizations' feature` | start-up | add `organizations` to features, or remove `organization_actions` |

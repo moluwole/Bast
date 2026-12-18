@@ -19,6 +19,32 @@ the newest pre-release, uv refuses it unless you pass `--prerelease=allow`).
 
 These changes are on `main` after 2.0.0a1.
 
+### Passwords follow a policy, and new addresses follow Django's rule
+
+**Likelihood of impact: medium** for a client that reads a refused password's details, and for an app whose users
+register with unusual addresses.
+
+- **A refused password has a new shape.** It is still `422 validation_error`, now with the message "The password
+  does not meet the password policy" and `details.password` (`details.new_password` for change password) a list of
+  messages, such as `["Must be at least 12 characters"]`. Before, register, reset and change password answered
+  pydantic's list (`[{"type": "string_too_short", "loc": ["password"], ...}]`), and accepting an invitation
+  answered `{"password": "Must be at least 12 characters"}`. Update a client that reads either.
+- **The input schemas drop `minLength: 12`** on the password of register, reset and change password (the MCP tool
+  schemas, and what a client generates from them): the policy is checked by the action, so the schema says only 1 to 1024 characters. The
+  cookie change-password form no longer sets `minlength`.
+- **The rule itself is unchanged** unless you pass `Bast(password_policy=[...])`: the default is
+  `[MinimumLength(12)]`. See [Password policy](docs/features/auth.md#password-policy).
+- **A new address must pass Django's `validate_email` too.** Registering, inviting and changing the address
+  (`ChangeEmail`'s `new_email`) now refuse these addresses, which were accepted before:
+    - a domain with no dot (`a@intranet`; `localhost` is still accepted);
+    - a top-level domain with a digit or of one letter (`a@x.c0`, `a@x.c`), unless it is `xn--` punycode;
+    - `_` or another character that is not allowed in a hostname, in the domain (`a@exa_mple.com`);
+    - a domain label that starts or ends with `-` (`a@-x.com`, `a@x-.com`);
+    - a trailing dot (`a@example.com.`);
+    - a non-ASCII local part (`josé@example.com`).
+- **Existing accounts are not affected**: signing in and requesting a password reset or a verification link check
+  an address with the mail rule alone, so an account saved at `a@intranet` still signs in and gets reset mail.
+
 ### The `audit` feature adds the change log: run a migration
 
 **Likelihood of impact: high** for every app with the `audit` feature. The feature has a new table, `bast_changes`,

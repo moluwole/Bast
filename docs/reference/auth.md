@@ -72,6 +72,22 @@ Import these from `bast.auth` (the `auth` feature).
 
 ::: bast.auth.passwords.verify_password
 
+### Password policy
+
+::: bast.auth.password_policy.check_new_password
+
+::: bast.auth.password_policy.MinimumLength
+
+::: bast.auth.password_policy.MaximumLength
+
+::: bast.auth.password_policy.UserAttributeSimilarity
+
+::: bast.auth.password_policy.CommonPassword
+
+::: bast.auth.password_policy.NumericPassword
+
+::: bast.auth.password_policy.PasswordValidator
+
 ## Constants
 
 - `MANAGER_ROLES` = `('owner', 'admin')`

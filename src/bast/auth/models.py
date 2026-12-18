@@ -39,7 +39,8 @@ class User(SoftDelete):
     A user is a `SoftDelete` model: `delete()` follows `DELETE_MODE`, and a soft-deleted user's email stays taken
     (registration answers `EMAIL_TAKEN`) until `force_delete()` removes the row. A soft-deleted account is refused
     wherever an inactive one is, with the same answer (`bast.auth.models.account_live`); soft-deleting it revokes
-    every credential it holds (`_bast_soft_deleted`), and restoring it revives none of them: it signs in again.
+    every credential it holds (`_bast_soft_deleted`), and restoring it revokes them again (`_bast_restored`), so
+    none comes back however the delete was done: it signs in again.
     """
 
     email: str = field(unique=True, max_length=320)
@@ -55,8 +56,15 @@ class User(SoftDelete):
 
     async def _bast_soft_deleted(self, ctx: "Context") -> None:
         """Run by `save()` when this user is flagged soft-deleted, in the same transaction: revoke every
-        credential it holds (`bast.auth.actions.revoke_deleted_account`). A restore runs no hook and revives
-        nothing."""
+        credential it holds (`bast.auth.actions.revoke_deleted_account`)."""
+        from bast.auth.actions import revoke_deleted_account  # the actions import this module
+
+        await revoke_deleted_account(ctx, self.id)
+
+    async def _bast_restored(self, ctx: "Context") -> None:
+        """Run by `save()` when this user is flagged live again: revoke exactly what the soft delete revokes
+        (`revoke_deleted_account`, idempotent), so a user flagged deleted without the hook (by raw SQL, or an
+        attribute committed without `save()`) comes back with none of the credentials it held working."""
         from bast.auth.actions import revoke_deleted_account  # the actions import this module
 
         await revoke_deleted_account(ctx, self.id)

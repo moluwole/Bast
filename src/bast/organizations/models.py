@@ -61,7 +61,8 @@ class Membership(SoftDelete):
     membership is refused as no membership is, from the next request on (`bast.organizations.request`), and the
     reads that list or count members leave it out, as they leave out the memberships of a soft-deleted user.
     Soft-deleting one revokes the member's MCP tokens in the organization and closes their realtime connections
-    there (`_bast_soft_deleted`); restoring it revives no token. Re-adding a member restores their soft-deleted row
+    there (`_bast_soft_deleted`); restoring it deletes them again and sets the join date to now (`_bast_restored`), so
+    no token comes back however the delete was done. Re-adding a member restores their soft-deleted row
     as a fresh add would set it (`bast.organizations.actions.restore_membership`)."""
 
     user: User
@@ -82,7 +83,7 @@ class Membership(SoftDelete):
         """Run by `save()` when this membership is flagged soft-deleted, in the same transaction: delete the
         member's personal MCP tokens in this organization (with `mcp`) and emit "member.removed"
         (`organization_id`, `user_id`, `role`), so realtime re-checks their connections there at once, as for a
-        removal. A restore runs no hook and revives no token."""
+        removal. A restore revives no token (`_bast_restored`)."""
         from bast.hooks import get_hooks
 
         if "mcp" in get_hooks().features:
@@ -90,6 +91,22 @@ class Membership(SoftDelete):
 
             await delete_user_tokens(ctx, self.user_id, self.organization_id)
         ctx.emit("member.removed", {"organization_id": self.organization_id, "user_id": self.user_id, "role": self.role})
+
+    async def _bast_restored(self, ctx: "Context") -> None:
+        """Run by `save()` when this membership is flagged live again, in the same transaction: delete the member's
+        personal MCP tokens in this organization (with `mcp`), as the soft delete does, and set the join date
+        (`created_at`) to now, so a membership flagged deleted without the hook (by raw SQL) comes back with no old
+        token working (a token minted before the join date is refused, `bast.mcp.tokens`)."""
+        from datetime import UTC, datetime
+
+        from bast.hooks import get_hooks
+
+        if "mcp" in get_hooks().features:
+            from bast.mcp.tokens import delete_user_tokens  # only apps with the `mcp` feature have the table
+
+            await delete_user_tokens(ctx, self.user_id, self.organization_id)
+        self.created_at = datetime.now(UTC)
+        await self.save()
 
 
 class Invitation(Model):

@@ -141,8 +141,8 @@ async def restore_membership(user_id: int, organization_id: int, role: str) -> t
 
     - None: a new membership with `role`, `active`.
     - A soft-deleted one (a member removed under `DELETE_MODE=soft`): that row, restored as a fresh add sets it,
-      with `role`, `active` (a suspension before the removal does not come back) and joined now (`created_at`), so a
-      personal MCP token minted under the old membership stays cut off even if its row survived (`mcp.tokens`).
+      with `role`, `active` (a suspension before the removal does not come back) and joined now (`created_at`, set by
+      the restore itself), so a personal MCP token minted under the old membership stays cut off (`mcp.tokens`).
       Restoring is needed: the (user, organization) unique key refuses a second row.
     - A live one: unchanged, and `changed` is False (the caller decides what a live member's re-add does)."""
     existing = await Membership.with_deleted().where(user_id=user_id, organization_id=organization_id).first()
@@ -154,8 +154,7 @@ async def restore_membership(user_id: int, organization_id: int, role: str) -> t
         return existing, False
     existing.role = role
     existing.status = MembershipStatus.ACTIVE
-    existing.created_at = utcnow()
-    await existing.restore()
+    await existing.restore()  # sets `created_at` to now (`Membership._bast_restored`)
     return existing, True
 
 

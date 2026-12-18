@@ -278,23 +278,26 @@ async def _sign_out_everywhere(
 
 
 async def revoke_deleted_account(ctx: Context, user_id: int) -> None:
-    """Revoke every credential of `user_id`, whose row this transaction has just flagged soft-deleted (the
-    `User._bast_soft_deleted` hook): its unused password reset tokens and email verification links are spent, its
-    personal MCP tokens deleted (with `mcp`), then it is signed out everywhere (`_sign_out_everywhere`: every live
-    refresh token revoked, `session_generation` moved on, so every access token and every browser session of either
-    store ends at its next use, and `CREDENTIALS_CHANGED`, which closes its realtime connections once this commits).
+    """Revoke every credential of `user_id`, whose row this transaction has just flagged soft-deleted or live again
+    (the `User._bast_soft_deleted` and `User._bast_restored` hooks): its unused password reset tokens and email
+    verification links are spent, its personal MCP tokens deleted (with `mcp`), then it is signed out everywhere
+    (`_sign_out_everywhere`: every live refresh token revoked, `session_generation` moved on, so every access token
+    and every browser session of either store ends at its next use, and `CREDENTIALS_CHANGED`, which closes its
+    realtime connections once this commits).
 
-    A restore revives none of them: the account signs in again with its password. Runs inside the hook's savepoint,
-    so a failure here takes back the soft delete with everything above. The user row is already locked by the flip
-    (its UPDATE), so here, unlike every other path, the token rows are locked after it: a concurrent refresh or reset
-    of the same account may deadlock with it, which the database detects (one of the two fails, nothing is half done;
-    see `locked_user`).
+    Idempotent: the restore runs it again, so a user flagged deleted without the hook (raw SQL, or an attribute
+    committed without `save()`) comes back with none of them working, and signs in again with its password. Runs
+    inside the hook's savepoint, so a failure here takes back the flip with everything above. The user row is
+    already locked by the flip (its UPDATE), so here, unlike every other path, the token rows are locked after it: a
+    concurrent refresh or reset of the same account may deadlock with it, which the database detects (one of the two
+    fails, nothing is half done; see `locked_user`).
 
     - `CREDENTIALS_CHANGED` is emitted here, inside the savepoint. When the hook fails after it and the caller catches
       the error, the flip and every write are taken back, but the event may still be delivered once the context
       commits: realtime re-checks the user's connections (harmless), and an app's own handlers of the event run too.
       A handler must therefore read the account again rather than assume it was soft-deleted.
-    - A flag set by raw SQL runs no hook, so nothing is revoked, but the account checks refuse it at the next use.
+    - A flag set by raw SQL runs no hook, so nothing is revoked until the restore, but the account checks refuse it
+      at the next use.
       One difference from an inactive account follows: `ResetPassword` looks the user up through the scoped query,
       which hides a soft-deleted user, so a reset token the user already holds is refused ("Invalid or expired reset
       token"), whereas an inactive user can still complete one (the reset does not check `is_active`)."""

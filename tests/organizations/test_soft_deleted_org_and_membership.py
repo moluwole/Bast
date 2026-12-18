@@ -416,7 +416,7 @@ async def test_re_adding_a_member_restores_the_row_with_fresh_role_and_status(au
 
 async def test_mcp_tokens_from_before_removal_stay_dead_after_restore(client: TestClient) -> None:
     """Soft-deleted then restored, the membership acts again, but the token minted before is gone. A membership
-    flipped by raw SQL keeps its token row, and re-adding the member (joined now) still cuts it off."""
+    flipped by raw SQL keeps its token row until re-adding the member restores it, which deletes it."""
     acme, _, bo, _ = await people(client)
     bo_mcp = await make_token(bo.id, acme.id)
     await soft_delete_membership(bo.id, acme.id)
@@ -430,9 +430,26 @@ async def test_mcp_tokens_from_before_removal_stay_dead_after_restore(client: Te
     token = await invitation(acme.id, bo.email, "member")
     (await client.anonymous().call("accept_invitation", {"token": token, "password": PASSWORD})).ok()
     assert (await client.as_user(bo, org=acme).call("who_am_i")).ok()["roles"] == ["member"]
-    assert await mcp_tokens_of(bo.id) == [acme.id]  # no hook ran: the row is there, and refused
+    assert await mcp_tokens_of(bo.id) == []  # no hook ran on the flip; the restore deleted it
     refused = await client.with_headers(bearer(raw_mcp, None)).call("who_am_i", via="tool")
-    assert (refused.error, refused.message) == ("forbidden", NOT_A_MEMBER)
+    assert refused.error == "unauthenticated"
+
+
+async def test_a_plain_restore_of_a_raw_flipped_membership_revives_no_mcp_token_and_rejoins_now(
+    client: TestClient,
+) -> None:
+    """`Membership.restore()` itself, outside `restore_membership`, deletes the member's MCP tokens in the
+    organization and sets the join date to now: a membership flagged by raw SQL (no hook) comes back with no old
+    token working."""
+    acme, _, bo, _ = await people(client)
+    bo_mcp = await make_token(bo.id, acme.id)
+    joined = (await membership_of(bo.id, acme.id)).created_at
+    await raw_flip_membership(bo.id, acme.id)
+    await restore_membership(bo.id, acme.id)
+    assert (await client.as_user(bo, org=acme).call("who_am_i")).ok()["roles"] == ["admin"]
+    assert await mcp_tokens_of(bo.id) == []
+    assert (await client.with_headers(bearer(bo_mcp, None)).call("who_am_i", via="tool")).error == "unauthenticated"
+    assert (await membership_of(bo.id, acme.id)).created_at > joined
 
 
 # --- reads that list members ----------------------------------------------------------------------------

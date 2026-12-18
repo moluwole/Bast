@@ -309,7 +309,8 @@ Bast's own `User`, `Organization` and `Membership` are `SoftDelete` models. Each
     - has its credentials revoked at once: its browser sessions, refresh tokens, open password resets, email
       verification links and MCP tokens. Its open realtime connections close.
 
-    A restore gives none of these back. The user signs in again with their password.
+    A restore gives none of these back: it revokes them again, so nothing the user held before works, however
+    the user was deleted. The user signs in again with their password.
 
     The rest of Bast treats the user as gone, too:
 
@@ -324,7 +325,8 @@ Bast's own `User`, `Organization` and `Membership` are `SoftDelete` models. Each
       they do not count as the owner an organization must keep, and `notify` skips them as it skips an inactive
       user.
     - **A user flagged by raw SQL** is still refused at the next request, because every account check reads the
-      flag. Raw SQL runs no hook, though, so nothing is revoked until a save flips the flag again.
+      flag. Raw SQL runs no hook, though, so nothing is revoked while the user is deleted. A later `restore()`
+      revokes it all, so the old credentials still never come back.
 
 24. **A soft-deleted organization is unreachable.**
 
@@ -352,7 +354,9 @@ Bast's own `User`, `Organization` and `Membership` are `SoftDelete` models. Each
     organization are deleted, and their realtime connections there close at once. Under `DELETE_MODE=soft`,
     `remove_member` soft-deletes the row. Re-adding the member, by an accepted invitation or by
     `panther users:grant --organization`, restores the row with the new role, an active status and a new join
-    date. A suspension from before the removal does not come back, and neither do the old MCP tokens.
+    date. A suspension from before the removal does not come back, and neither do the old MCP tokens. A
+    `restore()` of the row itself also deletes the member's MCP tokens there and sets a new join date, so a
+    membership flagged by raw SQL comes back with no old token working.
 
 26. **Delete rules apply only on a hard delete** (`force_delete()`, or `delete()` under `hard`), as step 13
     says. When a parent is hard-deleted, a `cascade` child that is itself a `SoftDelete` model is hard-deleted

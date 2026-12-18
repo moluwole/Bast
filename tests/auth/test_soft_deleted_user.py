@@ -457,6 +457,38 @@ async def test_restore_does_not_revive_sessions_or_tokens_and_the_user_can_sign_
         assert result.ok()["id"] == str(ada.id), via
 
 
+async def attribute_flip(user_id: int) -> None:
+    """Flag the user deleted by setting the attribute and letting the context commit, without `save()`: no hook."""
+    async with context(actor=SEED, org=None):
+        user = await User.find_or_fail(user_id)
+        user.is_deleted = True
+
+
+@pytest.mark.parametrize("flip", ["raw_sql", "attribute"])
+async def test_a_restore_after_a_delete_that_ran_no_hook_revives_no_credential(client: TestClient, flip: str) -> None:
+    """The restore revokes what the soft delete revokes, so a user flagged deleted without the hook (raw SQL, an
+    attribute committed without `save()`) comes back with none of the credentials it held working."""
+    org, ada, _ = await users(client)
+    tokens = await login(client, ada.email)
+    mcp = await make_token(ada.id, org)
+    reset = await reset_token(client, ada.email)
+    link = await verification_token(client, ada.id)
+    await (raw_flip if flip == "raw_sql" else attribute_flip)(ada.id)
+    assert await mcp_tokens_of(ada.id) == 1  # no hook ran
+    await restore(ada.id)
+    for via in ALL_DOORS:
+        refused = await client.with_headers(bearer(tokens["access_token"], org)).call("who_am_i", via=via)
+        assert refused.error == "unauthenticated", via
+    refused = await client.with_headers(bearer(mcp, org)).call("who_am_i", via="tool")
+    assert refused.error == "unauthenticated"
+    assert await mcp_tokens_of(ada.id) == 0
+    assert answer(await client.anonymous().call("refresh", {"refresh_token": tokens["refresh_token"]}))[2] == BAD_REFRESH
+    assert (await client.anonymous().call("reset_password", {"token": reset, "password": "a brand new passphrase"})).message == BAD_RESET
+    assert (await client.anonymous().call("confirm_email", {"token": link})).message == BAD_VERIFICATION
+    fresh = await login(client, ada.email)
+    assert (await client.with_headers(bearer(fresh["access_token"], org)).call("who_am_i")).ok()["id"] == str(ada.id)
+
+
 # --- a flag flipped by raw SQL ------------------------------------------------------------------------
 
 
@@ -551,3 +583,13 @@ async def test_a_restored_users_cookie_session_stays_ended(tmp_path: Path) -> No
             assert "home anonymous" in (await laptop.get("/")).text
             await sign_in(laptop, "solo@x.io")
             assert "solo@x.io" in (await laptop.get("/")).text
+
+
+async def test_a_restore_after_a_raw_sql_delete_ends_the_cookie_session(tmp_path: Path) -> None:
+    async for app in built_app(tmp_path):
+        world = await make_world()
+        async with browser(app) as laptop:
+            await sign_in(laptop, "solo@x.io")
+            await raw_flip(world.solo)
+            await restore(world.solo)
+            assert "home anonymous" in (await laptop.get("/")).text

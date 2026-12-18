@@ -148,6 +148,19 @@ async def test_a_sign_in_past_its_cap_cannot_refresh(settings: Settings, tmp_pat
         refused.assert_error("unauthenticated")
 
 
+async def test_a_token_from_before_the_migration_slides_uncapped(
+    settings: Settings, tmp_path: Path, fresh_process: None
+) -> None:
+    async with _running(settings, tmp_path, session_max_age=3600) as client:
+        user = await client.users.create(password=PASSWORD)
+        tokens = await _login(client, user.email)
+        await _set(tokens["refresh_token"], session_expires_at=None, credential=None)  # as a pre-migration row
+        refreshed = (await client.anonymous().call("refresh", {"refresh_token": tokens["refresh_token"]})).ok()
+        row = await _row(refreshed["refresh_token"])
+        assert row.session_expires_at is None and row.credential is None
+        assert _near(row.expires_at, datetime.now(UTC) + timedelta(seconds=TTL))
+
+
 async def test_register_is_capped_by_session_max_age(settings: Settings, tmp_path: Path, fresh_process: None) -> None:
     async with _running(settings, tmp_path, session_max_age=3600) as client:
         registered = await client.anonymous().call(

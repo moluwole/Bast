@@ -742,6 +742,10 @@ LOGIN_LOCKOUT_ATTEMPTS=5
   unverified email under `EMAIL_VERIFICATION=required`, your `admit` hook) is still counted. `reset_password` lifts
   the email-wide lock and the lock of the email at the address the reset came from; a lock of the email at another
   address runs out on its own.
+- **The built-in `login` rate limit answers first** past five tries an email: it allows a burst of 5 an hour
+  per email (see [Rate limiting](rate-limiting.md)), counting right and wrong answers alike. With
+  `LOGIN_LOCKOUT_ATTEMPTS` above 5, override `login`'s limits in `config/rate_limits.py` so the lockout is the one
+  a caller meets.
 - **The client address** is the one `TRUSTED_PROXIES` gives (see [Settings](../reference/settings.md)). Behind a
   proxy you have not listed there, every caller shares the proxy's address, so `email_and_address` counts like
   `email` with the higher ceiling. The memory store counts per process; with several workers use Redis.

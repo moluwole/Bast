@@ -4,10 +4,17 @@
 - `AccountFields` (on User): `is_test`, `nickname` and a hidden `secret_note`.
 - `OrgFields` (on Organization): `onboarding_step`, checked to be at least 0, and a nullable `created_by`.
 - `MemberFields` (on Membership): `all_locations`, and a nullable `region`, a global `XaRegion`.
-- `XaMembershipZone`, the documented many-to-many pattern: a tenant model linking a membership and a tenant
-  `XaZone`, with a unique pair.
-- `me_user`, `my_membership` and `test_users` (the test accounts among the caller's organization's members), tools
-  any signed-in user may call, which read the extension fields.
+- `InviteFields` (on Invitation, 17tnw2bux86): `all_locations`, and a hidden `access_note`.
+- `XaMembershipZone` and `XaInvitationZone`, the documented many-to-many pattern: tenant models linking a
+  membership, or an invitation, and a tenant `XaZone`, each with a unique pair; a link is emptied when its membership or
+  invitation is deleted (`on_delete="set_null"`).
+- `XaBranch` (a global model of one organization through `home: Organization`) with its tenant link
+  `XaBranchZone`, `XaTemplate` (a global model whose `organization_id` may be NULL) with its tenant link
+  `XaTemplateUse`, and `XaInvitationLog` (a global model linking to an invitation), for the same-organization
+  check.
+- `me_user`, `my_membership`, `test_users` (the test accounts among the caller's organization's members) and
+  `org_invitations` (the caller's organization's invitations), tools any signed-in user may call, which read the
+  extension fields.
 
 It declares its models itself, so it is built with the `fresh_process` fixture.
 """
@@ -18,7 +25,7 @@ from bast import Action, Check, Context, Index, Model, field, policy
 from bast._context import Actor
 from bast.auth.models import User
 from bast.errors import NotFound
-from bast.organizations.models import Membership, Organization
+from bast.organizations.models import Invitation, Membership, Organization
 
 
 class XaRegion(Model):
@@ -51,8 +58,13 @@ class MemberFields(Model, abstract=True):
     region: XaRegion | None = field(on_delete="set_null")
 
 
+class InviteFields(Model, abstract=True):
+    all_locations: bool = True
+    access_note: str | None = field(default=None, hidden=True, max_length=64)
+
+
 class XaMembershipZone(Model):
-    membership: Membership
+    membership: Membership | None = field(on_delete="set_null")
     zone: XaZone
 
     class Meta:
@@ -60,7 +72,68 @@ class XaMembershipZone(Model):
         indexes = [Index("membership_id", "zone_id", unique=True)]
 
 
-EXTENSIONS: dict[type[Model], type[Model]] = {User: AccountFields, Organization: OrgFields, Membership: MemberFields}
+class XaInvitationZone(Model):
+    invitation: Invitation | None = field(on_delete="set_null")
+    zone: XaZone
+
+    class Meta:
+        requires = ("organizations",)
+        indexes = [Index("invitation_id", "zone_id", unique=True)]
+
+
+class XaBranch(Model):
+    """A global model of one organization through a belongs-to `Organization` named `home` (17tnw2bux86)."""
+
+    name: str = field(max_length=40)
+    home: Organization
+
+    class Meta:
+        global_model = True
+        requires = ("organizations",)
+
+
+class XaBranchZone(Model):  # a tenant model linking to XaBranch: the same-organization check reads home_id
+    branch: XaBranch
+    zone: XaZone
+
+    class Meta:
+        requires = ("organizations",)
+
+
+class XaTemplate(Model):
+    """A global model whose `organization_id` may be NULL: a template every organization shares, or one's own."""
+
+    name: str = field(max_length=40)
+    organization_id: int | None = None
+
+    class Meta:
+        global_model = True
+        requires = ("organizations",)
+
+
+class XaTemplateUse(Model):  # a tenant model linking to XaTemplate
+    template: XaTemplate
+
+    class Meta:
+        requires = ("organizations",)
+
+
+class XaInvitationLog(Model):
+    """A global model linking to an Invitation: a global row belongs to no organization, so it is not checked."""
+
+    invitation: Invitation
+
+    class Meta:
+        global_model = True
+        requires = ("organizations",)
+
+
+EXTENSIONS: dict[type[Model], type[Model]] = {
+    User: AccountFields,
+    Organization: OrgFields,
+    Membership: MemberFields,
+    Invitation: InviteFields,
+}
 
 
 @policy("xa.user")
@@ -110,3 +183,15 @@ class TestUsers(Action):
         members = await Membership.where(organization_id=ctx.organization_id).get()
         member_ids = [member.user_id for member in members]
         return await User.query().where(id__in=member_ids, is_test=True).order_by("id").get()
+
+
+class OrgInvitations(Action):
+    """The invitations of the caller's organization, oldest first. Invitation is a global model, so its query is
+    not scoped: the action keeps to the caller's organization itself."""
+
+    policy = "xa.user"
+    mutates = False
+    tool = True
+
+    async def handle(self, ctx: Context) -> list[Invitation]:
+        return await Invitation.where(organization_id=ctx.organization_id).order_by("id").get()

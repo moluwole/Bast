@@ -587,8 +587,10 @@ the backfill refuses if other organizations already hold rows. The step-by-step 
 - **Your own fields on organizations and memberships.** Pass
   `Bast(model_extensions={Organization: OrganizationFields, Membership: MembershipFields})` to add columns to
   their tables. To link a membership to many of its organization's records (the warehouses a member works in),
-  use a tenant model with `membership: Membership`, the record, and a unique pair. Both are in
-  [Adding fields to User, Organization and Membership](../models.md#adding-fields-to-user-organization-and-membership).
+  use a tenant model with `membership: Membership`, the record, and a unique pair. `Invitation` takes an
+  extension too, and a tenant sibling links an invitation to many records the same way; Bast refuses a link to
+  another organization's membership or invitation. All of it is in
+  [Adding fields to Bast's own models](../models.md#adding-fields-to-basts-own-models).
 
 ### Your own membership check
 

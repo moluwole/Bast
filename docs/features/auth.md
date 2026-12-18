@@ -403,7 +403,7 @@ class CodeLogin(Login, override=True):
 `User` is Bast's model, so you cannot subclass it, but you can add columns to the `users` table: declare them on
 an abstract model and pass `Bast(model_extensions={User: AccountFields})`. Each field must be nullable or have a
 default, because `register` and accepting an invitation create users without knowing your fields. See
-[Adding fields to User, Organization and Membership](../models.md#adding-fields-to-user-organization-and-membership).
+[Adding fields to Bast's own models](../models.md#adding-fields-to-basts-own-models).
 
 ### Turning built-in actions off
 

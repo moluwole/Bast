@@ -1,4 +1,4 @@
-"""Extension columns on User, Organization and Membership in `panther migration:create` and `migrate` (17tnw2bu3a4).
+"""Extension columns on User, Organization, Membership and Invitation (17tnw2bux86) in `panther migration:create` and `migrate` (17tnw2bu3a4).
 
 An app that adds `model_extensions` to a database that already has rows autogenerates a revision that adds the
 columns (with their database defaults, the foreign key and the check), and the upgrade fills the existing rows
@@ -27,7 +27,12 @@ from bast.database import engine as bast_db
 PROJECT_MODULES = ("xapp", "xmodels", "config", "config.app")
 CHECK = "ck_organizations_onboarding_step_positive"
 FOREIGN_KEY = "fk_organizations_created_by_id_users"
-ADDED = {"users": {"is_test"}, "organizations": {"onboarding_step", "created_by_id"}, "memberships": {"all_locations"}}
+ADDED = {
+    "users": {"is_test"},
+    "organizations": {"onboarding_step", "created_by_id"},
+    "memberships": {"all_locations"},
+    "invitations": {"invite_all_locations"},
+}
 
 MODELS = """
 from bast import Check, Model, field
@@ -48,6 +53,10 @@ class OrgFields(Model, abstract=True):
 
 class MemberFields(Model, abstract=True):
     all_locations: bool = True
+
+
+class InviteFields(Model, abstract=True):
+    invite_all_locations: bool = True
 """
 
 PLAIN_APP = """
@@ -59,14 +68,14 @@ app = Bast(modules=["xmodels"], settings=Settings())
 EXTENDED_APP = """
 from bast import Bast, Settings
 from bast.auth.models import User
-from bast.organizations.models import Membership, Organization
+from bast.organizations.models import Invitation, Membership, Organization
 
-from xmodels import AccountFields, MemberFields, OrgFields
+from xmodels import AccountFields, InviteFields, MemberFields, OrgFields
 
 app = Bast(
     modules=["xmodels"],
     settings=Settings(),
-    model_extensions={User: AccountFields, Organization: OrgFields, Membership: MemberFields},
+    model_extensions={User: AccountFields, Organization: OrgFields, Membership: MemberFields, Invitation: InviteFields},
 )
 """
 
@@ -176,15 +185,19 @@ def _insert(conn: Connection, table: Table, values: dict[str, Any]) -> None:
 
 
 def _seed(conn: Connection) -> None:
-    """A user, an organization and a membership, written with plain SQL before the extensions exist."""
+    """A user, an organization, a membership and an invitation, written with plain SQL before the extensions exist."""
     metadata = MetaData()
-    metadata.reflect(conn, only=["users", "organizations", "memberships"])
-    users, organizations, memberships = (metadata.tables[name] for name in ("users", "organizations", "memberships"))
+    metadata.reflect(conn, only=["users", "organizations", "memberships", "invitations"])
+    users, organizations, memberships, invitations = (
+        metadata.tables[name] for name in ("users", "organizations", "memberships", "invitations")
+    )
     _insert(conn, users, {"email": "ada@example.com", "password_hash": "x", "name": "Ada", "is_active": True})
     _insert(conn, organizations, {"name": "Acme", "slug": "acme"})
     user_id = conn.execute(select(users.c.id)).scalar_one()
     organization_id = conn.execute(select(organizations.c.id)).scalar_one()
     _insert(conn, memberships, {"user_id": user_id, "organization_id": organization_id, "role": "owner"})
+    invited = {"organization_id": organization_id, "email": "bob@example.com", "role": "member", "token_hash": "h"}
+    _insert(conn, invitations, {**invited, "expires_at": datetime.datetime(2030, 1, 1)})
 
 
 def _columns(url: str) -> dict[str, set[str]]:
@@ -196,7 +209,8 @@ def _columns(url: str) -> dict[str, set[str]]:
 
 
 def _stored(url: str) -> tuple[Any, ...]:
-    """The existing rows' extension values: `is_test`, `onboarding_step`, `created_by_id`, `all_locations`."""
+    """The existing rows' extension values: `is_test`, `onboarding_step`, `created_by_id`, `all_locations`,
+    `invite_all_locations`."""
 
     def read(conn: Connection) -> tuple[Any, ...]:
         metadata = MetaData()
@@ -205,7 +219,8 @@ def _stored(url: str) -> tuple[Any, ...]:
         [is_test] = conn.execute(select(users.c.is_test)).scalars().all()
         [(step, created_by)] = conn.execute(select(organizations.c.onboarding_step, organizations.c.created_by_id)).all()
         [all_locations] = conn.execute(select(memberships.c.all_locations)).scalars().all()
-        return (bool(is_test), step, created_by, bool(all_locations))
+        [invite_all] = conn.execute(select(metadata.tables["invitations"].c.invite_all_locations)).scalars().all()
+        return (bool(is_test), step, created_by, bool(all_locations), bool(invite_all))
 
     return _on_database(url, read)
 
@@ -225,13 +240,13 @@ def _extend(project: Path) -> Path:
     assert "WARNING" not in second.output, second.output  # every NOT NULL column it adds has a database default
     [revision] = [path for path in _revisions(project) if path != first]
     source = revision.read_text()
-    for column in ("is_test", "onboarding_step", "created_by_id", "all_locations"):
+    for column in ("is_test", "onboarding_step", "created_by_id", "all_locations", "invite_all_locations"):
         assert f"sa.Column('{column}'" in source, source
     assert FOREIGN_KEY in source and CHECK in source, source
     # The downgrade drops each column that has a database default together with it: SQL Server refuses to drop a
     # column its (system-named) default constraint is on (error 5074). `created_by_id` has no default.
     downgrade = source.split("def downgrade", 1)[1]
-    for column in ("is_test", "onboarding_step", "all_locations"):
+    for column in ("is_test", "onboarding_step", "all_locations", "invite_all_locations"):
         assert re.search(rf"drop_column\(('\w+', )?'{column}', mssql_drop_default=True\)", downgrade), downgrade
     assert re.search(r"drop_column\(('\w+', )?'created_by_id'\)", downgrade), downgrade
     ok("migration:run")
@@ -242,7 +257,7 @@ def test_adding_extensions_migrates_existing_rows(project: Path) -> None:
     url = os.environ["DATABASE_URL"]
     _extend(project)
     assert all(ADDED[table] <= found for table, found in _columns(url).items())
-    assert _stored(url) == (False, 0, None, True)
+    assert _stored(url) == (False, 0, None, True, True)
 
 
 def test_second_autogenerate_is_empty(project: Path) -> None:
@@ -260,17 +275,21 @@ def test_downgrade_round_trip(project: Path) -> None:
     assert all(not (ADDED[table] & found) for table, found in _columns(url).items())
     ok("migration:run")
     assert all(ADDED[table] <= found for table, found in _columns(url).items())
-    assert _stored(url) == (False, 0, None, True)
+    assert _stored(url) == (False, 0, None, True, True)
     _nothing_changed(project, 2)
 
 
 WITHOUT_ACCOUNT_FIELDS_APP = """
 from bast import Bast, Settings
-from bast.organizations.models import Membership, Organization
+from bast.organizations.models import Invitation, Membership, Organization
 
-from xmodels import MemberFields, OrgFields
+from xmodels import InviteFields, MemberFields, OrgFields
 
-app = Bast(modules=["xmodels"], settings=Settings(), model_extensions={Organization: OrgFields, Membership: MemberFields})
+app = Bast(
+    modules=["xmodels"],
+    settings=Settings(),
+    model_extensions={Organization: OrgFields, Membership: MemberFields, Invitation: InviteFields},
+)
 """
 
 

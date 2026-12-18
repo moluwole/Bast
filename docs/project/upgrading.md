@@ -413,12 +413,39 @@ Read on only to add columns to Bast's `users`, `organizations` or `memberships` 
   with no `max_length`, a factory, a `Decimal`, a `float`, a date, JSON) is not written to the database: on a
   table with rows, edit the migration to add the column nullable, fill it, then make it `NOT NULL`.
 
-See [Adding fields to User, Organization and Membership](../models.md#adding-fields-to-user-organization-and-membership).
+See [Adding fields to Bast's own models](../models.md#adding-fields-to-basts-own-models).
 
-### Defaults of User, Organization and Membership factories are checked at first use
+### A tenant row's link to another organization's membership or invitation is refused
 
-**Likelihood of impact: low**, for a test that expects the error when a factory of `User`, `Organization` or
-`Membership` is declared. A default of such a factory that names no field of the model is now a `TypeError` at the
+**Likelihood of impact: low**, for an app with a tenant model that has a belongs-to `Membership`, `Invitation` or
+a global model of its own with an `organization_id` (or a belongs-to `Organization`). Saving such a row now checks
+that the row it points at is of the caller's organization, as a link to a tenant model always was: a link to
+another organization's row is `InvalidInput` naming the field, and nothing is written. Rows already stored are not
+checked until the link changes. A link to a row whose `organization_id` is NULL is refused as well. To find stored
+links that point across organizations, compare each link's target `organization_id` with the row's own. For a
+table `membership_locations` with a `membership_id` (an illustration: use your own table and column):
+
+```sql
+SELECT l.id FROM membership_locations l JOIN memberships m ON m.id = l.membership_id
+WHERE m.organization_id <> l.organization_id;
+```
+
+A link to `Membership` or `Invitation` declared without `on_delete` makes `remove_member` (and, for invitations,
+`suspend_member`) fail on the databases that enforce foreign keys, because Bast deletes those rows. Declare it
+`| None` with `on_delete="set_null"`; Bast now empties it on every database.
+
+See [Linking to an organization's records](../models.md#linking-to-an-organizations-records).
+
+### Your own fields on Invitation (`model_extensions`)
+
+**Likelihood of impact: none.** Nothing changes for an app that does not attach an extension to `Invitation`. One
+that does migrates once (`panther migration:create`, then `panther migration:run`), as for the other models. The
+docs section is now [Adding fields to Bast's own models](../models.md#adding-fields-to-basts-own-models).
+
+### Defaults of User, Organization, Membership and Invitation factories are checked at first use
+
+**Likelihood of impact: low**, for a test that expects the error when a factory of `User`, `Organization`,
+`Membership` or `Invitation` is declared. A default of such a factory that names no field of the model is now a `TypeError` at the
 factory's first `build` or `create`, not when the class is declared, because it may name a field an extension
 adds, which exists only once the app is built. The error is the same; only when it is raised moved. A factory of
 any other model is still checked when it is declared. See [Factories](../testing/factories.md).

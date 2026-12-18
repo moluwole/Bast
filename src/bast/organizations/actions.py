@@ -11,7 +11,8 @@ from datetime import datetime, timedelta
 import math
 from typing import TYPE_CHECKING, Any, ClassVar, Final, TypeGuard, cast
 
-from sqlalchemy import ColumnElement, CursorResult, delete, false, func, or_, select, true, update
+from pydantic import ValidationError
+from sqlalchemy import ColumnElement, CursorResult, case, delete, false, func, or_, select, true, update
 
 from bast._context import Actor, Context, child_context, system
 from bast.actions import Action, ExtraInput, extra_of, override_of
@@ -461,6 +462,18 @@ async def _locked_invitation_by_key(ctx: Context, organization_id: int, key: int
     return found
 
 
+def _resend_extra(inviter: InviteMember) -> ExtraInput:
+    """The `extra` a resend gives the override's `check`: its `Extra` with every field at its default, or an empty
+    `ExtraInput` when it declares none or one with a field that has no default (a resend takes no extra input)."""
+    declared: object = getattr(type(inviter), "Extra", None)
+    if isinstance(declared, type) and issubclass(declared, ExtraInput):
+        try:
+            return declared()
+        except ValidationError:
+            pass
+    return ExtraInput()
+
+
 async def _still_held(inviter: InviteMember, ctx: Context, invitation: Invitation) -> bool:
     """Whether the served `InviteMember`'s `hold` still keeps `invitation` back: only an override has the hook."""
     return override_of(type(inviter)) is not None and _held(await inviter.hold(ctx, invitation))
@@ -478,7 +491,7 @@ class ResendInvitation(Action):
     expiry, and the delivery hooks of the served `InviteMember` (an app's override's). An expired one gets a new
     expiry. Refused, as `InviteMember` would refuse it now: for a role the caller may not grant (`PolicyDenied`), and
     for an address that has become a member or has another open invitation (an expired one revived next to a newer
-    one). Refused for an accepted or cancelled invitation, for a held one while the override's `hold` still answers
+    one), and by the override's `check` (its role ceiling or seat count), with the caller as the inviter. Refused for an accepted or cancelled invitation, for a held one while the override's `hold` still answers
     True (`release_invitations` delivers it), and within `INVITATION_RESEND_COOLDOWN` (60 s) of its last delivery
     (`Busy`, with the seconds left)."""
 
@@ -495,6 +508,12 @@ class ResendInvitation(Action):
         check_grantable(ctx, invitation.role)
         await _check_invitable(ctx, organization_id, invitation.email, besides=invitation.id)
         inviter = served_invite_member()()
+        if override_of(type(inviter)) is not None:  # the app's own rules (a role ceiling, seats) as on a new invite
+            draft = InvitationDraft(
+                organization_id=organization_id, email=invitation.email, role=invitation.role,
+                invited_by_id=user_id_of(ctx.actor),
+            )  # fmt: skip
+            await inviter.check(ctx, draft, _resend_extra(inviter))
         if invitation.delivery_status == DeliveryStatus.HELD and await _still_held(inviter, ctx, invitation):
             raise InvalidInput(
                 "This invitation is held until the app releases it", details={"invitation_id": "Held"}
@@ -565,8 +584,8 @@ def release_invitations(ctx: Context) -> None:
 
 
 async def held_invitation_ids(organization_id: int, limit: int | None = None) -> list[int]:
-    """The ids of the organization's invitations still held, oldest first (at most `limit`), read in a context of
-    its own."""
+    """The ids of the organization's invitations still held (at most `limit`), read in a context of its own: those
+    no delivery has refused first, oldest first, then the refused ones."""
     from bast._context import context
 
     table = Invitation.__table__
@@ -579,7 +598,9 @@ async def held_invitation_ids(organization_id: int, limit: int | None = None) ->
                 table.c.accepted_at.is_(None),
                 table.c.cancelled_at.is_(None),
             )
-            .order_by(table.c.id)
+            # Never tried first: one a delivery refused (`delivery_failure` set) stays held, and must not fill the
+            # window of an inline release ahead of the invitations behind it.
+            .order_by(case((table.c.delivery_failure.is_(None), 0), else_=1), table.c.id)
             .limit(limit)
         )
         return list(found.scalars().all())
@@ -656,7 +677,10 @@ class ListInvitations(Action):
         )
         stale_before = utcnow() - timedelta(seconds=_receipt_timeout())
         rows = found.all()
-        inviters = await shown_keys(User, sorted({row.invited_by_id for row in rows if row.invited_by_id is not None}))
+        senders = sorted({row.invited_by_id for row in rows if row.invited_by_id is not None})
+        inviters: dict[int, Any] = {}
+        for start in range(0, len(senders), REVOKE_BATCH):  # SQL Server takes at most 2100 parameters
+            inviters |= await shown_keys(User, senders[start : start + REVOKE_BATCH])
         listed: list[dict[str, Any]] = []
         for row in rows:
             status, failure = row.delivery_status, row.delivery_failure

@@ -57,6 +57,8 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   `before_delivery`, `credentials`, `message` and `delivered`; `hold` keeps an invitation back until
   `release_invitations(ctx)`, which delivers each held invitation of the organization after the commit, one
   transaction (with `jobs`, one `invitations.deliver` job) each. A delivery hook may raise `DeliveryRefused(reason)`.
+  Mail caps with `rate_limits`: `INVITATION_MAILS_PER_ADDRESS_PER_DAY` (default 5, per organization and address) and
+  `INVITATION_MAILS_PER_ORGANIZATION_PER_DAY` (default 0, none); over one, `invitation_mail_limit`.
   New settings `INVITATION_LIFETIME`, `INVITATION_EXPIRY_STARTS`, `INVITATION_RESEND_COOLDOWN` and
   `INVITATION_RECEIPT_TIMEOUT`. New public names: `bast.organizations.Credentials`, `DeliveryRefused`,
   `DeliveryStatus`, `InvitationMail`, `ListInvitations`, `ResendInvitation`, `CancelInvitation` and

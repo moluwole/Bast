@@ -138,6 +138,9 @@ async def deliver(ctx: Context, action: "InviteMember", invitation: Invitation, 
     if closed(invitation):
         raise InvalidInput("This invitation is accepted or cancelled", details={"invitation_id": "Accepted or cancelled"})
     await action.before_delivery(ctx, invitation)
+    from bast.organizations.mail_cap import charge  # it imports `DeliveryRefused` from here
+
+    await charge(invitation.organization_id, invitation.email)  # counted once the app let it go; never refunded
     try:
         await _deliver_after_check(ctx, action, invitation, organization)
     except DeliveryRefused as refused:  # only `before_delivery`'s keeps a release's invitation held

@@ -174,6 +174,13 @@ class Settings(BaseSettings):
     receipt), and until then it has no expiry and cannot be accepted."""
     invitation_resend_cooldown: int = Field(default=60, ge=0)
     """Seconds after a delivery before `ResendInvitation` may deliver the invitation again (`INVITATION_RESEND_COOLDOWN`)."""
+    invitation_mails_per_address_per_day: int = Field(default=5, ge=0)
+    """The most invitation mails one organization may send to one address in a rolling 24 hours
+    (`INVITATION_MAILS_PER_ADDRESS_PER_DAY`), counted per delivery (invite, resend, release) in the rate-limit store;
+    0 for none. Needs `rate_limits`: without it the cap is skipped, with a warning at start-up."""
+    invitation_mails_per_organization_per_day: int = Field(default=0, ge=0)
+    """The most invitation mails one organization may send in a rolling 24 hours
+    (`INVITATION_MAILS_PER_ORGANIZATION_PER_DAY`); 0 (the default) for none. Needs `rate_limits`."""
     invitation_receipt_timeout: int | None = Field(default=None, ge=60)
     """Seconds after a delivery that an invitation whose mail receipt has not come back reads as failed (`stale`) in
     `ListInvitations` (`INVITATION_RECEIPT_TIMEOUT`). Unset: `MAIL_JOB_MAX_AGE` plus 600 with the `jobs` feature (a

@@ -211,6 +211,8 @@ and `SPACES_PATH_STYLE` are not in it). The tables below explain them all.
 | `MCP_TOKEN_MAX_PER_USER` | `25` | Live personal MCP tokens one user may hold, per organization with `organizations` (`mcp` with `auth`). Must be 1 to 1000 |
 | `INVITATION_LIFETIME` | `604800` | Seconds an invitation lasts (seven days), from `3600` to `2592000`; a resend restarts it (`organizations` feature) |
 | `INVITATION_EXPIRY_STARTS` | `queued` | When an invitation's lifetime starts: `queued`, when its mail is handed over; `sent`, when the provider accepts it |
+| `INVITATION_MAILS_PER_ADDRESS_PER_DAY` | `5` | Invitation mails one organization may send one address in 24 hours (needs `rate_limits`) |
+| `INVITATION_MAILS_PER_ORGANIZATION_PER_DAY` | `0` | Invitation mails one organization may send in 24 hours; 0 for none (needs `rate_limits`) |
 | `INVITATION_RESEND_COOLDOWN` | `60` | Seconds after a delivery before an invitation can be resent |
 | `INVITATION_RECEIPT_TIMEOUT` | unset | Seconds after a delivery before a missing mail receipt lists the invitation as `failed` (`stale`); unset, `MAIL_JOB_MAX_AGE` plus 600 with `jobs`, 3600 without |
 | `ORGANIZATION_HEADER` | `X-Organization` | The request header that names the organization (`organizations` feature) |

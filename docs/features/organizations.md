@@ -448,14 +448,31 @@ curl -s localhost:8000/api/auth/invitations/cancel -H "Authorization: Bearer $TO
   lifetime. An expired invitation can be resent; an accepted or cancelled one cannot (`422`). It is refused as
   `InviteMember` would refuse the invitation now: a role the caller may not grant (`403`, so an admin cannot
   revive an owner's invitation), an address that has become a member, or one that has another open invitation
-  (`422` on `email`). A held invitation is refused (`422`, `Held`) while the override's `hold` still answers
+  (`422` on `email`), and an override's `check` (its role ceiling or seat count) with the caller as the inviter. A held invitation is refused (`422`, `Held`) while the override's `hold` still answers
   `True`. Within `INVITATION_RESEND_COOLDOWN` seconds (60) of the last delivery it is refused with `503` and a
   `Retry-After` of the seconds left. It runs the same delivery hooks as an invitation (an override's
   `before_delivery`, `credentials`, `message` and `delivered`).
 
-The cooldown is per invitation and is not flood protection: cancelling and inviting again mails at once. To limit
-the mail one organization or one address gets, add a [rate limit](rate-limiting.md) to the actions or refuse in
-`before_delivery` with `DeliveryRefused`.
+The cooldown is per invitation. The [mail caps](#mail-caps) are what limit how much mail one address gets.
+
+### Mail caps
+
+Every invitation mail (an invite, a resend, a release) counts against two caps, in a rolling 24 hours:
+
+| Setting | Default | Counts |
+|---|---|---|
+| `INVITATION_MAILS_PER_ADDRESS_PER_DAY` | `5` | the mails one organization sends one address; another organization has its own allowance |
+| `INVITATION_MAILS_PER_ORGANIZATION_PER_DAY` | `0` (none) | every invitation mail of one organization |
+
+Cancelling and inviting again counts as another mail to the same address. Over a cap, an invite or a resend is
+refused with `422` `invitation_mail_limit` on `email` and nothing is saved; in a release the invitation stays held
+with `delivery_failure` `limit`, and the others go on. The mail is counted after the app's `before_delivery` lets it
+go, and never refunded: a refusal by a later hook, or a failure after it, still counts.
+
+The caps count in the [rate-limit](rate-limiting.md) store (memory, or Redis for more than one process), keyed by an
+HMAC under a key derived from `APP_KEY`, so no address is stored there. They need the `rate_limits` feature: without
+it the address cap is skipped, with a warning at start-up, and a non-zero organization cap stops the app. When the
+store cannot be reached, `RATE_LIMIT_FAIL` decides: `open` lets the mail go, `closed` refuses it with `503`.
 - **`cancel_invitation`** (`members.invite`) sets `cancelled_at`, so the token stops working. Cancelling one
   already cancelled answers `{"ok": true}` again; an accepted one is refused (`422`).
 
@@ -498,7 +515,8 @@ is the way to recover after a crash. It needs an organization in `ctx` (`Configu
 
 Without `jobs`, one release delivers at most 100 invitations (each takes a few tens of
 milliseconds plus the hooks) and logs a warning when more are held: the rest wait for the next
-`release_invitations`. Use `jobs` for a large backlog. With `jobs`, each delivery locks the organization row, so
+`release_invitations`. Invitations no delivery has refused go first, so ones still refused (over a mail cap, say)
+never hold back the ones behind them. Use `jobs` for a large backlog. With `jobs`, each delivery locks the organization row, so
 the deliveries of one organization run one after another however many workers there are.
 
 ## Extending the invitation flow
@@ -550,7 +568,9 @@ in a release, the invitation stays held with the reason in `delivery_failure`, a
 `credentials`, `message` or `delivered`, after Bast minted the new token, it is an ordinary refusal: the delivery
 rolls back in a release too, and the invitation stays as it was.
 
-The delivery hooks run on resend and release too, which have no `Extra` input, so they get no `extra`. On release,
+The delivery hooks run on resend and release too, which have no `Extra` input, so they get no `extra`. A resend also
+runs `check`, as a new invite would, with an `InvitationDraft` naming the caller as the inviter; its `extra` is the
+override's `Extra` with every field at its default (an empty `ExtraInput` when a field has none). On release,
 `ctx` is the system actor's (`invitations`), in the invitation's organization. A hook must not lock rows that come before
 the invitation in the [lock order](../architecture/transactions-and-events.md#isolation-and-locking): the
 organization and the invitation are already locked. Every invite, resend, cancel and delivery in the organization
@@ -835,6 +855,8 @@ app = Bast(membership_check=membership_check)
 | `This address is already a member of the organization` | 422 | inviting a member; nothing is saved |
 | `An invitation to this address is already open` | 422 | a second invitation to one address; resend or cancel the open one |
 | `The invitation could not be delivered now` | 422 | a delivery hook raised `DeliveryRefused` |
+| `Too many invitation mails to this address today; try again later` | 422 (`invitation_mail_limit`) | over `INVITATION_MAILS_PER_ADDRESS_PER_DAY` |
+| `This organization has sent too many invitation mails today; try again later` | 422 (`invitation_mail_limit`) | over `INVITATION_MAILS_PER_ORGANIZATION_PER_DAY` |
 | `This invitation has been accepted` | 422 | resending or cancelling an accepted invitation |
 | `This invitation has been cancelled` | 422 | resending a cancelled invitation |
 | `This invitation is held until the app releases it` | 422 | resending a held invitation while the override's `hold` answers `True` |
@@ -857,6 +879,8 @@ app = Bast(membership_check=membership_check)
 | `ORGANIZATION_HEADER` | `X-Organization` | the request header that names the organization |
 | `INVITATION_LIFETIME` | `604800` | seconds an invitation lasts (seven days), from `3600` to `2592000`; a resend restarts it |
 | `INVITATION_EXPIRY_STARTS` | `queued` | when the lifetime starts: `queued`, when the mail is handed over; `sent`, when the provider accepts it |
+| `INVITATION_MAILS_PER_ADDRESS_PER_DAY` | `5` | invitation mails one organization may send one address in 24 hours ([mail caps](#mail-caps)) |
+| `INVITATION_MAILS_PER_ORGANIZATION_PER_DAY` | `0` | invitation mails one organization may send in 24 hours; 0 for none |
 | `INVITATION_RESEND_COOLDOWN` | `60` | seconds after a delivery before the invitation can be resent |
 | `INVITATION_RECEIPT_TIMEOUT` | unset | seconds after a delivery before a missing receipt reads as `failed` (`stale`); unset, `MAIL_JOB_MAX_AGE` plus 600 with `jobs`, 3600 without |
 | `ORGANIZATION_REFUSAL` | `forbidden` | how the header refuses an organization that is not the caller's: `forbidden` (the default) keeps `403` "You are not a member of this organization"; `not_found` answers `404` `organization_not_found`, "Organization not found", as an organization argument always does |

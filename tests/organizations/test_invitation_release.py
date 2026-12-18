@@ -246,3 +246,18 @@ async def test_a_resend_refused_by_before_delivery_leaves_the_invitation_unchang
     assert (after.delivery_status, after.deliveries, after.token_hash, after.delivery_failure) == (
         before.delivery_status, before.deliveries, before.token_hash, None,
     )  # fmt: skip
+
+
+async def test_refused_invitations_do_not_starve_the_ones_behind_them_inline(
+    database: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import bast.organizations.release as release_module
+
+    monkeypatch.setattr(release_module, "RELEASE_INLINE_LIMIT", 2)
+    refusing.update({"a@example.com", "b@example.com"})
+    owner_id, org_id = await _held("a@example.com", "b@example.com", "c@example.com")
+    await _release(owner_id, org_id)  # a and b refused, c beyond the window
+    await _release(owner_id, org_id)  # the refused ones go last: c first
+    assert [mail.to[0] for mail in outbox()] == ["c@example.com"]
+    rows = await _rows()
+    assert (rows["a@example.com"].delivery_failure, rows["b@example.com"].delivery_failure) == ("limit", "limit")

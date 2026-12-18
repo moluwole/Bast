@@ -299,6 +299,7 @@ BAST_ERROR_CODES: Final = frozenset(
         "unsupported_media_type",
         "busy",
         "rate_limited",
+        "invitation_mail_limit",
         "ai_limit_reached",
         "ai_unavailable",
         "ai_refused",

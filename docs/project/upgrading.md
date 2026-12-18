@@ -86,6 +86,9 @@ and `expires_at` becomes nullable.
 - `INVITATION_TTL` is deprecated: set `INVITATION_LIFETIME` (seconds, from an hour to 30 days) to change how long
     an invitation lasts.
 - A job of your own needs no change. A `Job` may now declare `optional_inputs` and a `settled` classmethod.
+- **Invitation mails are capped.** With `rate_limits`, one organization may send one address at most 5 invitation
+    mails a day (`INVITATION_MAILS_PER_ADDRESS_PER_DAY`); more is refused with `invitation_mail_limit`. Raise it, or
+    set it to 0 to turn it off. Without `rate_limits` it is skipped, with a warning at start-up.
 - **Upgrade your workers before, or with, the processes that send invitations.** A mail job carries a `receipt`
     input only when one was given, and every invitation mail has one. A worker still on the old code refuses that
     input and parks the job as failed: the mail is not sent, and the invitation lists as `failed` (`stale`) once

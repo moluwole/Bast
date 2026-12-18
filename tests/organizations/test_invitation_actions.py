@@ -221,3 +221,41 @@ async def test_a_queued_invitation_just_inside_the_timeout_is_not_stale(database
     await _set(delivery_status=DeliveryStatus.QUEUED, last_delivered_at=utcnow() - timedelta(seconds=3590))
     [row] = await run(ListInvitations, {}, actor=owner, org=org_id)
     assert (row["delivery_status"], row["delivery_failure"]) == (DeliveryStatus.QUEUED, None)
+
+
+def test_the_receipt_timeout_defaults_past_the_mail_jobs_max_age_with_jobs(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    import bast.organizations.actions as actions
+
+    assert actions._receipt_timeout() == 3600  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.setattr(actions, "get_hooks", lambda: SimpleNamespace(jobs=object()))
+    assert actions._receipt_timeout() == settings.mail_job_max_age + 600  # pyright: ignore[reportPrivateUsage]
+    settings.invitation_receipt_timeout = 120
+    assert actions._receipt_timeout() == 120  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_a_resend_runs_the_overrides_check_with_the_caller_as_inviter(database: Database) -> None:
+    from bast.actions import _registry_snapshot  # pyright: ignore[reportPrivateUsage]
+    from bast.organizations import InvitationDraft
+
+    with _registry_snapshot():
+
+        class OwnersInviteManagers(InviteMember, override=True):
+            """Only an owner invites an admin."""
+
+            async def check(self, ctx: Any, draft: InvitationDraft, extra: Any) -> None:
+                if draft.role == "admin" and "owner" not in ctx.actor.roles:
+                    raise PolicyDenied("Only an owner invites an admin")
+
+        owner_id, org_id = await _owner_org()
+        owner, admin = user_actor(owner_id, "owner"), user_actor(owner_id, "admin")
+        invited = await run(OwnersInviteManagers, {"email": "m@example.com", "role": "admin"}, actor=owner, org=org_id)
+        await _set(expires_at=utcnow() - timedelta(days=1), last_delivered_at=utcnow() - timedelta(days=8))
+        with pytest.raises(PolicyDenied):
+            await run(ResendInvitation, {"invitation_id": invited["id"]}, actor=admin, org=org_id)
+        assert len(outbox()) == 1
+        await run(ResendInvitation, {"invitation_id": invited["id"]}, actor=owner, org=org_id)
+        assert len(outbox()) == 2

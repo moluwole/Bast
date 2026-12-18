@@ -97,6 +97,21 @@ async def test_a_receipt_for_an_older_delivery_changes_nothing(database: Databas
     assert (await _invitation()).delivery_status == DeliveryStatus.FAILED
 
 
+@pytest.mark.parametrize("closing", ["accepted_at", "cancelled_at"])
+async def test_a_receipt_after_the_invitation_closed_changes_nothing(database: Database, closing: str) -> None:
+    from bast.auth.actions import utcnow
+
+    await _invite()
+    invitation = await _invitation()
+    async with context(actor=SYSTEM, org=None) as ctx:
+        await ctx.session.execute(
+            update(Invitation.__table__).values(delivery_status=DeliveryStatus.QUEUED, **{closing: utcnow()})
+        )
+    await settle(Receipt("invitation", invitation.id, invitation.deliveries), True)
+    after = await _invitation()
+    assert (after.delivery_status, after.sent_at) == (DeliveryStatus.QUEUED, invitation.sent_at)
+
+
 async def test_expiry_can_start_when_the_mail_is_sent(database: Database, settings: Settings) -> None:
     settings.invitation_expiry_starts = "sent"
     settings.invitation_lifetime = 3600

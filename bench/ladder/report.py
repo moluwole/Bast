@@ -68,6 +68,7 @@ The medians are always recomputed from every run's raw numbers in the JSON.
 import argparse
 import copy
 import json
+import re
 import statistics
 import sys
 from pathlib import Path
@@ -718,6 +719,58 @@ def _say(text: str) -> None:
     print(" ".join(text.splitlines()))
 
 
+def needs_second_attempt(current: Json, baseline: Json) -> bool:
+    """Whether one shard's results are worth measuring once more on a fresh runner: too-slow rows are all that is
+    wrong with them (what `check --shard` exits 3 on). A broken shard is never measured again."""
+    if is_cache(current) or is_cache(baseline):
+        return False
+    broken, slower = compare(current, baseline, shard=True)
+    return not broken and bool(slower) and not is_provisional(baseline)
+
+
+LEG_ID: Final = re.compile(r"[a-z0-9][a-z0-9-]*")
+"""A leg's id names its artifacts (bench-results-<id>, retry-results-<id>)."""
+
+
+def _leg(folder: Path) -> Json:
+    """The `shard.json` a shard leg wrote next to its results: its name, id and bench.ladder.run arguments."""
+    leg = json.loads((folder / "shard.json").read_text())
+    if not isinstance(leg, dict) or not all(isinstance(cast(Json, leg).get(key), str) for key in ("name", "id", "args")):
+        raise ValueError(f"{folder}/shard.json: needs a name, an id and args, each a string")
+    leg = cast(Json, leg)
+    if not LEG_ID.fullmatch(leg["id"]):
+        raise ValueError(f"{folder}/shard.json: the id {json.dumps(leg['id'])} is not lowercase letters, digits and dashes")
+    return {key: leg[key] for key in ("name", "id", "args")}
+
+
+def _triage_files(baseline_path: Path, folders: list[Path], matrix: Path) -> int:
+    """Write the `retry` job's matrix ({"include": [legs]}, one line) of the shards that need a second attempt."""
+    baseline: Json = json.loads(baseline_path.read_text())
+    legs: list[Json] = []
+    refused = 0
+    for folder in folders:
+        try:
+            leg = _leg(folder)
+        except (OSError, ValueError) as exc:
+            _say(f"REFUSED {exc}")
+            refused += 1
+            continue
+        results = folder / "bench-results.json"
+        if not results.is_file():
+            _say(f"{leg['name']}: no complete results (the ladder job fails on its rows): not measured again")
+            continue
+        try:
+            again = needs_second_attempt(json.loads(results.read_text()), baseline)
+        except (ValueError, KeyError, TypeError) as exc:
+            _say(f"{leg['name']}: unreadable results ({exc!r}): not measured again")
+            continue
+        _say(f"{leg['name']}: {'only too-slow rows, so measured once more' if again else 'not measured again'}")
+        if again:
+            legs.append(leg)
+    matrix.write_text(json.dumps({"include": legs}) + "\n")
+    return 1 if refused else 0
+
+
 def is_provisional(baseline: Json) -> bool:
     """Whether the baseline is marked provisional (`"provisional": true` in its `meta`)."""
     return baseline.get("meta", {}).get("provisional") is True
@@ -741,6 +794,10 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         help="the second attempts of the shards that failed, joined: a row fails only when it is too slow in both",
     )
+    triage = commands.add_parser("triage", help="the shards to measure once more: too-slow rows are their only trouble")
+    triage.add_argument("baseline_json", type=Path)
+    triage.add_argument("folders", type=Path, nargs="+", help="one folder per shard: its shard.json and results")
+    triage.add_argument("--matrix", type=Path, required=True, help="where to write the retry job's matrix")
     join = commands.add_parser("merge", help="join the JSON of a run's shards into one file")
     join.add_argument("out", type=Path)
     join.add_argument("shards", type=Path, nargs="+")
@@ -749,6 +806,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--retry checks a whole run's two attempts; it does not take --shard")
     if args.command == "merge":
         return _merge_files(args.out, args.shards)
+    if args.command == "triage":
+        return _triage_files(args.baseline_json, args.folders, args.matrix)
     current: Json = json.loads(args.results_json.read_text())
     if args.command == "write":
         if is_cache(current):  # its own block, unless --marker names one

@@ -1097,3 +1097,77 @@ def test_the_committed_baseline_has_a_reference_rate_for_every_row() -> None:
     baseline = json.loads((Path(__file__).parents[2] / "bench" / "ladder" / "baseline.json").read_text())
     rows = sorted(report._keys(baseline) | report._job_keys(baseline), key=report._order)
     assert rows and all(report.reference_rate(baseline, key) for key in rows)
+
+
+# --- `triage`: which shards the `retry` job measures once more (bench.yml), by the same rule as `check --shard`'s exit 3
+
+
+def _shard_folder(tmp_path: Path, name: str, data: dict[str, Any] | None, info: dict[str, Any] | None = None) -> Path:
+    folder = tmp_path / "shards" / f"bench-results-{name}"
+    folder.mkdir(parents=True)
+    if data is not None:
+        (folder / "bench-results.json").write_text(json.dumps(data))
+    (folder / "shard.json").write_text(json.dumps(info or {"name": f"shard {name}", "id": name, "args": f"--rungs {name}"}))
+    return folder
+
+
+def _triage(tmp_path: Path, baseline: dict[str, Any], *folders: Path) -> tuple[int, list[dict[str, Any]]]:
+    base, out = tmp_path / "base.json", tmp_path / "matrix.json"
+    base.write_text(json.dumps(baseline))
+    code = report.main(["triage", str(base), *map(str, folders), "--matrix", str(out)])
+    return code, json.loads(out.read_text())["include"]
+
+
+def test_triage_lists_only_the_shards_whose_sole_trouble_is_too_slow_rows(tmp_path: Path) -> None:
+    baseline = tight()
+    slow = _shard_folder(tmp_path, "slow", _halve(tight(), *QUOTE))
+    clean = _shard_folder(tmp_path, "clean", tight())
+    broken_data = _halve(tight(), *QUOTE)
+    broken_data["meta"] |= {"partial": True, "error": "boom"}
+    broken = _shard_folder(tmp_path, "broken", broken_data)
+    missing = _shard_folder(tmp_path, "missing", None)  # the shard left only its partial file, or nothing
+    code, legs = _triage(tmp_path, baseline, slow, clean, broken, missing)
+    assert code == 0
+    assert legs == [{"name": "shard slow", "id": "slow", "args": "--rungs slow"}]
+
+
+def test_triage_of_clean_shards_is_an_empty_matrix(tmp_path: Path) -> None:
+    code, legs = _triage(tmp_path, tight(), _shard_folder(tmp_path, "a", tight()))
+    assert (code, legs) == (0, [])
+
+
+def test_triage_agrees_with_check_shard_exit_3(tmp_path: Path) -> None:
+    noisy = tight()
+    noisy["results"]["1"]["POST /api/quote"]["bast"]["runs"] = [run(400, 1, 1), run(500, 1, 1), run(700, 1, 1)]
+    errors = _halve(tight(), *QUOTE)
+    for r in errors["results"]["2"]["GET /api/orders?first=25"]["bast"]["runs"]:
+        r["status"] = {"200": 50, "500": 50}
+    cases = {
+        "clean": (tight(), tight()),
+        "slow": (tight(), _halve(tight(), *QUOTE)),
+        "noisy": (tight(), noisy),
+        "errors": (tight(), errors),
+        "slow-runner": (_referenced(tight()), _on_a_slow_runner(tight(), *QUOTE)),
+        "provisional": (_provisional(tight()), _halve(tight(), *QUOTE)),
+    }
+    for name, (baseline, data) in cases.items():
+        folder = _shard_folder(tmp_path / name, name, data)
+        _, legs = _triage(tmp_path / name, baseline, folder)
+        now, base = tmp_path / name / "now.json", tmp_path / name / "check-base.json"
+        now.write_text(json.dumps(data))
+        base.write_text(json.dumps(baseline))
+        assert bool(legs) == (report.main(["check", "--shard", str(now), str(base)]) == 3), name
+
+
+def test_triage_refuses_a_shard_file_that_is_not_a_leg(tmp_path: Path) -> None:
+    bad_id = _shard_folder(tmp_path, "x", _halve(tight(), *QUOTE), {"name": "x", "id": "../x", "args": "--rungs 1"})
+    no_args = _shard_folder(tmp_path, "y", _halve(tight(), *QUOTE), {"name": "y", "id": "y"})
+    base, out = tmp_path / "base.json", tmp_path / "matrix.json"
+    base.write_text(json.dumps(tight()))
+    assert report.main(["triage", str(base), str(bad_id), str(no_args), "--matrix", str(out)]) == 1
+    assert json.loads(out.read_text())["include"] == []
+
+
+def test_triage_matrix_is_one_line(tmp_path: Path) -> None:
+    _triage(tmp_path, tight(), _shard_folder(tmp_path, "slow", _halve(tight(), *QUOTE)))
+    assert "\n" not in (tmp_path / "matrix.json").read_text().strip()  # it goes to $GITHUB_OUTPUT as one line

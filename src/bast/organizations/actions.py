@@ -43,6 +43,7 @@ from bast.hooks import get_hooks
 from bast.policies import register_builtin as register_policy
 from bast.models.base import Model
 from bast.models.ids import key_of, model_ref, shown_column, shown_id, shown_key, shown_value
+from bast.models.on_delete import run_actions_before_delete
 from bast.mail.receipts import Receipt, register_receipt
 from bast.organizations.delivery import (
     RECEIPT_KIND,
@@ -858,6 +859,7 @@ async def _delete_membership(ctx: Context, membership: Membership) -> None:
     role changed in place on the same row (by `users:grant --organization`, or an owner demoted concurrently), which
     is never deleted on the strength of the role that was checked."""
     table = Membership.__table__
+    await run_actions_before_delete(ctx.session, Membership, [membership.id])  # the row is locked
     removed = await ctx.session.execute(
         delete(table).where(
             table.c.id == membership.id,

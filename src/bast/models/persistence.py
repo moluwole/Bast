@@ -12,8 +12,12 @@ with the `organizations` feature; without it only the read-only rule applies.
 - nothing at all is written in a read-only context (an action declared `mutates = False`):
   ConfigurationError;
 - every new or changed belongs-to id pointing at a tenant model must exist in the context's
-  organization, and not be soft-deleted (else InvalidInput naming the field); with no organization in the context such a
-  reference is PolicyDenied, whichever model holds it.
+  organization, and not be soft-deleted (else InvalidInput naming the field); with no organization in the
+  context such a reference is PolicyDenied, whichever model holds it;
+- the same holds for a tenant row's belongs-to a global model whose rows each belong to one organization
+  (one that declares an `organization_id` or a belongs-to `Organization`: `Membership`, `Invitation`, an
+  app's own): the row it points at must be of the tenant row's organization (17tnw2bux86). A global row's
+  link to such a model is not checked: it belongs to no organization to compare.
 
 Once every check passed, the flush records the deleted models' `on_delete` actions (`bast.models.on_delete`):
 they run where the database does not, and the instances in the session are fixed up after the flush succeeds.
@@ -52,6 +56,7 @@ from bast.errors import (
 )
 from bast.models import registry
 from bast.models.base import Model
+from bast.models.extensions import organization_column
 from bast.models.on_delete import emulate_delete_actions, fix_up_after_flush, run_delete_actions
 from bast.models.query import _execute  # pyright: ignore[reportPrivateUsage]
 from bast.models.soft_delete import is_soft_delete
@@ -662,18 +667,24 @@ def _check_organization(ctx: Context | None, obj: Model, state: InstanceState[An
 
 
 def _check_references(session: Session, ctx: Context | None, obj: Model, state: InstanceState[Any]) -> None:
-    """Every belongs-to id that may be written must point at a record in the context's org.
+    """Every belongs-to id that may be written must point at a record in the context's org: of a tenant model,
+    or, from a tenant row, of a global model whose rows each belong to one organization (`organization_column`).
 
     Rather than predicting which of the FK column and a held related instance SQLAlchemy will write,
     both are checked whenever either changed; if both changed and disagree, that is rejected.
     """
     is_new = state.key is None
+    from_tenant = type(obj).__bast__.tenant
     for relation in type(obj).__bast__.relations.values():
         if relation.kind != "belongs_to":
             continue
         assert relation.column is not None
         target = _target(relation.target)
-        if not target.__bast__.tenant:
+        if target.__bast__.tenant:
+            scope = "organization_id"
+        elif from_tenant and (owned_by := organization_column(target)) is not None:
+            scope = owned_by
+        else:
             continue
         column_changed = is_new or state.attrs[relation.column].history.has_changes()
         relation_held = relation.name in state.dict
@@ -686,7 +697,11 @@ def _check_references(session: Session, ctx: Context | None, obj: Model, state: 
             candidates.append(column_value)
         if relation_held and state.dict[relation.name] is not None:
             assigned_state: InstanceState[Any] = sa_inspect(state.dict[relation.name])
-            if assigned_state.key is not None:  # a pending instance is inserted under the same checks
+            if assigned_state.key is None and not target.__bast__.tenant:
+                # A new tenant row is inserted under the same checks; a new row of a global model is not, so
+                # the organization it is about to get must already be the context's.
+                _check_pending_reference(ctx, obj, relation.column, target, assigned_state, scope)
+            if assigned_state.key is not None:
                 assigned_id = assigned_state.key[1][0]
                 if column_changed and relation_changed and column_value not in (None, assigned_id):
                     raise InvalidInput(
@@ -695,17 +710,60 @@ def _check_references(session: Session, ctx: Context | None, obj: Model, state: 
                     )
                 candidates.append(assigned_id)
         for target_id in dict.fromkeys(candidates):
-            _check_reference(session, ctx, obj, relation.column, target, target_id)
+            _check_reference(session, ctx, obj, relation.column, target, target_id, scope)
 
 
-def _check_reference(
-    session: Session, ctx: Context | None, obj: Model, column: str, target: type[Model], target_id: Any
-) -> None:
+def _missing_reference(column: str, target: type[Model], target_id: Any) -> InvalidInput:
     named = "" if target.__bast__.public_id is not None else f" {target_id}"  # a client never sees a public model's key
-    missing = InvalidInput(
+    return InvalidInput(
         f"{column}: no {target.__name__} with id{named}",
         details={column: f"No {target.__name__} with this id"},
     )
+
+
+def _check_pending_reference(
+    ctx: Context | None,
+    obj: Model,
+    column: str,
+    target: type[Model],
+    assigned: InstanceState[Any],
+    scope: str,
+) -> None:
+    """A not yet stored `target` row held in a tenant row's relation must be of the context's organization:
+    its `scope` column and the stored row any belongs-to over that column holds must all be it (a held
+    organization not yet stored is refused). Refused as if it did not exist (no id: it has none yet)."""
+    if ctx is None:
+        raise MissingContextError(f"Writing {type(obj).__name__}.{column} needs a Bast context")
+    if ctx.organization_id is None:
+        raise PolicyDenied(
+            f"{type(obj).__name__}.{column}: a reference to a {target.__name__} requires an organization context"
+        )
+    # Every value the flush may write: the column, and the key of each held relation over it (the flush writes a
+    # held relation's key over the column). All must be the context's organization; none at all is refused.
+    written: list[Any] = [assigned.dict[scope]] if assigned.dict.get(scope) is not None else []
+    for relation in target.__bast__.relations.values():
+        held = assigned.dict.get(relation.name) if relation.column == scope else None
+        if held is not None:
+            held_state: InstanceState[Any] = sa_inspect(held)
+            written.append(held_state.key[1][0] if held_state.key is not None else None)
+    if not written or any(isinstance(value, bool) or value != ctx.organization_id for value in written):
+        raise InvalidInput(
+            f"{column}: no {target.__name__} with this id",
+            details={column: f"No {target.__name__} with this id"},
+        )
+
+
+def _check_reference(
+    session: Session,
+    ctx: Context | None,
+    obj: Model,
+    column: str,
+    target: type[Model],
+    target_id: Any,
+    scope: str,
+) -> None:
+    """`target_id` must name a `target` row whose `scope` column is the context's organization."""
+    missing = _missing_reference(column, target, target_id)
     if isinstance(target_id, bool) or not isinstance(target_id, int) or not -(2**63) <= target_id < 2**63:
         raise missing
     where = f"{type(obj).__name__}.{column}"
@@ -714,7 +772,7 @@ def _check_reference(
     if ctx.organization_id is None:
         raise PolicyDenied(f"{where}: a reference to a {target.__name__} requires an organization context")
     table = target.__table__
-    conditions = [table.c.id == target_id, table.c.organization_id == ctx.organization_id]
+    conditions = [table.c.id == target_id, table.c[scope] == ctx.organization_id]
     if is_soft_delete(target):  # a soft-deleted row is refused as a missing one is
         conditions.append(table.c.is_deleted == false())
     with session.no_autoflush:

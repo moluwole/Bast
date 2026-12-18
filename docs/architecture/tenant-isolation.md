@@ -102,6 +102,10 @@ without `save()` and then autoflushed or committed, a cascade, `session.add`. Th
 - Every new or changed belongs-to id that points at a tenant model must exist in the context's
   organization. Else `InvalidInput` naming the field. With no organization in the context, such a
   reference is `PolicyDenied`.
+- The same holds for a tenant row's belongs-to a global model whose rows each belong to one
+  organization: one that declares an `organization_id` or a belongs-to `Organization`, such as
+  `Membership` and `Invitation`. The row it points at must be of the tenant row's organization. A global
+  row's link to such a model is not checked, since it belongs to no organization to compare.
 - Nothing at all is written in a read-only context (`ConfigurationError`).
 
 `save()` and `delete()` also pre-check the organization rule without I/O, so a foreign instance is

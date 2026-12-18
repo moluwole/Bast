@@ -5,7 +5,7 @@ from collections.abc import Iterator
 from typing import Any
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import insert, select
 from sqlalchemy.dialects import postgresql
 
 from bast import run_action
@@ -391,8 +391,15 @@ async def test_invitation_rows_reads_only_that_invitations_rows(database: Databa
         await InvitationNote(invitation_id=second.id, text="second").save()
 
     other = (await register("other@example.com", "Other Org"))["organization_id"]
-    async with context(actor=SYSTEM, org=other):  # another organization's row naming the same invitation id
-        await InvitationNote(invitation_id=first.id, text="elsewhere").save()
+    # Another organization's row naming the same invitation id. Saving it is refused (the same-organization check,
+    # 17tnw2bux86), so it is written as a statement, as a row stored before that check or by raw SQL would be.
+    async with context(actor=SYSTEM, org=other):
+        table = InvitationNote.__table__
+        await current_context().session.execute(
+            insert(table).values(invitation_id=first.id, text="elsewhere", organization_id=other)
+        )
+    async with context(actor=SYSTEM, org=other):
+        assert [note.text for note in await InvitationNote.query().get()] == ["elsewhere"]
 
     async with context(actor=ANONYMOUS, org=None):  # as `check` runs: in no organization
         rows = await invitation_rows(first, InvitationNote)

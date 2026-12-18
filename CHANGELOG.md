@@ -245,9 +245,9 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   decimal string or an integer"). A document declaring a `String` variable for a `Decimal` must declare it
   `Decimal`. See the [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).
 - **A `Decimal` is never written with an exponent** (17tnw2bujnp), on any door or in a report's `decimal`
-  column: `Decimal("1E+3")` is `"1000"`. Cache keys, cached values and audit entries keep `str()`. An action with
-  no return annotation that returns a Pydantic model or dataclass is still written as Pydantic writes it:
-  declare its return type.
+  column: `Decimal("1E+3")` is `"1000"`. Cache keys, cached values and audit entries keep `str()`. A Pydantic model
+  or dataclass inside the result of an action declared `-> Any` or `-> dict` is still written as Pydantic writes
+  it: declare its return type.
 - **REST, MCP and the realtime WebSocket read a decimal sent as a JSON number exactly** (17tnw2bujnp), for an
   action whose input holds a `Decimal`: JSON bodies, a multipart body's `_json` part and form fields, MCP tool
   arguments, and a WebSocket `call`'s `input`. The number

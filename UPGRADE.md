@@ -337,9 +337,10 @@ new refusals. No column changes, so there is no migration. See
   WebSocket and in a report's `decimal` column. Before, every door sent `"1E+3"`. Only a value that has an
   exponent changes: one a model's `Decimal` field stores never had one. Cache keys, cached values and audit
   entries keep their old spelling, so nothing cached is lost.
-- **An action with no return annotation may keep the old spelling.** One that returns a Pydantic model or a
-  dataclass holding a `Decimal` is written as Pydantic writes it, so `Decimal("1E+3")` is still `"1E+3"`.
-  Declare the return type (`-> Invoice`) to get `"1000"`.
+- **An action declared `-> Any` or `-> dict` may keep the old spelling inside a model.** A Pydantic model or a
+  dataclass holding a `Decimal` that it returns inside its result is written as Pydantic writes it, so
+  `Decimal("1E+3")` there is still `"1E+3"` (a bare `Decimal` beside it is `"1000"`). Declare the return type
+  (`-> Invoice`, `-> dict[str, Invoice]`) to get `"1000"`.
 - **MCP's input schema for a `Decimal` is `{"type": "string", "format": "decimal"}`.** It was Pydantic's
   `anyOf [number, string]`, which told a client a float would do. Output schemas add `"format": "decimal"`. A
   `BigInt` is `{"type": "string", "format": "int64", "pattern": "^-?[0-9]+$"}`.
@@ -379,8 +380,8 @@ new refusals. No column changes, so there is no migration. See
 - **Cached results keep the spelling they were written with until they expire.** An action cached in its JSON
   form (`cached = Cached(...)`, a result REST sends as JSON) that stored `"1E+3"` before the deploy answers it from
   the cache until the entry's TTL ends; entries written after it answer `"1000"`. Flush the cache to switch at once.
-- **`Int` refusals have new messages.** Any value an `Int` refuses (out of range, a float such as `1.0` or
-  `1.5`, a string such as `"1"`, a boolean) is still `bad_request`, now with "Argument 'count': an Int is a whole
+- **`Int` refusals have new messages.** Any value an `Int` refuses (out of range, a fractional float such as
+  `1.5` or the literal `1.0`, a string such as `"1"`, a boolean; a variable of `1.0` is read as 1, as before) is still `bad_request`, now with "Argument 'count': an Int is a whole
   number from -2147483648 to 2147483647" (or "Variable '$count': ..."). Before, it was graphql-core's own
   message ("Int cannot represent non 32-bit signed integer value: ...", "Int cannot represent non-integer
   value: ..."), which quoted the value. A result past the range still fails its field with `internal_error`,

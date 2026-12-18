@@ -116,20 +116,49 @@ class Membership(SoftDelete):
         await self.save()
 
 
+class DeliveryStatus:
+    """Where an invitation's mail is (`Invitation.delivery_status`).
+
+    - `HELD`: not delivered yet: the app's `hold` hook kept it back until `release_invitations`, or a delivery
+      refused it (`delivery_failure` says why) and the next release tries again.
+    - `QUEUED`: handed over to the mail; its receipt has not come back.
+    - `SENT`: the provider accepted the mail (rows from before the column read `sent`).
+    - `FAILED`: the mail failed for good (`delivery_failure` `mail`): an Owner can resend it."""
+
+    HELD: Final = "held"
+    QUEUED: Final = "queued"
+    SENT: Final = "sent"
+    FAILED: Final = "failed"
+
+
 class Invitation(Model):
-    """An invitation to join an organization with a role; only the sha256 hex of the token is stored."""
+    """An invitation to join an organization with a role; only the sha256 hex of the token is stored.
+
+    Its mail's state is `delivery_status` (`DeliveryStatus`), with `delivery_failure` (`mail`, `stale` as
+    `ListInvitations` shows it, or an app's `DeliveryRefused` reason). `deliveries` counts the tokens minted so far:
+    each delivery mints a new one (the old link stops working) and its receipt carries the count, so a receipt for
+    an older delivery changes nothing. `expires_at` is NULL until the mail is handed over (held), or until it is sent
+    (`INVITATION_EXPIRY_STARTS=sent`); an invitation with no expiry cannot be accepted."""
 
     organization: Organization
     organization_id: int
     email: str
     role: str = field(max_length=64)
     token_hash: str = field(unique=True, hidden=True, max_length=64)
-    expires_at: datetime
+    expires_at: datetime | None = None
     accepted_at: datetime | None = None
+    delivery_status: str = field(default=DeliveryStatus.SENT, max_length=16, read_only=True)
+    delivery_failure: str | None = field(default=None, max_length=64, read_only=True)
+    deliveries: int = field(default=0, hidden=True, read_only=True)
+    last_delivered_at: datetime | None = field(default=None, read_only=True)
+    sent_at: datetime | None = field(default=None, read_only=True)
+    cancelled_at: datetime | None = field(default=None, read_only=True)
     invited_by_id: int | None = field(default=None, hidden=True, read_only=True)
     """The user who sent it, so removing them from the organization cancels it (NULL: sent by an API key or
     another caller with no user id, or from before the column). A plain column, not a foreign key, as
     `AuditEntry.actor_id` is: a record of who acted, which never blocks deleting that user."""
+
+    _bast_server_defaults: ClassVar[dict[str, str]] = {"delivery_status": DeliveryStatus.SENT, "deliveries": "0"}
 
     class Meta:
         global_model = True

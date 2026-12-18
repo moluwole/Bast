@@ -8,7 +8,7 @@ sha256 hashes.
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Any, ClassVar, Final, cast
+from typing import Any, ClassVar, Final, TypeGuard, cast
 
 from sqlalchemy import ColumnElement, CursorResult, delete, false, func, or_, select, true, update
 
@@ -40,7 +40,7 @@ from bast.errors import Busy, ConfigurationError, InvalidInput, NotFound, Policy
 from bast.hooks import get_hooks
 from bast.models.base import Model
 from bast.models.ids import key_of, shown_column, shown_id, shown_key, shown_value
-from bast.organizations.models import Invitation, Membership, MembershipStatus, Organization
+from bast.organizations.models import DeliveryStatus, Invitation, Membership, MembershipStatus, Organization
 from bast.settings import get_settings
 
 INVITATION_TTL: Final = timedelta(days=7)
@@ -96,6 +96,9 @@ class InviteMember(Action):
             role=role,
             token_hash=token_hash,
             expires_at=utcnow() + INVITATION_TTL,
+            delivery_status=DeliveryStatus.QUEUED,
+            deliveries=1,
+            last_delivered_at=utcnow(),
             # None for an API key, agent or system caller: only the email match cancels it.
             invited_by_id=user_id_of(ctx.actor),
         )
@@ -113,7 +116,7 @@ class InviteMember(Action):
             "id": shown_id(invitation),
             "email": email,
             "role": role,
-            "expires_at": invitation.expires_at.isoformat(),
+            "expires_at": None if invitation.expires_at is None else invitation.expires_at.isoformat(),
         }
 
 
@@ -153,13 +156,35 @@ async def _spend(ctx: Context, invitation: Invitation, now: datetime) -> None:
 
     The row lock makes a concurrent accept wait and then read the invitation as accepted; this guard covers
     databases without row locks (SQLite), where the loser is refused here and writes nothing (as ConfirmEmail
-    spends its link)."""
+    spends its link). It re-asserts the token presented (a resend replaces it), the cancel and the expiry as well,
+    so a resend or a cancel that committed between accept's read and this write wins there too."""
     table = Invitation.__table__
     spent = await ctx.session.execute(
-        update(table).where(table.c.id == invitation.id, table.c.accepted_at.is_(None)).values(accepted_at=now)
+        update(table)
+        .where(
+            table.c.id == invitation.id,
+            table.c.token_hash == invitation.token_hash,
+            table.c.accepted_at.is_(None),
+            table.c.cancelled_at.is_(None),
+            table.c.expires_at > now,
+        )
+        .values(accepted_at=now)
     )
     if cast(CursorResult[Any], spent).rowcount != 1:
         raise InvalidInput("Invalid or expired invitation", details={"token": "Invalid or expired"})
+
+
+def _acceptable(invitation: Invitation | None, now: datetime) -> TypeGuard[Invitation]:
+    """Whether `invitation` may be accepted at `now`: found, not accepted, not cancelled, delivered (not held) and
+    unexpired. An invitation with no expiry (held, or awaiting its "sent" receipt) is not."""
+    return (
+        invitation is not None
+        and invitation.accepted_at is None
+        and invitation.cancelled_at is None
+        and invitation.delivery_status != DeliveryStatus.HELD
+        and invitation.expires_at is not None
+        and invitation.expires_at > now
+    )
 
 
 async def _organization_deleted(ctx: Context, organization_id: int) -> bool:
@@ -235,12 +260,7 @@ class AcceptInvitation(Action):
         # then), checked for an existing one (which may predate the minimum).
         invitation = await locked_by_hash(ctx, Invitation, hash_token(token))
         now = utcnow()
-        if (
-            invitation is None
-            or invitation.accepted_at is not None
-            or invitation.expires_at <= now
-            or await _organization_deleted(ctx, invitation.organization_id)
-        ):
+        if not _acceptable(invitation, now) or await _organization_deleted(ctx, invitation.organization_id):
             raise InvalidInput("Invalid or expired invitation", details={"token": "Invalid or expired"})
         # A soft-deleted account's too: its address is still its own, and it is refused as an inactive one is.
         user = await email_holder(invitation.email)

@@ -46,7 +46,7 @@ bench/RESULTS.md). `check --shard` checks one shard of a run: the baseline's key
 A slow runner cannot fail a row on its own (`slow_runner`). No pull request changes FastAPI or Celery, so their rate
 measures the runner: an attempt of a row ran on a slow runner when its rival's median is below SLOW_RUNNER (0.75) of
 the row's reference rate in the baseline's `meta.reference_rates` (keyed like the messages: "rung 1 POST /api/quote",
-"jobs concurrency 4"), and its ratio is within SLOW_RUNNER_DROP (24%) of the baseline's. A row too slow in both
+"jobs concurrency 4"), and its ratio is within SLOW_RUNNER_DROP (18%) of the baseline's. A row too slow in both
 attempts, both on slow runners, is printed as SLOW-RUNNER and does not fail; without a reference rate no attempt is
 excused. Each too-slow message names the rival's rate, its share of the reference and the runner's CPU model.
 
@@ -530,8 +530,9 @@ across CI's runners). No pull request changes the rivals, so their rate measures
 slow (an EPYC 7763: 0.67 of the reference) reads Bast/FastAPI about 2.5% lower than the others; see "The CI gate" in
 bench/RESULTS.md."""
 
-SLOW_RUNNER_DROP: Final = 2 * RATIO_DROP
-"""A ratio more than this below the baseline is evidence even on a slow runner: far beyond any runner's bias."""
+SLOW_RUNNER_DROP: Final = 0.18
+"""A ratio more than this below the baseline is evidence even on a slow runner: the 12% limit plus more than any slow
+runner's bias in the data (about 2.5% on rung 1's median, 5% at most)."""
 
 
 def _rival_rate(data: Json, key: tuple[str, str]) -> float:

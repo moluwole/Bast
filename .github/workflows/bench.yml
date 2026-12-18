@@ -20,7 +20,7 @@ name: Bench
 # (partial, rungs missing, a rise of non-2xx responses) is never re-measured and fails; so does a second
 # attempt that fails. A slow runner cannot fail a row on its own: when FastAPI's (or Celery's) own median on a row is
 # below 0.75 of the row's reference rate (`meta.reference_rates` in the baseline) in both attempts, and the drop is
-# under 24%, the row is printed as SLOW-RUNNER and does not fail (SLOW_RUNNER in bench/ladder/report.py; the
+# under 18%, the row is printed as SLOW-RUNNER and does not fail (SLOW_RUNNER in bench/ladder/report.py; the
 # call-budget test, tests/bench/test_ladder_call_budget.py, still holds Bast's Python work per request). A rung new
 # since the baseline (`UNBASELINED` in bench/ladder/report.py, now rung 7) is noted, not gated, until a re-baseline.
 # Numbers behind the second attempt: "Noisy runners" in bench/RESULTS.md; behind the slow runners: "Slow runners".

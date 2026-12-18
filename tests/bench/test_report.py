@@ -1045,10 +1045,10 @@ def test_a_row_too_slow_on_a_slow_runner_and_a_normal_one_fails(tmp_path: Path, 
     assert _check_retry(tmp_path, normal, _retry_of(_on_a_slow_runner(tight(), *QUOTE), QUOTE), baseline) == 1
 
 
-def test_a_drop_beyond_twice_the_limit_fails_even_on_slow_runners(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def test_a_drop_beyond_18_percent_fails_even_on_slow_runners(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     baseline = _referenced(tight())
-    current = _on_a_slow_runner(tight(), *QUOTE, bast=0.7)
-    retry = _retry_of(_on_a_slow_runner(tight(), *QUOTE, bast=0.7), QUOTE)
+    current = _on_a_slow_runner(tight(), *QUOTE, bast=0.8)
+    retry = _retry_of(_on_a_slow_runner(tight(), *QUOTE, bast=0.8), QUOTE)
     assert _check_retry(tmp_path, current, retry, baseline) == 1
     assert "REGRESSION rung 1 POST /api/quote" in capsys.readouterr().out
 

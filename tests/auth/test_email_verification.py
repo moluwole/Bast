@@ -731,6 +731,46 @@ async def test_confirm_change_unique_violation_refused_as_taken(
     await _assert_nothing_changed(before, registered["refresh_token"], token)
 
 
+@pytest.mark.parametrize(
+    ("constraint", "answer"),
+    [
+        ("ck_users_email_lower", ("Invalid input", {"email": "Must be an email address"})),
+        (None, ("An account with this email already exists", {"email": "Already registered"})),
+    ],
+    ids=["check-named", "unnamed"],
+)
+async def test_confirm_change_refused_by_the_lower_case_check_is_not_taken(
+    database: Database,
+    monkeypatch: pytest.MonkeyPatch,
+    constraint: str | None,
+    answer: tuple[str, dict[str, str]],
+) -> None:
+    """A refusal by `ck_users_email_lower` (the database's `lower()` folds a character Python's left) is not a
+    taken address: a 422 on `email` with the address's own message. A driver that does not name the constraint
+    gives no way to tell it from the unique key: still taken."""
+    registered = await register()
+    before = await _stored()
+    token = await _change_token()
+    save = User.save
+
+    async def refuse(self: User) -> None:
+        if self.email == NEW_EMAIL:
+            error = InvalidInput("refused")
+            error.database = DatabaseRefusal("IntegrityError", "23514", constraint)
+            raise error
+        await save(self)
+
+    monkeypatch.setattr(User, "save", refuse)
+    with pytest.raises(InvalidInput) as refused:
+        await run(ConfirmEmail, {"token": token})
+    assert (refused.value.message, refused.value.details) == answer
+    if constraint is not None:  # named, as `save` names it (the taken answer is Register's word for word, unnamed)
+        assert refused.value.database is not None and refused.value.database.constraint == constraint
+    assert [refused.value.__cause__, refused.value.__context__] == [None, None]  # not the save's refusal
+    monkeypatch.setattr(User, "save", save)
+    await _assert_nothing_changed(before, registered["refresh_token"], token)
+
+
 @pytest.mark.parametrize("refusal", [None, DatabaseRefusal("DataError", "22001")], ids=["not-database", "data-error"])
 async def test_confirm_change_other_refusals_are_not_taken(
     database: Database, monkeypatch: pytest.MonkeyPatch, refusal: DatabaseRefusal | None

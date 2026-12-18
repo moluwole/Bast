@@ -10,7 +10,7 @@ Memberships and invitations are the `organizations` feature's (`bast.organizatio
 """
 
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, ClassVar, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal
 
 from bast.models.base import Model, register_stamp_target
 from bast.models.fields import field
@@ -58,7 +58,7 @@ class User(SoftDelete):
     class Meta:
         global_model = True
         requires = ("auth",)
-        checks = (Check("email = lower(email)", name="email_lower"),)
+        checks = (Check("email = lower(email)", name="email_lower"),)  # `EMAIL_LOWER_CHECK`
 
     async def _bast_soft_deleted(self, ctx: "Context") -> None:
         """Run by `save()` when this user is flagged soft-deleted, in the same transaction: revoke every
@@ -74,6 +74,10 @@ class User(SoftDelete):
         from bast.auth.actions import revoke_deleted_account  # the actions import this module
 
         await revoke_deleted_account(ctx, self.id)
+
+
+EMAIL_LOWER_CHECK: Final = "ck_users_email_lower"
+"""The name of `User`'s check that `email` is lower-case (`ck_<table>_<name>`, from `User.Meta.checks`)."""
 
 
 def account_live(row: Any) -> bool:

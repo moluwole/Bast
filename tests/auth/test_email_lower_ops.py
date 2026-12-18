@@ -55,7 +55,7 @@ def test_the_count_comes_first_when_the_check_is_added_to_an_existing_table() ->
         pytest.param(lambda: [_check("drop")], id="dropping the check"),
         pytest.param(lambda: [_check("add", table="orders", name="ck_orders_email_lower")], id="another table"),
         pytest.param(lambda: [_check("add", name="ck_users_other")], id="another check on users"),
-        pytest.param(lambda: [], id="nothing"),
+        pytest.param(lambda: list[ops.MigrateOperation](), id="nothing"),
     ],
 )
 def test_no_count_where_no_existing_row_meets_the_check(upgrade: Any) -> None:

@@ -150,14 +150,7 @@ event.listen(BastSession, "before_flush", _refuse_append_only_changes)
 def in_organization_or_none[M: Model](query: Query[M], organization_id: int) -> Query[M]:
     """`query` narrowed to rows of organization `organization_id` or of none (`organization_id IS NULL`)."""
     column = query.model.__table__.c.organization_id
-    condition = or_(column == organization_id, column.is_(None))
-    return Query(
-        query.model,
-        query._conditions + (condition,),  # pyright: ignore[reportPrivateUsage]
-        query._ordering,  # pyright: ignore[reportPrivateUsage]
-        query._limit,  # pyright: ignore[reportPrivateUsage]
-        query._deleted,  # pyright: ignore[reportPrivateUsage]
-    )
+    return query._and(or_(column == organization_id, column.is_(None)))  # pyright: ignore[reportPrivateUsage]
 
 
 def is_change_logged(model: type[Model]) -> bool:

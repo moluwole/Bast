@@ -113,6 +113,10 @@ class Query[M: "Model"]:
         added = tuple(self._condition(key, value) for key, value in filters.items())
         return Query(self._model, self._conditions + added, self._ordering, self._limit, self._deleted)
 
+    def _and(self, condition: ColumnElement[bool]) -> "Query[M]":
+        """This query with one more SQL `condition` (for Bast's own code; apps use `where`)."""
+        return Query(self._model, self._conditions + (condition,), self._ordering, self._limit, self._deleted)
+
     def order_by(self, *fields: str) -> "Query[M]":
         """Replace the ordering: `order_by("-total", "id")`; `-` sorts descending. Nulls sort last."""
         ordering: list[_Ordering] = []

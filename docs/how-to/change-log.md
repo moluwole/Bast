@@ -121,8 +121,13 @@ questions:
     ```
 
     In a context with an organization, `for_record` returns that organization's entries and those of none. A global
-    row (a plan, a user) can have events recorded about it by several organizations; each sees only its own. In a
-    context with no organization it returns them all. `for_current_org` returns nothing without an organization.
+    row (a plan, a user) can have events recorded about it by several organizations; each sees its own and none of
+    the others'. Entries with no organization are seen by every organization: those of a global `ChangeLogged` row,
+    and events recorded with `organization=None`, actor, address and `User-Agent` included. In a context with no
+    organization `for_record` returns them all. `for_current_org` returns nothing without an organization.
+
+    Use `for_record` and `for_current_org` to show entries to tenant users. `ChangeEntry` is a global model, so
+    `ChangeEntry.query()` reads every organization's entries.
 
     Each entry has:
 
@@ -212,7 +217,10 @@ delete any of it, so plan for it before you turn the log on:
     made. `TRUNCATE` (or dropping a partition) empties the table without touching the triggers.
 - **Erase one person.** For an erasure request, do the same with a `DELETE` (or an `UPDATE` of the `changes`, with
   `bast_changes_no_update` dropped too) narrowed to that person's rows: their `actor_id`, and the entries whose
-  `target_type` and `target_id` are their rows.
+  `target_type` and `target_id` are their rows. Their data can also sit in other rows' entries (an email in an
+  order's `changes`, a name in an event's `metadata`): search `changes` and `metadata` for it too.
+- **On MySQL and MariaDB**, `DROP TRIGGER` and `CREATE TRIGGER` commit as they run, so the steps are not one
+  transaction there: stop the app's writes first, or accept that the table is unguarded between them.
 
 A database administrator can do all of this; the triggers stop the app, not them. Record who trims the log, and
 when, outside the log.

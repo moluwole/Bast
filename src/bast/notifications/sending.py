@@ -188,7 +188,9 @@ def _returns_many(dialect: Dialect) -> bool:
 async def _organization_deleted(ctx: Context, organization: int) -> bool:
     """Whether `organization` is soft-deleted (one query by id). A notification sent in it writes and sends nothing,
     on any channel: nobody can reach its in-app rows, and mail about it would reach members of a deleted one. An
-    organization that does not exist is left to the member check, as before."""
+    organization that does not exist is left to the member check, as before. The same read as
+    `bast.organizations.actions._organization_deleted` (a missing one: deleted) and
+    `bast.organizations.request._check_organization_live` (a missing one: not refused), on purpose each its own way."""
     from bast.organizations.models import Organization
 
     table = Organization.__table__

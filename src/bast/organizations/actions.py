@@ -9,7 +9,7 @@ sha256 hashes.
 from datetime import datetime, timedelta
 from typing import Any, Final, cast
 
-from sqlalchemy import ColumnElement, CursorResult, delete, false, func, or_, select, update
+from sqlalchemy import ColumnElement, CursorResult, delete, false, func, or_, select, true, update
 
 from bast._context import Context
 from bast.actions import Action
@@ -129,7 +129,9 @@ async def _spend(ctx: Context, invitation: Invitation, now: datetime) -> None:
 async def _organization_deleted(ctx: Context, organization_id: int) -> bool:
     """Whether the organization is soft-deleted (or gone): an invitation into it is refused as an invalid one, so
     nothing tells a deleted organization apart. One unlocked read, after the invitation's own lock: joined into the
-    locking statement, InnoDB would lock the organization row too."""
+    locking statement, InnoDB would lock the organization row too. The same read as
+    `bast.notifications.sending._organization_deleted` and `bast.organizations.request._check_organization_live`,
+    which leave a missing organization to later checks instead."""
     table = Organization.__table__
     found = await ctx.session.execute(select(table.c.is_deleted).where(table.c.id == organization_id))
     deleted = found.scalar_one_or_none()
@@ -312,11 +314,13 @@ def _owners_of(organization_id: int) -> tuple[ColumnElement[bool], ...]:
 
 
 def _live_owner() -> ColumnElement[bool]:
-    """The owner membership's user is not soft-deleted: a soft-deleted user's memberships stay, and count nowhere,
-    so a soft-deleted owner is not the owner an organization must keep. In the unlocked reads only (`_lock_owners`'s
-    id read, `_owners_left`), never in a locking statement: InnoDB would lock the users rows it reads too."""
+    """The owner membership's user is an account that may act (`account_live`: active, not soft-deleted): a
+    soft-deleted or inactive user's memberships stay, and count nowhere, so neither is the owner an organization must
+    keep. In the unlocked reads only (`_lock_owners`'s id read, `_owners_left`), never in a locking statement: InnoDB
+    would lock the users rows it reads too."""
     table, users = Membership.__table__, User.__table__
-    return table.c.user_id.in_(select(users.c.id).where(users.c.is_deleted == false()))
+    live = select(users.c.id).where(users.c.is_active == true(), users.c.is_deleted == false())
+    return table.c.user_id.in_(live)
 
 
 async def _lock_owners(ctx: Context, organization_id: int) -> list[int]:
@@ -505,8 +509,9 @@ class RemoveMember(Action):
     removals of the same person cannot both succeed. The last owner cannot be removed, even by two owners
     removing each other at once: removing an owner first locks every owner membership of the organization
     (`_lock_owners`) and refuses if only one is left, and counts the owners again after the delete
-    (`_owners_left`, for SQLite). Only active, live owner memberships of live users count: a soft-deleted user's
-    owner membership is no owner an organization can rely on, so the last live owner cannot be removed.
+    (`_owners_left`, for SQLite). Only active, live owner memberships of active, live users count: an inactive or
+    soft-deleted user's owner membership is no owner an organization can rely on, so the last live owner cannot be
+    removed.
 
     Lock order: the owner rows are locked in id order and the target is one of them, so the owners are
     locked before the target's own row is (its role is decided from the unlocked read, then re-checked on

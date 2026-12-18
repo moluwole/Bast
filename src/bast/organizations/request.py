@@ -390,7 +390,9 @@ async def resolve_stored_member(user_id: int, org_id: int) -> Actor:
 
 async def _check_organization_live(organization_id: int, actor: Actor) -> None:
     """`CallerDenied` if organization `organization_id` is soft-deleted: one query, in a read-only lookup of its
-    own. An organization that does not exist is left as it was (nothing can be written in it)."""
+    own. An organization that does not exist is left as it was (nothing can be written in it). The same read as
+    `bast.organizations.actions._organization_deleted` (a missing one: refused, as an invalid invitation) and
+    `bast.notifications.sending._organization_deleted` (a missing one: left to the member check)."""
     from bast.models import registry
 
     table = registry.models["Organization"].__table__

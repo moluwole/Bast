@@ -17,7 +17,7 @@ from typing import Any, ClassVar
 import pytest
 import sqlalchemy as sa
 
-from bast import Model, SoftDelete, TestFlag, field
+from bast import HasMany, Model, SoftDelete, TestFlag, field
 from bast._context import Actor, Context, context, system
 from bast.auth import CreatedBy, User, UserStamps
 from bast.database import Database
@@ -61,9 +61,24 @@ class Shapes:
             async def _bast_soft_deleted(self, ctx: Context) -> None:
                 await StNote(text=f"deleted {self.text}").save()
 
+        class StBoard(UserStamps):
+            text: str
+            cards: HasMany["StCard"]
+
+            class Meta:
+                global_model = True
+
+        class StCard(Model):
+            text: str
+            board: StBoard
+
+            class Meta:
+                global_model = True
+
         registry.configure(features=ALL)
         self.Note, self.Task, self.CreatedOnly, self.Item = StNote, StTask, StCreatedOnly, StItem
-        self.all: list[type[Model]] = [StNote, StTask, StCreatedOnly, StItem]
+        self.Board, self.Card = StBoard, StCard
+        self.all: list[type[Model]] = [StNote, StTask, StCreatedOnly, StItem, StBoard, StCard]
 
 
 @pytest.fixture
@@ -562,3 +577,24 @@ async def test_none_set_by_app_code_on_a_saved_row_is_kept(m: Shapes) -> None:
         again.updated_by_id = None  # pyright: ignore[reportAttributeAccessIssue]
         await again.save()
     assert _stamps(await _row(m.Note, note.id)) == (None, None)
+
+
+async def test_a_has_many_changed_in_memory_does_not_move_updated_by(m: Shapes) -> None:
+    """Only the row's own columns count as a change: a has-many collection changed in memory writes nothing to the
+    row, so saving it keeps `updated_by`."""
+    from sqlalchemy.orm.attributes import set_committed_value
+
+    ada, bob = await _user("ada@example.test"), await _user("bob@example.test")
+    async with _as(ada):
+        board = m.Board(text="b")
+        await board.save()
+        card = m.Card(text="c", board_id=board.id)
+        await card.save()
+        board_id, card_id = board.id, card.id
+    async with _as(bob):
+        board = await m.Board.find_or_fail(board_id)
+        set_committed_value(board, "cards", await board.related("cards"))  # the collection, loaded
+        board.cards.append(m.Card(text="in memory only"))
+        await board.save()
+    assert _stamps(await _row(m.Board, board_id)) == (ada, ada)
+    assert (await _row(m.Card, card_id))["text"] == "c"

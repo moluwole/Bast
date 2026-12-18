@@ -283,7 +283,8 @@ curl -s -X POST localhost:8000/api/auth/members/remove -H "Authorization: Bearer
 Who can remove whom:
 
 - An **owner** can remove anyone except the last owner. An organization always keeps at least one owner,
-  even when two owners remove each other at the same moment.
+  even when two owners remove each other at the same moment. Only an owner whose account can sign in counts:
+  an inactive or soft-deleted user's owner membership is not one.
 - An **admin** can remove anyone except an owner. As with granting a role, that includes
   any role your app defines and ranks above `admin`: guard such a role with your own policy.
 - **No user can remove themselves.** Leaving an organization voluntarily is not supported yet.

@@ -526,8 +526,14 @@ async def test_an_invitation_into_a_soft_deleted_org_is_refused_as_an_invalid_on
 
 
 async def owners_world(client: TestClient) -> tuple[Organization, User, User, User]:
-    """Acme's owners: Ada (live), Bo (owner membership soft-deleted), Cy (owner, a soft-deleted user)."""
+    """Acme's owners: Ada (live), Bo (owner membership soft-deleted), Cy (owner, a soft-deleted user), and Dee (owner,
+    an inactive user): only Ada counts."""
     acme, ada, bo, cy = await people(client)
+    dee = await client.users.create(email="dee@example.com", org=acme, role="owner")
+    async with context(actor=SEED, org=None):
+        found = await User.find_or_fail(dee.id)
+        found.is_active = False
+        await found.save()
     async with context(actor=SEED, org=None):
         row = await Membership.where(user_id=bo.id, organization_id=acme.id).first_or_fail()
         row.role = "owner"

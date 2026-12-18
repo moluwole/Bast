@@ -596,7 +596,9 @@ def _stamp(session: Session, ctx: Context | None) -> None:
             continue
         state: InstanceState[Any] = sa_inspect(obj)
         new = state.key is None
-        # Only the row's own columns count: a has-many collection changed in memory (view-only today) is not a change.
+        # Only the row's own columns count: a has-many collection changed in memory is not a change. Bast's has-many
+        # relations are view-only, which record no history, so `include_collections=False` is defensive: it keeps
+        # that so if a writable collection is ever mapped (tests/auth/test_stamps.py pins the behaviour, not the flag).
         if not new and not session.is_modified(obj, include_collections=False):
             continue
         if not resolved:

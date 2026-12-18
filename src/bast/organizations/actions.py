@@ -419,6 +419,20 @@ async def _delete_by_id(ctx: Context, table: Any, ids: list[int], *guards: Colum
         await ctx.session.execute(delete(table).where(table.c.id.in_(ids[start : start + REVOKE_BATCH]), *guards))
 
 
+async def cancel_sent_invitations(ctx: Context, user_id: int) -> None:
+    """Delete the unaccepted invitations `user_id` sent, in every organization (expired or not); accepted ones are
+    history and stay. Run when the user is soft-deleted or restored (`bast.auth.actions.revoke_deleted_account`):
+    an invitation they handed out, to another mailbox of theirs say, is a way back in, so it is revoked with their
+    credentials and a restore does not bring it back. Read by id, then deleted by id, as `_cancel_invitations`."""
+    table = Invitation.__table__
+    found = await ctx.session.execute(
+        select(table.c.id)
+        .where(table.c.invited_by_id == user_id, table.c.accepted_at.is_(None))
+        .order_by(table.c.id)
+    )
+    await _delete_by_id(ctx, table, list(found.scalars().all()), table.c.accepted_at.is_(None))
+
+
 async def _cancel_invitations(ctx: Context, organization_id: int, email: str, user_id: int) -> None:
     """Delete the unaccepted invitations in this organization (expired or not) that are to `email` or that
     `user_id` sent, to any address; accepted ones are history and stay. Removing someone so cancels both

@@ -40,8 +40,9 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   `is_deleted`, so every app must run one migration (see the upgrade guide). They follow `DELETE_MODE`, which is
   `hard` by default, so plain deletes and `remove_member` stay hard unless the app sets `DELETE_MODE=soft`.
   A soft-deleted user is refused everywhere an inactive one is, with the same answer (but a reset token it holds is
-  spent), and loses its sessions, refresh tokens, resets, verification links and MCP tokens at once; its email
-  address stays taken until `force_delete()`. A soft-deleted organization is refused on every door, its realtime
+  spent), and loses its sessions, refresh tokens, resets, verification links, MCP tokens and the unaccepted
+  invitations it sent at once, which a restore does not bring back; its email address stays taken until
+  `force_delete()`. A soft-deleted organization is refused on every door, its realtime
   connections close, its invitations are refused, its scheduled and queued jobs are skipped or denied, and a
   notification sent in it writes and sends nothing; its API keys are refused while it is deleted and come back
   with it. A soft-deleted membership loses access at the next request, and re-adding the member restores the row

@@ -310,7 +310,8 @@ Bast's own `User`, `Organization` and `Membership` are `SoftDelete` models. Each
     - cannot complete a password reset with a token it already holds: the token is spent, so the answer is
       "Invalid or expired reset token". Here it differs from an inactive account, which can still complete one;
     - has its credentials revoked at once: its browser sessions, refresh tokens, open password resets, email
-      verification links and MCP tokens. Its open realtime connections close.
+      verification links and MCP tokens. The invitations it sent that nobody has accepted are deleted, in every
+      organization, so none is a way back in. Its open realtime connections close.
 
     A restore gives none of these back: it revokes them again, so nothing the user held before works, however
     the user was deleted. The user signs in again with their password.

@@ -280,7 +280,8 @@ async def _sign_out_everywhere(
 async def revoke_deleted_account(ctx: Context, user_id: int) -> None:
     """Revoke every credential of `user_id`, whose row this transaction has just flagged soft-deleted or live again
     (the `User._bast_soft_deleted` and `User._bast_restored` hooks): its unused password reset tokens and email
-    verification links are spent, its personal MCP tokens deleted (with `mcp`), then it is signed out everywhere
+    verification links are spent, its personal MCP tokens deleted (with `mcp`), the invitations it sent that nobody
+    accepted deleted, in every organization (with `organizations`), then it is signed out everywhere
     (`_sign_out_everywhere`: every live refresh token revoked, `session_generation` moved on, so every access token
     and every browser session of either store ends at its next use, and `CREDENTIALS_CHANGED`, which closes its
     realtime connections once this commits).
@@ -308,6 +309,10 @@ async def revoke_deleted_account(ctx: Context, user_id: int) -> None:
         from bast.mcp.tokens import delete_user_tokens  # only apps with the `mcp` feature have the table
 
         await delete_user_tokens(ctx, user_id)
+    if "organizations" in get_hooks().features:
+        from bast.organizations.actions import cancel_sent_invitations  # organizations imports this module
+
+        await cancel_sent_invitations(ctx, user_id)
     await _sign_out_everywhere(ctx, user_id)
 
 

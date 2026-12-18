@@ -381,6 +381,35 @@ async def test_a_soft_deleted_users_invitation_is_refused_as_an_inactive_users(c
         assert deleted.message == "This account is disabled", via
 
 
+async def test_a_soft_deleted_users_sent_invitations_are_revoked_and_a_restore_does_not_bring_them_back(
+    client: TestClient,
+) -> None:
+    """The invitations a user sent and nobody accepted stop working when the user is soft-deleted (they were a way
+    back in, to another mailbox of theirs, say), and stay dead after a restore. Another member's stay."""
+    from datetime import UTC, datetime, timedelta
+
+    from bast.auth import new_opaque_token
+    from bast.organizations import Invitation
+
+    org, ada, bo = await users(client)
+    assert org is not None
+    tokens: dict[int, str] = {}
+    async with context(actor=SEED, org=None):
+        for inviter, email in ((ada.id, "ada.other@example.com"), (bo.id, "bo.friend@example.com")):
+            plaintext, token_hash = new_opaque_token()
+            tokens[inviter] = plaintext
+            await Invitation(
+                organization_id=org, email=email, role="admin", token_hash=token_hash,
+                expires_at=datetime.now(UTC) + timedelta(days=1), invited_by_id=inviter,
+            ).save()
+    await soft_delete(ada.id)
+    await restore(ada.id)
+    payload = {"password": PASSWORD, "name": "Someone"}
+    refused = await client.anonymous().call("accept_invitation", {"token": tokens[ada.id], **payload})
+    assert (refused.error, refused.message) == ("validation_error", "Invalid or expired invitation")
+    (await client.anonymous().call("accept_invitation", {"token": tokens[bo.id], **payload})).ok()
+
+
 # --- the email.verified policy ------------------------------------------------------------------------
 
 

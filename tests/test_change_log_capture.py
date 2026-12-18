@@ -36,6 +36,10 @@ class Models:
     item: Any = None
     thing: Any = None
     plain: Any = None
+    parent: Any = None
+    child: Any = None
+    counter: Any = None
+    memo: Any = None
 
 
 def define() -> None:
@@ -56,7 +60,35 @@ def define() -> None:
         class Meta:
             global_model = True
 
+    class Parent(bast.ChangeLogged):
+        title: str
+
+        class Meta:
+            global_model = True
+
+    class Child(bast.ChangeLogged):
+        label: str
+        parent: Parent
+
+        class Meta:
+            global_model = True
+
+    class Counter(bast.ChangeLogged):
+        n: int = 0
+        is_deleted: bool = False  # its own column: the model is not a SoftDelete one
+        body: str = ""
+
+        class Meta:
+            global_model = True
+
     Models.item, Models.thing, Models.plain = Item, Thing, Plain
+    class Memo(bast.SoftDelete, bast.ChangeLogged):
+        title: str
+
+        class Meta:
+            global_model = True
+
+    Models.parent, Models.child, Models.counter, Models.memo = Parent, Child, Counter, Memo
 
 
 @pytest.fixture
@@ -247,7 +279,35 @@ async def test_update_of_expired_record_records_saved_before(build: Build) -> No
         updated = (await _entries())[-1]
     assert updated.changes == {"before": {"label": "old"}, "after": {"label": "new"}}
     # One SELECT reads the saved label (SQLAlchemy's own reload of the expired id for its UPDATE is another).
-    assert sum(statement.lstrip().startswith("SELECT things.label") for statement in statements.sent) == 1
+    assert len(_saved_reads(statements.sent, "things")) == 1
+
+
+def _saved_reads(sent: list[str], table: str) -> list[str]:
+    """The statements that read saved values for the change log: one `id IN (...)` SELECT per model."""
+    return [statement for statement in sent if f"FROM {table} WHERE {table}.id IN" in " ".join(statement.split())]
+
+
+async def test_expired_rows_of_one_model_read_with_one_select(build: Build) -> None:
+    async with build() as app:
+        async with context(actor=USER, org=None):
+            things = [Models.thing(label=f"old {n}") for n in range(50)]
+            for thing in things:
+                await thing.save()
+        ids = [thing.id for thing in things]
+        async with context(actor=USER, org=None) as ctx:
+            loaded = [await Models.thing.find_or_fail(one_id) for one_id in ids]
+            for thing in loaded:
+                ctx.session.expire(thing, ["label"])
+                thing.label = f"new {thing.id}"
+            statements = Statements(app)
+            try:
+                await ctx.session.flush()
+            finally:
+                statements.close()
+        updated = [entry for entry in await _entries() if entry.action == "updated"]
+    assert len(updated) == 50
+    assert all(entry.changes["before"]["label"].startswith("old ") for entry in updated)
+    assert len(_saved_reads(statements.sent, "things")) == 1
 
 
 async def test_setting_expired_attribute_does_not_load(build: Build) -> None:
@@ -376,3 +436,130 @@ def test_exported() -> None:
 
     assert bast.ChangeLogged is ChangeLogged
     assert "ChangeLogged" in bast.__all__
+
+
+async def _parent_and_child() -> tuple[int, int, int]:
+    async with context(actor=USER, org=None):
+        first, second = Models.parent(title="first"), Models.parent(title="second")
+        await first.save()
+        await second.save()
+        child = Models.child(label="x", parent=first)
+        await child.save()
+        return first.id, second.id, child.id
+
+
+async def test_reparenting_by_relation_records_the_key_column(build: Build) -> None:
+    async with build():
+        first, second, child_id = await _parent_and_child()
+        async with context(actor=USER, org=None):
+            child = await Models.child.find_or_fail(child_id)
+            child.parent = await Models.parent.find_or_fail(second)
+            await child.save()
+        updated = [entry for entry in await _entries() if entry.action == "updated"]
+    assert [entry.changes for entry in updated] == [{"before": {"parent_id": first}, "after": {"parent_id": second}}]
+
+
+async def test_reparenting_with_a_column_records_both(build: Build) -> None:
+    async with build():
+        first, second, child_id = await _parent_and_child()
+        async with context(actor=USER, org=None):
+            child = await Models.child.find_or_fail(child_id)
+            child.parent = await Models.parent.find_or_fail(second)
+            child.label = "y"
+            await child.save()
+        [updated] = [entry for entry in await _entries() if entry.action == "updated"]
+    assert updated.changes == {"before": {"label": "x", "parent_id": first}, "after": {"label": "y", "parent_id": second}}
+
+
+async def test_column_set_to_sql_expression_records_computed(build: Build) -> None:
+    async with build():
+        async with context(actor=USER, org=None):
+            counter = Models.counter(n=1)
+            await counter.save()
+        async with context(actor=USER, org=None):
+            counter = await Models.counter.find_or_fail(counter.id)
+            counter.n = Models.counter.__table__.c.n + 1
+            await counter.save()
+        [updated] = [entry for entry in await _entries() if entry.action == "updated"]
+    assert updated.changes == {"before": {"n": 1}, "after": {"n": "[computed by the database]"}}
+
+
+async def test_own_is_deleted_column_recorded_on_plain_change_logged_model(build: Build) -> None:
+    async with build():
+        async with context(actor=USER, org=None):
+            counter = Models.counter()
+            await counter.save()
+        async with context(actor=USER, org=None):
+            counter = await Models.counter.find_or_fail(counter.id)
+            counter.is_deleted = True
+            await counter.save()
+        [updated] = [entry for entry in await _entries() if entry.action == "updated"]
+    assert updated.changes == {"before": {"is_deleted": False}, "after": {"is_deleted": True}}
+
+
+async def test_long_value_recorded_as_its_length(build: Build) -> None:
+    async with build():
+        async with context(actor=USER, org=None):
+            counter = Models.counter(body="z" * 20_000)
+            await counter.save()
+        [created] = await _entries()
+    assert created.changes["after"]["body"] == "[20,000 characters]"
+
+
+async def test_failed_flush_leaves_no_notes_for_the_next(build: Build) -> None:
+    async with build():
+        async with context(actor=USER, org=None) as ctx:
+            with pytest.raises(sa.exc.IntegrityError):
+                async with ctx.session.begin_nested():
+                    ctx.session.add(Models.thing(label="rolled back"))
+                    ctx.session.add(Models.thing(label=None))  # NOT NULL: the flush fails after the noting
+                    await ctx.session.flush()
+            await Models.thing(label="good").save()
+        entries = await _entries()
+    assert [(entry.action, entry.changes["after"]["label"]) for entry in entries] == [("created", "good")]
+
+
+def test_no_change_logged_model_means_no_capture(fresh_process: None) -> None:
+    class OnlyPlain(Model):
+        label: str
+
+        class Meta:
+            global_model = True
+
+    app = Bast(features=FEATURES, settings=Settings(database_url="sqlite+aiosqlite://", app_key=SECRET))
+    app.database  # configures the models
+    assert registry.has_change_logged() is False
+
+
+async def test_a_change_logged_model_turns_capture_on(build: Build) -> None:
+    async with build():
+        assert registry.has_change_logged() is True
+
+
+async def test_flag_set_by_hand_to_its_saved_value_on_expired_row_writes_nothing(build: Build) -> None:
+    async with build():
+        async with context(actor=USER, org=None):
+            memo = Models.memo(title="m")
+            await memo.save()
+            await memo.soft_delete()
+        async with context(actor=USER, org=None) as ctx:
+            [memo] = await Models.memo.query().only_deleted().get()
+            ctx.session.expire(memo)
+            memo.is_deleted = True  # already True in the database
+            await ctx.session.flush()
+        actions = [entry.action for entry in await _entries()]
+    assert actions == ["created", "soft_deleted"]
+
+
+async def test_flag_flipped_by_hand_on_expired_row_still_recorded(build: Build) -> None:
+    async with build():
+        async with context(actor=USER, org=None):
+            memo = Models.memo(title="m")
+            await memo.save()
+        async with context(actor=USER, org=None) as ctx:
+            memo = await Models.memo.find_or_fail(memo.id)
+            ctx.session.expire(memo)
+            memo.is_deleted = True
+            await ctx.session.flush()
+        actions = [entry.action for entry in await _entries()]
+    assert actions == ["created", "soft_deleted"]

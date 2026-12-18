@@ -6,6 +6,7 @@ from bast._context import context, system
 from bast.auth.models import User
 from bast.change_log import ChangeEntry
 from bast.database import Database
+from bast.models.changes import permit_insert
 from bast.organizations import Organization
 
 SYSTEM = system("test")
@@ -17,6 +18,7 @@ async def _entry_for(actor_id: str, organization_id: int | None) -> int:
             action="updated", target_type="notes", target_id=1, organization_id=organization_id, actor_type="user",
             actor_id=actor_id, via="internal", changes={"before": {}, "after": {}}, metadata={},
         )
+        permit_insert(entry)  # as record_event marks the entries it builds
         await entry.save()
         return entry.id
 

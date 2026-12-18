@@ -23,11 +23,11 @@ A `ChangeLogged` model's rows are recorded by every flush that writes them, howe
 """
 
 import logging
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, ClassVar, Final
 
-from sqlalchemy import event, insert, select
+from sqlalchemy import event, insert, or_, select
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.orm import InstanceState, Session, SessionTransaction, UOWTransaction
 
@@ -35,6 +35,7 @@ from bast._context import Context
 from bast.database.engine import BastSession
 from bast.errors import ConfigurationError, MissingContextError
 from bast.models.base import Model
+from bast.models.query import Query
 from bast.models.soft_delete import is_soft_delete
 
 NOTED: Final = "bast_changes"
@@ -92,16 +93,34 @@ def is_append_only(model: type[Model]) -> bool:
     return bool(getattr(model, "_bast_append_only", False))
 
 
+def _written_by_bast_only(model: type[Model]) -> bool:
+    return bool(getattr(model, "_bast_written_by_bast", False))
+
+
+def permit_insert(record: Model) -> None:
+    """Let one new row of a model only Bast writes (`_bast_written_by_bast`) be inserted: `bast.change_log`'s
+    `record_event` marks the entry it built."""
+    record.__dict__["_bast_insert_permitted"] = True
+
+
+def _refused_insert(model: type[Model]) -> ConfigurationError:
+    return ConfigurationError(f"{model.__name__} rows are written by Bast only: record a business event with record_event()")
+
+
 class AppendOnly(Model, abstract=True):
     """A model whose saved rows are never changed or deleted: `save()` of a saved row and `delete()` raise
-    `ConfigurationError`, and so does a flush that would update or delete one."""
+    `ConfigurationError`, and so does a flush that would update or delete one. With `_bast_written_by_bast`, a new row
+    is refused too unless Bast built it (`permit_insert`), so app code cannot write one by hand."""
 
     _bast_append_only: ClassVar[bool] = True
+    _bast_written_by_bast: ClassVar[bool] = False
 
     async def save(self) -> None:
         """Insert this new row; a saved one is never written again (`ConfigurationError`)."""
         if is_saved(self):
             raise _refusal(type(self))
+        if _written_by_bast_only(type(self)) and not self.__dict__.get("_bast_insert_permitted"):
+            raise _refused_insert(type(self))
         await super().save()
 
     async def delete(self) -> None:
@@ -110,6 +129,13 @@ class AppendOnly(Model, abstract=True):
 
 
 def _refuse_append_only_changes(session: Session, flush_context: UOWTransaction, instances: Any) -> None:
+    for obj in session.new:
+        if (
+            isinstance(obj, Model)
+            and _written_by_bast_only(type(obj))
+            and not obj.__dict__.get("_bast_insert_permitted")
+        ):
+            raise _refused_insert(type(obj))
     for obj in session.deleted:
         if isinstance(obj, Model) and is_append_only(type(obj)):
             raise _refusal(type(obj))
@@ -119,6 +145,19 @@ def _refuse_append_only_changes(session: Session, flush_context: UOWTransaction,
 
 
 event.listen(BastSession, "before_flush", _refuse_append_only_changes)
+
+
+def in_organization_or_none[M: Model](query: Query[M], organization_id: int) -> Query[M]:
+    """`query` narrowed to rows of organization `organization_id` or of none (`organization_id IS NULL`)."""
+    column = query.model.__table__.c.organization_id
+    condition = or_(column == organization_id, column.is_(None))
+    return Query(
+        query.model,
+        query._conditions + (condition,),  # pyright: ignore[reportPrivateUsage]
+        query._ordering,  # pyright: ignore[reportPrivateUsage]
+        query._limit,  # pyright: ignore[reportPrivateUsage]
+        query._deleted,  # pyright: ignore[reportPrivateUsage]
+    )
 
 
 def is_change_logged(model: type[Model]) -> bool:
@@ -138,6 +177,13 @@ class ChangeLogged(Model, abstract=True):
         super().__init_subclass__(**kwargs)
 
 
+READ_CHUNK: Final = 500
+"""Rows per SELECT when saved values not in memory are read (`_load_saved`), within every database's bind limit."""
+
+COMPUTED: Final = "[computed by the database]"
+"""An updated column's new value when it was set to a SQL expression: the flush wrote it, and it is not in memory."""
+
+
 @dataclass
 class _Noted:
     action: str
@@ -147,35 +193,68 @@ class _Noted:
     before: dict[str, Any] | None
 
 
+def _unrecorded(model: type[Model]) -> frozenset[str]:
+    """The columns `model`'s entries never record: the timestamps, and a soft-delete model's flag (its flip is the
+    action)."""
+    return UNRECORDED if is_soft_delete(model) else UNRECORDED - {"is_deleted"}
+
+
 def _columns(model: type[Model]) -> list[str]:
-    return [key for key in model.__table__.c.keys() if key not in UNRECORDED]
+    left_out = _unrecorded(model)
+    return [key for key in model.__table__.c.keys() if key not in left_out]
+
+
+def _changed_columns(model: type[Model], state: InstanceState[Any]) -> list[str]:
+    """The columns a flush of `state` writes: those set since it was loaded, and the key column of each belongs-to
+    assigned a record (written to the column by the flush only, so its own history is still empty)."""
+    columns = set(model.__table__.c.keys())
+    changed = [attr.key for attr in state.attrs if attr.key in columns and attr.history.has_changes()]
+    for relation in model.__bast__.relations.values():
+        column = relation.column
+        if relation.kind != "belongs_to" or column is None or column in changed or relation.name not in state.attrs:
+            continue
+        if state.attrs[relation.name].history.has_changes():
+            changed.append(column)
+    return changed
 
 
 def note_changes(session: Session, ctx: Context | None) -> None:
     """Note every row of a `ChangeLogged` model the flush is about to write, with its saved values (see the module
     docstring). Run once every check let the flush through."""
     session.info.pop(NOTED, None)  # a flush that failed after noting left its changes behind
-    noted: list[_Noted] = []
     deleted = set(session.deleted)
+    created: list[_Noted] = []
+    reads: list[tuple[str, InstanceState[Any], list[str] | None, list[str]]] = []  # action, state, keys, to read
     for obj in session.new:
         if isinstance(obj, Model) and is_change_logged(type(obj)):
-            noted.append(_Noted("created", sa_inspect(obj), None, None))
+            created.append(_Noted("created", sa_inspect(obj), None, None))
     for obj in deleted:
         if isinstance(obj, Model) and is_change_logged(type(obj)):
-            state: InstanceState[Any] = sa_inspect(obj)
-            noted.append(_Noted("deleted", state, None, _saved(session, state, _columns(type(obj)))))
+            reads.append(("deleted", sa_inspect(obj), None, _columns(type(obj))))
     for obj in session.dirty:
         if not isinstance(obj, Model) or not is_change_logged(type(obj)) or obj in deleted:
             continue
-        state = sa_inspect(obj)
-        columns = set(type(obj).__table__.c.keys())
-        changed = [attr.key for attr in state.attrs if attr.key in columns and attr.history.has_changes()]
-        action = "updated"
-        if "is_deleted" in changed and is_soft_delete(type(obj)):
-            action = "soft_deleted" if state.dict.get("is_deleted") else "restored"
-        keys = [key for key in changed if key not in UNRECORDED]
-        if keys or action != "updated":
-            noted.append(_Noted(action, state, keys, _saved(session, state, keys)))
+        model = type(obj)
+        state: InstanceState[Any] = sa_inspect(obj)
+        changed = _changed_columns(model, state)
+        left_out = _unrecorded(model)
+        keys = [key for key in changed if key not in left_out]
+        flip = "is_deleted" in changed and is_soft_delete(model)
+        if keys or flip:
+            reads.append(("flip" if flip else "updated", state, keys, [*keys, "is_deleted"] if flip else keys))
+    saved = _load_saved(session, [(state, wanted) for _, state, _, wanted in reads])
+    noted = list(created)
+    for (action, state, keys, _), values in zip(reads, saved, strict=True):
+        if action == "flip":
+            now = bool(state.dict.get("is_deleted"))
+            was = values.pop("is_deleted", None)
+            if was is not None and bool(was) == now:  # set to what it already was (an expired row): no flip
+                action = "updated"
+                if not keys:
+                    continue
+            else:
+                action = "soft_deleted" if now else "restored"
+        noted.append(_Noted(action, state, keys, values))
     if not noted:
         return
     if ctx is None:
@@ -183,26 +262,42 @@ def note_changes(session: Session, ctx: Context | None) -> None:
     session.info[NOTED] = (ctx, noted)
 
 
-def _saved(session: Session, state: InstanceState[Any], keys: Sequence[str]) -> dict[str, Any]:
-    """The saved values of `keys` of a saved row: from memory where they are there, the rest read in one SELECT
-    (a row gone since it was loaded keeps only those in memory: its flush fails anyway)."""
-    values: dict[str, Any] = {}
-    missing: list[str] = []
-    for key in keys:
-        history = state.attrs[key].history
-        if history.deleted:
-            values[key] = history.deleted[0]
-        elif history.unchanged:
-            values[key] = history.unchanged[0]
-        else:
-            missing.append(key)
-    if missing and state.key is not None:
-        table = state.class_.__table__
-        with session.no_autoflush:
-            row = session.execute(select(*(table.c[key] for key in missing)).where(table.c.id == state.key[1][0])).one_or_none()
-        if row is not None:
-            values.update(zip(missing, row, strict=True))
-    return {key: values[key] for key in keys if key in values}
+def _load_saved(session: Session, wanted: list[tuple[InstanceState[Any], list[str]]]) -> list[dict[str, Any]]:
+    """The saved values of the columns each saved row wants: from memory where they are there, the rest read with
+    one SELECT per model (an `IN` list, `READ_CHUNK` rows at a time). A row gone since it was loaded keeps only those
+    in memory: its flush fails anyway."""
+    found: list[dict[str, Any]] = []
+    missing: dict[type[Model], dict[Any, list[str]]] = {}
+    for state, keys in wanted:
+        values: dict[str, Any] = {}
+        for key in keys:
+            history = state.attrs[key].history
+            if history.deleted:
+                values[key] = history.deleted[0]
+            elif history.unchanged:
+                values[key] = history.unchanged[0]
+            elif state.key is not None:
+                missing.setdefault(state.class_, {}).setdefault(state.key[1][0], []).append(key)
+        found.append(values)
+    loaded: dict[tuple[type[Model], Any], dict[str, Any]] = {}
+    for model, by_id in missing.items():
+        table = model.__table__
+        names = list(dict.fromkeys(key for keys in by_id.values() for key in keys))
+        ids = list(by_id)
+        for start in range(0, len(ids), READ_CHUNK):
+            chunk = ids[start : start + READ_CHUNK]
+            with session.no_autoflush:
+                rows = session.execute(select(table.c.id, *(table.c[name] for name in names)).where(table.c.id.in_(chunk)))
+            for row in rows:
+                loaded[(model, row[0])] = dict(zip(names, row[1:], strict=True))
+    if loaded:
+        for (state, keys), values in zip(wanted, found, strict=True):
+            if state.key is None:
+                continue
+            row = loaded.get((state.class_, state.key[1][0]))
+            if row is not None:
+                values.update({key: row[key] for key in keys if key not in values and key in row})
+    return [{key: values[key] for key in keys if key in values} for (_, keys), values in zip(wanted, found, strict=True)]
 
 
 def write_noted(session: Session, flush_context: UOWTransaction) -> None:
@@ -229,8 +324,10 @@ def _change(ctx: Context, item: _Noted) -> Change:
     target_id = state.key[1][0] if state.key is not None else state.dict.get("id")
     after: dict[str, Any] | None = None
     if item.action != "deleted":
-        keys = _columns(model) if item.keys is None else item.keys
-        after = {key: state.dict[key] for key in keys if key in state.dict}
+        if item.keys is None:
+            after = {key: state.dict[key] for key in _columns(model) if key in state.dict}
+        else:  # a column set to a SQL expression is expired by the flush: its value is the database's
+            after = {key: state.dict[key] if key in state.dict else COMPUTED for key in item.keys}
     organization_id = ctx.organization_id if model.__bast__.tenant else None  # the flush checked the row is in it
     return Change(item.action, model, target_id, organization_id, item.before, after)
 

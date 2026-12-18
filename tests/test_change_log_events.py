@@ -210,3 +210,62 @@ async def test_log_line(database: Database, caplog: pytest.LogCaptureFixture) ->
         "change action=export.started target_type= target_id=None organization_id=None actor_type=user actor_id=42"
     ]
     assert "secret-plans" not in caplog.text
+
+
+@pytest.mark.parametrize("action", [["invite.sent"], {"a": 1}, 7, None])
+async def test_action_not_a_string_refused(database: Database, action: object) -> None:
+    async with context(actor=USER, org=None):
+        with pytest.raises(InvalidInput):
+            await record_event(action)  # pyright: ignore[reportArgumentType]
+
+
+async def test_non_finite_numbers_kept_by_name(database: Database) -> None:
+    async with context(actor=USER, org=None):
+        await record_event("import.scored", metadata={"score": float("nan"), "top": float("inf"), "deep": [float("-inf")]})
+    [entry] = await _entries()
+    assert entry.metadata == {"score": "nan", "top": "inf", "deep": ["-inf"]}
+
+
+@pytest.mark.parametrize("value", [b"raw", object(), {1, 2}])
+async def test_values_that_are_not_json_refused(database: Database, value: object) -> None:
+    async with context(actor=USER, org=None):
+        with pytest.raises(InvalidInput, match="JSON"):
+            await record_event("import.started", metadata={"value": value})
+        with pytest.raises(InvalidInput, match="JSON"):
+            await record_event("import.started", after={"value": value})
+    assert await _entries() == []
+
+
+async def test_long_value_kept_as_its_length(database: Database) -> None:
+    async with context(actor=USER, org=None):
+        await record_event("import.started", metadata={"note": "x" * 10_001, "short": "y" * 10_000})
+    [entry] = await _entries()
+    assert entry.metadata == {"note": "[10,001 characters]", "short": "y" * 10_000}
+
+
+async def test_long_user_agent_and_address_cut_to_their_columns(database: Database) -> None:
+    async with context(actor=USER, org=None) as ctx:
+        ctx.user_agent = "A" * 300
+        ctx.client_address = "b" * 60
+        await record_event("export.started")
+    [entry] = await _entries()
+    assert entry.user_agent == "A" * 256
+    assert entry.client_address == "b" * 45
+
+
+async def test_for_record_of_global_row_keeps_other_orgs_events_out(database: Database) -> None:
+    acme, other = await _org("acme"), await _org("other")
+    user = await _user()
+    async with context(actor=USER, org=acme):
+        await record_event("plan.discussed", user, metadata={"note": "acme private"})
+    async with context(actor=USER, org=other):
+        await record_event("plan.discussed", user)
+        seen_by_other = await ChangeEntry.for_record(user).get()
+    async with context(actor=USER, org=acme):
+        seen_by_acme = await ChangeEntry.for_record(user).get()
+    async with context(actor=SYSTEM, org=None):
+        seen_by_system = await ChangeEntry.for_record(user).get()
+    created = [entry.organization_id for entry in seen_by_system if entry.action == "plan.discussed"]
+    assert sorted(created) == sorted([acme, other])
+    assert [entry.organization_id for entry in seen_by_other if entry.action == "plan.discussed"] == [other]
+    assert [entry.organization_id for entry in seen_by_acme if entry.action == "plan.discussed"] == [acme]

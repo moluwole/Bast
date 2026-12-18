@@ -21,8 +21,10 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   transaction, so a rolled-back change, a failed action or a soft delete's rolled-back hook leaves none. Each names
   the context's actor, the door, the caller's address and its `User-Agent`; a tenant row's entry carries its
   organization and a global row's none. `record_event()` records a business event in the caller's transaction, in
-  the context's organization only. Bast refuses to change or delete an entry, and triggers refuse a raw `UPDATE` or
-  `DELETE` on every database. Raw SQL, bulk statements and `on_delete` actions are not captured. See
+  the context's organization only; `ChangeEntry.for_record()` shows an organization only its own entries and those
+  of none. Bast refuses to change or delete an entry, or to save one built by hand, and triggers refuse a raw
+  `UPDATE` or `DELETE` on every database. A value longer than 10,000 characters of JSON is kept as its length. Raw
+  SQL, bulk statements and `on_delete` actions are not captured. See
   [Record changes in the change log](https://bast.readthedocs.io/en/latest/how-to/change-log/).
 - **`ctx.user_agent`** (17tnw2bu95x): the caller's `User-Agent` header on every door (REST, GraphQL, MCP, the
   WebSocket handshake and pages), cut to 256 characters; `None` for a job, a script and an internal call, and for a
@@ -317,11 +319,13 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 ### Changed
 
 - **The audit log redacts more key names** (17tnw2bu95x). An audited input, or a value at any depth inside one, whose
-  key contains `reset_code`, `recovery_code`, `backup_code`, `mfa_code`, `totp`, `invite_link`, `link_token` or
-  `signature` (the `_` optional, any case), or whose name ends in the word `mac` or `hmac` (`mac`, `request_mac`,
-  `requestMac`, `X-Mac`), is now recorded as `"[redacted]"`. An app that audits a field under one of these names sees
-  its value turn into `"[redacted]"`. A bare `code`, `sku_code`, `machine`, `macro` and `mac_address` are not
-  redacted. The change log masks by the same rule.
+  key contains `reset_code`, `recovery_code`, `backup_code`, `mfa_code`, `totp`, `invite_link`, `link_token`,
+  `signature` (the `_` optional, any case), `passphrase`, `passcode` or `bearer`, whose name ends in the word `mac`,
+  `hmac`, `mac_key` or `hmac_key` (`mac`, `request_mac`, `webhook_mac`, `requestMac`, `X-Mac`, `macKey`), or that has
+  `auth` or `otp` as a whole word (`auth`, `basic_auth`, `otp_seed`), is now recorded as `"[redacted]"`. An app that
+  audits a field under one of these names sees its value turn into `"[redacted]"`. A bare `code`, `sku_code`,
+  `machine`, `macro`, `mac_address`, `author`, `authority` and `pin_code` are not redacted. The change log masks by
+  the same rule.
 - **The `email.verified` policy refuses an inactive user** (17tnw2bu95x), as it refuses a soft-deleted one. It
   read only `email_verified` before. Inactive callers are refused before any policy runs, so only code that calls
   `bast.auth.is_verified` itself sees the change.

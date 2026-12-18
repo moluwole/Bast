@@ -13,6 +13,7 @@ from bast._context import context, current_context, system
 from bast.change_log import APPEND_ONLY, AUTOMATIC_ACTIONS, ChangeEntry
 from bast.database import Database
 from bast.errors import ConfigurationError
+from bast.models.changes import permit_insert
 from bast.organizations import Organization
 from bast.testing.database import empty_tables
 
@@ -32,7 +33,9 @@ def _entry(**overrides: object) -> ChangeEntry:
         "metadata": {},
     }
     values.update(overrides)
-    return ChangeEntry(**values)
+    entry = ChangeEntry(**values)
+    permit_insert(entry)  # as record_event marks the entries it builds
+    return entry
 
 
 async def _saved(**overrides: object) -> int:
@@ -53,6 +56,35 @@ def test_exported_from_bast() -> None:
 
     assert bast.ChangeEntry is ChangeEntry
     assert "ChangeEntry" in bast.__all__
+
+
+async def test_hand_built_entry_refused(database: Database) -> None:
+    async with context(actor=SYSTEM, org=None):
+        entry = ChangeEntry(
+            action="deleted", target_type="products", target_id=7, organization_id=None, actor_type="user",
+            actor_id="999", via="internal", changes={"before": {}, "after": {}}, metadata={},
+        )
+        with pytest.raises(ConfigurationError, match="written by Bast only"):
+            await entry.save()
+    assert await _count() == 0
+
+
+async def test_hand_built_entry_added_to_session_refused(database: Database) -> None:
+    with pytest.raises(ConfigurationError, match="written by Bast only"):
+        async with context(actor=SYSTEM, org=None) as ctx:
+            ctx.session.add(
+                ChangeEntry(
+                    action="deleted", target_type="products", target_id=7, organization_id=None, actor_type="user",
+                    actor_id="999", via="internal", changes={"before": {}, "after": {}}, metadata={},
+                )
+            )
+            await ctx.session.flush()
+    assert await _count() == 0
+
+
+async def _count() -> int:
+    async with context(actor=SYSTEM, org=None):
+        return len(await ChangeEntry.query().get())
 
 
 def test_change_entry_not_exposed() -> None:
@@ -125,7 +157,7 @@ async def test_refused_change_fails_the_commit(database: Database) -> None:
 
 async def test_raw_update_refused_by_database(database: Database) -> None:
     entry_id = await _saved()
-    with pytest.raises(DBAPIError):
+    with pytest.raises(DBAPIError, match="bast_changes is append-only"):
         async with database.engine.begin() as conn:
             await conn.execute(sa.text("UPDATE bast_changes SET actor_id = NULL WHERE id = :id"), {"id": entry_id})
     async with context(actor=SYSTEM, org=None):
@@ -135,11 +167,29 @@ async def test_raw_update_refused_by_database(database: Database) -> None:
 
 async def test_raw_delete_refused_by_database(database: Database) -> None:
     entry_id = await _saved()
-    with pytest.raises(DBAPIError):
+    with pytest.raises(DBAPIError, match="bast_changes is append-only"):
         async with database.engine.begin() as conn:
             await conn.execute(sa.text("DELETE FROM bast_changes WHERE id = :id"), {"id": entry_id})
     async with context(actor=SYSTEM, org=None):
         assert await ChangeEntry.find(entry_id) is not None
+
+
+async def test_sqlite_insert_or_replace_refused(database: Database) -> None:
+    if database.engine.dialect.name != "sqlite":
+        pytest.skip("INSERT OR REPLACE is SQLite's")
+    entry_id = await _saved()
+    with pytest.raises(DBAPIError, match="bast_changes is append-only"):
+        async with database.engine.begin() as conn:
+            await conn.execute(
+                sa.text(
+                    "INSERT OR REPLACE INTO bast_changes (id, created_at, action, target_type, actor_type, via, changes,"
+                    " metadata) VALUES (:id, CURRENT_TIMESTAMP, 'rewritten', 'x', 'user', 'internal', '{}', '{}')"
+                ),
+                {"id": entry_id},
+            )
+    async with context(actor=SYSTEM, org=None):
+        entry = await ChangeEntry.find(entry_id)
+    assert entry is not None and entry.action == "updated"
 
 
 async def _org(slug: str) -> int:
@@ -179,6 +229,6 @@ async def test_empty_tables_clears_changes_and_keeps_triggers(database: Database
     async with context(actor=SYSTEM, org=None):
         assert await ChangeEntry.query().count() == 0
     entry_id = await _saved()
-    with pytest.raises(DBAPIError):
+    with pytest.raises(DBAPIError, match="bast_changes is append-only"):
         async with database.engine.begin() as conn:
             await conn.execute(sa.text("DELETE FROM bast_changes WHERE id = :id"), {"id": entry_id})

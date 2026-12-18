@@ -16,7 +16,7 @@ questions:
 ## Before you start
 
 - An app with the `database` and `audit` features on.
-- A migration, once: the `audit` feature adds the `bast_changes` table and two triggers. Run
+- A migration, once: the `audit` feature adds the `bast_changes` table and its triggers. Run
   `panther migration:create` and `panther migration:run`. On MySQL with binary logging on, the migration needs
   `log_bin_trust_function_creators` set, or a user with `SUPER`, to create the triggers.
 
@@ -37,23 +37,33 @@ questions:
         supplier_code: str | None = field(hidden=True, default=None)
     ```
 
-    A model that does not inherit it costs nothing: the flush does not look for changes until a model that logs is
-    mapped, and even then no statement runs for a model that does not log. `ChangeLogged` needs the `audit` feature:
-    without it the app refuses to start.
+    A model that does not inherit it costs no statement and no per-row work: the flush does not look for changes
+    until a model that logs is mapped, and even then it only skips past the rows of models that do not log.
+    `ChangeLogged` needs the `audit` feature: without it the app refuses to start.
+
+    A logged save costs one more statement per flush, the `INSERT` of its entries. Saving a row whose old values are
+    not in memory (expired after a commit, then set without being read) adds one `SELECT` per model in the flush to
+    read them, whatever the number of rows.
 
 2. **Read what each save records.** Each entry's `action` says what happened:
 
     | `action` | when | `changes` |
     |---|---|---|
     | `created` | a new row is inserted | `after`: every column |
-    | `updated` | a saved row's columns change | `before` and `after`: only the columns that changed |
+    | `updated` | a saved row's columns change, a belongs-to set to another record included | `before` and `after`: only the columns that changed |
     | `deleted` | a row is removed (`delete()` under `DELETE_MODE=hard`, `force_delete()`) | `before`: every column |
     | `soft_deleted` | `soft_delete()`, or `delete()` under `DELETE_MODE=soft` | the other columns changed with it, usually none |
     | `restored` | `restore()` | the other columns changed with it, usually none |
 
-    A save that changes nothing records nothing. So does a save that changes only `updated_at`: `created_at`,
-    `updated_at` and `is_deleted` are never recorded (the flip of `is_deleted` is the action). Soft-deleting a deleted
-    row, or restoring a live one, records nothing either.
+    A save that changes nothing records nothing. So does a save that changes only `updated_at`: `created_at` and
+    `updated_at` are never recorded. Soft-deleting a deleted row, or restoring a live one, records nothing either.
+
+    On a `SoftDelete` model, `is_deleted` is never in `before` or `after` either: the action says it flipped. Don't
+    look for it in `changes`; a plain soft delete's `changes` is `{"before": {}, "after": {}}`. A model that is not a
+    `SoftDelete` one and has its own `is_deleted` column records it like any other.
+
+    A column set to a SQL expression (`counter.n = Counter.__table__.c.n + 1`) records `"[computed by the database]"`
+    as its new value: the flush wrote it, and Bast does not read it back.
 
 3. **Know what is masked.** Values are compared first and masked after, so a changed secret still shows as changed:
 
@@ -62,6 +72,10 @@ questions:
       audit log masks), at any depth of a JSON column, shows as `"[redacted]"`.
 
     Models cannot declare `SecretStr` or Bast's password field types, so a secret is either hidden or secret-named.
+    Mark a secret column `hidden=True` rather than rely on its name: names catch only what they spell.
+
+    A value whose JSON is longer than 10,000 characters is kept as its length only (`"[12,345 characters]"`), since
+    an entry can never be shrunk.
 
 ## Record a business event
 
@@ -78,10 +92,14 @@ questions:
     ```
 
     - `action` is 1 to 64 ASCII letters, digits and `_.:-`, starting with a letter. The five automatic names above are
-      refused, so no app can forge a row change. Upper-case names such as `INVITE_SENT` are fine.
+      refused, and a `ChangeEntry` built by hand cannot be saved (`ConfigurationError`), so no app can forge a row
+      change. Upper-case names such as `INVITE_SENT` are fine.
     - `target` is a saved record, or `None` for an event about no row.
     - `before` and `after` are diffed and masked as for an automatic entry. `metadata` is kept whole, with its
       secret-named keys masked.
+    - Their values are JSON: strings, numbers, booleans, `None`, lists and dicts with string keys. Dates, times,
+      decimals, UUIDs and enums are kept as text, and a NaN or an infinity as its name (`"nan"`, `"inf"`). Anything
+      else (bytes, a set, an object) is `InvalidInput`.
     - The entry is recorded in the context's organization. Passing another `organization=` is `PolicyDenied`, and
       `organization=None` records none. A tenant target needs the context's organization and must belong to it.
     - A read-only context (an action with `mutates = False`) refuses it, as it refuses every write.
@@ -101,6 +119,10 @@ questions:
     async def recent() -> list[ChangeEntry]:
         return await ChangeEntry.for_current_org().order_by("-id").limit(20).get()
     ```
+
+    In a context with an organization, `for_record` returns that organization's entries and those of none. A global
+    row (a plan, a user) can have events recorded about it by several organizations; each sees only its own. In a
+    context with no organization it returns them all. `for_current_org` returns nothing without an organization.
 
     Each entry has:
 
@@ -149,18 +171,51 @@ The change log sees what goes through Bast's ORM flush, and nothing else:
 
 Entries are append-only twice. Bast refuses to change or delete a saved entry (`save()`, `delete()`, and an
 attribute set by hand and flushed all raise `ConfigurationError`), and two triggers, `bast_changes_no_update` and
-`bast_changes_no_delete`, refuse a raw `UPDATE` and `DELETE` on every database.
+`bast_changes_no_delete`, refuse a raw `UPDATE` and `DELETE` on every database. On SQLite a third,
+`bast_changes_no_replace`, refuses an `INSERT OR REPLACE` of a saved entry.
 
 That stops the app and its database role, not a database administrator. `TRUNCATE`, `DROP TABLE` and `DROP TRIGGER`
 skip the triggers. So in production:
 
-- give the role the app runs as `INSERT` and `SELECT` on `bast_changes`, and nothing else;
+- give the role the app runs as `INSERT` and `SELECT` on `bast_changes`, and nothing else: no `TRIGGER`, `ALTER`,
+  `DROP` or `TRUNCATE` on it, which each let a role get past the triggers;
 - run migrations as a different role, which owns the table; the runtime role must not own it, because an owner can
   drop its triggers;
 - on SQLite there are no roles: whoever can write the database file can change the log, so the file's permissions
   are the boundary.
 
-See [Database roles for the change log](../deployment/configuration.md#database-roles-for-the-change-log).
+See [Database roles for the change log](../deployment/configuration.md#database-roles-for-the-change-log) for each
+database's grants.
+
+## Retention and erasure
+
+The change log keeps personal data. A `created` or `deleted` entry holds every column of the row that is not hidden
+(names, emails, addresses), and every entry holds the caller's address and `User-Agent`. The app's role cannot
+delete any of it, so plan for it before you turn the log on:
+
+- **Keep out what you must not keep.** Mark a personal column `hidden=True` if the log should not hold its value.
+  The entry still records that it changed.
+- **Archive or trim as the owner role.** Only the role that owns `bast_changes` can remove entries. To trim old
+  entries, copy them out first if you keep an archive, then, in one transaction, drop the triggers, delete, and
+  create the triggers again:
+
+    ```sql
+    BEGIN;
+    DROP TRIGGER bast_changes_no_delete ON bast_changes;   -- PostgreSQL; the trigger names are the same everywhere
+    DELETE FROM bast_changes WHERE created_at < now() - interval '2 years';
+    CREATE TRIGGER bast_changes_no_delete BEFORE DELETE ON bast_changes
+        FOR EACH ROW EXECUTE FUNCTION bast_changes_append_only();
+    COMMIT;
+    ```
+
+    Copy the `CREATE TRIGGER` statement for your database from `bast.change_log.APPEND_ONLY`, so it is the one Bast
+    made. `TRUNCATE` (or dropping a partition) empties the table without touching the triggers.
+- **Erase one person.** For an erasure request, do the same with a `DELETE` (or an `UPDATE` of the `changes`, with
+  `bast_changes_no_update` dropped too) narrowed to that person's rows: their `actor_id`, and the entries whose
+  `target_type` and `target_id` are their rows.
+
+A database administrator can do all of this; the triggers stop the app, not them. Record who trims the log, and
+when, outside the log.
 
 ## See also
 

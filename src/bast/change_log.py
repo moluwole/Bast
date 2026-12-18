@@ -7,15 +7,21 @@ a failed action and a soft-delete hook's rolled-back savepoint leave none. That 
 or failed call still leaves: the two are different tables for that reason.
 
 Append-only twice: Bast refuses to change or delete a saved entry (`save`, `delete`, and a flush of one changed or
-deleted by hand), and two triggers refuse a raw UPDATE and DELETE on every database (`APPEND_ONLY`). TRUNCATE, and
+deleted by hand) and to save one built by hand, and two triggers refuse a raw UPDATE and DELETE on every database
+(`APPEND_ONLY`; on SQLite, an INSERT OR REPLACE of a saved entry too). TRUNCATE, and
 dropping the table or a trigger, skip them: append-only stops the app and its database role, not a database
 administrator, so the runtime role gets INSERT and SELECT only and must not own the table.
 """
 
+import json
+import math
 import re
 from collections.abc import Mapping
+from datetime import date, time
+from decimal import Decimal
 from enum import Enum
-from typing import Any, Final, Literal, Self, cast
+from typing import Any, ClassVar, Final, Literal, Self, cast
+from uuid import UUID
 
 from bast._context import USER_AGENT_LENGTH as _USER_AGENT_LENGTH
 from bast._context import Context, current_context
@@ -23,7 +29,15 @@ from bast._redaction import REDACTED, hidden_names_of_class, is_sensitive_name
 from bast.audit import _clean  # pyright: ignore[reportPrivateUsage]  # the audit log's JSON cleaning, shared
 from bast.errors import InvalidInput, PolicyDenied
 from bast.models.base import Model
-from bast.models.changes import AppendOnly, Change, is_saved, log_entry, set_writer
+from bast.models.changes import (
+    AppendOnly,
+    Change,
+    in_organization_or_none,
+    is_saved,
+    log_entry,
+    permit_insert,
+    set_writer,
+)
 from bast.models.fields import field
 from bast.models.query import Query
 from bast.models.table_schema import Index, Trigger
@@ -37,6 +51,10 @@ CLIENT_ADDRESS_LENGTH: Final = 45
 """The `client_address` column's length, as the audit log's."""
 USER_AGENT_LENGTH: Final = _USER_AGENT_LENGTH
 """The `user_agent` column's length; `ctx.user_agent` is cut to it where a door reads the header."""
+
+MAX_VALUE_LENGTH: Final = 10_000
+"""The longest value an entry keeps, in characters of its JSON: a longer one is recorded as its length only
+(`"[12,345 characters]"`), since an entry can never be shrunk."""
 
 AUTOMATIC_ACTIONS: Final = frozenset({"created", "updated", "deleted", "soft_deleted", "restored"})
 """The actions Bast records for a change to a `ChangeLogged` row; `record_event` refuses them."""
@@ -71,8 +89,15 @@ APPEND_ONLY: Final = (
                 f"CREATE TRIGGER {TABLE}_no_update BEFORE UPDATE ON {TABLE} "
                 f"FOR EACH ROW EXECUTE FUNCTION {TABLE}_append_only()",
             ],
-            "sqlite": f"CREATE TRIGGER {TABLE}_no_update BEFORE UPDATE ON {TABLE} "
-            f"BEGIN SELECT RAISE(ABORT, '{_REFUSED}'); END",
+            # SQLite: a REPLACE deletes the old row without firing a DELETE trigger, so an insert of a saved id is
+            # refused too (`_no_replace`, created and dropped with this one).
+            "sqlite": [
+                f"CREATE TRIGGER {TABLE}_no_update BEFORE UPDATE ON {TABLE} "
+                f"BEGIN SELECT RAISE(ABORT, '{_REFUSED}'); END",
+                f"CREATE TRIGGER {TABLE}_no_replace BEFORE INSERT ON {TABLE} "
+                f"WHEN EXISTS (SELECT 1 FROM {TABLE} WHERE id = NEW.id) "
+                f"BEGIN SELECT RAISE(ABORT, '{_REFUSED}'); END",
+            ],
             "mysql": f"CREATE TRIGGER {TABLE}_no_update BEFORE UPDATE ON {TABLE} FOR EACH ROW "
             f"SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '{_REFUSED}'",
             "mariadb": f"CREATE TRIGGER {TABLE}_no_update BEFORE UPDATE ON {TABLE} FOR EACH ROW "
@@ -82,7 +107,7 @@ APPEND_ONLY: Final = (
         },
         drop={
             "postgresql": [f"DROP TRIGGER IF EXISTS {TABLE}_no_update ON {TABLE}", _PG_DROP_FUNCTION],
-            "sqlite": f"DROP TRIGGER {TABLE}_no_update",
+            "sqlite": [f"DROP TRIGGER {TABLE}_no_replace", f"DROP TRIGGER {TABLE}_no_update"],
             "mysql": f"DROP TRIGGER {TABLE}_no_update",
             "mariadb": f"DROP TRIGGER {TABLE}_no_update",
             "mssql": f"DROP TRIGGER {TABLE}_no_update",
@@ -115,7 +140,7 @@ APPEND_ONLY: Final = (
     ),
 )
 """The triggers that refuse a raw UPDATE and DELETE of `bast_changes` on every database. Two, because SQLite, MySQL and
-MariaDB take one event per trigger."""
+MariaDB take one event per trigger; on SQLite the first also refuses an `INSERT OR REPLACE` of a saved entry."""
 
 
 class ChangeEntry(AppendOnly):
@@ -126,6 +151,8 @@ class ChangeEntry(AppendOnly):
     key (none for a `record_event` with no target). `organization_id`, `actor_type` and `actor_id` are plain values,
     no foreign keys, so an entry never blocks deleting a user or an organization and is never blanked when one goes.
     `changes` is `{"before": {...}, "after": {...}}` with only the keys that changed, secrets masked after the diff."""
+
+    _bast_written_by_bast: ClassVar[bool] = True  # record_event and the flush write entries; nothing else may
 
     action: str = field(max_length=ACTION_LENGTH)
     target_type: str = field(max_length=TARGET_TYPE_LENGTH)
@@ -159,8 +186,12 @@ class ChangeEntry(AppendOnly):
 
     @classmethod
     def for_record(cls, record: Model) -> Query[Self]:
-        """The entries of one row (`record`'s table and id), oldest first."""
-        return cls.query().where(target_type=type(record).__bast__.table_name, target_id=getattr(record, "id")).order_by("id")  # noqa: B009
+        """The entries of one row (`record`'s table and id), oldest first. In a context with an organization, only
+        that organization's entries and those of none: another organization's events about a shared global row stay
+        theirs."""
+        query = cls.query().where(target_type=type(record).__bast__.table_name, target_id=getattr(record, "id")).order_by("id")  # noqa: B009
+        org = current_context().organization_id
+        return query if org is None else in_organization_or_none(query, org)
 
 
 def diff(
@@ -188,13 +219,46 @@ def diff(
     return changes
 
 
+def _json_like(value: Any) -> bool:
+    """Whether `value` is plain JSON, or a value kept as its text (a date, a time, a decimal, a UUID, an enum)."""
+    if value is None or isinstance(value, str | int | float | Decimal | date | time | UUID | Enum):
+        return True
+    if isinstance(value, Mapping):
+        return all(isinstance(key, str) and _json_like(item) for key, item in cast("Mapping[Any, Any]", value).items())
+    if isinstance(value, list | tuple):
+        return all(_json_like(item) for item in cast("list[Any]", value))
+    return False
+
+
 def _plain(values: Mapping[str, Any]) -> dict[str, Any]:
-    """`values` as plain JSON, nothing masked yet."""
-    return {str(key): _clean(value, names=False) for key, value in values.items()}
+    """`values` as plain JSON, nothing masked yet: a NaN or an infinity becomes its name (`"nan"`, `"inf"`), which
+    every database's JSON takes."""
+    return {str(key): _finite(_clean(value, names=False)) for key, value in values.items()}
+
+
+def _finite(value: Any) -> Any:
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)
+    if isinstance(value, dict):
+        return {key: _finite(item) for key, item in cast("dict[str, Any]", value).items()}
+    if isinstance(value, list):
+        return [_finite(item) for item in cast("list[Any]", value)]
+    return value
 
 
 def _masked(values: dict[str, Any], hidden: frozenset[str]) -> dict[str, Any]:
-    return {key: REDACTED if key in hidden else _mask_names(key, value) for key, value in values.items()}
+    return {key: REDACTED if key in hidden else _capped(_mask_names(key, value)) for key, value in values.items()}
+
+
+def _capped(value: Any) -> Any:
+    """`value`, or its length when its JSON is longer than `MAX_VALUE_LENGTH`."""
+    if isinstance(value, str):
+        length = len(value)
+    elif isinstance(value, dict | list):
+        length = len(json.dumps(value, separators=(",", ":"), default=str))
+    else:
+        return value
+    return cast("Any", value) if length <= MAX_VALUE_LENGTH else f"[{length:,} characters]"
 
 
 def _mask_names(key: str, value: Any) -> Any:
@@ -231,12 +295,18 @@ async def record_event(
     ctx = current_context()
     if ctx.read_only:
         raise ctx.refuse_write()
-    if action in AUTOMATIC_ACTIONS:
-        raise InvalidInput(f"{action!r} is an automatic change log action: record_event takes another name")
     if not isinstance(action, str) or EVENT_ACTION.fullmatch(action) is None:  # pyright: ignore[reportUnnecessaryIsInstance]
         raise InvalidInput(
             "A change log action is 1 to 64 letters, digits and _.:- characters, starting with a letter"
         )
+    if action in AUTOMATIC_ACTIONS:
+        raise InvalidInput(f"{action!r} is an automatic change log action: record_event takes another name")
+    for name, values in (("before", before), ("after", after), ("metadata", metadata)):
+        if values is not None and not _json_like(values):
+            raise InvalidInput(
+                f"record_event's {name} holds a value that is not JSON: use strings, numbers, booleans, None, "
+                "lists and dicts (dates, decimals, UUIDs and enums are kept as text)"
+            )
     model = None if target is None else type(target)
     if target is not None and not is_saved(target):
         raise InvalidInput(f"This {type(target).__name__} has not been saved: record_event needs a saved record")
@@ -252,6 +322,7 @@ async def record_event(
         _masked(_plain(metadata or {}), frozenset()),
     )
     entry = ChangeEntry(**row)
+    permit_insert(entry)
     await entry.save()
     log_entry(row)
     return entry
@@ -308,8 +379,8 @@ def _row(
         "via": ctx.via,
         "changes": changes,
         "metadata": metadata,
-        "client_address": ctx.client_address,
-        "user_agent": ctx.user_agent,
+        "client_address": None if ctx.client_address is None else ctx.client_address[:CLIENT_ADDRESS_LENGTH],
+        "user_agent": None if ctx.user_agent is None else ctx.user_agent[:USER_AGENT_LENGTH],
     }
 
 

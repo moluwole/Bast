@@ -23,7 +23,7 @@ These changes are on `main` after 2.0.0a1.
 
 **Likelihood of impact: high** for every app with the `audit` feature. The feature has a new table, `bast_changes`,
 and two triggers on it, `bast_changes_no_update` and `bast_changes_no_delete`, which refuse every `UPDATE` and
-`DELETE` of an entry.
+`DELETE` of an entry (on SQLite a third, `bast_changes_no_replace`, refuses an `INSERT OR REPLACE` of one).
 
 - Run `panther migration:create` and `panther migration:run`. Autogenerate creates the table and both triggers. Until
   it has run, the app starts, but any write to a `ChangeLogged` model fails.

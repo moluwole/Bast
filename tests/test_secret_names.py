@@ -32,6 +32,11 @@ from bast.audit import redact
         "hmac",
         "request_hmac",
         "X-Mac",
+        "mac_key",
+        "macKey",
+        "hmac_key",
+        "webhook_mac",
+        "webhook_hmac",
     ],
 )
 def test_ticket_names_are_sensitive(name: str) -> None:
@@ -40,10 +45,35 @@ def test_ticket_names_are_sensitive(name: str) -> None:
 
 @pytest.mark.parametrize(
     "name",
-    ["code", "sku_code", "warehouse_code", "machine", "macro", "mac_address", "macAddress", "macaddr", "tarmac", "imac"],
+    [
+        "code",
+        "sku_code",
+        "warehouse_code",
+        "machine",
+        "macro",
+        "mac_address",
+        "macAddress",
+        "macaddr",
+        "tarmac",
+        "imac",
+        "author",
+        "authority",
+        "author_id",
+        "otpimizer",
+        "pin_code",
+        "spinner",
+    ],
 )
 def test_business_names_are_not_sensitive(name: str) -> None:
     assert is_sensitive_name(name) is False
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["passphrase", "wifi_passcode", "bearer", "bearer_value", "auth", "basic_auth", "auth_header", "otp", "otp_seed", "sms_otp"],
+)
+def test_more_secret_names_are_sensitive(name: str) -> None:
+    assert is_sensitive_name(name) is True
 
 
 @pytest.mark.parametrize("name", ["password", "api_key", "session_id", "Authorization"])

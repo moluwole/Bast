@@ -13,6 +13,7 @@ if TYPE_CHECKING:
     from bast.actions import Action, ActionSpec, ExtraInput
     from bast.app import Bast
     from bast.audit import AuditEntry
+    from bast.change_log import ChangeEntry
     from bast.auth.stamps import CreatedBy, UserStamps
     from bast.errors import (
         BastError,
@@ -52,6 +53,7 @@ _EXPORTS: Final[dict[str, str]] = {
     "ActionSpec": "bast.actions",
     "Actor": "bast._context",
     "AuditEntry": "bast.audit",
+    "ChangeEntry": "bast.change_log",
     "Bast": "bast.app",
     "BastError": "bast.errors",
     "CallNext": "bast._action_chain",
@@ -148,6 +150,7 @@ __all__ = [
     "Bast",
     "BastError",
     "CallNext",
+    "ChangeEntry",
     "Check",
     "ConfigurationError",
     "CreatedBy",

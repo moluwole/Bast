@@ -183,7 +183,10 @@ async def empty_tables(engine: "AsyncEngine", *, allowed_root: Path | None = Non
     - MySQL and MariaDB: `DELETE` and `AUTO_INCREMENT = 1` per table, foreign key checks off meanwhile.
     - SQL Server: `DELETE`, children first, then `DBCC CHECKIDENT (..., RESEED, 0)` for each identity
       that has been used (reseeding an unused one would make the next id 0).
-    - SQLite: `DELETE`, children first, and `sqlite_sequence` when it exists."""
+    - SQLite: `DELETE`, children first, and `sqlite_sequence` when it exists.
+
+    The change log's table (`bast_changes`) refuses `DELETE` by trigger: MySQL, MariaDB and SQL Server `TRUNCATE` it,
+    which no row trigger stops, and SQLite (no `TRUNCATE`) drops its triggers, deletes, then creates them again."""
     from bast.models import registry
 
     _check_safe(engine.url, allowed_root)
@@ -208,8 +211,13 @@ def _empty(conn: "Connection", tables: "list[Table]") -> None:
     if backend == "postgresql":
         conn.execute(text(f"TRUNCATE {', '.join(names)} RESTART IDENTITY CASCADE"))
         return
-    for name in names:
-        conn.execute(text(f"DELETE FROM {name}"))
+    for table, name in zip(tables, names, strict=True):
+        if table.name == APPEND_ONLY_TABLE and backend == "mssql":
+            conn.execute(text(f"TRUNCATE TABLE {name}"))  # no foreign key references it; reseeds its identity
+        elif table.name == APPEND_ONLY_TABLE and backend == "sqlite":
+            _delete_around_triggers(conn, table, name)
+        else:
+            conn.execute(text(f"DELETE FROM {name}"))
     if backend == "mssql":
         for table, name in zip(tables, names, strict=True):
             if table.autoincrement_column is None:
@@ -227,6 +235,25 @@ def _empty(conn: "Connection", tables: "list[Table]") -> None:
             conn.execute(text("DELETE FROM sqlite_sequence"))
 
 
+APPEND_ONLY_TABLE: Final = "bast_changes"
+"""The change log's table, whose triggers refuse `DELETE` (`bast.change_log`)."""
+
+
+def _delete_around_triggers(conn: "Connection", table: "Table", name: str) -> None:
+    """SQLite: empty the change log's table with its triggers dropped, then create them again, in the same
+    transaction, from the SQL the database holds for them."""
+    from sqlalchemy import text
+
+    rows = conn.execute(
+        text("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = :table"), {"table": table.name}
+    ).all()
+    for trigger, _sql in rows:
+        conn.execute(text(f'DROP TRIGGER "{trigger}"'))
+    conn.execute(text(f"DELETE FROM {name}"))
+    for _trigger, sql in rows:
+        conn.execute(text(sql))
+
+
 def _empty_mysql(conn: "Connection", tables: "list[Table]") -> None:
     """MySQL and MariaDB: `ALTER TABLE` commits as it goes, so the session's foreign key checks are
     turned off around the whole run, and on again before the connection goes back to the pool.
@@ -240,6 +267,9 @@ def _empty_mysql(conn: "Connection", tables: "list[Table]") -> None:
         conn.execute(text("SET FOREIGN_KEY_CHECKS = 0"))
         for table in tables:
             name = preparer.format_table(table)
+            if table.name == APPEND_ONLY_TABLE:
+                conn.execute(text(f"TRUNCATE TABLE {name}"))  # resets AUTO_INCREMENT; no row trigger fires
+                continue
             conn.execute(text(f"DELETE FROM {name}"))
             conn.execute(text(f"ALTER TABLE {name} AUTO_INCREMENT = 1"))
         conn.execute(text("SET FOREIGN_KEY_CHECKS = 1"))

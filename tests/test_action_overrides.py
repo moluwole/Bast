@@ -114,6 +114,18 @@ def test_an_override_keeps_the_builtins_shared_rate_limit_counters() -> None:
 # --- refused --------------------------------------------------------------------------------------------------
 
 
+def test_an_override_of_an_override_is_refused() -> None:
+    class FirstLogin(Login, override=True):
+        """Served."""
+
+    with _refused("override"):
+
+        class SecondLogin(FirstLogin, override=True):  # pyright: ignore[reportUnusedClass]
+            """An override of the override."""
+
+    assert actions.registry["login"].action_cls is FirstLogin
+
+
 def test_a_plain_subclass_of_an_override_is_refused() -> None:
     """It would register under its own name with the override's hooks never run: Bast's handle runs them only
     for the served override. Subclass the built-in, or override the override's hooks in the override."""

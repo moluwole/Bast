@@ -214,8 +214,10 @@ class ExtraInput(BaseModel):
     """The extra input an override of a built-in declares (`class Extra(ExtraInput)` inside it): its fields join the
     built-in's input, documented and validated on every door, and every hook receives them as `extra`.
 
-    Plain fields only: no alias, validator, serializer or `model_config` of its own (none may see or change Bast's
-    fields), no record or `Upload` type, and no name the built-in's input already has. `Login` takes none."""
+    Plain fields only: no alias, validator, serializer, `model_config` or data-taking `default_factory` of its own, no
+    record or `Upload` type, and no name the built-in's input already has. `Login` takes none. The fields validate
+    before Bast's, so a validator in a field's type sees none of Bast's input. These refusals catch mistakes; app
+    code is trusted, and code set on reaching Bast's values through pydantic's internals is the app's to answer for."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -339,6 +341,11 @@ def _extra_input(cls: type[Action], builtin: ActionSpec, label: str) -> tuple[ty
             raise ConfigurationError(f"{where}: the field {name!r} is already the built-in's input")
         if any(getattr(info, alias) is not None for alias in _ALIASES):
             raise ConfigurationError(f"{where}: the field {name!r} cannot have an alias: its input key is its name")
+        if info.default_factory_takes_validated_data:
+            raise ConfigurationError(
+                f"{where}: the field {name!r} cannot have a default_factory that takes the validated data: it would "
+                "hold Bast's input once validation ends"
+            )
         annotation = info.annotation
         if _mentions_model(annotation) or _mentions(annotation, lambda tp: tp is Upload or tp is UploadValue):
             raise ConfigurationError(f"{where}: the field {name!r} cannot hold a record or an Upload: take an id")

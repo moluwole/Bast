@@ -6,6 +6,7 @@ from typing import Any
 
 import pytest
 from sqlalchemy import select
+from sqlalchemy.dialects import postgresql
 
 from bast import run_action
 from bast._context import ANONYMOUS, Actor, Context, context, current_context, system
@@ -151,8 +152,13 @@ def _record_locks(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, bool]]:
     real = organization_actions.for_update
 
     def recording(statement: Any, table: Any, *, key_share: bool = False) -> Any:
-        taken.append((table.name, key_share))
-        return real(statement, table, key_share=key_share)
+        locked = real(statement, table, key_share=key_share)
+        if table.name == "organizations":  # the SQL PostgreSQL gets (SQLite takes no row lock)
+            sql = str(locked.compile(dialect=postgresql.dialect()))
+            taken.append((table.name, key_share and sql.endswith("FOR NO KEY UPDATE")))
+        else:
+            taken.append((table.name, key_share))
+        return locked
 
     monkeypatch.setattr(organization_actions, "for_update", recording)
     return taken

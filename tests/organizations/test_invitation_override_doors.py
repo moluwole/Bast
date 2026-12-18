@@ -110,10 +110,20 @@ async def test_rest_invite_refused_by_the_hook_is_a_422_and_sends_nothing(client
 
 async def test_rest_refuses_a_field_neither_the_builtin_nor_the_extra_has(client: httpx.AsyncClient) -> None:
     headers = await _owner()
-    response = await client.post(
-        "/api/auth/invitations", json={"email": "new@example.com", "role": "member", "seats": 3}, headers=headers
-    )
+    payload = {"email": "new@example.com", "role": "member", "warehouse_ids": [1]}
+    response = await client.post("/api/auth/invitations", json={**payload, "seats": 3}, headers=headers)
     assert response.status_code == 422, response.text
+    assert outbox() == []
+    assert (await client.post("/api/auth/invitations", json=payload, headers=headers)).status_code == 200
+
+
+async def test_graphql_invite_refused_by_the_hook_sends_nothing(client: httpx.AsyncClient) -> None:
+    headers = await _owner()
+    mutation = 'mutation { inviteMember(email: "full@example.com", role: "member", warehouseIds: [1]) }'
+    result = (await client.post("/graphql", json={"query": mutation}, headers=headers)).json()
+
+    [error] = result["errors"]
+    assert error["extensions"]["details"] == {"email": "No seats left"}
     assert outbox() == []
 
 

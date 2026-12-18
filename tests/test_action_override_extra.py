@@ -242,3 +242,12 @@ def test_a_field_validator_in_extra_neither_sees_nor_changes_bast_fields() -> No
     )
     assert seen == {}
     assert validated.model_dump()["role"] == "member"
+
+
+def test_extra_cannot_have_a_default_factory_that_takes_the_data() -> None:
+    """The dict it gets becomes the validated input's own: kept, it would reach Bast's fields after validation."""
+    extra = type(
+        "Extra", (ExtraInput,), {"__annotations__": {"kept": str}, "kept": Field(default_factory=lambda data: "x")}
+    )
+    with _refused("default_factory that takes the validated data"):
+        type("Keeping", (InviteMember,), {"__doc__": "Keeping.", "Extra": extra}, override=True)

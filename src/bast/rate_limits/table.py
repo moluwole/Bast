@@ -43,9 +43,9 @@ BUILT_IN: Final[Mapping[str, tuple[RateLimit, ...]]] = {
 when the store is down an attacker must not get unlimited tries. Keyed by action name."""
 
 SHARED_COUNTERS: Final[Mapping[str, str]] = {"sign_in": "login"}
-"""Actions counted under another action's name, when that action is Bast's own (or an `override=True` of it) and served (`shared_counters`): a
-guess through the sign-in form and one through Bast's login API spend one budget (when their limits match, as the
-built-in ones do)."""
+"""Actions counted under another action's name, when that action is Bast's own (or an `override=True` of it) and
+served (`shared_counters`): a guess through the sign-in form and one through Bast's login API spend one budget (when
+their limits match, as the built-in ones do)."""
 
 
 def shared_counters(served: Iterable[ActionSpec]) -> dict[str, str]:

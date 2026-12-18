@@ -10,16 +10,18 @@ Memberships and invitations are the `organizations` feature's (`bast.organizatio
 """
 
 from datetime import datetime
-from typing import TYPE_CHECKING, ClassVar, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
-from bast.models.base import Model
+from bast.models.base import Model, register_stamp_target
 from bast.models.fields import field
+from bast.models.soft_delete import SoftDelete
 
 if TYPE_CHECKING:
+    from bast._context import Context
     from bast.organizations.models import Organization  # only with the `organizations` feature
 
 
-class User(Model):
+class User(SoftDelete):
     """An account that signs in with an email and a password (the `auth` feature).
 
     The password is stored only as an argon2 hash, in a hidden field. With `organizations`, a user's
@@ -33,6 +35,12 @@ class User(Model):
 
     `email_verified` is NULL for an account that predates email verification (or was made with it off):
     verified is `email_verified is not False`, so only an explicit False is unverified (`email_verified()`).
+
+    A user is a `SoftDelete` model: `delete()` follows `DELETE_MODE`, and a soft-deleted user's email stays taken
+    (registration answers `EMAIL_TAKEN`) until `force_delete()` removes the row. A soft-deleted account is refused
+    wherever an inactive one is, with the same answer (`bast.auth.models.account_live`); soft-deleting it revokes
+    every credential it holds (`_bast_soft_deleted`), and restoring it revokes them again (`_bast_restored`), so
+    none comes back however the delete was done: it signs in again.
     """
 
     email: str = field(unique=True, max_length=320)
@@ -45,6 +53,36 @@ class User(Model):
     class Meta:
         global_model = True
         requires = ("auth",)
+
+    async def _bast_soft_deleted(self, ctx: "Context") -> None:
+        """Run by `save()` when this user is flagged soft-deleted, in the same transaction: revoke every
+        credential it holds (`bast.auth.actions.revoke_deleted_account`)."""
+        from bast.auth.actions import revoke_deleted_account  # the actions import this module
+
+        await revoke_deleted_account(ctx, self.id)
+
+    async def _bast_restored(self, ctx: "Context") -> None:
+        """Run by `save()` when this user is flagged live again: revoke exactly what the soft delete revokes
+        (`revoke_deleted_account`, idempotent), so a user flagged deleted without the hook (by raw SQL, or an
+        attribute committed without `save()`) comes back with none of the credentials it held working."""
+        from bast.auth.actions import revoke_deleted_account  # the actions import this module
+
+        await revoke_deleted_account(ctx, self.id)
+
+
+def account_live(row: Any) -> bool:
+    """Whether a user row (or a loaded `User`) is an account that may sign in or act at all: active and not
+    soft-deleted (`is_active`, `is_deleted`). The one account check every user read makes, raw statements and
+    loaded rows alike: a soft-deleted account is refused wherever, and exactly as, an inactive one is, so neither
+    the answer nor the path taken tells the two apart. A raw statement selects both columns (`account_columns`); a
+    flag set by raw SQL, which runs no hook, is so still refused at the next request. Re-exported by
+    `bast.auth.request`, beside `account_usable`."""
+    return bool(row.is_active) and not row.is_deleted
+
+
+def account_columns(users: Any) -> tuple[Any, ...]:
+    """The columns of `users` (the users table) that `account_live` reads."""
+    return users.c.is_active, users.c.is_deleted
 
 
 def email_verified(user: User) -> bool:
@@ -126,6 +164,9 @@ class ApiKey(Model):
     class Meta:
         global_model = True
         requires = ("auth",)
+
+
+register_stamp_target(User)  # the one class `created_by` and `updated_by` may reference (`bast.auth.stamps`)
 
 
 class UserRole(Model):

@@ -109,8 +109,9 @@ the organization, or the membership is [suspended](organizations.md#suspending-m
 [membership check](organizations.md#your-own-membership-check) refuses it). A suspended member's token gets a
 non-member's answer, and works again once they are reinstated: suspension does not delete tokens. Leaving means the `Membership` row is deleted: the rule below relies on that. The built-in
 `POST /api/auth/members/remove` ([Members](organizations.md#members)) does it, and also deletes the person's
-tokens in that organization. An app that "removes" a member by changing their role or by soft-deleting
-the row leaves that person's tokens working. Leaving cuts a token off for good: a token counts only for a
+tokens in that organization. Soft-deleting the `Membership` row, or the user, deletes them as well (see
+[The built-in models](../how-to/soft-delete-and-stamps.md#the-built-in-models)). An app that "removes" a member
+by changing their role leaves that person's tokens working. Leaving cuts a token off for good: a token counts only for a
 membership no newer than the token, so when the user rejoins, their old tokens stay refused and they must
 create new ones. The caller then gets `unauthenticated` ("Invalid MCP token"; nothing says whether the token
 was unknown or its user inactive). A member removed with `members/remove` gets `unauthenticated` as well:

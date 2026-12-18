@@ -14,6 +14,42 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Added
 
+- **Soft delete, `TestFlag` and `DELETE_MODE`** (`bast.SoftDelete`, `bast.TestFlag`, `DELETE_MODE`, 17tnw2bu95x). A
+  model that inherits `SoftDelete` gets an `is_deleted` column, and every scoped read hides its deleted rows: `get`,
+  `find`, lists, `count`, `aggregate`, `paginate`, public-id lookups, has-many, search, realtime and every door.
+  `with_deleted()`, `only_deleted()` and `alive()` opt back in. A belongs-to to a deleted parent loads `None`.
+  `soft_delete()`, `restore()` and `force_delete()` do what they say, send `deleted` or `created` to realtime, and
+  repeating the first two does nothing. `delete()`, and so the delete every door generates, follows `DELETE_MODE`:
+  `hard`, the default (`bast.settings.DEFAULT_DELETE_MODE`), removes the row, so existing apps keep today's
+  behaviour; `soft` makes plain deletes soft on opted-in models. A model without the mixin always hard-deletes. A
+  plain `unique` value stays taken after a soft delete; a partial unique `Index` frees it on PostgreSQL, SQLite and
+  SQL Server, and on MySQL and MariaDB a value held by a deleted row can never be reused.
+  `TestFlag` adds a writable `is_test` column with no behaviour. See
+  [Soft delete and stamps](https://bast.readthedocs.io/en/latest/how-to/soft-delete-and-stamps/).
+- **Stamps: `CreatedBy` and `UserStamps`** (`bast.CreatedBy`, `bast.UserStamps`, also in `bast.auth`,
+  17tnw2bu95x). `CreatedBy` adds `created_by` and `UserStamps` adds `created_by` and `updated_by`: nullable
+  belongs-to fields to the built-in `User` with `on_delete="set_null"`, on global and tenant models alike. A new
+  row's unset stamps take the acting user, and a save that changes a row moves `updated_by`, a soft delete and a
+  restore included. Only a user is recorded: NULL means the last change came from a system-queued job, an API key
+  or the system, and the audit log records which; a job a user queued runs as that user and stamps them. App code may set either stamp and keeps its value; no door takes one, so a
+  client that sends one gets the unknown-field answer. Output shows `created_by_id` and `updated_by_id`.
+  Hard-deleting the user sets them to NULL; soft-deleting it leaves them. A stamp overridden with another shape is
+  a `ConfigurationError`. See
+  [Stamps](https://bast.readthedocs.io/en/latest/how-to/soft-delete-and-stamps/#stamps).
+- **The built-in `User`, `Organization` and `Membership` are soft-deletable** (17tnw2bu95x). Each gains
+  `is_deleted`, so every app must run one migration (see the upgrade guide). They follow `DELETE_MODE`, which is
+  `hard` by default, so plain deletes and `remove_member` stay hard unless the app sets `DELETE_MODE=soft`.
+  A soft-deleted user is refused everywhere an inactive one is, with the same answer (but a reset token it holds is
+  spent), and loses its sessions, refresh tokens, resets, verification links, MCP tokens and the unaccepted
+  invitations it sent at once, which a restore does not bring back; its email address stays taken until
+  `force_delete()`. A soft-deleted organization is refused on every door, its realtime
+  connections close, its invitations are refused, its scheduled and queued jobs are skipped or denied, and a
+  notification sent in it writes and sends nothing; its API keys are refused while it is deleted and come back
+  with it. A soft-deleted membership loses access at the next request and cancels its invitations as
+  `remove_member` does, and re-adding the member restores the row with the new role. Neither a soft-deleted nor
+  an inactive user counts as the owner an organization must keep, so `remove_member` refuses to remove the last owner
+  whose account can sign in. See
+  [The built-in models](https://bast.readthedocs.io/en/latest/how-to/soft-delete-and-stamps/#the-built-in-models).
 - **Extendable invitation and sign-in flows** (`override=True`, 17tnw2bux84). An app subclasses `InviteMember`,
   `AcceptInvitation` or `Login` with `override=True`; the subclass is served in the built-in's place, under its name,
   path, policy and switch, and Bast's own `handle` calls the hooks it overrides: `InviteMember.check` and `created`;
@@ -260,6 +296,9 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Changed
 
+- **The `email.verified` policy refuses an inactive user** (17tnw2bu95x), as it refuses a soft-deleted one. It
+  read only `email_verified` before. Inactive callers are refused before any policy runs, so only code that calls
+  `bast.auth.is_verified` itself sees the change.
 - **`Password`, `NewPassword` and `Token` are redacted from the audit log by their type** (17tnw2bux84), whatever the
   field is called, an `Extra` field included; before, only secret-looking names were.
 

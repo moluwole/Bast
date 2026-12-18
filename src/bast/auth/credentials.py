@@ -129,6 +129,11 @@ def check_credential_steps(steps: Sequence[object]) -> tuple["CredentialStep | B
             raise ConfigurationError(
                 f"credential step {type(step).__name__} needs an `async def authenticate(self, headers)` method"
             )
+        flag = getattr(step, "refusal_is_anonymous", False)
+        if not isinstance(flag, bool):
+            raise ConfigurationError(
+                f"credential step {type(step).__name__}: refusal_is_anonymous must be True or False, not {flag!r}"
+            )
     return checked  # pyright: ignore[reportReturnType]  # each one checked above
 
 
@@ -150,6 +155,7 @@ class AppCredentialSteps:
     def __init__(self, steps: Sequence["CredentialStep | BuiltinCredentials"], builtin: CallerStep) -> None:
         self._steps = tuple(steps)
         self._builtin = builtin
+        self._anonymous = tuple(getattr(step, "refusal_is_anonymous", False) is True for step in self._steps)
 
     @property
     def includes_builtin(self) -> bool:
@@ -163,13 +169,19 @@ class AppCredentialSteps:
         lowered = single_valued(headers, _GUARDED)
         if "authorization" in lowered and API_KEY_HEADER in lowered:
             raise InvalidInput("Send either an Authorization header or an X-API-Key header, not both")
-        for step in self._steps:
+        for step, anonymous in zip(self._steps, self._anonymous, strict=True):
             if isinstance(step, BuiltinCredentials):
                 if lowered.keys() & _GUARDED:
                     return await self._builtin.resolve(spec, headers, caller)  # pyright: ignore[reportArgumentType]  # the doors' Headers
                 break  # it is last
-            async with lookup(_LOOKUP_LABEL):
-                credential = await step.authenticate(headers)
+            try:
+                async with lookup(_LOOKUP_LABEL):
+                    credential = await step.authenticate(headers)
+            except Unauthenticated as refused:
+                if not anonymous:
+                    raise
+                # Anonymous, keeping the refusal: a policy that refuses anonymous answers it (`bast.policies.check`).
+                return Caller(Actor(type="anonymous", id=None, credential_refusal=refused.with_traceback(None)))
             if credential is None:
                 continue
             if not isinstance(credential, Credential):  # pyright: ignore[reportUnnecessaryIsInstance]

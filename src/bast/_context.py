@@ -12,7 +12,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Final, Literal
 
-from bast.errors import ConfigurationError, MissingContextError
+from bast.errors import ConfigurationError, MissingContextError, Unauthenticated
 from bast.events import deliveries, dispatch
 from bast.subscriptions import publication, queue
 
@@ -63,6 +63,11 @@ class Actor:
     type: ActorType
     id: str | None
     roles: frozenset[str] = frozenset()
+    credential_refusal: Unauthenticated | None = field(default=None, compare=False, hash=False, repr=False)
+    """For an anonymous actor only: the refusal of the credential the request sent, kept by a credential step that
+    opts in (`refusal_is_anonymous`, `bast.auth.CredentialStep`) instead of refusing the request. A policy that
+    refuses this actor answers it in place of `PolicyDenied`. None for every other actor. Not compared, hashed or
+    shown in reprs."""
 
     def has_role(self, role: str) -> bool:
         """True if the actor holds `role`. The wildcard `"*"` counts only for system actors, so a

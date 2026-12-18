@@ -1,0 +1,127 @@
+"""A credential step that opts in (`refusal_is_anonymous = True`) leaves the caller anonymous for a credential it
+refuses, keeping the refusal as a mark (`Actor.credential_refusal`): actions anonymous may run run; one that
+refuses anonymous answers the kept refusal, exactly as a step that does not opt in is answered at once. On every
+door. The app here is tests/apps/sessionshop.py, as in tests/auth/test_credential_steps.py.
+"""
+
+from collections.abc import Mapping
+from datetime import timedelta
+
+import pytest
+
+from bast._context import context
+from bast.auth import BUILTIN_CREDENTIALS, Credential, User
+from bast.errors import ConfigurationError, Unauthenticated
+from tests.auth.test_credential_steps import (  # noqa: F401  # pyright: ignore[reportUnusedImport]  # fixtures
+    DOORS,
+    SEED,
+    AppSessions,
+    ShopFactory,
+    bearer,
+    shop,
+    sign_in,
+)
+
+
+class AnonymousSessions(AppSessions):
+    """`AppSessions`, opted in, and refusing a deactivated user's session itself (as Mayventory's step does)."""
+
+    refusal_is_anonymous = True
+
+    async def authenticate(self, headers: Mapping[str, str]) -> Credential | None:
+        credential = await super().authenticate(headers)
+        if credential is not None:
+            async with context(actor=SEED, org=None):
+                user = await User.find(credential.user_id)
+            if user is None or not user.is_active:
+                raise Unauthenticated("Invalid session")
+        return credential
+
+
+ANONYMOUS_ANSWER = {"type": "anonymous", "id": None, "organization_id": None, "credential_id": None}
+
+
+async def _deactivate(user: User) -> None:
+    async with context(actor=SEED, org=None):
+        row = await User.find_or_fail(user.id)
+        row.is_active = False
+        await row.save()
+
+
+# --- a public action runs as anonymous ----------------------------------------------------------------
+
+
+@pytest.mark.parametrize("via", DOORS)
+async def test_an_expired_session_is_anonymous_on_a_public_action_on_every_door(shop: ShopFactory, via: str) -> None:
+    async with shop(steps=[AnonymousSessions()]) as client:
+        acme = await client.orgs.create("Acme")
+        ada = await client.users.create(org=acme, role="owner")
+        expired, _ = await sign_in(ada, expires_in=timedelta(seconds=-1))
+        answer = (await client.with_headers(bearer(expired)).call("public_who", via=via)).ok()  # type: ignore[arg-type]
+    assert answer == ANONYMOUS_ANSWER
+
+
+@pytest.mark.parametrize("via", DOORS)
+async def test_an_unknown_session_is_anonymous_on_a_public_action_on_every_door(shop: ShopFactory, via: str) -> None:
+    async with shop(steps=[AnonymousSessions()]) as client:
+        answer = (await client.with_headers(bearer("app_nope")).call("public_who", via=via)).ok()  # type: ignore[arg-type]
+    assert answer == ANONYMOUS_ANSWER
+
+
+@pytest.mark.parametrize("via", DOORS)
+async def test_a_deactivated_users_session_refused_by_the_step_is_anonymous_on_every_door(
+    shop: ShopFactory, via: str
+) -> None:
+    async with shop(steps=[AnonymousSessions()]) as client:
+        acme = await client.orgs.create("Acme")
+        ada = await client.users.create(org=acme, role="owner")
+        token, _ = await sign_in(ada)
+        await _deactivate(ada)
+        answer = (await client.with_headers(bearer(token)).call("public_who", via=via)).ok()  # type: ignore[arg-type]
+    assert answer == ANONYMOUS_ANSWER
+
+
+async def test_an_opted_in_refusal_never_reaches_the_built_in_step(shop: ShopFactory) -> None:
+    async with shop(steps=[AnonymousSessions(), BUILTIN_CREDENTIALS]) as client:
+        answer = (await client.with_headers(bearer("app_nope")).call("public_who")).ok()
+    assert answer == ANONYMOUS_ANSWER
+
+
+async def test_a_step_that_does_not_opt_in_still_refuses_a_public_action(shop: ShopFactory) -> None:
+    async with shop() as client:
+        result = await client.with_headers(bearer("app_nope")).call("public_who")
+    assert result.failed_with("unauthenticated")
+
+
+class FailingAnonymousSessions:
+    refusal_is_anonymous = True
+
+    async def authenticate(self, headers: Mapping[str, str]) -> Credential | None:
+        raise RuntimeError("the session store is down")
+
+
+async def test_an_opted_in_step_that_fails_is_still_an_internal_error(shop: ShopFactory) -> None:
+    async with shop(steps=[FailingAnonymousSessions()]) as client:
+        result = await client.with_headers(bearer("app_x")).call("public_who")
+    assert result.failed_with("internal_error")
+
+
+class NotABool(AppSessions):
+    refusal_is_anonymous = "yes"
+
+
+def test_the_flag_must_be_a_bool() -> None:
+    from bast.auth.credentials import check_credential_steps
+
+    with pytest.raises(ConfigurationError, match="refusal_is_anonymous"):
+        check_credential_steps([NotABool()])
+
+
+def test_the_mark_is_left_out_of_equality_and_repr() -> None:
+    from bast._context import ANONYMOUS, Actor
+
+    marked = Actor(type="anonymous", id=None, credential_refusal=Unauthenticated("Invalid session"))
+    assert marked == ANONYMOUS
+    assert hash(marked) == hash(ANONYMOUS)
+    assert "Invalid session" not in repr(marked)
+

@@ -79,5 +79,5 @@ def test_every_shard_finished(shards: str, triage: str, retries: str, any_: str,
 
 def test_the_documented_thresholds_are_the_code_s() -> None:
     header = WORKFLOW.read_text()
-    assert f"below {report.SLOW_RUNNER:g} of the row's reference rate" in header
-    assert f"under {report.SLOW_RUNNER_DROP:.0%}" in header
+    assert f"below {report.SLOW_RUNNER:g} of\n# its reference rate" in header
+    assert f"the drop is at most {report.SLOW_RUNNER_DROP:.0%}" in header

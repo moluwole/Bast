@@ -775,7 +775,8 @@ anything: the tails are wider than one draw can tell from a regression, on stead
 
 **A second attempt on a fresh runner.** Since 17tnw2bug9n, `check --shard` exits **3** when too-slow rows are all
 that is wrong with a shard (1 when anything is broken), and the `retry` job then measures that shard once more on a
-runner of its own; the `ladder` job joins the second attempts apart (`retry-attempts.json` in the `bench-results`
+runner of its own. Since 17tnw2bujpq a `triage` job picks those shards first (`report triage`, by the same rule) and
+`retry` runs a leg for each of them only, so a clean run takes 7 jobs (5 shards, triage, ladder) instead of 11; the `ladder` job joins the second attempts apart (`retry-attempts.json` in the `bench-results`
 artifact, next to the first attempts) and runs `check --retry`. **A row fails only when it is too slow in both
 attempts**, or when its shard was not measured again. A row too slow only in the second attempt does not fail (its
 first reading was within the limit). A broken shard (partial, rungs missing, a rise of non-2xx responses) is never
@@ -801,8 +802,8 @@ Why, in numbers (300 bench.yml runs, 2026-12-05 to 2026-12-16; 114 since 2026-12
   the geometric mean because it holds up better against baseline error and against one -36% reading (Vera,
   17tnw2bug9n). The cost: a drop of exactly 12% is caught about a quarter of the time. A real regression shows on
   every push to the pull request, while a tail reading does not.
-- **The cost in time.** A clean shard spends about a minute in its `retry` leg. A shard that trips is measured
-  twice, 10 to 15 minutes more, at about the trip rate: 6% of runs with the baselines below, so 3% more runner time.
+- **The cost in time.** A clean shard costs nothing more since `triage` (17tnw2bujpq); before it, each spent about a
+  minute in a `retry` leg of its own. A shard that trips is measured twice, 10 to 15 minutes more, at about the trip rate: 6% of runs with the baselines below, so 3% more runner time.
 
 **Slow runners (17tnw2bujpq).** In December rung 1 (`POST /api/quote`) failed the gate on slow runners for every
 branch: PR #198 failed both attempts, at 1.036 on an EPYC 7763 and 1.034 on an EPYC 9V74, against a baseline of 1.178
@@ -819,29 +820,36 @@ branch: PR #198 failed both attempts, at 1.036 on an EPYC 7763 and 1.034 on an E
   median (0 to 9 of 82), and their ratios sit within a few percent of the median. The heavy tails (-13% to -40%) come
   from runners at normal speed, which the second attempt handles.
 
-So **a slow runner cannot fail a row on its own** (`SLOW_RUNNER` in bench/ladder/report.py). An attempt of a row ran on
-a slow runner when its rival's median (FastAPI's requests/s, Celery's jobs/s for a jobs row) is below **0.75** of the
-row's reference rate, and its ratio is no more than **18%** below the baseline. The reference rates are
-`meta.reference_rates` in the baseline, each row's rival median over those 82 runs across every CPU model. A row too
-slow in both attempts, both on slow runners, prints `SLOW-RUNNER` and does not fail. One normal-speed attempt that is
-too slow, or a drop beyond 18% (the limit plus more than the slow-runner bias), still fails. Each too-slow line names
-the rival's rate, its share of the reference and the runner's CPU model. Without `reference_rates`, no runner counts
-as slow and the gate is as strict as before. `tests/bench/test_ladder_call_budget.py`, which counts Bast's Python
-calls per request and so cannot be moved by a runner, is still the backstop.
+So **a slow runner cannot fail rung 1 on its own** (`SLOW_RUNNER` in bench/ladder/report.py). An attempt of rung 1
+ran on a slow runner when FastAPI's median there is below **0.75** of its reference rate, and the ratio is at most
+**15%** below the baseline (the limit plus about the slow runners' bias). The reference rates are `meta.reference_rates`
+in the baseline: each row's rival median (FastAPI's requests/s, Celery's jobs/s) over those 82 runs across every CPU
+model. Rung 1 too slow in both attempts, both on slow runners, prints `SLOW-RUNNER`, gets a warning annotation on the
+run, and does not fail. One normal-speed attempt that is too slow, or a drop beyond 15%, still fails. Only rung 1 is
+excused, because only there does the ratio follow the runner's speed (correlation 0.73 with the log of FastAPI's rate;
+-0.24 to +0.27 on the other rows). Nothing is excused when half or more of the first attempt's rows ran below 0.75 of
+their reference (at most 3 of 12 did in those 82 runs): the rates, not the runners, moved (a slower FastAPI release,
+which the ladder installs unpinned, or a slower harness), and a NOTE says to re-take them. Without `reference_rates`,
+no runner counts as slow and the gate is as strict as before. Every too-slow line names the rival's rate, its share of
+the reference and the runner's CPU model. `tests/bench/test_ladder_call_budget.py`, which counts Bast's Python calls
+per request and so cannot be moved by a runner, is still the backstop.
 
-What it costs, resampled from rung 1's 43 readings since the step (two independent runners per run, baseline 1.077):
-no false alarms either way, and a drop of 12% / 15% / 20% is caught 16% / 70% / 100% of the time, against 24% / 78% /
-100% without the rule. The rule lets a real regression through only when both attempts land on runners that are slow
-for that row: on rung 1 about 0.3² ≈ 9% of runs, and the next push measures it again. On the other rows, where slow
-runners are rare, the catch rates move by a point or less. The ladder installs FastAPI unpinned, so a FastAPI release
-that changes its speed moves the probe too: re-take `reference_rates` (the median of the rival's rate per row over
-recent CI runs) when the rival's rates drift.
+What it costs and buys (Vera, 17tnw2bujpq), resampled from rung 1's 43 readings since the step, as two independent
+runners per run, against a baseline of 1.077:
+- **False alarms: none either way.** The limit is 0.948 and the lowest reading 1.036; slow runners read 1.060 (sd about
+  0.014). With rung 1 re-baselined the rule has nothing left to clear, and it would not have saved #198 either: that
+  run's second attempt was on an EPYC 9V74 at 0.97 of the reference, a normal runner. It is insurance against the next
+  stale or high baseline pick, which is what failed rung 1 in December.
+- **Catch rate on rung 1:** a drop of 12% is caught 17% of the time against 24% without it; 15% and beyond, 78% and
+  100% either way. Elsewhere nothing changes. If the second attempt's runner tends to share the first's speed class
+  (the data has too few pairs to say), the loss at 12% grows: about 11% against 28% at a correlation of 0.5.
 
 To re-baseline: run bench.yml on the integration branch (`workflow_dispatch`), download the `bench-results` artifact
 of that run (never of a pull request's run, whose numbers come from the pull request's code) and commit its
 `bench-results.json` as `bench/ladder/baseline.json`. That replaces `meta.sources`, so remove the list of
-re-taken rows under "The baseline"; copy the old `meta.reference_rates` across (without them no runner counts as slow). To re-take only part, copy whole measurement groups (a rung, or a jobs row)
-from such a run into the baseline as is, then update `meta.sources` and that list.
+re-taken rows under "The baseline", and copy the old `meta.reference_rates` and their `meta.sources` entry across:
+without them no runner counts as slow, and a test fails. To re-take only part, copy whole measurement groups (a rung,
+or a jobs row) from such a run into the baseline as is, then update `meta.sources` and that list.
 
 A failed run is not lost: the results gathered so far are written next to `--out` as `<name>.partial.json` (for
 example `bench/ladder/results.partial.json`), marked `"partial": true` with the error in `meta`, and `--out` is left

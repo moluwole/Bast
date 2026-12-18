@@ -172,6 +172,8 @@ body and not counted, and so is the body of an action that takes no `Decimal`. A
 alone sends a body to the exact read, where it is counted. Numbers read for a union that holds a `Decimal`
 (`Decimal | int`, `float | Decimal`) or for a `Decimal` with a validator before it cost more to read, so an input
 may hold at most 32,768 of them; past that it is refused with the same answer. An integer is never counted.
+A number a `Decimal` cannot hold (`1e-99999999999999999999`) is invalid input, a validation error naming the field,
+even in a union whose other arm would take it: `Decimal | int` does not read it as the integer 0.
 
 **A `Decimal` is at most 1,000 characters written out.** The length is that of the text a door sends for it
 (`1E+3` is `"1000"`), sign and point included, and it is computed from the value's digits and exponent

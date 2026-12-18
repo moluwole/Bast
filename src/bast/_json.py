@@ -124,6 +124,15 @@ each number below is made the float `loads` reads, once, from its text."""
 _KEEP: Final = "keep"
 """Where validation may see the number itself (a union, a validator before its type, a strict `Decimal`, a schema
 `exact_input` does not read): each number below is a `JsonNumber`, as each was before."""
+_UNION: Final = "union"
+"""A union holding a `Decimal` whose every arm reads a number by its value (`Decimal | int`, `float | Decimal`,
+`Decimal | int | None`): each number is a `JsonNumber`, as at `_KEEP`, but one `Decimal` cannot hold
+(`1e-99999999999999999999`) is `_UNHELD`, which every arm refuses, rather than a float another arm takes (the
+owner's ruling, final wave: no type conversion the client did not ask for)."""
+_UNION_ARMS: Final = frozenset({"decimal", "int", "float", "bool", "none"})
+_UNHELD: Final = ""
+"""What a number `Decimal` cannot hold is read as at a `_UNION`: no arm takes it (`decimal_parsing`,
+`int_parsing`, `float_parsing`), and it repeats nothing the client sent."""
 _CONVERTS: Final = frozenset(
     {
         "float", "int", "bool", "str", "bytes", "date", "time", "datetime", "timedelta", "literal", "enum", "uuid",
@@ -280,6 +289,11 @@ class _Planner:
                 return _KEEP
             named = [(field["name"], field) for field in cast(list[_Schema], args["fields"])]
             return _Fields(self._keys(named, config, strict=strict, seen=seen))
+        if kind == "union" and not seen:
+            choices = cast(list[_Schema | tuple[_Schema, str]], schema["choices"])
+            arms = [_bare_arm(choice[0] if isinstance(choice, tuple) else choice) for choice in choices]
+            if "decimal" in arms and _UNION_ARMS.issuperset(arms):
+                return _UNION
         return _KEEP
 
     def _any(self, seen: bool) -> Any:
@@ -363,6 +377,13 @@ class _Floats:
 _FLOATS: Final = SchemaValidator(core_schema.list_schema(core_schema.float_schema()))
 
 
+def _bare_arm(schema: _Schema) -> object:
+    """A union arm's schema type, through `nullable` and `default`."""
+    while schema.get("type") in ("nullable", "default"):
+        schema = cast(_Schema, schema["schema"])
+    return schema.get("type")
+
+
 def _settle(plan: Any, value: Any, floats: _Floats) -> Any:  # noqa: C901, PLR0911, PLR0912
     """`value` settled by `plan` (`exact_input`), in place in a dict or a list: a number made a `Decimal` or a
     `JsonNumber` at once, and given to `floats` to be made a float."""
@@ -370,6 +391,8 @@ def _settle(plan: Any, value: Any, floats: _Floats) -> Any:  # noqa: C901, PLR09
     if kind is NumberText:  # alone: not in a container
         if plan is _DECIMAL:
             return _decimal(value)
+        if plan is _UNION:
+            return _UNHELD if _unheld(value) else JsonNumber(value)
         return JsonNumber(value) if plan is _KEEP else float(value)
     if kind is dict:
         mapping = cast(dict[str, Any], value)
@@ -417,6 +440,18 @@ def _decimal(text: str, floats: "_Floats | None" = None) -> Decimal | JsonNumber
         return JsonNumber(text) if floats is None else floats.keep(text)
 
 
+def _unheld(text: str) -> bool:
+    """Whether `Decimal` cannot hold the number `text`: only an exponent of more than 18 digits, so a text of more
+    than 20 characters (`1e-` and 19 digits is 22), is tried."""
+    if len(text) <= 20:
+        return False
+    try:
+        Decimal(text)
+    except InvalidOperation:
+        return True
+    return False
+
+
 def _settle_at(plan: Any, container: Any, key: Any, item: Any, floats: _Floats) -> None:
     """`item`, at `key` in `container`, settled by `plan`."""
     if type(item) is NumberText:
@@ -424,6 +459,9 @@ def _settle_at(plan: Any, container: Any, key: Any, item: Any, floats: _Floats) 
             container[key] = _decimal(item, floats)
         elif plan is _KEEP:
             container[key] = floats.keep(item)
+        elif plan is _UNION:
+            kept = floats.keep(item)
+            container[key] = _UNHELD if _unheld(item) else kept
         else:
             floats.places.append((container, key))
             floats.texts.append(item)

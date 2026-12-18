@@ -143,19 +143,27 @@ async def test_register_refused_by_the_lower_case_check_is_not_taken(
 
 
 async def test_the_lower_case_check_s_real_refusal_is_answered_on_email(database: Database) -> None:
-    """The database's own refusal, past the doors' lower-casing (`_create_user` is handed the address as is): on
-    PostgreSQL and SQLite, whose drivers name the constraint, the answer is the address's, not a taken one."""
+    """The database's own refusal, past the doors' lower-casing (`_create_user` is handed the address as is), per
+    driver. PostgreSQL and SQLite name the constraint: the address's answer. MySQL and MariaDB raise a CHECK
+    violation as an `OperationalError`, not the unique key's `IntegrityError`: the save's own refusal, never
+    taken. SQL Server raises an `IntegrityError` naming no constraint, like the unique key's: taken."""
     from bast.auth.actions import _create_user  # pyright: ignore[reportPrivateUsage]
 
     with pytest.raises(InvalidInput) as refused:
         async with context(actor=SYSTEM, org=None):
             await _create_user("Ada@Example.com", PASSWORD, "Ada")
-    assert refused.value.database is not None
-    if refused.value.database.constraint == "ck_users_email_lower":
-        assert refused.value.details == {"email": "Must be an email address"}
+    found = refused.value.database
+    assert found is not None
+    answer = (refused.value.message, refused.value.details)
+    dialect = database.engine.dialect.name
+    if dialect in ("postgresql", "sqlite"):
+        assert found.constraint == "ck_users_email_lower"
+        assert answer == ("Invalid input", {"email": "Must be an email address"})
+    elif dialect == "mysql":  # MariaDB too
+        assert found.error == "OperationalError"
+        assert answer == ("This User conflicts with existing data or is missing a required value", None)
     else:
-        assert database.engine.dialect.name not in ("postgresql", "sqlite")
-        assert refused.value.details == {"email": "Already registered"}
+        assert answer == ("An account with this email already exists", {"email": "Already registered"})
 
 
 async def test_register_rejects_short_password_and_bad_email(database: Database) -> None:

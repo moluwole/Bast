@@ -353,8 +353,10 @@ database's own `lower()`: SQLite's folds ASCII letters only, and so does Postgre
 is `C`, so there it holds for ASCII letters only. Bast's doors lower-case the address in Python first, so the
 check refuses one only where the database's `lower()` folds a character Python's left alone (another Unicode
 version): `Register` and `ConfirmEmail` then answer `422` on `email`, `Must be an email address`, not that the
-address is taken. On MySQL, MariaDB and SQL Server, whose drivers do not name the refused constraint, that refusal
-cannot be told from the unique key's, and the answer is `An account with this email already exists`.
+address is taken. MySQL and MariaDB raise a broken CHECK constraint as an `OperationalError`, not the unique key's
+`IntegrityError`, so there the answer is `save()`'s own `422`, `This User conflicts with existing data or is missing
+a required value`. On SQL Server, whose driver does not name the refused constraint, that refusal cannot be told from
+the unique key's, and the answer is `An account with this email already exists`.
 Registering an address that exists is refused (`An account with this email already exists`), which
 tells a caller the account exists. With the [`rate_limits`](rate-limiting.md) feature on, registration is limited per address; without it, put a limiter
 in front of the app ([reverse proxy](../deployment/reverse-proxy.md)).

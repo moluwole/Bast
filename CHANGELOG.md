@@ -364,8 +364,10 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   upgrade guide. SQLite's `lower()` folds ASCII letters only, as PostgreSQL's does with `LC_CTYPE` `C`, so there the
   check holds for ASCII letters only. Where the check refuses an address the doors lower-cased (the database's
   `lower()` folds a character Python's left alone), `Register` and `ConfirmEmail` answer `422` on `email` (`Must be
-  an email address`), not that the address is taken; on MySQL, MariaDB and SQL Server, whose drivers do not name the
-  constraint, the answer stays `An account with this email already exists`.
+  an email address`), not that the address is taken. On MySQL and MariaDB, which raise a broken CHECK constraint as an
+  `OperationalError`, the answer is `save()`'s own `422` (`This User conflicts with existing data or is missing a
+  required value`); on SQL Server, whose driver does not name the constraint, it stays `An account with this email
+  already exists`.
 - **Invitations** (17tnw2bux87). Inviting an address that is already a member, or that already has an open
   invitation in the organization, is refused (`422` on `email`). `InviteMember`'s `expires_at` may be `null` (a held
   invitation, or `INVITATION_EXPIRY_STARTS=sent`). `RemoveMember` and `SuspendMember` cancel invitations by setting

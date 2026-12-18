@@ -5,11 +5,12 @@ On the test database (SQLite file, or `TEST_DATABASE_URL`)."""
 from typing import Any
 
 import pytest
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError
 
 from bast._context import context, system
 from bast.auth import User
 from bast.database import Database
+from bast.database.refusal import is_constraint_refusal
 from bast.errors import InvalidInput
 
 
@@ -17,20 +18,28 @@ def _user(email: str) -> User:
     return User(email=email, password_hash="x", name="Ada")
 
 
+def _refused_by_a_constraint(error: BaseException) -> None:
+    """The database refused the row: an `IntegrityError`, or on MySQL and MariaDB, whose drivers raise a CHECK
+    violation (3819, 4025) as an `OperationalError`, that."""
+    assert is_constraint_refusal(error), error
+
+
 async def test_a_mixed_case_email_is_refused_on_insert(database: Database) -> None:
-    with pytest.raises(IntegrityError):
+    with pytest.raises(DBAPIError) as refused:
         async with context(actor=system("t"), org=None) as ctx:
             ctx.session.add(_user("Ada@Example.test"))
+    _refused_by_a_constraint(refused.value)
 
 
 async def test_a_mixed_case_email_is_refused_on_update(database: Database) -> None:
     async with context(actor=system("t"), org=None) as ctx:
         ctx.session.add(_user("ada@example.test"))
-    with pytest.raises(IntegrityError):
+    with pytest.raises(DBAPIError) as refused:
         async with context(actor=system("t"), org=None):
             user = await User.where(email="ada@example.test").first()
             assert user is not None
             user.email = "ADA@example.test"
+    _refused_by_a_constraint(refused.value)
     async with context(actor=system("t"), org=None):
         assert [u.email for u in await User.query().get()] == ["ada@example.test"]
 
@@ -50,7 +59,8 @@ async def test_a_direct_save_is_refused_as_invalid_input_naming_the_check(databa
         async with context(actor=system("t"), org=None):
             await _user("Ada@Example.test").save()
     found = refused.value.database
-    assert found is not None and found.error == "IntegrityError"
+    mysql = database.engine.dialect.name == "mysql"  # MariaDB too: its dialect's name is mysql
+    assert found is not None and found.error == ("OperationalError" if mysql else "IntegrityError")
     if database.engine.dialect.name in ("postgresql", "sqlite"):
         assert found.constraint == "ck_users_email_lower"
     assert "Ada@Example.test" not in str(refused.value)

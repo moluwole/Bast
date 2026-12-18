@@ -8,13 +8,14 @@ from typing import Any, Literal
 
 import pytest
 import sqlalchemy as sa
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy import Boolean, DateTime, Index, String, Text, UniqueConstraint
 from sqlalchemy.dialects import mssql, mysql, oracle, postgresql, sqlite
 
 from bast import Model, field
 from bast._context import context, system
 from bast.database import Database
+from bast.database.refusal import is_constraint_refusal
 from bast.errors import ConfigurationError
 from bast.models import registry
 from bast.models.fields import UTCDateTime, column_type, server_utc_now, string_type
@@ -490,9 +491,10 @@ async def test_builtin_unique_keys_behave_identically(database: Database) -> Non
         with pytest.raises(IntegrityError):
             async with context(actor=system("t"), org=None) as ctx:
                 ctx.session.add(build())
-    with pytest.raises(IntegrityError):
+    with pytest.raises(DBAPIError) as refused:  # MySQL and MariaDB raise a CHECK violation as an OperationalError
         async with context(actor=system("t"), org=None) as ctx:
             ctx.session.add(User(email="Dup@example.com", password_hash="z", name="C"))
+    assert is_constraint_refusal(refused.value), refused.value
     async with context(actor=system("t"), org=None) as ctx:
         ctx.session.add(Organization(name="Upper", slug="ACME"))
     async with context(actor=system("t"), org=None):

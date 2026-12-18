@@ -96,7 +96,9 @@ def refused_address(refusal: DatabaseRefusal) -> InvalidInput | None:
     any other refusal. The address was lower-cased by `_normalise_email`, so the check refuses it only where the
     database's `lower()` folds a character Python's left alone: the address is refused as one (a 422 on `email`, the
     message an address the mail rule refuses gets), not as taken, which would say an account holds it. A driver that
-    does not name the constraint (`refusal.constraint` None) leaves it indistinguishable from the unique key."""
+    does not name the constraint (`refusal.constraint` None: SQL Server) leaves it indistinguishable from the unique
+    key. MySQL and MariaDB raise a broken CHECK constraint as an `OperationalError`, which never reaches this: their
+    answer is `save`'s own."""
     if refusal.constraint != EMAIL_LOWER_CHECK:
         return None
     refused = InvalidInput(details={"email": "Must be an email address"})

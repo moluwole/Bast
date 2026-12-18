@@ -238,7 +238,7 @@ The cross-site guard is on by default. See [Refuse cross-site requests (CSRF)](.
 | `VIEWS_CSP` | text | `default-src 'self'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'; object-src 'none'` | `views` | Every page's `Content-Security-Policy`. One line, with a `frame-ancestors` directive |
 | `VIEWS_FORM_MAX_BYTES` | integer, at least 1 | `1000000` | `views` | The largest form body a page accepts; larger is a `413` page |
 | `SESSION_STORE` | `database` or `redis` | `database` | `views` with `auth` | Where cookie sessions are kept. `redis` needs `REDIS_URL` |
-| `SESSION_IDLE_TIMEOUT` | integer, at least 60 | `1800` | `views` with `auth` | Seconds of inactivity that end a session |
+| `SESSION_IDLE_TIMEOUT` | integer, at least 60 | `1800` | `views` with `auth` | Seconds of inactivity that end a cookie session; a remembered one ("Keep me signed in") is exempt |
 | `SESSION_ABSOLUTE_TIMEOUT` | integer, at least 60 | `28800` | `views` with `auth` | Seconds after sign-in that end a session however active |
 | `SIGN_IN_PATH` | text | `/sign-in` | `views` with `auth` | The sign-in page's path |
 

@@ -159,6 +159,10 @@ Bast's request-level `rate_limited`, and `ERROR_CODES` never touches it. Mapping
 UPPER_CASE text, such as `ERROR_CODES='{"rate_limited":"RATE_LIMITED"}'`, is allowed: the two appear in
 different places of a response, a raised code in the error and a returned one inside the result.
 
+`LOGIN_LOCKED` is the same: Bast raises a locked sign-in as `login_locked` (a `LoginLocked`, 429 with
+`Retry-After`), not as a returned code. A client that expects the UPPER_CASE name gets it with
+`ERROR_CODES='{"login_locked":"LOGIN_LOCKED"}'`.
+
 `PERMISSION_NOT_HELD` is for a choice in a form that the caller may not make, such as giving someone a role
 or permission the caller cannot grant. It is not a way to refuse the call: a policy that says no raises
 `PolicyDenied`, and a record outside the caller's organization raises `NotFound`. Never return

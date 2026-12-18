@@ -21,6 +21,7 @@ only ever read from the session cookie, never from a URL or a form. The new sess
 anonymous CSRF cookie is cleared.
 """
 
+import math
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Annotated, Any, Final
@@ -39,6 +40,7 @@ from bast.settings import get_settings
 from bast.views.cookies import cookie_header, hash_id
 from bast.views.models import BrowserSession as BrowserSession  # registers the session model with `auth`
 from bast.views.pages import Page, PageSpec, Redirect, Rendered, local_path
+from bast.views import sessions as session_clock
 from bast.views.sessions import new_record, remembered_lifetime, store
 
 SIGN_OUT_PATH: Final = "/sign-out"
@@ -76,18 +78,38 @@ async def _start(
 ) -> StartedSession:
     """Store a new session for the locked user `user_id` in `organization_id`, deleting `replaced` and the user's
     ended sessions; in the current action's transaction. With `remember`, the session lasts `remembered_lifetime`
-    and its cookie persists that long."""
+    and its cookie persists that long. A remembered `replaced` session of the same user is carried over: the new
+    one is remembered too and keeps its expiry, its cookie persisting for the seconds left (a renewal or a switch
+    never extends a sign-in)."""
     user = await locked_user(ctx, user_id)
     if user is None or not account_live(user):
         raise Unauthenticated("Invalid email or password")
     settings = get_settings()
     sessions = store()
+    now = session_clock.utcnow()
+    keeps: datetime | None = None
     if replaced is not None:
+        old = await sessions.load(replaced, "organizations" in get_hooks().features)
+        if old is not None and old[0].user_id == user_id and old[0].remembered:
+            keeps = _aware(old[0].expires_at)
+            if keeps <= now:
+                raise Unauthenticated("Your session has ended; sign in again")
+            remember = True
         await sessions.delete(replaced)
-    await sessions.delete_stale(user_id, datetime.now(UTC), settings.session_idle_timeout, generation_of(user))
-    session_id, record = new_record(user_id, generation_of(user), organization_id, settings, remember=remember)
+    await sessions.delete_stale(user_id, now, settings.session_idle_timeout, generation_of(user))
+    session_id, record = new_record(
+        user_id, generation_of(user), organization_id, settings, remember=remember, expires_at=keeps
+    )
     await sessions.create(record)
-    return StartedSession(session_id, remembered_lifetime(settings) if remember else None)
+    if not remember:
+        return StartedSession(session_id, None)
+    if keeps is None:
+        return StartedSession(session_id, remembered_lifetime(settings))
+    return StartedSession(session_id, max(1, math.ceil((keeps - now).total_seconds())))
+
+
+def _aware(value: datetime) -> datetime:
+    return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
 
 
 async def _only_organization(user_id: int) -> int | None:

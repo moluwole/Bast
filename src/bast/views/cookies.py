@@ -88,10 +88,14 @@ class SessionRecord:
     csrf_secret: str
     last_seen_at: datetime
     expires_at: datetime
+    remembered: bool = False
+    """Signed in with "keep me signed in": exempt from the idle timeout, it lasts until `expires_at`."""
 
     def expired(self, now: datetime, idle_timeout: int) -> bool:
-        """Past its absolute expiry, or unused for `idle_timeout` seconds."""
-        return _aware(self.expires_at) <= now or _aware(self.last_seen_at) + timedelta(seconds=idle_timeout) <= now
+        """Past its absolute expiry, or (unless `remembered`) unused for `idle_timeout` seconds."""
+        if _aware(self.expires_at) <= now:
+            return True
+        return not self.remembered and _aware(self.last_seen_at) + timedelta(seconds=idle_timeout) <= now
 
     def needs_touch(self, now: datetime, idle_timeout: int) -> bool:
         """Whether its last-seen time is stale enough to write again (see `TOUCH_EVERY`)."""

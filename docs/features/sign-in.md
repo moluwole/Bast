@@ -57,8 +57,8 @@ A session ends:
 
 | When | How |
 |---|---|
-| The browser is idle for `SESSION_IDLE_TIMEOUT` seconds (30 minutes) | On its next request. Activity is written at most once a minute. |
-| `SESSION_ABSOLUTE_TIMEOUT` seconds after sign-in (8 hours), however active | On its next request. |
+| The browser is idle for `SESSION_IDLE_TIMEOUT` seconds (30 minutes), unless it was remembered | On its next request. Activity is written at most once a minute. |
+| `SESSION_ABSOLUTE_TIMEOUT` seconds after sign-in (8 hours), however active; `REMEMBER_SESSION_MAX_AGE` when remembered | On its next request. |
 | The user signs out | At once, on the server: replaying the old cookie gets nothing. |
 | The user signs out everywhere, changes or resets their password, or a reused refresh token is detected | Every session of the account, on its next request: they share the account's session generation with the API's tokens. |
 | The user is deactivated, or deleted | On the next request. |
@@ -92,8 +92,11 @@ same budget, per address and per email. With `LOGIN_LOCKOUT_ATTEMPTS` set, the f
 The sign-in form has a "Keep me signed in" checkbox (`remember`). Unticked, the cookie has no `Max-Age` (it ends
 with the browser) and the session lasts at most `SESSION_ABSOLUTE_TIMEOUT`. Ticked, the cookie is persistent, with
 a `Max-Age` of `REMEMBER_SESSION_MAX_AGE` (or `SESSION_ABSOLUTE_TIMEOUT` when that is unset), and the session lasts
-that long. `SESSION_IDLE_TIMEOUT` applies either way: raise it if remembered sessions should survive days unused. A
-new session started by a password change or an organization switch is not remembered.
+that long. A remembered session is exempt from `SESSION_IDLE_TIMEOUT`: it lasts until that cap, used or not.
+
+A password change or an organization switch starts a new session for the browser. When the old one was remembered,
+so is the new one, and it keeps the old one's expiry: its cookie's `Max-Age` is the seconds left. Neither ever
+extends a sign-in, so a switch made a second before the end still ends with it.
 
 ## The audit log
 
@@ -118,7 +121,7 @@ end every token and every browser session of the account.
 | Setting | Default | What it does |
 |---|---|---|
 | `SESSION_STORE` | `database` | Where sessions are kept: the `browser_sessions` table, or `redis` (needs `REDIS_URL`; each session is a key that expires with it). With `redis` a page request still reads the user and their role from the database: Redis adds a round trip rather than saving one, and when it is down a signed-in page fails (after at most a second). |
-| `SESSION_IDLE_TIMEOUT` | `1800` | Seconds of inactivity that end a session (at least 60). |
+| `SESSION_IDLE_TIMEOUT` | `1800` | Seconds of inactivity that end a session (at least 60); a remembered session is exempt. |
 | `SESSION_ABSOLUTE_TIMEOUT` | `28800` | Seconds after sign-in that end a session however active (at least 60). |
 | `REMEMBER_SESSION_MAX_AGE` | unset | Seconds a remembered session (and its cookie) lasts; unset, `SESSION_ABSOLUTE_TIMEOUT`. |
 | `SIGN_IN_PATH` | `/sign-in` | The sign-in page. |

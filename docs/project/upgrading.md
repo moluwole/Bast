@@ -31,13 +31,15 @@ for where the notes are.
 
 These changes are on `main` after 2.0.0a1.
 
-### Refresh tokens record their sign-in: run a migration
+### Refresh tokens and browser sessions record their sign-in: run a migration
 
 **Likelihood of impact: high** for every app with the `auth` feature. `refresh_tokens` has two new nullable
-columns, `session_expires_at` and `credential`.
+columns, `session_expires_at` and `credential`. With `views` and `SESSION_STORE=database`, `browser_sessions` has a
+new column, `remembered`, NOT NULL with a server default of false.
 
 - Run `panther migration:create` and `panther migration:run`. Until it has run, signing in and refreshing fail.
-- Tokens issued before the migration have neither: they slide as before, uncapped, until they expire.
+- Tokens issued before the migration have neither: they slide as before, uncapped, until they expire. Browser
+  sessions from before it (in either session store) are not remembered.
 - Nothing else changes until you set the new settings: `SESSION_MAX_AGE`, `REMEMBER_SESSION_MAX_AGE` and
   `LOGIN_LOCKOUT_ATTEMPTS` are off by default. `login` takes an optional `remember`, and the cookie sign-in form has a
   "Keep me signed in" box; a page that renders its own `bast/sign_in.html` keeps working without it.

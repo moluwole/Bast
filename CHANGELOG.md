@@ -20,12 +20,14 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   under HMAC keys in the rate-limit store. A locked caller gets `429 login_locked` with `Retry-After`. By default the
   email is counted per client address, with an email-only ceiling of four times the attempts; `email` counts it
   alone. `login`, the cookie sign-in, `accept_invitation`'s password proof, `change_password`, `change_email` and
-  `check_password` all count; a success forgets the count; `reset_password` lifts the lock; a store outage refuses
+  `check_password` all count; a success forgets the count; `reset_password` lifts the email-wide lock and the one at its own address; a store outage refuses
   password checks. Off by default.
 - **Remember me and sign-in caps** (`login(remember=...)`, `SESSION_MAX_AGE`, `REMEMBER_SESSION_MAX_AGE`,
   `RefreshToken.session_expires_at` and `credential`, 17tnw2bux88). A sign-in can be capped as a whole: each rotated
   refresh token expires no later than the sign-in's end, which rotation never moves. The cookie sign-in's "Keep me
-  signed in" box gives a persistent cookie and a session of `REMEMBER_SESSION_MAX_AGE`. Both caps are unset by default.
+  signed in" box gives a persistent cookie and a session of `REMEMBER_SESSION_MAX_AGE` (`BrowserSession.remembered`),
+  exempt from the idle timeout; a password change or an organization switch keeps it remembered and keeps its expiry.
+  Both caps are unset by default.
 - **The change log** (`bast.ChangeLogged`, `bast.ChangeEntry`, `bast.record_event`, the `audit` feature,
   17tnw2bu95x). A model that inherits `ChangeLogged` gets one append-only entry in `bast_changes` for every row it
   creates, changes or deletes: `created`, `updated`, `deleted`, `soft_deleted` or `restored`, with only the columns

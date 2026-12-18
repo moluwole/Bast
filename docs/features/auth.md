@@ -738,7 +738,13 @@ LOGIN_LOCKOUT_ATTEMPTS=5
 - **Every password check counts**: `login`, the [cookie sign-in](sign-in.md), `accept_invitation` with an existing
   account's password, `change_password`, `change_email` and `bast.auth.check_password(ctx, user, password)`, which
   your own actions should use to check a current password. The plain `verify_password` does not count.
-- **A success forgets the count** once its action commits. `reset_password` lifts the lock.
+- **A success forgets the count** once its action commits. A right password the sign-in then refuses (an
+  unverified email under `EMAIL_VERIFICATION=required`, your `admit` hook) is still counted. `reset_password` lifts
+  the email-wide lock and the lock of the email at the address the reset came from; a lock of the email at another
+  address runs out on its own.
+- **The client address** is the one `TRUSTED_PROXIES` gives (see [Settings](../reference/settings.md)). Behind a
+  proxy you have not listed there, every caller shares the proxy's address, so `email_and_address` counts like
+  `email` with the higher ceiling. The memory store counts per process; with several workers use Redis.
 - **It fails closed:** when the rate-limit store cannot be reached, a password check is refused (`503 busy`)
   whatever `RATE_LIMIT_FAIL` says.
 

@@ -490,6 +490,22 @@ async def test_soft_deleting_a_membership_cancels_invitations_as_remove_member_d
         assert (refused.error, refused.message) == ("validation_error", "Invalid or expired invitation")
 
 
+async def test_a_restore_of_a_raw_flipped_membership_cancels_its_invitations(client: TestClient) -> None:
+    """A membership flagged deleted by raw SQL runs no hook, so its invitations stay until the restore, which cancels
+    them as the soft delete would have: no way back in survives however the membership was deleted."""
+    acme, ada, bo, _cy = await people(client)
+    to_bo = await invitation(acme.id, bo.email, "member")
+    by_bo = await sent_invitation(acme.id, "bo.other@example.com", bo.id)
+    await sent_invitation(acme.id, "friend@example.com", ada.id)  # another member's: kept
+    await raw_flip_membership(bo.id, acme.id)
+    assert await unaccepted(acme.id) == ["bo.other@example.com", bo.email, "friend@example.com"]
+    await restore_membership(bo.id, acme.id)
+    assert await unaccepted(acme.id) == ["friend@example.com"]
+    for token in (to_bo, by_bo):
+        refused = await client.anonymous().call("accept_invitation", {"token": token, "password": PASSWORD})
+        assert (refused.error, refused.message) == ("validation_error", "Invalid or expired invitation")
+
+
 # --- reads that list members ----------------------------------------------------------------------------
 
 

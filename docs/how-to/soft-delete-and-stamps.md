@@ -383,8 +383,9 @@ Bast's own `User`, `Organization` and `Membership` are `SoftDelete` models. Each
     `remove_member` soft-deletes the row. Re-adding the member, by an accepted invitation or by
     `panther users:grant --organization`, restores the row with the new role, an active status and a new join
     date. A suspension from before the removal does not come back, and neither do the old MCP tokens. A
-    `restore()` of the row itself also deletes the member's MCP tokens there and sets a new join date, so a
-    membership flagged by raw SQL comes back with no old token working.
+    `restore()` of the row itself also deletes the member's MCP tokens there, cancels the unaccepted invitations
+    there to and from the member, and sets a new join date, so a membership flagged by raw SQL comes back with no
+    old token or invitation working.
 
 26. **Delete rules apply only on a hard delete** (`force_delete()`, or `delete()` under `hard`), as step 13
     says. When a parent is hard-deleted, a `cascade` child that is itself a `SoftDelete` model is hard-deleted

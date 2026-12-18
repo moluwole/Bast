@@ -102,17 +102,24 @@ class Membership(SoftDelete):
 
     async def _bast_restored(self, ctx: "Context") -> None:
         """Run by `save()` when this membership is flagged live again, in the same transaction: delete the member's
-        personal MCP tokens in this organization (with `mcp`), as the soft delete does, and set the join date
-        (`created_at`) to now, so a membership flagged deleted without the hook (by raw SQL) comes back with no old
-        token working (a token minted before the join date is refused, `bast.mcp.tokens`)."""
+        personal MCP tokens in this organization (with `mcp`) and cancel the unaccepted invitations here to and from
+        the member, as the soft delete does, and set the join date (`created_at`) to now, so a membership flagged
+        deleted without the hook (by raw SQL) comes back with no old token or invitation working (a token minted
+        before the join date is refused, `bast.mcp.tokens`)."""
         from datetime import UTC, datetime
 
+        from sqlalchemy import select
+
         from bast.hooks import get_hooks
+        from bast.organizations.actions import _cancel_invitations  # pyright: ignore[reportPrivateUsage]
 
         if "mcp" in get_hooks().features:
             from bast.mcp.tokens import delete_user_tokens  # only apps with the `mcp` feature have the table
 
             await delete_user_tokens(ctx, self.user_id, self.organization_id)
+        users = User.__table__
+        email = (await ctx.session.execute(select(users.c.email).where(users.c.id == self.user_id))).scalar_one()
+        await _cancel_invitations(ctx, self.organization_id, email, self.user_id)
         self.created_at = datetime.now(UTC)
         await self.save()
 

@@ -61,9 +61,10 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
   a class with a custom serializer, a union of object classes, and a dataclass or `TypedDict` that renames
   fields by an alias stay `JSON`. A model with `extra="allow"` sends its extra fields over REST, and they
   cannot be selected on GraphQL. A `BigInt` inside one of two union members that both dump to an object may be
-  sent as a number, not a string. A Pydantic model or dataclass returned inside the result of an action
-  declared `-> Any` or `-> dict` is written as Pydantic writes it, so a `Decimal` in it may keep an exponent:
-  declare the return type. A result class with a
+  sent as a number, not a string, and so may one in a named tuple that holds itself (`next: "Chain | None"`),
+  past its first level, or in a named tuple whose annotations cannot be resolved at run time. A Pydantic model
+  or dataclass returned inside the result of an action declared `-> Any` or `-> dict` is written as Pydantic
+  writes it, so a `Decimal` in it may keep an exponent: declare the return type. A result class with a
   serializer that runs only in JSON mode (`when_used="json"`) or a `ser_json_*` setting is refused when the app
   starts: a typed result is dumped in Python mode. See [typed results](how-to/rest-and-graphql.md#typed-results-payloads-value-objects-and-read-models).
 - The relation-load limit counts relation fields resolved, not queries, and there is no finer cost

@@ -517,7 +517,7 @@ class _Converter:
         self.verify = verify
         self.objects: dict[type, list[tuple[str, _ConvertNode]]] = {}
         self.open: set[type] = set()
-        self.aliases: set[int] = set()
+        self.aliases: set[int] = set()  # the type aliases and named tuples being compiled, by id
         self.open_ended = False
         """Whether a position is written by `json_values` whole (see `any`)."""
 
@@ -580,7 +580,14 @@ class _Converter:
         if is_model_class(tp):
             return self.leaf("record")
         if _is_named_tuple(tp):  # written as the fixed tuple of its fields
-            return self.compile(tuple[_named_tuple_fields(tp)])  # pyright: ignore[reportInvalidTypeArguments]
+            fields = _named_tuple_fields(tp)
+            if fields is None or id(tp) in self.aliases:  # unresolved, or meeting itself: written whole
+                return self.any()
+            self.aliases.add(id(tp))
+            try:
+                return self.compile(tuple[fields])  # pyright: ignore[reportInvalidTypeArguments]
+            finally:
+                self.aliases.discard(id(tp))
         if isinstance(tp, type) and _plain_json_leaf(tp):
             return self.leaf("json")
         if isinstance(tp, type) and is_object_output(tp):
@@ -862,9 +869,14 @@ def _is_named_tuple(tp: Any) -> bool:
     return isinstance(tp, type) and hasattr(tp, "_fields") and issubclass(tp, tuple)
 
 
-def _named_tuple_fields(tp: Any) -> tuple[Any, ...]:
-    """The annotations of a named tuple's fields, in order (`Any` for one not annotated: `collections.namedtuple`)."""
-    hints = typing.get_type_hints(tp, include_extras=True)
+def _named_tuple_fields(tp: Any) -> tuple[Any, ...] | None:
+    """The annotations of a named tuple's fields, in order (`Any` for one not annotated: `collections.namedtuple`);
+    None when they cannot be resolved (a name imported only for type checking): the tuple is then written whole,
+    as any unresolved annotation is."""
+    try:
+        hints = typing.get_type_hints(tp, include_extras=True)
+    except Exception:  # noqa: BLE001  (a NameError, or whatever evaluating an annotation raises)
+        return None
     names: tuple[str, ...] = tp._fields
     return tuple(hints.get(name, Any) for name in names)
 
@@ -889,7 +901,7 @@ def holds_bigint(tp: Any) -> bool:
             pending.append(current.__value__)
             continue
         if _is_named_tuple(current):
-            pending.extend(_named_tuple_fields(current))
+            pending.extend(_named_tuple_fields(current) or ())
             continue
         pending.extend(typing.get_args(current))
     return False

@@ -4,10 +4,20 @@ from datetime import datetime
 from decimal import Decimal
 from typing import TYPE_CHECKING, Annotated, Any, Optional
 
-from pydantic import AwareDatetime, BaseModel, BeforeValidator, ConfigDict, Field, PlainSerializer, create_model
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    PlainSerializer,
+    WithJsonSchema,
+    create_model,
+)
 
 from bast._redaction import MODEL_TAG
 from bast.models.fields import DECIMAL_PRECISION, DECIMAL_SCALE, FieldSpec
+from bast.types import AsString, BigInt, Int32
 
 if TYPE_CHECKING:
     from bast.models.base import Model
@@ -16,11 +26,16 @@ _QUANTUM = Decimal(1).scaleb(-DECIMAL_SCALE)
 
 
 def _decimal_to_str(value: Decimal) -> str:
-    return str(value.quantize(_QUANTUM))
+    """A stored decimal as every door writes it: at the column's scale, never with an exponent."""
+    return format(value.quantize(_QUANTUM), "f")
 
 
 _InputDecimal = Annotated[Decimal, Field(max_digits=DECIMAL_PRECISION, decimal_places=DECIMAL_SCALE)]
-_OutputDecimal = Annotated[Decimal, PlainSerializer(_decimal_to_str, return_type=str, when_used="json")]
+_OutputDecimal = Annotated[
+    Decimal,
+    PlainSerializer(_decimal_to_str, return_type=str, when_used="json"),
+    WithJsonSchema({"type": "string", "format": "decimal"}),  # the MCP output schema: a decimal string
+]
 
 
 def input_type(spec: FieldSpec, model: "type[Model] | None" = None) -> Any:
@@ -30,8 +45,10 @@ def input_type(spec: FieldSpec, model: "type[Model] | None" = None) -> Any:
     disagree: a bounded `str` carries its `max_length`, a `Decimal` the column's precision and
     scale, a `datetime` must be timezone-aware, and a belongs-to's `<name>_id` of `model` names its
     target as the target's records are named (`bast.models.ids.record_ref`: its public id when it has one).
+    A field declared `AsString` keeps its marker, for the GraphQL door to read; one declared `Int32` keeps its
+    marker, which refuses a value outside 32 bits.
     """
-    tp: Any = spec.python_type
+    tp: Any = BigInt if spec.api_type == "bigint" else spec.python_type
     relation = None if model is None or spec.relation is None else model.__bast__.relations.get(spec.relation)
     if relation is not None and relation.target is not None:
         from bast.models.ids import record_ref
@@ -44,6 +61,10 @@ def input_type(spec: FieldSpec, model: "type[Model] | None" = None) -> Any:
         tp = AwareDatetime
     elif tp is str and spec.max_length is not None:
         tp = Annotated[str, Field(max_length=spec.max_length)]
+    if spec.api_type == "string":
+        tp = Annotated[tp, AsString]
+    elif spec.api_type == "int32":  # refused outside 32 bits when sent, to fit GraphQL's `Int`
+        tp = Annotated[tp, Int32]
     return tp | None if spec.nullable else tp
 
 
@@ -54,7 +75,9 @@ def is_input(model: type["Model"], spec: FieldSpec) -> bool:
 
 
 def _output_type(spec: FieldSpec) -> Any:
-    tp: Any = _OutputDecimal if spec.python_type is Decimal else spec.python_type
+    tp: Any = BigInt if spec.api_type == "bigint" else _OutputDecimal if spec.python_type is Decimal else spec.python_type
+    if spec.api_type == "string":  # the marker kept, for the GraphQL door to read
+        tp = Annotated[tp, AsString]
     return tp | None if spec.nullable else tp
 
 

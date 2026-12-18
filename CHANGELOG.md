@@ -135,7 +135,7 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   `clean_amount` reads an amount a client sent as a string (`"12.50"`) into minor units exactly, and returns an
   `INVALID_INPUT` problem, never echoing the input, for anything but plain ASCII decimal text, too many decimal
   places, an amount beyond `MINOR_UNITS_MAX`, or a negative amount unless allowed; a client sends amounts as
-  strings, because a JSON number is read through a float. `clean_phone_number` returns the number in E.164 form,
+  strings, because a JSON number is read through a float in an action that takes no `Decimal`. `clean_phone_number` returns the number in E.164 form,
   or an `INVALID_PHONE_NUMBER` problem; only whitespace, `-`, `.` and round brackets are removed. Each returns
   `(value, problems)` for an action to answer as `user_errors`. See
   [Store and check money](https://bast.readthedocs.io/en/latest/how-to/money/) and
@@ -320,6 +320,22 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   MCP token and an expired session of an app's own credential step; a realtime connection whose re-check
   is refused with it closes `4440` ("Token expired"), not `4441`. See
   [Errors](https://bast.readthedocs.io/en/latest/reference/errors/#your-own-codes).
+- **Numeric API types: `BigInt`, `Int32` and `AsString`** (`bast.types`, 17tnw2bujnp). `bast.BigInt` is a
+  Python `int` from -2^63 to 2^63 - 1 that every door sends as a string of base-10 digits, because a JSON number
+  loses integers past 2^53. It takes a JSON integer or a string of digits, refuses anything else without
+  repeating the value, is the new GraphQL `BigInt` scalar, and has the JSON Schema `{"type": "string",
+  "format": "int64", "pattern": "^-?[0-9]+$"}`. `Annotated[int, Int32]` accepts GraphQL's 32-bit `Int` for a
+  field, and refuses a value outside 32 bits sent through any door or job, or passed to an action
+  (`validation_error`; GraphQL's `Int` answers `bad_request`). A value the app saves itself in code is not
+  checked. And `Annotated[Decimal, AsString]` shows a `Decimal` as a GraphQL `String`, the one explicit
+  conversion. `api_marker` reads the marker of an annotation and `parse_bigint` reads a `BigInt`. They work on
+  model fields, action parameters and results; no column changes. `AsString` on any type but `Decimal`, and a
+  marker beside other `Annotated` metadata on a model field, are a `ConfigurationError`. `Int32` and `AsString` are provisional names.
+  See [Numbers](https://bast.readthedocs.io/en/latest/models/#numbers-bigint-int32-and-asstring).
+- **A start-up warning for model `int` fields GraphQL shows as `Int`** (17tnw2bujnp). With the GraphQL door on,
+  each model field declared plain `int` (a 64-bit column) logs one warning on `bast.graphql`, once per process,
+  naming `Model.field` and the fix: `BigInt`, or `Int32` to accept the limit. Keys, hidden fields and `BigInt` or
+  `Int32` fields are not named. Keys of a model without a public id stay `Int` (a follow-up, 17tnw2bujnw).
 
 ### Changed
 
@@ -330,6 +346,41 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   `AcceptInvitation` refuses a cancelled, held or unsent invitation, and its spend re-checks the token, cancellation
   and expiry, so a cancel or resend that commits first wins. A row of yours that links to a cancelled invitation keeps its link.
   The `invitations` table gains six columns and `expires_at` becomes nullable: run a migration.
+- **A `Decimal` is the GraphQL `Decimal` scalar, not `String`** (17tnw2bujnp), in model fields, arguments, input
+  object fields, filters and typed results. It is sent as a decimal string and takes a decimal string or an
+  integer; a float, as a literal or a variable, is refused (`bad_request`, "Argument 'total': a Decimal is a
+  decimal string or an integer"). A document declaring a `String` variable for a `Decimal` must declare it
+  `Decimal`. See the [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).
+- **A `Decimal` is never written with an exponent** (17tnw2bujnp), on any door or in a report's `decimal`
+  column: `Decimal("1E+3")` is `"1000"`. Cache keys, cached values and audit entries keep `str()`. A Pydantic model
+  or dataclass inside the result of an action declared `-> Any` or `-> dict` is still written as Pydantic writes
+  it: declare its return type.
+- **REST, MCP and the realtime WebSocket read a decimal sent as a JSON number exactly** (17tnw2bujnp), for an
+  action whose input holds a `Decimal`: JSON bodies, a multipart body's `_json` part and form fields, MCP tool
+  arguments, and a WebSocket `call`'s `input`. The number
+  is read from its text, never through a float; `float`, `Any` and `dict` values still get a float, made from the
+  text once. A union holding a `Decimal` reads the number as Pydantic reads a float there: `float | Decimal` gets
+  the float, `Decimal | str` the exact `Decimal`. Such a body
+  may hold at most 131,072 containers plus decimals (counted outside its strings); past that it is refused (REST
+  422 `validation_error`, MCP `-32602`, a WebSocket call error, "The request body holds too many values to read its decimals exactly"),
+  never read through a float. At most 8,192 of the numbers may be read for a union holding a `Decimal` or a
+  `Decimal` with a validator before it; past that the body is refused the same way. A number `Decimal` cannot hold
+  (`1e-99999999999999999999`) is invalid input, in a union of number types holding a `Decimal` too (`Decimal | int`, `float | Decimal`:
+  not read as 0). A union with a validator or a non-number arm, and a GraphQL union argument, still read it
+  through a float (17tnw2buzqp).
+  GraphQL still refuses a float, and the schemas still document a decimal string.
+- **A `Decimal` is at most 1,000 characters written out** (17tnw2bujnp), sign and point included, computed from
+  its digits and exponent without writing it: an input past it is refused on every door (`validation_error`;
+  GraphQL's scalar `bad_request`), and a result past it is an `internal_error`, neither repeating the value. Before,
+  a 10-byte `1E+5000000` was echoed as 5,000,001 characters.
+- **A GraphQL `Decimal` result that is a float fails its field with `internal_error`** (17tnw2bujnp): it was a
+  `String` and wrote the float.
+- **MCP tool schemas give a `Decimal` as `{"type": "string", "format": "decimal"}`** (17tnw2bujnp), in input
+  and output schemas, where the input schema was `anyOf [number, string]`.
+- **GraphQL `Int` refusals name the argument or variable, not the value** (17tnw2bujnp): every value an `Int`
+  refuses (out of range, a float, a string, a boolean) gets "Argument 'count': an Int is a whole number from
+  -2147483648 to 2147483647". A result past 32 bits fails its field with
+  `internal_error`, "The value of Query.total does not fit Int", and a warning naming the field.
 - **The `email.verified` policy refuses an inactive user** (17tnw2bu95x), as it refuses a soft-deleted one. It
   read only `email_verified` before. Inactive callers are refused before any policy runs, so only code that calls
   `bast.auth.is_verified` itself sees the change.
@@ -383,6 +434,9 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Security
 
+- **A rate limit keyed on a `Decimal` input groups equal values** (17tnw2bujnp): `RateLimit(by="input:<name>")`
+  on a field that takes a `Decimal` counts by value, so `12.5`, `12.50` and `1.25E+1`, as numbers or strings,
+  share one counter, as do `0`, `-0` and `0E+5`. Before, rewriting the number gave it a fresh counter.
 - **orjson is gone** (17tnw2bu3tw). orjson 3.13.0, Bast's JSON library, has four advisories with no fixed
   release (PYSEC-2026-4403, -4404, -4405 and -4406: heap overflows in `dumps`, a key-hash collision and a
   use-after-free in `loads`), and Bast decoded request bodies with it. Every module now goes through one

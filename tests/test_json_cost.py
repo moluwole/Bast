@@ -9,7 +9,8 @@ these tests catch a return to work for each value of the body, not a few percent
 import gc
 import time
 import timeit
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from typing import Final
 
 import pytest
 
@@ -50,16 +51,42 @@ def _ratio(run: Callable[[], object], against: Callable[[], object]) -> float:
     return min(ours) / min(theirs)
 
 
+_record: list[Callable[[str, object], None]] = []
+"""The running test's `record_property`, set by `_report_ratios`."""
+
+
+@pytest.fixture(autouse=True)
+def _report_ratios(record_property: Callable[[str, object], None]) -> Iterator[None]:
+    """Each measured ratio is kept for the test's report (`record_property`: a JUnit XML property) and printed
+    (shown with `-rP` or `-rA`, and in a failing test's captured output, which is what CI shows)."""
+    _record.append(record_property)
+    try:
+        yield
+    finally:
+        _record.pop()
+
+
+def _report(ratios: list[float], bound: float) -> str:
+    line = f"cost ratio {', '.join(f'{r:.2f}' for r in ratios)} (bound {bound})"
+    print(line)
+    if _record:
+        _record[-1]("cost_ratios", ", ".join(f"{r:.3f}" for r in ratios))
+        _record[-1]("cost_bound", bound)
+    return line
+
+
 def _assert_at_most(bound: float, run: Callable[[], object], against: Callable[[], object]) -> None:
     """`run` costs at most `bound` times `against`: measured up to three times, failing only when every one of them is
     over (review: a busy CI runner put one best-of-9 at 1.7536 against 1.75). A real regression is over each time;
-    the bound itself is not loosened."""
+    the bound itself is not loosened. The ratios measured are reported either way (`_report`), and named in the
+    failure."""
     ratios: list[float] = []
     for _ in range(3):
         ratios.append(_ratio(run, against))
         if ratios[-1] <= bound:
+            _report(ratios, bound)
             return
-    pytest.fail(f"costs {', '.join(f'{r:.2f}' for r in ratios)} times, each over {bound}")
+    pytest.fail(f"{_report(ratios, bound)}: costs {', '.join(f'{r:.2f}' for r in ratios)} times, each over {bound}")
 
 
 @pytest.mark.parametrize("unit", [CHUNK, b"[0],", b"1,", b'"a",'])
@@ -145,3 +172,254 @@ def test_a_flood_of_64_bit_ids_costs_no_more_than_the_costliest_ordinary_body() 
     ids = b"[" + b",".join(str(18446744073709551615 - 7919 * i).encode() for i in range(50000)) + b"]"
     nested = _body(MiB, CHUNK, b"1")
     _assert_at_most(CEILING, lambda: _json.loads(ids), lambda: _json.loads(nested))
+
+
+@pytest.mark.parametrize(
+    "unit",
+    [
+        CHUNK,
+        b"1.5,",
+        b"12345678901234567.89,",
+        b"1,",
+        TRIGGER + b",",
+        b"1e300,",
+        ROW,
+        b'"\\ud83d\\ude00", 1.5,',
+        b'{"minor": "1", "amount": 0.25},',
+        b"[[[[[[[[[[0.5]]]]]]]]]],",  # the costliest shape, full of fractions: past `_EXACT_MOST`, refused
+        b"[0.5],",
+        b'{"a": 0.5},',
+        b"[[[[[[[[[[1]]]]]]]]]],",  # no fraction: pydantic_core alone
+    ],
+)
+def test_no_body_read_exactly_costs_much_more_than_the_costliest_ordinary_body(unit: bytes) -> None:
+    """The exact path (`exact_fractions`, for an action whose input holds a `Decimal`: decision D1) within the same
+    bound: the standard library's decoder, a `JsonNumber` for each number with a fraction, and the checks `loads`
+    makes only where the text may need them."""
+    body, nested = _body(MiB, unit, b"1"), _body(MiB, CHUNK, b"1")
+
+    def read() -> object:
+        try:
+            return _json.loads(body, exact_fractions=True)
+        except _json.JSONTooCostly:
+            return None
+
+    _assert_at_most(CEILING, read, lambda: _json.loads(nested))
+
+
+@pytest.mark.parametrize(
+    "unit",
+    [
+        b"[[[[[[[[[[0.5]]]]]]]]]],",
+        b"[0.5],",
+        b'{"amount": 0.25},',
+        b"0.5,",
+        b"[[0.5, 1, 2]],",
+        b"[1,1,1,1,1,1,1,1,0.5],",  # values the count does not see: within 1 MiB, still cheap
+        b'{"a":1,"b":2,"c":3,"d":4,"e":0.5},',
+    ],
+)
+def test_the_costliest_body_read_exactly_is_well_within_the_bound(unit: bytes) -> None:
+    """The bodies just inside `_EXACT_MOST` that the standard library reads, padded to 1 MiB with a string: at most
+    about half the ceiling here, so that a CPU where the standard library is twice as slow (CI's x86 runners: #180)
+    stays under it."""
+    per_unit = unit.count(b"[") + unit.count(b"{") + unit.count(b".")
+    count = min(_json._EXACT_MOST // per_unit - 2, (MiB - 20) // len(unit))  # pyright: ignore[reportPrivateUsage]
+    filler = MiB - count * len(unit)
+    body = b'{"x": [' + unit * count + b'"' + b"a" * max(filler - 20, 0) + b'"]}'
+    nested = _body(MiB, CHUNK, b"1")
+    _json.loads(body, exact_fractions=True)
+    _assert_at_most(CEILING / 2, lambda: _json.loads(body, exact_fractions=True), lambda: _json.loads(nested))
+
+
+@pytest.mark.parametrize(
+    "unit",
+    [b'"1.10",', b'["0.5"],', b'{"a": "0.5"},', b'"0.5", 0.5,', b'"[[[[1.5",', b'["",""],', b'{"":""},', b'"a",0.5,'],
+)
+def test_a_body_of_strings_past_the_raw_count_costs_well_within_the_bound(unit: bytes) -> None:
+    """Strings that look like decimals past the count on the raw text are counted again outside the strings (fix round
+    3): a body that then needs no exact read is what `loads` reads, and one within the cap is read by the standard
+    library, beside every string it holds; at most about half the ceiling here, as the bodies read within the cap."""
+    body, nested = _body(MiB, unit, b"1.5"), _body(MiB, CHUNK, b"1")
+    _json.loads(body, exact_fractions=True)
+    _assert_at_most(CEILING / 2, lambda: _json.loads(body, exact_fractions=True), lambda: _json.loads(nested))
+
+
+WORST: Final = [
+    (b"0.5", b"0.5"),
+    (b"1e3", b"1e3"),
+    (b"5e-7", b"5e-7"),
+    (b"1e-995", b"1e-995"),
+    (b"1e300", b"1e-995"),
+    (b"2e-308", b"2e-308"),
+    (b"9e-309", b"9e-309"),
+    (b"1e300", b"2e-308"),
+]
+WORST_IDS: Final = [
+    "fraction",
+    "exponent",
+    "small-exponent",
+    "near-limit",
+    "near-limit-after-1e300",
+    "slow-parse",
+    "slow-parse-subnormal",
+    "slow-parse-after-1e300",
+]
+
+
+def _at_the_cap(first: bytes, number: bytes, count: int | None = None) -> tuple[bytes, int]:
+    """A 1 MiB body of as many numbers as the cap admits (`first`, then `number`), or `count` of them, in a list
+    under `values`, padded with a string; and the length of the part before the string."""
+    if count is None:
+        count = _json._EXACT_MOST - 3  # pyright: ignore[reportPrivateUsage]  # the object, the list, and `pad`'s none
+    numbers = b'{"values": [' + b",".join([first] + [number] * (count - 1)) + b'], "pad": "'
+    return numbers + b"a" * (MiB - len(numbers) - 2) + b'"}', len(numbers)
+
+
+@pytest.mark.parametrize(("first", "number"), WORST, ids=WORST_IDS)
+def test_the_worst_body_the_cap_admits_costs_no_more_than_the_costliest_ordinary_request(
+    first: bytes, number: bytes
+) -> None:
+    """End to end for the input, short of the action: a `list[Decimal]` input of as many numbers as the cap admits
+    (a fraction, or an exponent form, whose `str` keeps its exponent; `1e-995` is 997 characters written out,
+    each counted from its `str` and `adjusted()`; a `1e300` first is looked at before the read; `2e-308` and
+    `9e-309` take `float()` up to half a microsecond each, dtoa's slow path, which no `Decimal` now pays: review
+    round 5), padded with a string to 1 MiB, decoded exactly (each number kept as its text), settled for the input
+    (`bast._json.exact_input`: each made a `Decimal` from its text), validated and walked for their length
+    (`bast.pipeline._read_numbers`), against the costliest ordinary 1 MiB request (10-deep chunks, decoded and
+    validated as `Any`). Measured about 0.4 to 0.6 on an arm64 host for every case, the decode about a third of it
+    (the standard library's, which is about twice as slow on CI's x86 runners, #180), the walk a fifth: CEILING
+    leaves room for that CPU and a loaded host. Against the costliest request of only the same size (half a MiB) it
+    is about 1, reported here and not bounded."""
+    from decimal import Decimal
+    from typing import Any
+
+    from pydantic import create_model
+
+    from bast.pipeline import _read_numbers  # pyright: ignore[reportPrivateUsage]
+
+    worst, before_pad = _at_the_cap(first, number)
+    nested = _body(MiB, CHUNK, b"1")
+    half = _body(before_pad, CHUNK, b"1")
+    decimals = create_model("Decimals", values=(list[Decimal], ...), pad=(str, ...))
+    ordinary = create_model("Ordinary", t=(Any, ...), x=(Any, ...))
+
+    def read() -> None:
+        validated = decimals.model_validate(_json.exact_input(decimals, _json.loads(worst, exact_fractions=True)))
+        assert _read_numbers(validated) is None
+
+    read()
+    same_size = _ratio(read, lambda: ordinary.model_validate(_json.loads(half)))
+    print(f"against the costliest request of the same size: {same_size:.2f}")
+    _assert_at_most(CEILING, read, lambda: ordinary.model_validate(_json.loads(nested)))
+
+
+@pytest.mark.parametrize("target", ["float", "Any"])
+@pytest.mark.parametrize(
+    ("first", "number"), [(b"2e-308", b"2e-308"), (b"1e300", b"2e-308")], ids=["slow", "after-1e300"]
+)
+def test_numbers_read_exactly_for_a_float_cost_well_within_the_bound(first: bytes, number: bytes, target: str) -> None:
+    """The worst body for a float target beside a `Decimal` (so read exactly): a `list[float]`, or a `list[Any]`,
+    fed as many `2e-308`s as the cap admits. Each is made a float once, all at once in Rust (`bast._json._Floats`),
+    where `float()` takes up to half a microsecond for each (review round 5: 1.23 to 1.37 before). Measured about
+    0.3 on an arm64 host, the standard library's decode most of it, which the exact read pays for any body (main's
+    plain read of the same body, by pydantic_core alone, is about 0.05: it reads no number's text); bounded at half
+    the ceiling, as every body read exactly is (`test_the_costliest_body_read_exactly_is_well_within_the_bound`),
+    so that a CPU where the standard library is twice as slow stays under it."""
+    from decimal import Decimal
+    from typing import Any
+
+    from pydantic import create_model
+
+    from bast.pipeline import _read_numbers  # pyright: ignore[reportPrivateUsage]
+
+    worst, _ = _at_the_cap(first, number)
+    values: Any = list[float] if target == "float" else list[Any]
+    model = create_model("Floats", values=(values, ...), pad=(str, ...), amount=(Decimal, Decimal(0)))
+    ordinary = create_model("Ordinary", t=(Any, ...), x=(Any, ...))
+    nested = _body(MiB, CHUNK, b"1")
+
+    def read() -> None:
+        validated: Any = model.model_validate(_json.exact_input(model, _json.loads(worst, exact_fractions=True)))
+        assert _read_numbers(validated) is None
+        assert type(validated.values[-1]) is float
+
+    read()
+    _assert_at_most(CEILING / 2, read, lambda: ordinary.model_validate(_json.loads(nested)))
+
+
+def _same(value: object) -> object:
+    return value
+
+
+KEPT_SHAPES: Final = ["Decimal | int", "Decimal | str", "float | Decimal", "Decimal, before-validator"]
+
+
+@pytest.mark.parametrize("shape", KEPT_SHAPES)
+@pytest.mark.parametrize("number", [b"0.5", b"2e-308"], ids=["fraction", "slow-parse"])
+def test_the_worst_body_for_a_union_or_a_validator_costs_no_more_than_the_costliest_ordinary_request(
+    shape: str, number: bytes
+) -> None:
+    """A `list` of a union holding a `Decimal`, or of a `Decimal` with a validator before it: validation may see
+    each number itself, so each is a `JsonNumber` (its float made from its text, one Python call each, and
+    `float()` takes up to half a microsecond for `2e-308`) and Pydantic decides as it did (review round 6, Vera
+    H1: 2.06 to 2.85 at the cap). Such numbers are counted against their own budget (`bast._json._KEEP_MOST`):
+    the worst body holds that many, and one more is refused (tests/test_exact_input.py). Measured about 0.1 to 0.2 on an
+    arm64 host, against CEILING."""
+    from decimal import Decimal
+    from typing import Annotated, Any
+
+    from pydantic import BeforeValidator, create_model
+
+    from bast.pipeline import _read_numbers  # pyright: ignore[reportPrivateUsage]
+
+    types: dict[str, Any] = {
+        "Decimal | int": Decimal | int,
+        "Decimal | str": Decimal | str,
+        "float | Decimal": float | Decimal,
+        "Decimal, before-validator": Annotated[Decimal, BeforeValidator(_same)],
+    }
+    most: int = getattr(_json, "_KEEP_MOST", _json._EXACT_MOST - 3)  # pyright: ignore[reportPrivateUsage]
+    worst, _ = _at_the_cap(number, number, most)
+    listed: Any = list.__class_getitem__(types[shape])
+    model = create_model("Kept", values=(listed, ...), pad=(str, ...))
+    ordinary = create_model("Ordinary", t=(Any, ...), x=(Any, ...))
+    nested = _body(MiB, CHUNK, b"1")
+
+    def read() -> None:
+        validated: Any = model.model_validate(_json.exact_input(model, _json.loads(worst, exact_fractions=True)))
+        assert _read_numbers(validated) is None
+
+    read()
+    _assert_at_most(CEILING, read, lambda: ordinary.model_validate(_json.loads(nested)))
+
+
+@pytest.mark.parametrize("filler", [b"2e-308", b"9e307"], ids=["slow-parse", "9e307"])
+def test_the_worst_mixed_body_costs_no_more_than_the_costliest_ordinary_request(filler: bytes) -> None:
+    """The budget for numbers validation sees (`bast._json._KEEP_MOST`) sits inside the cap, not beside it: a
+    `list[Decimal | int]` of that many `2e-308`s, and a `list[Decimal]` filling the rest of the cap (review round 6,
+    Vera M1: 1.43 to 1.57 with a budget of 32,768; 1.21 to 1.31 here). Measured about 0.7 with `2e-308`, 0.9 with
+    `9e307` (each a candidate for the float-range check), on an arm64 host, against CEILING."""
+    from decimal import Decimal
+    from typing import Any
+
+    from pydantic import create_model
+
+    from bast.pipeline import _read_numbers  # pyright: ignore[reportPrivateUsage]
+
+    most: int = _json._KEEP_MOST  # pyright: ignore[reportPrivateUsage]
+    rest = _json._EXACT_MOST - 4 - most  # pyright: ignore[reportPrivateUsage]  # the object, two lists, `pad`'s none
+    numbers = (
+        b'{"values": [' + b",".join([b"2e-308"] * most) + b'], "other": [' + b",".join([filler] * rest) + b'], "pad": "'
+    )
+    worst = numbers + b"a" * (MiB - len(numbers) - 2) + b'"}'
+    model = create_model("Mixed", values=(list[Decimal | int], ...), other=(list[Decimal], ...), pad=(str, ...))
+    ordinary = create_model("Ordinary", t=(Any, ...), x=(Any, ...))
+    nested = _body(MiB, CHUNK, b"1")
+
+    def read() -> None:
+        validated: Any = model.model_validate(_json.exact_input(model, _json.loads(worst, exact_fractions=True)))
+        assert _read_numbers(validated) is None
+
+    read()
+    _assert_at_most(CEILING, read, lambda: ordinary.model_validate(_json.loads(nested)))

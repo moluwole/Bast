@@ -29,25 +29,25 @@ def nested_list(depth: int) -> list[Any]:
 # --- loads: what parses, and to what ---------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    ("text", "value"),
-    [
-        (b'{"a":1,"b":[true,false,null],"c":"x"}', {"a": 1, "b": [True, False, None], "c": "x"}),
-        (b'{"a":1,"a":2}', {"a": 2}),  # a repeated key: the last one wins
-        ('{"é":"ü 😀"}'.encode(), {"é": "ü 😀"}),
-        (b'"\\u00e9\\ud83d\\ude00\\u0000"', "é😀\x00"),
-        (b'  {"a": 1}  \n', {"a": 1}),
-        (b"1.0", 1.0),
-        (b"-0", 0),
-        (b"1E2", 100.0),
-        (b"0.1", 0.1),
-        (b"1e-400", 0.0),
-        (b"123456789012345678901234567890.5", 1.2345678901234568e29),
-        (b"18446744073709551615", 18446744073709551615),  # the largest unsigned 64-bit integer stays an int
-        (b"-9223372036854775808", -9223372036854775808),  # the smallest signed one too
-        (b'"12345678901234567890123"', "12345678901234567890123"),  # digits in a string are a string
-    ],
-)
+READS: list[tuple[bytes, Any]] = [
+    (b'{"a":1,"b":[true,false,null],"c":"x"}', {"a": 1, "b": [True, False, None], "c": "x"}),
+    (b'{"a":1,"a":2}', {"a": 2}),  # a repeated key: the last one wins
+    ('{"é":"ü 😀"}'.encode(), {"é": "ü 😀"}),
+    (b'"\\u00e9\\ud83d\\ude00\\u0000"', "é😀\x00"),
+    (b'  {"a": 1}  \n', {"a": 1}),
+    (b"1.0", 1.0),
+    (b"-0", 0),
+    (b"1E2", 100.0),
+    (b"0.1", 0.1),
+    (b"1e-400", 0.0),
+    (b"123456789012345678901234567890.5", 1.2345678901234568e29),
+    (b"18446744073709551615", 18446744073709551615),  # the largest unsigned 64-bit integer stays an int
+    (b"-9223372036854775808", -9223372036854775808),  # the smallest signed one too
+    (b'"12345678901234567890123"', "12345678901234567890123"),  # digits in a string are a string
+]
+
+
+@pytest.mark.parametrize(("text", "value"), READS)
 def test_loads_reads_json_values(text: bytes, value: Any) -> None:
     assert _json.loads(text) == value
     assert type(_json.loads(text)) is type(value)
@@ -75,31 +75,31 @@ def test_loads_takes_bytes_and_text(kind: Any) -> None:
     assert _json.loads(data) == {"k": "é"}
 
 
-@pytest.mark.parametrize(
-    "text",
-    [
-        b"",
-        b" ",
-        b"NaN",
-        b"[Infinity]",
-        b"[-Infinity]",
-        b"1.5e400",
-        b"-1.5e400",
-        b"[" + b"1" * 400 + b".0]",
-        b"9" * 5000,
-        b"\xef\xbb\xbf{}",  # a UTF-8 byte order mark
-        b"\xff",
-        b'"\xff"',
-        b'"\\ud800"',  # a lone surrogate, escaped
-        b'"\x00"',  # a raw control character in a string
-        b'"\\x"',
-        b"[1,]",
-        b'{"a":1,}',
-        b"1 2",
-        b"{'a': 1}",
-        b'{"a"}',
-    ],
-)
+REFUSALS: list[bytes] = [
+    b"",
+    b" ",
+    b"NaN",
+    b"[Infinity]",
+    b"[-Infinity]",
+    b"1.5e400",
+    b"-1.5e400",
+    b"[" + b"1" * 400 + b".0]",
+    b"9" * 5000,
+    b"\xef\xbb\xbf{}",  # a UTF-8 byte order mark
+    b"\xff",
+    b'"\xff"',
+    b'"\\ud800"',  # a lone surrogate, escaped
+    b'"\x00"',  # a raw control character in a string
+    b'"\\x"',
+    b"[1,]",
+    b'{"a":1,}',
+    b"1 2",
+    b"{'a': 1}",
+    b'{"a"}',
+]
+
+
+@pytest.mark.parametrize("text", REFUSALS)
 def test_loads_refuses_what_is_not_json(text: bytes) -> None:
     with pytest.raises(_json.JSONDecodeError):
         _json.loads(text)
@@ -723,7 +723,7 @@ def test_serialization_encode_writes_what_dumps_writes() -> None:
 
 def _past_the_cap(numbers: list[bytes], *, among: bytes = b"0") -> bytes:
     """A text with more numbers that may be past 64 bits than `_careful` looks at one by one, read by `_many`."""
-    count = len(numbers) * _json._FEW + 50  # past the cap however few of `numbers` may overflow
+    count = len(numbers) * _json._FEW + 50  # pyright: ignore[reportPrivateUsage]  (past the cap however few may overflow)
     return b"[" + b",".join(numbers[i % len(numbers)] + b"," + among for i in range(count)) + b"]"
 
 
@@ -832,3 +832,264 @@ def test_a_surrogate_pair_beside_escapes_past_the_cap_and_past_200_levels_is_rea
     for _ in range(201):
         found = found[0]
     assert found[0] == -1e19 and found[1] == {"a": 1}
+
+
+# --- the exact path (`exact_fractions`): a number with a fraction keeps its text (decision D1) ---------------------
+
+
+def _floats(value: Any) -> Any:
+    """`value` read exactly, with each number (`NumberText`) the float `loads` reads, as `exact_input` makes it where
+    the input takes anything."""
+    if type(value) is _json.NumberText:
+        return float(value)
+    if isinstance(value, dict):
+        return {key: _floats(item) for key, item in value.items()}  # pyright: ignore[reportUnknownVariableType]
+    if isinstance(value, list):
+        return [_floats(item) for item in value]  # pyright: ignore[reportUnknownVariableType]
+    return value
+
+
+@pytest.mark.parametrize(("text", "value"), READS)
+def test_the_exact_path_reads_json_values_as_loads_does(text: bytes, value: Any) -> None:
+    found = _json.loads(text, exact_fractions=True)
+    assert _floats(found) == value
+    if isinstance(value, float):
+        assert type(found) is _json.NumberText
+        assert found == text.decode()
+    else:
+        assert type(found) is type(value)
+
+
+@pytest.mark.parametrize("text", [*REFUSALS, b"[" * 230 + b"NaN" + b"]" * 230, b"[" * 20000 + b"]" * 20000])
+def test_exact_path_refusals(text: bytes) -> None:
+    """What `loads` refuses (tests/test_json.py's cases). How deeply a text nests is the doors' check, made before
+    either decode (`bast.json_depth`); a text past what the standard library's decoder recurses to is refused."""
+    with pytest.raises(_json.JSONDecodeError) as caught:
+        _json.loads(text, exact_fractions=True)
+    assert caught.value.__cause__ is None
+    assert caught.value.__suppress_context__ or caught.value.__context__ is None
+
+
+DEPTHS = [
+    b"[" * depth + inner + b"]" * depth for depth in (200, 254, 255, 256, 300, 5000) for inner in (b"", b"1", b"1.5")
+] + [b'{"a":' * depth + b"1.5" + b"}" * depth for depth in (254, 255, 256)]
+
+
+@pytest.mark.parametrize("text", DEPTHS)
+def test_the_exact_path_reads_or_refuses_a_deep_text_as_loads_does(text: bytes) -> None:
+    """The exact path checks the depth itself, as `loads` does (a caller may skip the doors' check)."""
+    try:
+        expected: Any = _json.loads(text)
+    except _json.JSONDecodeError as exc:
+        with pytest.raises(_json.JSONDecodeError) as caught:
+            _json.loads(text, exact_fractions=True)
+        assert str(caught.value) == str(exc) and type(caught.value) is type(exc)
+    else:
+        assert _floats(_json.loads(text, exact_fractions=True)) == expected
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        b'{"a": [1, 2, {"b": "x"}], "c": 9223372036854775807}',
+        b'{"name": "Ada", "ok": true, "none": null, "list": [-3, 0, 42]}',
+        b'["one", "two", {"three": [3]}]',
+        b"12345",
+    ],
+)
+def test_a_text_with_no_fraction_or_exponent_is_read_by_pydantic_core(text: bytes, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A text with no number with a fraction or an exponent, and no integer that may be past 64 bits, is what `loads`
+    reads: pydantic_core alone, never the standard library."""
+    import json
+
+    expected = _json.loads(text)
+    called: list[bool] = []
+
+    def stdlib(*args: Any, **kwargs: Any) -> Any:
+        called.append(True)
+        raise AssertionError("read by the standard library")
+
+    monkeypatch.setattr(json, "loads", stdlib)
+    assert _json.loads(text, exact_fractions=True) == expected
+    assert called == []
+
+
+@pytest.mark.parametrize(("extra", "refused"), [(-1, False), (0, False), (1, True)])
+def test_the_cap_on_the_exact_read(extra: int, refused: bool) -> None:
+    """Exactly `_EXACT_MOST` containers and fractions are read, each fraction exactly; one more is refused."""
+    count = _json._EXACT_MOST + extra - 1  # pyright: ignore[reportPrivateUsage]  (one list around them)
+    text = b"[" + b",".join([b"1.10"] * count) + b"]"
+    if refused:
+        with pytest.raises(_json.JSONTooCostly):
+            _json.loads(text, exact_fractions=True)
+        return
+    found = _json.loads(text, exact_fractions=True)
+    assert len(found) == count
+    assert {str(item) for item in found} == {"1.10"}
+
+
+def test_decimals_sent_as_strings_past_the_cap_are_not_counted() -> None:
+    """Only JSON numbers with a fraction or an exponent, and containers, outside strings count toward the cap: a body
+    of decimals sent as strings (and brackets or digit-dots inside strings) needs no exact read, and is read."""
+    strings = b"[" + b",".join([b'"1.10"'] * 140000) + b"]"
+    found = _json.loads(strings, exact_fractions=True)
+    assert found == ["1.10"] * 140000 and type(found[0]) is str
+    brackets = b"[" + b",".join([b'"[{1.5e3"'] * 70000) + b", 1.25]"
+    read = _json.loads(brackets, exact_fractions=True)
+    assert read[0] == "[{1.5e3" and read[-1] == "1.25" and type(read[-1]) is _json.NumberText
+
+
+def test_strings_past_the_cap_beside_a_few_numbers_with_fractions_are_read_exactly() -> None:
+    text = b'{"s": [' + b",".join([b'"1.10"'] * 140000) + b'], "n": [12345678901234567.89, 0.10, 7]}'
+    found = _json.loads(text, exact_fractions=True)
+    assert len(found["s"]) == 140000 and set(found["s"]) == {"1.10"}
+    assert [str(v) for v in found["n"]] == ["12345678901234567.89", "0.10", "7"]
+    assert type(found["n"][0]) is _json.NumberText
+
+
+def test_containers_past_the_cap_with_no_number_fraction_are_read() -> None:
+    text = b"[" + b",".join([b'["0.5"]'] * 140000) + b"]"
+    assert _json.loads(text, exact_fractions=True) == [["0.5"]] * 140000
+
+
+def test_numbers_with_fractions_past_the_cap_beside_strings_are_refused() -> None:
+    count = _json._EXACT_MOST  # pyright: ignore[reportPrivateUsage]  (one list around them: one past the cap)
+    text = b'{"s": "' + b"1.5" * 1000 + b'", "n": [' + b",".join([b"0.5"] * count) + b"]}"
+    with pytest.raises(_json.JSONTooCostly):
+        _json.loads(text, exact_fractions=True)
+
+
+def test_a_text_too_costly_to_read_exactly_is_refused_as_such() -> None:
+    """Past `_EXACT_MOST` containers and fractions the exact read is refused (`JSONTooCostly`, a `JSONDecodeError`),
+    never made through a float; a text that is not JSON is refused as `loads` refuses it."""
+    many = b"[" + b",".join([b"[0.5]"] * 200000) + b"]"
+    with pytest.raises(_json.JSONTooCostly):
+        _json.loads(many, exact_fractions=True)
+    assert issubclass(_json.JSONTooCostly, _json.JSONDecodeError)
+    with pytest.raises(_json.JSONDecodeError) as caught:
+        _json.loads(many + b",", exact_fractions=True)
+    assert type(caught.value) is _json.JSONDecodeError
+    within = b"[" + b",".join([b"[0.5]"] * 1000) + b"]"
+    assert _floats(_json.loads(within, exact_fractions=True))[0] == [0.5]
+    assert _json.loads(b"[" + b",".join([b"[5]"] * 200000) + b"]", exact_fractions=True)[0] == [5]
+
+
+@pytest.mark.parametrize(
+    ("text", "refused"),
+    [
+        (b"[1e300, " + b", ".join([b"0.5"] * 1000) + b"]", False),
+        (b"[1e308, -1.5E+300, " + b"9" * 250 + b", 0.5]", False),
+        (b"[0.5, 1e309]", True),
+        (b'{"a": 1e999, "a": 0.5}', True),
+        (b"[0.5, " + b"9" * 400 + b"]", True),
+        (b"[0.5, " + b"9" * 400 + b".5]", True),
+        (b'["1e999", 0.5, "\\\\", 1e300]', False),
+        (b'["\\\\\\"1e999", 0.5]', False),
+        (b'["\\\\", 1e999, 0.5]', True),
+    ],
+)
+def test_the_exact_path_looks_at_a_few_large_numbers_one_by_one(
+    monkeypatch: pytest.MonkeyPatch, text: bytes, refused: bool
+) -> None:
+    """A text with few numbers that may be past a float's range (by `_PAST_A_FLOAT`) has each looked at before the
+    read, as `loads` looks at them, outside strings: one past it is refused. The rest of the text is not checked
+    (`_finite_values`), and the read makes no float: each number keeps its text."""
+    checked: list[bytes] = []
+    finite_values = _json._finite_values  # pyright: ignore[reportPrivateUsage]
+
+    def spy(outside: bytes) -> bool:
+        checked.append(outside)
+        return finite_values(outside)
+
+    monkeypatch.setattr(_json, "_finite_values", spy)
+    if refused:
+        with pytest.raises(_json.JSONDecodeError) as caught:
+            _json.loads(text, exact_fractions=True)
+        assert caught.value.__cause__ is None
+        assert caught.value.__suppress_context__ or caught.value.__context__ is None
+    else:
+        assert _floats(_json.loads(text, exact_fractions=True)) == _json.loads(text)
+    assert checked == []
+
+
+@pytest.mark.parametrize(
+    ("tail", "refused"),
+    [
+        (b"", False),
+        (b', 1e309', True),
+        (b', -1E+999', True),
+        (b", " + b"9" * 400, True),
+        (b', "1e999", "\\\\", "\\\\\\"1e999"', False),
+        (b', {"a": 1e999, "a": 0.5}', True),
+        (b', {"1e999": [true, null, false, {}, []]}', False),
+    ],
+)
+def test_the_exact_path_checks_every_number_at_once_when_many_may_be_past_a_floats_range(
+    monkeypatch: pytest.MonkeyPatch, tail: bytes, refused: bool
+) -> None:
+    """Past the few looked at one by one, every number of the text outside its strings is checked at once, in Rust
+    (`_finite_values`, as `loads` checks a text dense with them): one past a float's range among many large ones is
+    refused, and many within it are read, each keeping its text."""
+    checked: list[bytes] = []
+    finite_values = _json._finite_values  # pyright: ignore[reportPrivateUsage]
+
+    def spy(outside: bytes) -> bool:
+        checked.append(outside)
+        return finite_values(outside)
+
+    monkeypatch.setattr(_json, "_finite_values", spy)
+    text = b"[" + b", ".join([b"1e300"] * 2000) + b", 0.5" + tail + b"]"
+    if refused:
+        with pytest.raises(_json.JSONDecodeError) as caught:
+            _json.loads(text, exact_fractions=True)
+        assert caught.value.__cause__ is None
+        assert caught.value.__suppress_context__ or caught.value.__context__ is None
+        assert len(checked) == 1
+    else:
+        found = _json.loads(text, exact_fractions=True)
+        assert len(checked) == 1
+        assert _floats(found) == _json.loads(text) and found[0] == "1e300"
+
+
+@pytest.mark.parametrize("text", ['"\ud800"', '{"\ud800": 1}', b'{"a": "\\ud800", "a": 1}', b'{"\\udc00": 1.5}'])
+def test_the_exact_path_refuses_a_lone_surrogate(text: str | bytes) -> None:
+    with pytest.raises(_json.JSONDecodeError):
+        _json.loads(text, exact_fractions=True)
+
+
+@pytest.mark.parametrize("kind", [bytes, bytearray, memoryview, str])
+def test_the_exact_path_takes_bytes_and_text(kind: Any) -> None:
+    text = '{"k":"é","n":12345678901234567.89}'
+    data = text if kind is str else kind(text.encode())
+    found = _json.loads(data, exact_fractions=True)
+    assert found["k"] == "é"
+    assert str(found["n"]) == "12345678901234567.89"
+    assert Decimal(str(found["n"])) == Decimal("12345678901234567.89")
+
+
+@pytest.mark.parametrize("value", [123, None, [1]])
+def test_the_exact_path_reads_only_bytes_and_text(value: Any) -> None:
+    with pytest.raises(TypeError):
+        _json.loads(value, exact_fractions=True)
+
+
+def test_the_exact_path_keeps_an_integer_past_64_bits_as_its_text() -> None:
+    """An integer past 64 bits keeps its text, so a `Decimal` reads it exactly; anything else, the float `loads`
+    reads (`exact_input`)."""
+    found = _json.loads(b'[18446744073709551616, -9223372036854775809, 18446744073709551615, 5]', exact_fractions=True)
+    assert _floats(found) == [1.8446744073709552e19, -9.223372036854776e18, 18446744073709551615, 5]
+    assert [type(v) for v in found] == [_json.NumberText, _json.NumberText, int, int]
+    assert str(found[0]) == "18446744073709551616"
+
+
+def test_the_exact_path_reads_a_deep_text_as_loads_does() -> None:
+    text = b"[" * 230 + b"18446744073709551615, 1.5, true" + b"]" * 230
+    assert _floats(_json.loads(text, exact_fractions=True)) == _json.loads(text)
+
+
+def test_a_json_number_is_a_float_that_keeps_its_text() -> None:
+    number = _json.JsonNumber("1.50")
+    assert number == 1.5 and isinstance(number, float)
+    assert str(number) == "1.50"
+    assert _json.dumps([number]) == b"[1.5]"
+    assert _json.canonical([number], str) == [1.5]

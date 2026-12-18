@@ -113,6 +113,90 @@ Everything after the caller is resolved is the pipeline. The consequence is the 
 Bast: **there is no second code path for a policy to be missing from.** If a rule holds over REST, it
 holds over GraphQL, because both reach the same `policies.check` call.
 
+## Numbers on each door
+
+A number keeps its type on every door, and no door rounds it, cuts it short or turns it into a float
+without telling you. The type is chosen by the annotation (see [Numbers](../models.md#numbers-bigint-int32-and-asstring)
+on the models page):
+
+| Python | GraphQL | Sent out (every door) | Taken in |
+|---|---|---|---|
+| `int` | `Int` (32 bits) | a JSON number; on GraphQL a value past 32 bits fails the field (`internal_error`, naming `Type.field`) | a JSON integer; on GraphQL past 32 bits is refused (`bad_request`) |
+| `BigInt` | `BigInt` | a string of base-10 digits, from -2^63 to 2^63 - 1 | a string of digits or a JSON integer, within 64 bits |
+| `Decimal` | `Decimal` | a decimal string, never with an exponent (`Decimal("1E+3")` is `"1000"`) | a decimal string or an integer; see below for a JSON number with a fraction |
+| `Annotated[Decimal, AsString]` | `String` | a decimal string, as for `Decimal` | as for `Decimal` on REST, MCP and the WebSocket; a string on GraphQL |
+
+A refusal names the argument or variable and the rule, never the value: "Argument 'total': a Decimal is a
+decimal string or an integer", "Variable '$count': an Int is a whole number from -2147483648 to 2147483647".
+
+### One type, three doors: a decimal sent as a JSON number
+
+The schemas document a decimal string: GraphQL's `Decimal` scalar, and `{"type": "string", "format":
+"decimal"}` in an MCP tool's `inputSchema` and `outputSchema`. Send `"12.50"`. The doors differ only in what
+they do with a JSON number that has a fraction, such as `12.50`:
+
+- **GraphQL refuses it**, as a literal (`total: 12.50`) or in a variable. An integer (`total: 12`) is
+  accepted. A variable for a `Decimal` argument is declared `Decimal`, not `String`.
+- **REST, MCP and the realtime WebSocket accept it and read it exactly, from its text**, never through a
+  float: `12345678901234567.89` arrives as `Decimal("12345678901234567.89")`. This holds for a JSON body, a
+  multipart body's `_json` part and its form fields, MCP tool arguments, and the `input` of a WebSocket `call`,
+  for an action whose input holds a `Decimal` anywhere (a parameter, a nested model, a list). A `float` field,
+  and an `Any` or `dict` value, in the same input still receives a float, made from the number's text once. An
+  action that takes no `Decimal` reads its body as before, and so does every other WebSocket message.
+- **A union that holds a `Decimal` reads the number as Pydantic reads a float there.** `float | Decimal` gets
+  the float, and `Decimal | str` or `Decimal | int` the exact `Decimal` (for `int | Decimal`, a whole number such
+  as `1.0` is the int `1`). Declare the field `Decimal` (or `Decimal | None`) for an exact decimal. A validator
+  that runs before its type (`BeforeValidator`) sees the float too, which keeps the number's text (`str()` gives
+  it), and a strict `Decimal` field refuses a JSON number, as before.
+- A query-string or path parameter is text, so a `Decimal` there is read exactly too.
+
+The action always receives an exact `Decimal`.
+
+**The exact read has a limit.** For an action that takes a `Decimal`, a body may hold at most 131,072
+containers (`{` and `[`) plus JSON numbers with a fraction or an exponent (`12.50`, `1E+3`), counted outside its
+strings. On multipart the count is per form field or `_json` part, and a refusal names the field (`details`:
+`{"<field>": "Too many values"}`). A decimal sent as a string (`"12.50"`) does not count, nor does any text inside a string; when the body
+holds an integer too long for 64 bits (20 digits, or a minus and 19), every number counts. That is roughly 65,000 ledger lines of
+`{"amount": 12.50}`. The count is of the whole body or frame, so a door's own wrapping counts too and the limit
+falls a little differently on each: for `{"values": [1.5, ...]}`, REST reads 131,070 numbers, the WebSocket
+131,069 (its `call` message is one more object) and MCP 131,068 (its JSON-RPC `params` and `arguments` are two).
+The WebSocket counts the whole `call` message, and only one within
+`REALTIME_MAX_MESSAGE_BYTES` (64 KiB by default) gets that far: a larger frame closes the connection `1009`
+first, before any count. Past the limit, the body is refused, never read through
+a float: REST answers 422 `validation_error`, MCP error `-32602`, and the WebSocket an `error` answering that
+call (`validation_error`, the connection stays open), all with "The request body holds too many values to read its
+decimals exactly". The refusal repeats no value from the body or message. The limit keeps the exact read no slower than reading
+the costliest ordinary 1 MiB body, and it is not a setting: send fewer lines per call, or send the decimals as
+strings. A body with no such number outside its strings and no integer too long for 64 bits is read as any other
+body and not counted, and so is the body of an action that takes no `Decimal`. An integer too long for 64 bits
+alone sends a body to the exact read, where it is counted. Numbers read for a union that holds a `Decimal`
+(`Decimal | int`, `float | Decimal`) or for a `Decimal` with a validator before it cost more to read, so an input
+may hold at most 8,192 of them; past that it is refused with the same answer. An integer is never counted.
+A number a `Decimal` cannot hold (`1e-99999999999999999999`) is invalid input, a validation error naming the field,
+even in a union of number types (`Decimal`, `int`, `float`, `bool`, `None`) whose other arm would take it:
+`Decimal | int` does not read it as the integer 0. Not yet covered: a union with a validator around it or a
+non-number arm (`Decimal | int | str`, `Decimal | datetime`, `Decimal | Literal[0]`), and a GraphQL union argument,
+which is typed `JSON`; these still read the number through a float (17tnw2buzqp).
+
+**A `Decimal` is at most 1,000 characters written out.** The length is that of the text a door sends for it
+(`1E+3` is `"1000"`), sign and point included, and it is computed from the value's digits and exponent
+(`bast.serialization.decimal_text_length`), never by writing it, so `1E+999999999` is refused as fast as `1E+1001`.
+Exactly 1,000 is accepted and 1,001 refused (`DECIMAL_TEXT_MOST`), on the way in and on the way out:
+
+- **An input** past it is a validation error that repeats no value: on REST (a JSON body, a multipart field, a
+  query parameter), MCP and the WebSocket's `call`, 422 `validation_error` (MCP's tool error, the WebSocket's
+  call error) with "A Decimal is at most 1000 characters written out, without an exponent" at its location in
+  `details`. The check is the pipeline's, after validation, for each `Decimal` the input holds in a model, a
+  dataclass, a dict (as a key or a value), a list, a deque, a tuple (a named tuple included) or a set, and an
+  `AsString` value; a `Decimal` inside another class under `Any` is not met, and is still refused if a result
+  writes it. GraphQL's `Decimal` scalar refuses it first, `bad_request` naming the argument or variable.
+  A call from code (`via="internal"`) or a job is the app's own input and is not checked.
+- **A result** past it (a value the action computes) is an `internal_error`, as any result that does not match
+  its declared type (`ResultMismatch`, naming no value), on every door.
+
+A model's `Decimal` field never comes near it (18 digits). Like the exact read's limit, it is not a setting: it
+keeps one request from costing far more than another. `NaN`, `sNaN` and `Infinity` are refused on the way in.
+
 ## REST
 
 Every route is under `/api`. `{plural}` and `{name}` are kebab-cased (`order_items` becomes
@@ -175,8 +259,10 @@ Every root field is nullable, so one failing field does not erase the data of it
 
 ### Types
 
-- A model is an object type with its output fields. `Decimal` is `String`, datetimes are `DateTime`
-  in the REST spelling, JSON dicts are `JSON`, a `Literal` is `String`.
+- A model is an object type with its output fields. `Decimal` is the `Decimal` scalar, `BigInt` the
+  `BigInt` scalar, `int` is `Int` (32 bits), datetimes are `DateTime` in the REST spelling, JSON dicts are
+  `JSON`, a `Literal` is `String`. Arguments, input object fields, filters and typed results use the same
+  scalars. See [Numbers on each door](#numbers-on-each-door).
 - A relation becomes a field when the target model is itself served through a `get` or `list`:
   belongs-to as a nullable object, has-many as a nullable list of at most `max_page_size` records.
 - **Typed results.** A Pydantic model (not a Bast model or a `RootModel`), a dataclass or a `TypedDict` in an

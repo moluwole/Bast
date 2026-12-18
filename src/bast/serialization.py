@@ -4,8 +4,9 @@
 
 - a `Model` through its output model (`Model.output_model()`), so only declared fields leave;
 - a `Page` as `{"items": [...], "next_cursor": ...}`;
-- `Decimal` as a string (no float rounding); `datetime` as ISO-8601 with its offset, UTC as `Z`
-  (a naive datetime is taken to be UTC); `date` as ISO-8601;
+- `Decimal` as a string (no float rounding), never with an exponent (`decimal_text`); a `BigInt` result as its
+  base-10 string; `datetime` as ISO-8601 with its offset, UTC as `Z` (a naive datetime is taken to be UTC); `date`
+  as ISO-8601;
 - a pydantic `BaseModel` via `model_dump(mode="json")`, and a dataclass instance through
   `TypeAdapter(type(value))`; a record held in either dumps through its output model;
 - dicts (string keys), lists and tuples recursively.
@@ -55,7 +56,7 @@ def to_jsonable(value: object) -> Any:
         page = cast("Page[Model]", value)
         return {"items": _models(page.items), "next_cursor": page.next_cursor}
     if isinstance(value, Decimal):
-        return str(value)
+        return decimal_text(value)
     if isinstance(value, datetime):
         return _datetime(value)
     if isinstance(value, date):
@@ -74,6 +75,69 @@ def to_jsonable(value: object) -> Any:
     if _is_dataclass_instance(value):  # after the dict and list checks: they are the common nodes
         return _dataclass_adapter(type(value)).dump_python(value, mode="json")
     raise TypeError(f"Cannot serialize a value of type {type(value).__name__}")
+
+
+def stored_jsonable(value: object) -> Any:
+    """`value` as `to_jsonable` gives it, but a `Decimal` (also in a dict, list or tuple) as `str(value)`: the
+    spelling of stored state built from JSON values (the cache's value form, the report cache key), which a
+    door's spelling (`decimal_text`) must not change, nor merge (`Decimal("1E+3")` and `Decimal("1000")` keep
+    their own)."""
+    if isinstance(value, Decimal):
+        return str(value)
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for key, item in cast(dict[object, object], value).items():
+            if not isinstance(key, str):
+                raise TypeError(f"Cannot serialize a dict key of type {type(key).__name__}")
+            out[key] = stored_jsonable(item)
+        return out
+    if isinstance(value, list | tuple):
+        return [stored_jsonable(item) for item in cast(list[object] | tuple[object, ...], value)]
+    return to_jsonable(value)
+
+
+DECIMAL_TEXT_MOST: Final = 1000
+"""The most characters a `Decimal` may take written out (`decimal_text`, sign and point included): a longer one is
+refused at every door, on the way in (a validation error) and on the way out (an internal error). Writing out a
+client's exponent costs a character for each unit of it (`1E+999999999` is a gigabyte), so the length is computed
+first (`decimal_text_length`), never by writing it."""
+
+
+def decimal_text_length(value: Decimal) -> int:
+    """How many characters `decimal_text` writes for `value`, from its digits and exponent alone (`as_tuple`), at
+    the same cost for `1E+999999999` as for `1`. A value that is not finite is its `str`'s length."""
+    sign, digits, exponent = value.as_tuple()
+    if not isinstance(exponent, int):
+        return len(str(value))
+    count = len(digits)
+    if exponent >= 0:
+        body = 1 if digits == (0,) else count + exponent  # a zero is written `0`, whatever its exponent
+    elif count + exponent > 0:
+        body = count + 1  # the point among the digits
+    else:
+        body = 2 - exponent  # `0.`, then a figure for each place
+    return body + sign
+
+
+def decimal_text(value: Decimal) -> str:
+    """A `Decimal` as every door writes it, the one place that decides it: `format(value, "f")`, never an exponent
+    (`Decimal("1E+3")` is `"1000"`), its scale and a `-0` kept as Python gives them. Not the spelling of stored
+    state (`bast._json.canonical`: the cache keys, the audit entries), which stays `str`.
+
+    A value longer than `DECIMAL_TEXT_MOST` written out is a `ResultMismatch` naming no value, before anything is
+    written: a door refuses the result as any result that does not match its type.
+
+    A `str` with no exponent is that text already (`str` writes an exponent only past six leading zeros or for a
+    positive exponent): it is returned as it is, its length the guard. Only a value with an exponent is measured
+    from its digits (`decimal_text_length`) and then written by `format`."""
+    text = str(value)
+    if "E" not in text and "e" not in text:
+        if len(text) > DECIMAL_TEXT_MOST:
+            raise ResultMismatch(f"The result holds a Decimal longer than {DECIMAL_TEXT_MOST} characters written out")
+        return text
+    if decimal_text_length(value) > DECIMAL_TEXT_MOST:
+        raise ResultMismatch(f"The result holds a Decimal longer than {DECIMAL_TEXT_MOST} characters written out")
+    return format(value, "f")
 
 
 def to_python(value: object) -> Any:
@@ -237,7 +301,7 @@ def encode(values: Any) -> bytes:
 
 def json_values(value: Any) -> Any:
     """A Python-mode Pydantic dump as plain JSON values, by `to_jsonable`'s rules: a `datetime` through
-    `_datetime` (a naive one taken as UTC, UTC written `Z`), a `date` in ISO 8601, a `Decimal` as a string, a
+    `_datetime` (a naive one taken as UTC, UTC written `Z`), a `date` in ISO 8601, a `Decimal` as `decimal_text`, a
     record through its output model (a Python-mode dump keeps a record itself), dicts, lists, tuples and sets
     recursively (a set as a list); anything else by pydantic-core's `to_jsonable_python` (an enum's value, a
     `UUID`, a `timedelta` in ISO 8601, `bytes` as UTF-8), which refuses a value it does not know
@@ -268,7 +332,7 @@ def json_values(value: Any) -> Any:
     if isinstance(value, date):
         return value.isoformat()
     if isinstance(value, Decimal):
-        return str(value)
+        return decimal_text(value)
     if is_model_instance(value):
         return to_jsonable(value)
     if isinstance(value, str | int | float):  # a `StrEnum` or `IntEnum` member: JSON writes its value as it is
@@ -291,6 +355,13 @@ def _json_key(key: Any) -> str:
 _SERIALIZERS: Final = ("function-plain", "function-wrap")
 _JSON_ONLY: Final = ("json", "json-unless-none")
 _SER_JSON_DEFAULTS: Final = {"ser_json_timedelta": "iso8601", "ser_json_temporal": "iso8601", "ser_json_bytes": "utf8", "ser_json_inf_nan": "null"}
+
+
+def _is_bigint_serializer(serializer: dict[str, Any]) -> bool:
+    """`BigInt`'s own JSON-mode serializer: a typed result keeps the `int` in Python mode, and a door writes it as a string."""
+    from bast.types import bigint_text
+
+    return serializer.get("function") is bigint_text
 
 
 def json_only_serializer(core_schema: Any) -> str | None:
@@ -325,7 +396,11 @@ def json_only_serializer(core_schema: Any) -> str | None:
         serialization = schema.get("serialization")
         if isinstance(serialization, dict):
             serializer = cast(dict[str, Any], serialization)
-            if serializer.get("type") in _SERIALIZERS and serializer.get("when_used") in _JSON_ONLY:
+            if (
+                serializer.get("type") in _SERIALIZERS
+                and serializer.get("when_used") in _JSON_ONLY
+                and not _is_bigint_serializer(serializer)
+            ):
                 where = owner or type_label_of(core_schema)
                 return (
                     f"{where} has a serializer with when_used={serializer['when_used']!r}, which Pydantic applies in "
@@ -352,8 +427,9 @@ def type_label_of(core_schema: Any) -> str:
 @dataclass(frozen=True, slots=True)
 class _Leaf:
     """A leaf position of a declared kind: `int` (a `bool` written as a number), `float` (an `int` or a `bool`
-    written as a float), `datetime`, `date`, `Decimal`, `record` (through its output model), `json` (a plain leaf
-    `json_values` writes, see `_plain_json_leaf`) or `any` (`json_values`, whole: a dump the type does not foretell)."""
+    written as a float), `bigint` (a `BigInt`: its base-10 string), `datetime`, `date`, `Decimal`, `record` (through
+    its output model), `json` (a plain leaf `json_values` writes, see `_plain_json_leaf`) or `any` (`json_values`,
+    whole: a dump the type does not foretell)."""
 
     kind: str
 
@@ -386,7 +462,23 @@ class _Fields:
     cls: type
 
 
-type _ConvertNode = _Leaf | _List | _AsList | _DictValues | _Fields
+@dataclass(frozen=True, slots=True)
+class _Tuple:
+    """A fixed `tuple[A, B, ...]` holding a `BigInt`, written as a list, each position by its node (if any)."""
+
+    items: "tuple[_ConvertNode | None, ...]"
+
+
+@dataclass(frozen=True, slots=True)
+class _Union:
+    """A union holding a `BigInt`: its value converted by the first member whose dump it can be, told apart by the
+    dump's class (`int`: a `BigInt` member, so any `int` there is its string; `list`; `dict`, when one member alone
+    dumps one; another sequence), anything else by `json_values`."""
+
+    choices: "tuple[tuple[str, _ConvertNode], ...]"
+
+
+type _ConvertNode = _Leaf | _List | _AsList | _DictValues | _Fields | _Tuple | _Union
 
 _ANY: Final = _Leaf("any")
 
@@ -425,7 +517,7 @@ class _Converter:
         self.verify = verify
         self.objects: dict[type, list[tuple[str, _ConvertNode]]] = {}
         self.open: set[type] = set()
-        self.aliases: set[int] = set()
+        self.aliases: set[int] = set()  # the type aliases and named tuples being compiled, by id
         self.open_ended = False
         """Whether a position is written by `json_values` whole (see `any`)."""
 
@@ -449,6 +541,8 @@ class _Converter:
         while typing.get_origin(tp) is Annotated:
             if any(reshapes(item) for item in tp.__metadata__):
                 return self.any()
+            if any(is_bigint_marker(item) for item in tp.__metadata__):  # its JSON-only serializer, applied here
+                return self.leaf("bigint")
             tp = typing.get_args(tp)[0]
         if isinstance(tp, typing.TypeAliasType):
             if id(tp) in self.aliases:
@@ -473,7 +567,10 @@ class _Converter:
             converts = [self.compile(arg) for arg in args if arg is not type(None)]
             if all(convert is None for convert in converts):
                 return None
-            return converts[0] if len(converts) == 1 else self.any()
+            if len(converts) == 1:
+                return converts[0]
+            written_whole = self.any()  # Pydantic's JSON picks a member its own way (`int | BigInt`: a number)
+            return written_whole if self.verify or not holds_bigint(tp) else _union(converts)
         if tp is datetime:
             return self.leaf("datetime")
         if tp is date:
@@ -482,6 +579,15 @@ class _Converter:
             return self.leaf("Decimal")
         if is_model_class(tp):
             return self.leaf("record")
+        if _is_named_tuple(tp):  # written as the fixed tuple of its fields
+            fields = _named_tuple_fields(tp)
+            if fields is None or id(tp) in self.aliases:  # unresolved, or meeting itself: written whole
+                return self.any()
+            self.aliases.add(id(tp))
+            try:
+                return self.compile(tuple[fields])  # pyright: ignore[reportInvalidTypeArguments]
+            finally:
+                self.aliases.discard(id(tp))
         if isinstance(tp, type) and _plain_json_leaf(tp):
             return self.leaf("json")
         if isinstance(tp, type) and is_object_output(tp):
@@ -489,6 +595,11 @@ class _Converter:
         if origin is list and len(args) == 1:
             item = self.compile(args[0])
             return None if item is None else _List(item)
+        if origin is tuple and args and args[-1] is not Ellipsis and args != ((),):
+            written_whole = self.any()
+            if self.verify or not holds_bigint(tp):
+                return written_whole
+            return _Tuple(tuple(self.compile(arg) for arg in args))
         if origin in (set, frozenset) or (origin is tuple and len(args) == 2 and args[1] is Ellipsis):
             item = self.compile(args[0])
             return None if item is None and self.verify else _AsList(item)
@@ -515,19 +626,42 @@ class _Converter:
         return _Fields(cls) if converts else None
 
 
-_INLINE: Final = {"date": ("_DATE", "_date"), "Decimal": ("_DECIMAL", "str")}
+def _union(members: "list[_ConvertNode | None]") -> _Union:
+    """The `_Union` of a union's members' nodes (see `_Union`): a `BigInt` member first, so an `int` is its string."""
+    kinds: list[tuple[str, _ConvertNode]] = []
+    for node in members:
+        match node:
+            case _Leaf("bigint"):
+                kinds.insert(0, ("int", node))
+            case _List():
+                kinds.append(("list", node))
+            case _Fields() | _DictValues():
+                kinds.append(("dict", node))
+            case _AsList() | _Tuple():
+                kinds.append(("sequence", node))
+            case _:
+                pass  # a leaf `json_values` writes as its member's would (a datetime, a Decimal, a record...)
+    dicts = [item for item in kinds if item[0] == "dict"]
+    if len(dicts) > 1:  # two members dump a dict: which one this is cannot be told, so `json_values` writes it
+        kinds = [item for item in kinds if item[0] != "dict"]
+    seen: set[str] = set()
+    choices = [item for item in kinds if not (item[0] in seen or seen.add(item[0]))]
+    return _Union(tuple(choices))
+
+
+_INLINE: Final = {"date": ("_DATE", "_date"), "Decimal": ("_DECIMAL", "_decimal_text")}
 
 
 def _generate_converter(root: _ConvertNode, objects: dict[type, list[tuple[str, _ConvertNode]]]) -> Callable[[Any], Any]:
     """The plan as Python source, compiled once: one function per object class (its fields' conversions inlined,
-    `if x.__class__ is Decimal: d["price"] = str(x)`) and per container, and one for the root. Each takes `p`, the
-    datetimes met so far (container, key, value, flat): the root writes them all at once (`_datetimes`), as
+    `if x.__class__ is Decimal: d["price"] = _decimal_text(x)`) and per container, and one for the root. Each takes
+    `p`, the datetimes met so far (container, key, value, flat): the root writes them all at once (`_datetimes`), as
     `_datetime` writes each."""
     namespace: dict[str, Any] = {
         "_json_values": json_values, "_record": to_jsonable, "_datetime": _datetime, "_date": date.isoformat,
         "_DATETIME": datetime, "_DATE": date, "_DECIMAL": Decimal, "_bool": bool, "_int": int, "_float": float,
         "_list": list, "_dict": dict, "_sequences": (list, tuple, set, frozenset), "_enumerate": enumerate,
-        "_datetimes": _datetimes, "_zip": zip,
+        "_datetimes": _datetimes, "_zip": zip, "_decimal_text": decimal_text, "_str": str,
     }
     lines: list[str] = []
     names: dict[type, str] = {cls: f"_object{index}" for index, cls in enumerate(objects)}
@@ -554,10 +688,40 @@ def _generate_converter(root: _ConvertNode, objects: dict[type, list[tuple[str, 
                 return "_date_value"
             case _Leaf("Decimal"):
                 return "_decimal_value"
+            case _Leaf("bigint"):
+                return "_bigint_value"
             case _Leaf("record"):
                 return "_record"
             case _Leaf():
                 return "_json_values"
+            case _Tuple(items):
+                name = f"_container{len(containers)}"
+                containers.append(name)
+                body = [f"def {name}(v, p):",
+                        f"    if not isinstance(v, _sequences) or len(v) != {len(items)}: return _json_values(v)",
+                        "    v = _list(v)"]
+                for index, item in enumerate(items):
+                    if item is not None:
+                        body += assign(item, f"v[{index}]", f"v[{index}]", 1, ("v", str(index)))
+                body.append("    return v")  # a position with no node holds JSON as it is
+                lines.extend(body)
+                return name
+            case _Union(choices):
+                name = f"_container{len(containers)}"
+                containers.append(name)
+                tests = {
+                    "int": "v.__class__ is not _bool and isinstance(v, _int)",
+                    "list": "v.__class__ is _list",
+                    "dict": "v.__class__ is _dict",
+                    "sequence": "isinstance(v, _sequences)",
+                }
+                body = [f"def {name}(v, p):"]
+                for kind, node in choices:
+                    if kind in tests:
+                        body.append(f"    if {tests[kind]}: return {call(node, 'v')}")
+                body.append("    return _json_values(v)")
+                lines.extend(body)
+                return name
             case _List(item):
                 name = f"_container{len(containers)}"
                 containers.append(name)
@@ -598,6 +762,11 @@ def _generate_converter(root: _ConvertNode, objects: dict[type, list[tuple[str, 
                         f"{pad}elif {var} is not None: {target} = _datetime_value({var})"]
             case _Leaf("int"):
                 return [f"{pad}if {var}.__class__ is _bool: {target} = _int({var})"]
+            case _Leaf("bigint"):
+                from bast.types import BIGINT_MAX, BIGINT_MIN  # on use: the kernel takes no feature module at import
+
+                return [f"{pad}if {var}.__class__ is _int and {BIGINT_MIN} <= {var} <= {BIGINT_MAX}: {target} = _str({var})",
+                        f"{pad}elif {var} is not None: {target} = _bigint_value({var})"]
             case _Leaf("float"):
                 return [f"{pad}if {var}.__class__ is _int or {var}.__class__ is _bool: {target} = _float({var})"]
             case _Leaf(kind) if kind in _INLINE:
@@ -624,7 +793,7 @@ def _generate_converter(root: _ConvertNode, objects: dict[type, list[tuple[str, 
     ]
     namespace.update(
         _int_value=_int_value, _float_value=_float_value, _datetime_value=_datetime_value, _date_value=_date_value,
-        _decimal_value=_decimal_value,
+        _decimal_value=_decimal_value, _bigint_value=_bigint_value,
     )
     exec(compile("\n".join(lines), "<bast.serialization converter>", "exec"), namespace)  # noqa: S102  (source built here from the declared type only)
     return cast(Callable[[Any], Any], namespace["_root"])
@@ -655,7 +824,12 @@ def _dump_fields(cls: type) -> list[tuple[str, Any]] | None:
             return None
         key = (alias or item.name) if by_alias else item.name
         metadata = cast(list[Any], getattr(info, "metadata", None) or [])
-        fields.append((key, Any if any(reshapes(entry) for entry in metadata) else item.annotation))
+        annotation = item.annotation
+        if any(reshapes(entry) for entry in metadata):
+            annotation = Any
+        elif any(is_bigint_marker(entry) for entry in metadata):  # Pydantic moved a field's own `BigInt` marker here
+            annotation = Annotated[annotation, next(entry for entry in metadata if is_bigint_marker(entry))]
+        fields.append((key, annotation))
     return fields
 
 
@@ -668,7 +842,69 @@ def _float_value(value: Any) -> Any:
 
 
 def _decimal_value(value: Any) -> Any:
-    return str(value) if isinstance(value, Decimal) else json_values(value)
+    return decimal_text(value) if isinstance(value, Decimal) else json_values(value)
+
+
+def _bigint_value(value: Any) -> Any:
+    """A `BigInt` position's value: an `int` as its base-10 string, refused (`ResultMismatch`, naming no value)
+    outside 64 bits, as GraphQL's `BigInt` refuses it; anything else by `json_values`."""
+    from bast.types import BIGINT_MAX, BIGINT_MIN  # on use: the kernel takes no feature module at import
+
+    if isinstance(value, int):
+        number = int(value)
+        if not BIGINT_MIN <= number <= BIGINT_MAX:
+            raise ResultMismatch("The result holds a BigInt that does not fit 64 bits, as a signed integer")
+        return str(number)
+    return json_values(value)
+
+
+def is_bigint_marker(metadata: Any) -> bool:
+    """Whether an `Annotated` item is `BigInt`'s (`bast.types.BigIntSpec`)."""
+    from bast.types import BigIntSpec  # on use: the kernel takes no feature module at import
+
+    return isinstance(metadata, BigIntSpec)
+
+
+def _is_named_tuple(tp: Any) -> bool:
+    return isinstance(tp, type) and hasattr(tp, "_fields") and issubclass(tp, tuple)
+
+
+def _named_tuple_fields(tp: Any) -> tuple[Any, ...] | None:
+    """The annotations of a named tuple's fields, in order (`Any` for one not annotated: `collections.namedtuple`);
+    None when they cannot be resolved (a name imported only for type checking): the tuple is then written whole,
+    as any unresolved annotation is."""
+    try:
+        hints = typing.get_type_hints(tp, include_extras=True)
+    except Exception:  # noqa: BLE001  (a NameError, or whatever evaluating an annotation raises)
+        return None
+    names: tuple[str, ...] = tp._fields
+    return tuple(hints.get(name, Any) for name in names)
+
+
+def holds_bigint(tp: Any) -> bool:
+    """Whether an annotation holds a `BigInt` anywhere outside an object class (at its root, in a `list`, a `dict`,
+    a union or a named tuple): its result is then rendered by a `JsonRenderer`, so a door writes the base-10
+    string."""
+    pending: list[Any] = [tp]
+    seen: set[int] = set()
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        if typing.get_origin(current) is Annotated:
+            if any(is_bigint_marker(item) for item in current.__metadata__):
+                return True
+            pending.append(typing.get_args(current)[0])
+            continue
+        if isinstance(current, typing.TypeAliasType):
+            pending.append(current.__value__)
+            continue
+        if _is_named_tuple(current):
+            pending.extend(_named_tuple_fields(current) or ())
+            continue
+        pending.extend(typing.get_args(current))
+    return False
 
 
 def _datetime_value(value: Any) -> Any:
@@ -858,11 +1094,13 @@ class TemplateRenderer:
 def renderer_for(output_type: Any) -> Callable[[object], bytes]:
     """How a door that sends JSON renders an action declared to return `output_type`: a `JsonRenderer` when
     the annotation mentions an object output class (a Pydantic model, a dataclass or a TypedDict; see
-    `bast.output_types`), else `dumps` itself, so every other result is sent as it always was. A new
-    `JsonRenderer` is built on each call: call it once per action."""
+    `bast.output_types`) or a `BigInt` (`holds_bigint`: its base-10 string comes from its declared type), else
+    `dumps` itself, so every other result is sent as it always was. A new `JsonRenderer` is built on each call:
+    call it once per action."""
     from bast.output_types import contains_object_output  # on use: the kernel takes no feature module at import
 
-    return JsonRenderer(output_type) if contains_object_output(output_type) else dumps
+    typed = contains_object_output(output_type) or holds_bigint(output_type)
+    return JsonRenderer(output_type) if typed else dumps
 
 
 _renderers: dict[str, tuple["ActionSpec", Callable[[object], bytes]]] = {}

@@ -28,6 +28,7 @@ import typing
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, field, is_dataclass, replace
+from decimal import Decimal
 from typing import (
     TYPE_CHECKING,
     Annotated,
@@ -108,6 +109,10 @@ class ActionSpec:
     switch: str | None = None
     """The switch name (`auth_actions` or `organization_actions`) that turns this built-in off (Bast's own actions
     only); None: not switchable."""
+    takes_decimal: bool = False
+    """The input holds a `Decimal` somewhere (a parameter, a nested model, a list): REST, MCP and the realtime
+    WebSocket's `call` read its JSON with each number's text kept (`bast._json.loads(..., exact_fractions=True)`), so
+    a decimal sent as a number is exact."""
     overrides: ActionSpec | None = None
     """For an app's override of a built-in (`class X(InviteMember, override=True)`): the built-in's spec, whose
     `handle` the pipeline runs on the override; None for every other action."""
@@ -253,7 +258,14 @@ def _register_override(cls: type[Action]) -> None:
     if current is not None and current is not builtin:
         raise ConfigurationError(f"Action {builtin.name!r} is already registered")
     extra, input_model = _extra_input(cls, builtin, label)
-    spec = replace(builtin, action_cls=cls, overrides=builtin, extra_model=extra, input_model=input_model)
+    spec = replace(
+        builtin,
+        action_cls=cls,
+        overrides=builtin,
+        extra_model=extra,
+        input_model=input_model,
+        takes_decimal=_holds_decimal(input_model.__pydantic_core_schema__),  # an `Extra` may add a `Decimal`
+    )
     displaced[builtin.name] = builtin
     registry[builtin.name] = spec
     type.__setattr__(cls, "__bast_override_of__", builtin_cls)
@@ -481,8 +493,10 @@ def _build_spec(cls: type[Action]) -> ActionSpec:
             fields[field_name] = (ref | None, None) if optional else (ref, ...)
         else:
             _refuse_held_record(annotation, where)
+            _refuse_misplaced_as_string(annotation, where)
             field_name = param.name
             fields[field_name] = (annotation, ... if param.default is param.empty else param.default)
+    _refuse_misplaced_as_string(hints["return"], f"{label}.handle return type")
     names = [f"{p}_id" if p in record_params else p for p in (param.name for param in params[2:])]
     duplicates = sorted({n for n in names if names.count(n) > 1})
     if duplicates:
@@ -533,7 +547,23 @@ def _build_spec(cls: type[Action]) -> ActionSpec:
         cached=_cached(cls, label, policy, resource, record_params, bool(cls.mutates), upload_params),
         organization_argument=organization_argument,
         switch=_switch(cls, label),
+        takes_decimal=_holds_decimal(input_model.__pydantic_core_schema__),
     )
+
+
+def _holds_decimal(schema: Any) -> bool:
+    """Whether a Pydantic core schema validates a `Decimal` anywhere in it (nested models, lists, unions and
+    definitions included): computed once, when the action is read."""
+    stack: list[Any] = [schema]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            if node.get("type") == "decimal":  # pyright: ignore[reportUnknownMemberType]
+                return True
+            stack.extend(node.values())  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]
+        elif isinstance(node, list | tuple):
+            stack.extend(node)  # pyright: ignore[reportUnknownArgumentType]
+    return False
 
 
 def _switch(cls: type[Action], label: str) -> str | None:
@@ -1000,6 +1030,55 @@ def _held_record(annotation: Any, holder: type | None, seen: set[type]) -> tuple
         if found is not None:
             return found
     return None
+
+
+def _refuse_misplaced_as_string(annotation: Any, where: str) -> None:
+    """ConfigurationError when `AsString` marks anything but a `Decimal` in a parameter's or result's type (in a
+    union, a container or a field of an object class, at any depth), as a model field refuses it: on an `int` it
+    would make the GraphQL type `String` while every other door sends the number."""
+    if _as_string_misplaced(annotation, set()):
+        raise ConfigurationError(
+            f"{where}: AsString marks a Decimal only (`Annotated[Decimal, AsString]`), not any other type"
+        )
+
+
+def _shown_as_string(metadata: Any) -> bool:
+    from bast.types import ApiMarker  # on use: the kernel takes no feature module at import
+
+    return any(isinstance(item, ApiMarker) and item.kind == "string" for item in metadata)
+
+
+def _as_string_misplaced(annotation: Any, seen: set[Any]) -> bool:
+    """Whether `AsString` marks a type other than `Decimal` anywhere inside `annotation`: through unions,
+    containers, `Annotated`, type aliases and the fields of object classes (each class and alias walked once, so a
+    recursive one ends; a Bast model's own fields are checked when it is declared)."""
+    from bast import output_types  # on use: the kernel takes no feature module at import
+
+    if isinstance(annotation, typing.TypeAliasType):
+        if annotation in seen:
+            return False
+        seen.add(annotation)
+        return _as_string_misplaced(annotation.__value__, seen)
+    origin = get_origin(annotation)
+    if origin is Literal:
+        return False
+    args = get_args(annotation)
+    if origin is Annotated:
+        if _shown_as_string(annotation.__metadata__) and args[0] is not Decimal:
+            return True
+        args = args[:1]
+    if any(_as_string_misplaced(arg, seen) for arg in args):
+        return True
+    if _is_model(annotation) or not output_types.is_object_output(annotation) or annotation in seen:
+        return False
+    cls = cast(type, annotation)
+    seen.add(cls)
+    for item in output_types.object_fields(cls) or ():  # None: unresolvable, reported elsewhere
+        if _shown_as_string(getattr(item.info, "metadata", None) or ()) and item.annotation is not Decimal:
+            return True  # a Pydantic field's own `Annotated` items are in its `FieldInfo`
+        if _as_string_misplaced(item.annotation, seen):
+            return True
+    return False
 
 
 def _words(name: str) -> list[str]:

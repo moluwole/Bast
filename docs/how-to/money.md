@@ -99,9 +99,11 @@ on, a database or a running app.
     `CURRENCIES.get("EUR")` raises `ValueError("Unsupported currency")`.
 
 5. **Read what a client sent with `clean_amount` and `clean`, in an action that returns problems.** Take
-   the amount as a `str`. A JSON number is read through a float, which holds only 15 to 17 significant digits,
-   so `99999999999999.99` can arrive as `99999999999999.98` before Bast sees it. A client sends amounts as
-   strings, `"12.50"`, and `clean_amount` reads the string into minor units exactly:
+   the amount as a `str`. In an action that takes no `Decimal`, a JSON number is read through a float, which
+   holds only 15 to 17 significant digits, so `99999999999999.99` can arrive as `99999999999999.98` before
+   Bast sees it (an action that takes a `Decimal` reads it exactly on REST, MCP and the WebSocket: see
+   [Numbers on each door](../architecture/doors.md#numbers-on-each-door)). A client sends amounts as strings,
+   `"12.50"`, and `clean_amount` reads the string into minor units exactly:
 
     ```python
     from bast.money import clean_amount
@@ -177,11 +179,19 @@ on, a database or a running app.
 
 ## GraphQL and large amounts
 
-GraphQL's `Int` holds at most 2,147,483,647, and Bast types every `int` as `Int` on the GraphQL door. An
-action that returns a larger `int` fails there, though REST and the other doors return it. So an action
-returns an amount as a `Decimal`, `from_minor(minor, code)`, which GraphQL sends as a `String` and the other
-doors send as a string. A model's `amount_minor: int` field exposed through GraphQL has the same limit: hide
-it with `field(hidden=True)` and return the amount from an action, or keep amounts below the limit.
+GraphQL's `Int` holds at most 2,147,483,647, and Bast types a plain `int` as `Int` on the GraphQL door. An
+action that returns a larger `int` fails there (`internal_error`, "The value of Query.balance does not fit
+Int"), though REST and the other doors return it. There are two ways round it:
+
+- **Declare the amount `BigInt`** (`from bast import BigInt`): `amount_minor: BigInt` on the model, or
+  `-> BigInt` on an action. It is the same 64-bit column, so no migration, and GraphQL's `BigInt` scalar. Every
+  door then sends it as a string of digits, such as `"9999999999999999"`, up to `MINOR_UNITS_MAX`.
+- **Return the amount as a `Decimal`**, `from_minor(minor, code)`, which GraphQL sends as its `Decimal` scalar
+  and every door as a decimal string, such as `"12.34"`.
+
+With the GraphQL door on, a model field declared plain `int`, such as `amount_minor: int` above, is named in
+a start-up warning until you declare it `BigInt`, or `Annotated[int, Int32]` to keep it `Int`. See
+[Numbers](../models.md#numbers-bigint-int32-and-asstring).
 
 ## A currency that is not in the table
 
@@ -244,8 +254,10 @@ for what each function accepts and refuses.
   yourself, in the way your business needs, then call `to_minor`.
 - **`TypeError: amount must be a Decimal or an int`.** You passed a float or a str. Build the `Decimal` from
   a string, `Decimal("12.34")`, never from a float. For a string a client sent, use `clean_amount`.
-- **A GraphQL error saying `Int cannot represent non 32-bit signed integer value`.** An amount in minor units
-  is above 2,147,483,647. Return it as a `Decimal`; see [GraphQL and large amounts](#graphql-and-large-amounts).
+- **A GraphQL error saying `The value of Payment.amountMinor does not fit Int`.** An amount in minor units is
+  above 2,147,483,647. Declare it `BigInt`, or return it as a `Decimal`; see
+  [GraphQL and large amounts](#graphql-and-large-amounts). Sent in, such an amount is refused with "an Int is a
+  whole number from -2147483648 to 2147483647".
 - **`ConfigurationError` when the app starts.** The message names the currency or country in your
   `Currencies(...)` that is wrong.
 

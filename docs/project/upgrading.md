@@ -435,6 +435,112 @@ only to use them.
 
 See [Store and check money](../how-to/money.md).
 
+### Decimal and 64-bit integers keep their types on every door (`bast.types`)
+
+**Likelihood of impact: high for a GraphQL client that sends or selects a `Decimal`; low for REST and MCP
+clients.** GraphQL has a `Decimal` scalar and a new `BigInt` scalar, and `Int` keeps its 32-bit limit with
+new refusals. No column changes, so there is no migration. See
+[Numbers on each door](../architecture/doors.md#numbers-on-each-door).
+
+- **A `Decimal` is the GraphQL `Decimal` scalar, not `String`.** Model fields, action arguments, input object
+  fields, list filters and action results (a bare `-> Decimal` or `-> list[Decimal]` too) all change, and the schema gains `scalar Decimal` (and
+  `scalar BigInt` once a field or argument is a `BigInt`): regenerate a client's types from it. A document that declares a variable for a `Decimal`
+  as `String` (`mutation($total: String!)`) is now refused (`bad_request`, "Variable '$total' of type
+  'String!' used in position expecting type 'Decimal!'."): declare it `Decimal!`. The scalar takes a decimal
+  string (`"12.50"`) or an integer (`12`). A float, as a literal (`total: 12.5`) or as a variable's JSON number,
+  is refused with "Argument 'total': a Decimal is a decimal string or an integer" (or "Variable '$total': ...").
+  The action receives an exact `Decimal`. To keep a field `String` for a client that has no custom scalars,
+  declare it `Annotated[Decimal, AsString]`.
+- **A `Decimal` is never written with an exponent, on any door.** `Decimal("1E+3")` is sent as `"1000"` and
+  `Decimal("0E-10")` as `"0.0000000000"`, on REST, GraphQL, MCP (its text and `structuredContent`), the
+  WebSocket and in a report's `decimal` column. Before, every door sent `"1E+3"`. Only a value that has an
+  exponent changes: one a model's `Decimal` field stores never had one. Cache keys, cached values and audit
+  entries keep their old spelling, so nothing cached is lost.
+- **An action declared `-> Any` or `-> dict` may keep the old spelling inside a model.** A Pydantic model or a
+  dataclass holding a `Decimal` that it returns inside its result is written as Pydantic writes it, so
+  `Decimal("1E+3")` there is still `"1E+3"` (a bare `Decimal` beside it is `"1000"`). Declare the return type
+  (`-> Invoice`, `-> dict[str, Invoice]`) to get `"1000"`.
+- **MCP's input schema for a `Decimal` is `{"type": "string", "format": "decimal"}`.** It was Pydantic's
+  `anyOf [number, string]`, which told a client a float would do. Output schemas add `"format": "decimal"`. A
+  `BigInt` is `{"type": "string", "format": "int64", "pattern": "^-?[0-9]+$"}`.
+- **REST, MCP and the realtime WebSocket read a decimal sent as a JSON number exactly.** For an action whose input holds a `Decimal`
+  anywhere (a parameter, a nested model, a list), a number such as `12345678901234567.89` is read from its
+  text, never through a float, and arrives as `Decimal("12345678901234567.89")`. Before, it arrived rounded to
+  the nearest float. This covers JSON bodies, a multipart body's `_json` part and form fields, MCP tool
+  arguments, and the `input` of a WebSocket `call`. A `float` field, and an `Any` or `dict` value, in the same input still receives a float, and an
+  action that takes no `Decimal` reads its body as before.
+- **Such a body has a limit, and past it is refused.** For an action that takes a `Decimal`, a body (on
+  multipart, each form field or `_json` part, and a refusal names that field in `details`) may hold at most
+  131,072 containers (`{` and `[`) plus JSON numbers with a fraction or an exponent, counted outside
+  its strings (a decimal sent as a string, `"12.50"`, does not count; every number counts when the body holds an
+  integer too long for 64 bits, 20 digits or a minus and 19, which also sends the body to the exact read).
+  A body with neither is read as before and not counted. That is roughly 65,000 ledger lines of `{"amount": 12.50}`.
+  The whole body or frame is counted, a door's own wrapping included, so the limit falls a little differently on
+  each: for `{"values": [1.5, ...]}`, REST reads 131,070 numbers, the WebSocket 131,069 and MCP 131,068. Past it, REST
+  answers 422 `validation_error`, MCP error `-32602`, and the WebSocket an `error` answering that call
+  (`validation_error`; the connection stays open), all with "The request body holds too many values to read
+  its decimals exactly", and nothing from the body is repeated. Before, such a body was read through a float. It
+  is not a setting: send fewer lines per call, or send the decimals as strings. Numbers read for a union holding a
+  `Decimal` (`Decimal | int`, `float | Decimal`) or for a `Decimal` with a validator before it are limited to
+  8,192, refused past that with the same answer.
+- **A rate limit keyed on a `Decimal` input counts by value.** `RateLimit(by="input:amount")` on a field that
+  takes a `Decimal` now counts `12.5`, `12.50` and `1.25E+1` as one, sent as numbers or as strings, and `0`, `-0`
+  and `0E+5` as one. Before, each spelling had its own counter, so a client could dodge the limit by rewriting
+  the number. Such a limit's counters start afresh once after the upgrade; nothing else changes.
+- **A `Decimal` is at most 1,000 characters written out, on every door.** Its length is that of the text a door
+  sends (`1E+3` is `"1000"`, four), sign and point included, and it is computed from the value's digits and
+  exponent without writing it. Before, a 10-byte `"1E+5000000"` echoed by an action was answered with 5,000,001
+  characters, and `1E+999999999` with a gigabyte or a `MemoryError`. An input past the limit is refused: as a
+  string or a JSON number, in a nested model or a list, an `AsString` value, a multipart field, a query
+  parameter, or a WebSocket `call`'s `input`, with 422 `validation_error` (MCP: a tool error), and on GraphQL's
+  `Decimal` scalar with `bad_request`, "Argument 'total': a Decimal is at most 1000 characters written out,
+  without an exponent". The refusal repeats no value. Exactly 1,000 characters is accepted. A result past the
+  limit, a value the action computes, fails with `internal_error`, as any result that does not match its type,
+  and nothing of it is logged. A model's `Decimal` field (18 digits) never comes near it. It is not a setting,
+  and, like the 131,072 limit above, it keeps one request from costing much more than another. `NaN`, `sNaN` and
+  `Infinity` are refused at every door, as before.
+- **A GraphQL `Decimal` result that is a float fails.** An action declared `-> Decimal` that returns a `float`
+  now fails its field with `internal_error`, as REST refuses it. Before, the field was `String` and wrote the
+  float. Return a `Decimal`.
+- **Cached results keep the spelling they were written with until they expire.** An action cached in its JSON
+  form (`cached = Cached(...)`, a result REST sends as JSON) that stored `"1E+3"` before the deploy answers it from
+  the cache until the entry's TTL ends; entries written after it answer `"1000"`. Flush the cache to switch at once.
+- **`Int` refusals have new messages.** Any value an `Int` refuses (out of range, a fractional float such as
+  `1.5` or the literal `1.0`, a string such as `"1"`, a boolean; a variable of `1.0` is read as 1, as before)
+  is still `bad_request`, now with "Argument 'count': an Int is a whole number from -2147483648 to 2147483647"
+  (or "Variable '$count': ..."). Before, it was graphql-core's own
+  message ("Int cannot represent non 32-bit signed integer value: ...", "Int cannot represent non-integer
+  value: ..."), which quoted the value. A result past the range still fails its field with `internal_error`,
+  now with "The value of Query.total does not fit Int" instead of "Internal server error", and a warning in the
+  server log naming the field: one per field for a response or a subscription event, with how many values
+  failed. Update a client that matched the old text.
+- **A start-up warning names each model `int` field GraphQL shows as `Int`.** With the GraphQL door on, each
+  model field declared plain `int` logs one warning on the `bast.graphql` logger, once per process, such as
+  `Order.total is a 64-bit int shown as GraphQL Int (32 bits): declare it bast.types.BigInt, or Int32 to
+  accept the limit`. The app still starts. Declare the field `BigInt` if it can pass 2,147,483,647: it is then
+  the GraphQL `BigInt` scalar, and a string of digits on REST and MCP too, so their clients change as well. Or
+  declare it `Annotated[int, Int32]`, which silences the warning and refuses a value outside 32 bits (next
+  bullet). `id`, `organization_id`, a relation's `<name>_id`, hidden fields, and `BigInt` and `Int32` fields
+  are not named.
+- **An `Int32` field or parameter refuses an out-of-range value sent to an action.** A model field or an action
+  parameter declared `Annotated[int, Int32]` takes -2,147,483,648 to 2,147,483,647 only: past either end, REST,
+  MCP, the WebSocket, a call from code and a queued job refuse it with `validation_error` ("An Int32 is a whole
+  number from -2147483648 to 2147483647", repeating no value). GraphQL refuses it at its `Int` type with
+  `bad_request`, as before and as any GraphQL type error. Before, the other doors stored any 64-bit value. The
+  check covers a value sent through a door or a job, or passed to an action: a row the app builds and saves
+  itself in code (`Model(...).save()`), or writes with SQL, is not checked, and a value past the range there
+  still fails that field on GraphQL. A row stored past the range before the deploy still reads on REST, and
+  still fails that field on GraphQL: find such rows with a query, and declare the field `BigInt` if they are
+  real. Its MCP input schema gains `minimum` and `maximum`. A
+  plain `int` is unchanged.
+
+**One type, three doors.** Every door's schema documents a `Decimal` as a decimal string: GraphQL's `Decimal`
+scalar and MCP's `{"type": "string", "format": "decimal"}` (REST publishes no schema). Send `"12.50"`. They
+differ only for a JSON number with a fraction: GraphQL refuses it; REST, MCP and the realtime WebSocket's `call`
+accept it and read it exactly from its text.
+
+See [Numbers](../models.md#numbers-bigint-int32-and-asstring) for `BigInt`, `Int32` and `AsString`.
+
 ### Your own fields on User, Organization and Membership (`model_extensions`)
 
 **Likelihood of impact: none.** Nothing changes for an app that does not pass `Bast(model_extensions=...)`.

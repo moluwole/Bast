@@ -125,7 +125,16 @@ def decimal_text(value: Decimal) -> str:
     state (`bast._json.canonical`: the cache keys, the audit entries), which stays `str`.
 
     A value longer than `DECIMAL_TEXT_MOST` written out is a `ResultMismatch` naming no value, before anything is
-    written: a door refuses the result as any result that does not match its type."""
+    written: a door refuses the result as any result that does not match its type.
+
+    A `str` with no exponent is that text already (`str` writes an exponent only past six leading zeros or for a
+    positive exponent): it is returned as it is, its length the guard. Only a value with an exponent is measured
+    from its digits (`decimal_text_length`) and then written by `format`."""
+    text = str(value)
+    if "E" not in text and "e" not in text:
+        if len(text) > DECIMAL_TEXT_MOST:
+            raise ResultMismatch(f"The result holds a Decimal longer than {DECIMAL_TEXT_MOST} characters written out")
+        return text
     if decimal_text_length(value) > DECIMAL_TEXT_MOST:
         raise ResultMismatch(f"The result holds a Decimal longer than {DECIMAL_TEXT_MOST} characters written out")
     return format(value, "f")

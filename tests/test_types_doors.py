@@ -813,15 +813,27 @@ async def test_a_decimal_input_at_the_limit_is_read(client: TestClient, via: Via
 
 @pytest.mark.parametrize("via", CLIENT_DOORS)
 async def test_a_decimal_input_past_the_limit_is_refused_naming_no_value(
-    client: TestClient, via: Via, caplog: pytest.LogCaptureFixture
+    client: TestClient, via: Via, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import time
+    """Refused on its length, computed from its digits and exponent: no door writes it out (`format`), so
+    `1E+999999999` costs what `1` does."""
+    import builtins
 
+    from bast.serialization import decimal_text_length
+
+    written: list[int] = []
+    real = builtins.format
+
+    def spy(value: Any, spec: str = "") -> str:
+        if isinstance(value, Decimal) and value.is_finite() and decimal_text_length(value) > 1000:
+            written.append(decimal_text_length(value))
+        return real(value, spec)
+
+    monkeypatch.setattr(builtins, "format", spy)
     caplog.set_level("DEBUG")
     for text in PAST_LIMIT:
-        started = time.perf_counter()
         _refused_naming_no_value(await client.call("echo_decimal", {"value": text}, via=via), via)
-        assert time.perf_counter() - started < 1, text
+    assert written == []
     assert "9876543210" not in caplog.text
 
 

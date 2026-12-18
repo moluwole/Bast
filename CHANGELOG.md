@@ -45,9 +45,10 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   `force_delete()`. A soft-deleted organization is refused on every door, its realtime
   connections close, its invitations are refused, its scheduled and queued jobs are skipped or denied, and a
   notification sent in it writes and sends nothing; its API keys are refused while it is deleted and come back
-  with it. A soft-deleted membership loses access at the next request, and re-adding the member restores the row
-  with the new role. Neither a soft-deleted nor an inactive user counts as the owner an organization must keep, so
-  `remove_member` refuses to remove the last owner whose account can sign in. See
+  with it. A soft-deleted membership loses access at the next request and cancels its invitations as
+  `remove_member` does, and re-adding the member restores the row with the new role. Neither a soft-deleted nor
+  an inactive user counts as the owner an organization must keep, so `remove_member` refuses to remove the last owner
+  whose account can sign in. See
   [The built-in models](https://bast.readthedocs.io/en/latest/how-to/soft-delete-and-stamps/#the-built-in-models).
 - **Money in minor units, and input checks that return problems** (`bast.money`, `bast.validation`, 17tnw2bu95x).
   `to_minor` turns a `Decimal` or `int` amount into a whole number of the currency's smallest unit (`Decimal("12.34")`

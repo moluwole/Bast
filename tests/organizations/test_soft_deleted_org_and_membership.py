@@ -452,6 +452,44 @@ async def test_a_plain_restore_of_a_raw_flipped_membership_revives_no_mcp_token_
     assert (await membership_of(bo.id, acme.id)).created_at > joined
 
 
+async def sent_invitation(org_id: int, email: str, inviter: int) -> str:
+    plaintext, token_hash = new_opaque_token()
+    async with context(actor=SEED, org=None):
+        expires_at = datetime.now(UTC) + timedelta(days=1)
+        await Invitation(
+            organization_id=org_id, email=email, role="member", token_hash=token_hash, expires_at=expires_at,
+            invited_by_id=inviter,
+        ).save()
+    return plaintext
+
+
+async def unaccepted(org_id: int) -> list[str]:
+    async with context(actor=SEED, org=None):
+        return sorted(i.email for i in await Invitation.where(organization_id=org_id, accepted_at=None).get())
+
+
+async def test_soft_deleting_a_membership_cancels_invitations_as_remove_member_does(client: TestClient) -> None:
+    """A soft-deleted membership takes away every way back in, as `remove_member` does: the unaccepted invitations
+    in that organization to the member's address and the ones the member sent. A restore brings none back, and
+    the member's invitations in another organization are untouched."""
+    acme, ada, bo, cy = await people(client)
+    elsewhere = await only_organization(cy.id)
+    await add_membership(bo.id, elsewhere, "admin")
+    to_bo = await invitation(acme.id, bo.email, "member")
+    by_bo = await sent_invitation(acme.id, "bo.other@example.com", bo.id)
+    await sent_invitation(acme.id, "friend@example.com", ada.id)  # another member's: kept
+    await invitation(elsewhere, bo.email, "member")
+    await sent_invitation(elsewhere, "bo.elsewhere@example.com", bo.id)
+    await soft_delete_membership(bo.id, acme.id)
+    assert await unaccepted(acme.id) == ["friend@example.com"]
+    assert await unaccepted(elsewhere) == ["bo.elsewhere@example.com", bo.email]
+    await restore_membership(bo.id, acme.id)
+    assert await unaccepted(acme.id) == ["friend@example.com"]
+    for token in (to_bo, by_bo):
+        refused = await client.anonymous().call("accept_invitation", {"token": token, "password": PASSWORD})
+        assert (refused.error, refused.message) == ("validation_error", "Invalid or expired invitation")
+
+
 # --- reads that list members ----------------------------------------------------------------------------
 
 

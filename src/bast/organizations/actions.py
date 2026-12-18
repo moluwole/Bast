@@ -563,10 +563,10 @@ class RemoveMember(Action):
             await _delete_membership(ctx, membership)
         if counted and await _owners_left(ctx, organization_id) < 1:
             raise _refuse_last_owner()
-        users = User.__table__
-        email = (await ctx.session.execute(select(users.c.email).where(users.c.id == user_id))).scalar_one()
-        await _cancel_invitations(ctx, organization_id, email, user_id)
-        if not soft:  # a soft delete's hook (`Membership._bast_soft_deleted`) did both
+        if not soft:  # a soft delete's hook (`Membership._bast_soft_deleted`) did all three
+            users = User.__table__
+            email = (await ctx.session.execute(select(users.c.email).where(users.c.id == user_id))).scalar_one()
+            await _cancel_invitations(ctx, organization_id, email, user_id)
             if "mcp" in get_hooks().features:
                 await _delete_mcp_tokens(ctx, organization_id, user_id)
             # The membership is gone and the audit entry records only `user_id`: the event keeps the role removed.

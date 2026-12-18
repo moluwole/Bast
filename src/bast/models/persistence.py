@@ -156,7 +156,8 @@ async def _flush_with_hook(ctx: Context, obj: Model, hook: Any) -> None:
 
     - Starting a savepoint flushes whatever else is pending first, outside it. So `obj`'s own unsaved column values
       and belongs-to assignments are set back to their saved ones for that moment, and put again inside the
-      savepoint: they go or stay with the hook. A value set on an expired attribute has no saved value in memory: those are read first (one query).
+      savepoint: they go or stay with the hook. A value set on an expired attribute has no saved value in memory:
+      those are read first (one query).
     - SQLite's driver sends no BEGIN until the first write, and a SAVEPOINT outside a transaction opens one that its
       RELEASE commits: the transaction is begun explicitly first (`_begin_sqlite`).
     - After a failed hook, every other record written inside the savepoint is expired, not read back: read it

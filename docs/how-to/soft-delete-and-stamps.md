@@ -377,7 +377,9 @@ Bast's own `User`, `Organization` and `Membership` are `SoftDelete` models. Each
       delete goes through and those rows are left pointing at an organization that is gone.
 
 25. **A soft-deleted membership loses access at the next request.** The member's MCP tokens in that
-    organization are deleted, and their realtime connections there close at once. Under `DELETE_MODE=soft`,
+    organization are deleted, the unaccepted invitations there to the member's address and the ones the member
+    sent are cancelled, as `remove_member` does, and their realtime connections there close at once. A restore
+    brings no invitation back. Under `DELETE_MODE=soft`,
     `remove_member` soft-deletes the row. Re-adding the member, by an accepted invitation or by
     `panther users:grant --organization`, restores the row with the new role, an active status and a new join
     date. A suspension from before the removal does not come back, and neither do the old MCP tokens. A

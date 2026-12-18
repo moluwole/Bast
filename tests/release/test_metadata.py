@@ -6,6 +6,8 @@ keeps resolving 1.x until 2.0.0 exists. See docs/project/release-process.md.
 """
 
 import importlib.metadata
+import importlib.util
+import json
 import re
 import tomllib
 from pathlib import Path
@@ -62,14 +64,26 @@ def test_the_development_status_matches_the_version() -> None:
     assert statuses == [expected]
 
 
+def _ci_pythons() -> tuple[str, ...]:
+    """`PYTHONS` in scripts/ci_plan.py: the versions CI's full matrix runs (loaded by path: `scripts` is not a package)."""
+    spec = importlib.util.spec_from_file_location("ci_plan", ROOT / "scripts" / "ci_plan.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return tuple(module.PYTHONS)
+
+
 def test_python_classifiers_match_requires_python_and_ci() -> None:
+    """The classifiers name the Pythons CI tests: scripts/ci_plan.py's `PYTHONS`, which ci.yml's matrix fallbacks repeat."""
     project = _project()
     assert project["requires-python"] == ">=3.12"
     minors = sorted(c.rsplit(" ", 1)[1] for c in project["classifiers"] if re.fullmatch(r"Programming Language :: Python :: 3\.\d+", c))
+    pythons = _ci_pythons()
+    assert minors == sorted(pythons)
     workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-    tested = re.search(r'python-version: \[("3\.\d+"(?:, "3\.\d+")*)\]', workflow)
-    assert tested is not None
-    assert minors == sorted(re.findall(r"3\.\d+", tested.group(1)))
+    fallbacks = re.findall(r"fromJSON\(needs\.plan\.outputs\.\w+ \|\| '(\[[^']*\])'\)", workflow)
+    assert fallbacks, "ci.yml has no matrix fallback lists"
+    assert all(json.loads(fallback) == list(pythons) for fallback in fallbacks), fallbacks
     assert "Programming Language :: Python :: 3 :: Only" in project["classifiers"]
 
 

@@ -275,10 +275,12 @@ def _statement(kind: str, by_key: bool) -> Executable:
 
     Either way the membership is joined to its organization, which must be live, and must itself be active and
     live (`live_membership_join`, `live_membership`): a soft-deleted organization or membership is refused exactly
-    as no membership is, in the same one query. The `account` statement outer-joins that inner join whole
-    (`users LEFT JOIN (memberships JOIN organizations ON ...) ON ...`), so the account still comes back, and is
-    checked first, when there is no live membership. The public id is matched on the joined organization row
-    itself: no subquery."""
+    as no membership is, in the same one query. The `account` statement does it with flat outer joins, the claimed
+    organization when live, then the user's live membership of that organization (`users LEFT JOIN organizations ON
+    <claimed and live> LEFT JOIN memberships ON <user, that organization, live>`), so the account still comes back,
+    and is checked first, when there is no live membership, and every step is a key probe: a join nested on the
+    right of a LEFT JOIN is materialized by SQLite, every live membership of the organization per request. The public
+    id is matched on the joined organization row itself: no subquery."""
     users, memberships = User.__table__, Membership.__table__
     from bast.models import registry
 
@@ -299,12 +301,18 @@ def _statement(kind: str, by_key: bool) -> Executable:
             .where(memberships.c.user_id == bindparam("user_id"), matches, live_membership(memberships))
         )
     else:
-        on = and_(memberships.c.user_id == users.c.id, matches, live_membership(memberships))
+        claimed = organizations.c.id == organization if public is None else organizations.c[public] == organization
+        live_organization = and_(claimed, organizations.c.is_deleted == false())
+        member_of_it = and_(
+            memberships.c.user_id == users.c.id,
+            memberships.c.organization_id == organizations.c.id,
+            live_membership(memberships),
+        )
         statement = (
             select(
                 *account_columns(users), users.c.session_generation, memberships.c.role, memberships.c.organization_id
             )
-            .select_from(users.outerjoin(joined, on))
+            .select_from(users.outerjoin(organizations, live_organization).outerjoin(memberships, member_of_it))
             .where(users.c.id == bindparam("user_id"))
         )
     _STATEMENTS[(kind, by_key)] = (built_from, statement)

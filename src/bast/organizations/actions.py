@@ -336,7 +336,8 @@ async def _delete_by_id(ctx: Context, table: Any, ids: list[int], *guards: Colum
 
     A table whose model has referrers (an app's tenant row linking to an invitation, say) first has the rows that
     still meet the guards read again, and its referrers' `on_delete` actions run for them where the database does
-    not run them (`run_actions_before_delete`). Not locked: the callers hold the membership row, and locking
+    not run them (`run_actions_before_delete`). Not locked: every caller holds the locked membership row of the
+    person the rows belong to (a new caller must too), and locking
     invitations after it would invert the invitation, then membership order `AcceptInvitation` takes. An
     invitation accepted between the read and the delete stays, its links emptied (`set_null`) where Bast runs
     the action; the database's own action runs only with the DELETE."""

@@ -448,22 +448,23 @@ def _check_pending_reference(
     scope: str,
 ) -> None:
     """A not yet stored `target` row held in a tenant row's relation must be of the context's organization:
-    its `scope` column, or the stored row its belongs-to holding that column points at. Refused as if it did
-    not exist (no id: it has none yet)."""
+    its `scope` column and the stored row any belongs-to over that column holds must all be it (a held
+    organization not yet stored is refused). Refused as if it did not exist (no id: it has none yet)."""
     if ctx is None:
         raise MissingContextError(f"Writing {type(obj).__name__}.{column} needs a Bast context")
     if ctx.organization_id is None:
         raise PolicyDenied(
             f"{type(obj).__name__}.{column}: a reference to a {target.__name__} requires an organization context"
         )
-    organization = assigned.dict.get(scope)
-    if organization is None:
-        for relation in target.__bast__.relations.values():
-            held = assigned.dict.get(relation.name) if relation.column == scope else None
-            if held is not None:
-                held_state: InstanceState[Any] = sa_inspect(held)
-                organization = held_state.key[1][0] if held_state.key is not None else None
-    if isinstance(organization, bool) or organization != ctx.organization_id:
+    # Every value the flush may write: the column, and the key of each held relation over it (the flush writes a
+    # held relation's key over the column). All must be the context's organization; none at all is refused.
+    written: list[Any] = [assigned.dict[scope]] if assigned.dict.get(scope) is not None else []
+    for relation in target.__bast__.relations.values():
+        held = assigned.dict.get(relation.name) if relation.column == scope else None
+        if held is not None:
+            held_state: InstanceState[Any] = sa_inspect(held)
+            written.append(held_state.key[1][0] if held_state.key is not None else None)
+    if not written or any(isinstance(value, bool) or value != ctx.organization_id for value in written):
         raise InvalidInput(
             f"{column}: no {target.__name__} with this id",
             details={column: f"No {target.__name__} with this id"},

@@ -524,6 +524,32 @@ async def test_a_sibling_row_cannot_bring_a_new_record_of_another_organization(c
         assert len(await app.XaInvitationZone.query().get()) == 1
 
 
+async def test_a_new_record_whose_organization_column_and_relation_disagree_is_refused(client: TestClient) -> None:
+    """The flush writes a held relation's key over the column, so a new Invitation with this organization's id but
+    another organization held in `organization` is refused (Shadow round 2), and nothing is written."""
+    app = _app()
+    acme = await client.orgs.create("Acme")
+    other = await client.orgs.create("Other")
+    async with context(actor=SYSTEM, org=None):
+        theirs = await Organization.find_or_fail(other.id)
+    async with context(actor=SYSTEM, org=acme.id):
+        zone = app.XaZone(name="Dock")
+        await zone.save()
+    foreign = Invitation(
+        organization_id=acme.id,
+        organization=theirs,
+        email="mixed@example.test",
+        role="member",
+        token_hash="e" * 64,
+        expires_at=datetime.datetime(2030, 1, 1, tzinfo=datetime.UTC),
+    )
+    with pytest.raises(InvalidInput):
+        async with context(actor=SYSTEM, org=acme.id):
+            await app.XaInvitationZone(invitation=foreign, zone=zone).save()
+    async with context(actor=SYSTEM, org=None):
+        assert await Invitation.where(email="mixed@example.test").first() is None
+
+
 async def test_the_same_organization_check_through_the_relation(client: TestClient) -> None:
     """Assigning a stored record of another organization to the relation (not the id) is refused too, on create and
     on a change, and nothing is written."""

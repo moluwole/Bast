@@ -208,7 +208,7 @@ open`. Resend or cancel the open one instead. An app that gives `members.invite`
 `members.manage` lets that role learn who is a member this way.
 
 Bast records which user sent each invitation, so [removing that user](#members) cancels it. The
-sender is stored in the `invited_by_id` column and is not shown in any response. An invitation sent with
+sender is stored in the `invited_by_id` column, and `list_invitations` shows it as `invited_by`. An invitation sent with
 an API key, by an agent or by the system records no sender.
 
 The invitee sends the token from the mail to `POST /api/auth/invitations/accept`.
@@ -442,19 +442,28 @@ curl -s localhost:8000/api/auth/invitations/cancel -H "Authorization: Bearer $TO
 ```
 
 - **`list_invitations`** (`members.manage`, an audited read) lists every invitation here, newest first, accepted
-  and cancelled ones included. It never shows a token or its hash.
+  and cancelled ones included, in one answer with no paging: it grows with the organization's history. It never
+  shows a token or its hash.
 - **`resend_invitation`** (`members.invite`) mails the invitation again with a new token, and restarts its
-  lifetime. An expired invitation can be resent; an accepted or cancelled one cannot (`422`). Within
-  `INVITATION_RESEND_COOLDOWN` seconds (60) of the last delivery it is refused with `503` and a `Retry-After`
-  of the seconds left. It runs the same delivery hooks as an invitation (an override's
+  lifetime. An expired invitation can be resent; an accepted or cancelled one cannot (`422`). It is refused as
+  `InviteMember` would refuse the invitation now: a role the caller may not grant (`403`, so an admin cannot
+  revive an owner's invitation), an address that has become a member, or one that has another open invitation
+  (`422` on `email`). A held invitation is refused (`422`, `Held`) while the override's `hold` still answers
+  `True`. Within `INVITATION_RESEND_COOLDOWN` seconds (60) of the last delivery it is refused with `503` and a
+  `Retry-After` of the seconds left. It runs the same delivery hooks as an invitation (an override's
   `before_delivery`, `credentials`, `message` and `delivered`).
+
+The cooldown is per invitation and is not flood protection: cancelling and inviting again mails at once. To limit
+the mail one organization or one address gets, add a [rate limit](rate-limiting.md) to the actions or refuse in
+`before_delivery` with `DeliveryRefused`.
 - **`cancel_invitation`** (`members.invite`) sets `cancelled_at`, so the token stops working. Cancelling one
   already cancelled answers `{"ok": true}` again; an accepted one is refused (`422`).
 
 **Expiry.** `INVITATION_EXPIRY_STARTS=queued` (the default) starts the lifetime when the mail is handed over, which
 for an invitation that is not held is when it is created. `sent` starts it when the provider accepts the mail: until
 the receipt, `expires_at` is null and the invitation cannot be accepted. `InviteMember` answers `expires_at: null` for
-an invitation that is held, or whose lifetime starts at sending.
+an invitation that is held, or whose lifetime starts at sending. Such an invitation still counts as open, `failed`
+included: the address cannot be invited again until it is resent or cancelled.
 
 ### Held invitations
 
@@ -481,10 +490,16 @@ class CompleteSetup(Action):
 
 After that action commits, each invitation still held in the organization is delivered in a transaction of its
 own, as the internal action `deliver_invitation` (audited, the system actor `invitations`): with `jobs`, one
-`invitations.deliver` job each, retried by the job engine; without, after the commit in the same process. One
-failure does not stop the rest. An invitation accepted, cancelled or already delivered by then is skipped, so
-calling `release_invitations` again is safe: it delivers what is still held, which is the way to recover after a
-crash. It needs an organization in `ctx` (`ConfigurationError` otherwise).
+`invitations.deliver` job each, retried by the job engine; without, after the commit in the same process, before
+the caller's request ends. One failure does not stop the rest. Each delivery asks `hold` again: one it still keeps
+back stays held, so release only once `hold` answers `False`. An invitation accepted, cancelled or already
+delivered by then is skipped, so calling `release_invitations` again is safe: it delivers what is still held, which
+is the way to recover after a crash. It needs an organization in `ctx` (`ConfigurationError` otherwise).
+
+Without `jobs`, one release delivers at most 100 invitations (each takes a few tens of
+milliseconds plus the hooks) and logs a warning when more are held: the rest wait for the next
+`release_invitations`. Use `jobs` for a large backlog. With `jobs`, each delivery locks the organization row, so
+the deliveries of one organization run one after another however many workers there are.
 
 ## Extending the invitation flow
 
@@ -531,12 +546,15 @@ Every hook runs inside the action's transaction. To refuse, raise `InvalidInput`
 `Busy`: everything rolls back, Bast's own writes included, and no mail goes out. A delivery hook may instead raise
 `DeliveryRefused(reason)` (a reason of up to 64 characters, such as `daily_cap`): on invite and resend it refuses the
 action like `InvalidInput` (`422` on `email`, "The invitation could not be delivered now" unless you pass a message);
-in a release, the invitation stays held with the reason in `delivery_failure`, and the others go on.
+in a release, the invitation stays held with the reason in `delivery_failure`, and the others go on. Raised by
+`credentials`, `message` or `delivered`, after Bast minted the new token, it is an ordinary refusal: the delivery
+rolls back in a release too, and the invitation stays as it was.
 
 The delivery hooks run on resend and release too, which have no `Extra` input, so they get no `extra`. On release,
 `ctx` is the system actor's (`invitations`), in the invitation's organization. A hook must not lock rows that come before
 the invitation in the [lock order](../architecture/transactions-and-events.md#isolation-and-locking): the
-organization and the invitation are already locked.
+organization and the invitation are already locked. Every invite, resend, cancel and delivery in the organization
+waits while a delivery hook runs, so keep slow calls (a provider's API, say) out of them.
 
 **`Credentials`** holds the token Bast minted (`credentials.token`, read-only) and the app's own values:
 `credentials.add("pin", "4821")`, `credentials.get("pin")`, `credentials.names()`. A name may be added once; `token`
@@ -819,6 +837,7 @@ app = Bast(membership_check=membership_check)
 | `The invitation could not be delivered now` | 422 | a delivery hook raised `DeliveryRefused` |
 | `This invitation has been accepted` | 422 | resending or cancelling an accepted invitation |
 | `This invitation has been cancelled` | 422 | resending a cancelled invitation |
+| `This invitation is held until the app releases it` | 422 | resending a held invitation while the override's `hold` answers `True` |
 | `This invitation was just sent; try again shortly` | 503 | a resend within `INVITATION_RESEND_COOLDOWN` of the last delivery |
 | `Invitation not found` | 404 | the id does not exist in this organization |
 | `This invitation is for an existing account: sign in as that account, or send its password` | 422 | an account has the address and the caller sent no proof |

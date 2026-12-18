@@ -12,20 +12,34 @@ from bast.actions import spec_for
 from bast.actors import ref_of
 from bast.events import register_builtin
 from bast.hooks import get_hooks
-from bast.organizations.actions import DELIVERY_ACTOR, RELEASE_EVENT, DeliverInvitation, held_invitation_ids
+from bast.organizations.actions import (
+    DELIVERY_ACTOR,
+    RELEASE_EVENT,
+    RELEASE_INLINE_LIMIT,
+    DeliverInvitation,
+    held_invitation_ids,
+)
 
 logger = logging.getLogger("bast.organizations")
 
 
 async def release(payload: dict[str, Any]) -> None:
     """The handler of `RELEASE_EVENT`, after the caller's commit: one delivery per invitation still held in the
-    payload's organization, each in a transaction of its own. A failure is logged by type and leaves that invitation
-    held, for the next release; the rest go on."""
+    payload's organization, each in a transaction of its own (without `jobs`, at most RELEASE_INLINE_LIMIT). A
+    failure is logged by type and leaves that invitation held, for the next release; the rest go on."""
     from bast.pipeline import run_action
 
     organization_id: int = payload["organization_id"]
     jobs = get_hooks().jobs is not None
-    for invitation_id in await held_invitation_ids(organization_id):
+    held = await held_invitation_ids(organization_id, None if jobs else RELEASE_INLINE_LIMIT + 1)
+    if not jobs and len(held) > RELEASE_INLINE_LIMIT:
+        held = held[:RELEASE_INLINE_LIMIT]
+        logger.warning(
+            "Organization %d has more than %d held invitations: the rest stay held until the next "
+            "release_invitations (the jobs feature delivers them all)",
+            organization_id, RELEASE_INLINE_LIMIT,
+        )  # fmt: skip
+    for invitation_id in held:
         inputs = {"invitation_id": invitation_id}
         try:
             if jobs:

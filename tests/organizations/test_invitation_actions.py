@@ -159,3 +159,65 @@ async def test_a_queued_invitation_with_no_receipt_reads_as_stale(database: Data
     settings.invitation_receipt_timeout = 7200
     [row] = await run(ListInvitations, {}, actor=owner, org=org_id)
     assert (row["delivery_status"], row["delivery_failure"]) == (DeliveryStatus.QUEUED, None)
+
+
+async def test_an_admin_may_not_resend_an_invitation_with_a_role_only_an_owner_grants(database: Database) -> None:
+    owner_id, org_id = await _owner_org()
+    owner = user_actor(owner_id, "owner")
+    invited = await run(InviteMember, {"email": "boss@example.com", "role": "owner"}, actor=owner, org=org_id)
+    await _set(expires_at=utcnow() - timedelta(days=1), last_delivered_at=utcnow() - timedelta(days=8))
+    admin = user_actor(owner_id, "admin")
+    with pytest.raises(PolicyDenied):
+        await run(ResendInvitation, {"invitation_id": invited["id"]}, actor=admin, org=org_id)
+    assert len(outbox()) == 1
+    await run(ResendInvitation, {"invitation_id": invited["id"]}, actor=owner, org=org_id)
+    assert len(outbox()) == 2
+
+
+async def test_an_expired_invitation_is_not_resent_beside_a_newer_open_one(database: Database) -> None:
+    owner, org_id, expired_id = await _setup()
+    await _set(expires_at=utcnow() - timedelta(days=1), last_delivered_at=utcnow() - timedelta(days=8))
+    await run(InviteMember, {"email": "new@example.com", "role": "admin"}, actor=owner, org=org_id)
+    with pytest.raises(InvalidInput) as refused:
+        await run(ResendInvitation, {"invitation_id": expired_id}, actor=owner, org=org_id)
+    assert refused.value.details == {"email": "An invitation to this address is already open"}
+    assert len(outbox()) == 2
+
+
+async def test_an_invitation_is_not_resent_to_an_address_that_became_a_member(database: Database) -> None:
+    from bast.organizations import Membership
+
+    owner, org_id, invitation_id = await _setup()
+    await _set(last_delivered_at=utcnow() - timedelta(days=1))
+    joined = await register("new@example.com", "Elsewhere")  # the address joins by another path
+    async with context(actor=SYSTEM, org=None):
+        await Membership(user_id=decode_access_token(joined["access_token"]), organization_id=org_id, role="member").save()
+    with pytest.raises(InvalidInput) as refused:
+        await run(ResendInvitation, {"invitation_id": invitation_id}, actor=owner, org=org_id)
+    assert refused.value.details == {"email": "This address is already a member of the organization"}
+    assert len(outbox()) == 1
+
+
+async def test_a_second_cancel_keeps_the_first_cancelled_at(database: Database) -> None:
+    owner, org_id, invitation_id = await _setup()
+    await run(CancelInvitation, {"invitation_id": invitation_id}, actor=owner, org=org_id)
+    first = (await _row()).cancelled_at
+    await run(CancelInvitation, {"invitation_id": invitation_id}, actor=owner, org=org_id)
+    assert (await _row()).cancelled_at == first
+
+
+@pytest.mark.parametrize("column", ["accepted_at", "cancelled_at"])
+async def test_a_closed_invitation_never_reads_as_stale(database: Database, column: str) -> None:
+    owner, org_id, _ = await _setup()
+    await _set(
+        **{column: utcnow()}, delivery_status=DeliveryStatus.QUEUED, last_delivered_at=utcnow() - timedelta(days=1)
+    )
+    [row] = await run(ListInvitations, {}, actor=owner, org=org_id)
+    assert (row["delivery_status"], row["delivery_failure"]) == (DeliveryStatus.QUEUED, None)
+
+
+async def test_a_queued_invitation_just_inside_the_timeout_is_not_stale(database: Database) -> None:
+    owner, org_id, _ = await _setup()
+    await _set(delivery_status=DeliveryStatus.QUEUED, last_delivered_at=utcnow() - timedelta(seconds=3590))
+    [row] = await run(ListInvitations, {}, actor=owner, org=org_id)
+    assert (row["delivery_status"], row["delivery_failure"]) == (DeliveryStatus.QUEUED, None)

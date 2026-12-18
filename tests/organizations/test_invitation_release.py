@@ -15,8 +15,11 @@ from bast.audit import AuditEntry
 from bast.database import Database
 from bast.errors import ConfigurationError
 from bast.organizations import (
+    Credentials,
     DeliveryRefused,
     DeliveryStatus,
+    InvitationMail,
+    Organization,
     Invitation,
     InviteMember,
     ResendInvitation,
@@ -27,28 +30,39 @@ from tests.auth.test_auth_actions import _owner_org, outbox, run, user_actor  # 
 SYSTEM = system("test")
 refusing: set[str] = set()
 breaking: set[str] = set()
+refusing_late: set[str] = set()  # `message` raises DeliveryRefused: after Bast minted the token
+setup: dict[str, bool] = {"complete": False}  # the app's "Complete Setup": `hold` answers True until it is done
 
 
 @pytest.fixture(autouse=True)
 def _own_registry() -> Iterator[None]:
     refusing.clear()
     breaking.clear()
+    refusing_late.clear()
+    setup["complete"] = False
     with _registry_snapshot():
         yield
 
 
 def _holding() -> type[InviteMember]:
     class Holding(InviteMember, override=True):
-        """Invite, holding every mail until the app releases them."""
+        """Invite, holding every mail until the app's setup is complete and it releases them."""
 
         async def hold(self, ctx: Context, invitation: Invitation) -> bool:
-            return True
+            return not setup["complete"]
 
         async def before_delivery(self, ctx: Context, invitation: Invitation) -> None:
             if invitation.email in breaking:
                 raise RuntimeError("provider config missing")
             if invitation.email in refusing:
                 raise DeliveryRefused("limit")
+
+        async def message(
+            self, ctx: Context, invitation: Invitation, organization: Organization, credentials: Credentials
+        ) -> InvitationMail:
+            if invitation.email in refusing_late:
+                raise DeliveryRefused("late")
+            return await super().message(ctx, invitation, organization, credentials)
 
     return Holding
 
@@ -67,6 +81,7 @@ async def _held(*emails: str) -> tuple[int, int]:
 
 async def _release(owner_id: int, org_id: int, *, times: int = 1) -> None:
     before = len(outbox())
+    setup["complete"] = True  # the step that releases is the one that makes `hold` answer False
     async with context(actor=user_actor(owner_id, "owner"), org=org_id) as ctx:
         for _ in range(times):
             release_invitations(ctx)
@@ -135,12 +150,69 @@ async def test_a_refused_delivery_stays_held_with_its_reason_and_the_next_releas
     assert (capped.delivery_status, capped.delivery_failure) == (DeliveryStatus.SENT, None)
 
 
-async def test_a_resend_delivers_a_held_invitation_and_a_release_then_skips_it(database: Database) -> None:
+async def test_a_resend_of_a_held_invitation_is_refused_while_hold_answers_true(database: Database) -> None:
+    from bast.errors import InvalidInput
+
     owner_id, org_id = await _held("a@example.com")
     invitation_id: Any = (await _rows())["a@example.com"].id
+    with pytest.raises(InvalidInput) as refused:
+        await run(ResendInvitation, {"invitation_id": invitation_id}, actor=user_actor(owner_id, "owner"), org=org_id)
+    assert refused.value.details == {"invitation_id": "Held"}
+    assert outbox() == []
+    assert (await _rows())["a@example.com"].delivery_status == DeliveryStatus.HELD
+
+
+async def test_once_hold_answers_false_a_resend_delivers_and_a_release_then_skips_it(database: Database) -> None:
+    owner_id, org_id = await _held("a@example.com")
+    invitation_id: Any = (await _rows())["a@example.com"].id
+    setup["complete"] = True
     await run(ResendInvitation, {"invitation_id": invitation_id}, actor=user_actor(owner_id, "owner"), org=org_id)
     await _release(owner_id, org_id)
     assert len(outbox()) == 1
+
+
+async def test_a_release_while_hold_still_answers_true_leaves_the_invitations_held(database: Database) -> None:
+    owner_id, org_id = await _held("a@example.com")
+    async with context(actor=user_actor(owner_id, "owner"), org=org_id) as ctx:
+        release_invitations(ctx)  # setup not complete: `hold` still answers True
+    assert outbox() == []
+    assert (await _rows())["a@example.com"].delivery_status == DeliveryStatus.HELD
+
+
+async def test_a_release_skips_a_held_invitation_that_was_cancelled(database: Database) -> None:
+    from bast.organizations import CancelInvitation
+
+    owner_id, org_id = await _held("a@example.com", "b@example.com")
+    cancelled: Any = (await _rows())["a@example.com"].id
+    await run(CancelInvitation, {"invitation_id": cancelled}, actor=user_actor(owner_id, "owner"), org=org_id)
+    await _release(owner_id, org_id)
+    assert [mail.to[0] for mail in outbox()] == ["b@example.com"]
+
+
+async def test_a_delivery_refused_by_a_later_hook_rolls_back_and_stays_held(database: Database) -> None:
+    owner_id, org_id = await _held("a@example.com")
+    before = (await _rows())["a@example.com"]
+    refusing_late.add("a@example.com")
+    await _release(owner_id, org_id)
+    after = (await _rows())["a@example.com"]
+    assert outbox() == []
+    assert (after.delivery_status, after.deliveries, after.token_hash, after.delivery_failure) == (
+        DeliveryStatus.HELD, before.deliveries, before.token_hash, None,
+    )  # fmt: skip
+
+
+async def test_without_jobs_a_release_delivers_at_most_the_inline_limit(
+    database: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import bast.organizations.release as release_module
+
+    monkeypatch.setattr(release_module, "RELEASE_INLINE_LIMIT", 2)
+    owner_id, org_id = await _held("a@example.com", "b@example.com", "c@example.com")
+    await _release(owner_id, org_id)
+    assert [mail.to[0] for mail in outbox()] == ["a@example.com", "b@example.com"]
+    assert (await _rows())["c@example.com"].delivery_status == DeliveryStatus.HELD
+    await _release(owner_id, org_id)
+    assert len(outbox()) == 3
 
 
 async def test_a_release_outside_an_organization_is_refused(database: Database) -> None:
@@ -158,3 +230,19 @@ async def test_only_a_system_actor_runs_deliver_invitation(database: Database) -
     with pytest.raises(PolicyDenied):
         await run(DeliverInvitation, {"invitation_id": invitation_id}, actor=user_actor(owner_id, "owner"), org=org_id)
     assert outbox() == []
+
+
+async def test_a_resend_refused_by_before_delivery_leaves_the_invitation_unchanged(database: Database) -> None:
+    from bast.errors import InvalidInput
+
+    owner_id, org_id = await _held("a@example.com")
+    before = (await _rows())["a@example.com"]
+    setup["complete"] = True
+    refusing.add("a@example.com")
+    with pytest.raises(InvalidInput):
+        await run(ResendInvitation, {"invitation_id": before.id}, actor=user_actor(owner_id, "owner"), org=org_id)
+    after = (await _rows())["a@example.com"]
+    assert outbox() == []
+    assert (after.delivery_status, after.deliveries, after.token_hash, after.delivery_failure) == (
+        before.delivery_status, before.deliveries, before.token_hash, None,
+    )  # fmt: skip

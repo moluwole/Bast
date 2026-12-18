@@ -24,16 +24,20 @@ SYSTEM = system("test")
 
 @pytest.fixture(autouse=True)
 def _own_registry() -> Iterator[None]:
+    setup["complete"] = False
     with _registry_snapshot():
         yield
 
 
+setup: dict[str, bool] = {"complete": False}  # the app's "Complete Setup": `hold` answers True until it is done
+
+
 def _holding() -> type[InviteMember]:
     class Holding(InviteMember, override=True):
-        """Invite, holding every mail until the app releases them."""
+        """Invite, holding every mail until the app's setup is complete and it releases them."""
 
         async def hold(self, ctx: Context, invitation: Invitation) -> bool:
-            return True
+            return not setup["complete"]
 
     return Holding
 
@@ -55,6 +59,7 @@ async def test_a_release_queues_one_job_per_held_invitation(build: Build) -> Non
     org_id = registered["organization_id"]
     for email in ("a@example.com", "b@example.com"):
         await run_action(spec_for(holding), {"email": email, "role": "member"}, actor=owner, organization_id=org_id, via="internal")
+    setup["complete"] = True
     async with context(actor=owner, org=org_id) as ctx:
         release_invitations(ctx)
         release_invitations(ctx)  # twice: still one delivery each

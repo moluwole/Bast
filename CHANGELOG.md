@@ -65,8 +65,9 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   registered with `register_receipt(kind, handler)`, which runs once the mail's fate is final, in a context of its
   own as the system actor: after the commit with the memory and console transports, when the background send
   finishes without `jobs`, and when the runner acks or parks the `mail.send` job with them. Jobs gain
-  `Job.optional_inputs` (inputs left out of the envelope when `None`, so older workers still read it) and
-  `Job.settled(inputs, succeeded)`, called once a job's fate is final.
+  `Job.optional_inputs` (inputs left out of the envelope when `None`) and `Job.settled(inputs, succeeded)`, called
+  once a job's fate is final. Invitation mail always carries a receipt, which a worker on the old code refuses:
+  upgrade workers before, or with, the processes that send invitations.
 - **Extendable invitation and sign-in flows** (`override=True`, 17tnw2bux84). An app subclasses `InviteMember`,
   `AcceptInvitation` or `Login` with `override=True`; the subclass is served in the built-in's place, under its name,
   path, policy and switch, and Bast's own `handle` calls the hooks it overrides: `InviteMember.check` and `created`;

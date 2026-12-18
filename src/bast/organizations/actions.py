@@ -42,7 +42,7 @@ from bast.errors import Busy, ConfigurationError, InvalidInput, NotFound, Policy
 from bast.hooks import get_hooks
 from bast.policies import register_builtin as register_policy
 from bast.models.base import Model
-from bast.models.ids import key_of, model_ref, shown_column, shown_id, shown_key, shown_value
+from bast.models.ids import key_of, model_ref, shown_column, shown_id, shown_key, shown_keys, shown_value
 from bast.models.on_delete import run_actions_before_delete
 from bast.mail.receipts import Receipt, register_receipt
 from bast.organizations.delivery import (
@@ -201,10 +201,11 @@ def _held(answer: object) -> bool:
     raise TypeError("InviteMember.hold must return True or False")
 
 
-async def _check_invitable(ctx: Context, organization_id: int, email: str) -> None:
+async def _check_invitable(ctx: Context, organization_id: int, email: str, *, besides: int | None = None) -> None:
     """InvalidInput on `email` when the address is already a member of the organization (a live membership of a
     live account, whatever its status), or has an open invitation there (unaccepted, uncancelled, and held, not
-    yet given an expiry, or unexpired). Read under the organization lock, so two invitations cannot both pass."""
+    yet given an expiry, or unexpired), other than the invitation `besides` (the one a resend revives). Read under
+    the organization lock, so two invitations cannot both pass."""
     memberships, users, invitations = Membership.__table__, User.__table__, Invitation.__table__
     member = await ctx.session.execute(
         select(memberships.c.id)
@@ -234,6 +235,7 @@ async def _check_invitable(ctx: Context, organization_id: int, email: str) -> No
                 invitations.c.expires_at.is_(None),
                 invitations.c.expires_at > utcnow(),
             ),
+            *(() if besides is None else (invitations.c.id != besides,)),
         )
         .limit(1)
     )
@@ -459,6 +461,11 @@ async def _locked_invitation_by_key(ctx: Context, organization_id: int, key: int
     return found
 
 
+async def _still_held(inviter: InviteMember, ctx: Context, invitation: Invitation) -> bool:
+    """Whether the served `InviteMember`'s `hold` still keeps `invitation` back: only an override has the hook."""
+    return override_of(type(inviter)) is not None and _held(await inviter.hold(ctx, invitation))
+
+
 def _refuse_closed(invitation: Invitation) -> None:
     if invitation.accepted_at is not None:
         raise InvalidInput("This invitation has been accepted", details={"invitation_id": "Already accepted"})
@@ -468,9 +475,12 @@ def _refuse_closed(invitation: Invitation) -> None:
 
 class ResendInvitation(Action):
     """Deliver an invitation of the current organization again: a new token (the old link stops working), a new
-    expiry, and the delivery hooks of the served `InviteMember` (an app's override's). A held invitation is delivered
-    for the first time; an expired one gets a new expiry. Refused for an accepted or cancelled invitation, and within
-    `INVITATION_RESEND_COOLDOWN` (60 s) of its last delivery (`Busy`, with the seconds left)."""
+    expiry, and the delivery hooks of the served `InviteMember` (an app's override's). An expired one gets a new
+    expiry. Refused, as `InviteMember` would refuse it now: for a role the caller may not grant (`PolicyDenied`), and
+    for an address that has become a member or has another open invitation (an expired one revived next to a newer
+    one). Refused for an accepted or cancelled invitation, for a held one while the override's `hold` still answers
+    True (`release_invitations` delivers it), and within `INVITATION_RESEND_COOLDOWN` (60 s) of its last delivery
+    (`Busy`, with the seconds left)."""
 
     __bast_switch__ = "resend_invitation"
     policy = "members.invite"
@@ -482,6 +492,13 @@ class ResendInvitation(Action):
         organization = await _locked_organization(ctx, organization_id)
         invitation = await _locked_invitation(ctx, organization_id, invitation_id)
         _refuse_closed(invitation)
+        check_grantable(ctx, invitation.role)
+        await _check_invitable(ctx, organization_id, invitation.email, besides=invitation.id)
+        inviter = served_invite_member()()
+        if invitation.delivery_status == DeliveryStatus.HELD and await _still_held(inviter, ctx, invitation):
+            raise InvalidInput(
+                "This invitation is held until the app releases it", details={"invitation_id": "Held"}
+            )
         cooldown = get_settings().invitation_resend_cooldown
         if invitation.last_delivered_at is not None:
             waited = (utcnow() - invitation.last_delivered_at).total_seconds()
@@ -489,7 +506,7 @@ class ResendInvitation(Action):
                 busy = Busy("This invitation was just sent; try again shortly")
                 busy.retry_after = max(1, math.ceil(cooldown - waited))
                 raise busy
-        await deliver(ctx, served_invite_member()(), invitation, organization)
+        await deliver(ctx, inviter, invitation, organization)
         return {"ok": True, "expires_at": None if invitation.expires_at is None else invitation.expires_at.isoformat()}
 
 
@@ -515,6 +532,9 @@ class CancelInvitation(Action):
 
 
 RELEASE_EVENT: Final = "bast.invitations.release"
+RELEASE_INLINE_LIMIT: Final = 100
+"""Without `jobs`, the most held invitations one release delivers in the caller's request (about 25 ms each, plus
+the app's hooks): the rest stay held for the next `release_invitations`."""
 DELIVERY_ACTOR: Final = system("invitations")
 """Who delivers a released invitation: the system actor "invitations", in the invitation's organization."""
 
@@ -534,7 +554,8 @@ def release_invitations(ctx: Context) -> None:
     After the commit each invitation still held there (unaccepted, uncancelled) is delivered by the internal action
     `deliver_invitation`, in a transaction of its own, as the system actor "invitations" in that organization, and
     audited: with the `jobs` feature as one job each (`invitations.deliver`, retried by the job engine), without it
-    one after another before the caller's request ends. One failure does not stop the rest; a delivery its
+    one after another before the caller's request ends, at most RELEASE_INLINE_LIMIT (100) a release: the rest
+    stay held for the next call (a warning says how many), so a large backlog wants `jobs`. One failure does not stop the rest; a delivery its
     `before_delivery` refuses (`DeliveryRefused`) stays held with the reason. A rollback releases nothing. Calling it
     again delivers whatever is still held, so it is also the recovery after a crash; an invitation is delivered once
     however many releases (or resends) race for it. ConfigurationError outside an organization."""
@@ -543,8 +564,9 @@ def release_invitations(ctx: Context) -> None:
     ctx.emit(RELEASE_EVENT, {"organization_id": ctx.organization_id})
 
 
-async def held_invitation_ids(organization_id: int) -> list[int]:
-    """The ids of the organization's invitations still held, oldest first, read in a context of its own."""
+async def held_invitation_ids(organization_id: int, limit: int | None = None) -> list[int]:
+    """The ids of the organization's invitations still held, oldest first (at most `limit`), read in a context of
+    its own."""
     from bast._context import context
 
     table = Invitation.__table__
@@ -558,6 +580,7 @@ async def held_invitation_ids(organization_id: int) -> list[int]:
                 table.c.cancelled_at.is_(None),
             )
             .order_by(table.c.id)
+            .limit(limit)
         )
         return list(found.scalars().all())
 
@@ -565,14 +588,18 @@ async def held_invitation_ids(organization_id: int) -> list[int]:
 async def deliver_held(ctx: Context, invitation_id: int) -> dict[str, Any]:
     """Deliver the held invitation `invitation_id` of the context's organization, if it is still held, unaccepted
     and uncancelled (a second release, or a resend, may have delivered it): organization, then invitation, locked.
-    A `DeliveryRefused` leaves it held with the reason as `delivery_failure`."""
+    One the override's `hold` still keeps back stays held. A `DeliveryRefused` from `before_delivery` leaves it held
+    with the reason as `delivery_failure`; from a later hook it fails the delivery like any refusal (rolled back)."""
     organization_id = require_organization(ctx)
     organization = await _locked_organization(ctx, organization_id)
     invitation = await _locked_invitation_by_key(ctx, organization_id, invitation_id)
     if invitation.delivery_status != DeliveryStatus.HELD or invitation.accepted_at is not None or invitation.cancelled_at is not None:
         return {"delivered": False}
+    inviter = served_invite_member()()
+    if await _still_held(inviter, ctx, invitation):  # released too early: it waits for the next release
+        return {"delivered": False}
     try:
-        await deliver(ctx, served_invite_member()(), invitation, organization)
+        await deliver(ctx, inviter, invitation, organization)
     except DeliveryRefused as refused:  # raised by `before_delivery`, before Bast wrote anything
         invitation.delivery_failure = refused.reason
         await invitation.save()
@@ -628,10 +655,13 @@ class ListInvitations(Action):
             .order_by(table.c.id.desc())
         )
         stale_before = utcnow() - timedelta(seconds=_receipt_timeout())
+        rows = found.all()
+        inviters = await shown_keys(User, sorted({row.invited_by_id for row in rows if row.invited_by_id is not None}))
         listed: list[dict[str, Any]] = []
-        for row in found.all():
+        for row in rows:
             status, failure = row.delivery_status, row.delivery_failure
-            if status == DeliveryStatus.QUEUED and row.last_delivered_at is not None and row.last_delivered_at < stale_before:
+            open_row = row.accepted_at is None and row.cancelled_at is None
+            if open_row and status == DeliveryStatus.QUEUED and row.last_delivered_at is not None and row.last_delivered_at < stale_before:
                 status, failure = DeliveryStatus.FAILED, "stale"
             listed.append(
                 {
@@ -644,7 +674,7 @@ class ListInvitations(Action):
                     "expires_at": row.expires_at,
                     "accepted_at": row.accepted_at,
                     "cancelled_at": row.cancelled_at,
-                    "invited_by": None if row.invited_by_id is None else await shown_key(User, row.invited_by_id),
+                    "invited_by": None if row.invited_by_id is None else inviters.get(row.invited_by_id),
                 }
             )
         return listed
@@ -922,7 +952,7 @@ async def cancel_sent_invitations(ctx: Context, user_id: int) -> None:
     table = Invitation.__table__
     found = await ctx.session.execute(
         select(table.c.id)
-        .where(table.c.invited_by_id == user_id, table.c.accepted_at.is_(None))
+        .where(table.c.invited_by_id == user_id, table.c.accepted_at.is_(None), table.c.cancelled_at.is_(None))
         .order_by(table.c.id)
     )
     await _cancel_by_id(ctx, list(found.scalars().all()))
@@ -954,6 +984,7 @@ async def _cancel_invitations(ctx: Context, organization_id: int, email: str, us
             table.c.organization_id == organization_id,
             or_(table.c.email == email, table.c.invited_by_id == user_id),
             table.c.accepted_at.is_(None),
+            table.c.cancelled_at.is_(None),
         )
         .order_by(table.c.id)
     )
@@ -968,7 +999,12 @@ async def _cancel_sent_invitations(ctx: Context, organization_id: int, user_id: 
     table = Invitation.__table__
     found = await ctx.session.execute(
         select(table.c.id)
-        .where(table.c.organization_id == organization_id, table.c.invited_by_id == user_id, table.c.accepted_at.is_(None))
+        .where(
+            table.c.organization_id == organization_id,
+            table.c.invited_by_id == user_id,
+            table.c.accepted_at.is_(None),
+            table.c.cancelled_at.is_(None),
+        )
         .order_by(table.c.id)
     )
     await _cancel_by_id(ctx, list(found.scalars().all()))

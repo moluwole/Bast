@@ -82,7 +82,8 @@ class DeliveryRefused(InvalidInput):
     app's: `limit`, say). In `InviteMember` and `ResendInvitation` it refuses the action (nothing is saved); in a
     release the invitation stays held with `delivery_failure` set to `reason`, and the next release tries again.
     Raise it before the hook writes anything: Bast takes no savepoint, so in a release what the hook wrote first
-    is committed with the failure."""
+    is committed with the failure. Raised by a later delivery hook (`credentials`, `message`, `delivered`), it is an
+    ordinary refusal: the delivery rolls back, in a release too, and the invitation stays as it was."""
 
     def __init__(self, reason: str, message: str = "The invitation could not be delivered now") -> None:
         if not reason or len(reason) > 64:
@@ -137,6 +138,15 @@ async def deliver(ctx: Context, action: "InviteMember", invitation: Invitation, 
     if closed(invitation):
         raise InvalidInput("This invitation is accepted or cancelled", details={"invitation_id": "Accepted or cancelled"})
     await action.before_delivery(ctx, invitation)
+    try:
+        await _deliver_after_check(ctx, action, invitation, organization)
+    except DeliveryRefused as refused:  # only `before_delivery`'s keeps a release's invitation held
+        raise InvalidInput(str(refused), details=refused.details) from None
+
+
+async def _deliver_after_check(
+    ctx: Context, action: "InviteMember", invitation: Invitation, organization: Organization
+) -> None:
     plaintext, token_hash = new_opaque_token()
     invitation.token_hash = token_hash
     invitation.deliveries = (invitation.deliveries or 0) + 1

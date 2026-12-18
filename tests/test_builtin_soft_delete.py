@@ -22,7 +22,7 @@ from bast.actions import spec_for
 from bast.auth import User
 from bast.auth.actions import EMAIL_TAKEN, Register
 from bast.database import Database
-from bast.errors import InvalidInput
+from bast.errors import InvalidInput, NotFound
 from bast.models import registry
 from bast.models.soft_delete import is_soft_delete
 from bast.organizations import Membership, Organization
@@ -375,6 +375,26 @@ async def test_a_refused_row_fails_the_context_as_a_whole_with_or_without_a_hook
             await model(code="after").save()
     async with context(actor=SYSTEM, org=None):
         assert sorted((r.code, r.is_deleted) for r in await model.with_deleted().get()) == [("a", False), ("taken", False)]
+
+
+@pytest.mark.parametrize("expired", [True, False], ids=["flag-on-an-expired-attribute", "loaded-flag"])
+async def test_a_flip_of_a_vanished_row_is_not_found_and_fails_the_context(
+    failing: tuple[type[Any], type[Any], type[Any]], database: Database, expired: bool
+) -> None:
+    """Saving a flip of a row deleted since it was loaded answers NotFound and fails the context, whether its saved
+    flag had to be read first (set on an expired attribute) or not (the UPDATE matches nothing)."""
+    model, _, _ = failing
+    thing_id = await _failing_world(model)
+    with pytest.raises(sa.exc.PendingRollbackError):
+        async with context(actor=SYSTEM, org=None) as ctx:
+            thing = await model.find_or_fail(thing_id)
+            table = model.__table__
+            await ctx.session.execute(sa.delete(table).where(table.c.id == thing_id))
+            if expired:
+                ctx.session.expire(thing, ["is_deleted"])
+            thing.is_deleted = True
+            with pytest.raises(NotFound, match="no longer exists"):
+                await thing.save()
 
 
 async def test_a_context_failing_after_a_hooked_flip_rolls_back_the_flip_and_the_hooks_writes(

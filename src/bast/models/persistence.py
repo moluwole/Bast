@@ -201,12 +201,14 @@ async def _flush_with_hook(ctx: Context, obj: Model, hook: Any) -> None:
     except BaseException as exc:
         # A database error, raised as one or turned into a Bast error by a `save()` inside the hook (whose failed
         # flush deactivated the savepoint), fails the context as a whole, as on a save without a hook.
-        refused = isinstance(exc, DBAPIError) or not nested.is_active
+        # A vanished row (StaleDataError) too: there is nothing to read `obj` back from.
+        refused = isinstance(exc, (DBAPIError, StaleDataError)) or not nested.is_active
         await nested.rollback()  # expunges what the hook added, expires what was written inside the savepoint
-        with session.no_autoflush:
-            await session.refresh(obj)
         if refused:
             await session.run_sync(_fail_transaction, exc)
+        else:
+            with session.no_autoflush:
+                await session.refresh(obj)
         raise
     await nested.commit()
 
@@ -229,7 +231,9 @@ async def _load_unsaved_originals(
     session: AsyncSession, obj: Model, state: InstanceState[Any], columns: set[str]
 ) -> None:
     """Give each changed column of `obj` whose saved value is not in memory (set on an expired attribute) that saved
-    value, read from its row, keeping the value set: its history then says what changed, as for a loaded one."""
+    value, read from its row, keeping the value set: its history then says what changed, as for a loaded one. A row
+    deleted since it was loaded raises StaleDataError (`save()`: NotFound) and fails the context, as a flush whose
+    UPDATE matches nothing does."""
     unknown = [
         attr.key for attr in state.attrs
         if attr.key in columns and attr.history.has_changes() and not attr.history.deleted
@@ -239,7 +243,11 @@ async def _load_unsaved_originals(
     table = type(obj).__table__
     with session.no_autoflush:
         result = await session.execute(select(*(table.c[key] for key in unknown)).where(table.c.id == obj.id))
-    saved = result.one()
+    saved = result.one_or_none()
+    if saved is None:  # deleted since it was loaded: NotFound and a failed context, as for an UPDATE matching nothing
+        gone = StaleDataError(f"The {type(obj).__name__} row being saved no longer exists")
+        await session.run_sync(_fail_transaction, gone)
+        raise gone
     for key, value in zip(unknown, saved, strict=True):
         current = state.dict.get(key)
         set_committed_value(obj, key, value)

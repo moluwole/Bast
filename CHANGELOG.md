@@ -296,6 +296,12 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Changed
 
+- **The audit log redacts more key names** (17tnw2bu95x). An audited input, or a value at any depth inside one, whose
+  key contains `reset_code`, `recovery_code`, `backup_code`, `mfa_code`, `totp`, `invite_link`, `link_token` or
+  `signature` (the `_` optional, any case), or whose name ends in the word `mac` or `hmac` (`mac`, `request_mac`,
+  `requestMac`, `X-Mac`), is now recorded as `"[redacted]"`. An app that audits a field under one of these names sees
+  its value turn into `"[redacted]"`. A bare `code`, `sku_code`, `machine`, `macro` and `mac_address` are not
+  redacted. The change log masks by the same rule.
 - **The `email.verified` policy refuses an inactive user** (17tnw2bu95x), as it refuses a soft-deleted one. It
   read only `email_verified` before. Inactive callers are refused before any policy runs, so only code that calls
   `bast.auth.is_verified` itself sees the change.

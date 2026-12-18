@@ -40,17 +40,24 @@ class ApiMarker:
     kind: Literal["bigint", "int32", "string"]
 
 
+_BIGINT_DIGITS_MOST: Final = 20
+"""The most digits a `BigInt` string may have after its sign: 2**63 has 19, and one more allows a leading zero."""
+
+
 def parse_bigint(value: object) -> int:
     """The `int` a `BigInt` takes from an `int` or from a string of base-10 digits (an optional leading `-`).
 
     A `bool`, a float, a string with spaces, a sign `+`, an underscore or an exponent, and a number outside
-    64 bits are refused with a `ValueError` that holds no part of the value."""
+    64 bits are refused with a `ValueError` that holds no part of the value. A string of more than 20 digits is
+    refused on its length, before it is read."""
     if isinstance(value, bool):
         raise ValueError("A BigInt is an integer, not a boolean")  # noqa: TRY004 (Pydantic turns a ValueError into the refusal)
     if isinstance(value, str):
         digits = value.removeprefix("-")
         if not (digits.isascii() and digits.isdigit()):
             raise ValueError("A BigInt is an integer, or a string of base-10 digits")
+        if len(digits) > _BIGINT_DIGITS_MOST:  # never read: `int()` costs the square of the length, unbounded
+            raise ValueError("A BigInt fits 64 bits, as a signed integer")
         number = int(value)
     elif isinstance(value, int):
         number = int(value)  # an `int` subclass (an `IntEnum` member) becomes a plain `int`

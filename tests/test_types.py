@@ -1,12 +1,12 @@
 """`bast.types`: `BigInt` (a 64-bit integer carried as a string in JSON), and the `Int32` and `AsString` markers."""
 
-from typing import Annotated
+from typing import Annotated, Any
 
 import pytest
 from pydantic import TypeAdapter, ValidationError
 
 from bast.errors import ConfigurationError
-from bast.types import AsString, BigInt, Int32, api_marker
+from bast.types import AsString, BigInt, Int32, api_marker, parse_bigint
 
 BIGINT = TypeAdapter(BigInt)
 
@@ -99,3 +99,31 @@ def test_bigint_validates_json_string_and_number() -> None:
 
 def test_bigint_dumps_json_as_a_string() -> None:
     assert BIGINT.dump_json(2**63 - 1) == b'"9223372036854775807"'
+
+
+def test_a_long_string_of_digits_is_refused_before_it_is_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Past 20 digits no string fits 64 bits: it is refused on its length, never handed to `int()` (whose cost
+    grows with the square of the length when `sys.set_int_max_str_digits(0)` lifts Python's own limit)."""
+    import sys
+
+    from bast import types
+
+    read: list[str] = []
+
+    class Spy(int):
+        def __new__(cls, value: Any = 0) -> "Spy":
+            read.append(value)
+            return super().__new__(cls, value)
+
+    monkeypatch.setattr(types, "int", Spy, raising=False)
+    previous = sys.get_int_max_str_digits()
+    sys.set_int_max_str_digits(0)
+    try:
+        for text in ("9" * 10_000, "-" + "9" * 10_000, "0" * 21 + "1"):
+            with pytest.raises(ValueError, match="^A BigInt fits 64 bits, as a signed integer$"):
+                parse_bigint(text)
+    finally:
+        sys.set_int_max_str_digits(previous)
+    assert read == []
+    assert parse_bigint("0" * 19 + "1") == 1  # 20 digits: read
+    assert parse_bigint("-9223372036854775808") == -(2**63)

@@ -345,9 +345,10 @@ the new code. Nothing changes for anyone until you set `EMAIL_VERIFICATION`. See
 
 Every built-in action that sets a password checks it against the app's password policy: register,
 reset password, change password, and accepting an invitation as a new account. The policy is a list of
-rules given to the app. Without one it is `[MinimumLength(12)]`, today's rule:
+rules given to the app. Without one it is `[MinimumLength(12)]`, today's rule. The app needs the `auth`
+feature (in `config/app.py`, as above); without it, `password_policy` is refused at start-up:
 
-```python
+```python title="app.py"
 from bast import Bast
 from bast.auth import CommonPassword, MaximumLength, MinimumLength, NumericPassword, UserAttributeSimilarity
 

@@ -10,8 +10,10 @@ from bast.doors import resolve_caller
 from bast.models import registry
 from bast.organizations import request as organization_request
 from tests.conftest import ALL_FEATURES
-from tests.support.membership_statements import caller_executions
+from tests.support.membership_statements import caller_executions, sqlite_plan
 from tests.support.public_ids import make_member, public_shop
+
+LIVE_ORGANIZATION = "AND organizations.is_deleted = false LEFT OUTER JOIN memberships ON memberships.user_id = users.id"
 
 
 async def test_the_public_id_is_bound_to_one_statement(tmp_path: Path) -> None:
@@ -45,7 +47,14 @@ async def test_the_statement_follows_each_configuration(tmp_path: Path) -> None:
         by_key = organization_request._statement("account", by_key=True)  # pyright: ignore[reportPrivateUsage]
         assert public is not plain
         assert "organizations.uid = :organization" in str(public)
+        # Matched on the organization row the statement joins (it must be live): no subquery on organizations.
+        assert LIVE_ORGANIZATION in str(public) and "SELECT organizations.id" not in str(public)
         assert ".uid" not in str(by_key)
+        assert LIVE_ORGANIZATION in str(by_key)
+        # Every step a key probe on SQLite: the claimed organization by its public id, then one membership.
+        plan = sqlite_plan(public, user_id=1, organization="org_x")
+        assert not any("MATERIALIZE" in step or step.startswith("SCAN") for step in plan), plan
+        assert any(step.startswith("SEARCH memberships USING") and "user_id=?" in step for step in plan), plan
     again = organization_request._statement("account", by_key=False)  # pyright: ignore[reportPrivateUsage]
     assert again is not public
     assert ".uid" not in str(again)

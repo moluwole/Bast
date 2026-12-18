@@ -16,7 +16,7 @@ the organization header. In one read-only lookup:
 1. no cookie, or one that is not an id's shape: anonymous;
 2. no such session, idle for `SESSION_IDLE_TIMEOUT` or past `SESSION_ABSOLUTE_TIMEOUT`: anonymous, the cookie is
    cleared and the session deleted;
-3. the account gone, inactive, of another `session_generation` (signed out everywhere since: a reset, a password
+3. the account gone, inactive or soft-deleted, of another `session_generation` (signed out everywhere since: a reset, a password
    change, reuse detection, a confirmed address change), or unverified under `EMAIL_VERIFICATION=required`:
    the same;
 4. otherwise the user, with their app-wide roles (without `organizations`) or the role of their membership in
@@ -36,7 +36,7 @@ from sqlalchemy import and_, delete, select, update
 
 from bast._context import Actor, context, current_context, system
 from bast.auth.models import User, UserRole
-from bast.auth.request import lookup, lookup_rows
+from bast.auth.request import account_columns, account_live, lookup, lookup_rows
 from bast.hooks import Caller, get_hooks
 from bast.settings import Settings
 from bast.views.cookies import (
@@ -66,7 +66,7 @@ def _aware(value: datetime) -> datetime:
 
 @dataclass(frozen=True)
 class _Account:
-    is_active: bool
+    live: bool  # `account_live`: active and not soft-deleted
     generation: int
     email_verified: bool | None
     email: str
@@ -106,7 +106,7 @@ class SessionStore(Protocol):
 def _account_columns() -> list[Any]:
     users = User.__table__
     return [
-        users.c.is_active,
+        *account_columns(users),
         users.c.session_generation,
         users.c.email_verified,
         users.c.email,
@@ -116,20 +116,24 @@ def _account_columns() -> list[Any]:
 
 def _roles_join(statement: Any, base: Any, organization: Any, organizations: bool) -> Any:
     """`statement` selecting from `base` (the users table, or a join that includes it) left-joined to the user's
-    roles: app-wide ones without `organizations`, the active membership in `organization` (a column or a value)
-    with it."""
+    roles: app-wide ones without `organizations`, with it the active, live membership in `organization` (a column
+    or a value) of a live organization, as the organization step reads it (a suspended or soft-deleted membership,
+    or one of a soft-deleted organization, is as good as gone)."""
     users = User.__table__
     if organizations:
-        from bast.organizations.models import Membership, MembershipStatus
+        from bast.models import registry
+        from bast.organizations.models import Membership
+        from bast.organizations.request import live_membership, live_membership_join
 
         memberships = Membership.__table__
+        joined = live_membership_join(memberships, registry.models["Organization"].__table__)
         return statement.add_columns(memberships.c.role).select_from(
             base.outerjoin(
-                memberships,
+                joined,
                 and_(
                     memberships.c.user_id == users.c.id,
                     memberships.c.organization_id == organization,
-                    memberships.c.status == MembershipStatus.ACTIVE,  # a suspended one is as good as gone
+                    live_membership(memberships),
                 ),
             )
         )
@@ -141,7 +145,7 @@ def _roles_join(statement: Any, base: Any, organization: Any, organizations: boo
 
 def _account(row: Any) -> _Account:
     return _Account(
-        is_active=bool(row.is_active),
+        live=account_live(row),
         generation=row.session_generation or 0,
         email_verified=row.email_verified,
         email=row.email,
@@ -385,7 +389,7 @@ async def resolve(cookie: str | None, settings: Settings) -> Resolved:
     if (
         account is None
         or record.expired(now, settings.session_idle_timeout)
-        or not account.is_active
+        or not account.live
         or account.generation != record.generation
         or (settings.email_verification == "required" and account.email_verified is False)
     ):

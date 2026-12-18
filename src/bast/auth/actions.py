@@ -5,7 +5,7 @@ redacted, events), so every door exposes them. Tokens and secrets appear only in
 in mail); the database stores their sha256 hashes, and passwords only as argon2 hashes.
 
 - Emails are stripped and lower-cased everywhere they come in.
-- Login gives one message for an unknown email, a wrong password and an inactive user, and always
+- Login gives one message for an unknown email, a wrong password and an inactive or soft-deleted user, and always
   runs a password verification, so neither the answer nor its timing reveals which it was.
 - Refresh tokens rotate: each use revokes the presented token and issues a new one. Presenting a token
   rotated in the current session generation again (and not yet expired) is treated as theft: the user is
@@ -31,10 +31,11 @@ from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Final, cast
 
 from pydantic import AfterValidator, Field, StringConstraints
 from sqlalchemy import CursorResult, Select, delete, or_, select, update
+from sqlalchemy.exc import IntegrityError
 
 from bast.actions import Action, ActionSpec, override_of
 from bast.database.dialect import for_update
-from bast.auth.models import ApiKey, PasswordReset, RefreshToken, User, UserRole, email_verified
+from bast.auth.models import ApiKey, PasswordReset, RefreshToken, User, UserRole, account_live, email_verified
 from bast.auth.passwords import hash_password, verify_password
 from bast.auth.tokens import hash_token, issue_access_token, new_api_key, new_opaque_token
 from bast._context import Actor, Context, system
@@ -42,7 +43,7 @@ from bast._redaction import SecretText
 from bast._naming import slugify
 from bast._address import check_address
 from bast.hooks import get_hooks
-from bast.errors import InvalidInput, NotFound, PolicyDenied, Unauthenticated
+from bast.errors import DatabaseRefusal, InvalidInput, NotFound, PolicyDenied, Unauthenticated
 from bast.events import CREDENTIALS_CHANGED
 from bast.models.base import Model
 from bast.models.ids import key_of, model_ref, shown_id, shown_key
@@ -222,10 +223,15 @@ async def locked_user(ctx: Context, user_id: int) -> User | None:
     ResetPassword (its reset row, the user's other reset rows by id, the refresh tokens, then user), ConfirmEmail
     (its verification row, for a change the user's reset rows, the refresh tokens, then user), AcceptInvitation
     proving control (its invitation row, then user); Login: the user alone. The user row is never
-    locked before a token row, so no two of them wait on each other through it. Two deadlocks remain possible,
+    locked before a token row, so no two of them wait on each other through it. Three deadlocks remain possible,
     and are accepted (the database detects them, one request fails, and the data stays consistent): two links
-    of one account confirmed at once, and a confirmed address change racing a password reset while the account
-    has several unused reset links (see `bast.auth.verification`). Every token is issued under this lock, and
+    of one account confirmed at once; a confirmed address change racing a password reset while the account
+    has several unused reset links (see `bast.auth.verification`); and a soft delete of the user racing a refresh,
+    reset or verification of the same account. The soft delete is the one path that takes the order the other way
+    round: its flip (an UPDATE of the user row) locks the row, then its hook (`revoke_deleted_account`) locks the
+    token rows. On MySQL, MariaDB and SQL Server the database rolls back the deadlock victim's whole transaction,
+    not just the hook's savepoint, so a soft delete that loses fails its context, whose session then refuses any
+    further use (catching the error inside the context does not save it). Every token is issued under this lock, and
     every sign-out increments the generation under it, so a token always carries the generation that was
     current when it was issued.
 
@@ -275,6 +281,45 @@ async def _sign_out_everywhere(
     return True
 
 
+async def revoke_deleted_account(ctx: Context, user_id: int) -> None:
+    """Revoke every credential of `user_id`, whose row this transaction has just flagged soft-deleted or live again
+    (the `User._bast_soft_deleted` and `User._bast_restored` hooks): its unused password reset tokens and email
+    verification links are spent, its personal MCP tokens deleted (with `mcp`), the invitations it sent that nobody
+    accepted deleted, in every organization (with `organizations`), then it is signed out everywhere
+    (`_sign_out_everywhere`: every live refresh token revoked, `session_generation` moved on, so every access token
+    and every browser session of either store ends at its next use, and `CREDENTIALS_CHANGED`, which closes its
+    realtime connections once this commits).
+
+    Idempotent: the restore runs it again, so a user flagged deleted without the hook (raw SQL, or an attribute
+    committed without `save()`) comes back with none of them working, and signs in again with its password. Runs
+    inside the hook's savepoint, so a failure here takes back the flip with everything above. The user row is
+    already locked by the flip (its UPDATE), so here, unlike every other path, the token rows are locked after it: a
+    concurrent refresh or reset of the same account may deadlock with it, which the database detects (one of the two
+    fails, nothing is half done; see `locked_user`).
+
+    - `CREDENTIALS_CHANGED` is emitted here, inside the savepoint, and goes or stays with it: when the hook fails
+      after it and the caller catches the error, the flip, every write and the event are all taken back.
+    - A flag set by raw SQL runs no hook, so nothing is revoked until the restore, but the account checks refuse it
+      at the next use.
+      One difference from an inactive account follows: `ResetPassword` looks the user up through the scoped query,
+      which hides a soft-deleted user, so a reset token the user already holds is refused ("Invalid or expired reset
+      token"), whereas an inactive user can still complete one (the reset does not check `is_active`)."""
+    now = utcnow()
+    await _spend_unused_resets(ctx, user_id, now)
+    from bast.auth.verification import spend_unused_links  # verification imports this module
+
+    await spend_unused_links(ctx, user_id, now)
+    if "mcp" in get_hooks().features:
+        from bast.mcp.tokens import delete_user_tokens  # only apps with the `mcp` feature have the table
+
+        await delete_user_tokens(ctx, user_id)
+    if "organizations" in get_hooks().features:
+        from bast.organizations.actions import cancel_sent_invitations  # organizations imports this module
+
+        await cancel_sent_invitations(ctx, user_id)
+    await _sign_out_everywhere(ctx, user_id)
+
+
 def require_organization(ctx: Context) -> int:
     if ctx.organization_id is None:
         header = get_settings().organization_header
@@ -297,7 +342,7 @@ async def _unique_slug(name: str) -> str:
 
     base = slugify(name)
     candidate, n = base, 1
-    while await Organization.where(slug=candidate).first() is not None:
+    while await Organization.with_deleted().where(slug=candidate).first() is not None:  # a soft-deleted one's too
         n += 1
         candidate = f"{base}-{n}"
     return candidate
@@ -308,12 +353,24 @@ async def _unique_slug(name: str) -> str:
 
 async def _create_user(email: str, password: str, name: str) -> User:
     """A new account, stored unverified when `EMAIL_VERIFICATION` is on (`_registered` then mails the link)."""
-    if await User.where(email=email).first() is not None:
+    if await email_holder(email) is not None:  # a soft-deleted user's address stays taken
         raise InvalidInput(EMAIL_TAKEN, details={"email": "Already registered"})
     user = User(email=email, password_hash=await hash_new_password(password), name=name)
     if get_settings().email_verification != "off":
         user.email_verified = False
-    await user.save()
+    # A registration racing this one for the address passes the check too, and the unique `users.email` refuses
+    # the loser's insert: its only unique column, so an IntegrityError here is that one. Same answer as the check.
+    taken: DatabaseRefusal | None = None
+    try:
+        await user.save()
+    except InvalidInput as error:
+        if error.database is None or error.database.error != IntegrityError.__name__:
+            raise
+        taken = error.database
+    if taken is not None:  # raised outside the `except`: chained to nothing (the refused row's values)
+        refused = InvalidInput(EMAIL_TAKEN, details={"email": "Already registered"})
+        refused.database = taken  # still named, as `save` names it: never its values
+        raise refused
     return user
 
 
@@ -466,7 +523,7 @@ async def _signed_in(ctx: Context, email: str, password: str, flow: "Login | Non
     # Any string: an account saved before the mailability rule (`Email`) must still sign in, and an
     # unknown or odd-shaped address gets the answer a wrong password does.
     user = await User.where(email=email.strip().lower()).first()
-    usable = user is not None and user.is_active
+    usable = user is not None and account_live(user)
     # Verify even for an unknown or inactive account, so the response time does not tell which it was.
     verified_hash = user.password_hash if user is not None and usable else _dummy_hash()
     password_ok = await _verify(password, verified_hash)
@@ -481,7 +538,7 @@ async def _signed_in(ctx: Context, email: str, password: str, flow: "Login | Non
     # Issue under the user lock, and only if the row still has the hash just verified: a password reset
     # that committed during the (slow) verification means this password is no longer the account's.
     locked = await locked_user(ctx, user.id)
-    if locked is None or not locked.is_active:
+    if locked is None or not account_live(locked):
         raise Unauthenticated(_BAD_CREDENTIALS)
     if credential == LoginCredential.PASSWORD and locked.password_hash != verified_hash:
         raise Unauthenticated(_BAD_CREDENTIALS)
@@ -588,7 +645,7 @@ class Refresh(Action):
         # Locked, so the generation is current (MySQL and MariaDB would otherwise read their snapshot) and a
         # sign-out running now either finished first or waits for this rotation to commit.
         user = await locked_user(ctx, token.user_id)
-        if user is None or not user.is_active:
+        if user is None or not account_live(user):
             raise Unauthenticated(_BAD_REFRESH)
         if (token.generation or 0) != generation_of(user):
             raise Unauthenticated(_BAD_REFRESH)  # issued before the user was signed out everywhere
@@ -639,6 +696,12 @@ async def user_by_email(email: str) -> User | None:
     return await User.where(email=email).first()
 
 
+async def email_holder(email: str) -> User | None:
+    """The account holding the address `email`, a soft-deleted one included: its address stays taken (the unique
+    `users.email`) until `force_delete()` removes the row, so whatever checks that an address is free asks this."""
+    return await User.with_deleted().where(email=email).first()
+
+
 class RequestPasswordReset(Action):
     """Email a password reset token (valid for one hour) if an account exists. Always answers ok."""
 
@@ -655,7 +718,7 @@ class RequestPasswordReset(Action):
         except ValueError:
             return {"ok": True}
         user = await user_by_email(email)
-        if user is None or not user.is_active:
+        if user is None or not account_live(user):
             return {"ok": True}
         plaintext, token_hash = new_opaque_token()
         await PasswordReset(user_id=user.id, token_hash=token_hash, expires_at=utcnow() + PASSWORD_RESET_TTL).save()
@@ -745,7 +808,7 @@ class ChangePassword(Action):
     async def handle(self, ctx: Context, current_password: Password, new_password: NewPassword) -> dict[str, Any]:
         user_id = _signed_in_user_id(ctx)
         user = await User.find(user_id)
-        if user is None or not user.is_active:
+        if user is None or not account_live(user):
             raise Unauthenticated("Invalid or expired access token")
         verified_hash = user.password_hash
         if not await _verify(current_password, verified_hash):
@@ -755,7 +818,7 @@ class ChangePassword(Action):
         # The new password and the session marker in one UPDATE under the user lock, and only if the row still has
         # the hash just verified: a reset or another change that committed meanwhile wins.
         locked = await locked_user(ctx, user_id)
-        if locked is None or locked.password_hash != verified_hash or not locked.is_active:
+        if locked is None or locked.password_hash != verified_hash or not account_live(locked):
             raise InvalidInput(WRONG_PASSWORD, details={"current_password": "Wrong password"})
         locked.password_hash = password_hash
         locked.session_generation = generation_of(locked) + 1

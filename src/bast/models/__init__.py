@@ -3,9 +3,23 @@
 from bast.models import registry
 from bast.models.base import HasMany, Model, ModelInfo, Relation
 from bast.models.fields import field
+from bast.models.soft_delete import SoftDelete, TestFlag
 from bast.models.table_schema import Check, Index, Lower, Trigger
 
 # Registers the flush-boundary tenancy checks on every Bast session (ruling R10).
 import bast.models.persistence as _persistence  # noqa: E402,F401  # pyright: ignore[reportUnusedImport]
 
-__all__ = ["Check", "HasMany", "Index", "Lower", "Model", "ModelInfo", "Relation", "Trigger", "field", "registry"]
+__all__ = [
+    "Check",
+    "HasMany",
+    "Index",
+    "Lower",
+    "Model",
+    "ModelInfo",
+    "Relation",
+    "SoftDelete",
+    "TestFlag",
+    "Trigger",
+    "field",
+    "registry",
+]

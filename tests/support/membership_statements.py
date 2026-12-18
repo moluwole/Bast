@@ -5,7 +5,8 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from typing import Any
 
-from sqlalchemy import event
+from sqlalchemy import create_engine, event
+from sqlalchemy.dialects import sqlite
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from bast._context import current_context
@@ -34,3 +35,20 @@ def caller_executions(engine: AsyncEngine, label: str = "caller.resolve") -> Gen
         yield executed
     finally:
         event.remove(sync_engine, "before_execute", on_execute)
+
+
+def sqlite_plan(statement: Any, **values: Any) -> list[str]:
+    """SQLite's EXPLAIN QUERY PLAN of `statement` with `values` bound, one detail line per step, on an empty
+    in-memory database holding the tables the registry is configured with now (so their real indexes)."""
+    from bast.models import registry
+
+    engine = create_engine("sqlite://")
+    try:
+        with engine.connect() as connection:
+            registry.metadata.create_all(connection)
+            compiled = statement.params(**values).compile(dialect=sqlite.dialect())
+            parameters = tuple(compiled.params[name] for name in compiled.positiontup or ())
+            rows = connection.exec_driver_sql(f"EXPLAIN QUERY PLAN {compiled}", parameters).all()
+    finally:
+        engine.dispose()
+    return [str(row[-1]) for row in rows]

@@ -31,6 +31,7 @@ from pydantic import Field
 from bast._context import Context
 from bast.actions import Action
 from bast.auth.actions import Password, generation_of, locked_user, login_flow, signed_in_user, user_id_of
+from bast.auth.models import account_live
 from bast.errors import InvalidInput, PolicyDenied, Unauthenticated
 from bast.hooks import get_hooks
 from bast.models.query import BIGINT_MAX
@@ -72,7 +73,7 @@ async def _start(ctx: Context, user_id: int, organization_id: int | None, replac
     """Store a new session for the locked user `user_id` in `organization_id`, deleting `replaced` and the user's
     ended sessions; in the current action's transaction."""
     user = await locked_user(ctx, user_id)
-    if user is None or not user.is_active:
+    if user is None or not account_live(user):
         raise Unauthenticated("Invalid email or password")
     settings = get_settings()
     sessions = store()
@@ -85,20 +86,18 @@ async def _start(ctx: Context, user_id: int, organization_id: int | None, replac
 
 
 async def _only_organization(user_id: int) -> int | None:
-    """The user's organization when they have exactly one active membership the app's membership check allows
-    (pages act in it from sign-in); else None."""
+    """The user's organization when they have exactly one active membership of a live organization the app's
+    membership check allows (pages act in it from sign-in); else None."""
     if "organizations" not in get_hooks().features:
         return None
-    from bast.organizations.models import Membership, MembershipStatus
-    from bast.organizations.request import allowed_role
+    from bast.organizations.request import allowed_role, live_memberships
 
-    active = Membership.where(user_id=user_id, status=MembershipStatus.ACTIVE)
     if get_hooks().membership_check is None:
-        memberships = await active.limit(2).get()
+        memberships = await live_memberships(user_id, limit=2)
         return memberships[0].organization_id if len(memberships) == 1 else None
     # A membership the app's check refuses counts as none, as on every door: ask about each until two pass.
     allowed: list[int] = []
-    for membership in await active.order_by("id").get():
+    for membership in await live_memberships(user_id):
         if await allowed_role(user_id, membership.organization_id, membership.role) is not None:
             allowed.append(membership.organization_id)
             if len(allowed) == 2:
@@ -158,15 +157,13 @@ class SwitchOrganization(Action):
     async def handle(
         self, ctx: Context, organization: Annotated[int, Field(ge=1, le=BIGINT_MAX)], replaced_session: SessionHash
     ) -> StartedSession:
-        from bast.organizations.models import Membership, MembershipStatus
-        from bast.organizations.request import allowed_role
+        from bast.organizations.request import allowed_role, live_memberships
 
         user_id = _calling_user(ctx)
-        membership = await Membership.where(
-            user_id=user_id, organization_id=organization, status=MembershipStatus.ACTIVE
-        ).first()
-        if membership is None or await allowed_role(user_id, organization, membership.role) is None:
-            raise PolicyDenied("You are not a member of this organization")  # suspended or refused: the same
+        found = await live_memberships(user_id, organization)
+        if not found or await allowed_role(user_id, organization, found[0].role) is None:
+            # Suspended, soft-deleted, of a soft-deleted organization, or refused: the same as no membership.
+            raise PolicyDenied("You are not a member of this organization")
         return await _start(ctx, user_id, organization, replaced_session)
 
 

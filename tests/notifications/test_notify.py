@@ -466,6 +466,26 @@ async def test_an_explicit_organization_other_than_the_context_s_is_allowed(shop
     assert [row.organization_id for row in await rows()] == [b.id]
 
 
+async def test_a_notification_in_a_soft_deleted_organization_writes_and_sends_nothing(
+    shop: Database, kinds: Kinds
+) -> None:
+    """Sent in a soft-deleted organization, by `organization=` or as the context's, a notification is skipped on
+    every channel, mail included, as one with no recipients is: no row, no mail, no error."""
+    transport = install_memory_mail()
+    org = await make_org("acme")
+    ada = await make_user("ada@example.com", "ada")
+    await join(ada, org)
+    async with context(actor=SYSTEM, org=None):
+        await (await Organization.find_or_fail(org.id)).soft_delete()
+    await notify(ada, kinds.Both(), organization=org.id)  # a scheduled job, no context
+    async with context(actor=SYSTEM, org=None):
+        await notify(ada, kinds.MailOnly(), organization=org.id)
+    async with context(actor=SYSTEM, org=org.id):
+        await notify(ada, kinds.Both())
+    assert await rows() == []
+    assert transport.sent == []
+
+
 def user_actor(user: User) -> Actor:
     return Actor(type="user", id=str(user.id))
 

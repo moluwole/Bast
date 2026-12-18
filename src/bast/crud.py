@@ -31,7 +31,7 @@ from bast.types import AsString, BigInt
 from bast._naming import snake_case
 from bast.models.base import Model
 from bast.models.fields import FieldSpec, is_filterable
-from bast.models.schema import input_type
+from bast.models.schema import input_type, is_input
 from bast.models.ids import resolve_filters, resolve_references
 from bast.models.query import Page
 
@@ -143,7 +143,8 @@ def _filter_fields(model: type[Model]) -> list[FieldSpec]:
 
 def _make_handle(model: type[Model], op: CrudOp, singular: str) -> Callable[..., Awaitable[Any]]:
     fields = list(model.__bast__.fields.values())
-    writable = [spec for spec in fields if not spec.read_only]  # ruling R16: read-only is never input
+    # Ruling R16: read-only is never input; nor is a stamp (`ModelInfo.stamps`), which the flush sets from the actor.
+    writable = [spec for spec in fields if is_input(model, spec)]
     base = [inspect.Parameter("self", inspect.Parameter.POSITIONAL_OR_KEYWORD),
             inspect.Parameter("ctx", inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=Context)]
     params: list[inspect.Parameter] = []

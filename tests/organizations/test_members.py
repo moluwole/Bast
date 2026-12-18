@@ -23,7 +23,7 @@ from bast.organizations import (
     OrganizationStep,
     RemoveMember,
 )
-from bast.organizations.actions import _delete_by_id  # pyright: ignore[reportPrivateUsage]
+from bast.organizations.actions import _cancel_by_id  # pyright: ignore[reportPrivateUsage]
 from bast.organizations.request import resolve_stored_member
 from bast.settings import get_settings
 from tests.auth.test_auth_actions import PASSWORD, _owner_org, outbox, register, run, token_in, user_actor
@@ -228,7 +228,7 @@ async def test_removal_cancels_unaccepted_invitations_to_their_address_here_only
     await run(RemoveMember, {"user_id": member_id}, actor=user_actor(owner_id, "owner"), org=org_id)
 
     async with context(actor=SYSTEM, org=None):
-        left = await Invitation.query().order_by("id").get()
+        left = [i for i in await Invitation.query().order_by("id").get() if i.cancelled_at is None]
     assert [(i.organization_id, i.email, i.accepted_at is not None) for i in left] == [
         (org_id, "member@example.com", True),
         (org_id, "someone-else@example.com", False),
@@ -350,7 +350,7 @@ async def test_api_keys_survive_removal(database: Database) -> None:
         assert await ApiKey.where(organization_id=org_id).count() == 1
 
 
-async def test_an_invitation_accepted_after_its_id_was_read_is_not_deleted(database: Database) -> None:
+async def test_an_invitation_accepted_after_its_id_was_read_is_not_cancelled(database: Database) -> None:
     _, org_id = await _owner_org()
     async with context(actor=SYSTEM, org=None):
         invitation = Invitation(
@@ -359,13 +359,12 @@ async def test_an_invitation_accepted_after_its_id_was_read_is_not_deleted(datab
             role="member",
             token_hash="late",
             expires_at=datetime.now(UTC) + timedelta(days=1),
-            accepted_at=datetime.now(UTC),  # accepted between the read of the ids and the delete
+            accepted_at=datetime.now(UTC),  # accepted between the read of the ids and the cancel
         )
         await invitation.save()
-        table = Invitation.__table__
-        await _delete_by_id(current_context(), table, [invitation.id], table.c.accepted_at.is_(None))
+        await _cancel_by_id(current_context(), [invitation.id])
     async with context(actor=SYSTEM, org=None):
-        assert await Invitation.where(id=invitation.id).count() == 1
+        assert (await Invitation.where(id=invitation.id).first_or_fail()).cancelled_at is None
 
 
 async def _invite(org_id: int, email: str, actor: Actor) -> str:
@@ -375,8 +374,10 @@ async def _invite(org_id: int, email: str, actor: Actor) -> str:
 
 
 async def _invited(org_id: int) -> list[str]:
+    """The addresses of the organization's invitations that are not cancelled (removal cancels; the rows stay)."""
     async with context(actor=SYSTEM, org=None):
-        return [i.email for i in await Invitation.where(organization_id=org_id).order_by("id").get()]
+        rows = await Invitation.where(organization_id=org_id).order_by("id").get()
+        return [i.email for i in rows if i.cancelled_at is None]
 
 
 async def test_removal_cancels_the_invitations_the_member_sent(database: Database) -> None:
@@ -477,18 +478,18 @@ async def test_removal_leaves_invitations_with_no_inviter_unless_to_their_addres
     assert await _invited(org_id) == ["legacy@example.com", "keyed@example.com"]
 
 
-class _Deletes:
-    """The parameter count of every DELETE on `invitations` while it is open."""
+class _Cancels:
+    """The parameter count of every UPDATE on `invitations` while it is open (removal cancels by UPDATE)."""
 
     def __init__(self, database: Database) -> None:
         self.engine = database.engine.sync_engine
         self.parameters: list[int] = []
 
     def _seen(self, conn: Any, cursor: Any, statement: str, parameters: Any, context_: Any, executemany: bool) -> None:
-        if " ".join(statement.split()).upper().startswith("DELETE FROM INVITATIONS"):
+        if " ".join(statement.split()).upper().startswith("UPDATE INVITATIONS"):
             self.parameters.append(len(parameters) if isinstance(parameters, list | tuple | dict) else 0)
 
-    def __enter__(self) -> "_Deletes":
+    def __enter__(self) -> "_Cancels":
         event.listen(self.engine, "before_cursor_execute", self._seen)
         return self
 
@@ -498,7 +499,7 @@ class _Deletes:
 
 async def test_removal_cancels_more_invitations_than_one_batch(database: Database) -> None:
     """As tests/auth/test_many_tokens.py does for refresh tokens: more ids than one statement takes (SQL Server's
-    2100-parameter cap), both kinds (to their address, and sent by them), all deleted, REVOKE_BATCH at a time."""
+    2100-parameter cap), both kinds (to their address, and sent by them), all cancelled, REVOKE_BATCH at a time."""
     owner_id, org_id = await _owner_org()
     admin_id = await _member(org_id, "admin@example.com", "admin")
     many = REVOKE_BATCH * 2 + 10
@@ -522,9 +523,9 @@ async def test_removal_cancels_more_invitations_than_one_batch(database: Databas
             await ctx.session.execute(insert(table), rows[start : start + 500])
     assert len(await _invited(org_id)) == many
 
-    with _Deletes(database) as deletes:
+    with _Cancels(database) as cancels:
         await run(RemoveMember, {"user_id": admin_id}, actor=user_actor(owner_id, "owner"), org=org_id)
 
     assert await _invited(org_id) == []
-    assert len(deletes.parameters) == 3, deletes.parameters
-    assert max(deletes.parameters) <= REVOKE_BATCH, deletes.parameters
+    assert len(cancels.parameters) == 3, cancels.parameters
+    assert max(cancels.parameters) == REVOKE_BATCH + 2, cancels.parameters  # the ids, cancelled_at, updated_at

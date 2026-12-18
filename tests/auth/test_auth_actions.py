@@ -307,13 +307,14 @@ async def test_accept_invitation_for_existing_user_and_existing_member(database:
     other_id = decode_access_token(other["access_token"])
     owner = user_actor(owner_id, "owner")
     await run(InviteMember, {"email": "other@example.com", "role": "admin"}, actor=owner, org=org_id)
-    await run(InviteMember, {"email": "owner@example.com", "role": "member"}, actor=owner, org=org_id)
-    to_other, to_owner = (token_in(m.text or "") for m in outbox())
+    # Already a member: refused before anything is saved (an invitation sent before the address joined another way
+    # still needs proof to accept: tests/auth/test_invitation_proof.py).
+    with pytest.raises(InvalidInput):
+        await run(InviteMember, {"email": "owner@example.com", "role": "member"}, actor=owner, org=org_id)
+    [to_other] = (token_in(m.text or "") for m in outbox())
 
     # An existing user proves control with the account's password; the name is ignored, the membership added.
     await run(AcceptInvitation, {"token": to_other, "password": PASSWORD, "name": "Ignored"})
-    # Already a member, signed in as that account: accepted, no duplicate membership, role unchanged.
-    await run(AcceptInvitation, {"token": to_owner}, actor=owner)
     async with context(actor=SYSTEM, org=None):
         assert (await Membership.where(user_id=other_id, organization_id=org_id).first_or_fail()).role == "admin"
         owner_memberships = await Membership.where(user_id=owner_id, organization_id=org_id).get()

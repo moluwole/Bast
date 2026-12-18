@@ -129,7 +129,7 @@ async def _invite(client: httpx.AsyncClient, world: World, caller: int, email: s
 
 async def _invitations(world: World) -> list[str]:
     async with context(actor=SYSTEM, org=None):
-        return [i.email for i in await Invitation.where(organization_id=world.org).order_by("id").get()]
+        return [i.email for i in await Invitation.where(organization_id=world.org, cancelled_at=None).order_by("id").get()]
 
 
 async def test_rest_removing_an_admin_cancels_the_invitation_they_sent(client: httpx.AsyncClient, world: World) -> None:

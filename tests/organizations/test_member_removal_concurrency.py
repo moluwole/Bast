@@ -103,7 +103,7 @@ async def test_concurrent_removals_of_a_member_succeed_once(database: Database) 
     assert all(str(r) == "Member not found" for r in results if not isinstance(r, dict)), results
     assert await _roles(org_id) == {owner_id: "owner"}
     async with context(actor=SYSTEM, org=None):
-        assert await Invitation.where(organization_id=org_id).count() == 0
+        assert await Invitation.where(organization_id=org_id, cancelled_at=None).count() == 0
         entries = await AuditEntry.where(action="remove_member").get()
     assert [e.outcome for e in entries].count("succeeded") == 1
 
@@ -127,25 +127,25 @@ async def test_an_invitation_accepted_while_removal_cancels_it_is_kept(
     owner_id, org_id = await _owner_org()
     member_id = await _member(org_id, "member@example.com", "member")
     invitation_id = await _invite(org_id, "member@example.com")
-    real_delete_by_id = organization_actions._delete_by_id  # pyright: ignore[reportPrivateUsage]
+    real_cancel_by_id = organization_actions._cancel_by_id  # pyright: ignore[reportPrivateUsage]
     table = Invitation.__table__
 
     calls: list[list[int]] = []
 
-    async def accepted_first(ctx: Context, target: Any, ids: list[int], *guards: Any) -> None:
-        # The invitation is accepted after `_cancel_invitations` read its id and before its delete runs.
-        if target is table:
-            calls.append(ids)
-            await ctx.session.execute(update(table).where(table.c.id.in_(ids)).values(accepted_at=datetime.now(UTC)))
-        await real_delete_by_id(ctx, target, ids, *guards)
+    async def accepted_first(ctx: Context, ids: list[int]) -> None:
+        # The invitation is accepted after `_cancel_invitations` read its id and before its cancel runs.
+        calls.append(ids)
+        await ctx.session.execute(update(table).where(table.c.id.in_(ids)).values(accepted_at=datetime.now(UTC)))
+        await real_cancel_by_id(ctx, ids)
 
-    monkeypatch.setattr(organization_actions, "_delete_by_id", accepted_first)
+    monkeypatch.setattr(organization_actions, "_cancel_by_id", accepted_first)
 
     await run(RemoveMember, {"user_id": member_id}, actor=user_actor(owner_id, "owner"), org=org_id)
 
     assert calls == [[invitation_id]]
     async with context(actor=SYSTEM, org=None):
-        assert await Invitation.where(id=invitation_id).count() == 1
+        kept = await Invitation.where(id=invitation_id).first_or_fail()
+    assert kept.accepted_at is not None and kept.cancelled_at is None
 
 
 async def test_a_member_made_an_owner_during_removal_is_refused_as_busy(

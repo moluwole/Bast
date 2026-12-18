@@ -276,7 +276,9 @@ def test_a_hook_must_be_a_plain_method(wrapper: Any) -> None:
 
 
 def test_hooks_are_listed_with_their_parameters() -> None:
-    assert InviteMember.__bast_hooks__ == ("check", "created")
+    assert InviteMember.__bast_hooks__ == (
+        "check", "created", "hold", "before_delivery", "credentials", "message", "delivered",
+    )  # fmt: skip
     assert AcceptInvitation.__bast_hooks__ == ("check", "new_account", "accepted")
     assert Login.__bast_hooks__ == ("credentials", "confirm", "admit")
     for cls in (InviteMember, AcceptInvitation, Login):

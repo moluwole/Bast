@@ -45,7 +45,7 @@ async def test_a_new_invitation_has_a_delivery_status(database: Database) -> Non
     await _invite()
     async with context(actor=SYSTEM, org=None):
         [invitation] = await Invitation.where().get()
-    assert invitation.delivery_status == DeliveryStatus.QUEUED
+    assert invitation.delivery_status == DeliveryStatus.SENT  # the memory transport's receipt, after the commit
     assert invitation.cancelled_at is None
     assert invitation.deliveries == 1
     assert invitation.last_delivered_at is not None

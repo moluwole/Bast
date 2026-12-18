@@ -18,6 +18,7 @@ SWITCH_NAMES = {
 }  # fmt: skip
 ORGANIZATION_SWITCH_NAMES = {
     "invite_member", "accept_invitation", "list_members", "remove_member", "suspend_member", "reinstate_member",
+    "list_invitations", "resend_invitation", "cancel_invitation",
 }  # fmt: skip
 
 

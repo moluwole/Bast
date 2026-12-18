@@ -465,7 +465,7 @@ async def sent_invitation(org_id: int, email: str, inviter: int) -> str:
 
 async def unaccepted(org_id: int) -> list[str]:
     async with context(actor=SEED, org=None):
-        return sorted(i.email for i in await Invitation.where(organization_id=org_id, accepted_at=None).get())
+        return sorted(i.email for i in await Invitation.where(organization_id=org_id, accepted_at=None, cancelled_at=None).get())
 
 
 async def test_soft_deleting_a_membership_cancels_invitations_as_remove_member_does(client: TestClient) -> None:

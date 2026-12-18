@@ -50,6 +50,7 @@ from bast.models.base import Model
 from bast.models.ids import key_of, model_ref, shown_id, shown_key
 from bast.models.query import BIGINT_MAX
 from bast.settings import get_settings
+from bast.validation import clean_email
 
 logger = logging.getLogger("bast.auth")
 
@@ -67,8 +68,9 @@ REVOKE_BATCH: Final = 1000
 
 
 def _normalise_email(value: str) -> str:
-    """The address, trimmed and lower-cased; ValueError unless it is one the mail module can send to
-    (the one address rule, `bast._address`: a bare address, never `Name <a@b.co>`)."""
+    """An address already on an account (Login, RequestPasswordReset), trimmed and lower-cased; ValueError unless it is
+    one the mail module can send to (the one address rule, `bast._address`: a bare address, never `Name <a@b.co>`).
+    Today's rule, so an account saved before `_new_email` keeps signing in and getting reset mail."""
     email = value.strip().lower()
     try:
         check_address("An email address", email, bare=True)
@@ -77,7 +79,17 @@ def _normalise_email(value: str) -> str:
     return email
 
 
-Email = Annotated[str, Field(max_length=320), AfterValidator(_normalise_email)]
+def _new_email(value: str) -> str:
+    """A new address (`Email`: Register, InviteMember, ChangeEmail), trimmed and lower-cased; ValueError unless
+    Django's rule (`bast.validation.clean_email`) and the mail module's (`_normalise_email`) both accept it."""
+    email, problems = clean_email(value)
+    if problems:
+        raise ValueError("Must be an email address")
+    return _normalise_email(email)
+
+
+Email = Annotated[str, Field(max_length=320), AfterValidator(_new_email)]
+"""A new account address: Django's rule and the mail rule (see `_new_email`)."""
 NewPassword = Annotated[str, Field(min_length=1, max_length=PASSWORD_MAX_LENGTH), SecretText()]
 """A password being set: redacted from the audit log by its type (`bast._redaction.SecretText`), whatever the field is called.
 Only the hard bounds (1 to 1024 characters) are here; the action checks the password policy (`check_new_password`)."""

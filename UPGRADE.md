@@ -397,7 +397,7 @@ new refusals. No column changes, so there is no migration. See
   declare it `Annotated[int, Int32]`, which silences the warning and refuses a value outside 32 bits (next
   bullet). `id`, `organization_id`, a relation's `<name>_id`, hidden fields, and `BigInt` and `Int32` fields
   are not named.
-- **An `Int32` field or parameter refuses a value outside 32 bits, on every door.** A model field or an action
+- **An `Int32` field or parameter refuses an out-of-range value sent to an action.** A model field or an action
   parameter declared `Annotated[int, Int32]` takes -2,147,483,648 to 2,147,483,647 only: past either end, REST,
   MCP, the WebSocket, a call from code and a queued job refuse it with `validation_error` ("An Int32 is a whole
   number from -2147483648 to 2147483647", repeating no value). GraphQL refuses it at its `Int` type with

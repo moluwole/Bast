@@ -17,7 +17,6 @@ from sqlalchemy import ColumnElement, CursorResult, case, delete, false, func, o
 from bast._context import Actor, Context, child_context, system
 from bast.actions import Action, ExtraInput, extra_of, override_of
 from bast.auth.actions import (
-    MIN_PASSWORD_LENGTH,
     KeyId,
     REVOKE_BATCH,
     Email,
@@ -37,6 +36,7 @@ from bast.auth.actions import (
     verify_password_async,
 )
 from bast.auth.models import User, account_live
+from bast.auth.password_policy import check_new_password
 from bast.auth.tokens import hash_token, new_opaque_token
 from bast.database.dialect import for_update
 from bast.errors import Busy, ConfigurationError, InvalidInput, NotFound, PolicyDenied
@@ -386,7 +386,7 @@ class AcceptInvitation(Action):
     async def handle(
         self, ctx: Context, token: Token, password: Password | None = None, name: Name | None = None
     ) -> dict[str, Any]:
-        # `password` is the account's password: set for an account this creates (the minimum length applies only
+        # `password` is the account's password: set for an account this creates (the password policy applies only
         # then), checked for an existing one (which may predate the minimum).
         invitation = await locked_by_hash(ctx, Invitation, hash_token(token))
         now = utcnow()
@@ -404,11 +404,7 @@ class AcceptInvitation(Action):
                 given = (("password", password), ("name", name))
                 missing = {field: "Required to create the account" for field, value in given if value is None}
                 raise InvalidInput("A password and a name are needed to create the account", details=missing)
-            if len(password) < MIN_PASSWORD_LENGTH:
-                raise InvalidInput(
-                    f"The password must be at least {MIN_PASSWORD_LENGTH} characters",
-                    details={"password": f"Must be at least {MIN_PASSWORD_LENGTH} characters"},
-                )
+            await check_new_password(password, User(email=invitation.email, name=name))
             # The invitation was mailed to this address and its token presented: the address is proven, and the
             # account is made with it (saved once the invitation is spent; hashed before, off the write lock).
             user = User(

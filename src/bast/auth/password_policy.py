@@ -128,10 +128,11 @@ _POLICY_REFUSED: Final = "The password does not meet the password policy"
 _DEFAULT_POLICY: Final = (MinimumLength(12),)
 
 
-async def check_new_password(password: str, user: object | None = None) -> None:
+async def check_new_password(password: str, user: object | None = None, *, field: str = "password") -> None:
     """Check a password being set against the installed policy (`Bast(password_policy=...)`, else
     `[MinimumLength(12)]`): every rule runs, in order, async ones awaited. `InvalidInput` with
-    `details={"password": [message, ...]}` (each failing rule's message, never the password) if any fail. A rule
+    `details={field: [message, ...]}` (each failing rule's message, never the password) if any fail; `field` is the
+    input's name (`new_password` for `ChangePassword`). A rule
     that raises is a bug in the app and raises through. `user` is what the rules read the user's attributes from:
     the account, or an unsaved `User` holding the inputs given."""
     rules = get_hooks().password_policy
@@ -143,7 +144,7 @@ async def check_new_password(password: str, user: object | None = None) -> None:
         if message is not None:
             failures.append(str(message))
     if failures:
-        raise InvalidInput(_POLICY_REFUSED, details={"password": failures})
+        raise InvalidInput(_POLICY_REFUSED, details={field: failures})
 
 
 __all__ = [

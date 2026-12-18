@@ -23,7 +23,7 @@ organization rule without I/O, so a foreign instance is refused even when it has
 back their own change to the session, so a caught error leaves nothing behind to be committed.
 """
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from typing import Any, Final, Literal, cast
 
 from sqlalchemy import ColumnElement, column, event, false, select, union_all
@@ -161,6 +161,8 @@ async def _flush_with_hook(ctx: Context, obj: Model, hook: Any) -> None:
       RELEASE commits: the transaction is begun explicitly first (`_begin_sqlite`).
     - After a failed hook, every other record written inside the savepoint is expired, not read back: read it
       again (`find`) before using it in the same context. A record the hook added is no longer in the session.
+    - The events the hook emitted and the realtime changes recorded inside the savepoint go or stay with it
+      (`_buffer_marks`): after a failed hook none of them is delivered, even when the caller commits.
     - A database error inside the savepoint (a refused row, a deadlock) fails the context as a whole, exactly as
       one in a save without a hook does (`_fail_transaction`); only a Bast error the hook raises leaves the context
       usable."""
@@ -193,6 +195,7 @@ async def _flush_with_hook(ctx: Context, obj: Model, hook: Any) -> None:
     if connection.dialect.name == "sqlite":
         await connection.run_sync(_begin_sqlite)
     nested = await session.begin_nested()
+    undo_buffers = _buffer_marks(ctx)
     try:
         for key, value in held.items():
             setattr(obj, key, value)
@@ -204,6 +207,7 @@ async def _flush_with_hook(ctx: Context, obj: Model, hook: Any) -> None:
         # A vanished row (StaleDataError) too: there is nothing to read `obj` back from.
         refused = isinstance(exc, (DBAPIError, StaleDataError)) or not nested.is_active
         await nested.rollback()  # expunges what the hook added, expires what was written inside the savepoint
+        undo_buffers()
         if refused:
             await session.run_sync(_fail_transaction, exc)
         else:
@@ -211,6 +215,29 @@ async def _flush_with_hook(ctx: Context, obj: Model, hook: Any) -> None:
                 await session.refresh(obj)
         raise
     await nested.commit()
+
+
+def _buffer_marks(ctx: Context) -> Callable[[], None]:
+    """A function that cuts `ctx`'s event buffers back to what they hold now: the events emitted since (app events,
+    queued deliveries, the commit's realtime batch when it was started since) and the realtime changes recorded since
+    (the batch's messages, its dropped count, the changes seen). Run when the hook's savepoint rolls back, so a caller
+    that catches the error and commits delivers none of what the savepoint took back, as search forgets its changes
+    (`bast.search.indexing`)."""
+    events = len(ctx.pending_events)
+    batch = ctx.publish_batch
+    messages = len(batch["messages"]) if batch is not None else 0
+    dropped = batch["dropped"] if batch is not None else 0
+    seen = set(ctx.published_changes)
+
+    def undo() -> None:
+        del ctx.pending_events[events:]
+        ctx.publish_batch = batch
+        if batch is not None:
+            del batch["messages"][messages:]
+            batch["dropped"] = dropped
+        ctx.published_changes = seen
+
+    return undo
 
 
 def _fail_transaction(session: Session, error: BaseException) -> None:

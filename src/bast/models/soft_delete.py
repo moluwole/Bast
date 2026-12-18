@@ -18,7 +18,8 @@
 A soft delete and a restore are saves: the organization checks and a read-only context's refusal apply, and their
 realtime event is `deleted` or `created`, never `updated` (`persistence.save`). Search drops the row's entry on a
 soft delete and writes it again on a restore. A model's optional `_bast_soft_deleted(ctx)` and `_bast_restored(ctx)` run
-with the flip, in one savepoint, when `save()` writes it (`persistence._flip`); a flip written by an autoflush, a
+with the flip, in one savepoint, when `save()` writes it (`persistence._flip`), and what they write, emit or change
+for realtime goes or stays with it; a flip written by an autoflush, a
 commit or raw SQL runs neither, and the reads that check the flag still go by it. Soft-deleting a deleted row, or restoring a live one, does nothing:
 no write and no event.
 

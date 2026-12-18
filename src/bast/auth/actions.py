@@ -292,10 +292,8 @@ async def revoke_deleted_account(ctx: Context, user_id: int) -> None:
     concurrent refresh or reset of the same account may deadlock with it, which the database detects (one of the two
     fails, nothing is half done; see `locked_user`).
 
-    - `CREDENTIALS_CHANGED` is emitted here, inside the savepoint. When the hook fails after it and the caller catches
-      the error, the flip and every write are taken back, but the event may still be delivered once the context
-      commits: realtime re-checks the user's connections (harmless), and an app's own handlers of the event run too.
-      A handler must therefore read the account again rather than assume it was soft-deleted.
+    - `CREDENTIALS_CHANGED` is emitted here, inside the savepoint, and goes or stays with it: when the hook fails
+      after it and the caller catches the error, the flip, every write and the event are all taken back.
     - A flag set by raw SQL runs no hook, so nothing is revoked until the restore, but the account checks refuse it
       at the next use.
       One difference from an inactive account follows: `ResetPassword` looks the user up through the scoped query,

@@ -13,7 +13,8 @@ from bast._context import context, system
 from bast.hooks import get_hooks
 from bast.settings import get_settings
 from bast.organizations import Organization
-from bast.testing import TestClient
+from bast.errors import InvalidInput
+from bast.testing import TestClient, captured_events
 from tests.subscriptions.conftest import FEATURES, RecordingBroker
 from tests.testing.conftest import built_app
 
@@ -139,3 +140,35 @@ async def test_a_soft_deleted_row_does_not_exist_for_realtime_delivery(capture: 
         await (await _memo().find_or_fail(gone)).soft_delete()
     assert await runtime._exists(_memo(), org, kept) is True
     assert await runtime._exists(_memo(), org, gone) is False
+
+
+@pytest.mark.parametrize("text", ["refuse", "allow"])
+async def test_events_and_changes_of_a_failed_hook_are_not_delivered(capture: RecordingBroker, text: str) -> None:
+    """What a hook emitted or changed before it failed is taken back with its savepoint: a caller that catches the
+    error commits, and neither the hook's event nor its realtime changes go out. What the context did before the
+    flip still does; a hook that succeeds delivers both."""
+    from tests.apps.soft_delete_events import GuardedMemo
+
+    org = await _org("acme")
+    memo_id = await _saved(org)
+    async with context(actor=system("t"), org=org, label="t"):
+        guarded = GuardedMemo(text=text)
+        await guarded.save()
+        guarded_id = guarded.id
+    capture.messages.clear()
+    with captured_events() as events:
+        async with context(actor=system("t"), org=org, label="t"):
+            earlier = _memo()(text="earlier")
+            await earlier.save()
+            earlier_id = earlier.id
+            try:
+                await (await GuardedMemo.find_or_fail(guarded_id)).soft_delete()
+            except InvalidInput:
+                pass
+    if text == "refuse":
+        assert capture.changes == [_change(org, "created", earlier_id)]
+        assert "memo.guarded" not in events.names
+    else:
+        assert capture.changes[0] == _change(org, "created", earlier_id)
+        assert _change(org, "updated", memo_id) in capture.changes
+        assert "memo.guarded" in events.names

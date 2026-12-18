@@ -321,15 +321,59 @@ app = Bast(modules=["xmodels"], settings=Settings(), model_extensions={User: Bio
 """
 
 
-def test_adding_a_not_null_column_with_no_database_default_warns(project: Path) -> None:
-    """The column is added to a table that has rows, and nothing fills them: `migration:create` says so."""
+BIO_WARNING = (
+    "WARNING: existing rows need a value for column users.bio: give it a database default or fill it in the revision"
+)
+DROPS_LINE = '    config.attributes["drops"] = _drops(upgrade_ops.ops)\n'
+UNFILLED_LINE = '    config.attributes["unfilled"] = _unfilled(upgrade_ops.ops)\n'
+UNFILLED_HOOK = '''def _unfilled(ops: list[Any]) -> list[str]:
+    """Every NOT NULL column the revision adds to a table that exists with no database default."""
+    found: list[str] = []
+    for op in ops:
+        if type(op).__name__ == "AddColumnOp":
+            if not op.column.nullable and op.column.server_default is None:
+                found.append(f"column {op.table_name}.{op.column.name}")
+        elif hasattr(op, "ops"):
+            found.extend(_unfilled(op.ops))
+    return found
+
+
+'''
+
+
+def _without_hook(env: str) -> str:
+    """`env` as a project made before the warning has it (main's template): no `_unfilled` hook."""
+    env = env.replace(UNFILLED_LINE, "")
+    start = env.find("def _unfilled(")
+    if start != -1:
+        env = env[:start] + env[env.index("def _adds_organization_column(", start) :]
+    return env
+
+
+def _with_old_hook(env: str) -> str:
+    """`env` with the hook an earlier build of this branch (and its upgrade note) put in env.py."""
+    plain = _without_hook(env)
+    return plain.replace(DROPS_LINE, DROPS_LINE + UNFILLED_LINE).replace(
+        "def _adds_organization_column(", UNFILLED_HOOK + "def _adds_organization_column("
+    )
+
+
+@pytest.mark.parametrize("env", ["scaffolded", "without_hook", "with_old_hook"])
+def test_adding_a_not_null_column_with_no_database_default_warns(project: Path, env: str) -> None:
+    """The column is added to a table that has rows, and nothing fills them: `migration:create` says so, once,
+    whatever the project's env.py: the one scaffolded now, one made before the warning, or one that kept the hook
+    an earlier build put there."""
     ok("migration:create", "-m", "initial")
     ok("migration:run")
+    path = project / "migrations" / "env.py"
+    if env == "without_hook":
+        path.write_text(_without_hook(path.read_text()))
+        assert "_unfilled" not in path.read_text()
+    elif env == "with_old_hook":
+        path.write_text(_with_old_hook(path.read_text()))
+        assert UNFILLED_LINE in path.read_text()
     (project / "xmodels.py").write_text(BIO_MODELS)
     (project / "xapp.py").write_text(BIO_APP)
     sys.modules.pop("xmodels", None)
     second = ok("migration:create", "-m", "bio")
-    assert (
-        "WARNING: existing rows need a value for column users.bio: give it a database default or fill it in the revision"
-        in second.output
-    ), second.output
+    assert second.output.count(BIO_WARNING) == 1, second.output

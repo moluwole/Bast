@@ -420,8 +420,7 @@ def upgrade() -> None:
 
 `panther migration:create` warns when the revision adds such a column with nothing to fill the rows already
 there: `WARNING: existing rows need a value for column organizations.notes: give it a database default or fill
-it in the revision`. (A `migrations/env.py` written by an earlier Bast does not have this warning; the data-loss
-warning works as before.)
+it in the revision`. Every project gets it, whatever its `migrations/env.py`.
 
 Changing an extension's constant default later writes no migration: autogenerate does not compare database
 defaults. Change the column's database default by hand in a revision

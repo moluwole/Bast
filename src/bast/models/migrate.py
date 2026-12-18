@@ -229,6 +229,26 @@ def drop_tables_whole(script: Any) -> None:
     check_public_id_repeats(script)
 
 
+def unfilled_columns(directives: list[Any]) -> list[str]:
+    """Every NOT NULL column with no database default the revisions in `directives` add to a table that exists
+    (`column <table>.<name>`), for the warning `panther migration:create` prints: nothing fills the rows already
+    there. A new table is created whole, never by an `add_column`."""
+    found: list[str] = []
+
+    def walk(operations: list[Any]) -> None:
+        for op in operations:
+            if isinstance(op, alembic_ops.AddColumnOp):
+                if not op.column.nullable and op.column.server_default is None:
+                    found.append(f"column {op.table_name}.{op.column.name}")
+            elif isinstance(op, alembic_ops.OpContainer):
+                walk(op.ops)
+
+    for script in directives:
+        for container in script.upgrade_ops_list:
+            walk(container.ops)
+    return found
+
+
 # Alembic's own renderer, from its module: through the dispatcher a second import of this module would find ours.
 _alembic_drop_column = alembic_render._drop_column  # pyright: ignore[reportPrivateUsage]  # noqa: SLF001
 

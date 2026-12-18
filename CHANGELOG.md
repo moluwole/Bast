@@ -354,6 +354,13 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Changed
 
+- **`users.email` is lower-case in the database** (17tnw2bv189). The `users` table has a check,
+  `ck_users_email_lower` (`email = lower(email)`), on every database. A `User` saved directly
+  (`User(email="Ada@Example.com", ...).save()`), or written by SQL, with an email that is not lower-case now
+  raises an `IntegrityError`; Bast's doors, `panther` and the test seed already lower-case every address, and Bast
+  does not lower-case on save. The migration that adds the check first counts the rows that would break it and
+  stops, before any change, naming the count and never an address. See 'Lower-case emails in users' in the
+  upgrade guide. SQLite's `lower()` folds ASCII letters only, so there the check holds for ASCII letters only.
 - **Invitations** (17tnw2bux87). Inviting an address that is already a member, or that already has an open
   invitation in the organization, is refused (`422` on `email`). `InviteMember`'s `expires_at` may be `null` (a held
   invitation, or `INVITATION_EXPIRY_STARTS=sent`). `RemoveMember` and `SuspendMember` cancel invitations by setting

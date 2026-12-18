@@ -345,6 +345,10 @@ the new code. Nothing changes for anyone until you set `EMAIL_VERIFICATION`. See
 
 An email is trimmed and lower-cased, then checked by the same rule `mail` uses for every recipient. It
 must be a bare address (`ada@example.com`, never `Ada <ada@example.com>`) and at most 320 characters.
+The database holds it lower-case too: the `users` table's check `ck_users_email_lower` (`email = lower(email)`)
+refuses a row saved directly or written by SQL whose email is not, with an `IntegrityError`. Bast does not
+lower-case on save, so lower-case an address before you save a `User` yourself. The check uses the database's own
+`lower()`: SQLite's folds ASCII letters only, so there it holds for ASCII letters only.
 Registering an address that exists is refused (`An account with this email already exists`), which
 tells a caller the account exists. With the [`rate_limits`](rate-limiting.md) feature on, registration is limited per address; without it, put a limiter
 in front of the app ([reverse proxy](../deployment/reverse-proxy.md)).

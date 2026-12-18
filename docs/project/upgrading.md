@@ -79,6 +79,38 @@ of these tables now selects or filters on it.
 
 See [The built-in models](../how-to/soft-delete-and-stamps.md#the-built-in-models).
 
+### Lower-case emails in users: run a migration
+
+**Likelihood of impact: low.** Only for an app with the `auth` feature that saves `User` rows itself, writes them
+with SQL, or imported them. Bast's own doors, `panther` and the test seed have always lower-cased an address. The
+`users` table has a new check, `ck_users_email_lower` (`email = lower(email)`), on every database, so the database
+refuses an account email that is not lower-case.
+
+- Run `panther migration:create` and `panther migration:run`. The migration first counts the rows whose email is
+  not lower-case, soft-deleted ones included, then adds the check.
+- **A direct save of a mixed-case address now fails.** `User(email="Ada@Example.com", ...).save()`, or an `INSERT`
+  or `UPDATE` in SQL, raises an `IntegrityError`. Bast does not lower-case on save: lower-case the address before
+  you save it, as the doors do.
+- **If any row's email is not lower-case**, `panther migration:run` stops before it changes anything:
+
+    ```text
+    Error: users: 2 row(s) have an email that is not lower-case
+    An account's email must be lower-case. See 'Lower-case emails in users' in UPGRADE.md.
+    ```
+
+    The message never shows an address. List the rows, and the addresses two rows would share once lower-cased:
+
+```sql
+SELECT id, email FROM users WHERE email <> lower(email);
+SELECT lower(email), COUNT(*) FROM users GROUP BY lower(email) HAVING COUNT(*) > 1;
+```
+
+- **Resolve each shared address by hand** (merge the accounts, or give one another address): two rows cannot hold
+  the same lower-cased email. Then lower-case the rest and run the migration again. Nothing rewrites an address for
+  you.
+- **SQLite's `lower()` folds ASCII letters only**, so there the check holds for ASCII letters only, and a non-ASCII
+  capital passes it. PostgreSQL folds by its collation. See [Email addresses](../features/auth.md#email-addresses).
+
 ### Invitations record their delivery: run a migration
 
 **Likelihood of impact: high** for every app with the `organizations` feature. The `invitations` table has six

@@ -609,8 +609,8 @@ async def _write_audit(
 _CLIENT_DOORS: Final = ("rest", "graphql", "tool", "websocket", "page")
 """The doors whose callers send a decimal-taking action's input: each `Decimal` in it is checked against the limit
 (`serialization.DECIMAL_TEXT_MOST`). REST, MCP and the realtime WebSocket's `call` read its JSON exactly
-(`bast._json.JsonNumber`); no other door or caller hands an action a `JsonNumber`. A job's or code's input is the
-app's own: not walked."""
+(`bast._json.exact_input`), which leaves a `JsonNumber` only where validation may see the number itself; no other
+door or caller hands an action a `JsonNumber`. A job's or code's input is the app's own: not walked."""
 
 
 class _TooLong(Exception):  # noqa: N818  (not an error a caller sees: the walk's way out, with where)
@@ -662,7 +662,8 @@ def _too_long(value: Decimal) -> bool:
 
 
 def _plain_floats(value: Any) -> Any:
-    """`value` with each `JsonNumber` left in it (where the input takes anything: `Any`, `dict[str, Any]`) made the
+    """`value` with each `JsonNumber` left in it (where the input takes anything, under a union or a validator that
+    sees the number: `bast._json.exact_input`) made the
     plain float `loads` reads, in place in models, dataclasses, dicts, lists and deques; a tuple or a set is made
     again (a named tuple from its fields; another subclass is walked and left as it is). A `float` field already
     holds a plain float, and a `Decimal` its number exactly: one longer than `DECIMAL_TEXT_MOST` written out, a

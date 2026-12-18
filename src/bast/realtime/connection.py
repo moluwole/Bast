@@ -702,7 +702,7 @@ class Connection(BaseConnection):
         caller is refused here even before a re-check closes the connection), a refused caller audited, then
         `run_served(..., via="websocket")`, whose result is rendered inside the action's context. Errors are
         REST's error body. For an action whose input holds a `Decimal`, the input is read again from the frame
-        `text` exactly, as REST and MCP read it (`bast._json.JsonNumber`); a frame too costly to read so is
+        `text` exactly, as REST and MCP read it (`bast._json.exact_input`); a frame too costly to read so is
         answered with a call error and the connection stays open."""
         spec = self._runtime.specs.get(call.action)
         if spec is None:
@@ -714,7 +714,7 @@ class Connection(BaseConnection):
         if spec.takes_decimal:
             costly = False
             try:
-                call = dataclasses.replace(call, input=exact_input(text))
+                call = dataclasses.replace(call, input=exact_input(text, spec.input_model))
             except _json.JSONTooCostly:
                 costly = True
             except ProtocolError as exc:

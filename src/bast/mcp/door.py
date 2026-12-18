@@ -251,9 +251,10 @@ arguments read exactly (`_exact_arguments`), for `on_call_tool`, which gets them
 
 def _exact_arguments(body: bytes, message: dict[str, object] | None) -> tuple[str, Any] | None:
     """For a `tools/call` of a tool whose input holds a `Decimal` (`ActionSpec.takes_decimal`), the tool's name and
-    its arguments, read again from `body` with each number's text kept (`bast._json.JsonNumber`), so a decimal sent
-    as a number is exact; None for any other message, which pays nothing more. `JSONTooCostly` for arguments too
-    costly to read so (`bast._json._EXACT_MOST`): refused, never read through a float."""
+    its arguments, read again from `body` with each number's text kept and settled for the tool's input
+    (`bast._json.exact_input`), so a decimal sent as a number is exact; None for any other message, which pays
+    nothing more. `JSONTooCostly` for arguments too costly to read so (`bast._json._EXACT_MOST`): refused, never
+    read through a float."""
     if message is None or message.get("method") != "tools/call":
         return None
     params = cast(dict[str, object], message.get("params") or {})
@@ -265,7 +266,9 @@ def _exact_arguments(body: bytes, message: dict[str, object] | None) -> tuple[st
         return None
     exact: object = _json.loads(body, exact_fractions=True)  # refuses no body `loads` read, unless too costly
     arguments = cast(dict[str, object], cast(dict[str, object], exact)["params"]).get("arguments")
-    return (name, cast(dict[str, Any], arguments)) if isinstance(arguments, dict) else None
+    if not isinstance(arguments, dict):
+        return None
+    return (name, cast(dict[str, Any], _json.exact_input(spec.input_model, arguments)))
 
 
 def build_mcp_app(specs: Sequence[ActionSpec], settings: Settings) -> McpDoor:

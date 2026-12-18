@@ -45,6 +45,7 @@ from bast.json_depth import too_deep, too_deep_message
 from bast.uploads.upload import SpooledPart
 
 if TYPE_CHECKING:
+    from pydantic import BaseModel
     from python_multipart.multipart import MultipartCallbacks
 
 SPOOL_MEMORY_BYTES: Final = 1024 * 1024
@@ -80,7 +81,7 @@ class _Collector:
         many: frozenset[str],
         text_fields: frozenset[str],
         max_json_depth: int,
-        exact: bool = False,
+        exact: "type[BaseModel] | None" = None,
     ) -> None:
         self.file_fields = file_fields
         self.exact = exact
@@ -269,15 +270,17 @@ def _text(value: bytes) -> str:
     raise InvalidInput("A multipart name or field is not valid UTF-8")
 
 
-def _value(name: str, text: str, max_depth: int, exact: bool = False) -> Any:
+def _value(name: str, text: str, max_depth: int, exact: "type[BaseModel] | None" = None) -> Any:
     """A form field's value: its JSON when it parses, else the string itself; InvalidInput for JSON nested
-    past `max_depth` (`REQUEST_MAX_JSON_DEPTH`), before it is decoded. With `exact` (an action whose input holds a
-    `Decimal`), each number with a fraction keeps its text (`bast._json.JsonNumber`), and JSON too costly to read
-    so is refused (`bast._json.TOO_COSTLY_MESSAGE`)."""
+    past `max_depth` (`REQUEST_MAX_JSON_DEPTH`), before it is decoded. With `exact`, the input model of an action
+    whose input holds a `Decimal`, each number with a fraction is read from its text into what the model reads for
+    the field `name` (`bast._json.exact_field`), and JSON too costly to read so is refused
+    (`bast._json.TOO_COSTLY_MESSAGE`)."""
     if too_deep(text, max_depth):
         raise InvalidInput(too_deep_message(max_depth), details={name: "Nested too deeply"})
     try:
-        return _json.loads(text, exact_fractions=exact)
+        value = _json.loads(text, exact_fractions=exact is not None)
+        return value if exact is None else _json.exact_field(exact, name, value)
     except _json.JSONTooCostly:
         pass
     except _json.JSONDecodeError:
@@ -326,15 +329,16 @@ async def parse_multipart(
     file_fields: frozenset[str],
     many: frozenset[str] = frozenset(),
     text_fields: frozenset[str] = frozenset(),
-    exact: bool = False,
+    exact: "type[BaseModel] | None" = None,
 ) -> tuple[dict[str, Any], list[SpooledPart]]:
     """The input of a `multipart/form-data` request (file parts as `SpooledPart`s) and every spool
     made, which the caller closes when the request ends (see the module docstring).
 
     `file_fields`: the names a file part may have; `many`: those of them that take a list;
     `text_fields`: the form fields kept as the string sent (a `str` parameter), never JSON-decoded;
-    `max_json_depth`: how deeply another field's JSON may nest (`REQUEST_MAX_JSON_DEPTH`); `exact`: the action's
-    input holds a `Decimal`, so each field's JSON keeps each number's text (`bast._json.JsonNumber`).
+    `max_json_depth`: how deeply another field's JSON may nest (`REQUEST_MAX_JSON_DEPTH`); `exact`: the input
+    model of an action whose input holds a `Decimal`, so each field's JSON is read exactly for it
+    (`bast._json.exact_field`).
     UnsupportedMediaType for a body that is not `multipart/form-data` with a boundary; TooLarge
     over `max_bytes`; InvalidInput for a malformed body or a refused part."""
     from python_multipart.exceptions import FormParserError

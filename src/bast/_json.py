@@ -20,14 +20,15 @@ the two libraries differ are closed here:
 - **Text with a lone surrogate** is refused as not JSON (pydantic_core raises a `TypeError` for it).
 - **Exact fractions** (`loads(data, exact_fractions=True)`, for an action whose input holds a `Decimal`:
   `ActionSpec.takes_decimal`): each number with a fraction or an exponent, and each integer past 64 bits, is read
-  as a `JsonNumber`, the float `loads` reads that keeps its text, so a `Decimal` reads it exactly (decision D1).
-  The decoder is the standard library's (pydantic_core keeps no number's text), with `loads`'s rules: `NaN` and
-  `Infinity` refused, a number past a float's range refused (looked for only in a text that may hold one, as
-  `loads` looks), strict UTF-8. A text with an escaped surrogate, or nested past 200 levels, is also read by
-  `loads`, so it is refused as `loads` refuses it. A text with no such number is read by `loads` alone, and one
-  with more containers and such numbers than the standard library reads within the cost bound is refused
-  (`JSONTooCostly`), never read through a float. Every other request keeps `loads` (tests/test_json_cost.py bounds
-  both).
+  as its text (`NumberText`), with no float made, and the door then settles the input with `exact_input`: a
+  `Decimal` reads the text exactly and never through a float (decision D1; the owner's ruling (b), round 5), and
+  anything else gets the float `loads` reads, made once. The decoder is the standard library's (pydantic_core
+  keeps no number's text), with `loads`'s rules: `NaN` and `Infinity` refused, a number past a float's range
+  refused (looked for only in a text that may hold one, as `loads` looks, before the read), strict UTF-8. A
+  text with an escaped surrogate, or nested past 200 levels, is also read by `loads`, so it is refused as `loads`
+  refuses it. A text with no such number is read by `loads` alone, and one with more containers and such numbers
+  than the standard library reads within the cost bound is refused (`JSONTooCostly`), never read through a float.
+  Every other request keeps `loads` (tests/test_json_cost.py bounds both).
 - **No shared string cache.** Strings decoded for one request are never kept for the next
   (`cache_strings=False`).
 - **Sorted keys** (`dumps(value, sort_keys=True)`): dict keys are sorted at every level before encoding, for the
@@ -52,6 +53,7 @@ import json
 import re
 from collections.abc import Callable
 from datetime import date, datetime, time, timedelta
+from decimal import Decimal
 from enum import Enum
 from typing import Any, Final, NoReturn, cast
 from uuid import UUID
@@ -89,11 +91,20 @@ class JSONEncodeError(TypeError):
     """The value cannot be written as JSON."""
 
 
+class NumberText(str):
+    """A JSON number `loads(..., exact_fractions=True)` read: its text, and no float made from it (made in C, as a
+    `str` is). It never leaves the door: `exact_input` (or `exact_field`) makes it what the input's schema reads
+    there, before anything else sees the input."""
+
+    __slots__ = ()
+
+
 class JsonNumber(float):
-    """A JSON number read by `loads(..., exact_fractions=True)`: the float `loads` reads, keeping the number's text,
-    which `str()` gives. Pydantic reads a float into a `Decimal` by `str()`, so a `Decimal` gets the number exactly;
-    a `float` field gets a plain float, and the pipeline makes one of any left where the input takes anything
-    (`bast.pipeline`)."""
+    """A JSON number read for a part of an input whose validation may see the number itself (`exact_input`): a union
+    holding a `Decimal`, a validator that runs before its type, a strict `Decimal`. It is the float `loads` reads,
+    keeping the number's text, which `str()` gives, as every number of the exact read was before (round 5).
+    Pydantic reads a float into a `Decimal` by `str()`, so a `Decimal` gets the number exactly; a `float` gets a
+    plain float, and the pipeline makes one of any left where the input takes anything (`bast.pipeline`)."""
 
     __slots__ = ("text",)
 
@@ -102,6 +113,308 @@ class JsonNumber(float):
 
     def __str__(self) -> str:
         return self.text
+
+
+# How `exact_input` settles a number read exactly, by what the input's schema reads at its place.
+_DECIMAL: Final = "decimal"
+"""A lax `Decimal`: the number's text is read into the `Decimal` (`Decimal(text)`), and no float is made."""
+_FLOAT: Final = "float"
+"""Anything else that reads a number by its value (`float`, `int`, `bool`, `str`, `Any`, a literal, a date):
+each number below is made the float `loads` reads, once, from its text."""
+_KEEP: Final = "keep"
+"""Where validation may see the number itself (a union, a validator before its type, a strict `Decimal`, a schema
+`exact_input` does not read): each number below is a `JsonNumber`, as each was before."""
+_CONVERTS: Final = frozenset(
+    {
+        "float", "int", "bool", "str", "bytes", "date", "time", "datetime", "timedelta", "literal", "enum", "uuid",
+        "url", "multi-host-url", "none", "complex",
+    }
+)
+"""Schemas that read a number by its value and keep nothing of the object given: a float and a `JsonNumber` read
+the same."""
+
+
+@dataclasses.dataclass(slots=True, eq=False)
+class _Items:
+    """A list, set or tuple: `items` for each item, or `each[i]` for the i-th (a tuple's own), `items` past them."""
+
+    items: Any
+    each: tuple[Any, ...] = ()
+
+
+@dataclasses.dataclass(slots=True, eq=False)
+class _Values:
+    """A dict: `values` for each value (a key is never a number)."""
+
+    values: Any
+
+
+@dataclasses.dataclass(slots=True, eq=False)
+class _Fields:
+    """An object read into named fields (a model, a TypedDict, a dataclass): `fields[key]` for each key the input
+    reads a field from, `extra` for any other key."""
+
+    fields: dict[str, Any] = dataclasses.field(default_factory=lambda: {})
+    extra: Any = _FLOAT
+
+
+_PLANS: Final[dict[type[Any], _Fields]] = {}
+"""Each input model's plan, made when the model is first read exactly (a model is made once, when its action is)."""
+
+
+def exact_input(model: type[Any], value: Any) -> Any:
+    """`value`, read by `loads(..., exact_fractions=True)` for an input validated by `model` (a Pydantic model), with
+    each number (`NumberText`) made what `model` reads at its place, in place in dicts and lists: a `Decimal` where
+    the input takes one, from the number's text, never through a float (the owner's ruling (b), round 5); the float
+    `loads` reads where it takes a `float`, an `int`, anything (`Any`) or anything else, made once and all at once
+    (`_Floats`); a `JsonNumber`
+    where validation may see the number itself (a union holding a `Decimal`, which Pydantic reads as before: `float
+    | Decimal` takes the float, `Decimal | str` the exact `Decimal`; a validator before its type; a strict
+    `Decimal`). A value of the wrong shape, or under a key the input does not take, has its numbers made floats. No
+    `NumberText` is left: what any step, log or check after the door sees is what each saw before, but for a
+    `Decimal`'s place, which holds the `Decimal`."""
+    floats = _Floats()
+    settled = _settle(_plan(model), value, floats)
+    floats.made()
+    return settled
+
+
+def exact_field(model: type[Any], name: str, value: Any) -> Any:
+    """`exact_input` for one field's value, `name` (a form field's JSON, `bast.uploads.multipart`)."""
+    plan = _plan(model)
+    floats = _Floats()
+    settled = _settle(plan.fields.get(name, plan.extra), value, floats)
+    floats.made()
+    return settled
+
+
+def _plan(model: type[Any]) -> _Fields:
+    plan = _PLANS.get(model)
+    if plan is None:
+        made = _Planner().plan(model.__pydantic_core_schema__, strict=False, seen=False)
+        plan = made if isinstance(made, _Fields) else _Fields(extra=made)
+        _PLANS[model] = plan
+    return plan
+
+
+type _Schema = dict[str, Any]
+
+
+class _Planner:
+    """Makes the plan for a Pydantic core schema (`exact_input`): `_DECIMAL`, `_FLOAT`, `_KEEP`, or a container's
+    shape. `strict`: a strict config holds it. `seen`: a validator after its type sees what the schema leaves as it
+    was given (`Any`), so a number there is the `JsonNumber` it saw before. A schema not known here is `_KEEP`."""
+
+    def __init__(self) -> None:
+        self.definitions: dict[str, _Schema] = {}
+        self.made: dict[tuple[str, bool, bool], Any] = {}
+
+    def plan(self, schema: _Schema, *, strict: bool, seen: bool) -> Any:
+        kind = schema.get("type")
+        if kind == "definitions":
+            for definition in cast(list[_Schema], schema["definitions"]):
+                self.definitions[definition["ref"]] = definition
+            return self.plan(schema["schema"], strict=strict, seen=seen)
+        if kind == "definition-ref":
+            target = self.definitions.get(schema["schema_ref"])
+            return _KEEP if target is None else self.plan(target, strict=strict, seen=seen)
+        ref = schema.get("ref")
+        if ref is None:
+            return self._node(schema, strict=strict, seen=seen)
+        key = (cast(str, ref), strict, seen)
+        if key in self.made:
+            return self.made[key]
+        if kind not in ("model", "typed-dict", "dataclass"):
+            self.made[key] = _KEEP  # a schema that reaches itself through no object: not read
+            made = self.made[key] = self._node(schema, strict=strict, seen=seen)
+            return made
+        fields = self.made[key] = _Fields()  # an object may hold itself: made before it is filled
+        filled = self._node(schema, strict=strict, seen=seen)
+        if isinstance(filled, _Fields):
+            fields.fields, fields.extra = filled.fields, filled.extra
+            return fields
+        self.made[key] = filled
+        return filled
+
+    def _node(self, schema: _Schema, *, strict: bool, seen: bool) -> Any:  # noqa: C901, PLR0911, PLR0912
+        kind = schema.get("type")
+        strict = strict or bool(schema.get("strict"))
+        if kind == "decimal":
+            return _KEEP if strict else _DECIMAL
+        if kind in _CONVERTS:
+            return _FLOAT
+        if kind == "any":
+            return _KEEP if seen else _FLOAT
+        if kind in ("nullable", "default"):
+            return self.plan(schema["schema"], strict=strict, seen=seen)
+        if kind == "function-after":
+            return self.plan(schema["schema"], strict=strict, seen=True)
+        if kind in ("list", "set", "frozenset", "generator"):
+            items = schema.get("items_schema")
+            return _Items(self._any(seen) if items is None else self.plan(items, strict=strict, seen=seen))
+        if kind == "tuple":
+            each = tuple(self.plan(item, strict=strict, seen=seen) for item in schema.get("items_schema", []))
+            variadic = cast(int | None, schema.get("variadic_item_index"))
+            if variadic is None:
+                return _Items(_FLOAT, each)  # past its items, a tuple is refused
+            if any(item is not each[variadic] for item in each[variadic + 1 :]):
+                return _KEEP  # items after the repeated one, read otherwise: not read here
+            return _Items(each[variadic], each[:variadic])
+        if kind == "dict":
+            values = schema.get("values_schema")
+            return _Values(self._any(seen) if values is None else self.plan(values, strict=strict, seen=seen))
+        config = cast(_Schema, schema.get("config") or {})
+        strict = strict or bool(config.get("strict"))
+        if kind == "model":
+            if schema.get("custom_init"):
+                return _KEEP  # its own `__init__` sees the value
+            inner = cast(_Schema, schema["schema"])
+            if schema.get("root_model") or inner.get("type") != "model-fields":
+                return self.plan(inner, strict=strict, seen=seen)
+            return self._fields(inner, config, strict=strict, seen=seen)
+        if kind in ("model-fields", "typed-dict"):
+            return self._fields(schema, config, strict=strict, seen=seen)
+        if kind == "dataclass":
+            args = cast(_Schema, schema["schema"])
+            if args.get("type") != "dataclass-args" or schema.get("custom_init"):
+                return _KEEP
+            named = [(field["name"], field) for field in cast(list[_Schema], args["fields"])]
+            return _Fields(self._keys(named, config, strict=strict, seen=seen))
+        return _KEEP
+
+    def _any(self, seen: bool) -> Any:
+        return _KEEP if seen else _FLOAT
+
+    def _fields(self, schema: _Schema, config: _Schema, *, strict: bool, seen: bool) -> _Fields:
+        """A model's or a TypedDict's fields; any other key by its extras' schema, if it keeps them (else `Any`,
+        and a float: a key it refuses or drops is read by nothing)."""
+        named = cast(dict[str, _Schema], schema["fields"]).items()
+        extra = cast(_Schema | None, schema.get("extras_schema"))
+        rest = _FLOAT if extra is None else self.plan(extra, strict=strict, seen=seen)
+        return _Fields(self._keys(named, config, strict=strict, seen=seen), rest)
+
+    def _keys(self, named: Any, config: _Schema, *, strict: bool, seen: bool) -> dict[str, Any]:
+        """The plan for each key fields are read from: a field's alias (each of its choices; a path's first key
+        keeps its numbers, `_KEEP`), and its name where it has no alias. Where the model reads names too, a field's
+        name beside its alias keeps its numbers: Pydantic reads it for the field, or, when the alias is given too,
+        keeps it as an extra key. A key two fields read differently keeps its numbers."""
+        by_name = bool(config.get("validate_by_name") or config.get("populate_by_name"))
+        plans: dict[str, Any] = {}
+
+        def add(key: str, plan: Any) -> None:
+            plans[key] = plan if plans.get(key, plan) is plan else _KEEP
+
+        for name, field in cast(list[tuple[str, _Schema]], list(named)):
+            plan = self.plan(field["schema"], strict=strict, seen=seen)
+            alias: object = field.get("validation_alias")
+            if alias is None:
+                add(name, plan)
+            elif by_name:
+                add(name, _KEEP)
+            if isinstance(alias, str):
+                add(alias, plan)
+            elif isinstance(alias, list):  # a path (`["a", 0]`), or its choices (`[["b"], ["c", "d"]]`)
+                paths = cast(list[object], alias)
+                for path in cast(list[list[object]], paths if paths and isinstance(paths[0], list) else [paths]):
+                    if path and isinstance(path[0], str):
+                        add(path[0], plan if len(path) == 1 else _KEEP)
+        return plans
+
+
+class _Floats:
+    """The numbers `_settle` makes floats, made at once by pydantic_core (`made`): its float is the one `float()`
+    makes, bit for bit (subnormals, halfway cases and integers past 64 bits included: tests/test_exact_input.py), in
+    Rust, with no work for each in Python, where `float()` takes up to half a microsecond for a short number such as
+    `2e-308` (dtoa's slow path: review round 5, Vera H1). `places` holds each number's place (a dict or a list and
+    its key, or a list all of whose items are numbers, and None); `texts` each number, in the same order."""
+
+    __slots__ = ("places", "texts")
+
+    def __init__(self) -> None:
+        self.places: list[tuple[Any, Any]] = []
+        self.texts: list[str] = []
+
+    def made(self) -> None:
+        if not self.texts:
+            return
+        floats: list[float] = _FLOATS.validate_json(("[" + ",".join(self.texts) + "]").encode())
+        at = 0
+        for container, key in self.places:
+            if key is None:  # a list of numbers only
+                count = len(container)
+                container[:] = floats[at : at + count]
+                at += count
+            else:
+                container[key] = floats[at]
+                at += 1
+
+
+_FLOATS: Final = SchemaValidator(core_schema.list_schema(core_schema.float_schema()))
+
+
+def _settle(plan: Any, value: Any, floats: _Floats) -> Any:  # noqa: C901, PLR0911, PLR0912
+    """`value` settled by `plan` (`exact_input`), in place in a dict or a list: a number made a `Decimal` or a
+    `JsonNumber` at once, and given to `floats` to be made a float."""
+    kind: type[Any] = type(cast(object, value))
+    if kind is NumberText:  # alone: not in a container
+        if plan is _DECIMAL:
+            return Decimal(value)
+        return JsonNumber(value) if plan is _KEEP else float(value)
+    if kind is dict:
+        mapping = cast(dict[str, Any], value)
+        if type(plan) is _Fields:
+            fields, extra = plan.fields, plan.extra
+            for key, item in mapping.items():
+                if type(item) not in _SETTLED:
+                    _settle_at(fields.get(key, extra), mapping, key, item, floats)
+            return mapping
+        each = plan.values if type(plan) is _Values else _KEEP if plan is _KEEP else _FLOAT
+        for key, item in mapping.items():
+            if type(item) not in _SETTLED:
+                _settle_at(each, mapping, key, item, floats)
+        return mapping
+    if kind is list:
+        items = cast(list[Any], value)
+        if type(plan) is _Items:
+            own, rest = plan.each, plan.items
+        else:
+            own, rest = (), _KEEP if plan is _KEEP or type(plan) is _Fields else _FLOAT
+        if not own and (rest is _DECIMAL or rest is _FLOAT) and _holders_only(items):  # in C: the usual list of numbers
+            if rest is _DECIMAL:
+                items[:] = map(Decimal, items)
+            else:
+                floats.places.append((items, None))
+                floats.texts.extend(items)
+            return items
+        for at, item in enumerate(items):
+            if type(item) not in _SETTLED:
+                _settle_at(own[at] if at < len(own) else rest, items, at, item, floats)
+        return items
+    return value
+
+
+def _settle_at(plan: Any, container: Any, key: Any, item: Any, floats: _Floats) -> None:
+    """`item`, at `key` in `container`, settled by `plan`."""
+    if type(item) is NumberText:
+        if plan is _DECIMAL:
+            container[key] = Decimal(item)
+        elif plan is _KEEP:
+            container[key] = JsonNumber(item)
+        else:
+            floats.places.append((container, key))
+            floats.texts.append(item)
+    else:
+        _settle(plan, item, floats)
+
+
+_SETTLED: Final = frozenset({str, int, bool, type(None)})
+"""What a JSON value holds that `_settle` leaves as it is."""
+_ONLY_HOLDERS: Final = {NumberText}
+
+
+def _holders_only(items: list[Any]) -> bool:
+    """Whether each of `items` is a `NumberText`, by a check in C."""
+    return bool(items) and set(map(type, items)) == _ONLY_HOLDERS
 
 
 _INT_MIN: Final = -(2**63)
@@ -160,8 +473,8 @@ def loads_exact(data: bytes) -> Any:
 
 def loads(data: bytes | bytearray | memoryview | str, *, exact_fractions: bool = False) -> Any:
     """The JSON value `data` holds (UTF-8 bytes, or text); `JSONDecodeError` for anything that is not one. With
-    `exact_fractions`, each number with a fraction or an exponent, and each integer past 64 bits, is a `JsonNumber`
-    (`_exact`)."""
+    `exact_fractions`, each number with a fraction or an exponent, and each integer past 64 bits, is its text (a
+    `NumberText`: `_exact`), which `exact_input` settles for the input it is read for."""
     if exact_fractions:
         return _exact(data)
     # On every request: no isinstance checks and no extra calls on the way through. Text, bytes, a bytearray and a
@@ -199,14 +512,14 @@ _NUMBER_STARTS: Final = tuple(bytes((sep,)) + b"0" for sep in b",:[ \t\n\r-")
 
 
 def _exact(data: bytes | bytearray | memoryview | str) -> Any:
-    """`data` with each number with a fraction or an exponent, and each integer past 64 bits, as a `JsonNumber`;
-    refused exactly where `loads` refuses it.
+    """`data` with each number with a fraction or an exponent, and each integer past 64 bits, as its text (a
+    `NumberText`, made in C: no float made, and none checked one by one); refused exactly where `loads` refuses it.
 
     A text with neither (by a substring search in C on the digit-zeroed text) is what `loads` reads: pydantic_core
     alone. Any other is read by the standard library's decoder (pydantic_core keeps no number's text), unless it
     holds more than `_EXACT_MOST` containers and such numbers: then it is refused (`JSONTooCostly`), once `loads`
     has refused it if it is not JSON. Only a text that may hold a number past a float's range has each such number
-    checked (a few one by one before the read, `_few_and_finite`; past them, each of the read's numbers), and only
+    checked before the read (a few one by one, `_few_and_finite`; past them, all at once, `_finite_values`), and only
     one that may hold an integer past 64 bits has its integers read through Python, as `loads` looks only where it
     may have to. A text with an escaped surrogate, or nested past `_CHECKED_DEPTH`, is read by `loads` first: it
     refuses a lone surrogate (in a key, or under a key that is repeated, too) and a text nested too deeply as it
@@ -235,14 +548,15 @@ def _exact(data: bytes | bytearray | memoryview | str) -> Any:
 
     if b"\\ud" in raw or b"\\uD" in raw or too_deep(raw, _CHECKED_DEPTH):
         loads(raw)  # refuses a lone surrogate, or a text nested too deeply, as `loads` does
-    past_a_float = _PAST_A_FLOAT[0] in zeroed or _PAST_A_FLOAT[1] in zeroed
-    if past_a_float and _few_and_finite(bytes(raw), whole):
-        past_a_float = False  # each looked at already: none of the read's numbers is checked again
+    if _PAST_A_FLOAT[0] in zeroed or _PAST_A_FLOAT[1] in zeroed:
+        data = bytes(raw)
+        if not _few_and_finite(data, whole) and not _finite_values(_outside(data)[1]):
+            _refused()  # a number past a float's range: refused as `loads` refuses it
     value: Any = _UNREAD
     try:
         value = json.loads(
             raw.decode("utf-8"),
-            parse_float=_finite_number if past_a_float else JsonNumber,
+            parse_float=NumberText,  # in C: no float is made, and none is checked
             parse_int=_exact_int if past_64_bits else None,
             parse_constant=_no_constant,
         )
@@ -269,10 +583,10 @@ def _outside_strings(text: bytes) -> bytes:
 
 def _few_and_finite(data: bytes, zeroed: bytes) -> bool:
     """Whether `data` (`zeroed`, digit-zeroed) holds few numbers that may be past a float's range (by
-    `_PAST_A_FLOAT`), as `_careful` counts few, each looked at one by one and within it: then the read checks none of
-    its numbers (`_finite_number`, a call in Python for each, as slow as the read itself on a body of fractions). One
-    outside a string past it is refused, as `loads` refuses it; what looks like one in a string is passed over, by
-    the count of the quotes before it. False past the few: the read then checks each."""
+    `_PAST_A_FLOAT`), as `_careful` counts few, each looked at one by one and within it: then nothing else of the
+    text is checked. One outside a string past it is refused, as `loads` refuses it; what looks like one in a string
+    is passed over, by the count of the quotes before it. False past the few: then all of them are checked at once
+    (`_finite_values`)."""
     few = max(_FEW, len(data) // _BYTES_A_NUMBER)
     if zeroed.count(_PAST_A_FLOAT[0]) + zeroed.count(_PAST_A_FLOAT[1]) > few:  # in C: no finding them one by one
         return False
@@ -292,17 +606,11 @@ def _few_and_finite(data: bytes, zeroed: bytes) -> bool:
     return True
 
 
-def _finite_number(text: str) -> JsonNumber:
-    number = JsonNumber(text)
-    if number in (_INFINITY, -_INFINITY):
-        raise ValueError("A number in the text is too large")
-    return number
-
-
-def _exact_int(text: str) -> int | JsonNumber:
-    """An integer within 64 bits as an int; past them, the float `loads` reads, keeping its text (a `JsonNumber`)."""
+def _exact_int(text: str) -> int | NumberText:
+    """An integer within 64 bits as an int; past them, its text (a `NumberText`), which `exact_input` makes the
+    float `loads` reads, or a `Decimal` where the input takes one (checked within a float's range before the read)."""
     value = int(text)
-    return value if _INT_MIN <= value <= _INT_MAX else _finite_number(text)
+    return value if _INT_MIN <= value <= _INT_MAX else NumberText(text)
 
 
 def _other(data: Any) -> bytes:
@@ -383,22 +691,10 @@ def _many(data: bytes) -> Any:
     decoders compare on a given CPU (#180, the owner's decision). Each check that refuses only refuses: a text that
     is not JSON is refused by the decode after it."""
     masked = b"\\" in data
-    text = data.replace(b"\\\\", _ESCAPED_BACKSLASH).replace(b'\\"', _ESCAPED_QUOTE) if masked else data
-    parts = text.split(b'"')
-    outside = _JOIN.join(parts[0::2])  # each string made a mark
+    parts, outside = _outside(data)
     zeroed = outside.translate(_DIGITS_AS_ZERO)
-    if _PAST_A_FLOAT[0] in zeroed or _PAST_A_FLOAT[1] in zeroed:
-        # One list of every value: strings and literals made `0`, objects made lists, no whitespace, empty lists made
-        # `0`, then no brackets. In JSON no number then joins another.
-        flat = outside.replace(_JOIN, b"0").replace(b"true", b"0").replace(b"false", b"0").replace(b"null", b"0")
-        flat = flat.translate(_AS_LIST, b" \t\n\r").replace(b"[]", b"0").translate(None, b"[]")
-        finite = True
-        try:
-            _FINITE.validate_json(b"[" + flat + b"]")
-        except ValueError:
-            finite = False
-        if not finite:  # outside the handler: the refusal keeps no error behind it
-            return _refused()
+    if (_PAST_A_FLOAT[0] in zeroed or _PAST_A_FLOAT[1] in zeroed) and not _finite_values(outside):
+        return _refused()
     if _PAST_64_BITS[0] not in zeroed and _PAST_64_BITS[1] not in zeroed:
         return _decoded(data)
     if b"\x01" in data or b"\x02" in data or b"\x03" in data:
@@ -477,6 +773,29 @@ def _finite(number: bytes) -> bool:
         return float(number) not in (_INFINITY, -_INFINITY)
     except ValueError:
         return False
+
+
+def _outside(data: bytes) -> tuple[list[bytes], bytes]:
+    """`data` split at its quotes (escaped backslashes and quotes masked first), and the text outside its strings,
+    each string made a mark (`_JOIN`)."""
+    text = data.replace(b"\\\\", _ESCAPED_BACKSLASH).replace(b'\\"', _ESCAPED_QUOTE) if b"\\" in data else data
+    parts = text.split(b'"')
+    return parts, _JOIN.join(parts[0::2])
+
+
+def _finite_values(outside: bytes) -> bool:
+    """Whether every number of `outside` (a text outside its strings, each string a mark: `_outside`) is within a
+    float's range, checked at once by pydantic_core (a list of them as floats), with no work for each in Python. A
+    text that is not JSON may be found not to be: it is refused either way."""
+    # One list of every value: strings and literals made `0`, objects made lists, no whitespace, empty lists made
+    # `0`, then no brackets. In JSON no number then joins another.
+    flat = outside.replace(_JOIN, b"0").replace(b"true", b"0").replace(b"false", b"0").replace(b"null", b"0")
+    flat = flat.translate(_AS_LIST, b" \t\n\r").replace(b"[]", b"0").translate(None, b"[]")
+    try:
+        _FINITE.validate_json(b"[" + flat + b"]")
+    except ValueError:
+        return False
+    return True
 
 
 def _numbers_at(data: bytes, zeroed: bytes, bounds: bytes, needle: bytes, most: int) -> dict[int, bytes]:

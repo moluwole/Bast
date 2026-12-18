@@ -17,6 +17,7 @@ echoing a value back.
 from dataclasses import dataclass, field
 from typing import Any, Final, cast
 
+from pydantic import BaseModel
 
 from bast import _json
 from bast.errors import public_code
@@ -126,9 +127,10 @@ def parse(text: str | bytes, *, max_depth: int) -> ClientMessage:
     return Unsubscribe(id=message_id, channel=channel)
 
 
-def exact_input(text: str | bytes) -> dict[str, Any]:
-    """A call's input read again from its frame `text` (which `parse` read) with each number's text kept
-    (`bast._json.JsonNumber`): for an action whose input holds a `Decimal`, so a decimal sent as a number is exact.
+def exact_input(text: str | bytes, model: type[BaseModel]) -> dict[str, Any]:
+    """A call's input read again from its frame `text` (which `parse` read) with each number's text kept and
+    settled for `model`, the action's input (`bast._json.exact_input`): for an action whose input holds a `Decimal`,
+    so a decimal sent as a number is exact.
     `JSONTooCostly` for a frame too costly to read so (`bast._json._EXACT_MOST`); `ProtocolError` for any other
     refusal, which `parse` would already have made: the exact read refuses only what `loads` refuses."""
     try:
@@ -138,7 +140,7 @@ def exact_input(text: str | bytes) -> dict[str, Any]:
     except _json.JSONDecodeError:
         raise ProtocolError("The message is not valid JSON") from None
     raw = cast(dict[str, object], decoded).get("input", {})
-    return cast(dict[str, Any], raw)
+    return cast(dict[str, Any], _json.exact_input(model, raw))
 
 
 def _readable_id(data: dict[str, object]) -> str | None:

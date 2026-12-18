@@ -42,6 +42,7 @@ from dataclasses import dataclass, field
 from types import NoneType, UnionType
 from typing import Any, Final, Union, cast, get_args, get_origin
 
+from pydantic import BaseModel
 from starlette.exceptions import HTTPException
 from starlette.requests import ClientDisconnect, Request
 from starlette.responses import Response
@@ -261,7 +262,7 @@ async def _read_body(route: RestRoute, request: Request, settings: Settings) -> 
                 request,
                 max_bytes=settings.request_upload_max_bytes,
                 max_json_depth=settings.request_max_json_depth,
-                exact=route.spec.takes_decimal,
+                exact=route.spec.input_model if route.spec.takes_decimal else None,
                 file_fields=frozenset(params),
                 many=frozenset(name for name, param in params.items() if param.many),
                 text_fields=_text_fields(route.spec),
@@ -388,7 +389,9 @@ def _read_input(  # noqa: PLR0917
         raw = (
             received.raw
             if received.raw is not None
-            else _json_object(received.data, max_json_depth, exact=route.spec.takes_decimal)
+            else _json_object(
+                received.data, max_json_depth, exact=route.spec.input_model if route.spec.takes_decimal else None
+            )
         )
     else:
         raw = {}
@@ -406,9 +409,10 @@ def _read_input(  # noqa: PLR0917
     return raw
 
 
-def _json_object(body: bytes, max_depth: int, *, exact: bool = False) -> dict[str, Any]:
-    """The JSON object `body` holds; with `exact` (an action whose input holds a `Decimal`), each number with a
-    fraction keeps its text (`bast._json.JsonNumber`), so a decimal sent as a number is read exactly."""
+def _json_object(body: bytes, max_depth: int, *, exact: type[BaseModel] | None = None) -> dict[str, Any]:
+    """The JSON object `body` holds; with `exact`, the input model of an action whose input holds a `Decimal`, each
+    number with a fraction is read from its text into what that model reads there (`bast._json.exact_input`), so a
+    decimal sent as a number is read exactly and never through a float."""
     if not body.strip():
         return {}
     if too_deep(body, max_depth):  # before the decode, and before anything after it recurses on the value
@@ -416,7 +420,7 @@ def _json_object(body: bytes, max_depth: int, *, exact: bool = False) -> dict[st
     parsed: object = None
     invalid = costly = False
     try:
-        parsed = _json.loads(body, exact_fractions=exact)
+        parsed = _json.loads(body, exact_fractions=exact is not None)
     except _json.JSONTooCostly:
         costly = True
     except _json.JSONDecodeError:
@@ -427,7 +431,7 @@ def _json_object(body: bytes, max_depth: int, *, exact: bool = False) -> dict[st
         raise InvalidInput("The request body is not valid JSON")
     if not isinstance(parsed, dict):
         raise InvalidInput("The request body must be a JSON object")
-    return cast(dict[str, Any], parsed)
+    return cast(dict[str, Any], parsed if exact is None else _json.exact_input(exact, parsed))
 
 
 # --- responses ------------------------------------------------------------------------------------

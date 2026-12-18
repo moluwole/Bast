@@ -371,3 +371,18 @@ async def test_a_multipart_decimal_past_the_limit_is_refused_naming_no_value(cli
         response = await view.rest.request(route.method, route.path, content=body, headers={"Content-Type": content_type})
         assert response.status_code == status, response.text[:300]
         assert "9876543210" not in response.text
+
+
+@pytest.mark.parametrize("field", ["_json", "price"])
+@pytest.mark.parametrize("price", ["1e-99999999999999999999", "1e99999999999999999999"])
+async def test_a_multipart_number_decimal_cannot_hold_is_refused_naming_no_value(client: TestClient, field: str, price: str) -> None:
+    """A number past `Decimal`'s range (review round 5, Shadow M1) is a 422, in `_json` and as a form field."""
+    from bast.testing.doors import multipart_body, rest_routes
+
+    view, _, _ = await _member(client)
+    route = rest_routes(client.app)["priced_upload"]
+    fields = [("_json", '{"price": ' + price + "}")] if field == "_json" else [("price", price)]
+    body, content_type = multipart_body(fields, [("file", TestFile(CSV, "text/csv", "people.csv"))])
+    response = await view.rest.request(route.method, route.path, content=body, headers={"Content-Type": content_type})
+    assert response.status_code == 422, response.text[:300]
+    assert "99999999999999999999" not in response.text

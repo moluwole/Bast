@@ -53,7 +53,7 @@ import json
 import re
 from collections.abc import Callable
 from datetime import date, datetime, time, timedelta
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from enum import Enum
 from typing import Any, Final, NoReturn, cast
 from uuid import UUID
@@ -358,7 +358,7 @@ def _settle(plan: Any, value: Any, floats: _Floats) -> Any:  # noqa: C901, PLR09
     kind: type[Any] = type(cast(object, value))
     if kind is NumberText:  # alone: not in a container
         if plan is _DECIMAL:
-            return Decimal(value)
+            return _decimal(value)
         return JsonNumber(value) if plan is _KEEP else float(value)
     if kind is dict:
         mapping = cast(dict[str, Any], value)
@@ -381,7 +381,10 @@ def _settle(plan: Any, value: Any, floats: _Floats) -> Any:  # noqa: C901, PLR09
             own, rest = (), _KEEP if plan is _KEEP or type(plan) is _Fields else _FLOAT
         if not own and (rest is _DECIMAL or rest is _FLOAT) and _holders_only(items):  # in C: the usual list of numbers
             if rest is _DECIMAL:
-                items[:] = map(Decimal, items)
+                try:
+                    items[:] = map(Decimal, items)
+                except InvalidOperation:  # one `Decimal` cannot hold: each read alone (`_decimal`)
+                    items[:] = map(_decimal, items)
             else:
                 floats.places.append((items, None))
                 floats.texts.extend(items)
@@ -393,11 +396,21 @@ def _settle(plan: Any, value: Any, floats: _Floats) -> Any:  # noqa: C901, PLR09
     return value
 
 
+def _decimal(text: str) -> Decimal | JsonNumber:
+    """The `Decimal` of a number's text; for one with an exponent past what `Decimal` holds
+    (`1e-99999999999999999999`, which a float holds as 0.0: review round 5, Shadow M1), the `JsonNumber` it was
+    before, which validation refuses (`decimal_parsing`), naming no value, as it did."""
+    try:
+        return Decimal(text)
+    except InvalidOperation:
+        return JsonNumber(text)
+
+
 def _settle_at(plan: Any, container: Any, key: Any, item: Any, floats: _Floats) -> None:
     """`item`, at `key` in `container`, settled by `plan`."""
     if type(item) is NumberText:
         if plan is _DECIMAL:
-            container[key] = Decimal(item)
+            container[key] = _decimal(item)
         elif plan is _KEEP:
             container[key] = JsonNumber(item)
         else:

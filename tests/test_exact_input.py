@@ -311,3 +311,49 @@ def test_a_multipart_json_part_is_settled_for_the_whole_input() -> None:
     assert (type(whole["amount"]), str(whole["amount"])) == (Decimal, "12345678901234567.89")
     assert (type(whole["rate"]), whole["rate"]) == (float, 2e-308)
     assert (type(field), str(field)) == (Decimal, "0.10")
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b'{"amount": 1e-99999999999999999999}',
+        b'{"values": [0.5, 1e-99999999999999999999, 2.5]}',
+        b'{"named": {"a": 0.5, "b": 1e-99999999999999999999}}',
+    ],
+    ids=["a-field", "list-fast-path", "dict-values"],
+)
+def test_a_number_decimal_cannot_hold_is_left_for_validation_to_refuse(body: bytes) -> None:
+    """Settling never raises for a number `Decimal(text)` cannot hold (review round 5, Shadow M1): it is kept as the
+    `JsonNumber` it was before, which validation refuses (`decimal_parsing`), naming no value."""
+    from pydantic import ValidationError
+
+    model = create_model(
+        "Input", amount=(Decimal, Decimal(0)), values=(list[Decimal], []), named=(dict[str, Decimal], {})
+    )
+    read = _json.exact_input(model, _json.loads(body, exact_fractions=True))
+    with pytest.raises(ValidationError) as refused:
+        model.model_validate(read)
+    assert [error["type"] for error in refused.value.errors()] == ["decimal_parsing"]
+
+
+def test_an_overrides_extra_decimal_that_decimal_cannot_hold_is_left_for_validation_to_refuse() -> None:
+    from pydantic import ValidationError
+
+    from bast.actions import ExtraInput, _registry_snapshot, spec_for  # pyright: ignore[reportPrivateUsage]
+    from bast.organizations.actions import InviteMember
+
+    with _registry_snapshot():
+
+        class PricedInvite(InviteMember, override=True):
+            """Invite with a seat price."""
+
+            class Extra(ExtraInput):
+                seat_price: Decimal = Decimal("0")
+                seat_prices: list[Decimal] = []
+
+        model = spec_for(PricedInvite).input_model
+        body = b'{"email": "a@example.com", "role": "member", "seat_price": 1e-99999999999999999999, "seat_prices": [1e-99999999999999999999]}'
+        read = _json.exact_input(model, _json.loads(body, exact_fractions=True))
+        with pytest.raises(ValidationError) as refused:
+            model.model_validate(read)
+        assert {error["type"] for error in refused.value.errors()} == {"decimal_parsing"}

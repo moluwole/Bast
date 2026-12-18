@@ -9,7 +9,8 @@ a `dict[str, Any]` parameter receive beside a `Decimal` (REST and MCP read a dec
 `bigint_or_text`, `bigint_or_int`, `bigint_or_line` and `bigint_pair` hold a `BigInt` in
 a union or a fixed tuple, `bigint_by_name` in a dict, and `bigint_tallied` in the dict and union fields of a result
 class; `bigint_none` answers `None` where a `BigInt` is declared.
-`echo_small` echoes an `Annotated[int, Int32]`. `computed_decimal` and `computed_line` answer a decimal they compute, of a given length written out (the
+`echo_small` echoes an `Annotated[int, Int32]`; `count_rows` answers 100 rows of an optional `int`, past 32 bits
+when asked. `computed_decimal` and `computed_line` answer a decimal they compute, of a given length written out (the
 1,000-character limit)."""
 
 from decimal import Decimal
@@ -313,3 +314,19 @@ class ComputedLine(Action):
 
     async def handle(self, ctx: Context, length: int, digits: bool = False) -> LedgerLine:
         return LedgerLine(minor=1, amount=_sized(length, digits))
+
+
+class CountRow(BaseModel):
+    """A row whose optional `int` GraphQL shows as `Int`."""
+
+    count: int | None = None
+
+
+class CountRows(Action):
+    """Answer 100 rows, their counts past 32 bits when `big`."""
+
+    policy = "public"
+    mutates = False
+
+    async def handle(self, ctx: Context, big: bool = False) -> list[CountRow]:
+        return [CountRow(count=2**40 + n if big else n) for n in range(100)]

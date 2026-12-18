@@ -383,7 +383,8 @@ new refusals. No column changes, so there is no migration. See
   message ("Int cannot represent non 32-bit signed integer value: ...", "Int cannot represent non-integer
   value: ..."), which quoted the value. A result past the range still fails its field with `internal_error`,
   now with "The value of Query.total does not fit Int" instead of "Internal server error", and a warning in the
-  server log naming the field. Update a client that matched the old text.
+  server log naming the field: one per field for a response or a subscription event, with how many values
+  failed. Update a client that matched the old text.
 - **A start-up warning names each model `int` field GraphQL shows as `Int`.** With the GraphQL door on, each
   model field declared plain `int` logs one warning on the `bast.graphql` logger, once per process, such as
   `Order.total is a 64-bit int shown as GraphQL Int (32 bits): declare it bast.types.BigInt, or Int32 to

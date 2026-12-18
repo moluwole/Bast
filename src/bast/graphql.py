@@ -1414,47 +1414,60 @@ class _Schema(strawberry.Schema):
     def process_errors(self, errors: list[GraphQLError], execution_context: ExecutionContext | None = None) -> None:
         """Log only errors that escaped every resolver (the resolvers log their own). A result a scalar cannot
         represent (`_unfit_scalar`) becomes an internal error naming the field's schema coordinate, logged as a
-        warning with the coordinate only."""
+        warning with the coordinate only: once per coordinate for the whole result, with how many values failed.
+        The coordinates of every such error are found in one walk of the document (`_coordinates`), so a
+        response of many refused values costs the same for each (this runs for each subscription event too)."""
+        unfit = [(error, scalar) for error in errors if (scalar := _unfit_scalar(error)) is not None]
+        if unfit:
+            coordinates = self._coordinates([error for error, _ in unfit], execution_context)
+            counts: dict[tuple[str, str], int] = {}
+            for error, scalar in unfit:
+                target = error.nodes[0] if error.nodes else None
+                where = coordinates.get(id(target), "this field")
+                error.message = f"The value of {where} does not fit {scalar}"
+                error.extensions = _internal_error().extensions
+                counts[where, scalar] = counts.get((where, scalar), 0) + 1
+            for (where, scalar), count in counts.items():
+                if count == 1:
+                    logger.warning("The value of %s does not fit %s", where, scalar)
+                else:
+                    logger.warning("The value of %s does not fit %s (%d values)", where, scalar, count)
+        named = {id(error) for error, _ in unfit}
         for error in errors:
             original = error.original_error
-            unfit = _unfit_scalar(error)
-            if unfit is not None:
-                where = self._coordinate(error, execution_context)
-                logger.warning("The value of %s does not fit %s", where, unfit)
-                error.message = f"The value of {where} does not fit {unfit}"
-                error.extensions = _internal_error().extensions
+            if id(error) in named or error.path is None or original is None or isinstance(original, GraphQLError):
                 continue
-            if error.path is not None and original is not None and not isinstance(original, GraphQLError):
-                logger.error("Unhandled error at %s", ".".join(str(key) for key in error.path), exc_info=original)
+            logger.error("Unhandled error at %s", ".".join(str(key) for key in error.path), exc_info=original)
 
-    def _coordinate(self, error: GraphQLError, execution_context: ExecutionContext | None) -> str:
-        """`Type.field` of the field `error` is on, found by walking the document with the schema's types."""
+    def _coordinates(self, errors: list[GraphQLError], execution_context: ExecutionContext | None) -> dict[int, str]:
+        """`Type.field` of the field node each of `errors` is on, by the node's id: one walk of the document with
+        the schema's types, however many errors there are."""
         document = None if execution_context is None else execution_context.graphql_document
-        target = error.nodes[0] if error.nodes else None
-        if document is not None and isinstance(target, FieldNode):
-            info = TypeInfo(self._schema)
-            finder = _FieldCoordinate(info, target)
-            visit(document, TypeInfoVisitor(info, finder))
-            if finder.found is not None:
-                return finder.found
-        return "this field"
+        targets = {id(node) for error in errors for node in (error.nodes or ())[:1] if isinstance(node, FieldNode)}
+        if document is None or not targets:
+            return {}
+        info = TypeInfo(self._schema)
+        finder = _FieldCoordinates(info, targets)
+        visit(document, TypeInfoVisitor(info, finder))
+        return finder.found
 
 
-class _FieldCoordinate(Visitor):
-    """Finds the schema coordinate (`Type.field`) of one field node of a document."""
+class _FieldCoordinates(Visitor):
+    """Finds the schema coordinate (`Type.field`) of some field nodes of a document, by the nodes' ids."""
 
-    def __init__(self, info: TypeInfo, target: FieldNode) -> None:
+    def __init__(self, info: TypeInfo, targets: set[int]) -> None:
         super().__init__()
         self.info = info
-        self.target = target
-        self.found: str | None = None
+        self.targets = targets
+        self.found: dict[int, str] = {}
 
     def enter_field(self, node: FieldNode, *_args: Any) -> object:
-        if node is self.target:
+        if id(node) in self.targets:
             parent = self.info.get_parent_type()
             if parent is not None:
-                self.found = f"{parent.name}.{node.name.value}"
-            return BREAK
+                self.found[id(node)] = f"{parent.name}.{node.name.value}"
+            if len(self.found) == len(self.targets):
+                return BREAK
         return None
 
 

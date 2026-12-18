@@ -86,8 +86,27 @@
         "run": 49928375178,
         "date": "2026-12-16",
         "commit": "9cf45a1"
+      },
+      {
+        "rows": "reference_rates: FastAPI's median requests/s per row (Celery's jobs/s for a jobs row), the median over every complete shard of 82 bench.yml runs across CPU models; the runner-speed reference of SLOW_RUNNER in bench/ladder/report.py",
+        "runs": "82 runs, 49712037361 to 50295453504",
+        "date": "2026-12-16 to 2026-12-18"
       }
-    ]
+    ],
+    "reference_rates": {
+      "rung 1 POST /api/quote": 5131.4,
+      "rung 2 GET /api/orders?first=25": 882.9,
+      "rung 2 POST /api/orders/{id}/approve": 621.2,
+      "rung 3 GET /api/orders?first=25": 496.0,
+      "rung 3 POST /api/orders/{id}/approve": 403.9,
+      "rung 4 GET /api/orders?first=25": 468.6,
+      "rung 4 POST /api/orders/{id}/approve": 377.6,
+      "rung 5 GET /api/orders?first=25": 471.3,
+      "rung 5 POST /api/orders/{id}/approve": 314.5,
+      "rung 6 POST /api/orders/{id}/approve": 231.6,
+      "jobs concurrency 1": 277.5,
+      "jobs concurrency 4": 301.8
+    }
   },
   "results": {
     "1": {

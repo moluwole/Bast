@@ -1091,3 +1091,9 @@ def test_a_shard_on_a_slow_runner_still_asks_for_a_second_attempt(tmp_path: Path
     now.write_text(json.dumps(_on_a_slow_runner(tight(), *QUOTE)))
     base.write_text(json.dumps(baseline))
     assert report.main(["check", "--shard", str(now), str(base)]) == 3
+
+
+def test_the_committed_baseline_has_a_reference_rate_for_every_row() -> None:
+    baseline = json.loads((Path(__file__).parents[2] / "bench" / "ladder" / "baseline.json").read_text())
+    rows = sorted(report._keys(baseline) | report._job_keys(baseline), key=report._order)
+    assert rows and all(report.reference_rate(baseline, key) for key in rows)

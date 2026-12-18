@@ -840,13 +840,16 @@ def _shown_as_string(metadata: Any) -> bool:
     return any(isinstance(item, ApiMarker) and item.kind == "string" for item in metadata)
 
 
-def _as_string_misplaced(annotation: Any, seen: set[type]) -> bool:
+def _as_string_misplaced(annotation: Any, seen: set[Any]) -> bool:
     """Whether `AsString` marks a type other than `Decimal` anywhere inside `annotation`: through unions,
-    containers, `Annotated`, type aliases and the fields of object classes (each class walked once; a Bast model's
-    own fields are checked when it is declared)."""
+    containers, `Annotated`, type aliases and the fields of object classes (each class and alias walked once, so a
+    recursive one ends; a Bast model's own fields are checked when it is declared)."""
     from bast import output_types  # on use: the kernel takes no feature module at import
 
     if isinstance(annotation, typing.TypeAliasType):
+        if annotation in seen:
+            return False
+        seen.add(annotation)
         return _as_string_misplaced(annotation.__value__, seen)
     origin = get_origin(annotation)
     if origin is Literal:

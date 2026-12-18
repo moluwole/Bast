@@ -222,6 +222,9 @@ def test_a_follow_up_label_longer_than_the_audit_column_is_refused() -> None:
         Unauthenticated().after_rollback(work, actor=system("t"), label="x" * 201)
 
 
+type _ShownTree = list[_ShownTree | Annotated[int, AsString]]
+
+
 _SHOWN_WRONG: list[Any] = [
     Annotated[int, AsString],
     Annotated[str, AsString],
@@ -231,13 +234,15 @@ _SHOWN_WRONG: list[Any] = [
     _IntShownDict,
     _IntShownClass,
     list[_IntShown],
+    _ShownTree,
 ]
 
 
 @pytest.mark.parametrize(
     "annotation",
     _SHOWN_WRONG,
-    ids=["int", "str", "list", "optional", "model-field", "typeddict-key", "dataclass-field", "list-of-models"],
+    ids=["int", "str", "list", "optional", "model-field", "typeddict-key", "dataclass-field", "list-of-models",
+         "recursive-alias"],
 )
 @pytest.mark.parametrize("position", ["parameter", "result"])
 def test_as_string_on_anything_but_a_decimal_is_refused(annotation: Any, position: str) -> None:

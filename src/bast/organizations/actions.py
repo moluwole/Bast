@@ -440,6 +440,14 @@ async def cancel_sent_invitations(ctx: Context, user_id: int) -> None:
     await _delete_by_id(ctx, table, list(found.scalars().all()), table.c.accepted_at.is_(None))
 
 
+async def _cancel_member_invitations(ctx: Context, organization_id: int, user_id: int) -> None:
+    """`_cancel_invitations` for a member, by id: their address is read first (one query). The membership hooks
+    (`Membership._bast_soft_deleted`, `_bast_restored`) call it, so the models module needs no query of its own."""
+    users = User.__table__
+    email = (await ctx.session.execute(select(users.c.email).where(users.c.id == user_id))).scalar_one()
+    await _cancel_invitations(ctx, organization_id, email, user_id)
+
+
 async def _cancel_invitations(ctx: Context, organization_id: int, email: str, user_id: int) -> None:
     """Delete the unaccepted invitations in this organization (expired or not) that are to `email` or that
     `user_id` sent, to any address; accepted ones are history and stay. Removing someone so cancels both
@@ -568,9 +576,7 @@ class RemoveMember(Action):
         if counted and await _owners_left(ctx, organization_id) < 1:
             raise _refuse_last_owner()
         if not soft:  # a soft delete's hook (`Membership._bast_soft_deleted`) did all three
-            users = User.__table__
-            email = (await ctx.session.execute(select(users.c.email).where(users.c.id == user_id))).scalar_one()
-            await _cancel_invitations(ctx, organization_id, email, user_id)
+            await _cancel_member_invitations(ctx, organization_id, user_id)
             if "mcp" in get_hooks().features:
                 await _delete_mcp_tokens(ctx, organization_id, user_id)
             # The membership is gone and the audit entry records only `user_id`: the event keeps the role removed.

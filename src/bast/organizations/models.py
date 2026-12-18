@@ -86,18 +86,14 @@ class Membership(SoftDelete):
         `remove_member` does), and emit "member.removed" (`organization_id`, `user_id`, `role`), so realtime
         re-checks their connections there at once, as for a removal. A restore revives no token
         (`_bast_restored`) and no invitation (they are deleted)."""
-        from sqlalchemy import select
-
         from bast.hooks import get_hooks
-        from bast.organizations.actions import _cancel_invitations  # pyright: ignore[reportPrivateUsage]
+        from bast.organizations.actions import _cancel_member_invitations  # pyright: ignore[reportPrivateUsage]
 
         if "mcp" in get_hooks().features:
             from bast.mcp.tokens import delete_user_tokens  # only apps with the `mcp` feature have the table
 
             await delete_user_tokens(ctx, self.user_id, self.organization_id)
-        users = User.__table__
-        email = (await ctx.session.execute(select(users.c.email).where(users.c.id == self.user_id))).scalar_one()
-        await _cancel_invitations(ctx, self.organization_id, email, self.user_id)
+        await _cancel_member_invitations(ctx, self.organization_id, self.user_id)
         ctx.emit("member.removed", {"organization_id": self.organization_id, "user_id": self.user_id, "role": self.role})
 
     async def _bast_restored(self, ctx: "Context") -> None:
@@ -108,18 +104,14 @@ class Membership(SoftDelete):
         before the join date is refused, `bast.mcp.tokens`)."""
         from datetime import UTC, datetime
 
-        from sqlalchemy import select
-
         from bast.hooks import get_hooks
-        from bast.organizations.actions import _cancel_invitations  # pyright: ignore[reportPrivateUsage]
+        from bast.organizations.actions import _cancel_member_invitations  # pyright: ignore[reportPrivateUsage]
 
         if "mcp" in get_hooks().features:
             from bast.mcp.tokens import delete_user_tokens  # only apps with the `mcp` feature have the table
 
             await delete_user_tokens(ctx, self.user_id, self.organization_id)
-        users = User.__table__
-        email = (await ctx.session.execute(select(users.c.email).where(users.c.id == self.user_id))).scalar_one()
-        await _cancel_invitations(ctx, self.organization_id, email, self.user_id)
+        await _cancel_member_invitations(ctx, self.organization_id, self.user_id)
         self.created_at = datetime.now(UTC)
         await self.save()
 

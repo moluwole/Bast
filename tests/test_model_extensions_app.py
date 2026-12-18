@@ -14,7 +14,7 @@ from alembic.config import Config
 
 from bast._context import context, system
 from bast import Bast, Model, Settings, field
-from bast.auth.models import User
+from bast.auth.models import ApiKey, User
 from bast.database import engine as bast_db
 from bast.errors import ConfigurationError
 from bast.models import registry
@@ -44,6 +44,10 @@ class MemberFields(Model, abstract=True):
     all_locations: bool = True
 
 
+class InviteFields(Model, abstract=True):
+    all_locations: bool = True
+
+
 class Second(Model, abstract=True):
     score: int | None = None
 
@@ -62,6 +66,12 @@ def test_normalized(settings: Settings, fresh_process: None) -> None:
     assert "is_test" in User.__table__.c  # pyright: ignore[reportAttributeAccessIssue]
 
 
+def test_invitation_is_a_target(settings: Settings, fresh_process: None) -> None:
+    app = _app(settings, model_extensions={Invitation: InviteFields})
+    assert app.model_extensions == {Invitation: (InviteFields,)}
+    assert "all_locations" in Invitation.__table__.c  # pyright: ignore[reportAttributeAccessIssue]
+
+
 def test_none_is_an_empty_dict(settings: Settings, fresh_process: None) -> None:
     assert _app(settings).model_extensions == {}
 
@@ -69,7 +79,16 @@ def test_none_is_an_empty_dict(settings: Settings, fresh_process: None) -> None:
 @pytest.mark.parametrize(
     ("extensions", "features", "message"),
     [
-        ({Invitation: AccountFields}, FEATURES, "is not a model Bast lets an app extend; extend User, Organization or Membership"),
+        (
+            {ApiKey: AccountFields},
+            FEATURES,
+            "is not a model Bast lets an app extend; extend User, Organization, Membership or Invitation",
+        ),
+        (
+            {Invitation: InviteFields},
+            ["database", "auth"],
+            "model_extensions: Invitation needs the 'organizations' feature, which is off",
+        ),
         ({"User": AccountFields}, FEATURES, "'User' is not a model Bast lets an app extend"),
         (
             {Organization: OrgFields},

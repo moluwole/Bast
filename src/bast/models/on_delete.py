@@ -43,6 +43,8 @@ from sqlalchemy.orm.attributes import set_committed_value
 from bast.models.fields import OnDelete
 
 if TYPE_CHECKING:
+    from sqlalchemy.ext.asyncio import AsyncSession
+
     from bast.models.base import Model
 
 SQL_ON_DELETE: Final[dict[str, str]] = {"set_null": "SET NULL", "cascade": "CASCADE", "restrict": "RESTRICT"}
@@ -187,6 +189,31 @@ def _emulate(plan: _Plan, connection: Connection, model: "type[Model]", ids: lis
         _emulate(plan, connection, child, fresh)
         for chunk in _chunks(fresh, plan.chunk):
             connection.execute(delete(table).where(table.c.id.in_(chunk)))
+
+
+async def run_actions_before_delete(session: "AsyncSession", model: "type[Model]", ids: list[Any]) -> None:
+    """Before a plain DELETE statement of `model`'s rows `ids` (one that is no flush: the organization actions'
+    cleanup of a removed member's membership and invitations), run its referrers' `on_delete` actions where the
+    database does not (`EMULATED_ON_DELETE`), as a flush would, on the session's connection. Elsewhere the
+    database runs them with the DELETE. Instances already in the session are not fixed up."""
+    if not ids or not model.__bast__.referrers:
+        return
+    from bast.database.dialect import dialect_name
+    from bast.models.persistence import bind_parameter_budget  # lazy: persistence imports the registry
+
+    dialect = dialect_name(session)
+    if dialect not in EMULATED_ON_DELETE:
+        return
+    plan = _Plan(
+        chunk=max(1, min(_CHUNK, bind_parameter_budget(dialect))),
+        visited={(model.__table__.name, ident) for ident in ids},
+        deleted={model: set(ids)},
+    )
+
+    def run(sync_session: Session) -> None:
+        _emulate(plan, sync_session.connection(), model, ids)
+
+    await session.run_sync(run)
 
 
 def _chunks(ids: list[Any], size: int) -> Iterator[list[Any]]:

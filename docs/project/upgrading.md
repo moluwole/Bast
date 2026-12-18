@@ -31,6 +31,65 @@ for where the notes are.
 
 These changes are on `main` after 2.0.0a1.
 
+### Users, organizations and memberships can be soft-deleted: run a migration
+
+**Likelihood of impact: high** for every app with the `auth` feature. The `users`, `organizations` and
+`memberships` tables each have a new column, `is_deleted`, `NOT NULL` with a database default of false. Every read
+of these tables now selects or filters on it.
+
+- Run `panther migration:create` and `panther migration:run` **before** you deploy the new code. Autogenerate adds
+  the column to each table with its default, so every existing row stays live, on a table with rows too. Until it
+  has run, requests fail. This is needed once, whatever `DELETE_MODE` says.
+- Existing apps keep today's hard deletes. `DELETE_MODE` is `hard` by default, so a plain `delete()` of a user,
+  an organization or a membership, and `remove_member`, still remove the row.
+- To make them soft, set `DELETE_MODE=soft`. `soft_delete()`, `restore()` and `force_delete()` work under either
+  mode. A soft-deleted user is refused everywhere an inactive one is, with the same answer, and loses every
+  session and token at once, so a reset token it already holds is refused, where an inactive user's still works.
+  A soft-deleted user's email address, and a soft-deleted organization's slug, stay taken until `force_delete()`.
+  On every database but SQLite, `force_delete()` of a user is refused while a refresh token, password reset, email
+  verification link, role, membership, MCP token, browser session or in-app notification, or any row of your own
+  that references it without an `on_delete`, still references it. `force_delete()` of an organization is refused
+  while a membership, invitation, API key, MCP token, in-app notification or audit entry, or any row of your own
+  that references it without an `on_delete`, still references it, and every row of your tenant models does. A
+  soft delete leaves all of these rows in place: delete them first. On SQLite, where Bast leaves foreign keys
+  off, the delete goes through and those rows are left pointing at a row that is gone.
+- **The `email.verified` policy also refuses an inactive user now**, as it refuses a soft-deleted one. Before, it
+  read only `email_verified`. Inactive callers were already refused before any policy ran, so only code that
+  calls `bast.auth.is_verified` itself sees the change.
+- **An organization's API keys come back with it.** A soft delete of an organization revokes nothing: its API keys
+  are kept and refused while it is deleted, and a restore turns them back on at once, as they were, with its
+  members' sessions and tokens. To restore an organization without its old keys working, delete them first, in
+  code that runs as the system: no door can act in a deleted organization. See
+  [The built-in models](../how-to/soft-delete-and-stamps.md#the-built-in-models).
+
+See [The built-in models](../how-to/soft-delete-and-stamps.md#the-built-in-models).
+
+### Soft delete, `TestFlag` and `DELETE_MODE`
+
+**Likelihood of impact: none** for an app that does not inherit `SoftDelete`. **Low** for an app that adopts it.
+A model without the mixin hard-deletes as before, whatever `DELETE_MODE` says.
+
+- Adding `SoftDelete` to a model changes nothing its doors' delete does until you set `DELETE_MODE=soft`. Under
+  `hard`, the default, `delete()` and the doors still remove the row. Under `soft`, a delete marks the row deleted
+  instead of removing it, and every read then hides it. `soft_delete()` and `restore()` work under either.
+- Adding `SoftDelete` or `TestFlag` to a model whose table already has rows needs a migration: a `NOT NULL` column
+  with a false server default, so existing rows become live, real rows. Run `panther migration:create` and
+  `panther migration:run`.
+- A plain `unique=True` value stays taken after a soft delete. To reuse it, declare a partial unique `Index`
+  (PostgreSQL, SQLite and SQL Server). On MySQL and MariaDB a unique value held by a deleted row can never be
+  reused.
+
+See [Soft delete and stamps](../how-to/soft-delete-and-stamps.md).
+
+### Stamps: `CreatedBy` and `UserStamps`
+
+**Likelihood of impact: none** unless a model inherits one. A stamped model gets nullable `created_by_id` (and
+`updated_by_id`) columns, so adding a stamp to a table with rows needs a migration, and the rows already there get
+NULL. The doors never take a stamp: a client that sends `created_by_id` or `updated_by_id` gets the unknown-field
+answer.
+
+See [Stamps](../how-to/soft-delete-and-stamps.md#stamps).
+
 ### Turning Bast's built-in auth actions off (`auth_actions`)
 
 **Likelihood of impact: none.** Nothing changes for an app that does not use it: every built-in auth action is
@@ -342,6 +401,112 @@ only to use them.
 
 See [Store and check money](../how-to/money.md).
 
+### Decimal and 64-bit integers keep their types on every door (`bast.types`)
+
+**Likelihood of impact: high for a GraphQL client that sends or selects a `Decimal`; low for REST and MCP
+clients.** GraphQL has a `Decimal` scalar and a new `BigInt` scalar, and `Int` keeps its 32-bit limit with
+new refusals. No column changes, so there is no migration. See
+[Numbers on each door](../architecture/doors.md#numbers-on-each-door).
+
+- **A `Decimal` is the GraphQL `Decimal` scalar, not `String`.** Model fields, action arguments, input object
+  fields, list filters and action results (a bare `-> Decimal` or `-> list[Decimal]` too) all change, and the schema gains `scalar Decimal` (and
+  `scalar BigInt` once a field or argument is a `BigInt`): regenerate a client's types from it. A document that declares a variable for a `Decimal`
+  as `String` (`mutation($total: String!)`) is now refused (`bad_request`, "Variable '$total' of type
+  'String!' used in position expecting type 'Decimal!'."): declare it `Decimal!`. The scalar takes a decimal
+  string (`"12.50"`) or an integer (`12`). A float, as a literal (`total: 12.5`) or as a variable's JSON number,
+  is refused with "Argument 'total': a Decimal is a decimal string or an integer" (or "Variable '$total': ...").
+  The action receives an exact `Decimal`. To keep a field `String` for a client that has no custom scalars,
+  declare it `Annotated[Decimal, AsString]`.
+- **A `Decimal` is never written with an exponent, on any door.** `Decimal("1E+3")` is sent as `"1000"` and
+  `Decimal("0E-10")` as `"0.0000000000"`, on REST, GraphQL, MCP (its text and `structuredContent`), the
+  WebSocket and in a report's `decimal` column. Before, every door sent `"1E+3"`. Only a value that has an
+  exponent changes: one a model's `Decimal` field stores never had one. Cache keys, cached values and audit
+  entries keep their old spelling, so nothing cached is lost.
+- **An action declared `-> Any` or `-> dict` may keep the old spelling inside a model.** A Pydantic model or a
+  dataclass holding a `Decimal` that it returns inside its result is written as Pydantic writes it, so
+  `Decimal("1E+3")` there is still `"1E+3"` (a bare `Decimal` beside it is `"1000"`). Declare the return type
+  (`-> Invoice`, `-> dict[str, Invoice]`) to get `"1000"`.
+- **MCP's input schema for a `Decimal` is `{"type": "string", "format": "decimal"}`.** It was Pydantic's
+  `anyOf [number, string]`, which told a client a float would do. Output schemas add `"format": "decimal"`. A
+  `BigInt` is `{"type": "string", "format": "int64", "pattern": "^-?[0-9]+$"}`.
+- **REST, MCP and the realtime WebSocket read a decimal sent as a JSON number exactly.** For an action whose input holds a `Decimal`
+  anywhere (a parameter, a nested model, a list), a number such as `12345678901234567.89` is read from its
+  text, never through a float, and arrives as `Decimal("12345678901234567.89")`. Before, it arrived rounded to
+  the nearest float. This covers JSON bodies, a multipart body's `_json` part and form fields, MCP tool
+  arguments, and the `input` of a WebSocket `call`. A `float` field, and an `Any` or `dict` value, in the same input still receives a float, and an
+  action that takes no `Decimal` reads its body as before.
+- **Such a body has a limit, and past it is refused.** For an action that takes a `Decimal`, a body (on
+  multipart, each form field or `_json` part, and a refusal names that field in `details`) may hold at most
+  131,072 containers (`{` and `[`) plus JSON numbers with a fraction or an exponent, counted outside
+  its strings (a decimal sent as a string, `"12.50"`, does not count; every number counts when the body holds an
+  integer too long for 64 bits, 20 digits or a minus and 19, which also sends the body to the exact read).
+  A body with neither is read as before and not counted. That is roughly 65,000 ledger lines of `{"amount": 12.50}`.
+  The whole body or frame is counted, a door's own wrapping included, so the limit falls a little differently on
+  each: for `{"values": [1.5, ...]}`, REST reads 131,070 numbers, the WebSocket 131,069 and MCP 131,068. Past it, REST
+  answers 422 `validation_error`, MCP error `-32602`, and the WebSocket an `error` answering that call
+  (`validation_error`; the connection stays open), all with "The request body holds too many values to read
+  its decimals exactly", and nothing from the body is repeated. Before, such a body was read through a float. It
+  is not a setting: send fewer lines per call, or send the decimals as strings. Numbers read for a union holding a
+  `Decimal` (`Decimal | int`, `float | Decimal`) or for a `Decimal` with a validator before it are limited to
+  8,192, refused past that with the same answer.
+- **A rate limit keyed on a `Decimal` input counts by value.** `RateLimit(by="input:amount")` on a field that
+  takes a `Decimal` now counts `12.5`, `12.50` and `1.25E+1` as one, sent as numbers or as strings, and `0`, `-0`
+  and `0E+5` as one. Before, each spelling had its own counter, so a client could dodge the limit by rewriting
+  the number. Such a limit's counters start afresh once after the upgrade; nothing else changes.
+- **A `Decimal` is at most 1,000 characters written out, on every door.** Its length is that of the text a door
+  sends (`1E+3` is `"1000"`, four), sign and point included, and it is computed from the value's digits and
+  exponent without writing it. Before, a 10-byte `"1E+5000000"` echoed by an action was answered with 5,000,001
+  characters, and `1E+999999999` with a gigabyte or a `MemoryError`. An input past the limit is refused: as a
+  string or a JSON number, in a nested model or a list, an `AsString` value, a multipart field, a query
+  parameter, or a WebSocket `call`'s `input`, with 422 `validation_error` (MCP: a tool error), and on GraphQL's
+  `Decimal` scalar with `bad_request`, "Argument 'total': a Decimal is at most 1000 characters written out,
+  without an exponent". The refusal repeats no value. Exactly 1,000 characters is accepted. A result past the
+  limit, a value the action computes, fails with `internal_error`, as any result that does not match its type,
+  and nothing of it is logged. A model's `Decimal` field (18 digits) never comes near it. It is not a setting,
+  and, like the 131,072 limit above, it keeps one request from costing much more than another. `NaN`, `sNaN` and
+  `Infinity` are refused at every door, as before.
+- **A GraphQL `Decimal` result that is a float fails.** An action declared `-> Decimal` that returns a `float`
+  now fails its field with `internal_error`, as REST refuses it. Before, the field was `String` and wrote the
+  float. Return a `Decimal`.
+- **Cached results keep the spelling they were written with until they expire.** An action cached in its JSON
+  form (`cached = Cached(...)`, a result REST sends as JSON) that stored `"1E+3"` before the deploy answers it from
+  the cache until the entry's TTL ends; entries written after it answer `"1000"`. Flush the cache to switch at once.
+- **`Int` refusals have new messages.** Any value an `Int` refuses (out of range, a fractional float such as
+  `1.5` or the literal `1.0`, a string such as `"1"`, a boolean; a variable of `1.0` is read as 1, as before)
+  is still `bad_request`, now with "Argument 'count': an Int is a whole number from -2147483648 to 2147483647"
+  (or "Variable '$count': ..."). Before, it was graphql-core's own
+  message ("Int cannot represent non 32-bit signed integer value: ...", "Int cannot represent non-integer
+  value: ..."), which quoted the value. A result past the range still fails its field with `internal_error`,
+  now with "The value of Query.total does not fit Int" instead of "Internal server error", and a warning in the
+  server log naming the field: one per field for a response or a subscription event, with how many values
+  failed. Update a client that matched the old text.
+- **A start-up warning names each model `int` field GraphQL shows as `Int`.** With the GraphQL door on, each
+  model field declared plain `int` logs one warning on the `bast.graphql` logger, once per process, such as
+  `Order.total is a 64-bit int shown as GraphQL Int (32 bits): declare it bast.types.BigInt, or Int32 to
+  accept the limit`. The app still starts. Declare the field `BigInt` if it can pass 2,147,483,647: it is then
+  the GraphQL `BigInt` scalar, and a string of digits on REST and MCP too, so their clients change as well. Or
+  declare it `Annotated[int, Int32]`, which silences the warning and refuses a value outside 32 bits (next
+  bullet). `id`, `organization_id`, a relation's `<name>_id`, hidden fields, and `BigInt` and `Int32` fields
+  are not named.
+- **An `Int32` field or parameter refuses an out-of-range value sent to an action.** A model field or an action
+  parameter declared `Annotated[int, Int32]` takes -2,147,483,648 to 2,147,483,647 only: past either end, REST,
+  MCP, the WebSocket, a call from code and a queued job refuse it with `validation_error` ("An Int32 is a whole
+  number from -2147483648 to 2147483647", repeating no value). GraphQL refuses it at its `Int` type with
+  `bad_request`, as before and as any GraphQL type error. Before, the other doors stored any 64-bit value. The
+  check covers a value sent through a door or a job, or passed to an action: a row the app builds and saves
+  itself in code (`Model(...).save()`), or writes with SQL, is not checked, and a value past the range there
+  still fails that field on GraphQL. A row stored past the range before the deploy still reads on REST, and
+  still fails that field on GraphQL: find such rows with a query, and declare the field `BigInt` if they are
+  real. Its MCP input schema gains `minimum` and `maximum`. A
+  plain `int` is unchanged.
+
+**One type, three doors.** Every door's schema documents a `Decimal` as a decimal string: GraphQL's `Decimal`
+scalar and MCP's `{"type": "string", "format": "decimal"}` (REST publishes no schema). Send `"12.50"`. They
+differ only for a JSON number with a fraction: GraphQL refuses it; REST, MCP and the realtime WebSocket's `call`
+accept it and read it exactly from its text.
+
+See [Numbers](../models.md#numbers-bigint-int32-and-asstring) for `BigInt`, `Int32` and `AsString`.
+
 ### Your own fields on User, Organization and Membership (`model_extensions`)
 
 **Likelihood of impact: none.** Nothing changes for an app that does not pass `Bast(model_extensions=...)`.
@@ -354,12 +519,39 @@ Read on only to add columns to Bast's `users`, `organizations` or `memberships` 
   with no `max_length`, a factory, a `Decimal`, a `float`, a date, JSON) is not written to the database: on a
   table with rows, edit the migration to add the column nullable, fill it, then make it `NOT NULL`.
 
-See [Adding fields to User, Organization and Membership](../models.md#adding-fields-to-user-organization-and-membership).
+See [Adding fields to Bast's own models](../models.md#adding-fields-to-basts-own-models).
 
-### Defaults of User, Organization and Membership factories are checked at first use
+### A tenant row's link to another organization's membership or invitation is refused
 
-**Likelihood of impact: low**, for a test that expects the error when a factory of `User`, `Organization` or
-`Membership` is declared. A default of such a factory that names no field of the model is now a `TypeError` at the
+**Likelihood of impact: low**, for an app with a tenant model that has a belongs-to `Membership`, `Invitation` or
+a global model of its own with an `organization_id` (or a belongs-to `Organization`). Saving such a row now checks
+that the row it points at is of the caller's organization, as a link to a tenant model always was: a link to
+another organization's row is `InvalidInput` naming the field, and nothing is written. Rows already stored are not
+checked until the link changes. A link to a row whose `organization_id` is NULL is refused as well. To find stored
+links that point across organizations, compare each link's target `organization_id` with the row's own. For a
+table `membership_locations` with a `membership_id` (an illustration: use your own table and column):
+
+```sql
+SELECT l.id FROM membership_locations l JOIN memberships m ON m.id = l.membership_id
+WHERE m.organization_id <> l.organization_id;
+```
+
+A link to `Membership` or `Invitation` declared without `on_delete` makes `remove_member` (and, for invitations,
+`suspend_member`) fail on the databases that enforce foreign keys, because Bast deletes those rows. Declare it
+`| None` with `on_delete="set_null"`; Bast now empties it on every database.
+
+See [Linking to an organization's records](../models.md#linking-to-an-organizations-records).
+
+### Your own fields on Invitation (`model_extensions`)
+
+**Likelihood of impact: none.** Nothing changes for an app that does not attach an extension to `Invitation`. One
+that does migrates once (`panther migration:create`, then `panther migration:run`), as for the other models. The
+docs section is now [Adding fields to Bast's own models](../models.md#adding-fields-to-basts-own-models).
+
+### Defaults of User, Organization, Membership and Invitation factories are checked at first use
+
+**Likelihood of impact: low**, for a test that expects the error when a factory of `User`, `Organization`,
+`Membership` or `Invitation` is declared. A default of such a factory that names no field of the model is now a `TypeError` at the
 factory's first `build` or `create`, not when the class is declared, because it may name a field an extension
 adds, which exists only once the app is built. The error is the same; only when it is raised moved. A factory of
 any other model is still checked when it is declared. See [Factories](../testing/factories.md).

@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, ClassVar, Final, cast
 
-from sqlalchemy import ColumnElement, CursorResult, delete, func, or_, select, update
+from sqlalchemy import ColumnElement, CursorResult, delete, false, func, or_, select, true, update
 
 from bast._context import Actor, Context, child_context
 from bast.actions import Action, ExtraInput, extra_of, override_of
@@ -24,6 +24,7 @@ from bast.auth.actions import (
     Token,
     UserId,
     check_grantable,
+    email_holder,
     hash_new_password,
     locked_by_hash,
     locked_user,
@@ -32,14 +33,16 @@ from bast.auth.actions import (
     utcnow,
     verify_password_async,
 )
-from bast.auth.models import User
+from bast.auth.models import User, account_live
 from bast.auth.tokens import hash_token, new_opaque_token
 from bast.database.dialect import for_update
 from bast.errors import Busy, ConfigurationError, InvalidInput, NotFound, PolicyDenied
 from bast.hooks import get_hooks
 from bast.models.base import Model
 from bast.models.ids import key_of, shown_column, shown_id, shown_key, shown_value
+from bast.models.on_delete import run_actions_before_delete
 from bast.organizations.models import Invitation, Membership, MembershipStatus, Organization
+from bast.settings import get_settings
 
 INVITATION_TTL: Final = timedelta(days=7)
 
@@ -131,7 +134,7 @@ async def _proven(ctx: Context, user: User, password: str | None) -> User:
     )
     if user_id_of(ctx.actor) == user.id:
         signed_in = await locked_user(ctx, user.id)
-        if signed_in is None or not signed_in.is_active:
+        if signed_in is None or not account_live(signed_in):
             raise missing
         return signed_in
     if password is None:
@@ -141,7 +144,7 @@ async def _proven(ctx: Context, user: User, password: str | None) -> User:
     if not await verify_password_async(password, verified_hash):
         raise incorrect
     locked = await locked_user(ctx, user.id)
-    if locked is None or locked.password_hash != verified_hash or not locked.is_active:
+    if locked is None or locked.password_hash != verified_hash or not account_live(locked):
         raise incorrect
     return locked
 
@@ -158,6 +161,40 @@ async def _spend(ctx: Context, invitation: Invitation, now: datetime) -> None:
     )
     if cast(CursorResult[Any], spent).rowcount != 1:
         raise InvalidInput("Invalid or expired invitation", details={"token": "Invalid or expired"})
+
+
+async def _organization_deleted(ctx: Context, organization_id: int) -> bool:
+    """Whether the organization is soft-deleted (or gone): an invitation into it is refused as an invalid one, so
+    nothing tells a deleted organization apart. One unlocked read, after the invitation's own lock: joined into the
+    locking statement, InnoDB would lock the organization row too. The same read as
+    `bast.notifications.sending._organization_deleted` and `bast.organizations.request._check_organization_live`,
+    which leave a missing organization to later checks instead."""
+    table = Organization.__table__
+    found = await ctx.session.execute(select(table.c.is_deleted).where(table.c.id == organization_id))
+    deleted = found.scalar_one_or_none()
+    return deleted is None or bool(deleted)
+
+
+async def restore_membership(user_id: int, organization_id: int, role: str) -> tuple[Membership, bool]:
+    """The user's membership in the organization, made if they have none: `(membership, changed)`.
+
+    - None: a new membership with `role`, `active`.
+    - A soft-deleted one (a member removed under `DELETE_MODE=soft`): that row, restored as a fresh add sets it,
+      with `role`, `active` (a suspension before the removal does not come back) and joined now (`created_at`, set by
+      the restore itself), so a personal MCP token minted under the old membership stays cut off (`mcp.tokens`).
+      Restoring is needed: the (user, organization) unique key refuses a second row.
+    - A live one: unchanged, and `changed` is False (the caller decides what a live member's re-add does)."""
+    existing = await Membership.with_deleted().where(user_id=user_id, organization_id=organization_id).first()
+    if existing is None:
+        membership = Membership(user_id=user_id, organization_id=organization_id, role=role)
+        await membership.save()
+        return membership, True
+    if not existing.is_deleted:
+        return existing, False
+    existing.role = role
+    existing.status = MembershipStatus.ACTIVE
+    await existing.restore()  # sets `created_at` to now (`Membership._bast_restored`)
+    return existing, True
 
 
 class AcceptInvitation(Action):
@@ -199,10 +236,16 @@ class AcceptInvitation(Action):
         # then), checked for an existing one (which may predate the minimum).
         invitation = await locked_by_hash(ctx, Invitation, hash_token(token))
         now = utcnow()
-        if invitation is None or invitation.accepted_at is not None or invitation.expires_at <= now:
+        if (
+            invitation is None
+            or invitation.accepted_at is not None
+            or invitation.expires_at <= now
+            or await _organization_deleted(ctx, invitation.organization_id)
+        ):
             raise InvalidInput("Invalid or expired invitation", details={"token": "Invalid or expired"})
-        user = await User.where(email=invitation.email).first()
-        if user is not None and not user.is_active:
+        # A soft-deleted account's too: its address is still its own, and it is refused as an inactive one is.
+        user = await email_holder(invitation.email)
+        if user is not None and not account_live(user):
             raise InvalidInput("This account is disabled", details={"token": "Account disabled"})
         if user is not None:
             user = await _proven(ctx, user, password)
@@ -235,10 +278,7 @@ class AcceptInvitation(Action):
         if created:
             await user.save()
         organization_id = invitation.organization_id
-        membership = await Membership.where(user_id=user.id, organization_id=organization_id).first()
-        if membership is None:
-            membership = Membership(user_id=user.id, organization_id=organization_id, role=invitation.role)
-            await membership.save()
+        membership, _ = await restore_membership(user.id, organization_id, invitation.role)
         if hooked:
             await _run_accepted(self, ctx, invitation, user, membership, extra)
         return {"ok": True, "organization_id": await shown_key(Organization, organization_id)}
@@ -296,7 +336,8 @@ async def invitation_rows[M: Model](invitation: Invitation, model: type[M]) -> l
 class ListMembers(Action):
     """List the members of the current organization, oldest membership first: each user's id, name, email,
     role, membership status (`active` or `suspended`, or an app's own) and when they joined. Nothing else of the
-    account is returned.
+    account is returned. A soft-deleted membership is not listed, nor is a soft-deleted user's (their memberships
+    stay, and count nowhere).
 
     Audited although it only reads: it returns every member's email, so a read by a leaked admin API key,
     say, leaves a trace."""
@@ -316,7 +357,11 @@ class ListMembers(Action):
                 shown_column(User), users.c.name, users.c.email, memberships.c.role, memberships.c.status, memberships.c.created_at
             )
             .join(memberships, memberships.c.user_id == users.c.id)
-            .where(memberships.c.organization_id == organization_id)
+            .where(
+                memberships.c.organization_id == organization_id,
+                memberships.c.is_deleted == false(),  # a removed member (DELETE_MODE=soft) is not listed
+                users.c.is_deleted == false(),  # nor a soft-deleted user, whose membership stays
+            )
             .order_by(memberships.c.id)
         )
         found = await ctx.session.execute(statement)
@@ -334,7 +379,8 @@ class ListMembers(Action):
 
 
 async def _scoped_membership(ctx: Context, organization_id: int, user_id: int) -> tuple[int, str] | None:
-    """The id and role of `user_id`'s membership in this organization, read without a lock, or None.
+    """The id and role of `user_id`'s live membership in this organization, read without a lock, or None (a
+    soft-deleted one is a removed member's: "Member not found").
 
     Read with the organization: a user who is not a member here (another organization's member, or no
     user at all) is None and nothing is locked. A locking read filtered by organization would still lock
@@ -343,7 +389,9 @@ async def _scoped_membership(ctx: Context, organization_id: int, user_id: int) -
     (see `RemoveMember`); it is checked again on the locked row."""
     table = Membership.__table__
     found = await ctx.session.execute(
-        select(table.c.id, table.c.role).where(table.c.organization_id == organization_id, table.c.user_id == user_id)
+        select(table.c.id, table.c.role).where(
+            table.c.organization_id == organization_id, table.c.user_id == user_id, table.c.is_deleted == false()
+        )
     )
     row = found.one_or_none()
     return None if row is None else (row.id, row.role)
@@ -351,26 +399,43 @@ async def _scoped_membership(ctx: Context, organization_id: int, user_id: int) -
 
 async def _locked_membership(ctx: Context, organization_id: int, user_id: int, membership_id: int) -> Membership | None:
     """The membership `membership_id` (found by `_scoped_membership`), locked for update until the action
-    ends, or None if it has gone since.
+    ends, or None if it has gone (or been soft-deleted) since.
 
     Locked by primary key, so MariaDB locks that row alone (see `locked_api_key`); the organization and
     user stay in the statement, and `populate_existing` replaces any older copy the session holds."""
     table = Membership.__table__
-    scope = (table.c.id == membership_id, table.c.organization_id == organization_id, table.c.user_id == user_id)
+    scope = (
+        table.c.id == membership_id,
+        table.c.organization_id == organization_id,
+        table.c.user_id == user_id,
+        table.c.is_deleted == false(),
+    )
     statement = for_update(select(Membership).where(*scope), table).execution_options(populate_existing=True)
     return (await ctx.session.execute(statement)).scalars().first()
 
 
 def _owners_of(organization_id: int) -> tuple[ColumnElement[bool], ...]:
-    """The conditions that select this organization's active owner memberships: a suspended owner (one the
-    `users:grant --organization` command made by changing a suspended member's role in place) cannot act, so it
-    is not the owner an organization must keep."""
+    """The conditions that select this organization's active, live owner memberships: a suspended owner (one the
+    `users:grant --organization` command made by changing a suspended member's role in place) cannot act, nor can
+    a soft-deleted membership, so neither is the owner an organization must keep. The membership's own columns
+    only: the locking statement re-asserts them (`_lock_owners`); the owner's account is `_live_owner`'s."""
     table = Membership.__table__
     return (
         table.c.organization_id == organization_id,
         table.c.role == "owner",
         table.c.status == MembershipStatus.ACTIVE,
+        table.c.is_deleted == false(),
     )
+
+
+def _live_owner() -> ColumnElement[bool]:
+    """The owner membership's user is an account that may act (`account_live`: active, not soft-deleted): a
+    soft-deleted or inactive user's memberships stay, and count nowhere, so neither is the owner an organization must
+    keep. In the unlocked reads only (`_lock_owners`'s id read, `_owners_left`), never in a locking statement: InnoDB
+    would lock the users rows it reads too."""
+    table, users = Membership.__table__, User.__table__
+    live = select(users.c.id).where(users.c.is_active == true(), users.c.is_deleted == false())
+    return table.c.user_id.in_(live)
 
 
 async def _lock_owners(ctx: Context, organization_id: int) -> list[int]:
@@ -384,7 +449,7 @@ async def _lock_owners(ctx: Context, organization_id: int) -> list[int]:
     demoted since the read is not counted."""
     table = Membership.__table__
     scope = _owners_of(organization_id)
-    found = await ctx.session.execute(select(table.c.id).where(*scope).order_by(table.c.id))
+    found = await ctx.session.execute(select(table.c.id).where(*scope, _live_owner()).order_by(table.c.id))
     ids = list(found.scalars().all())
     locked: list[int] = []
     for start in range(0, len(ids), REVOKE_BATCH):
@@ -403,7 +468,7 @@ async def _owners_left(ctx: Context, organization_id: int) -> int:
     first to commit, and its count, read after its own delete, sees both and is zero. On the databases with
     row locks the count in `_lock_owners` has already refused the second removal."""
     found = await ctx.session.execute(
-        select(func.count()).select_from(Membership.__table__).where(*_owners_of(organization_id))
+        select(func.count()).select_from(Membership.__table__).where(*_owners_of(organization_id), _live_owner())
     )
     return found.scalar_one()
 
@@ -428,6 +493,7 @@ async def _delete_membership(ctx: Context, membership: Membership) -> None:
     role changed in place on the same row (by `users:grant --organization`, or an owner demoted concurrently), which
     is never deleted on the strength of the role that was checked."""
     table = Membership.__table__
+    await run_actions_before_delete(ctx.session, Membership, [membership.id])  # the row is locked
     removed = await ctx.session.execute(
         delete(table).where(
             table.c.id == membership.id,
@@ -440,12 +506,75 @@ async def _delete_membership(ctx: Context, membership: Membership) -> None:
         raise NotFound("Member not found")
 
 
+async def _soft_delete_membership(ctx: Context, membership: Membership) -> None:
+    """Soft-delete this membership (`DELETE_MODE=soft`); NotFound (rolling the action back) unless exactly this
+    live row was flagged.
+
+    The guard is `_delete_membership`'s, as a guarded UPDATE of the flag first (and still live: a concurrent
+    soft removal that won leaves nothing to flag). Then `soft_delete()` saves the flag through the model, so its
+    hook (`Membership._bast_soft_deleted`: the member's MCP tokens here, "member.removed") and its change event run
+    as for any soft delete; the flag is written twice, in one transaction, by the action that holds the row."""
+    table = Membership.__table__
+    flagged = await ctx.session.execute(
+        update(table)
+        .where(
+            table.c.id == membership.id,
+            table.c.organization_id == membership.organization_id,
+            table.c.user_id == membership.user_id,
+            table.c.role == membership.role,
+            table.c.is_deleted == false(),
+        )
+        .values(is_deleted=True)
+    )
+    if cast(CursorResult[Any], flagged).rowcount != 1:
+        raise NotFound("Member not found")
+    await membership.soft_delete()
+
+
 async def _delete_by_id(ctx: Context, table: Any, ids: list[int], *guards: ColumnElement[bool]) -> None:
     """Delete these rows of `table` by primary key, REVOKE_BATCH to a statement (SQL Server takes at most
     2100 parameters), and only those that still meet every guard: the ids were read without a lock, so a
-    guard re-asserts what the read selected on (as `_revoke_refresh_tokens` re-asserts `revoked_at`)."""
+    guard re-asserts what the read selected on (as `_revoke_refresh_tokens` re-asserts `revoked_at`).
+
+    A table whose model has referrers (an app's tenant row linking to an invitation, say) first has the rows that
+    still meet the guards read again, and its referrers' `on_delete` actions run for them where the database does
+    not run them (`run_actions_before_delete`). Not locked: removing and suspending a member call this holding
+    their locked membership row, and locking invitations after it would invert the invitation, then membership
+    order `AcceptInvitation` takes; an account's soft delete or restore (`cancel_sent_invitations`) takes no lock
+    either. An invitation accepted between the read and the delete stays, its links emptied (`set_null`) where
+    Bast runs the action, which fails closed; the database's own action runs only with the DELETE."""
+    model = next((each for each in (Invitation, Membership) if each.__table__ is table), None)
     for start in range(0, len(ids), REVOKE_BATCH):
-        await ctx.session.execute(delete(table).where(table.c.id.in_(ids[start : start + REVOKE_BATCH]), *guards))
+        chunk = ids[start : start + REVOKE_BATCH]
+        if model is not None and model.__bast__.referrers:
+            still = await ctx.session.execute(select(table.c.id).where(table.c.id.in_(chunk), *guards))
+            chunk = list(still.scalars().all())
+            await run_actions_before_delete(ctx.session, model, chunk)
+            if not chunk:
+                continue
+        await ctx.session.execute(delete(table).where(table.c.id.in_(chunk), *guards))
+
+
+async def cancel_sent_invitations(ctx: Context, user_id: int) -> None:
+    """Delete the unaccepted invitations `user_id` sent, in every organization (expired or not); accepted ones are
+    history and stay. Run when the user is soft-deleted or restored (`bast.auth.actions.revoke_deleted_account`):
+    an invitation they handed out, to another mailbox of theirs say, is a way back in, so it is revoked with their
+    credentials and a restore does not bring it back. Read by id, then deleted by id, as `_cancel_invitations`."""
+    table = Invitation.__table__
+    found = await ctx.session.execute(
+        select(table.c.id)
+        .where(table.c.invited_by_id == user_id, table.c.accepted_at.is_(None))
+        .order_by(table.c.id)
+    )
+    await _delete_by_id(ctx, table, list(found.scalars().all()), table.c.accepted_at.is_(None))
+
+
+async def _cancel_member_invitations(ctx: Context, organization_id: int, user_id: int) -> None:
+    """`_cancel_invitations` for a member, by id: their address is read first (one query). The membership hooks
+    (`Membership._bast_soft_deleted`, `_bast_restored`) call it, so the models module needs no query of its own."""
+    users = User.__table__
+    email = (await ctx.session.execute(select(users.c.email).where(users.c.id == user_id))).scalar_one()
+    await _cancel_invitations(ctx, organization_id, email, user_id)
 
 
 async def _cancel_invitations(ctx: Context, organization_id: int, email: str, user_id: int) -> None:
@@ -491,15 +620,9 @@ async def _delete_mcp_tokens(ctx: Context, organization_id: int, user_id: int) -
 
     They stopped working with the membership; deleting them stops them counting against
     MCP_TOKEN_MAX_PER_USER and frees their names if the person is invited back."""
-    from bast.mcp.tokens import McpToken  # only apps with the `mcp` feature have the table
+    from bast.mcp.tokens import delete_user_tokens  # only apps with the `mcp` feature have the table
 
-    table = McpToken.__table__
-    found = await ctx.session.execute(
-        select(table.c.id)
-        .where(table.c.organization_id == organization_id, table.c.user_id == user_id)
-        .order_by(table.c.id)
-    )
-    await _delete_by_id(ctx, table, list(found.scalars().all()))
+    await delete_user_tokens(ctx, user_id, organization_id)
 
 
 class RemoveMember(Action):
@@ -507,9 +630,11 @@ class RemoveMember(Action):
     owner; no user can remove themselves. An API key with the owner or admin role may too, by the same
     rules (it has no user id, so the rule about yourself does not apply to it).
 
-    The membership is deleted, which is the whole cut-off: every request, queued job attempt and personal
-    MCP token call re-reads it, so the person loses access to this organization from their next one, with
-    no sign-out; one already running finishes with the old role. Their account, sessions and other
+    The membership is deleted (hard by default; soft-deleted under `DELETE_MODE=soft`, as `delete()` does, in which
+    case re-adding the member restores the row, `restore_membership`), which is the whole cut-off: every request,
+    queued job attempt and personal MCP token call re-reads it, and refuses a soft-deleted one as a missing one,
+    so the person loses access to this organization from their next one, with no sign-out; one already running
+    finishes with the old role. Their account, sessions and other
     memberships are untouched, and so are the organization's API keys. Their personal MCP tokens here are
     deleted, and so are the unaccepted invitations here to their current email address and those they sent
     themselves, to any address (`_cancel_invitations`); accepted ones stay, as history. An invitation with
@@ -524,7 +649,9 @@ class RemoveMember(Action):
     removals of the same person cannot both succeed. The last owner cannot be removed, even by two owners
     removing each other at once: removing an owner first locks every owner membership of the organization
     (`_lock_owners`) and refuses if only one is left, and counts the owners again after the delete
-    (`_owners_left`, for SQLite).
+    (`_owners_left`, for SQLite). Only active, live owner memberships of active, live users count: an inactive or
+    soft-deleted user's owner membership is no owner an organization can rely on, so the last live owner cannot be
+    removed.
 
     Lock order: the owner rows are locked in id order and the target is one of them, so the owners are
     locked before the target's own row is (its role is decided from the unlocked read, then re-checked on
@@ -565,18 +692,24 @@ class RemoveMember(Action):
             _check_may_remove_owner(ctx)
             if owners is None:  # made an owner since the first read; see "Lock order" above
                 raise Busy("The member changed while being removed; try again")
-            if len(owners) <= 1 and membership.status == MembershipStatus.ACTIVE:  # a suspended owner is not counted
-                raise _refuse_last_owner()
-        await _delete_membership(ctx, membership)
-        if membership.role == "owner" and await _owners_left(ctx, organization_id) < 1:
+        # Only an owner the organization must keep (active, live, of a live user: `_lock_owners`) counts: removing
+        # a suspended owner, or a soft-deleted user's owner membership, never leaves it without one.
+        counted = owners is not None and membership.id in owners
+        if counted and owners is not None and len(owners) <= 1:
             raise _refuse_last_owner()
-        users = User.__table__
-        email = (await ctx.session.execute(select(users.c.email).where(users.c.id == user_id))).scalar_one()
-        await _cancel_invitations(ctx, organization_id, email, user_id)
-        if "mcp" in get_hooks().features:
-            await _delete_mcp_tokens(ctx, organization_id, user_id)
-        # The membership is gone and the audit entry records only `user_id`: the event keeps the role removed.
-        ctx.emit("member.removed", {"organization_id": organization_id, "user_id": user_id, "role": membership.role})
+        soft = get_settings().delete_mode == "soft"
+        if soft:
+            await _soft_delete_membership(ctx, membership)
+        else:
+            await _delete_membership(ctx, membership)
+        if counted and await _owners_left(ctx, organization_id) < 1:
+            raise _refuse_last_owner()
+        if not soft:  # a soft delete's hook (`Membership._bast_soft_deleted`) did all three
+            await _cancel_member_invitations(ctx, organization_id, user_id)
+            if "mcp" in get_hooks().features:
+                await _delete_mcp_tokens(ctx, organization_id, user_id)
+            # The membership is gone and the audit entry records only `user_id`: the event keeps the role removed.
+            ctx.emit("member.removed", {"organization_id": organization_id, "user_id": user_id, "role": membership.role})
         return {"ok": True, "user_id": await shown_key(User, user_id)}
 
 

@@ -12,7 +12,7 @@ from typing import Annotated, Any, TypedDict
 
 from pydantic import BaseModel, ConfigDict, Field, NaiveDatetime, SecretStr, computed_field
 
-from bast import Action, Context, Model, field, policy
+from bast import Action, BigInt, Context, Model, field, policy
 from bast._context import Actor
 from bast.app import Bast
 from bast.cache import Cached
@@ -153,6 +153,18 @@ class MemoTotals(Action):
     async def handle(self, ctx: Context) -> Totals:
         _count("totals")
         return Totals(count=await Memo.query().count(), amount=Decimal("10.50"))
+
+
+class MemoBigTotal(Action):
+    """A `BigInt` result: callers in code get an `int`, cached or not."""
+
+    policy = "memos.stats"
+    mutates = False
+    cached = Cached(ttl=60, tags=(Memo,))
+
+    async def handle(self, ctx: Context) -> BigInt:
+        _count("big_total")
+        return 2**63 - 1
 
 
 class Shaped(BaseModel):

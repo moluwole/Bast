@@ -14,6 +14,42 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Added
 
+- **Soft delete, `TestFlag` and `DELETE_MODE`** (`bast.SoftDelete`, `bast.TestFlag`, `DELETE_MODE`, 17tnw2bu95x). A
+  model that inherits `SoftDelete` gets an `is_deleted` column, and every scoped read hides its deleted rows: `get`,
+  `find`, lists, `count`, `aggregate`, `paginate`, public-id lookups, has-many, search, realtime and every door.
+  `with_deleted()`, `only_deleted()` and `alive()` opt back in. A belongs-to to a deleted parent loads `None`.
+  `soft_delete()`, `restore()` and `force_delete()` do what they say, send `deleted` or `created` to realtime, and
+  repeating the first two does nothing. `delete()`, and so the delete every door generates, follows `DELETE_MODE`:
+  `hard`, the default (`bast.settings.DEFAULT_DELETE_MODE`), removes the row, so existing apps keep today's
+  behaviour; `soft` makes plain deletes soft on opted-in models. A model without the mixin always hard-deletes. A
+  plain `unique` value stays taken after a soft delete; a partial unique `Index` frees it on PostgreSQL, SQLite and
+  SQL Server, and on MySQL and MariaDB a value held by a deleted row can never be reused.
+  `TestFlag` adds a writable `is_test` column with no behaviour. See
+  [Soft delete and stamps](https://bast.readthedocs.io/en/latest/how-to/soft-delete-and-stamps/).
+- **Stamps: `CreatedBy` and `UserStamps`** (`bast.CreatedBy`, `bast.UserStamps`, also in `bast.auth`,
+  17tnw2bu95x). `CreatedBy` adds `created_by` and `UserStamps` adds `created_by` and `updated_by`: nullable
+  belongs-to fields to the built-in `User` with `on_delete="set_null"`, on global and tenant models alike. A new
+  row's unset stamps take the acting user, and a save that changes a row moves `updated_by`, a soft delete and a
+  restore included. Only a user is recorded: NULL means the last change came from a system-queued job, an API key
+  or the system, and the audit log records which; a job a user queued runs as that user and stamps them. App code may set either stamp and keeps its value; no door takes one, so a
+  client that sends one gets the unknown-field answer. Output shows `created_by_id` and `updated_by_id`.
+  Hard-deleting the user sets them to NULL; soft-deleting it leaves them. A stamp overridden with another shape is
+  a `ConfigurationError`. See
+  [Stamps](https://bast.readthedocs.io/en/latest/how-to/soft-delete-and-stamps/#stamps).
+- **The built-in `User`, `Organization` and `Membership` are soft-deletable** (17tnw2bu95x). Each gains
+  `is_deleted`, so every app must run one migration (see the upgrade guide). They follow `DELETE_MODE`, which is
+  `hard` by default, so plain deletes and `remove_member` stay hard unless the app sets `DELETE_MODE=soft`.
+  A soft-deleted user is refused everywhere an inactive one is, with the same answer (but a reset token it holds is
+  spent), and loses its sessions, refresh tokens, resets, verification links, MCP tokens and the unaccepted
+  invitations it sent at once, which a restore does not bring back; its email address stays taken until
+  `force_delete()`. A soft-deleted organization is refused on every door, its realtime
+  connections close, its invitations are refused, its scheduled and queued jobs are skipped or denied, and a
+  notification sent in it writes and sends nothing; its API keys are refused while it is deleted and come back
+  with it. A soft-deleted membership loses access at the next request and cancels its invitations as
+  `remove_member` does, and re-adding the member restores the row with the new role. Neither a soft-deleted nor
+  an inactive user counts as the owner an organization must keep, so `remove_member` refuses to remove the last owner
+  whose account can sign in. See
+  [The built-in models](https://bast.readthedocs.io/en/latest/how-to/soft-delete-and-stamps/#the-built-in-models).
 - **Extendable invitation and sign-in flows** (`override=True`, 17tnw2bux84). An app subclasses `InviteMember`,
   `AcceptInvitation` or `Login` with `override=True`; the subclass is served in the built-in's place, under its name,
   path, policy and switch, and Bast's own `handle` calls the hooks it overrides: `InviteMember.check` and `created`;
@@ -49,7 +85,14 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   `client.orgs.create(name, **fields)` take extension fields, and a factory's defaults may name them (a `User`,
   `Organization` or `Membership` factory's defaults are now checked at its first build, not when it is declared). Loading them with the caller comes in a later
   release. Many-to-many is a tenant sibling model with a unique pair. See
-  [Adding fields to User, Organization and Membership](https://bast.readthedocs.io/en/latest/models/#adding-fields-to-user-organization-and-membership).
+  [Adding fields to Bast's own models](https://bast.readthedocs.io/en/latest/models/#adding-fields-to-basts-own-models).
+- **Your own fields on Invitation** (17tnw2bux86). `Invitation` is a fourth `model_extensions` key, needing the
+  `organizations` feature, under the same rules as the other three: `Bast(model_extensions={Invitation:
+  InvitationFields})`. `invite_member` saves each invitation with the fields' defaults and answers what it did
+  before; an app action that returns an `Invitation` shows them on every door, `hidden=True` respected. An
+  `Invitation` factory's defaults may name them. To link an invitation to many records, declare a tenant sibling
+  model (`invitation: Invitation`, `warehouse: Warehouse`, a unique pair). The heading of the docs section is now
+  [Adding fields to Bast's own models](https://bast.readthedocs.io/en/latest/models/#adding-fields-to-basts-own-models).
 - **Money in minor units, and input checks that return problems** (`bast.money`, `bast.validation`, 17tnw2bu95x).
   `to_minor` turns a `Decimal` or `int` amount into a whole number of the currency's smallest unit (`Decimal("12.34")`
   USD is 1234, 500 JPY is 500) and `from_minor` turns it back into a `Decimal` with the currency's decimal places.
@@ -72,7 +115,7 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   `clean_amount` reads an amount a client sent as a string (`"12.50"`) into minor units exactly, and returns an
   `INVALID_INPUT` problem, never echoing the input, for anything but plain ASCII decimal text, too many decimal
   places, an amount beyond `MINOR_UNITS_MAX`, or a negative amount unless allowed; a client sends amounts as
-  strings, because a JSON number is read through a float. `clean_phone_number` returns the number in E.164 form,
+  strings, because a JSON number is read through a float in an action that takes no `Decimal`. `clean_phone_number` returns the number in E.164 form,
   or an `INVALID_PHONE_NUMBER` problem; only whitespace, `-`, `.` and round brackets are removed. Each returns
   `(value, problems)` for an action to answer as `user_errors`. See
   [Store and check money](https://bast.readthedocs.io/en/latest/how-to/money/) and
@@ -257,9 +300,63 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   MCP token and an expired session of an app's own credential step; a realtime connection whose re-check
   is refused with it closes `4440` ("Token expired"), not `4441`. See
   [Errors](https://bast.readthedocs.io/en/latest/reference/errors/#your-own-codes).
+- **Numeric API types: `BigInt`, `Int32` and `AsString`** (`bast.types`, 17tnw2bujnp). `bast.BigInt` is a
+  Python `int` from -2^63 to 2^63 - 1 that every door sends as a string of base-10 digits, because a JSON number
+  loses integers past 2^53. It takes a JSON integer or a string of digits, refuses anything else without
+  repeating the value, is the new GraphQL `BigInt` scalar, and has the JSON Schema `{"type": "string",
+  "format": "int64", "pattern": "^-?[0-9]+$"}`. `Annotated[int, Int32]` accepts GraphQL's 32-bit `Int` for a
+  field, and refuses a value outside 32 bits sent through any door or job, or passed to an action
+  (`validation_error`; GraphQL's `Int` answers `bad_request`). A value the app saves itself in code is not
+  checked. And `Annotated[Decimal, AsString]` shows a `Decimal` as a GraphQL `String`, the one explicit
+  conversion. `api_marker` reads the marker of an annotation and `parse_bigint` reads a `BigInt`. They work on
+  model fields, action parameters and results; no column changes. `AsString` on any type but `Decimal`, and a
+  marker beside other `Annotated` metadata on a model field, are a `ConfigurationError`. `Int32` and `AsString` are provisional names.
+  See [Numbers](https://bast.readthedocs.io/en/latest/models/#numbers-bigint-int32-and-asstring).
+- **A start-up warning for model `int` fields GraphQL shows as `Int`** (17tnw2bujnp). With the GraphQL door on,
+  each model field declared plain `int` (a 64-bit column) logs one warning on `bast.graphql`, once per process,
+  naming `Model.field` and the fix: `BigInt`, or `Int32` to accept the limit. Keys, hidden fields and `BigInt` or
+  `Int32` fields are not named. Keys of a model without a public id stay `Int` (a follow-up, 17tnw2bujnw).
 
 ### Changed
 
+- **A `Decimal` is the GraphQL `Decimal` scalar, not `String`** (17tnw2bujnp), in model fields, arguments, input
+  object fields, filters and typed results. It is sent as a decimal string and takes a decimal string or an
+  integer; a float, as a literal or a variable, is refused (`bad_request`, "Argument 'total': a Decimal is a
+  decimal string or an integer"). A document declaring a `String` variable for a `Decimal` must declare it
+  `Decimal`. See the [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).
+- **A `Decimal` is never written with an exponent** (17tnw2bujnp), on any door or in a report's `decimal`
+  column: `Decimal("1E+3")` is `"1000"`. Cache keys, cached values and audit entries keep `str()`. A Pydantic model
+  or dataclass inside the result of an action declared `-> Any` or `-> dict` is still written as Pydantic writes
+  it: declare its return type.
+- **REST, MCP and the realtime WebSocket read a decimal sent as a JSON number exactly** (17tnw2bujnp), for an
+  action whose input holds a `Decimal`: JSON bodies, a multipart body's `_json` part and form fields, MCP tool
+  arguments, and a WebSocket `call`'s `input`. The number
+  is read from its text, never through a float; `float`, `Any` and `dict` values still get a float, made from the
+  text once. A union holding a `Decimal` reads the number as Pydantic reads a float there: `float | Decimal` gets
+  the float, `Decimal | str` the exact `Decimal`. Such a body
+  may hold at most 131,072 containers plus decimals (counted outside its strings); past that it is refused (REST
+  422 `validation_error`, MCP `-32602`, a WebSocket call error, "The request body holds too many values to read its decimals exactly"),
+  never read through a float. At most 8,192 of the numbers may be read for a union holding a `Decimal` or a
+  `Decimal` with a validator before it; past that the body is refused the same way. A number `Decimal` cannot hold
+  (`1e-99999999999999999999`) is invalid input, in a union of number types holding a `Decimal` too (`Decimal | int`, `float | Decimal`:
+  not read as 0). A union with a validator or a non-number arm, and a GraphQL union argument, still read it
+  through a float (17tnw2buzqp).
+  GraphQL still refuses a float, and the schemas still document a decimal string.
+- **A `Decimal` is at most 1,000 characters written out** (17tnw2bujnp), sign and point included, computed from
+  its digits and exponent without writing it: an input past it is refused on every door (`validation_error`;
+  GraphQL's scalar `bad_request`), and a result past it is an `internal_error`, neither repeating the value. Before,
+  a 10-byte `1E+5000000` was echoed as 5,000,001 characters.
+- **A GraphQL `Decimal` result that is a float fails its field with `internal_error`** (17tnw2bujnp): it was a
+  `String` and wrote the float.
+- **MCP tool schemas give a `Decimal` as `{"type": "string", "format": "decimal"}`** (17tnw2bujnp), in input
+  and output schemas, where the input schema was `anyOf [number, string]`.
+- **GraphQL `Int` refusals name the argument or variable, not the value** (17tnw2bujnp): every value an `Int`
+  refuses (out of range, a float, a string, a boolean) gets "Argument 'count': an Int is a whole number from
+  -2147483648 to 2147483647". A result past 32 bits fails its field with
+  `internal_error`, "The value of Query.total does not fit Int", and a warning naming the field.
+- **The `email.verified` policy refuses an inactive user** (17tnw2bu95x), as it refuses a soft-deleted one. It
+  read only `email_verified` before. Inactive callers are refused before any policy runs, so only code that calls
+  `bast.auth.is_verified` itself sees the change.
 - **`Password`, `NewPassword` and `Token` are redacted from the audit log by their type** (17tnw2bux84), whatever the
   field is called, an `Extra` field included; before, only secret-looking names were.
 
@@ -279,6 +376,22 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Fixed
 
+- **A tenant row can no longer link to another organization's membership or invitation** (17tnw2bux86). A
+  belongs-to from a tenant model to a global model whose rows each belong to one organization (it declares an
+  `organization_id` or a belongs-to `Organization`: `Membership`, `Invitation`, an app's own) was saved whatever
+  organization the target row was in. Bast now checks it as it checks a link to a tenant model: on create and
+  whenever the link changes, the target must be of the row's own organization, or the save is `InvalidInput`
+  naming the field (`membership_id: no Membership with id 7`) and nothing is written. A record built in the same
+  save is checked too, and a target whose organization is NULL is refused (it is no row of the caller's
+  organization). One indexed read per link written. A global row's link to such a model is not checked. See the
+  upgrade guide.
+- **Removing or suspending a member runs the `on_delete` of links to their membership and invitations**
+  (17tnw2bux86). `remove_member` and `suspend_member` delete the membership and invitations with plain statements,
+  so on SQLite and SQL Server, where Bast runs `on_delete` itself, a link declared `on_delete="set_null"` was left
+  pointing at the deleted row. Bast now runs those actions first, as a model delete does. A link with no
+  `on_delete` (the database refuses the delete) still makes the removal fail on the databases that enforce foreign
+  keys: declare links to `Membership` and `Invitation` `| None` with `on_delete="set_null"`, as the docs now show.
+
 - **On SQL Server, a migration that drops a column with a database default runs** (17tnw2bu3a4). SQL Server
   keeps the default as a constraint of its own and refused the drop (error 5074). `panther migration:create` now
   writes `op.drop_column(..., mssql_drop_default=True)` for such a column, in every app's migrations, so the
@@ -294,6 +407,9 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Security
 
+- **A rate limit keyed on a `Decimal` input groups equal values** (17tnw2bujnp): `RateLimit(by="input:<name>")`
+  on a field that takes a `Decimal` counts by value, so `12.5`, `12.50` and `1.25E+1`, as numbers or strings,
+  share one counter, as do `0`, `-0` and `0E+5`. Before, rewriting the number gave it a fresh counter.
 - **orjson is gone** (17tnw2bu3tw). orjson 3.13.0, Bast's JSON library, has four advisories with no fixed
   release (PYSEC-2026-4403, -4404, -4405 and -4406: heap overflows in `dumps`, a key-hash collision and a
   use-after-free in `loads`), and Bast decoded request bodies with it. Every module now goes through one

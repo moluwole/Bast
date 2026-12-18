@@ -108,10 +108,13 @@ Every model also gets three columns you do not declare:
 | Annotation | Column | JSON |
 |---|---|---|
 | `str` | text, or `VARCHAR(n)` with `max_length=n` | string |
-| `int` | 64-bit integer | number |
+| `int` | 64-bit integer | number; GraphQL `Int`, which holds 32 bits (see [Numbers](#numbers-bigint-int32-and-asstring)) |
+| `BigInt` (`from bast import BigInt`) | 64-bit integer | string of digits, such as `"9223372036854775807"`; GraphQL `BigInt` |
+| `Annotated[int, Int32]` | 64-bit integer | number, refused outside 32 bits when sent; GraphQL `Int`, with no start-up warning |
 | `bool` | boolean | `true` / `false` |
 | `float` | floating point | number |
-| `Decimal` | `NUMERIC(18, 2)` | string, such as `"13.50"`, so no precision is lost |
+| `Decimal` | `NUMERIC(18, 2)` | string, such as `"13.50"`, never with an exponent, so no precision is lost; GraphQL `Decimal` |
+| `Annotated[Decimal, AsString]` | `NUMERIC(18, 2)` | string, as for `Decimal`; GraphQL `String` |
 | `datetime` | timestamp, stored in UTC | ISO 8601 ending in `Z`. Input must include a time zone |
 | `date` | date | `"2026-12-04"` |
 | `UUID` | `uuid` on PostgreSQL, a 36-character string elsewhere | string, such as `"0b7e…-…"` (36 characters) |
@@ -123,6 +126,74 @@ Every model also gets three columns you do not declare:
 Add `| None` to make a field nullable: `due: date | None = None`. Without `| None`, a field is
 `NOT NULL`, and a value is required unless the field has a default. Other unions, lists, enums
 and bytes are not supported: use a `Literal`, a JSON `dict` or a separate model instead.
+
+### Numbers: `BigInt`, `Int32` and `AsString`
+
+A JSON number loses integers past 2^53 in JavaScript, and GraphQL's `Int` holds only 32 bits
+(-2,147,483,648 to 2,147,483,647). A plain `int` field is a 64-bit column, so an `int` field can hold a
+value GraphQL cannot send. `bast.types` has three ways to say what the API should do. None of them changes
+the column: every one is the same 64-bit integer (or `NUMERIC`) column as before, so switching costs no
+migration.
+
+```python title="models/ledger.py"
+from decimal import Decimal
+from typing import Annotated
+
+from bast import BigInt, Model
+from bast.types import AsString, Int32
+
+
+class Ledger(Model):
+    balance_minor: BigInt  # GraphQL BigInt; a string on every door
+    line_count: Annotated[int, Int32] = 0  # GraphQL Int: the app accepts the 32-bit limit
+    rate: Annotated[Decimal, AsString] = Decimal("0")  # GraphQL String, for a client that has no Decimal
+```
+
+- **`BigInt`** is a Python `int` in your code, from -2^63 to 2^63 - 1. Every door sends it as a string of
+  base-10 digits (`"9223372036854775807"`): REST, MCP, the WebSocket and GraphQL's `BigInt` scalar. It
+  accepts a JSON integer or a string of digits with an optional leading `-`; a float, a boolean, `+`, spaces,
+  underscores, an exponent and a number outside 64 bits are refused without repeating the value. Leading zeros
+  are allowed (`"007"` is 7) and not counted; past them, a string of more than 20 digits is refused for not
+  fitting 64 bits, on its length, before it is read. Its JSON
+  Schema (the MCP tool schemas) is `{"type": "string", "format": "int64", "pattern": "^-?[0-9]+$"}`. It also
+  works on an action's parameters and results (`-> BigInt`, `list[BigInt]`, a field of a result class).
+- **`Annotated[int, Int32]`** says the field fits 32 bits, so the start-up warning below does not name it, and
+  holds what clients send to that: a value outside -2,147,483,648 to 2,147,483,647 sent through REST, MCP, the
+  WebSocket or a job, or passed to an action from code, is refused (`validation_error`, repeating no value), on
+  a model field and an action parameter alike. GraphQL refuses it at its `Int` type, with `bad_request`, as any
+  GraphQL type error. A value the app sets on a model itself and saves (`Model(...).save()`), or writes with
+  SQL, is not checked: past the range, it fails that field on GraphQL. It is a number on the wire, as an `int`
+  is; its JSON Schema adds `minimum` and `maximum`.
+- **`Annotated[Decimal, AsString]`** shows a `Decimal` as a GraphQL `String` instead of the `Decimal`
+  scalar, for a client whose tooling has no custom scalars: in the field, in create and update, and in the list
+  filter alike (the action still gets a `Decimal`). REST, MCP and the WebSocket send it as they send any `Decimal`.
+  It is the one explicit conversion of a number to a string: no door does it on its own. It goes on a
+  `Decimal` only: on any other type, a model field, an action's parameter or its result (a nested class's field
+  included) stops the app at start-up with a `ConfigurationError`.
+
+A marker is the one item of its `Annotated`: `Annotated[int, Int32, Field(ge=0)]` on a model field is refused,
+as `Annotated[int, Field(ge=0)]` is, since the `Field` would be lost.
+
+`Int32` and `AsString` are provisional names: they may change before 2.0.0, and only `bast.types` holds them.
+
+**The start-up warning.** When the GraphQL door is on, each model field declared plain `int` logs one
+warning on the `bast.graphql` logger, once per process, and the app starts as usual:
+
+```text
+Ledger.count is a 64-bit int shown as GraphQL Int (32 bits): declare it bast.types.BigInt, or Int32 to accept the limit
+```
+
+Declare the field `BigInt` if it can grow past 2,147,483,647 (its value is then a string on REST, MCP
+and the WebSocket too), or `Annotated[int, Int32]` if it cannot. `id`, `organization_id`, a relation's `<name>_id`, hidden
+fields and `BigInt` or `Int32` fields are never named. A key is still GraphQL `Int` when the model has no
+[public id](#public-ids): see [Known limitations](limitations.md#graphql).
+
+A value GraphQL's `Int` cannot hold is never cut short or sent as a float. Sent in, it is refused
+(`bad_request`, "Argument 'count': an Int is a whole number from -2147483648 to 2147483647"). Sent out, the
+field fails with `internal_error` and "The value of Ledger.count does not fit Int", and the server logs a
+warning naming the field. REST, MCP and the WebSocket send a plain `int` of any size as a number.
+
+How each door reads and writes a `Decimal` is in [Numbers on each door](architecture/doors.md#numbers-on-each-door).
 
 ### Field options
 
@@ -300,9 +371,9 @@ A public id declared on a base is inherited like any field: declare
 `uid` instead of generating one. Other unique fields of a tenant model are unique per organization,
 but a public id is unique across the whole table; see [Public ids](#public-ids).
 
-## Adding fields to User, Organization and Membership
+## Adding fields to Bast's own models
 
-`User` (the [`auth`](features/auth.md) feature), `Organization` and `Membership` (the
+`User` (the [`auth`](features/auth.md) feature), `Organization`, `Membership` and `Invitation` (the
 [`organizations`](features/organizations.md) feature) are Bast's models, and you cannot subclass them. You can
 add columns to their tables: declare the fields on an abstract model, and attach it with
 `Bast(model_extensions=...)`.
@@ -349,17 +420,36 @@ app = Bast(
 
 The `users` table now has `is_test` and `phone_number`, `organizations` has `created_by_id` and
 `onboarding_step`, and `memberships` has `all_locations` and `last_active_at`. Run `panther migration:create`
-to add them. A value can also be a tuple or list of abstract models: their fields come after the model's own,
-in that order.
+to add them.
+
+`Invitation` takes an extension the same way, for what your app records about an invitation before it is
+accepted:
+
+```python
+from bast import Model, field
+
+
+class InvitationFields(Model, abstract=True):
+    all_locations: bool = True
+    note: str | None = field(default=None, hidden=True, max_length=200)
+```
+
+Attach it with `model_extensions={..., Invitation: InvitationFields}`, `Invitation` imported from
+`bast.organizations.models`. `invite_member` saves each new invitation with these defaults; set the fields in your
+own action afterwards. To link an invitation to many records (the warehouses the new member will work in), see
+[Linking to an organization's records](#linking-to-an-organizations-records).
+
+A value of `model_extensions` can also be a tuple or list of abstract models: their fields come after the
+model's own, in that order.
 
 There is no `config/app.py` setting for this: that file is read before your models are imported. Pass the
 argument to `Bast()`; `panther run` and the migrations load that app, so both see it.
 
 ### Rules for extension fields
 
-- **The keys are `User`, `Organization` and `Membership` themselves**, imported from `bast.auth.models` and
-  `bast.organizations.models`. Any other key is refused. `User` needs the `auth` feature, `Organization` and
-  `Membership` need `organizations`, and all three need `database`:
+- **The keys are `User`, `Organization`, `Membership` and `Invitation` themselves**, imported from
+  `bast.auth.models` and `bast.organizations.models`. Any other key is refused. `User` needs the `auth` feature,
+  `Organization`, `Membership` and `Invitation` need `organizations`, and all of them need `database`:
   `model_extensions: User needs the 'auth' feature, which is off`.
 - **A value is an abstract model** (`class X(Model, abstract=True)`). A concrete model, a plain class, or one
   model attached twice to the same key is refused.
@@ -368,7 +458,8 @@ argument to `Bast()`; `panther run` and the migrations load that app, so both se
   `User.email (from AccountFields): User already has email; an extension adds new fields only`.
 - **Every field is nullable or has a default.** Bast creates these rows itself, and knows nothing of your
   fields: `register` (a user, and with `organizations` an organization and a membership), `accept_invitation`
-  (a user, and a membership), `panther users:grant` (a membership) and the test seed `client.users.create`. A
+  (a user, and a membership), `invite_member` (an invitation), `panther users:grant` (a membership) and the test
+  seed `client.users.create`. A
   `NOT NULL` field without a default, such as `phone: str`, is refused, and so is a belongs-to without `| None`:
   `User.phone (from AccountFields): an extension field must be nullable or have a default, because Bast creates
   User rows itself`.
@@ -381,7 +472,8 @@ argument to `Bast()`; `panther run` and the migrations load that app, so both se
   column counts as its own. The check is best effort: its SQL is read word by word, outside quoted strings
   (with and without backslash escapes), so `status` in `tier <> 'status'` is fine, but a function or keyword
   spelled like one of the model's columns is refused too, and SQL it cannot read as words is not checked.
-- **No `organization_id`.** All three models are shared by every organization, so it is refused.
+- **No `organization_id`.** `User` and `Organization` are shared by every organization, and `Membership` and
+  `Invitation` already have one, so it is refused.
 - **A belongs-to can point at a global model or another of Bast's models** (`created_by: User | None` above),
   but not at a model whose rows belong to one organization: a tenant model, or a global model with an
   `organization_id` or a belongs-to `Organization` (`Membership`, `ApiKey`, `Invitation`, or one of yours). See
@@ -389,8 +481,8 @@ argument to `Bast()`; `panther run` and the migrations load that app, so both se
   target's own declaration: a direct `organization_id` or belongs-to `Organization`. A target that reaches one
   organization only through another model (a global `Badge` with `membership: Membership`, say) is not refused, so
   check such links yourself.
-- **No `on_delete="cascade"`.** Deleting one row it points at would delete `User`, `Organization` or
-  `Membership` rows, which every organization shares: `Organization.created_by (from OrganizationFields):
+- **No `on_delete="cascade"`.** Deleting one row it points at would delete rows of these tables, which every
+  organization shares: `Organization.created_by (from OrganizationFields):
   on_delete='cascade' is refused: deleting one User would delete Organization rows, which every organization
   shares; use on_delete='set_null' or on_delete='restrict'`. Use `set_null` or `restrict`.
 - **A plain `<name>_id: int` column is not checked.** It is a number with no foreign key, so none of the
@@ -456,9 +548,9 @@ The fields are fields of the model, in code and on every door:
 - **As attributes.** `user.is_test` works on any loaded `User`. Your type checker does not know about it, so
   write `cast(AccountFields, user).is_test` for pyright.
 - **In queries.** `User.query().where(is_test=True)`, `order_by("onboarding_step")` and the rest take them
-  like any field. `User`, `Organization` and `Membership` are shared by every organization, so their queries
+  like any field. `User`, `Organization`, `Membership` and `Invitation` are global models, so their queries
   are not scoped to the caller's organization: an action must filter by `ctx.organization_id` itself, as below.
-- **In your actions' outputs.** An action that returns a `User`, a `Membership` or a list of them shows the
+- **In your actions' outputs.** An action that returns a `User`, a `Membership`, an `Invitation` or a list of them shows the
   fields on REST, GraphQL and MCP. A field declared `hidden=True` is never shown.
 
 ```python
@@ -490,7 +582,7 @@ def is_test_account(user: User) -> bool:
     return cast(AccountFields, user).is_test
 ```
 
-Bast's own outputs keep their shape: `list_members`, the tokens `register` and `login` answer, and the API-key
+Bast's own outputs keep their shape: `list_members`, what `invite_member` answers, the tokens `register` and `login` answer, and the API-key
 listings show none of your fields. Loading your fields with the caller (`ctx.user`, `ctx.membership`), and a
 `membership_check` that receives the `Membership`, come in a later release. Until then, load the row in your
 action: `await User.find_or_fail(int(ctx.actor.id))`.
@@ -511,7 +603,7 @@ class Warehouse(Model):
 
 
 class MembershipLocation(Model):
-    membership: Membership
+    membership: Membership | None = field(on_delete="set_null")
     warehouse: Warehouse
 
     class Meta:
@@ -520,7 +612,11 @@ class MembershipLocation(Model):
 
 `MembershipLocation` is a tenant model, so Bast scopes it to the caller's organization like any other, and
 puts `organization_id` first in the index (the generated name would pass the 63-character limit, hence
-`name=`). A tenant model may point at `Membership`, which is global. An action reads it like this:
+`name=`). A tenant model may point at `Membership`, which is global. Make that link `| None` with
+`on_delete="set_null"`: `remove_member` deletes the membership, and a link that must point at a row (the default,
+which refuses the delete) would make the removal fail on the databases that enforce foreign keys. With
+`set_null` the link is emptied instead, on every database (Bast runs the action where the database does not).
+A tenant model cannot `cascade` to a global model. An action reads it like this:
 
 ```python
 from typing import cast
@@ -549,6 +645,43 @@ class OpenWarehouse(Action):
             raise PolicyDenied("You do not work in this warehouse")
         return warehouse
 ```
+
+An invitation links the same way, so the warehouses are chosen when the member is invited. `set_null` for the
+same reason: removing a member deletes the unaccepted invitations sent to them or by them, and suspending one
+deletes those they sent. An accepted invitation stays, with its links.
+
+```python
+from bast import Index, Model, field
+from bast.organizations.models import Invitation
+
+
+class InvitationWarehouse(Model):
+    invitation: Invitation | None = field(on_delete="set_null")
+    warehouse: Warehouse
+
+    class Meta:
+        indexes = [Index("invitation_id", "warehouse_id", unique=True, name="uq_invitation_warehouses_pair")]
+```
+
+**A link stays inside its organization.** `Membership` and `Invitation` are global models, but each row belongs
+to one organization (its `organization_id`). When a tenant row such as a `MembershipLocation` or an
+`InvitationWarehouse` is saved, Bast checks that the membership or invitation it points at is of the row's own
+organization, the caller's. A link to another organization's membership or invitation is refused as if that
+row did not exist: `InvalidInput`, `invitation_id: no Invitation with id 7`, and nothing is written.
+
+- **When it runs:** when the row is created and whenever the link changes, on `save()` and on any other flush of
+  the session, whether you set the id or assign the record. A record you build in the same save
+  (`InvitationWarehouse(invitation=Invitation(...))`) must be of the caller's organization too. It costs one
+  indexed read per link written.
+- **What it covers:** any global model of yours that declares an `organization_id` or a belongs-to
+  `Organization` (whatever its name: `home: Organization` is checked by `home_id`), not only Bast's. A row whose
+  organization is NULL (a record every organization shares) is no row of the caller's organization, so a tenant
+  row cannot link to it.
+- **What it does not cover:** a global row's own links (it belongs to no organization to compare); a target
+  moved to another organization after the link was written (nothing re-checks the link; Bast's own actions never
+  move a membership or an invitation); and, like the tenant scope itself, what does not go through Bast's model
+  API: raw SQL and statements you build on the session write what you give them (see
+  [Limitations](limitations.md)).
 
 The other direction, a `warehouse: Warehouse | None` on the `Membership` extension, is refused when the app
 starts. `Membership` is shared by every organization, so nothing would keep the link inside one: a membership of

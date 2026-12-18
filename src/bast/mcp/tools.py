@@ -6,6 +6,8 @@ from typing import Annotated, Any, Final, cast, get_args, get_origin
 
 from mcp.types import Tool, ToolAnnotations
 from pydantic import TypeAdapter
+from pydantic.json_schema import GenerateJsonSchema, JsonSchemaValue
+from pydantic_core import core_schema
 
 from bast.actions import ActionSpec, runs_with
 from bast.errors import ConfigurationError
@@ -47,6 +49,15 @@ def check_tools(specs: Iterable[ActionSpec], features: frozenset[str]) -> tuple[
     return served
 
 
+class ToolJsonSchema(GenerateJsonSchema):
+    """The JSON Schema generator of the tool schemas: a `Decimal` is `{"type": "string", "format": "decimal"}`, in
+    input and output alike, wherever it stands (an action's parameter, a model's field, an app's own Pydantic
+    model, a list). Pydantic's own input schema is `anyOf [number, string]`, which tells a client a float will do."""
+
+    def decimal_schema(self, schema: core_schema.DecimalSchema) -> JsonSchemaValue:
+        return {"type": "string", "format": "decimal"}
+
+
 def tool_definitions(specs: Sequence[ActionSpec]) -> list[Tool]:
     """What `tools/list` tells a client about each marked action in `specs`, in order: its name, its
     `tool_description` (else its docstring), its input model's JSON Schema, and the hints Bast knows."""
@@ -54,7 +65,7 @@ def tool_definitions(specs: Sequence[ActionSpec]) -> list[Tool]:
         Tool(
             name=spec.name,
             description=spec.tool_description or spec.description,
-            input_schema=spec.input_model.model_json_schema(),
+            input_schema=spec.input_model.model_json_schema(schema_generator=ToolJsonSchema),
             output_schema=_output_schema(spec),
             annotations=_hints(spec),
         )
@@ -89,7 +100,8 @@ def _output_schema(spec: ActionSpec) -> dict[str, Any] | None:
     """The JSON Schema of what the tool returns (its serialization shape), when it declares one."""
     if not declares_output_schema(spec):
         return None
-    return _inline_root_ref(TypeAdapter(_root(spec.output_type)).json_schema(mode="serialization"))
+    adapter = TypeAdapter(_root(spec.output_type))
+    return _inline_root_ref(adapter.json_schema(mode="serialization", schema_generator=ToolJsonSchema))
 
 
 _LOCAL_DEFS: Final = "#/$defs/"

@@ -1,16 +1,40 @@
 """Actions declare themselves; their ActionSpec is derived from the class and `handle`'s signature."""
 
+import inspect
+from dataclasses import dataclass
 from decimal import Decimal
-from typing import Any
+from typing import Annotated, Any, Optional, TypedDict
 
 import pytest
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 from bast import Action, Context
 from bast.actions import ActionSpec, registry, spec_for
 from bast.errors import ConfigurationError
+from bast.types import AsString
 from tests.support.shop_actions import ApproveOrder, Checkout, CountOrders, CreateOrderNote
 from tests.support.shop_models import Customer, Order
+
+
+class _IntShown(BaseModel):
+    """A nested model holding `AsString` on an `int`."""
+
+    count: Annotated[int, AsString]
+
+
+class _IntShownDict(TypedDict):
+    count: Annotated[int, AsString]
+
+
+@dataclass
+class _IntShownClass:
+    count: Annotated[int, AsString]
+
+
+class _DecimalShown(BaseModel):
+    """A nested model holding `AsString` on a `Decimal`."""
+
+    amount: Annotated[Decimal, AsString]
 
 
 def test_spec_from_signature() -> None:
@@ -119,8 +143,9 @@ def test_bad_handle_signatures_raise() -> None:
     async def id_clash(self: Any, ctx: Context, order: Order, order_id: int) -> None: ...
     def not_async(self: Any, ctx: Context) -> None: ...
 
-    for handle in (star_args, star_kwargs, unannotated, no_return, no_ctx, list_of_models, model_with_default,
-                   id_clash, not_async):
+    handles: list[Any] = [star_args, star_kwargs, no_return, no_ctx, list_of_models, model_with_default, id_clash, not_async]
+    handles.append(unannotated)  # pyright: ignore[reportUnknownArgumentType]  (the missing annotation under test)
+    for handle in handles:
         with pytest.raises(ConfigurationError):
             _declare(handle)
     with pytest.raises(ConfigurationError, match="handle"):
@@ -167,7 +192,7 @@ def test_an_action_name_longer_than_the_audit_column_is_refused_at_declaration(l
     long_name = "a" * length
 
     def declare() -> None:
-        class Long(Action):
+        class Long(Action):  # pyright: ignore[reportUnusedClass]
             """A long name."""
 
             policy = "public"
@@ -195,3 +220,54 @@ def test_a_follow_up_label_longer_than_the_audit_column_is_refused() -> None:
     Unauthenticated().after_rollback(work, actor=system("t"), label="x" * 200)
     with pytest.raises(ConfigurationError, match="200"):
         Unauthenticated().after_rollback(work, actor=system("t"), label="x" * 201)
+
+
+type _ShownTree = list[_ShownTree | Annotated[int, AsString]]
+
+
+_SHOWN_WRONG: list[Any] = [
+    Annotated[int, AsString],
+    Annotated[str, AsString],
+    list[Annotated[int, AsString]],
+    Optional[Annotated[int, AsString]],  # noqa: UP045  (`|` on an `Annotated` alias is no type to the checker)
+    _IntShown,
+    _IntShownDict,
+    _IntShownClass,
+    list[_IntShown],
+    _ShownTree,
+]
+
+
+@pytest.mark.parametrize(
+    "annotation",
+    _SHOWN_WRONG,
+    ids=["int", "str", "list", "optional", "model-field", "typeddict-key", "dataclass-field", "list-of-models",
+         "recursive-alias"],
+)
+@pytest.mark.parametrize("position", ["parameter", "result"])
+def test_as_string_on_anything_but_a_decimal_is_refused(annotation: Any, position: str) -> None:
+    """`AsString` marks a `Decimal` only, as on a model field: on an `int` an action would be a GraphQL `String` while
+    the other doors send the number."""
+
+    async def handle(self: Any, ctx: Context, *rest: Any) -> Any: ...
+
+    params = [inspect.Parameter(name, inspect.Parameter.POSITIONAL_OR_KEYWORD) for name in ("self", "ctx")]
+    if position == "parameter":
+        params.append(inspect.Parameter("value", inspect.Parameter.POSITIONAL_OR_KEYWORD))
+    handle.__signature__ = inspect.Signature(params)  # pyright: ignore[reportFunctionMemberAccess]
+    handle.__annotations__ = {"ctx": Context, "value": annotation, "return": None} if position == "parameter" else {
+        "ctx": Context, "return": annotation
+    }
+    with pytest.raises(ConfigurationError, match="AsString marks a Decimal only"):
+        _declare(handle, "ShownWrong")
+    assert "shown_wrong" not in registry
+
+
+def test_as_string_on_a_decimal_is_accepted() -> None:
+    async def handle(
+        self: Any, ctx: Context, value: Annotated[Decimal, AsString] | None, line: _DecimalShown
+    ) -> list[Annotated[Decimal, AsString]]: ...
+
+    _declare(handle, "ShownRight")
+    assert "shown_right" in registry
+    del registry["shown_right"]

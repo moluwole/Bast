@@ -283,7 +283,8 @@ curl -s -X POST localhost:8000/api/auth/members/remove -H "Authorization: Bearer
 Who can remove whom:
 
 - An **owner** can remove anyone except the last owner. An organization always keeps at least one owner,
-  even when two owners remove each other at the same moment.
+  even when two owners remove each other at the same moment. Only an owner whose account can sign in counts:
+  an inactive or soft-deleted user's owner membership is not one.
 - An **admin** can remove anyone except an owner. As with granting a role, that includes
   any role your app defines and ranks above `admin`: guard such a role with your own policy.
 - **No user can remove themselves.** Leaving an organization voluntarily is not supported yet.
@@ -586,8 +587,10 @@ the backfill refuses if other organizations already hold rows. The step-by-step 
 - **Your own fields on organizations and memberships.** Pass
   `Bast(model_extensions={Organization: OrganizationFields, Membership: MembershipFields})` to add columns to
   their tables. To link a membership to many of its organization's records (the warehouses a member works in),
-  use a tenant model with `membership: Membership`, the record, and a unique pair. Both are in
-  [Adding fields to User, Organization and Membership](../models.md#adding-fields-to-user-organization-and-membership).
+  use a tenant model with `membership: Membership`, the record, and a unique pair. `Invitation` takes an
+  extension too, and a tenant sibling links an invitation to many records the same way; Bast refuses a link to
+  another organization's membership or invitation. All of it is in
+  [Adding fields to Bast's own models](../models.md#adding-fields-to-basts-own-models).
 
 ### Your own membership check
 
@@ -667,8 +670,9 @@ app = Bast(membership_check=membership_check)
   next periodic re-check.
 - A member's [personal MCP tokens](mcp-tokens.md#what-cuts-a-token-off) stop working when their
   `Membership` row is deleted ([removing a member](#members)) or while it is not active
-  ([suspending them](#suspending-members)). An app that "removes" a member by changing their role or
-  soft-deleting the row leaves those tokens working: set the status instead.
+  ([suspending them](#suspending-members)). Soft-deleting the row (`soft_delete()`, or `remove_member` under
+  `DELETE_MODE=soft`) deletes them too. An app that "removes" a member by changing their role leaves those
+  tokens working: set the status instead.
 - An owner cannot be suspended, and a membership has one status: a member is suspended in the whole
   organization, not in part of it (use [your own check](#your-own-membership-check) for that). Only active
   owners count as the owner an organization must keep: `users:grant --organization` changes a role in place

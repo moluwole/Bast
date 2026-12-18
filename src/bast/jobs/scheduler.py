@@ -132,15 +132,17 @@ def _ignore(message: str) -> None:
 
 
 async def _organization_page(entry: Schedule, after: int) -> list[int]:
-    """The ids of up to `ORGANIZATION_PAGE` organizations with ids above `after`, in order."""
+    """The ids of up to `ORGANIZATION_PAGE` live organizations with ids above `after`, in order: a soft-deleted
+    organization gets no per-organization fire (restored, it gets the fires from then on)."""
     # Imported here: an app without a database (and SQLAlchemy) can still run the scheduler.
-    from sqlalchemy import select
+    from sqlalchemy import false, select
 
     from bast.organizations.models import Organization
 
     table = Organization.__table__
     async with context(actor=system(entry.actor_name), org=None, label="scheduler"):
-        statement = select(table.c.id).where(table.c.id > after).order_by(table.c.id).limit(ORGANIZATION_PAGE)
+        live = (table.c.id > after, table.c.is_deleted == false())
+        statement = select(table.c.id).where(*live).order_by(table.c.id).limit(ORGANIZATION_PAGE)
         result = await current_context().session.execute(statement)
         return [int(organization) for organization in result.scalars()]
 

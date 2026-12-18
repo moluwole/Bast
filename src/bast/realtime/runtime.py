@@ -428,10 +428,11 @@ class Realtime:
         """Whether the record `record_id` of `model` still exists, whoever may see it: read as the system in `org`
         (the published record's own organization), with no scope or policy. Asked only when a subscriber of that
         record could not re-read it, to tell a record they lost sight of from one deleted meanwhile; the answer
-        is never sent to anyone."""
+        is never sent to anyone. A soft-deleted record is gone too: its `deleted` message follows."""
         from sqlalchemy import select
 
         from bast._context import current_context, system
+        from bast.models.soft_delete import is_soft_delete
 
         async with open_context(
             actor=system("graphql.push"), org=org, via="websocket", label="graphql.push",
@@ -439,17 +440,29 @@ class Realtime:
             statement_timeout=self.statement_timeout,
         ):
             table = model.__table__
-            statement = select(table.c.id).where(table.c.id == record_id).limit(1)
+            conditions = [table.c.id == record_id]
+            if is_soft_delete(model):
+                # `== False`, not `false()`: this push-side module may import only `select` from SQLAlchemy
+                # (tests/architecture/test_doors.py). A SQL comparison: "= false", "= 0".
+                conditions.append(table.c.is_deleted == False)  # noqa: E712
+            statement = select(table.c.id).where(*conditions).limit(1)
             return (await current_context().session.execute(statement)).first() is not None
 
     def _recheck(self, published: dict[str, Any]) -> None:
         """Re-check, now, this process's connections of the actor a credential change names (in the
-        organization it names, when it names one)."""
+        organization it names, when it names one). With no actor, every connection acting in the organization it
+        names (a soft-deleted organization: one message for all of them, whoever the actor)."""
         actor_type, actor_id = published.get("actor_type"), published.get("actor_id")
-        if not isinstance(actor_type, str) or not isinstance(actor_id, str):
-            return
         organization = published.get("organization")
-        for connection in self.hub.of_actor(actor_type, actor_id):
+        if actor_type is None and actor_id is None:
+            if not isinstance(organization, int) or isinstance(organization, bool):
+                return
+            connections = self.hub.connections()
+        elif isinstance(actor_type, str) and isinstance(actor_id, str):
+            connections = self.hub.of_actor(actor_type, actor_id)
+        else:
+            return
+        for connection in connections:
             if organization is None or connection.caller.organization_id == organization:
                 connection.recheck_soon(force=True)
                 task = connection.rechecking  # the one just started, or the one running, which runs again

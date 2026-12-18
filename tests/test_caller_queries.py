@@ -39,7 +39,7 @@ from bast.organizations.request import resolve_stored_member
 from tests.conftest import ALL_FEATURES
 from tests.support import shop_actions as _shop_actions  # noqa: F401  # registers once, outside any snapshot
 from tests.support.caller_counts import CallerCounts, count_caller_queries
-from tests.support.membership_statements import caller_executions
+from tests.support.membership_statements import caller_executions, sqlite_plan
 
 SYSTEM = system("test")
 SECRET = SecretStr("caller-queries-tests-secret-key-at-least-32-bytes")
@@ -245,6 +245,59 @@ def test_every_membership_statement_is_built_once(app_all: Bast, kind: str, by_k
     (`account` by key), and a user the `auth` step already checked (`member`)."""
     statement = organization_request._statement(kind, by_key)  # pyright: ignore[reportPrivateUsage]
     assert organization_request._statement(kind, by_key) is statement  # pyright: ignore[reportPrivateUsage]
+
+
+_ACCOUNT_STATEMENT = (
+    "SELECT users.is_active, users.is_deleted, users.session_generation, memberships.role, memberships.organization_id "
+    "FROM users LEFT OUTER JOIN organizations ON organizations.id = :organization "
+    "AND organizations.is_deleted = false LEFT OUTER JOIN memberships ON memberships.user_id = users.id "
+    "AND memberships.organization_id = organizations.id AND memberships.status = :status_1 "
+    "AND memberships.is_deleted = false WHERE users.id = :user_id"
+)
+_MEMBER_STATEMENT = (
+    "SELECT memberships.role, memberships.organization_id "
+    "FROM memberships JOIN organizations ON organizations.id = memberships.organization_id "
+    "AND organizations.is_deleted = false WHERE memberships.user_id = :user_id "
+    "AND memberships.organization_id = :organization AND memberships.status = :status_1 "
+    "AND memberships.is_deleted = false"
+)
+
+
+@pytest.mark.parametrize(
+    ("kind", "by_key", "expected"),
+    [("account", False, _ACCOUNT_STATEMENT), ("account", True, _ACCOUNT_STATEMENT), ("member", False, _MEMBER_STATEMENT)],
+)
+def test_the_membership_statements_require_a_live_organization_and_membership(
+    app_all: Bast, kind: str, by_key: bool, expected: str
+) -> None:
+    """Still one statement (one round trip): the membership is joined to its organization, which must be live, and
+    must be active and live itself (17tnw2bu95x). The account outer-joins the live organization, then the live
+    membership, flat, so a deleted organization or membership reads as no membership, and the account is still
+    checked first."""
+    statement = organization_request._statement(kind, by_key)  # pyright: ignore[reportPrivateUsage]
+    assert " ".join(str(statement).split()) == expected
+
+
+@pytest.mark.parametrize("by_key", [False, True])
+def test_the_account_statement_probes_the_membership_by_its_unique_key_on_sqlite(app_all: Bast, by_key: bool) -> None:
+    """SQLite cannot flatten a join nested on the right of a LEFT JOIN: it would MATERIALIZE every live membership of
+    the organization per request. The flat joins probe one membership by (user_id, organization_id)."""
+    statement = organization_request._statement("account", by_key)  # pyright: ignore[reportPrivateUsage]
+    plan = sqlite_plan(statement, user_id=1, organization=1)
+    assert not any("MATERIALIZE" in step or step.startswith("SCAN") for step in plan), plan
+    assert any(step.startswith("SEARCH memberships USING") and "user_id=?" in step for step in plan), plan
+
+
+async def test_a_member_of_a_soft_deleted_organization_is_denied_after_one_query(app_all: Bast, world: World) -> None:
+    async with context(actor=SYSTEM, org=None):
+        await (await Organization.find_or_fail(world.org)).soft_delete()
+    headers = {**bearer(world.member), "X-Organization": str(world.org)}
+    async with _client(app_all) as client:
+        response, counts = await count_during(app_all, lambda: client.get("/api/orders", headers=headers))
+        key_response, key_counts = await count_during(app_all, lambda: client.get("/api/orders", headers={"X-API-Key": world.key}))
+    assert (response.status_code, key_response.status_code) == (403, 403)
+    assert (counts.caller_checkouts, counts.caller_statements) == (1, 1)
+    assert (key_counts.caller_checkouts, key_counts.caller_statements) == (1, 1)
 
 
 async def test_a_stored_member_binds_its_values_to_one_statement(app_all: Bast, world: World) -> None:

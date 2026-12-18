@@ -39,6 +39,11 @@ at once, and close (4442). Code that suspends a member another way, or an app wh
 (`Bast(membership_check=...)`) starts refusing someone, emits it too for an immediate close; otherwise the
 periodic re-check closes the connection within `REALTIME_RECHECK_INTERVAL`."""
 
+ORGANIZATION_DELETED: Final = "organization.deleted"
+"""Emitted (by `Organization._bast_soft_deleted`) when an organization is soft-deleted: `{"organization_id"}`. Every
+process re-checks every connection acting in that organization at once (one broker message for the organization),
+which closes them (4442): members' and API keys' alike."""
+
 PUBLISH_EVENT: Final = "bast.realtime.publish"
 """The internal event a publication travels as until its transaction commits."""
 
@@ -185,6 +190,16 @@ async def _member_removed(payload: dict[str, Any]) -> None:
         await _publish_recheck("user", str(user_id), organization)
 
 
+async def _organization_deleted(payload: dict[str, Any]) -> None:
+    """After the commit: every process re-checks every connection acting in the organization now (no actor)."""
+    from bast.hooks import get_hooks
+
+    organization = payload.get("organization_id")
+    runtime = get_hooks().realtime
+    if runtime is not None and isinstance(organization, int) and not isinstance(organization, bool):
+        await runtime.broker.publish({"kind": "recheck", "organization": organization})
+
+
 async def _publish_recheck(actor_type: object, actor_id: object, organization: int | None) -> None:
     from bast.hooks import get_hooks
 
@@ -201,3 +216,4 @@ register_builtin(PUBLISH_EVENT, _published)
 register_builtin(CREDENTIALS_CHANGED, _credentials_changed, first=True)
 register_builtin(MEMBER_REMOVED, _member_removed, first=True)
 register_builtin(MEMBER_SUSPENDED, _member_removed, first=True)
+register_builtin(ORGANIZATION_DELETED, _organization_deleted, first=True)

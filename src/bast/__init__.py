@@ -13,6 +13,7 @@ if TYPE_CHECKING:
     from bast.actions import Action, ActionSpec, ExtraInput
     from bast.app import Bast
     from bast.audit import AuditEntry
+    from bast.auth.stamps import CreatedBy, UserStamps
     from bast.errors import (
         BastError,
         ConfigurationError,
@@ -29,7 +30,7 @@ if TYPE_CHECKING:
     from bast.jobs import Job, Schedule, daily, every_minutes, hourly, monthly, weekly
     from bast._action_chain import ActionMiddleware, CallNext
     from bast.middleware import ActionCall, Middleware
-    from bast.models import Check, HasMany, Index, Lower, Model, Trigger, field
+    from bast.models import Check, HasMany, Index, Lower, Model, SoftDelete, TestFlag, Trigger, field
     from bast.models.query import Page, Query
     from bast.output_types import graphql_name
     from bast.notifications import InAppContent, MailContent, Notification, notify
@@ -38,6 +39,7 @@ if TYPE_CHECKING:
     from bast.problems import ErrorCodes, Problem, UserError, user_errors
     from bast.rate_limits import RateLimit
     from bast.settings import Settings
+    from bast.types import BigInt
     from bast.uploads import Accept, Upload
 
 __version__ = "2.0.0a1"
@@ -53,9 +55,11 @@ _EXPORTS: Final[dict[str, str]] = {
     "AuditEntry": "bast.audit",
     "Bast": "bast.app",
     "BastError": "bast.errors",
+    "BigInt": "bast.types",
     "CallNext": "bast._action_chain",
     "Check": "bast.models",
     "ConfigurationError": "bast.errors",
+    "CreatedBy": "bast.auth.stamps",
     "CredentialExpired": "bast.errors",
     "Context": "bast._context",
     "ExtraInput": "bast.actions",
@@ -81,10 +85,13 @@ _EXPORTS: Final[dict[str, str]] = {
     "RelationNotLoaded": "bast.errors",
     "Schedule": "bast.jobs",
     "Settings": "bast.settings",
+    "SoftDelete": "bast.models",
+    "TestFlag": "bast.models",
     "Trigger": "bast.models",
     "Unauthenticated": "bast.errors",
     "Upload": "bast.uploads",
     "UserError": "bast.problems",
+    "UserStamps": "bast.auth.stamps",
     "context": "bast._context",
     "daily": "bast.jobs",
     "every_minutes": "bast.jobs",
@@ -104,7 +111,9 @@ _EXPORTS: Final[dict[str, str]] = {
 
 
 # Modules backed by the database extra (SQLAlchemy): importing one without it names the extra to install.
-_DATABASE_MODULES: Final[frozenset[str]] = frozenset({"bast.models", "bast.models.query", "bast.audit"})
+_DATABASE_MODULES: Final[frozenset[str]] = frozenset(
+    {"bast.models", "bast.models.query", "bast.audit", "bast.auth.stamps"}
+)
 
 
 def __getattr__(name: str) -> Any:
@@ -140,9 +149,11 @@ __all__ = [
     "AuditEntry",
     "Bast",
     "BastError",
+    "BigInt",
     "CallNext",
     "Check",
     "ConfigurationError",
+    "CreatedBy",
     "CredentialExpired",
     "Context",
     "ErrorCodes",
@@ -168,10 +179,13 @@ __all__ = [
     "RelationNotLoaded",
     "Schedule",
     "Settings",
+    "SoftDelete",
+    "TestFlag",
     "Trigger",
     "Unauthenticated",
     "Upload",
     "UserError",
+    "UserStamps",
     "__version__",
     "context",
     "daily",

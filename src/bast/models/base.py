@@ -71,6 +71,7 @@ from bast.models.fields import (
     literal_values,
     server_utc_now,
     string_type,
+    unwrap_field,
     unwrap_optional,
 )
 
@@ -135,6 +136,10 @@ class ModelInfo:
     """`Meta.cached`: the cache of the generated `list` and `get`, by operation."""
     subscriptions: tuple[Literal["created", "updated", "deleted"], ...] = ()
     """`Meta.subscriptions`: the changes a client may subscribe to over GraphQL."""
+    stamps: frozenset[str] = frozenset()
+    """The belongs-to relations stamped with the acting user at the flush (`created_by`, `updated_by`): the names
+    every class in the model's MRO lists in `__bast_stamps__` (`bast.auth.CreatedBy`, `bast.auth.UserStamps`), each
+    checked to be a nullable belongs-to to `User` with `on_delete="set_null"`. Never a door input (`bast.crud`)."""
     search: "SearchSpec | None" = None
     """`Meta.search`: what is searched, filtered and faceted, checked at declaration."""
     declared_public_id: str | None = None
@@ -728,6 +733,7 @@ def _declare(cls: type[Model], *, abstract: bool = False) -> None:
     record = own_entries(cls)  # before the defaults are removed below
     entries = collect(cls, is_abstract_model=is_abstract, is_model=lambda klass: issubclass(klass, Model), evaluate=_evaluate)
     fields, relations, search, table_schema = _parse(cls, entries, meta, abstract=abstract)
+    stamps = _stamps(cls, fields, relations)
 
     # Everything is validated: record the declaration (`registry.configure()` builds a concrete model's table).
     for entry in record:
@@ -750,11 +756,55 @@ def _declare(cls: type[Model], *, abstract: bool = False) -> None:
         tools=meta.tools,
         cached=meta.cached,
         subscriptions=meta.subscriptions,
+        stamps=stamps,
         search=search,
         declared_public_id=meta.public_id,
         table_schema=table_schema,
     )
     registry.register(cls)
+
+
+_stamp_target: "type[Model] | None" = None
+"""Bast's built-in user (`bast.auth.models.User`), which every stamp references: set by `register_stamp_target` when
+that class is declared, since this layer never imports auth. Matched by identity, never by name: an app's own model
+called `User` is not it."""
+
+
+def register_stamp_target(model: "type[Model]") -> None:
+    """Record `model` as the one class a stamp may reference (`bast.auth.models` calls it for its `User`)."""
+    global _stamp_target
+    _stamp_target = model
+
+
+def _is_stamp_target(target_name: str) -> bool:
+    """Whether the model declared as `target_name` is Bast's built-in user itself (`register_stamp_target`)."""
+    return _stamp_target is not None and registry.models.get(target_name) is _stamp_target
+
+
+def _stamps(cls: type, fields: dict[str, FieldSpec], relations: "dict[str, Relation]") -> frozenset[str]:
+    """The stamps `cls` declares or inherits (every `__bast_stamps__` in its MRO), each checked to be a nullable
+    belongs-to to Bast's built-in `User` (by identity) with `on_delete="set_null"`: a stamp holds a user's id, or
+    nothing once that user is gone."""
+    names = frozenset[str]().union(
+        *(cast("frozenset[str]", vars(klass).get("__bast_stamps__", frozenset[str]())) for klass in cls.__mro__)
+    )
+    for name in sorted(names):
+        relation = relations.get(name)
+        where = f"{cls.__name__}.{name}"
+        if relation is None and name not in fields:
+            raise ConfigurationError(f"{where}: __bast_stamps__ names a stamp with no such field")
+        if (
+            relation is None
+            or relation.kind != "belongs_to"
+            or not relation.nullable
+            or relation.on_delete != "set_null"
+            or not _is_stamp_target(relation.target_name)
+        ):
+            raise ConfigurationError(
+                f"{where}: a stamp must be a nullable belongs-to to Bast's built-in User (bast.auth.User) with "
+                f"on_delete='set_null': declare it `{name}: User | None = field(on_delete=\"set_null\")`"
+            )
+    return names
 
 
 def _where(cls: type, entry: Entry, *, extension: bool = False) -> str:
@@ -827,9 +877,10 @@ def _parse(
             continue
 
         try:
-            inner, nullable = unwrap_optional(annotation)
-        except UnsupportedType:
-            raise ConfigurationError(f"{where}: unsupported field type {raw!r}") from None
+            inner, nullable, marker = unwrap_field(annotation)
+        except UnsupportedType as exc:
+            why = f": {exc}" if str(exc) else ""
+            raise ConfigurationError(f"{where}: unsupported field type {raw!r}{why}") from None
 
         target_name = _model_name(where, inner)
         if target_name is not None:
@@ -907,6 +958,7 @@ def _parse(
             read_only=options.hidden if options.read_only is None else options.read_only,
             hidden=options.hidden,
             requires=options.requires,
+            api_type=None if marker is None else marker.kind,
         )
 
     clashes = (set(fields) & set(relations)) | (set(fields) & reserved)
@@ -1003,7 +1055,13 @@ def build_table(model: type[Model], metadata: MetaData) -> Table:
         # A tenant model's public id is unique across the whole table: its column's own key (`_columns`).
         if spec.unique and (spec.nullable or (info.tenant and spec.name != info.public_id)):
             keys.append(("organization_id", spec.name) if info.tenant else (spec.name,))
-    server_defaults: dict[str, str] = {**getattr(model, "_bast_server_defaults", {}), **info.extension_server_defaults}
+    # Every class's own, nearest last: composed mixins (`SoftDelete`, `TestFlag`) each add theirs.
+    server_defaults: dict[str, str] = {
+        name: value
+        for klass in reversed(model.__mro__)
+        for name, value in cast(dict[str, str], vars(klass).get("_bast_server_defaults", {})).items()
+    }
+    server_defaults.update(info.extension_server_defaults)  # an app's extensions add theirs after
     table = Table(
         info.table_name, metadata, *_columns(info.fields, info.tenant, keyed, server_defaults, public_id=info.public_id),
         sqlite_autoincrement=True

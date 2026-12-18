@@ -12,8 +12,9 @@ Naming (fields and arguments are camelCase: `customer_id` -> `customerId`):
 their record parameters as `<param>Id`. Two fields or types with the same name are a
 `ConfigurationError` when the schema is built.
 
-Types: a model is an object type named after it, with its output fields (`Decimal` as `String`,
-datetimes as `DateTime` in the REST spelling, JSON dicts as `JSON`, `Literal` as `String`), plus a
+Types: a model is an object type named after it, with its output fields (`Decimal` as the `Decimal` scalar,
+`bast.types.BigInt` as the `BigInt` scalar, `int` as `Int`, `AsString` as `String`, datetimes as `DateTime` in
+the REST spelling, JSON dicts as `JSON`, `Literal` as `String`), plus a
 field per relation whose target model is itself served through `get` or `list`: belongs-to as a
 nullable object, has-many as a nullable list (at most `max_page_size` records, by id). Every
 root field is nullable, so one failing field never erases its siblings' data. An action returning `None` answers `true`.
@@ -38,6 +39,15 @@ follow stays `JSON` whole, dumped as REST dumps it: a custom serializer, a name 
 GraphQL name, a camelCase clash, a renamed dataclass or TypedDict field. So do unions of several
 classes, and every other result that is not a model, a page or a scalar. A type name taken twice
 is a `ConfigurationError`.
+
+Numbers: `Decimal` is sent as a decimal string, never with an exponent (`format(d, "f")`), and takes a decimal
+string or an integer; a float, as a literal or a variable, is refused. `BigInt` is sent as a string of base-10
+digits and takes one or an integer, within 64 bits. `Int` stays graphql-core's 32-bit scalar. A value one of them
+refuses is `bad_request` with the rule after the argument or variable it came in ("Argument 'total': a Decimal is a
+decimal string or an integer"), never the value (`_refusal_message`). A result `Int` or `BigInt` cannot hold fails
+its field as `internal_error`, "The value of <Type.field> does not fit Int" (or `BigInt`), logged as a warning with the
+coordinate only (`_Schema.process_errors`). When the app serves this door, each model field declared plain `int`
+logs a warning once per process (`_warn_plain_int`): keys, hidden fields, `BigInt` and `Int32` are left out.
 
 Input types: an argument annotated with a Pydantic model (not a Bast model, not a `RootModel`) or a
 `TypedDict` is an input object type named `<ClassName>Input` (`list[CheckoutItem]` ->
@@ -121,7 +131,7 @@ from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import date, datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from uuid import UUID
 from tempfile import SpooledTemporaryFile
 from typing import (
@@ -147,13 +157,23 @@ from weakref import WeakKeyDictionary
 import strawberry
 from cross_web import HTTPException as StrawberryHTTPException
 from graphql import (
+    BREAK,
     FieldNode,
     FragmentSpreadNode,
     GraphQLError,
     InlineFragmentNode,
+    IntValueNode,
+    Node,
     OperationDefinitionNode,
     SelectionSetNode,
+    StringValueNode,
+    TokenKind,
+    TypeInfo,
+    TypeInfoVisitor,
     ValidationRule,
+    VariableDefinitionNode,
+    Visitor,
+    visit,
 )
 from cross_web import AsyncHTTPRequestAdapter
 from pydantic_core import PydanticSerializationError
@@ -196,10 +216,21 @@ from bast.doors import (
 from bast.errors import BastError, Busy, ConfigurationError, InvalidInput, TooLarge, public_code
 from bast.hooks import Caller, get_hooks
 from bast.json_depth import too_deep, too_deep_message
+from bast.types import BIGINT_MAX, BIGINT_MIN, INT32_MAX, INT32_MIN, ApiMarker, api_marker, bigint_text, parse_bigint
 from bast.output_types import bare, contains_object_output, has_serializer, is_object_output, object_fields, reshapes, serializes_itself
 from bast.output_types import typeddict_required_keys, valid_graphql_name
 from bast.output_types import is_typeddict as _is_typeddict
-from bast.serialization import ResultMismatch, json_values, not_utf8, result_mismatch, to_jsonable
+from bast.serialization import (
+    DECIMAL_TEXT_MOST,
+    JsonRenderer,
+    ResultMismatch,
+    decimal_text_length,
+    holds_bigint,
+    json_values,
+    not_utf8,
+    result_mismatch,
+    to_jsonable,
+)
 from bast.settings import Settings
 from bast.subscriptions import subscription
 from bast.uploads.multipart import (
@@ -292,7 +323,140 @@ def _serialize_upload(value: object) -> NoReturn:
     raise TypeError("An upload is an input only")
 
 
+class ScalarRefused(ValueError):
+    """A value one of Bast's scalars refuses: the scalar's name and the rule it broke. Neither holds the value sent.
+    The client is told the rule with the argument or variable it came in (`_refusal_message`)."""
+
+    def __init__(self, scalar: str, reason: str) -> None:
+        super().__init__(reason)
+        self.scalar = scalar
+        self.reason = reason
+
+
+class ScalarUnfit(TypeError):
+    """A result one of Bast's scalars cannot represent (a `BigInt` past 64 bits): the scalar's name only. Its field
+    fails as an internal error naming the field's schema coordinate (`_Schema.process_errors`)."""
+
+    def __init__(self, scalar: str) -> None:
+        super().__init__(f"A value does not fit {scalar}")
+        self.scalar = scalar
+
+
+_INT_RULE: Final = f"an Int is a whole number from {INT32_MIN} to {INT32_MAX}"
+_INT_REFUSED: Final = "Int cannot represent"
+"""How graphql-core's own `Int` (`graphql.type.scalars`) begins every refusal, of an argument, a variable or a
+result. `Int` stays graphql-core's (a type named `Int` cannot be redefined), so its refusals are recognised by this
+wording, which holds no part of the value (`_int_refused`); a test calling graphql-core pins it."""
+
+
+def _int_refused(error: GraphQLError) -> bool:
+    """Whether `error` is graphql-core's `Int` refusing a value: its `original_error` chain ends in a
+    `GraphQLError` (no other exception under it) that has no `extensions` (graphql-core's own refusal never has any;
+    a resolver's client error does) and whose message begins `_INT_REFUSED`."""
+    last = error
+    while isinstance(last.original_error, GraphQLError):
+        last = last.original_error
+    return last.original_error is None and not last.extensions and last.message.startswith(_INT_REFUSED)
+
+
+_INT_WARNED: Final[set[str]] = set()
+"""The fields already warned about (`_warn_plain_int`), by module, qualified model name and field: a field is
+named once per process, and a model of the same name in another module is named too."""
+
+
+def _warn_plain_int(model: "type[Model]", name: str) -> None:
+    """Warn, once per process, that a field the app declared plain `int` (a 64-bit column) is GraphQL `Int` (32 bits).
+    Keys (`id`, `organization_id`, `<relation>_id`) are not the app's declaration and are left out; `BigInt` and
+    `Int32` are how the app answers the warning."""
+    key = f"{model.__module__}.{model.__qualname__}.{name}"
+    if key in _INT_WARNED:
+        return
+    _INT_WARNED.add(key)
+    logger.warning(
+        "%s is a 64-bit int shown as GraphQL Int (32 bits): declare it bast.types.BigInt, or Int32 to accept the limit",
+        f"{model.__name__}.{name}",
+    )
+
+
+_DECIMAL_RULE: Final = "a Decimal is a decimal string or an integer"
+
+
+_DECIMAL_TOO_LONG: Final = f"a Decimal is at most {DECIMAL_TEXT_MOST} characters written out, without an exponent"
+_INT_BITS_MOST: Final = 3322
+"""The bit length past which an integer has more than `DECIMAL_TEXT_MOST` digits (`2**3322` has 1,001): an integer
+argument longer is refused before `str` writes it."""
+
+
+def _parse_decimal(value: object) -> str:
+    """A `Decimal` argument: an integer, or a string `Decimal` reads and that is finite, as sent; at most
+    `DECIMAL_TEXT_MOST` characters written out (`decimal_text_length`, computed without writing it)."""
+    if isinstance(value, int) and not isinstance(value, bool):
+        if value.bit_length() > _INT_BITS_MOST or len(text := str(value)) > DECIMAL_TEXT_MOST:
+            raise ScalarRefused("Decimal", _DECIMAL_TOO_LONG)
+        return text
+    if isinstance(value, str):
+        try:
+            read = Decimal(value)
+        except InvalidOperation:
+            read = None
+        if read is not None and read.is_finite():
+            if decimal_text_length(read) > DECIMAL_TEXT_MOST:
+                raise ScalarRefused("Decimal", _DECIMAL_TOO_LONG)
+            return value
+    raise ScalarRefused("Decimal", _DECIMAL_RULE)
+
+
+def _parse_decimal_literal(node: Any, variables: Mapping[str, Any] | None = None) -> str:
+    if isinstance(node, IntValueNode | StringValueNode):  # an integer literal's digits, kept as text
+        return _parse_decimal(node.value)
+    raise ScalarRefused("Decimal", _DECIMAL_RULE)
+
+
+def _serialize_decimal(value: object) -> str:
+    """A `Decimal` result, never with an exponent; a string is a result already in REST's spelling. A value longer
+    than `DECIMAL_TEXT_MOST` written out is `ScalarUnfit` (an internal error naming the field, not the value)."""
+    if isinstance(value, str):
+        try:
+            value = Decimal(value)
+        except InvalidOperation:
+            raise TypeError("Expected a Decimal") from None
+    if isinstance(value, Decimal) and value.is_finite():
+        if decimal_text_length(value) > DECIMAL_TEXT_MOST:
+            raise ScalarUnfit("Decimal")
+        return format(value, "f")
+    raise TypeError(f"Expected a Decimal, got {type(value).__name__}")
+
+
+_BIGINT_RULE: Final = f"a BigInt is a whole number from {BIGINT_MIN} to {BIGINT_MAX}, as a string or an integer"
+
+
+def _parse_bigint(value: object) -> int:
+    """A `BigInt` argument: an integer, or a string of base-10 digits, within 64 bits (`bast.types.parse_bigint`)."""
+    try:
+        return parse_bigint(value)
+    except ValueError:
+        raise ScalarRefused("BigInt", _BIGINT_RULE) from None
+
+
+def _parse_bigint_literal(node: Any, variables: Mapping[str, Any] | None = None) -> int:
+    if isinstance(node, IntValueNode | StringValueNode):  # an integer literal's digits, read as a string's
+        return _parse_bigint(node.value)
+    raise ScalarRefused("BigInt", _BIGINT_RULE)
+
+
+def _serialize_bigint(value: object) -> str:
+    """A `BigInt` result: an `int` in range as base-10 digits; a string of digits is a result already in REST's spelling."""
+    if isinstance(value, int | str) and not isinstance(value, bool):
+        try:
+            return bigint_text(parse_bigint(value))
+        except ValueError:
+            pass
+    raise ScalarUnfit("BigInt")
+
+
 DateTimeScalar = NewType("DateTimeScalar", str)
+BigIntScalar = NewType("BigIntScalar", int)
+DecimalScalar = NewType("DecimalScalar", str)
 DateScalar = NewType("DateScalar", str)
 UploadScalar = NewType("UploadScalar", object)
 
@@ -302,6 +466,20 @@ _SCALARS: Final[dict[object, ScalarDefinition]] = {
         description="An ISO-8601 date and time with its offset (UTC as `Z`).",
         serialize=_passthrough_text,
         parse_value=_parse_text,
+    ),
+    DecimalScalar: strawberry.scalar(
+        name="Decimal",
+        description="A decimal number as a string (`\"12.50\"`), or an integer; never a float.",
+        serialize=_serialize_decimal,
+        parse_value=_parse_decimal,
+        parse_literal=_parse_decimal_literal,
+    ),
+    BigIntScalar: strawberry.scalar(
+        name="BigInt",
+        description="A 64-bit integer (-2^63 to 2^63 - 1) as a string of digits (`\"9223372036854775807\"`), or an integer.",
+        serialize=_serialize_bigint,
+        parse_value=_parse_bigint,
+        parse_literal=_parse_bigint_literal,
     ),
     DateScalar: strawberry.scalar(
         name="Date", description="An ISO-8601 date.", serialize=_passthrough_text, parse_value=_parse_text
@@ -319,7 +497,25 @@ _SCALARS: Final[dict[object, ScalarDefinition]] = {
 UPLOAD_TYPE_NAME: Final = "Upload"
 
 
-_strip_annotated: Final = bare
+_SCALAR_MARKERS: Final = ("bigint", "string")
+"""The `ApiMarker` kinds that decide a value's GraphQL type (`_value_type`): `BigInt`, and `AsString`."""
+
+
+def _strip_annotated(tp: Any) -> Any:
+    """`tp` without its `Annotated` wrappers, except a `BigInt` or an `AsString` (its marker decides the scalar:
+    `_value_type`)."""
+    marker = api_marker(tp)
+    return tp if marker is not None and marker.kind in _SCALAR_MARKERS else bare(tp)
+
+
+def _marked(annotation: Any, info: Any) -> Any:
+    """A Pydantic field's annotation with its `BigInt` or `AsString` marker: Pydantic moves the metadata of a
+    field's own `Annotated` out of `info.annotation` into `info.metadata`, and `_value_type` reads the marker from
+    the annotation."""
+    for item in getattr(info, "metadata", ()):
+        if isinstance(item, ApiMarker) and item.kind in _SCALAR_MARKERS and api_marker(annotation) is None:
+            return Annotated[annotation, item]
+    return annotation
 
 
 def _unwrap_optional(tp: Any) -> tuple[Any, bool]:
@@ -368,6 +564,11 @@ def _unwrap_output_optional(tp: Any) -> tuple[Any, bool]:
 
 def _value_type(tp: Any) -> Any:
     """The GraphQL type (as a Strawberry annotation) of a non-model value; JSON when nothing fits."""
+    marker = api_marker(tp)
+    if marker is not None and marker.kind == "bigint":
+        return BigIntScalar
+    if marker is not None and marker.kind == "string":  # `AsString`: the decimal (or base-10) string as it is
+        return str
     if tp is bool or tp is int or tp is float or tp is str:
         return tp
     if getattr(tp, "__bast_record_ref__", False):  # an id naming a record (`bast.models.ids.record_ref`)
@@ -375,7 +576,7 @@ def _value_type(tp: Any) -> Any:
     if tp is UUID:
         return str
     if tp is Decimal:
-        return str
+        return DecimalScalar
     if tp is datetime:
         return DateTimeScalar
     if tp is date:
@@ -545,7 +746,7 @@ def _input_fields(cls: type) -> list[_InputField] | None:
             key = _rest_key(name, info, by_alias)
             if key is _NO_KEY:
                 return None
-            fields.append(_InputField(f"f{index}", key, camel(name), info.annotation, not info.is_required(), info.description))
+            fields.append(_InputField(f"f{index}", key, camel(name), _marked(info.annotation, info), not info.is_required(), info.description))
     names = [field.graphql_name for field in fields]
     if not names or not all(_valid_name(name) for name in names) or len(set(names)) < len(names):
         return None  # (GraphQL has no object type without fields: a class with none stays `JSON`)
@@ -706,6 +907,8 @@ def _output_fields(cls: type) -> list[_OutputField] | None:
             whole = any(reshapes(item) for item in info.metadata)
             if whole:  # the marker Pydantic moved into the field's metadata goes back on, for REST's dump
                 annotation = Annotated[annotation, *info.metadata]
+            else:
+                annotation = _marked(annotation, info)
             whole = whole or _serializes_as_any(annotation)
             fields.append(_OutputField(name, key, camel(name), annotation, False, info.description, whole))
         for name, computed in cls.model_computed_fields.items():
@@ -864,6 +1067,8 @@ def _leaf(tp: Any) -> _Present:
     refuses it."""
     if tp is str or tp is int or tp is bool or tp is float:
         return _plain_leaf(tp)
+    if _bigint_in_json(tp):  # each `BigInt` the base-10 string its declared type writes, as REST writes it
+        return _declared_values(tp)
     from pydantic import ConfigDict, TypeAdapter
 
     try:
@@ -886,6 +1091,28 @@ def _leaf(tp: Any) -> _Present:
             raise result_mismatch(tp, value) from None
         except UnicodeDecodeError:  # (its message names the byte, and it holds the value)
             raise not_utf8(tp) from None
+
+    return present
+
+
+def _bigint_in_json(tp: Any) -> bool:
+    """Whether `tp` holds a `BigInt` GraphQL types `JSON` (in a union, a dict, a tuple), not as its `BigInt` scalar,
+    which writes the string itself."""
+    if not holds_bigint(tp):
+        return False
+    shown = _value_type(bare(tp))
+    while get_origin(shown) is list:
+        shown = _unwrap_optional(get_args(shown)[0])[0]
+    return shown is JSON
+
+
+def _declared_values(tp: Any) -> _Present:
+    """The presenter of a value whose annotation holds a `BigInt` (`serialization.holds_bigint`): REST's JSON values of
+    it (`JsonRenderer.values`), so a `BigInt` in a union or a dict GraphQL types `JSON` is a string, not a number."""
+    values = JsonRenderer(tp).values
+
+    def present(value: Any, caller: _Caller) -> Any:
+        return values(value)
 
     return present
 
@@ -1016,10 +1243,78 @@ def _copy_error(error: GraphQLError) -> GraphQLError:
     return GraphQLError(error.message, extensions=dict(error.extensions or {}))
 
 
+_CLOSERS: Final = frozenset({TokenKind.BRACE_R, TokenKind.BRACKET_R})
+_OPENERS: Final = frozenset({TokenKind.BRACE_L, TokenKind.BRACKET_L})
+
+
+def _input_holding(node: Node) -> str | None:
+    """`Argument '<name>'` or `Variable '$<name>'` (a default value) holding a value node, read from the tokens
+    before it: the key of each container the walk leaves, up to the argument list (or the variable definition)."""
+    if node.loc is None:
+        return None
+    token = node.loc.start_token.prev
+    depth = 0  # containers closed before the node and not yet reopened
+    keyed = False  # the key of the value the walk is in has been read
+    name: str | None = None
+    while token is not None:
+        kind = token.kind
+        if kind in _CLOSERS:
+            depth += 1
+        elif kind in _OPENERS:
+            if depth:
+                depth -= 1
+            else:  # out of a container: the next key at this level is the container's
+                keyed = False
+        elif depth == 0 and kind == TokenKind.COLON and not keyed:
+            keyed = True
+            name = None if token.prev is None else token.prev.value
+        elif depth == 0 and kind == TokenKind.EQUALS and not keyed:  # a variable's default value
+            while token is not None and token.kind != TokenKind.DOLLAR:
+                token = token.prev
+            following = None if token is None else token.next
+            return None if following is None else f"Variable '${following.value}'"
+        elif depth == 0 and kind == TokenKind.PAREN_L:
+            return None if name is None else f"Argument '{name}'"
+        token = token.prev
+    return None
+
+
+def _refusal_message(error: GraphQLError) -> str | None:
+    """The message for a value one of Bast's scalars (`ScalarRefused`) or graphql-core's `Int` (`_int_refused`)
+    refused, else None: the rule, after the argument or variable the value came in, never graphql-core's
+    `found: <value>`. A value inside an input object or a list names the argument or variable holding it; a list or
+    object literal sent for an `Int` names none, as graphql-core refuses a copy of it with no location. graphql-core keeps the refusal as `original_error`: a
+    literal's error is on its value node (its argument read from the tokens before it), a variable's wraps the one
+    about its value and is on the variable's definition."""
+    if error.path is not None:  # a result's, or a resolver's: not a value the client sent
+        return None
+    refusal: BaseException | None = error.original_error
+    while isinstance(refusal, GraphQLError):
+        refusal = refusal.original_error
+    if isinstance(refusal, ScalarRefused):
+        reason = refusal.reason
+    elif _int_refused(error):
+        reason = _INT_RULE
+    else:
+        return None
+    node = error.nodes[0] if error.nodes else None
+    if isinstance(node, VariableDefinitionNode):
+        return f"Variable '${node.variable.name.value}': {reason}"
+    holder = None if node is None else _input_holding(node)
+    if holder is not None:
+        return f"{holder}: {reason}"
+    return reason[:1].upper() + reason[1:]
+
+
 def _format_error(error: GraphQLError) -> dict[str, Any]:
     formatted = dict(error.formatted)
     code = (error.extensions or {}).get("code")
     if code is not None:
+        return formatted
+    refused = _refusal_message(error)
+    if refused is not None:
+        formatted["message"] = refused
+        formatted["extensions"] = {"code": public_code("bad_request")}
         return formatted
     if error.path is None:
         # The request itself is wrong (syntax, validation, variables): GraphQL's message is about
@@ -1107,13 +1402,75 @@ def _root_field_limit(max_root_fields: int) -> type[ValidationRule]:
     return RootFieldLimit
 
 
+def _unfit_scalar(error: GraphQLError) -> str | None:
+    """The scalar a field's result does not fit (`Int` or `BigInt`), if that is what `error` is, else None."""
+    if error.path is None:
+        return None
+    if isinstance(error.original_error, ScalarUnfit):
+        return error.original_error.scalar
+    return "Int" if _int_refused(error) else None
+
+
 class _Schema(strawberry.Schema):
     def process_errors(self, errors: list[GraphQLError], execution_context: ExecutionContext | None = None) -> None:
-        """Log only errors that escaped every resolver (the resolvers log their own)."""
+        """Log only errors that escaped every resolver (the resolvers log their own). A result a scalar cannot
+        represent (`_unfit_scalar`) becomes an internal error naming the field's schema coordinate, logged as a
+        warning with the coordinate only: once per coordinate for the whole result, with how many values failed.
+        The coordinates of every such error are found in one walk of the document (`_coordinates`), so a
+        response of many refused values costs the same for each (this runs for each subscription event too)."""
+        unfit = [(error, scalar) for error in errors if (scalar := _unfit_scalar(error)) is not None]
+        if unfit:
+            coordinates = self._coordinates([error for error, _ in unfit], execution_context)
+            counts: dict[tuple[str, str], int] = {}
+            code = public_code("internal_error")
+            for error, scalar in unfit:
+                target = error.nodes[0] if error.nodes else None
+                where = coordinates.get(id(target), "this field")
+                error.message = f"The value of {where} does not fit {scalar}"
+                error.extensions = {"code": code}  # `_internal_error`'s, without a `GraphQLError` made for each
+                counts[where, scalar] = counts.get((where, scalar), 0) + 1
+            for (where, scalar), count in counts.items():
+                if count == 1:
+                    logger.warning("The value of %s does not fit %s", where, scalar)
+                else:
+                    logger.warning("The value of %s does not fit %s (%d values)", where, scalar, count)
+        named = {id(error) for error, _ in unfit}
         for error in errors:
             original = error.original_error
-            if error.path is not None and original is not None and not isinstance(original, GraphQLError):
-                logger.error("Unhandled error at %s", ".".join(str(key) for key in error.path), exc_info=original)
+            if id(error) in named or error.path is None or original is None or isinstance(original, GraphQLError):
+                continue
+            logger.error("Unhandled error at %s", ".".join(str(key) for key in error.path), exc_info=original)
+
+    def _coordinates(self, errors: list[GraphQLError], execution_context: ExecutionContext | None) -> dict[int, str]:
+        """`Type.field` of the field node each of `errors` is on, by the node's id: one walk of the document with
+        the schema's types, however many errors there are."""
+        document = None if execution_context is None else execution_context.graphql_document
+        targets = {id(node) for error in errors for node in (error.nodes or ())[:1] if isinstance(node, FieldNode)}
+        if document is None or not targets:
+            return {}
+        info = TypeInfo(self._schema)
+        finder = _FieldCoordinates(info, targets)
+        visit(document, TypeInfoVisitor(info, finder))
+        return finder.found
+
+
+class _FieldCoordinates(Visitor):
+    """Finds the schema coordinate (`Type.field`) of some field nodes of a document, by the nodes' ids."""
+
+    def __init__(self, info: TypeInfo, targets: set[int]) -> None:
+        super().__init__()
+        self.info = info
+        self.targets = targets
+        self.found: dict[int, str] = {}
+
+    def enter_field(self, node: FieldNode, *_args: Any) -> object:
+        if id(node) in self.targets:
+            parent = self.info.get_parent_type()
+            if parent is not None:
+                self.found[id(node)] = f"{parent.name}.{node.name.value}"
+            if len(self.found) == len(self.targets):
+                return BREAK
+        return None
 
 
 def _root_key(path: Any) -> str:
@@ -1639,8 +1996,9 @@ def _strongly_connected_components(nodes: list[type], successors: Mapping[type, 
 
 
 class _Builder:
-    def __init__(self, specs: tuple[ActionSpec, ...]) -> None:
+    def __init__(self, specs: tuple[ActionSpec, ...], warn_int: bool = True) -> None:
         self.specs = specs
+        self.warn_int = warn_int  # the app serves the GraphQL door, so a plain `int` field is worth a warning
         self.get_specs: dict[type["Model"], ActionSpec] = {}
         self.list_specs: dict[type["Model"], ActionSpec] = {}
         for spec in specs:
@@ -1866,6 +2224,8 @@ class _Builder:
         if contains_object_output(tp):
             graphql_type, present = self.output_type(tp)
             return _nullable(graphql_type, nullable), _Output("typed", present)
+        if _bigint_in_json(tp):  # `BigInt | str`, `dict[str, BigInt]`: REST's values, each BigInt its string
+            return _nullable(_value_type(tp), nullable), _Output("typed", _declared_values(tp))
         return _nullable(_value_type(tp), nullable), _Output("value")
 
     def finish_types(self) -> None:
@@ -1955,12 +2315,15 @@ class _Builder:
         # With a public id (`bast.models.ids`) the output's `id` and its references' `<name>_id` are public ids: `ID`.
         public_ids = {*model.__bast__.public_references, *(("id",) if model.__bast__.public_id is not None else ())}
         for name, info in model.output_model().model_fields.items():
-            tp, nullable = _unwrap_optional(info.annotation)
+            tp, nullable = _unwrap_optional(_marked(info.annotation, info))
             graphql_name = camel(name)
             claim(graphql_name, name)
             value_type = strawberry.ID if name in public_ids else _value_type(tp) if not is_json_dict(tp) else JSON
             annotations[name] = _nullable(value_type, nullable)
             setattr(cls, name, strawberry.field(name=graphql_name))
+            spec = model.__bast__.fields.get(name)
+            if self.warn_int and value_type is int and name not in public_ids and spec is not None and spec.api_type is None and spec.relation is None:
+                _warn_plain_int(model, name)
         for relation in model.__bast__.relations.values():
             target = relation.target
             if target is None or (target not in self.get_specs and target not in self.list_specs):
@@ -2108,7 +2471,7 @@ class _Builder:
         inheriting = _inheriting_typeddicts(spec.input_model.model_config, (info.annotation for info in fields.values()))
         for index, (name, info) in enumerate(fields.items()):
             graphql_name = names[name]
-            tp, nullable = _unwrap_optional(info.annotation)
+            tp, nullable = _unwrap_optional(_marked(info.annotation, info))
             optional = nullable or not info.is_required()
             upload = spec.upload_params.get(name)
             if upload is not None:  # `Upload!`, `Upload` (optional) or `[Upload!]!`
@@ -2225,14 +2588,16 @@ def build_schema(
     max_overlaps: int = DEFAULT_MAX_OVERLAPS,
     suggestions: bool = False,
     subscriptions: bool = False,
+    warn_int: bool = True,
 ) -> strawberry.Schema:
     """The GraphQL schema serving `specs` (internal actions excluded); see the module docstring.
 
     `subscriptions` (the app has the `realtime` feature, which delivers them) adds the `Subscription` root type
     when anything can be subscribed to (`bast._graphql_subscriptions.subscription_fields`); the depth and
-    root-field limits apply to subscription documents as to any other."""
+    root-field limits apply to subscription documents as to any other. `warn_int` False (the app does not serve the
+    GraphQL door) leaves out the start-up warning about plain `int` fields shown as `Int` (`_warn_plain_int`)."""
     exposed = served(specs)
-    builder = _Builder(exposed)
+    builder = _Builder(exposed, warn_int)
     for model in [*builder.get_specs, *builder.list_specs]:
         builder.object_class(model)  # every served model has a type, so relations can point at it
     roots: dict[str, dict[str, StrawberryField]] = {"Query": {}, "Mutation": {}}

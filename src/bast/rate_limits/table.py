@@ -4,14 +4,17 @@ The limiter (see `bast.rate_limits.limiter`) reads one flat `{action name: limit
 startup, so a request costs a dict lookup, not a walk through overrides.
 """
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
-from typing import Final
+from decimal import Decimal
+from types import UnionType
+from typing import Any, Final, Union, get_args, get_origin
 
 from pydantic import AliasChoices, BaseModel
 
 from bast.actions import ActionSpec, is_bast_spec
 from bast.errors import ConfigurationError
+from bast.output_types import bare
 from bast.rate_limits.limits import Fail, RateLimit
 from bast.rate_limits.store import Store
 
@@ -158,15 +161,18 @@ def _check_inputs(spec: ActionSpec, limits: tuple[RateLimit, ...], where: str, *
                 raise ConfigurationError(f"{where}: {spec.name} has no input field named {name!r}")
 
 
-def _input_keys(model: type[BaseModel]) -> set[str]:
+def _input_keys(model: type[BaseModel], only: Callable[[Any], bool] | None = None) -> set[str]:
     """The keys `model` validates its fields under, as a client sends them: the limiter reads the raw input,
     so only these ever have a value. Each field's validation alias (every string of an `AliasChoices`), when
-    the model validates by alias; its name, when it has no alias or the model also validates by name."""
+    the model validates by alias; its name, when it has no alias or the model also validates by name. `only`:
+    just the fields whose annotation it accepts."""
     config = model.model_config
     by_alias = config.get("validate_by_alias", True) is not False
     by_name = bool(config.get("validate_by_name") or config.get("populate_by_name")) or not by_alias
     keys: set[str] = set()
     for name, info in model.model_fields.items():
+        if only is not None and not only(info.annotation):
+            continue
         alias = info.validation_alias if info.validation_alias is not None else info.alias
         if alias is None or by_name:
             keys.add(name)
@@ -177,6 +183,22 @@ def _input_keys(model: type[BaseModel]) -> set[str]:
         elif isinstance(alias, AliasChoices):
             keys.update(choice for choice in alias.choices if isinstance(choice, str))
     return keys
+
+
+def decimal_input_keys(model: type[BaseModel]) -> frozenset[str]:
+    """The keys of `model`'s fields that take a `Decimal` and nothing else (`Decimal`, `Decimal | None`, a
+    constrained `Decimal`): a limit counting by one of them counts by its value (`limiter.decimal_key`)."""
+    return frozenset(_input_keys(model, _takes_a_decimal))
+
+
+def _takes_a_decimal(annotation: Any) -> bool:
+    """`Decimal` or `Decimal | None`, through any `Annotated` (`condecimal`, `Field(...)`), outside or in the union."""
+    annotation = bare(annotation)
+    if annotation is Decimal:
+        return True
+    if get_origin(annotation) in (Union, UnionType):
+        return {bare(arg) for arg in get_args(annotation)} == {Decimal, type(None)}
+    return False
 
 
 @dataclass(frozen=True)

@@ -172,7 +172,7 @@ function. The [action pipeline](action-pipeline.md) validates the input, runs th
 A record, or a page of records of one model, is written straight to JSON bytes by the model's output
 model (Pydantic's Rust-backed `dump_json`). Anything else (a dict, a list, a Pydantic model, a scalar)
 is converted to plain values and encoded with pydantic_core's `to_json`, through `bast._json`. The bytes are
-the same as `bast._json.dumps(to_jsonable(value))`; a test pins that. `Decimal` is a string, datetimes are ISO 8601 with
+the same as `bast._json.dumps(to_jsonable(value))`; a test pins that. `Decimal` is a string, never with an exponent, datetimes are ISO 8601 with
 `Z` for UTC, and a value Bast does not know how to show is a `TypeError`, which fails the action
 rather than guessing with `repr`.
 

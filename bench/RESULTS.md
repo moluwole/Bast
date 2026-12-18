@@ -804,10 +804,43 @@ Why, in numbers (300 bench.yml runs, 2026-12-05 to 2026-12-16; 114 since 2026-12
 - **The cost in time.** A clean shard spends about a minute in its `retry` leg. A shard that trips is measured
   twice, 10 to 15 minutes more, at about the trip rate: 6% of runs with the baselines below, so 3% more runner time.
 
+**Slow runners (17tnw2bujpq).** In December rung 1 (`POST /api/quote`) failed the gate on slow runners for every
+branch: PR #198 failed both attempts, at 1.036 on an EPYC 7763 and 1.034 on an EPYC 9V74, against a baseline of 1.178
+(the limit 1.037). Over 82 bench.yml runs (2026-12-16 to 2026-12-18, every shard):
+- **Most of it was a stale baseline.** Rung 1's ratio stepped down on 2026-12-16, between about 09:00 and 13:00 UTC,
+  on every CPU model: median 1.151 over 23 runs before, 1.077 over 43 runs from 21:00 on (Bast's absolute rate fell
+  about 8%, FastAPI's about 3%). Main merged #179 and #181 in that window; it is not bisected. The 2026-12-06 baseline
+  sat 9% above main, leaving the 12% limit about 3% of room. Rung 1 is re-taken below.
+- **A slow runner reads rung 1 a little low.** FastAPI's own rate measures the runner: rung 1's medians by CPU are
+  3,450 requests/s on an EPYC 7763, 4,590 on a Xeon Platinum 8573C, 5,090 on an EPYC 9V74, 5,710 on a Xeon 6973P-C,
+  7,520 on a Xeon 6975P-C and 7,890 on an EPYC 9V45. Since the step, runners below 0.75 of the median read a ratio of
+  1.060 (13 runs, lowest 1.036), the others 1.088 (30 runs, lowest 1.038): about 2.5% lower.
+- **Elsewhere slow runners are not the tail.** At rungs 2 to 6 and the jobs rows few runners fall below 0.75 of the
+  median (0 to 9 of 82), and their ratios sit within a few percent of the median. The heavy tails (-13% to -40%) come
+  from runners at normal speed, which the second attempt handles.
+
+So **a slow runner cannot fail a row on its own** (`SLOW_RUNNER` in bench/ladder/report.py). An attempt of a row ran on
+a slow runner when its rival's median (FastAPI's requests/s, Celery's jobs/s for a jobs row) is below **0.75** of the
+row's reference rate, and its ratio is no more than **18%** below the baseline. The reference rates are
+`meta.reference_rates` in the baseline, each row's rival median over those 82 runs across every CPU model. A row too
+slow in both attempts, both on slow runners, prints `SLOW-RUNNER` and does not fail. One normal-speed attempt that is
+too slow, or a drop beyond 18% (the limit plus more than the slow-runner bias), still fails. Each too-slow line names
+the rival's rate, its share of the reference and the runner's CPU model. Without `reference_rates`, no runner counts
+as slow and the gate is as strict as before. `tests/bench/test_ladder_call_budget.py`, which counts Bast's Python
+calls per request and so cannot be moved by a runner, is still the backstop.
+
+What it costs, resampled from rung 1's 43 readings since the step (two independent runners per run, baseline 1.077):
+no false alarms either way, and a drop of 12% / 15% / 20% is caught 16% / 70% / 100% of the time, against 24% / 78% /
+100% without the rule. The rule lets a real regression through only when both attempts land on runners that are slow
+for that row: on rung 1 about 0.3² ≈ 9% of runs, and the next push measures it again. On the other rows, where slow
+runners are rare, the catch rates move by a point or less. The ladder installs FastAPI unpinned, so a FastAPI release
+that changes its speed moves the probe too: re-take `reference_rates` (the median of the rival's rate per row over
+recent CI runs) when the rival's rates drift.
+
 To re-baseline: run bench.yml on the integration branch (`workflow_dispatch`), download the `bench-results` artifact
 of that run (never of a pull request's run, whose numbers come from the pull request's code) and commit its
 `bench-results.json` as `bench/ladder/baseline.json`. That replaces `meta.sources`, so remove the list of
-re-taken rows under "The baseline". To re-take only part, copy whole measurement groups (a rung, or a jobs row)
+re-taken rows under "The baseline"; copy the old `meta.reference_rates` across (without them no runner counts as slow). To re-take only part, copy whole measurement groups (a rung, or a jobs row)
 from such a run into the baseline as is, then update `meta.sources` and that list.
 
 A failed run is not lost: the results gathered so far are written next to `--out` as `<name>.partial.json` (for

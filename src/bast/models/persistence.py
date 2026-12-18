@@ -160,7 +160,10 @@ async def _flush_with_hook(ctx: Context, obj: Model, hook: Any) -> None:
     - SQLite's driver sends no BEGIN until the first write, and a SAVEPOINT outside a transaction opens one that its
       RELEASE commits: the transaction is begun explicitly first (`_begin_sqlite`).
     - After a failed hook, every other record written inside the savepoint is expired, not read back: read it
-      again (`find`) before using it in the same context. A record the hook added is no longer in the session."""
+      again (`find`) before using it in the same context. A record the hook added is no longer in the session.
+    - A database error inside the savepoint (a refused row, a deadlock) fails the context as a whole, exactly as
+      one in a save without a hook does (`_fail_transaction`); only a Bast error the hook raises leaves the context
+      usable."""
     session = ctx.session
     state: InstanceState[Any] = sa_inspect(obj)
     table = type(obj).__table__
@@ -195,12 +198,31 @@ async def _flush_with_hook(ctx: Context, obj: Model, hook: Any) -> None:
             setattr(obj, key, value)
         await session.flush()
         await hook(obj, ctx)
-    except BaseException:
+    except BaseException as exc:
+        # A database error, raised as one or turned into a Bast error by a `save()` inside the hook (whose failed
+        # flush deactivated the savepoint), fails the context as a whole, as on a save without a hook.
+        refused = isinstance(exc, DBAPIError) or not nested.is_active
         await nested.rollback()  # expunges what the hook added, expires what was written inside the savepoint
         with session.no_autoflush:
             await session.refresh(obj)
+        if refused:
+            await session.run_sync(_fail_transaction, exc)
         raise
     await nested.commit()
+
+
+def _fail_transaction(session: Session, error: BaseException) -> None:
+    """Roll the session's transaction back and leave it failed by `error`, as SQLAlchemy does when a flush outside a
+    savepoint fails: every later use of the session, its commit included, raises PendingRollbackError until it is
+    rolled back. A database error inside the hook's savepoint (a refused row, a deadlock) would otherwise roll back
+    only the savepoint, and a caller that caught it could go on writing and commit. Uses `Session._autobegin_t`,
+    `SessionTransaction._begin` and `rollback(_capture_exception=True)`, SQLAlchemy's own flush-failure path (private
+    API, pinned by tests/test_builtin_soft_delete.py)."""
+    transaction = session._autobegin_t()._begin()  # pyright: ignore[reportPrivateUsage]
+    try:
+        raise error
+    except BaseException:
+        transaction.rollback(_capture_exception=True)
 
 
 async def _load_unsaved_originals(

@@ -323,6 +323,60 @@ async def test_a_hooked_flip_saves_a_belongs_to_assigned_in_the_same_save(
         assert (stored.parent_id, stored.is_deleted) == (second_id, True)
 
 
+@pytest.fixture
+def refusing() -> Iterator[tuple[type[Any], type[Any]]]:
+    """Two soft-delete models with a unique `code`: `RefusedHook`'s `_bast_soft_deleted` writes a duplicate code,
+    `RefusedPlain` has no hook (its duplicate is written by a plain save)."""
+    with registry._registry_snapshot():  # pyright: ignore[reportPrivateUsage]
+
+        class RefusedHook(SoftDelete):
+            code: str = field(unique=True, max_length=20)
+
+            class Meta:
+                global_model = True
+
+            async def _bast_soft_deleted(self, ctx: Context) -> None:
+                await type(self)(code="taken").save()
+
+        class RefusedPlain(SoftDelete):
+            code: str = field(unique=True, max_length=20)
+
+            class Meta:
+                global_model = True
+
+        registry.configure(features=frozenset(ALL_FEATURES))
+        yield RefusedHook, RefusedPlain
+
+
+@pytest.mark.filterwarnings("ignore:Session's state has been changed on a non-active transaction")  # the write after
+@pytest.mark.parametrize("hooked", [True, False], ids=["in-the-hook-savepoint", "plain-save"])
+async def test_a_refused_row_fails_the_context_as_a_whole_with_or_without_a_hook(
+    refusing: tuple[type[Any], type[Any]], database: Database, hooked: bool
+) -> None:
+    """A row the database refuses fails the save with InvalidInput and the context as a whole, whether or not it was
+    written inside a hook's savepoint: a caller that catches the error cannot go on writing, and nothing of the
+    context is committed, work before the refusal included."""
+    model = refusing[0] if hooked else refusing[1]
+    async with context(actor=SYSTEM, org=None):
+        await model(code="taken").save()
+        thing = model(code="a")
+        await thing.save()
+        thing_id = thing.id
+    with pytest.raises(sa.exc.PendingRollbackError):
+        async with context(actor=SYSTEM, org=None):
+            await model(code="before").save()
+            try:
+                if hooked:
+                    await (await model.find_or_fail(thing_id)).soft_delete()
+                else:
+                    await model(code="taken").save()
+            except InvalidInput:
+                pass
+            await model(code="after").save()
+    async with context(actor=SYSTEM, org=None):
+        assert sorted((r.code, r.is_deleted) for r in await model.with_deleted().get()) == [("a", False), ("taken", False)]
+
+
 async def test_a_context_failing_after_a_hooked_flip_rolls_back_the_flip_and_the_hooks_writes(
     failing: tuple[type[Any], type[Any], type[Any]], database: Database
 ) -> None:

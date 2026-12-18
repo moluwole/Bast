@@ -79,3 +79,35 @@ Import these from `bast`. They are always available; models and queries need the
 `ErrorCodes`, `Problem`, `UserError` and `user_errors` are for problems an action returns in its result; [Errors](errors.md#two-kinds-of-error-raise-or-return) explains them beside the errors it raises.
 
 `Job`, `Schedule` and the schedule helpers (`daily`, `weekly`, `hourly`, `monthly`, `every_minutes`) are on the [Jobs](jobs.md) page.
+
+## Numeric API types (`bast.types`)
+
+`bast.types` names how a number is shown on the API. Its column never changes. [Numbers](../models.md#numbers-bigint-int32-and-asstring)
+on the models page shows them in use, and [Numbers on each door](../architecture/doors.md#numbers-on-each-door)
+what each door sends and takes.
+
+- **`BigInt`** (also `bast.BigInt`): `Annotated[int, ...]`, a Python `int` from -2^63 to 2^63 - 1. It takes
+  an `int` or a string of base-10 digits with an optional leading `-` (`parse_bigint`), and in JSON mode it is
+  written as that string. Leading zeros are allowed and not counted; past them, a string of more than 20 digits
+  is refused ("A BigInt fits 64 bits, as a signed integer") on its length, before it is read. Its JSON Schema
+  is `{"type": "string", "format": "int64", "pattern": "^-?[0-9]+$"}`, and on GraphQL it is the `BigInt`
+  scalar.
+- **`Int32`**: a marker, `Annotated[int, Int32]`. The value stays a GraphQL `Int` and a JSON number; the
+  marker records that the field fits 32 bits, so the start-up warning about plain `int` fields leaves it out,
+  and Pydantic refuses a value outside 32 bits on the way in (`INT32_RULE`, repeating no value): sent through
+  REST, MCP, the WebSocket or a job, or passed to an action. GraphQL refuses it first, at its `Int` type
+  (`bad_request`). A value the app sets on a model and saves itself is not checked.
+- **`AsString`**: a marker, `Annotated[Decimal, AsString]`. The value is a GraphQL `String`, not the
+  `Decimal` scalar, in a model's field, its create and update arguments and its list filter; REST, MCP and the
+  WebSocket send it as any `Decimal`. It is the one explicit conversion of a number to a
+  string. On any type but `Decimal` it is a `ConfigurationError`, on a model field and on an action's parameter
+  or result alike.
+
+The names `Int32` and `AsString` are provisional and may change before 2.0.0. An annotation carries at most one
+of the three: `api_marker` raises `ConfigurationError` for two.
+
+::: bast.types.parse_bigint
+
+::: bast.types.api_marker
+
+::: bast.types.ApiMarker

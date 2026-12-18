@@ -384,6 +384,7 @@ class Bast:
             max_overlaps=self.settings.graphql_max_overlaps,
             suggestions=self.settings.debug,
             subscriptions="realtime" in self.features,
+            warn_int="graphql" in self.doors,
         )
         routes = self._routes()
 

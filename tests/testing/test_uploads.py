@@ -321,3 +321,68 @@ async def test_testfile_with_a_line_break_refused(client: TestClient) -> None:
     for bad in (TestFile(CSV, "text/csv", "a\r\nX-Injected: 1.csv"), TestFile(CSV, "text/csv\r\nX-Injected: 1")):
         with pytest.raises(ValueError, match="line break"):
             await view.call("read_upload", {"file": bad})
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [[("_json", '{"price": 12345678901234567.89}')], [("price", "12345678901234567.89")], [("price", "1.50")]],
+)
+async def test_a_decimal_number_in_a_multipart_body_is_read_exactly(client: TestClient, fields: list[tuple[str, str]]) -> None:
+    """REST never reads a decimal through a float, in a multipart body too: in `_json` and as a form field."""
+    from bast.testing.doors import multipart_body, rest_routes
+
+    view, _, _ = await _member(client)
+    route = rest_routes(client.app)["priced_upload"]
+    body, content_type = multipart_body(fields, [("file", TestFile(CSV, "text/csv", "people.csv"))])
+    response = await view.rest.request(route.method, route.path, content=body, headers={"Content-Type": content_type})
+    assert response.status_code == 200, response.text
+    assert response.json() == {"text": CSV.decode(), "price": fields[0][1].split(": ")[-1].rstrip("}")}
+
+
+async def test_the_too_costly_refusal_in_a_multipart_body_repeats_no_value(
+    client: TestClient, caplog: pytest.LogCaptureFixture
+) -> None:
+    from bast._json import TOO_COSTLY_MESSAGE
+    from bast.testing.doors import multipart_body, rest_routes
+
+    caplog.set_level("DEBUG")
+    view, _, _ = await _member(client)
+    route = rest_routes(client.app)["priced_upload"]
+    costly = '{"price": 987654.321987, "pad": [' + ",".join(["[[0.5]]"] * 70000) + "]}"
+    body, content_type = multipart_body([("_json", costly)], [("file", TestFile(CSV, "text/csv", "people.csv"))])
+    response = await view.rest.request(route.method, route.path, content=body, headers={"Content-Type": content_type})
+    assert response.status_code == 422, response.text[:300]
+    assert response.json()["error"]["message"] == TOO_COSTLY_MESSAGE
+    assert "987654" not in response.text
+    assert "987654" not in caplog.text
+
+
+@pytest.mark.parametrize("field", ["_json", "price"])
+async def test_a_multipart_decimal_past_the_limit_is_refused_naming_no_value(client: TestClient, field: str) -> None:
+    """A decimal is at most 1,000 characters written out, in a multipart body too: exactly 1,000 is read, 1,001 refused."""
+    from bast.testing.doors import multipart_body, rest_routes
+
+    view, _, _ = await _member(client)
+    route = rest_routes(client.app)["priced_upload"]
+    for price, status in (("0." + "1" * 998, 200), ("0." + "9876543210" * 99 + "987654321", 422), ("9876543210E+999999999", 422)):
+        sent = '{"price": ' + price + "}" if field == "_json" and "E" not in price else '{"price": "' + price + '"}'
+        fields = [("_json", sent)] if field == "_json" else [("price", price)]
+        body, content_type = multipart_body(fields, [("file", TestFile(CSV, "text/csv", "people.csv"))])
+        response = await view.rest.request(route.method, route.path, content=body, headers={"Content-Type": content_type})
+        assert response.status_code == status, response.text[:300]
+        assert "9876543210" not in response.text
+
+
+@pytest.mark.parametrize("field", ["_json", "price"])
+@pytest.mark.parametrize("price", ["1e-99999999999999999999", "1e99999999999999999999"])
+async def test_a_multipart_number_decimal_cannot_hold_is_refused_naming_no_value(client: TestClient, field: str, price: str) -> None:
+    """A number past `Decimal`'s range (review round 5, Shadow M1) is a 422, in `_json` and as a form field."""
+    from bast.testing.doors import multipart_body, rest_routes
+
+    view, _, _ = await _member(client)
+    route = rest_routes(client.app)["priced_upload"]
+    fields = [("_json", '{"price": ' + price + "}")] if field == "_json" else [("price", price)]
+    body, content_type = multipart_body(fields, [("file", TestFile(CSV, "text/csv", "people.csv"))])
+    response = await view.rest.request(route.method, route.path, content=body, headers={"Content-Type": content_type})
+    assert response.status_code == 422, response.text[:300]
+    assert "99999999999999999999" not in response.text

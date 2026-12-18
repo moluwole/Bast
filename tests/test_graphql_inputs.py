@@ -162,7 +162,7 @@ def test_list_of_models_is_a_list_of_input_objects() -> None:
     for line in (
         "sku: String!",
         "quantity: Int!",
-        "unitPrice: String!",
+        "unitPrice: Decimal!",
         "giftNote: String",
         "colour: String",
         "wantedBy: DateTime",

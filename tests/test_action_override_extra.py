@@ -47,6 +47,21 @@ def test_extra_fields_join_the_input_model() -> None:
         spec.input_model.model_validate({"email": "a@example.com", "role": "member", "colour": "red"})
 
 
+def test_an_extra_decimal_field_reads_its_json_numbers_exactly() -> None:
+    """A `Decimal` in an override's `Extra` turns on the exact read for the override (17tnw2bujnp): its spec is the
+    built-in's, whose input holds no `Decimal`, so `takes_decimal` follows the joined input model."""
+    from decimal import Decimal
+
+    class PricedInvite(InviteMember, override=True):
+        """Invite with a seat price."""
+
+        class Extra(ExtraInput):
+            seat_price: Decimal = Decimal("0")
+
+    assert spec_for(InviteMember).takes_decimal is False
+    assert spec_for(PricedInvite).takes_decimal is True
+
+
 def test_an_override_without_extra_has_the_builtins_input() -> None:
     class PlainOverride(InviteMember, override=True):
         """Plain."""

@@ -27,15 +27,6 @@ Declare it global (`Meta.global_model = True`) for data shared across organizati
 a tenant model for per-organization data. Load it with `Profile.where(user_id=...).first()`.
 """
 
-from bast.auth.password_policy import (
-    CommonPassword,
-    MaximumLength,
-    MinimumLength,
-    NumericPassword,
-    PasswordValidator,
-    UserAttributeSimilarity,
-    check_new_password,
-)
 from bast.auth.actions import (
     AssignRole,
     ChangePassword,
@@ -56,6 +47,15 @@ from bast.auth.actions import (
 from bast.auth.models import ApiKey, EmailVerification, PasswordReset, RefreshToken, User, UserRole
 from bast.auth.policies import MANAGER_ROLES, is_verified  # importing it registers the built-in policies
 from bast.auth.passwords import hash_password, verify_password
+from bast.auth.password_policy import (
+    CommonPassword,
+    MaximumLength,
+    MinimumLength,
+    NumericPassword,
+    PasswordValidator,
+    UserAttributeSimilarity,
+    check_new_password,
+)
 from bast.auth.credentials import BUILTIN_CREDENTIALS, BuiltinCredentials, Credential, CredentialStep
 from bast.auth.request import AuthStep, Headers, resolve_request
 from bast.auth.stamps import CreatedBy, UserStamps
@@ -75,13 +75,6 @@ from bast.auth.tokens import (
 )
 
 __all__ = [
-    "CommonPassword",
-    "MaximumLength",
-    "MinimumLength",
-    "NumericPassword",
-    "PasswordValidator",
-    "UserAttributeSimilarity",
-    "check_new_password",
     "BUILTIN_CREDENTIALS",
     "MANAGER_ROLES",
     "ApiKey",
@@ -90,6 +83,7 @@ __all__ = [
     "BuiltinCredentials",
     "ChangeEmail",
     "ChangePassword",
+    "CommonPassword",
     "ConfirmEmail",
     "CreateApiKey",
     "CreatedBy",
@@ -101,7 +95,11 @@ __all__ = [
     "Login",
     "LoginCredential",
     "Logout",
+    "MaximumLength",
+    "MinimumLength",
+    "NumericPassword",
     "PasswordReset",
+    "PasswordValidator",
     "Refresh",
     "RefreshToken",
     "Register",
@@ -113,8 +111,10 @@ __all__ = [
     "RotateApiKey",
     "SignOutEverywhere",
     "User",
+    "UserAttributeSimilarity",
     "UserRole",
     "UserStamps",
+    "check_new_password",
     "decode_access_claims",
     "decode_access_token",
     "hash_password",

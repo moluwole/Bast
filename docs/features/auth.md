@@ -389,10 +389,20 @@ order:
   "details": {"password": ["Must be at least 8 characters", "Must contain a digit"]}}}
 ```
 
-Change password names `new_password` instead. The policy runs before anything is written or spent: a
-refused reset leaves its token usable, and a refused change is checked before the current password, so
-it is never a password guess. A rule that raises is a bug in the app and answers `500`. Your own actions
-that set a password call the same check: `await check_new_password(password, user)` (from `bast.auth`).
+Change password names `new_password` instead. An empty password, or one over 1024 characters, is
+refused before the policy runs, with the usual input-validation list (`string_too_short`,
+`string_too_long`). The policy runs before anything is written or spent: a refused reset leaves its token
+usable, and a refused change is checked before the current password, so it is never a password guess. A
+rule that raises, or returns anything but a message or `None`, is a bug in the app and answers `500`; a
+class given instead of an instance (`MinimumLength`, not `MinimumLength(12)`) is refused at start-up.
+`password_policy=[]` is a policy of no rules (any password from 1 to 1024 characters), not the default.
+
+Reset password and accepting an invitation check the password while they hold a row lock on the token, so
+keep an async rule quick and give its network call a timeout of its own: a slow breached-password service
+holds that lock, and a database connection, until it answers.
+
+Your own actions that set a password call the same check: `await check_new_password(password, user)` (from
+`bast.auth`; pass `field="..."` to name another input).
 
 ### Email addresses
 

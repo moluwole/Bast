@@ -28,7 +28,8 @@ register with unusual addresses.
   does not meet the password policy" and `details.password` (`details.new_password` for change password) a list of
   messages, such as `["Must be at least 12 characters"]`. Before, register, reset and change password answered
   pydantic's list (`[{"type": "string_too_short", "loc": ["password"], ...}]`), and accepting an invitation
-  answered `{"password": "Must be at least 12 characters"}`. Update a client that reads either.
+  answered `{"password": "Must be at least 12 characters"}`. Update a client that reads either. An empty password,
+  or one over 1024 characters, is still refused by the input check with pydantic's list.
 - **The input schemas drop `minLength: 12`** on the password of register, reset and change password (the MCP tool
   schemas, and what a client generates from them): the policy is checked by the action, so the schema says only 1 to 1024 characters. The
   cookie change-password form no longer sets `minlength`.

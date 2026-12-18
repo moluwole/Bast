@@ -1,11 +1,15 @@
 """Every built-in action that sets a password checks the installed policy (`check_new_password`) before it writes or
 spends anything: Register, ResetPassword, ChangePassword and AcceptInvitation's new account."""
 
+import json
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
 
 from bast.actions import Action, spec_for
+from bast.audit import AuditEntry
+from bast.mcp.tools import ToolJsonSchema
 from bast.auth import (
     ChangePassword,
     MinimumLength,
@@ -157,3 +161,31 @@ async def test_accepting_an_invitation_checks_the_new_accounts_password(database
 def test_the_input_schemas_no_longer_carry_the_minimum(action: type[Action], field: str) -> None:
     schema = spec_for(action).input_model.model_json_schema()
     assert schema["properties"][field] == {"maxLength": 1024, "minLength": 1, "title": schema["properties"][field]["title"], "type": "string"}
+
+
+@pytest.mark.parametrize("action", [Register, ResetPassword, ChangePassword, AcceptInvitation])
+def test_the_mcp_tool_schemas_no_longer_carry_the_minimum(action: type[Action]) -> None:
+    schema = spec_for(action).input_model.model_json_schema(schema_generator=ToolJsonSchema)
+    text = json.dumps(schema)
+    assert '"minLength": 12' not in text and '"maxLength": 1024' in text
+
+
+async def test_reset_with_a_used_or_expired_token_answers_the_token_first(database: Database) -> None:
+    token = await _reset_token()
+    async with context(actor=SYSTEM, org=None):
+        reset = await PasswordReset.where(token_hash=hash_token(token)).first_or_fail()
+        reset.expires_at = datetime.now(UTC) - timedelta(seconds=1)
+        await reset.save()
+    with pytest.raises(InvalidInput) as expired:
+        await run(ResetPassword, {"token": token, "password": "short"})
+    assert expired.value.details == {"token": "Invalid or expired"}
+
+
+async def test_a_refused_password_is_not_in_the_audit_log(database: Database) -> None:
+    secret = "tiny-secret"
+    with pytest.raises(InvalidInput):
+        await register(password=secret)
+    async with context(actor=SYSTEM, org=None):
+        entries = await AuditEntry.where().get()
+    refused = [entry for entry in entries if entry.action == "register" and entry.outcome == "failed"]
+    assert refused and all(secret not in repr((entry.inputs, entry.error)) for entry in entries)

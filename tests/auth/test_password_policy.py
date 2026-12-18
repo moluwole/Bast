@@ -41,6 +41,16 @@ def test_every_rule_must_be_callable(settings: Settings) -> None:
         _app(settings, password_policy=[MinimumLength(8), "digits"])
 
 
+def test_a_rule_given_as_a_class_is_refused_at_start_up(settings: Settings) -> None:
+    with pytest.raises(ConfigurationError, match=r"password_policy\[0\] is a class: pass an instance, such as MinimumLength\(12\)"):
+        _app(settings, password_policy=[MinimumLength])
+
+
+async def test_an_empty_policy_has_no_rules(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(get_hooks(), "password_policy", ())  # Bast(password_policy=[]): not the default
+    await check_new_password("x")
+
+
 def test_the_app_installs_its_policy(settings: Settings, fresh_process: None) -> None:
     rules = [MinimumLength(8), NumericPassword()]
     _app(settings, password_policy=rules)
@@ -101,3 +111,13 @@ async def test_the_refusal_never_holds_the_password(policy: Callable[..., None])
     with pytest.raises(InvalidInput) as refused:
         await check_new_password(secret)
     assert secret not in repr(refused.value.message) + repr(refused.value.details)
+
+
+@pytest.mark.parametrize("returned", [True, False, 42, ""])
+async def test_a_rule_that_returns_neither_a_message_nor_none_is_a_bug(policy: Callable[..., None], returned: object) -> None:
+    def odd(password: str, user: object | None) -> object:
+        return returned
+
+    policy(odd)
+    with pytest.raises(TypeError, match="returned .*: return a message or None"):
+        await check_new_password("whatever-password")

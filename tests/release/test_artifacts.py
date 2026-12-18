@@ -57,7 +57,7 @@ def test_the_wheel_holds_the_package_and_its_data(dist: Path) -> None:
         names = set(wheel.namelist())
     package = {n for n in names if not n.startswith(f"bast-{bast.__version__}.dist-info/")}
     assert package == _package_files()
-    for data in ("bast/py.typed", "bast/templates/project/app.py.tmpl", "bast/migrations/script.py.mako", "bast/views/templates/bast/base.html"):
+    for data in ("bast/py.typed", "bast/templates/project/app.py.tmpl", "bast/migrations/script.py.mako", "bast/views/templates/bast/base.html", "bast/auth/common-passwords.txt.gz", "bast/auth/COMMON-PASSWORDS-LICENSE"):
         assert data in package
 
 

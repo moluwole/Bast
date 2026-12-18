@@ -27,6 +27,7 @@ is involved: values come from sequences and callables you write.
 
 import copy
 import inspect
+import sys
 import weakref
 from collections.abc import Callable, Mapping
 from types import MappingProxyType
@@ -226,11 +227,14 @@ def _settable(model: type[Model], *, extensions: bool = True) -> tuple[set[str],
 
 
 def _extendable(model: type[Model]) -> bool:
-    """Whether an app can add fields to `model` (`Bast(model_extensions=...)`): User, Organization, Membership."""
-    from bast.auth.models import User
-    from bast.organizations.models import Membership, Organization
-
-    return any(model is target for target in (User, Organization, Membership))
+    """Whether an app can add fields to `model` (`Bast(model_extensions=...)`): Bast's own User, Organization or
+    Membership. Answered from the modules already imported, never importing one: an app with `auth` off may
+    declare a `User` of its own, and Bast's would clash with it."""
+    for module, names in (("bast.auth.models", ("User",)), ("bast.organizations.models", ("Organization", "Membership"))):
+        loaded = sys.modules.get(module)
+        if loaded is not None and any(getattr(loaded, name, None) is model for name in names):
+            return True
+    return False
 
 
 def _extension_state(model: type[Model]) -> tuple[object, object]:

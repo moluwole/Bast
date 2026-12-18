@@ -350,3 +350,42 @@ async def test_a_factory_creates_a_record_with_an_extension_field(database: Data
     async with bast.context(actor=bast.system("test"), org=None):
         found = await User.query().where(is_test=False).get()
     assert [record.id for record in found] == [user.id]
+
+
+def test_factories_import_no_builtin_model() -> None:
+    """Defining a factory imports neither `bast.auth.models` nor `bast.organizations.models`: an app with auth
+    off may declare its own `User`, and a factory for it is checked at class definition like any other."""
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    code = (
+        "import sys\n"
+        "from bast import Model, field\n"
+        "from bast.testing.factories import Factory\n"
+        "class Plain(Model):\n"
+        "    name: str = field(max_length=40)\n"
+        "    class Meta:\n"
+        "        global_model = True\n"
+        "class PlainFactory(Factory[Plain]):\n"
+        "    name = 'x'\n"
+        "loaded = [m for m in ('bast.auth.models', 'bast.organizations.models') if m in sys.modules]\n"
+        "assert not loaded, loaded\n"
+        "class User(Model):\n"
+        "    handle: str = field(max_length=40)\n"
+        "    class Meta:\n"
+        "        global_model = True\n"
+        "class UserFactory(Factory[User]):\n"
+        "    handle = 'x'\n"
+        "try:\n"
+        "    class TypoFactory(Factory[User]):\n"
+        "        handel = 'x'\n"
+        "except TypeError as exc:\n"
+        "    assert 'has no field or relation' in str(exc), exc\n"
+        "else:\n"
+        "    raise AssertionError('an app User is not extendable: its typo is refused at class definition')\n"
+        "assert 'bast.auth.models' not in sys.modules\n"
+    )
+    repo = Path(__file__).resolve().parents[2]
+    done = subprocess.run([sys.executable, "-c", code], cwd=repo, capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr

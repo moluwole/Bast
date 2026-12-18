@@ -52,6 +52,7 @@ from bast.errors import (
 )
 from bast.models import registry
 from bast.models.base import Model
+from bast.models.changes import note_changes
 from bast.models.on_delete import emulate_delete_actions, fix_up_after_flush, run_delete_actions
 from bast.models.query import _execute  # pyright: ignore[reportPrivateUsage]
 from bast.models.soft_delete import is_soft_delete
@@ -556,6 +557,8 @@ def _before_flush(session: Session, flush_context: UOWTransaction, instances: It
                     setattr(obj, "organization_id", org)  # noqa: B010  (not declared on every model)
             _check_references(session, ctx, obj, state)
     _stamp(session, ctx)  # global and tenant models alike, once every check let the flush through
+    if registry.has_change_logged():  # after the stamps, which it records; none mapped: nothing to look for
+        note_changes(session, ctx)
     run_delete_actions(session)  # last: only a flush every check let through records its delete actions
 
 

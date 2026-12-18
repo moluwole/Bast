@@ -16,11 +16,11 @@ from collections.abc import Mapping
 from typing import Any, Final, Self, cast
 
 from bast._context import USER_AGENT_LENGTH as _USER_AGENT_LENGTH
-from bast._context import current_context
+from bast._context import Context, current_context
 from bast._redaction import REDACTED, hidden_names_of_class, is_sensitive_name
 from bast.audit import _clean  # pyright: ignore[reportPrivateUsage]  # the audit log's JSON cleaning, shared
 from bast.models.base import Model
-from bast.models.changes import AppendOnly
+from bast.models.changes import AppendOnly, Change, set_writer
 from bast.models.fields import field
 from bast.models.query import Query
 from bast.models.table_schema import Index, Trigger
@@ -194,3 +194,43 @@ def _mask_names(key: str, value: Any) -> Any:
     if isinstance(value, list):
         return [_mask_names("", item) for item in cast("list[Any]", value)]
     return value
+
+
+def _rows(ctx: Context, changes: list[Change]) -> list[dict[str, Any]]:
+    """The entries of the changes one flush wrote in `ctx`: an update whose values are all the same once plain JSON
+    (only `updated_at` changed, `Decimal("1.5")` set over `1.50`) records nothing."""
+    rows: list[dict[str, Any]] = []
+    for change in changes:
+        values = diff(change.model, change.before, change.after)
+        if change.action == "updated" and not values.get("after"):
+            continue
+        rows.append(_row(ctx, change.action, change.model.__bast__.table_name, change.target_id, change.organization_id, values, {}))
+    return rows
+
+
+def _row(
+    ctx: Context,
+    action: str,
+    target_type: str,
+    target_id: int | None,
+    organization_id: int | None,
+    changes: dict[str, Any],
+    metadata: dict[str, Any],
+) -> dict[str, Any]:
+    """An entry's columns, the actor, door and caller being `ctx`'s."""
+    return {
+        "action": action,
+        "target_type": target_type,
+        "target_id": target_id,
+        "organization_id": organization_id,
+        "actor_type": ctx.actor.type,
+        "actor_id": ctx.actor.id,
+        "via": ctx.via,
+        "changes": changes,
+        "metadata": metadata,
+        "client_address": ctx.client_address,
+        "user_agent": ctx.user_agent,
+    }
+
+
+set_writer(ChangeEntry, _rows)

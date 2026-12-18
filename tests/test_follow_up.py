@@ -474,9 +474,9 @@ async def test_the_follow_ups_of_one_action_share_one_budget(app: Bast, monkeypa
     real_run_follow_up = pipeline._run_follow_up  # pyright: ignore[reportPrivateUsage]
     limits: dict[str, float] = {}
 
-    async def recording(follow_up: Any, via: Any, limit: float, emitted: Any, client_address: Any) -> None:
+    async def recording(follow_up: Any, via: Any, limit: float, emitted: Any, *caller: Any) -> None:
         limits[follow_up.label] = limit
-        await real_run_follow_up(follow_up, via, limit, emitted, client_address)
+        await real_run_follow_up(follow_up, via, limit, emitted, *caller)  # the caller's address and user agent
 
     monkeypatch.setattr(pipeline, "_run_follow_up", recording)
     with pytest.raises(Unauthenticated):

@@ -13,6 +13,7 @@ if TYPE_CHECKING:
     from bast.actions import Action, ActionSpec, ExtraInput
     from bast.app import Bast
     from bast.audit import AuditEntry
+    from bast.change_log import ChangeEntry, record_event
     from bast.auth.stamps import CreatedBy, UserStamps
     from bast.errors import (
         BastError,
@@ -30,7 +31,7 @@ if TYPE_CHECKING:
     from bast.jobs import Job, Schedule, daily, every_minutes, hourly, monthly, weekly
     from bast._action_chain import ActionMiddleware, CallNext
     from bast.middleware import ActionCall, Middleware
-    from bast.models import Check, HasMany, Index, Lower, Model, SoftDelete, TestFlag, Trigger, field
+    from bast.models import ChangeLogged, Check, HasMany, Index, Lower, Model, SoftDelete, TestFlag, Trigger, field
     from bast.models.query import Page, Query
     from bast.output_types import graphql_name
     from bast.notifications import InAppContent, MailContent, Notification, notify
@@ -53,6 +54,8 @@ _EXPORTS: Final[dict[str, str]] = {
     "ActionSpec": "bast.actions",
     "Actor": "bast._context",
     "AuditEntry": "bast.audit",
+    "ChangeEntry": "bast.change_log",
+    "record_event": "bast.change_log",
     "Bast": "bast.app",
     "BastError": "bast.errors",
     "BigInt": "bast.types",
@@ -86,6 +89,7 @@ _EXPORTS: Final[dict[str, str]] = {
     "Schedule": "bast.jobs",
     "Settings": "bast.settings",
     "SoftDelete": "bast.models",
+    "ChangeLogged": "bast.models",
     "TestFlag": "bast.models",
     "Trigger": "bast.models",
     "Unauthenticated": "bast.errors",
@@ -151,6 +155,8 @@ __all__ = [
     "BastError",
     "BigInt",
     "CallNext",
+    "ChangeEntry",
+    "ChangeLogged",
     "Check",
     "ConfigurationError",
     "CreatedBy",
@@ -197,6 +203,7 @@ __all__ = [
     "notify",
     "on",
     "policy",
+    "record_event",
     "run_action",
     "scope",
     "system",

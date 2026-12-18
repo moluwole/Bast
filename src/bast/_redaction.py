@@ -32,10 +32,24 @@ REDACTED: Final = "[redacted]"
 """The marker that replaces a redacted value (the same as `bast.audit.REDACTED`)."""
 
 SENSITIVE_NAME: Final = re.compile(
-    r"password|passwd|secret|token|authorization|api[_-]?key|credential|cookie|private[_-]?key|session",
+    r"password|passwd|secret|token|authorization|api[_-]?key|credential|cookie|private[_-]?key|session"
+    r"|reset[_-]?code|recovery[_-]?code|backup[_-]?code|mfa[_-]?code|totp|invite[_-]?link|link[_-]?token|signature"
+    r"|passphrase|passcode|bearer"
+    # A MAC only as the name's last word, or a MAC key: `mac`, `request_mac`, `X-Mac`, `requestMac`, `hmac`,
+    # `mac_key`, `macKey`; never `machine`, `macro`, `mac_address` or `tarmac`. The camelCase form is matched
+    # case-sensitively, so `imac` is not one.
+    r"|(?:^|[_\-\s])h?mac(?:[_\-\s]?key)?$|(?-i:(?<=[a-z0-9])(?:Mac|MAC|Hmac|HMAC)(?:Key)?$)|^h?mac(?-i:Key)$"
+    # `auth` and `otp` only as whole words: `basic_auth`, `otp_seed`; never `author` or `authority`.
+    r"|(?:^|[_\-\s])(?:auth|otp)(?:$|[_\-\s])",
     re.IGNORECASE,
 )
-"""Key names whose value is never audited (matched against `str(key)`), at any depth."""
+"""Key names whose value is never audited (matched against `str(key)`), at any depth. A bare `code` is not one:
+SKU and warehouse codes are business data."""
+
+
+def is_sensitive_name(name: str) -> bool:
+    """Whether a key named `name` holds a secret by its name (`SENSITIVE_NAME`)."""
+    return SENSITIVE_NAME.search(name) is not None
 
 SECRET_MARK: Final = "bast_secret"
 """The core-schema metadata key `SecretText` sets: the field holds a secret kept as plain text (`Password`, `Token`)."""

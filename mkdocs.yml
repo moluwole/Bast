@@ -69,6 +69,7 @@ nav:
       - One action, REST and GraphQL: how-to/rest-and-graphql.md
       - Add organizations to an existing app: how-to/add-organizations.md
       - Soft delete and stamps: how-to/soft-delete-and-stamps.md
+      - Record changes in the change log: how-to/change-log.md
       - Write scripts and seeds: how-to/scripts-and-seeds.md
       - Send an email: how-to/send-email.md
       - Write a mail transport: how-to/mail-transport.md

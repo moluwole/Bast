@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, Final
 
 if TYPE_CHECKING:
     from bast._context import Actor, Context, context, system
-    from bast.actions import Action, ActionSpec
+    from bast.actions import Action, ActionSpec, ExtraInput
     from bast.app import Bast
     from bast.audit import AuditEntry
     from bast.errors import (
@@ -58,6 +58,7 @@ _EXPORTS: Final[dict[str, str]] = {
     "ConfigurationError": "bast.errors",
     "CredentialExpired": "bast.errors",
     "Context": "bast._context",
+    "ExtraInput": "bast.actions",
     "ErrorCodes": "bast.problems",
     "HasMany": "bast.models",
     "InAppContent": "bast.notifications",
@@ -145,6 +146,7 @@ __all__ = [
     "CredentialExpired",
     "Context",
     "ErrorCodes",
+    "ExtraInput",
     "HasMany",
     "InAppContent",
     "Index",

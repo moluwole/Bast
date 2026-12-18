@@ -13,7 +13,8 @@
 `sign_in`, `sign_out`, `renew_session` and `switch_organization` are internal actions: no door serves them, only
 these routes run them, through the pipeline (`via="page"`), so each run is rate-limited and audited like any action
 (`sign_in` with `login`'s limits and counters). `sign_in` checks the password exactly as `Login` does
-(`bast.auth.actions.signed_in_user`): the same answers, the same timing.
+(`bast.auth.actions.signed_in_user`), through the hooks of the app's `Login` override when it has one: the same
+answers, the same timing.
 
 **No fixation.** Every route that starts a session makes a new id and deletes the one the browser presented; an id is
 only ever read from the session cookie, never from a URL or a form. The new session gets a new CSRF secret, and the
@@ -29,7 +30,7 @@ from pydantic import Field
 
 from bast._context import Context
 from bast.actions import Action
-from bast.auth.actions import Password, generation_of, locked_user, signed_in_user, user_id_of
+from bast.auth.actions import Password, generation_of, locked_user, login_flow, signed_in_user, user_id_of
 from bast.errors import InvalidInput, PolicyDenied, Unauthenticated
 from bast.hooks import get_hooks
 from bast.models.query import BIGINT_MAX
@@ -115,7 +116,8 @@ class SignIn(Action):
     async def handle(
         self, ctx: Context, email: Annotated[str, Field(max_length=320)], password: Password, replaced_session: SessionHash
     ) -> StartedSession:
-        user = await signed_in_user(ctx, email, password)
+        views = get_hooks().views
+        user = await signed_in_user(ctx, email, password, login_flow(views.login if views is not None else None))
         return await _start(ctx, user.id, await _only_organization(user.id), replaced_session)
 
 

@@ -1,5 +1,6 @@
 """Named policies (the one permission check every door uses) and per-model list scopes."""
 
+import copy
 import inspect
 from collections.abc import Awaitable, Callable, Generator, Iterable
 from contextlib import contextmanager
@@ -114,9 +115,11 @@ def has_scopes(model: type) -> bool:
 async def check(name: str, actor: Actor, record: Any | None = None) -> None:
     """Raise PolicyDenied unless policy `name` allows `actor` (for `record`, when given).
 
-    A policy returning False raises a plain `PolicyDenied`; one that raises a `PolicyDenied` subclass of the app's
-    (its own code, message and 4xx status) has it propagate as it is, audited as denied either way. Any other
-    exception the policy raises propagates as an error."""
+    A policy returning False raises a plain `PolicyDenied`, or for an anonymous actor that carries a refused
+    credential (`Actor.credential_refusal`, from a credential step with `refusal_is_anonymous`) a copy of that
+    refusal, as the request would have been answered had the step not opted in. One that raises a `PolicyDenied`
+    subclass of the app's (its own code, message and 4xx status) has it propagate as it is, audited as denied either
+    way. Any other exception the policy raises propagates as an error."""
     fn = _policies.get(name)
     if fn is None:
         raise ConfigurationError(f"Unknown policy {name!r}")
@@ -126,6 +129,9 @@ async def check(name: str, actor: Actor, record: Any | None = None) -> None:
     if not isinstance(allowed, bool):  # pyright: ignore[reportUnnecessaryIsInstance]
         raise ConfigurationError(f"Policy {name!r} must return a bool, got {type(allowed).__name__}")
     if not allowed:
+        refusal = actor.credential_refusal if actor.type == "anonymous" else None
+        if refusal is not None:
+            raise copy.copy(refusal)  # a copy: one request may answer it from several fields at once
         raise PolicyDenied()
 
 

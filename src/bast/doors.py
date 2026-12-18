@@ -3,6 +3,7 @@ how an action is run (`run_served`: inside the action middleware), and what an e
 """
 
 import asyncio
+import copy
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -267,8 +268,7 @@ async def run_caller_steps(spec: ActionSpec, headers: Headers, steps: Sequence[C
     with track_user_checks() as checks:
         async with caller_lookup():
             with _defer_user_check():
-                for step in get_hooks().callers if steps is None else steps:
-                    caller = await step.resolve(spec, headers, caller)
+                caller = await fold_caller_steps(get_hooks().callers if steps is None else steps, spec, headers, caller)
             if caller.pending_user_id is not None:
                 raise ConfigurationError(
                     "a caller step left the user unchecked (is the 'organizations' caller step installed after 'auth'?)"
@@ -276,6 +276,24 @@ async def run_caller_steps(spec: ActionSpec, headers: Headers, steps: Sequence[C
             # One query per unconfirmed user: more than one only with unusual custom steps.
             for user_id, generation in sorted(checks.pending - checks.confirmed):
                 await _confirm_dropped_user(user_id, generation)
+    return caller
+
+
+async def fold_caller_steps(
+    steps: Sequence[CallerStep], spec: ActionSpec, headers: Headers, caller: Caller
+) -> Caller:
+    """`caller` after each of `steps` in turn. A step refusing (`Unauthenticated`) the anonymous caller an earlier
+    step left with a refused credential (`Actor.credential_refusal`, a credential step's `refusal_is_anonymous`),
+    the organizations step for an organization header say, answers a copy of that credential's own refusal
+    instead: the request is refused as it would have been without the opt-in."""
+    for step in steps:
+        try:
+            caller = await step.resolve(spec, headers, caller)
+        except Unauthenticated:
+            kept = caller.actor.credential_refusal if caller.actor.type == "anonymous" else None
+            if kept is None:
+                raise
+            raise copy.copy(kept) from None
     return caller
 
 

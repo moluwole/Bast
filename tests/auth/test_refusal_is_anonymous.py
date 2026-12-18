@@ -125,3 +125,52 @@ def test_the_mark_is_left_out_of_equality_and_repr() -> None:
     assert hash(marked) == hash(ANONYMOUS)
     assert "Invalid session" not in repr(marked)
 
+
+
+# --- an action that refuses anonymous answers the kept refusal --------------------------------------------
+
+
+@pytest.mark.parametrize("via", DOORS)
+async def test_an_expired_session_is_the_steps_own_answer_on_a_guarded_action_on_every_door(
+    shop: ShopFactory, via: str
+) -> None:
+    async with shop(steps=[AnonymousSessions()]) as client:
+        acme = await client.orgs.create("Acme")
+        ada = await client.users.create(org=acme, role="owner")
+        expired, _ = await sign_in(ada, expires_in=timedelta(seconds=-1))
+        for headers in (bearer(expired), bearer(expired, acme.id)):
+            result = await client.with_headers(headers).call("who_am_i", via=via)  # type: ignore[arg-type]
+            assert result.failed_with("SESSION_EXPIRED"), headers
+            assert result.message == "Your session has expired"
+
+
+@pytest.mark.parametrize("via", DOORS)
+async def test_an_unknown_session_is_the_steps_own_answer_on_a_guarded_action_on_every_door(
+    shop: ShopFactory, via: str
+) -> None:
+    async with shop(steps=[AnonymousSessions()]) as client:
+        acme = await client.orgs.create("Acme")
+        for headers in (bearer("app_nope"), bearer("app_nope", acme.id)):
+            result = await client.with_headers(headers).call("who_am_i", via=via)  # type: ignore[arg-type]
+            assert result.failed_with("unauthenticated"), headers
+            assert result.message == "Invalid session"
+
+
+async def test_each_graphql_field_answers_the_kept_refusal(shop: ShopFactory) -> None:
+    async with shop(steps=[AnonymousSessions()]) as client:
+        acme = await client.orgs.create("Acme")
+        ada = await client.users.create(org=acme, role="owner")
+        expired, _ = await sign_in(ada, expires_in=timedelta(seconds=-1))
+        body = await client.with_headers(bearer(expired)).graphql("{ a: whoAmI b: whoAmI p: publicWho }")
+    assert body["data"]["p"]["type"] == "anonymous"
+    assert sorted((e["path"], e["extensions"]["code"]) for e in body["errors"]) == [
+        (["a"], "SESSION_EXPIRED"),
+        (["b"], "SESSION_EXPIRED"),
+    ]
+
+
+@pytest.mark.parametrize("via", DOORS)
+async def test_a_policys_own_refusal_is_kept_for_the_marked_caller(shop: ShopFactory, via: str) -> None:
+    async with shop(steps=[AnonymousSessions()]) as client:
+        result = await client.with_headers(bearer("app_nope")).call("own_denial", via=via)  # type: ignore[arg-type]
+    assert result.failed_with("own_denial")

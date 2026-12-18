@@ -8,7 +8,8 @@ step (`Bast(credential_steps=...)`), on every door.
 - `queue_who` queues `RecordWho`, which records who it ran as and its credential id (in `runs`), and needs
   the role "owner";
 - `public_who` (public) answers who is calling, and `raise_alert` raises the GraphQL subscription
-  `alerts.raised`.
+  `alerts.raised`;
+- `own_denial` has a policy that refuses with an error of its own (`OwnDenial`), for anyone.
 
 A session stores the user's `session_generation` at sign-in, so signing out everywhere ends it.
 
@@ -19,6 +20,7 @@ from datetime import datetime
 from typing import Any
 
 from bast import Action, Context, Job, Model, field, policy
+from bast.errors import PolicyDenied
 from bast._context import Actor
 from bast.events import CREDENTIALS_CHANGED
 from bast.subscriptions import subscription
@@ -127,4 +129,27 @@ class RaiseAlert(Action):
 
     async def handle(self, ctx: Context, text: str) -> dict[str, bool]:
         ctx.emit("alerts.raised", {"text": text})
+        return {"ok": True}
+
+
+class OwnDenial(PolicyDenied):
+    """The `sessions.own_denial` policy's own refusal."""
+
+    code = "own_denial"
+
+
+@policy("sessions.own_denial")
+def _own_denial(actor: Actor, record: Any | None) -> bool:
+    raise OwnDenial()
+
+
+class OwnDenialAction(Action):
+    """Refused by its policy's own error, for anyone."""
+
+    name = "own_denial"
+    policy = "sessions.own_denial"
+    mutates = False
+    tool = True
+
+    async def handle(self, ctx: Context) -> dict[str, bool]:
         return {"ok": True}

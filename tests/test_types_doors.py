@@ -1015,3 +1015,24 @@ async def test_an_int32_job_input_is_refused_past_its_limits(client: TestClient,
         with pytest.raises(InvalidInput) as caught:
             jobs._prepare(SmallJob, {"value": value})  # pyright: ignore[reportPrivateUsage]
         assert not _repeats(f"{caught.value} {caught.value.details}", value)
+
+
+# --- a JSON integer past 64 bits is refused for not fitting, on REST as on MCP -------------------------------------
+
+
+@pytest.mark.parametrize("number", [b"-9223372036854775809", b"9223372036854775808", b"99999999999999999999"])
+@pytest.mark.parametrize("via", ["rest", "tool"])
+async def test_a_json_integer_past_64_bits_is_refused_for_not_fitting(client: TestClient, number: bytes, via: Via) -> None:
+    """REST reads such an integer as a float (`bast._json.loads`): the refusal still says why, as MCP's does, not that
+    a BigInt is an integer. No part of the number is repeated."""
+    arguments = b'{"value": ' + number + b"}"
+    if via == "rest":
+        response = await client.rest.post("/api/echo-bigint", content=arguments, headers={"content-type": "application/json"})
+        assert response.status_code == 422, response.text
+        text = response.text
+    else:
+        response = await _tool_raw(client, "echo_bigint", arguments)
+        text = response.text
+    assert "A BigInt fits 64 bits, as a signed integer" in text, text
+    assert "is an integer, or a string" not in text
+    assert number.lstrip(b"-")[:12].decode() not in text

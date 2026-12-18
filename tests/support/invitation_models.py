@@ -12,3 +12,6 @@ class InvitationNote(Model):
     invitation_id: int
     text: str
     organization_id: int
+
+    class Meta:
+        requires = ("organizations",)  # mapped only in apps with invitations: other tests' apps never see it

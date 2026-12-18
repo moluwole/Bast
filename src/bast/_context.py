@@ -16,6 +16,10 @@ from bast.errors import ConfigurationError, MissingContextError
 from bast.events import deliveries, dispatch
 from bast.subscriptions import publication, queue
 
+# Key under which a session's owning Context is kept in `session.info`, read by the flush checks
+# (bast.database.session sets it for an action's own context, `child_context` for a child).
+SESSION_CONTEXT_KEY: Final = "bast_context"
+
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -421,8 +425,6 @@ async def child_context(parent: Context, *, actor: Actor, organization_id: int) 
     session = parent._session  # pyright: ignore[reportPrivateUsage]
     owner_key: str | None = None
     if session is not None:
-        from bast.database.session import SESSION_CONTEXT_KEY  # a session exists, so the database layer is loaded
-
         owner_key = SESSION_CONTEXT_KEY
         previous_owner = session.info.get(owner_key)
         session.info[owner_key] = ctx

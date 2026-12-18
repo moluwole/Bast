@@ -52,10 +52,16 @@
     },
     "sources": [
       {
-        "rows": "rung 1; jobs concurrency 4 (and meta's settings, machine and versions above)",
+        "rows": "jobs concurrency 4 (and meta's settings, machine and versions above)",
         "run": 47636681660,
         "date": "2026-12-06",
         "commit": "253c64c"
+      },
+      {
+        "rows": "rung 1",
+        "run": 50309003840,
+        "date": "2026-12-18",
+        "commit": "adae118"
       },
       {
         "rows": "rung 5",
@@ -86,8 +92,27 @@
         "run": 49928375178,
         "date": "2026-12-16",
         "commit": "9cf45a1"
+      },
+      {
+        "rows": "reference_rates: FastAPI's median requests/s per row (Celery's jobs/s for a jobs row), the median over every complete shard of 82 bench.yml runs across CPU models; the runner-speed reference of SLOW_RUNNER in bench/ladder/report.py",
+        "runs": "82 runs, 49712037361 to 50295453504",
+        "date": "2026-12-16 to 2026-12-18"
       }
-    ]
+    ],
+    "reference_rates": {
+      "rung 1 POST /api/quote": 5131.4,
+      "rung 2 GET /api/orders?first=25": 882.9,
+      "rung 2 POST /api/orders/{id}/approve": 621.2,
+      "rung 3 GET /api/orders?first=25": 496.0,
+      "rung 3 POST /api/orders/{id}/approve": 403.9,
+      "rung 4 GET /api/orders?first=25": 468.6,
+      "rung 4 POST /api/orders/{id}/approve": 377.6,
+      "rung 5 GET /api/orders?first=25": 471.3,
+      "rung 5 POST /api/orders/{id}/approve": 314.5,
+      "rung 6 POST /api/orders/{id}/approve": 231.6,
+      "jobs concurrency 1": 277.5,
+      "jobs concurrency 4": 301.8
+    }
   },
   "results": {
     "1": {
@@ -95,67 +120,67 @@
         "bast": {
           "runs": [
             {
-              "rps": 4035.7868388278093,
-              "p50": 15.526929,
-              "p99": 31.854518999999996,
+              "rps": 5248.281382688317,
+              "p50": 11.566638000000001,
+              "p99": 38.127457,
               "status": {
-                "200": 60481
+                "200": 78684
               }
             },
             {
-              "rps": 4009.4199842793914,
-              "p50": 15.572747,
-              "p99": 33.364712,
+              "rps": 5353.410426365414,
+              "p50": 11.22948,
+              "p99": 38.482406,
               "status": {
-                "200": 60088
+                "200": 80253
               }
             },
             {
-              "rps": 4135.265891884862,
-              "p50": 15.220692,
-              "p99": 31.118778,
+              "rps": 5251.011637436297,
+              "p50": 11.509277,
+              "p99": 38.379646,
               "status": {
-                "200": 61976
+                "200": 78716
               }
             }
           ],
           "median": {
-            "rps": 4035.7868388278093,
-            "p50": 15.526929,
-            "p99": 31.854518999999996
+            "rps": 5251.011637436297,
+            "p50": 11.509277,
+            "p99": 38.379646
           }
         },
         "fastapi": {
           "runs": [
             {
-              "rps": 3267.7926833213246,
-              "p50": 18.640002,
-              "p99": 58.401830000000004,
+              "rps": 4949.943069485769,
+              "p50": 11.78577,
+              "p99": 56.1819,
               "status": {
-                "200": 48965
+                "200": 74198
               }
             },
             {
-              "rps": 3425.560720485599,
-              "p50": 17.722417,
-              "p99": 51.639298,
+              "rps": 4968.220793590034,
+              "p50": 11.849207,
+              "p99": 53.150782,
               "status": {
-                "200": 51328
+                "200": 74475
               }
             },
             {
-              "rps": 3438.563550489926,
-              "p50": 17.735453000000003,
-              "p99": 49.897126,
+              "rps": 4972.404858098231,
+              "p50": 11.786881000000001,
+              "p99": 53.539822,
               "status": {
-                "200": 51522
+                "200": 74534
               }
             }
           ],
           "median": {
-            "rps": 3425.560720485599,
-            "p50": 17.735453000000003,
-            "p99": 51.639298
+            "rps": 4968.220793590034,
+            "p50": 11.786881000000001,
+            "p99": 53.539822
           }
         }
       }

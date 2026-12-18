@@ -6,6 +6,7 @@ door. The app here is tests/apps/sessionshop.py, as in tests/auth/test_credentia
 
 import sys
 from collections.abc import Mapping
+from typing import Any
 from datetime import timedelta
 
 import pytest
@@ -213,3 +214,53 @@ def test_outside_any_policy_or_context_there_is_no_kept_refusal() -> None:
     from bast.auth import credential_refusal
 
     assert credential_refusal() is None
+
+
+# --- audit: as without the opt-in -----------------------------------------------------------------------------
+
+
+AUDITED = ("actor_type", "actor_id", "organization_id", "action", "via", "record_id", "inputs", "outcome", "error", "credential", "chunks")
+
+
+@pytest.mark.parametrize("opted_in", [False, True], ids=["without_the_opt_in", "opted_in"])
+@pytest.mark.parametrize("via", ["rest", "graphql"])  # end_session is no MCP tool; the WebSocket: below
+async def test_a_kept_refusal_is_audited_as_the_refusal_is_without_the_opt_in(
+    shop: ShopFactory, via: str, opted_in: bool
+) -> None:
+    """The same entries either way: a refused credential, anonymous, "denied" as "Unauthenticated", with only the
+    organization the request claimed as inputs."""
+    from bast.audit import AuditEntry
+
+    async with shop(steps=[AnonymousSessions() if opted_in else AppSessions()]) as client:
+        acme = await client.orgs.create("Acme")
+        ada = await client.users.create(org=acme, role="owner")
+        expired, _ = await sign_in(ada, expires_in=timedelta(seconds=-1))
+        for headers in (bearer(expired), bearer(expired, acme.id), bearer("app_nope")):
+            assert (await client.with_headers(headers).call("end_session", via=via)).error is not None  # type: ignore[arg-type]
+        async with context(actor=SEED, org=None):
+            entries = await AuditEntry.where(action="end_session").order_by("id").get()
+    refused: tuple[Any, ...] = ("anonymous", None, None, "end_session", via, None)
+    denied: tuple[Any, ...] = ("denied", "Unauthenticated", None, None)
+    assert [tuple(getattr(entry, name) for name in AUDITED) for entry in entries] == [
+        (*refused, {"claimed_organization": None}, *denied),
+        (*refused, {"claimed_organization": str(acme.id)}, *denied),
+        (*refused, {"claimed_organization": None}, *denied),
+    ]
+
+
+async def test_a_kept_refusal_on_a_websocket_call_is_audited_as_the_rest_door_audits_it(shop: ShopFactory) -> None:
+    """Without the opt-in the socket's handshake is refused (audited as `realtime.connect`); opted in it opens as
+    anonymous, so the call itself is refused and audited, as on REST. An organization header still refuses the
+    handshake: no caller may act in an organization anonymously."""
+    from bast.audit import AuditEntry
+
+    async with shop(steps=[AnonymousSessions()]) as client:
+        acme = await client.orgs.create("Acme")
+        ada = await client.users.create(org=acme, role="owner")
+        expired, _ = await sign_in(ada, expires_in=timedelta(seconds=-1))
+        for headers in (bearer(expired), bearer("app_nope")):
+            assert (await client.with_headers(headers).call("end_session", via="websocket")).error is not None
+        async with context(actor=SEED, org=None):
+            entries = await AuditEntry.where(action="end_session").order_by("id").get()
+    expected = ("anonymous", None, None, "end_session", "websocket", None, {"claimed_organization": None}, "denied", "Unauthenticated", None, None)
+    assert [tuple(getattr(entry, name) for name in AUDITED) for entry in entries] == [expected, expected]

@@ -44,8 +44,8 @@ from bast._json import JsonNumber
 from bast._lazy import is_model_instance
 from bast._redaction import audit_inputs
 from bast.actions import ActionSpec, ExtraInput, give_extra, runs_with
-from bast._context import NOTHING, Actor, Context, Via, current_context_or_none, open_context, owned_by_job
-from bast.errors import BastError, ConfigurationError, FollowUp, InvalidInput, NotFound, PolicyDenied
+from bast._context import ANONYMOUS, NOTHING, Actor, Context, Via, current_context_or_none, open_context, owned_by_job
+from bast.errors import BastError, ConfigurationError, FollowUp, InvalidInput, NotFound, PolicyDenied, Unauthenticated
 from bast.events import dispatch
 from bast.serialization import CHECKING_RENDERERS, DECIMAL_TEXT_MOST, declared_check
 from bast.hooks import AuditRecord, OrganizationNotFound, get_hooks
@@ -165,6 +165,7 @@ async def run_action(
     events: list[tuple[str, Any]] = []
     opened: Context | None = None
     leaving = _LeavingFollowUps()
+    kept_refusal = False
     try:
         translated: BastError | None = None
         try:
@@ -208,7 +209,11 @@ async def run_action(
                 first = None if first_param is None else records[first_param]
                 if record_id is None and first is not None:
                     record_id = _record_id(first)
-                await policies.check(spec.policy, actor, first)
+                try:
+                    await policies.check(spec.policy, actor, first)
+                except Unauthenticated:
+                    kept_refusal = actor.credential_refusal is not None  # `bast.policies.check` answered it
+                    raise
                 instance = spec.action_cls()
                 if spec.overrides is None:
                     handle = getattr(instance, "handle")
@@ -273,6 +278,17 @@ async def run_action(
         await _finish_failed(exc, spec.name, leaving.follow_ups, via, deadline, audit_denied, client_address, user_agent)
         raise
     except BaseException as exc:  # CancelledError too: a mutating action never goes unaudited
+        if kept_refusal:
+            # A credential a step kept as refused (`refusal_is_anonymous`), answered by the policy: audited as the
+            # doors audit a refused credential (`bast.doors.audit_refused_caller`), none of the inputs recorded.
+            async def audit_refused() -> None:
+                await record_audit(
+                    spec, ANONYMOUS, None, via, None, {"claimed_organization": None}, "denied", "Unauthenticated",
+                    credential=getattr(exc, "credential", None), client_address=client_address,
+                )
+
+            await _finish_failed(exc, spec.name, leaving.follow_ups, via, deadline, audit_refused, client_address, user_agent)
+            raise
         name = type(exc).__name__
         # A job's every attempt is audited, a record gone by the time it runs included.
         audited = phase == "run" or via == "job" or not isinstance(exc, NotFound | InvalidInput)

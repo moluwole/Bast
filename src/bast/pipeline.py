@@ -640,41 +640,25 @@ _LEAVES: Final = frozenset({str, int, bool, float, type(None), bytes})
 
 def _too_long(value: Decimal) -> bool:
     """Whether `value` is longer than the limit written out: by its `str` when that has no exponent (then it is the
-    text itself, `bast.serialization.decimal_text`), else by a cheap upper bound (`_written_at_most`) and, past it,
-    the exact length counted from that `str` (`_written_length`)."""
+    text itself, `bast.serialization.decimal_text`), else counted from that `str` and `adjusted()`, inline (it runs
+    for each `Decimal` of an input: no call, no `as_tuple()`, and the value never written). `str` keeps an exponent
+    past six leading zeros, where the text is the mantissa's characters (the sign and any point), `-adjusted()` more
+    (the `0` and the zeros before the digits) and a point if the mantissa has none; or for a positive exponent,
+    where it is `adjusted() + 1` figures and the sign, or `0` for a zero."""
     text = str(value)
-    if "E" not in text and "e" not in text:
-        return len(text) > DECIMAL_TEXT_MOST
-    if _written_at_most(value, text) <= DECIMAL_TEXT_MOST:  # a short `1e3`: no `as_tuple()` for it
-        return False
-    return _written_length(value, text) > DECIMAL_TEXT_MOST
-
-
-def _written_length(value: Decimal, text: str) -> int:
-    """The written length (`bast.serialization.decimal_text_length`) of a `Decimal` whose `str` is `text`, in its
-    exponent form `[-]d[.ddd]E±n` (`e` in a context with `capitals=0`): counted from `text` and `adjusted()`, with
-    no `as_tuple()`, and never written."""
-    at = text.find("E")
-    if at < 0:
-        at = text.find("e")
-    sign = 1 if text[0] == "-" else 0
-    mantissa = at - sign  # its characters, the point included
-    count = mantissa - 1 if mantissa > 1 else 1  # its digits
-    exponent = value.adjusted() - count + 1
-    if exponent >= 0:
-        body = 1 if mantissa == 1 and text[sign] == "0" else count + exponent
-    elif count + exponent > 0:
-        body = count + 1
+    if "E" in text:
+        at = text.index("E")
+    elif "e" in text:  # a context with `capitals=0`
+        at = text.index("e")
     else:
-        body = 2 - exponent
-    return body + sign
-
-
-def _written_at_most(value: Decimal, text: str) -> int:
-    """An upper bound on the written length of a `Decimal` whose `str` is `text`: its digits (at most all of
-    `text`), the zeros its exponent adds or puts before them (at most `abs(adjusted())` beside the digits), a
-    sign and a point. Cheap: no `as_tuple()`."""
-    return 2 * len(text) + abs(value.adjusted()) + 2
+        return len(text) > DECIMAL_TEXT_MOST
+    adjusted = value.adjusted()
+    if adjusted < 0:
+        return at - adjusted + ("." not in text) > DECIMAL_TEXT_MOST
+    if adjusted + 2 <= DECIMAL_TEXT_MOST:  # at most the figures and a sign
+        return False
+    sign = text[0] == "-"
+    return not (at - sign == 1 and text[sign] == "0") and adjusted + 1 + sign > DECIMAL_TEXT_MOST
 
 
 def _plain_floats(value: Any) -> Any:

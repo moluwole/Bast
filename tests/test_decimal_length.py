@@ -111,39 +111,21 @@ def test_decimal_text_writes_a_decimal_without_an_exponent_by_str_alone(monkeypa
     assert calls == [("format", Decimal("1E+3"))]
 
 
-def test_the_walks_quick_bound_never_undercounts() -> None:
-    """`bast.pipeline._written_at_most`: an upper bound on the written length of an exponent-form `Decimal`, read
-    from its `str` and `adjusted()` alone, so the walk passes a short `1e3` without computing its length."""
-    from bast.pipeline import _written_at_most  # pyright: ignore[reportPrivateUsage]
-
-    rng = random.Random(2039)
-    values = [Decimal(text) for text in EDGES] + _random_decimals(20000)
-    for _ in range(20000):
-        digits = "".join(rng.choice("0123456789") for _ in range(rng.randint(1, 39)))
-        values.append(Decimal(f"{rng.choice(['', '-'])}{digits}E{rng.randint(-1200, 1200)}"))
-    values += [Decimal("1E+999"), Decimal("1E-998"), Decimal("1.1E+999"), Decimal("5E-7"), Decimal("0E+999999999")]
-    for value in values:
-        assert _written_at_most(value, str(value)) >= decimal_text_length(value), value
-
-
-def test_the_walks_exact_length_of_an_exponent_form_is_the_length_of_the_text() -> None:
-    """`bast.pipeline._written_length`: the written length of a `Decimal` whose `str` has an exponent, read from that
-    `str` and `adjusted()` alone (no `as_tuple()`, never written), equal to `decimal_text_length` for each."""
+def test_the_walk_refuses_exactly_the_decimals_past_the_limit() -> None:
+    """`bast.pipeline._too_long`, which counts the length inline: true exactly when `decimal_text_length` is past
+    the limit, over the edges, seeded random values near the limit and beyond, both signs, and `capitals=0`."""
     import decimal
 
-    from bast.pipeline import _written_length  # pyright: ignore[reportPrivateUsage]
+    from bast.pipeline import _too_long  # pyright: ignore[reportPrivateUsage]
 
-    rng = random.Random(3039)
-    values = [Decimal(text) for text in EDGES] + _random_decimals(20000)
-    for _ in range(20000):
-        digits = "".join(rng.choice("0123456789") for _ in range(rng.randint(1, 39)))
-        values.append(Decimal(f"{rng.choice(['', '-'])}{digits}E{rng.randint(-1200, 1200)}"))
+    rng = random.Random(4039)
+    values = [Decimal(text) for text in EDGES] + _random_decimals(5000)
+    for _ in range(40000):
+        digits = "".join(rng.choice("0123456789") for _ in range(rng.choice((1, 2, 5, 39, 400, 998, 999, 1000, 1001))))
+        values.append(Decimal(f"{rng.choice(['', '-'])}{digits}E{rng.randint(-1010, 1010)}"))
     values += [Decimal(text) for text in ("1E+999", "-1E+998", "1E+1000", "-1E+999", "1E-998", "1E-999", "-1E-997",
-                                          "-1E-998", "1E-995", "1.1E+998", "1.1E+999", "0E+999999999", "-0E-999999999",
-                                          "0E-7", "5E-7", "1E+3", "-12.5E-9", "9.99E-6")]
+                                          "-1E-998", "1E-995", "0E+999999999", "-0E-999", "0E-998", "0E-999")]
     for capitals in (1, 0):
         with decimal.localcontext(capitals=capitals):
             for value in values:
-                text = str(value)
-                if "E" in text or "e" in text:
-                    assert _written_length(value, text) == decimal_text_length(value), (text, capitals)
+                assert _too_long(value) == (decimal_text_length(value) > DECIMAL_TEXT_MOST), (str(value), capitals)

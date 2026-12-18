@@ -8,6 +8,7 @@ test database (SQLite file, or `TEST_DATABASE_URL`).
 """
 
 import asyncio
+from datetime import UTC, datetime
 import os
 import re
 import sys
@@ -108,12 +109,14 @@ def _invite(conn: Connection) -> None:
     now = "CURRENT_TIMESTAMP"
     conn.execute(text(f"INSERT INTO organizations (name, slug, created_at, updated_at) VALUES ('A', 'a', {now}, {now})"))
     org_id = conn.execute(text("SELECT id FROM organizations")).scalar_one()
+    later = datetime(2999, 1, 1, tzinfo=UTC)  # text on SQLite, whose default datetime adapter is deprecated
+    expires: Any = later.strftime("%Y-%m-%d %H:%M:%S") if conn.dialect.name == "sqlite" else later
     conn.execute(
         text(
             "INSERT INTO invitations (organization_id, email, role, token_hash, expires_at, created_at, updated_at)"
             f" VALUES (:org, 'clara@example.com', 'member', :hash, :expires, {now}, {now})"
         ),
-        {"org": org_id, "hash": "h" * 64, "expires": "2999-01-01 00:00:00"},
+        {"org": org_id, "hash": "h" * 64, "expires": expires},
     )
 
 

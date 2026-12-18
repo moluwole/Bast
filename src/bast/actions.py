@@ -109,8 +109,8 @@ class ActionSpec:
     """The switch name (`auth_actions` or `organization_actions`) that turns this built-in off (Bast's own actions
     only); None: not switchable."""
     takes_decimal: bool = False
-    """The input holds a `Decimal` somewhere (a parameter, a nested model, a list): REST and MCP read its JSON with
-    each number's text kept (`bast._json.loads(..., exact_fractions=True)`), so a decimal sent as a number is exact."""
+    """The input holds a `Decimal` somewhere (a parameter, a nested model, a list): REST, MCP and the realtime WebSocket's
+    `call` read its JSON with each number's text kept (`bast._json.loads(..., exact_fractions=True)`), so a decimal sent as a number is exact."""
 
 
 class Action:

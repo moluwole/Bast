@@ -73,6 +73,9 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
   (`internal_error`); it is never cut short. Declare a field that can grow `BigInt` (a string of digits on every
   door) or accept the limit with `Annotated[int, Int32]`: the start-up warning names each plain `int` model
   field ([numbers](models.md#numbers-bigint-int32-and-asstring)).
+- A float sent to an `Annotated[Decimal, AsString]` argument is refused by GraphQL's `String` with graphql-core's
+  own message, which repeats the value ("String cannot represent a non string value: 1.5"); so is any wrong
+  value for another built-in scalar. Removing the value from those messages is planned.
 - **Keys are `Int` when the model has no public id.** `id`, `organization_id`, a relation's `<name>_id` and
   record arguments (`noteId`) are GraphQL `Int`, though the columns are 64-bit, and the start-up warning does
   not name them. A key past 2,147,483,647 cannot be sent or read over GraphQL. With

@@ -159,7 +159,7 @@ class Ledger(Model):
   warning below does not name it.
 - **`Annotated[Decimal, AsString]`** shows a `Decimal` as a GraphQL `String` instead of the `Decimal`
   scalar, for a client whose tooling has no custom scalars: in the field, in create and update, and in the list
-  filter alike (the action still gets a `Decimal`). REST and MCP send it as they send any `Decimal`.
+  filter alike (the action still gets a `Decimal`). REST, MCP and the WebSocket send it as they send any `Decimal`.
   It is the one explicit conversion of a number to a string: no door does it on its own. On a model it goes
   on a `Decimal` field only.
 
@@ -172,8 +172,8 @@ warning on the `bast.graphql` logger, once per process, and the app starts as us
 Ledger.count is a 64-bit int shown as GraphQL Int (32 bits): declare it bast.types.BigInt, or Int32 to accept the limit
 ```
 
-Declare the field `BigInt` if it can grow past 2,147,483,647 (its value is then a string on REST and MCP
-too), or `Annotated[int, Int32]` if it cannot. `id`, `organization_id`, a relation's `<name>_id`, hidden
+Declare the field `BigInt` if it can grow past 2,147,483,647 (its value is then a string on REST, MCP
+and the WebSocket too), or `Annotated[int, Int32]` if it cannot. `id`, `organization_id`, a relation's `<name>_id`, hidden
 fields and `BigInt` or `Int32` fields are never named. A key is still GraphQL `Int` when the model has no
 [public id](#public-ids): see [Known limitations](limitations.md#graphql).
 

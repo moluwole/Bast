@@ -101,7 +101,7 @@ on, a database or a running app.
 5. **Read what a client sent with `clean_amount` and `clean`, in an action that returns problems.** Take
    the amount as a `str`. In an action that takes no `Decimal`, a JSON number is read through a float, which
    holds only 15 to 17 significant digits, so `99999999999999.99` can arrive as `99999999999999.98` before
-   Bast sees it (an action that takes a `Decimal` reads it exactly on REST and MCP: see
+   Bast sees it (an action that takes a `Decimal` reads it exactly on REST, MCP and the WebSocket: see
    [Numbers on each door](../architecture/doors.md#numbers-on-each-door)). A client sends amounts as strings,
    `"12.50"`, and `clean_amount` reads the string into minor units exactly:
 

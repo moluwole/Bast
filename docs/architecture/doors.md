@@ -149,15 +149,19 @@ The action always receives an exact `Decimal`.
 
 **The exact read has a limit.** For an action that takes a `Decimal`, a body may hold at most 131,072
 containers (`{` and `[`) plus JSON numbers with a fraction or an exponent (`12.50`, `1E+3`), counted outside its
-strings. A decimal sent as a string (`"12.50"`) does not count, nor does any text inside a string; when the body
-holds an integer too long for 64 bits, every number counts. That is roughly 65,000 ledger lines of
-`{"amount": 12.50}`. The WebSocket counts the whole `call` message. Past it the body is refused, never read through
+strings. On multipart the count is per form field or `_json` part, and a refusal names the field (`details`:
+`{"<field>": "Too many values"}`). A decimal sent as a string (`"12.50"`) does not count, nor does any text inside a string; when the body
+holds an integer too long for 64 bits (20 digits, or a minus and 19), every number counts. That is roughly 65,000 ledger lines of
+`{"amount": 12.50}`. The WebSocket counts the whole `call` message, and only one within
+`REALTIME_MAX_MESSAGE_BYTES` (64 KiB by default) gets that far: a larger frame closes the connection `1009`
+first, before any count. Past the limit, the body is refused, never read through
 a float: REST answers 422 `validation_error`, MCP error `-32602`, and the WebSocket an `error` answering that
 call (`validation_error`, the connection stays open), all with "The request body holds too many values to read its
 decimals exactly". The refusal repeats no value from the body or message. The limit keeps the exact read no slower than reading
 the costliest ordinary 1 MiB body, and it is not a setting: send fewer lines per call, or send the decimals as
-strings. A body with no such number outside its strings is read as any other body, whatever it holds, and so is the
-body of an action that takes no `Decimal`.
+strings. A body with no such number outside its strings and no integer too long for 64 bits is read as any other
+body and not counted, and so is the body of an action that takes no `Decimal`. An integer too long for 64 bits
+alone sends a body to the exact read, where it is counted.
 
 ## REST
 

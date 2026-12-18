@@ -336,7 +336,7 @@ new refusals. No column changes, so there is no migration. See
 [Numbers on each door](../architecture/doors.md#numbers-on-each-door).
 
 - **A `Decimal` is the GraphQL `Decimal` scalar, not `String`.** Model fields, action arguments, input object
-  fields, list filters and typed results all change, and the schema gains `scalar Decimal` (and
+  fields, list filters and action results (a bare `-> Decimal` or `-> list[Decimal]` too) all change, and the schema gains `scalar Decimal` (and
   `scalar BigInt` once a field or argument is a `BigInt`): regenerate a client's types from it. A document that declares a variable for a `Decimal`
   as `String` (`mutation($total: String!)`) is now refused (`bad_request`, "Variable '$total' of type
   'String!' used in position expecting type 'Decimal!'."): declare it `Decimal!`. The scalar takes a decimal
@@ -361,18 +361,21 @@ new refusals. No column changes, so there is no migration. See
   the nearest float. This covers JSON bodies, a multipart body's `_json` part and form fields, MCP tool
   arguments, and the `input` of a WebSocket `call`. A `float` field, and an `Any` or `dict` value, in the same input still receives a float, and an
   action that takes no `Decimal` reads its body as before.
-- **Such a body has a limit, and past it is refused.** For an action that takes a `Decimal`, a body may hold
-  at most 131,072 containers (`{` and `[`) plus JSON numbers with a fraction or an exponent, counted outside
+- **Such a body has a limit, and past it is refused.** For an action that takes a `Decimal`, a body (on
+  multipart, each form field or `_json` part, and a refusal names that field in `details`) may hold at most
+  131,072 containers (`{` and `[`) plus JSON numbers with a fraction or an exponent, counted outside
   its strings (a decimal sent as a string, `"12.50"`, does not count; every number counts when the body holds an
-  integer too long for 64 bits). That is roughly 65,000 ledger lines of `{"amount": 12.50}`. Past it, REST
+  integer too long for 64 bits, 20 digits or a minus and 19, which also sends the body to the exact read).
+  A body with neither is read as before and not counted. That is roughly 65,000 ledger lines of `{"amount": 12.50}`. Past it, REST
   answers 422 `validation_error`, MCP error `-32602`, and the WebSocket an `error` answering that call
   (`validation_error`; the connection stays open), all with "The request body holds too many values to read
   its decimals exactly", and nothing from the body is repeated. Before, such a body was read through a float. It
   is not a setting: send fewer lines per call, or send the decimals as strings.
-- **`Int` refusals have new messages.** A value outside -2147483648 to 2147483647 sent to an `Int` is still
-  `bad_request`, now with "Argument 'count': an Int is a whole number from -2147483648 to 2147483647" (or
-  "Variable '$count': ..."). Before, it was graphql-core's "Int cannot represent non 32-bit signed integer
-  value: ...", which quoted the value. A result past the range still fails its field with `internal_error`,
+- **`Int` refusals have new messages.** Any value an `Int` refuses (out of range, a float such as `1.0` or
+  `1.5`, a string such as `"1"`, a boolean) is still `bad_request`, now with "Argument 'count': an Int is a whole
+  number from -2147483648 to 2147483647" (or "Variable '$count': ..."). Before, it was graphql-core's own
+  message ("Int cannot represent non 32-bit signed integer value: ...", "Int cannot represent non-integer
+  value: ..."), which quoted the value. A result past the range still fails its field with `internal_error`,
   now with "The value of Query.total does not fit Int" instead of "Internal server error", and a warning in the
   server log naming the field. Update a client that matched the old text.
 - **A start-up warning names each model `int` field GraphQL shows as `Int`.** With the GraphQL door on, each

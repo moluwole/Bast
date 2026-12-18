@@ -255,8 +255,9 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   never read through a float. GraphQL still refuses a float, and the schemas still document a decimal string.
 - **MCP tool schemas give a `Decimal` as `{"type": "string", "format": "decimal"}`** (17tnw2bujnp), in input
   and output schemas, where the input schema was `anyOf [number, string]`.
-- **GraphQL `Int` refusals name the argument or variable, not the value** (17tnw2bujnp): "Argument 'count': an
-  Int is a whole number from -2147483648 to 2147483647". A result past 32 bits fails its field with
+- **GraphQL `Int` refusals name the argument or variable, not the value** (17tnw2bujnp): every value an `Int`
+  refuses (out of range, a float, a string, a boolean) gets "Argument 'count': an Int is a whole number from
+  -2147483648 to 2147483647". A result past 32 bits fails its field with
   `internal_error`, "The value of Query.total does not fit Int", and a warning naming the field.
 - **On SQL Server, no foreign key keeps an `ON DELETE` clause** (17tnw2bu798), the app's own included: a key a
   migration creates with `ondelete=...` is created `NO ACTION`, and a database migrated before keeps its clause.

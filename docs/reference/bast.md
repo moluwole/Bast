@@ -87,8 +87,8 @@ what each door sends and takes.
 - **`Int32`**: a marker, `Annotated[int, Int32]`. The value stays a GraphQL `Int` and a JSON number; the
   marker records that the field fits 32 bits, so the start-up warning about plain `int` fields leaves it out.
 - **`AsString`**: a marker, `Annotated[Decimal, AsString]`. The value is a GraphQL `String`, not the
-  `Decimal` scalar, in a model's field, its create and update arguments and its list filter; REST and MCP send
-  it as any `Decimal`. It is the one explicit conversion of a number to a
+  `Decimal` scalar, in a model's field, its create and update arguments and its list filter; REST, MCP and the
+  WebSocket send it as any `Decimal`. It is the one explicit conversion of a number to a
   string.
 
 The names `Int32` and `AsString` are provisional and may change before 2.0.0. An annotation carries at most one

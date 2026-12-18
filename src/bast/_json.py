@@ -66,7 +66,8 @@ class JSONDecodeError(ValueError):
 
 
 TOO_COSTLY_MESSAGE: Final = "The request body holds too many values to read its decimals exactly"
-"""What REST (a JSON body or a multipart field) and MCP answer a body `JSONTooCostly` refuses: it names no value."""
+"""What REST (a JSON body or a multipart field), MCP and the realtime WebSocket's `call` answer a body `JSONTooCostly`
+refuses: it names no value."""
 
 
 class JSONTooCostly(JSONDecodeError):

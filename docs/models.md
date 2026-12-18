@@ -377,13 +377,18 @@ argument to `Bast()`; `panther run` and the migrations load that app, so both se
   `AccountFields.Meta.expose: an extension can set only indexes and checks; User owns expose`.
 - **A check names only your fields.** A check on one of the model's own columns would refuse rows Bast's own
   actions write, so it is refused: `OnlyActive.Meta.checks: the check only_active names status, a column of
-  Membership that Bast writes; an extension check may name only extension fields`. The check's SQL is read
-  word by word, outside quoted strings, so `status` in `tier <> 'status'` is fine.
+  Membership that Bast writes; an extension check may name only extension fields`. The model's public id
+  column counts as its own. The check is best effort: its SQL is read word by word, outside quoted strings
+  (with and without backslash escapes), so `status` in `tier <> 'status'` is fine, but a function or keyword
+  spelled like one of the model's columns is refused too, and SQL it cannot read as words is not checked.
 - **No `organization_id`.** All three models are shared by every organization, so it is refused.
 - **A belongs-to can point at a global model or another of Bast's models** (`created_by: User | None` above),
   but not at a model whose rows belong to one organization: a tenant model, or a global model with an
   `organization_id` or a belongs-to `Organization` (`Membership`, `ApiKey`, `Invitation`, or one of yours). See
-  [Linking to an organization's records](#linking-to-an-organizations-records).
+  [Linking to an organization's records](#linking-to-an-organizations-records). The check looks only at the
+  target's own declaration: a direct `organization_id` or belongs-to `Organization`. A target that reaches one
+  organization only through another model (a global `Badge` with `membership: Membership`, say) is not refused, so
+  check such links yourself.
 - **No `on_delete="cascade"`.** Deleting one row it points at would delete `User`, `Organization` or
   `Membership` rows, which every organization shares: `Organization.created_by (from OrganizationFields):
   on_delete='cascade' is refused: deleting one User would delete Organization rows, which every organization

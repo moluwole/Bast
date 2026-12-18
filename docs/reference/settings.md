@@ -75,6 +75,10 @@ nothing is written. See [`worker`](../cli/commands.md#worker) and
 | `EMAIL_VERIFICATION_TTL` | integer (seconds), at least 60 | `86400` | `auth` with `mail` | Lifetime of a verification link |
 | `MCP_TOKEN_DEFAULT_TTL_DAYS` | integer (days), 1 to 3650 | `90` | `mcp` with `auth` | Lifetime of a [personal MCP token](../features/mcp-tokens.md) created without `expires_in_days`. Every token expires |
 | `MCP_TOKEN_MAX_PER_USER` | integer, 1 to 1000 | `25` | `mcp` with `auth` | Live (unexpired) [personal MCP tokens](../features/mcp-tokens.md#the-cap-on-live-tokens) one user may hold, per organization when there are any. At the cap, creating another is a `422` until one is revoked |
+| `INVITATION_LIFETIME` | integer (seconds), 3600 to 2592000 | `604800` | `organizations` | How long an [invitation](../features/organizations.md#delivery-resend-and-cancel) lasts (seven days), from when its lifetime starts. A resend restarts it |
+| `INVITATION_EXPIRY_STARTS` | `queued` or `sent` | `queued` | `organizations` | When an invitation's lifetime starts: `queued`, when its mail is handed over; `sent`, when the provider accepts it (until then it cannot be accepted) |
+| `INVITATION_RESEND_COOLDOWN` | integer (seconds), at least 0 | `60` | `organizations` | Seconds after a delivery before the invitation can be resent; sooner is a `503` with `Retry-After` |
+| `INVITATION_RECEIPT_TIMEOUT` | integer (seconds), at least 60 | unset | `organizations` | Seconds after a delivery before an invitation whose mail receipt has not come back lists as `failed` (`stale`). Unset: `MAIL_JOB_MAX_AGE` plus 600 with `jobs`, 3600 without |
 | `ORGANIZATION_HEADER` | text | `X-Organization` | `organizations` (and every app) | The request header that names the organization. On an app without `organizations`, sending it is a `422` |
 
 ## API

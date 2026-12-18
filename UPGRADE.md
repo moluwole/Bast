@@ -52,6 +52,32 @@ of these tables now selects or filters on it.
 
 See [The built-in models](docs/how-to/soft-delete-and-stamps.md#the-built-in-models).
 
+### Invitations record their delivery: run a migration
+
+**Likelihood of impact: high** for every app with the `organizations` feature. The `invitations` table has six
+new columns (`delivery_status`, `delivery_failure`, `deliveries`, `last_delivered_at`, `sent_at`, `cancelled_at`),
+and `expires_at` becomes nullable.
+
+- Run `panther migration:create` and `panther migration:run` **before** you deploy the new code. Existing rows get
+  `delivery_status` `sent` and `deliveries` 0 from the database defaults, so every open invitation stays usable,
+  and can be resent.
+- **A second invitation to one address is refused**, and so is inviting an existing member (`422` on `email`).
+  Resend the open invitation (`resend_invitation`) or cancel it (`cancel_invitation`) instead. A client that
+  re-invited to send a new mail should resend.
+- **`InviteMember`'s `expires_at` may be `null`**: for an invitation an override's `hold` hook keeps back, and with
+  `INVITATION_EXPIRY_STARTS=sent` until the provider accepts the mail. A client that reads it must allow for that.
+- **Removing or suspending a member cancels invitations instead of deleting them.** The rows stay, with
+  `cancelled_at` set. Code of your own that read the `invitations` table and took every unaccepted row as open
+  must also check `cancelled_at`. Removal, suspension and reinstatement now lock the organization row first.
+- The `Invitation` columns are `read_only` and `deliveries` is hidden, so the generated doors of a model of yours
+  that exposes `Invitation` do not let a client write them.
+- `INVITATION_TTL` is deprecated: set `INVITATION_LIFETIME` (seconds, from an hour to 30 days) to change how long
+  an invitation lasts.
+- A job of your own needs no change. A `Job` may now declare `optional_inputs` and a `settled` classmethod; mail
+  jobs carry a `receipt` input only when one was given, so a worker still on the old code reads every new mail job.
+
+See [Delivery, resend and cancel](docs/features/organizations.md#delivery-resend-and-cancel).
+
 ### Soft delete, `TestFlag` and `DELETE_MODE`
 
 **Likelihood of impact: none** for an app that does not inherit `SoftDelete`. **Low** for an app that adopts it.
@@ -103,11 +129,12 @@ with its own invite flow does.
 
 - To replace Bast's, turn it off in `config/app.py` (or with `Bast(organization_actions=...)`) and define yours:
   `organization_actions = {"invite_member": False, "accept_invitation": False}`. `True` serves them all, `False`
-  none. The names are `invite_member`, `accept_invitation`, `list_members`, `remove_member`, `suspend_member` and
-  `reinstate_member`. It is separate from `auth_actions`, which does not turn them off. To drop Bast's invitation
+  none. The names are `invite_member`, `accept_invitation`, `list_members`, `remove_member`, `suspend_member`,
+  `reinstate_member`, `list_invitations`, `resend_invitation` and `cancel_invitation`; `resend_invitation`
+  follows `invite_member` unless you name it, so turning `invite_member` off turns it off too. It is separate from `auth_actions`, which does not turn them off. To drop Bast's invitation
   flow, turn both `invite_member` and `accept_invitation` off.
 - Turning `invite_member` off alone only logs a start-up warning: Bast's `accept_invitation` stays public, and
-  invitations already issued stay redeemable for up to 7 days.
+  invitations already issued stay redeemable until they expire (`INVITATION_LIFETIME`, seven days by default).
 - Bast's `remove_member` and `suspend_member` cancel only invitations in Bast's own `invitations` table; an app with
   its own invitation store cancels its own on the `member.removed` and `member.suspended` events.
 - Turning `accept_invitation` off while Bast's `invite_member` stays on is refused at start-up unless your app has

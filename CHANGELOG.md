@@ -50,6 +50,23 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   an inactive user counts as the owner an organization must keep, so `remove_member` refuses to remove the last owner
   whose account can sign in. See
   [The built-in models](https://bast.readthedocs.io/en/latest/how-to/soft-delete-and-stamps/#the-built-in-models).
+- **Invitation delivery, resend, cancel and list** (17tnw2bux87). Each invitation records how its mail went
+  (`delivery_status`: `held`, `queued`, `sent` or `failed`, with `delivery_failure`), from the mail's receipt. New
+  organization actions `list_invitations` (`members.manage`), `resend_invitation` and `cancel_invitation`
+  (`members.invite`), switchable with `organization_actions`. `InviteMember` overrides gain the hooks `hold`,
+  `before_delivery`, `credentials`, `message` and `delivered`; `hold` keeps an invitation back until
+  `release_invitations(ctx)`, which delivers each held invitation of the organization after the commit, one
+  transaction (with `jobs`, one `invitations.deliver` job) each. A delivery hook may raise `DeliveryRefused(reason)`.
+  New settings `INVITATION_LIFETIME`, `INVITATION_EXPIRY_STARTS`, `INVITATION_RESEND_COOLDOWN` and
+  `INVITATION_RECEIPT_TIMEOUT`. New public names: `bast.organizations.Credentials`, `DeliveryRefused`,
+  `DeliveryStatus`, `InvitationMail`, `ListInvitations`, `ResendInvitation`, `CancelInvitation` and
+  `release_invitations`. `INVITATION_TTL` stays exported, deprecated: use the `INVITATION_LIFETIME` setting.
+- **Mail receipts** (`bast.mail.send(receipt=...)`, `bast.mail.receipts`, 17tnw2bux87). A receipt names a function
+  registered with `register_receipt(kind, handler)`, which runs once the mail's fate is final, in a context of its
+  own as the system actor: after the commit with the memory and console transports, when the background send
+  finishes without `jobs`, and when the runner acks or parks the `mail.send` job with them. Jobs gain
+  `Job.optional_inputs` (inputs left out of the envelope when `None`, so older workers still read it) and
+  `Job.settled(inputs, succeeded)`, called once a job's fate is final.
 - **Extendable invitation and sign-in flows** (`override=True`, 17tnw2bux84). An app subclasses `InviteMember`,
   `AcceptInvitation` or `Login` with `override=True`; the subclass is served in the built-in's place, under its name,
   path, policy and switch, and Bast's own `handle` calls the hooks it overrides: `InviteMember.check` and `created`;
@@ -296,6 +313,13 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Changed
 
+- **Invitations** (17tnw2bux87). Inviting an address that is already a member, or that already has an open
+  invitation in the organization, is refused (`422` on `email`). `InviteMember`'s `expires_at` may be `null` (a held
+  invitation, or `INVITATION_EXPIRY_STARTS=sent`). `RemoveMember` and `SuspendMember` cancel invitations by setting
+  the new `cancelled_at` instead of deleting the rows, and, with `ReinstateMember`, lock the organization row first.
+  `AcceptInvitation` refuses a cancelled, held or unsent invitation, and its spend re-checks the token, cancellation
+  and expiry, so a cancel or resend that commits first wins. The `invitations` table gains six columns and
+  `expires_at` becomes nullable: run a migration.
 - **The `email.verified` policy refuses an inactive user** (17tnw2bu95x), as it refuses a soft-deleted one. It
   read only `email_verified` before. Inactive callers are refused before any policy runs, so only code that calls
   `bast.auth.is_verified` itself sees the change.

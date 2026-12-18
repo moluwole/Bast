@@ -376,6 +376,10 @@ new refusals. No column changes, so there is no migration. See
   (`validation_error`; the connection stays open), all with "The request body holds too many values to read
   its decimals exactly", and nothing from the body is repeated. Before, such a body was read through a float. It
   is not a setting: send fewer lines per call, or send the decimals as strings.
+- **A rate limit keyed on a `Decimal` input counts by value.** `RateLimit(by="input:amount")` on a field that
+  takes a `Decimal` now counts `12.5`, `12.50` and `1.25E+1` as one, sent as numbers or as strings, and `0`, `-0`
+  and `0E+5` as one. Before, each spelling had its own counter, so a client could dodge the limit by rewriting
+  the number. Such a limit's counters start afresh once after the upgrade; nothing else changes.
 - **A `Decimal` is at most 1,000 characters written out, on every door.** Its length is that of the text a door
   sends (`1E+3` is `"1000"`, four), sign and point included, and it is computed from the value's digits and
   exponent without writing it. Before, a 10-byte `"1E+5000000"` echoed by an action was answered with 5,000,001

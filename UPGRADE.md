@@ -76,9 +76,10 @@ refuses an account email that is not lower-case.
 
 - Run `panther migration:create` and `panther migration:run`. The migration first counts the rows whose email is
   not lower-case, soft-deleted ones included, then adds the check.
-- **A direct save of a mixed-case address now fails.** `User(email="Ada@Example.com", ...).save()`, or an `INSERT`
-  or `UPDATE` in SQL, raises an `IntegrityError`. Bast does not lower-case on save: lower-case the address before
-  you save it, as the doors do.
+- **A direct save of a mixed-case address now fails.** `User(email="Ada@Example.com", ...).save()` raises
+  `InvalidInput`, whose `.database.constraint` is `ck_users_email_lower` (where the driver names it); a row added to
+  the session without `save()`, or an `INSERT` or `UPDATE` in SQL, raises the database's `IntegrityError`. Bast does
+  not lower-case on save: lower-case the address before you save it, as the doors do.
 - **If any row's email is not lower-case**, `panther migration:run` stops before it changes anything:
 
   ```text
@@ -86,18 +87,22 @@ refuses an account email that is not lower-case.
   An account's email must be lower-case. See 'Lower-case emails in users' in UPGRADE.md.
   ```
 
-  The message never shows an address. List the rows, and the addresses two rows would share once lower-cased:
+  The message never shows an address. List the rows, and the addresses two rows would share once lower-cased.
+  These queries print addresses: run them yourself, not in a pipeline whose log others read.
 
   ```sql
   SELECT id, email FROM users WHERE email <> lower(email);
   SELECT lower(email), COUNT(*) FROM users GROUP BY lower(email) HAVING COUNT(*) > 1;
   ```
 
-- **Resolve each shared address by hand** (merge the accounts, or give one another address): two rows cannot hold
-  the same lower-cased email. Then lower-case the rest and run the migration again. Nothing rewrites an address for
-  you.
+- **Resolve each shared address by hand**: two rows cannot hold the same lower-cased email. Keep the address on the
+  row that proved it (`email_verified` true, or the account actually in use). A row whose address differs only in
+  case got past Bast's doors (an import, your own code, SQL), so do not move its credentials, memberships or data to
+  the other account until you know who owns it. Change the other row's address, or soft-delete it, through Bast
+  (`save()`, `soft_delete()`), not with SQL: that revokes its sessions and refresh tokens, which SQL leaves live. Then
+  lower-case the rest and run the migration again. Nothing rewrites an address for you.
 - **SQLite's `lower()` folds ASCII letters only**, so there the check holds for ASCII letters only, and a non-ASCII
-  capital passes it. PostgreSQL folds by its collation. See [Email addresses](docs/features/auth.md#email-addresses).
+  capital passes it. PostgreSQL folds by the database's `LC_CTYPE`: with `C` it folds ASCII letters only too. See [Email addresses](docs/features/auth.md#email-addresses).
 
 ### Invitations record their delivery: run a migration
 

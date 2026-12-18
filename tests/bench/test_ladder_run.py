@@ -447,16 +447,16 @@ def test_tree_dirty_ignores_the_run_outputs_but_not_other_changes(tmp_path: Path
     assert run.tree_dirty(tmp_path) is True
 
 
-def test_the_retry_job_reads_the_first_attempt_from_outside_the_checkout() -> None:
-    # The second attempt measures in a fresh checkout: anything the `retry` leg puts in it before measuring would
-    # make the attempt's meta.commit "<sha> (dirty)" (tree_dirty), and `report merge` would refuse the attempts.
-    workflow = yaml.safe_load((Path(__file__).resolve().parents[2] / ".github" / "workflows" / "bench.yml").read_text())
-    steps = workflow["jobs"]["retry"]["steps"]
-    download = next(step for step in steps if step.get("id") == "first")
-    assert download["with"]["path"].startswith("${{ runner.temp }}/")
-    measure = next(step for step in steps if "bench.ladder.run" in step.get("run", ""))
-    before = measure["run"].split("bench.ladder.run")[0]
-    assert "> retry-status.txt" not in before and ">> retry-status.txt" not in before  # only copied in on exit
+def test_nothing_lands_in_the_checkout_before_a_measurement() -> None:
+    # Anything a leg puts in its checkout before measuring would make the attempt's meta.commit "<sha> (dirty)"
+    # (tree_dirty), and `report merge` would refuse the attempts.
+    jobs = yaml.safe_load((Path(__file__).resolve().parents[2] / ".github" / "workflows" / "bench.yml").read_text())["jobs"]
+    for job in ("shard", "retry"):
+        steps = jobs[job]["steps"]
+        measure = next(i for i, step in enumerate(steps) if "bench.ladder.run" in step.get("run", ""))
+        before = steps[:measure]
+        assert all("download-artifact" not in step.get("uses", "") for step in before), job
+        assert all("shard.json" not in step.get("run", "") for step in before), job  # the shard names itself after
 
 
 def test_measure_with_no_successful_responses_says_so() -> None:

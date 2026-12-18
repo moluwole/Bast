@@ -999,3 +999,225 @@ def test_a_new_rung_in_the_retry_is_not_gated(tmp_path: Path) -> None:
     retry = _retry_of(tight(), QUOTE)
     retry["results"]["7"] = {"GET /orders": copy.deepcopy(tight()["results"]["2"]["GET /api/orders?first=25"])}
     assert _check_retry(tmp_path, current, retry, baseline) == 0
+
+
+# --- a slow runner cannot fail rung 1 on its own (SLOW_RUNNER_ROWS): an attempt whose FastAPI ran below SLOW_RUNNER of the
+# row's reference rate, and whose ratio fell no more than SLOW_RUNNER_DROP, is not evidence of a regression
+
+
+def _referenced(data: dict[str, Any]) -> dict[str, Any]:
+    """`data` as a baseline whose meta names each row's reference rate: the rival's median in `tight()`."""
+    data["meta"]["reference_rates"] = {
+        "rung 1 POST /api/quote": 1005.0,
+        "rung 2 GET /api/orders?first=25": 402.0,
+        "jobs concurrency 1": 50.25,
+        "jobs concurrency 4": 804.0,
+    }
+    return data
+
+
+def _on_a_slow_runner(
+    data: dict[str, Any], rung: str, endpoint: str, bast: float = 0.87, speed: float = 0.5
+) -> dict[str, Any]:
+    """Both apps of a row at `speed` (a slow runner at 0.5), Bast a further `bast` of that (its ratio drops to `bast`)."""
+    for name, factor in (("bast", speed * bast), ("fastapi", speed)):
+        for r in data["results"][rung][endpoint][name]["runs"]:
+            r["rps"] *= factor
+    return data
+
+
+def _slow_retry(**kwargs: float) -> dict[str, Any]:
+    """A second attempt of the shard measuring rungs 1 and 2, rung 1 on a slow runner (the list at full speed)."""
+    return _retry_of(_on_a_slow_runner(tight(), *QUOTE, **kwargs), QUOTE, LIST)
+
+
+def test_rung_1_too_slow_on_two_slow_runners_does_not_fail(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    baseline = _referenced(tight())
+    assert _check_retry(tmp_path, _on_a_slow_runner(tight(), *QUOTE), _slow_retry(), baseline) == 0
+    out = capsys.readouterr().out
+    line = next(line for line in out.splitlines() if line.startswith("SLOW-RUNNER rung 1 POST /api/quote"))
+    assert "both attempts ran on slow runners" in line and "REGRESSION" not in out
+    assert "no regression against the baseline (1 row too slow only on slow runners, not failed)" in out
+
+
+def test_a_row_too_slow_on_a_slow_runner_and_a_normal_one_fails(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    baseline = _referenced(tight())
+    normal = _on_a_slow_runner(tight(), *QUOTE, speed=1.0)  # the same drop, on a runner at full speed
+    assert _check_retry(tmp_path, _on_a_slow_runner(tight(), *QUOTE), _retry_of(normal, QUOTE, LIST), baseline) == 1
+    assert "REGRESSION rung 1 POST /api/quote" in capsys.readouterr().out
+    assert _check_retry(tmp_path, normal, _slow_retry(), baseline) == 1
+
+
+def test_a_runner_at_80_percent_of_the_reference_is_not_slow(tmp_path: Path) -> None:
+    baseline = _referenced(tight())
+    current = _on_a_slow_runner(tight(), *QUOTE, speed=0.8)
+    assert _check_retry(tmp_path, current, _slow_retry(speed=0.8), baseline) == 1
+    assert _check_retry(tmp_path, _on_a_slow_runner(tight(), *QUOTE, speed=0.74), _slow_retry(speed=0.74), baseline) == 0
+
+
+@pytest.mark.parametrize("drops", [(0.84, 0.84), (0.87, 0.84), (0.84, 0.87)])
+def test_a_drop_beyond_15_percent_in_either_attempt_fails_even_on_slow_runners(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], drops: tuple[float, float]
+) -> None:
+    baseline = _referenced(tight())
+    current = _on_a_slow_runner(tight(), *QUOTE, bast=drops[0])
+    assert _check_retry(tmp_path, current, _slow_retry(bast=drops[1]), baseline) == 1
+    assert "REGRESSION rung 1 POST /api/quote" in capsys.readouterr().out
+
+
+def test_only_rung_1_is_excused_on_slow_runners(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    baseline = _referenced(tight())  # the list has a reference rate, but slow runners show no bias there
+    current = _on_a_slow_runner(tight(), *LIST)
+    assert _check_retry(tmp_path, current, _retry_of(_on_a_slow_runner(tight(), *LIST), QUOTE, LIST), baseline) == 1
+    assert "REGRESSION rung 2 GET /api/orders?first=25" in capsys.readouterr().out
+
+
+def test_stale_reference_rates_excuse_nothing(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    baseline = _referenced(tight())
+    # every row's rival at half its reference: a slower FastAPI release or harness, not two slow runners
+    current = _on_a_slow_runner(_on_a_slow_runner(tight(), *QUOTE), *LIST, bast=1.0)
+    retry = _retry_of(copy.deepcopy(current), QUOTE, LIST)
+    assert _check_retry(tmp_path, current, retry, baseline) == 1
+    out = capsys.readouterr().out
+    assert "REGRESSION rung 1 POST /api/quote" in out
+    assert "NOTE the reference rates look stale in this run" in out
+
+
+@pytest.mark.parametrize("rates", [None, {}, {"rung 1 POST /api/quoet": 1005.0}])
+def test_without_a_reference_rate_a_slow_runner_is_not_excused(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], rates: dict[str, float] | None
+) -> None:
+    baseline = tight()
+    if rates is not None:
+        baseline["meta"]["reference_rates"] = rates
+    assert _check_retry(tmp_path, _on_a_slow_runner(tight(), *QUOTE), _slow_retry(), baseline) == 1
+    out = capsys.readouterr().out
+    assert "REGRESSION rung 1 POST /api/quote" in out
+    assert "NOTE rung 1 POST /api/quote has no reference rate in the baseline's meta.reference_rates" in out
+
+
+def test_a_too_slow_message_names_the_rival_rate_against_its_reference(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    baseline = _referenced(tight())
+    current = _on_a_slow_runner(tight(), *QUOTE)
+    current["meta"]["shards"] = [{"rungs": [1, 2], "job_concurrency": [1, 4], "machine": "AMD EPYC 7763 64-Core Processor, 4 CPUs and 15.6 GiB"}]
+    _check(tmp_path, current, baseline)
+    line = next(line for line in capsys.readouterr().out.splitlines() if "rung 1 POST /api/quote" in line)
+    assert "FastAPI 502 requests/s, 50% of its reference 1,005: a slow runner" in line
+    assert "on AMD EPYC 7763 64-Core Processor" in line
+
+
+def test_a_job_row_names_the_rung_6_shard_s_runner(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    baseline = _referenced(tight())
+    current = tight()
+    current["jobs"]["concurrency 4"]["bast"] = job_runs(100, 101)
+    current["meta"]["shards"] = [  # as merged: every shard's meta names both job concurrencies
+        {"rungs": [1, 2, 3], "job_concurrency": [1, 4], "machine": "CPU A, 4 CPUs and 16 GiB"},
+        {"rungs": [6], "job_concurrency": [4], "machine": "CPU B, 4 CPUs and 16 GiB"},
+        {"rungs": [6], "job_concurrency": [1], "jobs_only": True, "machine": "CPU C, 4 CPUs and 16 GiB"},
+    ]
+    _check(tmp_path, current, baseline)
+    line = next(line for line in capsys.readouterr().out.splitlines() if "jobs concurrency 4" in line)
+    assert line.endswith("on CPU B (4 CPUs))")
+
+
+def test_a_shard_on_a_slow_runner_still_asks_for_a_second_attempt(tmp_path: Path) -> None:
+    baseline = _referenced(tight())
+    now, base = tmp_path / "now.json", tmp_path / "base.json"
+    now.write_text(json.dumps(_on_a_slow_runner(tight(), *QUOTE)))
+    base.write_text(json.dumps(baseline))
+    assert report.main(["check", "--shard", str(now), str(base)]) == 3
+
+
+def test_the_committed_baseline_has_a_reference_rate_for_every_row() -> None:
+    baseline = json.loads((Path(__file__).parents[2] / "bench" / "ladder" / "baseline.json").read_text())
+    rows = sorted(report._keys(baseline) | report._job_keys(baseline), key=report._order)
+    why = "a re-baseline dropped meta.reference_rates: copy them, and their meta.sources entry, from the old baseline"
+    assert rows and all(report.reference_rate(baseline, key) for key in rows), why
+    assert set(baseline["meta"]["reference_rates"]) == {report._label(key) for key in rows}  # no stray or misspelt row
+
+
+# --- `triage`: which shards the `retry` job measures once more (bench.yml), by the same rule as `check --shard`'s exit 3
+
+
+def _shard_folder(tmp_path: Path, name: str, data: dict[str, Any] | None, info: dict[str, Any] | None = None) -> Path:
+    folder = tmp_path / "shards" / f"bench-results-{name}"
+    folder.mkdir(parents=True)
+    if data is not None:
+        (folder / "bench-results.json").write_text(json.dumps(data))
+    (folder / "shard.json").write_text(json.dumps(info or {"name": f"shard {name}", "id": name, "args": f"--rungs {name}"}))
+    return folder
+
+
+def _triage(tmp_path: Path, baseline: dict[str, Any], *folders: Path) -> tuple[int, list[dict[str, Any]]]:
+    base, out = tmp_path / "base.json", tmp_path / "matrix.json"
+    base.write_text(json.dumps(baseline))
+    code = report.main(["triage", str(base), *map(str, folders), "--matrix", str(out)])
+    return code, json.loads(out.read_text())["include"]
+
+
+def test_triage_lists_only_the_shards_whose_sole_trouble_is_too_slow_rows(tmp_path: Path) -> None:
+    baseline = tight()
+    slow = _shard_folder(tmp_path, "slow", _halve(tight(), *QUOTE))
+    clean = _shard_folder(tmp_path, "clean", tight())
+    broken_data = _halve(tight(), *QUOTE)
+    broken_data["meta"] |= {"partial": True, "error": "boom"}
+    broken = _shard_folder(tmp_path, "broken", broken_data)
+    missing = _shard_folder(tmp_path, "missing", None)  # the shard left only its partial file, or nothing
+    code, legs = _triage(tmp_path, baseline, slow, clean, broken, missing)
+    assert code == 0
+    assert legs == [{"name": "shard slow", "id": "slow", "args": "--rungs slow"}]
+
+
+def test_triage_of_clean_shards_is_an_empty_matrix(tmp_path: Path) -> None:
+    code, legs = _triage(tmp_path, tight(), _shard_folder(tmp_path, "a", tight()))
+    assert (code, legs) == (0, [])
+
+
+def test_triage_agrees_with_check_shard_exit_3(tmp_path: Path) -> None:
+    noisy = tight()
+    noisy["results"]["1"]["POST /api/quote"]["bast"]["runs"] = [run(400, 1, 1), run(500, 1, 1), run(700, 1, 1)]
+    errors = _halve(tight(), *QUOTE)
+    for r in errors["results"]["2"]["GET /api/orders?first=25"]["bast"]["runs"]:
+        r["status"] = {"200": 50, "500": 50}
+    cases = {
+        "clean": (tight(), tight()),
+        "slow": (tight(), _halve(tight(), *QUOTE)),
+        "noisy": (tight(), noisy),
+        "errors": (tight(), errors),
+        "slow-runner": (_referenced(tight()), _on_a_slow_runner(tight(), *QUOTE)),
+        "provisional": (_provisional(tight()), _halve(tight(), *QUOTE)),
+    }
+    for name, (baseline, data) in cases.items():
+        folder = _shard_folder(tmp_path / name, name, data)
+        _, legs = _triage(tmp_path / name, baseline, folder)
+        now, base = tmp_path / name / "now.json", tmp_path / name / "check-base.json"
+        now.write_text(json.dumps(data))
+        base.write_text(json.dumps(baseline))
+        assert bool(legs) == (report.main(["check", "--shard", str(now), str(base)]) == 3), name
+
+
+def test_triage_refuses_a_shard_file_that_is_not_a_leg(tmp_path: Path) -> None:
+    bad_id = _shard_folder(tmp_path, "x", _halve(tight(), *QUOTE), {"name": "x", "id": "../x", "args": "--rungs 1"})
+    no_args = _shard_folder(tmp_path, "y", _halve(tight(), *QUOTE), {"name": "y", "id": "y"})
+    base, out = tmp_path / "base.json", tmp_path / "matrix.json"
+    base.write_text(json.dumps(tight()))
+    assert report.main(["triage", str(base), str(bad_id), str(no_args), "--matrix", str(out)]) == 1
+    assert json.loads(out.read_text())["include"] == []
+
+
+def test_triage_matrix_is_one_line(tmp_path: Path) -> None:
+    _triage(tmp_path, tight(), _shard_folder(tmp_path, "slow", _halve(tight(), *QUOTE)))
+    assert "\n" not in (tmp_path / "matrix.json").read_text().strip()  # it goes to $GITHUB_OUTPUT as one line
+
+
+@pytest.mark.parametrize("content", ["{not json", "[]", "null", json.dumps({"meta": {"kind": "cache"}, "results": {}})])
+def test_triage_skips_unreadable_or_cache_results(tmp_path: Path, content: str) -> None:
+    folder = _shard_folder(tmp_path, "odd", None)
+    (folder / "bench-results.json").write_text(content)
+    assert _triage(tmp_path, tight(), folder) == (0, [])
+
+
+def test_triage_against_a_cache_baseline_measures_nothing_again(tmp_path: Path) -> None:
+    baseline = tight()
+    baseline["meta"]["kind"] = "cache"
+    assert _triage(tmp_path, baseline, _shard_folder(tmp_path, "slow", _halve(tight(), *QUOTE))) == (0, [])

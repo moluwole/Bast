@@ -815,7 +815,8 @@ def main(argv: list[str] | None = None) -> int:
 def tree_dirty(root: Path) -> bool:
     """Whether the checkout at `root` differs from its commit, leaving out what the ladder itself writes:
     bench/RESULTS.md, bench/ladder/results.json and any failed run's `*.partial.json` under bench/. bench.yml's
-    `retry` job keeps the first attempt it reads outside the checkout, so a second attempt is not "(dirty)"."""
+    `shard` job writes its shard.json only after the run, and its `retry` job writes nothing else into the checkout,
+    so neither attempt reads "(dirty)"."""
     return bool(sh("git", "-C", str(root), "status", "--porcelain", "--", ".", ":!bench/RESULTS.md",
                    ":!bench/ladder/results.json", ":(exclude,glob)bench/**/*.partial.json"))
 

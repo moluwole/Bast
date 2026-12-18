@@ -19,6 +19,19 @@ the newest pre-release, uv refuses it unless you pass `--prerelease=allow`).
 
 These changes are on `main` after 2.0.0a1.
 
+### Refresh tokens record their sign-in: run a migration
+
+**Likelihood of impact: high** for every app with the `auth` feature. `refresh_tokens` has two new nullable
+columns, `session_expires_at` and `credential`.
+
+- Run `panther migration:create` and `panther migration:run`. Until it has run, signing in and refreshing fail.
+- Tokens issued before the migration have neither: they slide as before, uncapped, until they expire.
+- Nothing else changes until you set the new settings: `SESSION_MAX_AGE`, `REMEMBER_SESSION_MAX_AGE` and
+  `LOGIN_LOCKOUT_ATTEMPTS` are off by default. `login` takes an optional `remember`, and the cookie sign-in form has a
+  "Keep me signed in" box; a page that renders its own `bast/sign_in.html` keeps working without it.
+- **Likelihood of impact: low.** A test or a wrapper that replaces Bast's private `_issue_tokens` must take its new
+  keyword arguments.
+
 ### The `audit` feature adds the change log: run a migration
 
 **Likelihood of impact: high** for every app with the `audit` feature. The feature has a new table, `bast_changes`,

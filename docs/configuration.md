@@ -207,6 +207,12 @@ and `SPACES_PATH_STYLE` are not in it). The tables below explain them all.
 |---|---|---|
 | `ACCESS_TOKEN_TTL` | `900` | Seconds an access token is valid (15 minutes) |
 | `REFRESH_TOKEN_TTL` | `2592000` | Seconds a refresh token is valid (30 days) |
+| `SESSION_MAX_AGE` | unset | Seconds a token sign-in may last however often it is refreshed; unset, no cap |
+| `REMEMBER_SESSION_MAX_AGE` | unset | Seconds a sign-in with `remember` may last (tokens, and the cookie sign-in's persistent cookie) |
+| `LOGIN_LOCKOUT_ATTEMPTS` | `0` | Password attempts per email (and address) before a lockout; 0 for none (needs `rate_limits`) |
+| `LOGIN_LOCKOUT_WINDOW` | `900` | Seconds the attempts are counted over |
+| `LOGIN_LOCKOUT_DURATION` | `900` | Seconds a lockout lasts |
+| `LOGIN_LOCKOUT_BY` | `email_and_address` | `email_and_address` (with an email-only ceiling of four times the attempts) or `email` |
 | `MCP_TOKEN_DEFAULT_TTL_DAYS` | `90` | Days a personal MCP token lasts when created without `expires_in_days` (`mcp` with `auth`). Must be 1 to 3650; every token expires |
 | `MCP_TOKEN_MAX_PER_USER` | `25` | Live personal MCP tokens one user may hold, per organization with `organizations` (`mcp` with `auth`). Must be 1 to 1000 |
 | `INVITATION_LIFETIME` | `604800` | Seconds an invitation lasts (seven days), from `3600` to `2592000`; a resend restarts it (`organizations` feature) |

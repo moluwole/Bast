@@ -83,7 +83,17 @@ only after the password is right.
 
 With the [`rate_limits` feature](rate-limiting.md), the sign-in form has the API login's built-in limits
 **and shares its counters**: guesses through the form and through `POST /api/auth/login` count against the
-same budget, per address and per email.
+same budget, per address and per email. With `LOGIN_LOCKOUT_ATTEMPTS` set, the form also counts against the
+[lockout](auth.md#lockout), the same subject as the API login: a locked-out email gets a `429` page with
+`Retry-After`.
+
+## Remember me
+
+The sign-in form has a "Keep me signed in" checkbox (`remember`). Unticked, the cookie has no `Max-Age` (it ends
+with the browser) and the session lasts at most `SESSION_ABSOLUTE_TIMEOUT`. Ticked, the cookie is persistent, with
+a `Max-Age` of `REMEMBER_SESSION_MAX_AGE` (or `SESSION_ABSOLUTE_TIMEOUT` when that is unset), and the session lasts
+that long. `SESSION_IDLE_TIMEOUT` applies either way: raise it if remembered sessions should survive days unused. A
+new session started by a password change or an organization switch is not remembered.
 
 ## The audit log
 
@@ -110,12 +120,12 @@ end every token and every browser session of the account.
 | `SESSION_STORE` | `database` | Where sessions are kept: the `browser_sessions` table, or `redis` (needs `REDIS_URL`; each session is a key that expires with it). With `redis` a page request still reads the user and their role from the database: Redis adds a round trip rather than saving one, and when it is down a signed-in page fails (after at most a second). |
 | `SESSION_IDLE_TIMEOUT` | `1800` | Seconds of inactivity that end a session (at least 60). |
 | `SESSION_ABSOLUTE_TIMEOUT` | `28800` | Seconds after sign-in that end a session however active (at least 60). |
+| `REMEMBER_SESSION_MAX_AGE` | unset | Seconds a remembered session (and its cookie) lasts; unset, `SESSION_ABSOLUTE_TIMEOUT`. |
 | `SIGN_IN_PATH` | `/sign-in` | The sign-in page. |
 
 ## Limitations
 
 - Email and password only: no OAuth, single sign-on, magic links or two-factor authentication.
-- No "remember me": a session never outlives `SESSION_ABSOLUTE_TIMEOUT`.
 - There is no list of a user's sessions to end one by one; end them all with sign-out everywhere.
 - The built-in pages have no styling; they are meant to be replaced.
 

@@ -4,6 +4,8 @@ subject of a batch, atomically, and refuses a locked subject without counting it
 clock; the Redis store on the server's clock, so its tests use whole seconds and approximate waits."""
 
 import asyncio
+import gc
+import time
 from collections.abc import AsyncIterator
 
 import pytest
@@ -138,6 +140,30 @@ async def test_a_restarted_window_or_lock_moves_its_subject_behind_live_ones(now
     await memory.lock_attempt([_lock("other", attempts=5)])
     assert "later" not in memory._counts  # pyright: ignore[reportPrivateUsage]  # not held behind early
     assert "early" in memory._counts  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.serial
+async def test_a_flood_of_new_subjects_over_many_windows_stays_cheap_per_call(now: list[float]):
+    # Distinct emails for six windows on end, 20k live: expiring from the front must stay O(1) per call. A plain
+    # dict's front deletes leave holes the next front lookup scans (about 100 µs a call here); bounded at 20 µs.
+    memory = MemoryStore(clock=lambda: now[0])
+    live, windows = 20_000, 6
+    step = 900 / live
+    gc.disable()
+    try:
+        spent, calls = 0.0, 0
+        for i in range(live * windows):
+            now[0] = i * step
+            locks = [Lock(f"pair{i}", 5, 900, 900), Lock(f"email{i}", 20, 900, 900)]
+            started = time.perf_counter()
+            await memory.lock_attempt(locks)
+            if i >= live * 2:  # past the first windows, when expiring keeps pace with the flood
+                spent += time.perf_counter() - started
+                calls += 1
+    finally:
+        gc.enable()
+    assert spent / calls < 20e-6, f"{spent / calls * 1e6:.1f} µs a call"
+    assert len(memory._counts) <= 2 * live + 2 * MemoryStore.EXPIRE_PER_CALL  # pyright: ignore[reportPrivateUsage]
 
 
 # --- the Redis store --------------------------------------------------------------------------------------------

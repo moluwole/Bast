@@ -6,6 +6,7 @@ with more than one process; the memory store is the default and is exact only wi
 """
 
 import time
+from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Final, Protocol
@@ -96,8 +97,9 @@ class MemoryStore:
         # duration, and a restarted entry moves to the back), so expired ones leave from the front a few per call
         # (`_expire`) instead of in a rebuild of the whole dict. An entry held behind a later one is still
         # treated as missing once it has ended.
-        self._counts: dict[str, tuple[int, int]] = {}  # lockout key -> (attempts, window end in µs)
-        self._locks: dict[str, int] = {}  # lockout key -> locked until, in µs
+        # (OrderedDicts: a plain dict's front deletes leave holes its next front lookup scans.)
+        self._counts: OrderedDict[str, tuple[int, int]] = OrderedDict()  # lockout key -> (attempts, window end, µs)
+        self._locks: OrderedDict[str, int] = OrderedDict()  # lockout key -> locked until, in µs
         self._calls = 0
 
     async def hit(self, hits: Sequence[Hit]) -> Decision:
@@ -172,16 +174,15 @@ class MemoryStore:
 
     def _expire(self, now: int) -> None:
         """Drop up to `EXPIRE_PER_CALL` ended lockout counts and locks from the front of each dict."""
+        counts, locks = self._counts, self._locks
         for _ in range(self.EXPIRE_PER_CALL):
-            first = next(iter(self._counts.items()), None)
-            if first is None or first[1][1] > now:
+            if not counts or counts[next(iter(counts))][1] > now:
                 break
-            del self._counts[first[0]]
+            counts.popitem(last=False)
         for _ in range(self.EXPIRE_PER_CALL):
-            first_lock = next(iter(self._locks.items()), None)
-            if first_lock is None or first_lock[1] > now:
+            if not locks or locks[next(iter(locks))] > now:
                 break
-            del self._locks[first_lock[0]]
+            locks.popitem(last=False)
 
     def _sweep(self, now: int) -> None:
         self._entries = {k: tat for k, tat in self._entries.items() if tat > now}

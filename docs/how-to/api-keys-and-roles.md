@@ -9,8 +9,8 @@ assigns roles, lists keys, and revokes or rotates a key.
 - An app with `database` and `auth` on. The `organizations` feature changes how roles work, and each
   step says where.
 - A registered user to make the first owner. Register one with `POST /api/auth/register` (a password that
-  meets the [password policy](../features/auth.md#password-policy): by default, at least 12 characters). Without `organizations`, a new user has **no roles**, so nobody can do
-  anything role-guarded yet.
+  meets the [password policy](../features/auth.md#password-policy): by default, at least 12 characters).
+  Without `organizations`, a new user has **no roles**, so nobody can do anything role-guarded yet.
 
 ## Steps
 

@@ -121,3 +121,18 @@ async def test_a_rule_that_returns_neither_a_message_nor_none_is_a_bug(policy: C
     policy(odd)
     with pytest.raises(TypeError, match="returned .*: return a message or None"):
         await check_new_password("whatever-password")
+
+
+async def test_a_bad_return_holding_the_password_stays_out_of_the_error(policy: Callable[..., None]) -> None:
+    def leaky(password: str, user: object | None) -> object:
+        return (False, password)
+
+    policy(leaky)
+    with pytest.raises(TypeError, match="returned a tuple: return a message or None") as raised:
+        await check_new_password("my-secret-passphrase")
+    assert "my-secret-passphrase" not in str(raised.value)
+
+
+def test_an_empty_policy_from_the_app_is_not_the_default(settings: Settings, fresh_process: None) -> None:
+    _app(settings, password_policy=[])
+    assert get_hooks().password_policy == ()

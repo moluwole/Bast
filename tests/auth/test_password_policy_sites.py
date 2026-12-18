@@ -9,7 +9,6 @@ import pytest
 
 from bast.actions import Action, spec_for
 from bast.audit import AuditEntry
-from bast.mcp.tools import ToolJsonSchema
 from bast.auth import (
     ChangePassword,
     MinimumLength,
@@ -28,6 +27,7 @@ from bast._context import ANONYMOUS, Actor, context, system
 from bast.database import Database
 from bast.errors import InvalidInput
 from bast.hooks import get_hooks
+from bast.mcp.tools import ToolJsonSchema
 from bast.organizations import AcceptInvitation, InviteMember
 from bast.pipeline import run_action
 from tests.auth.test_auth_actions import outbox, token_in

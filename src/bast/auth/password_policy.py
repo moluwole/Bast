@@ -132,9 +132,9 @@ async def check_new_password(password: str, user: object | None = None, *, field
     """Check a password being set against the installed policy (`Bast(password_policy=...)`, else
     `[MinimumLength(12)]`): every rule runs, in order, async ones awaited. `InvalidInput` with
     `details={field: [message, ...]}` (each failing rule's message, never the password) if any fail; `field` is the
-    input's name (`new_password` for `ChangePassword`). A rule
-    that raises, or returns anything but a non-empty message or None, is a bug in the app and raises. `user` is what the rules read the user's attributes from:
-    the account, or an unsaved `User` holding the inputs given."""
+    input's name (`new_password` for `ChangePassword`). A rule that raises, or returns anything but a non-empty
+    message or None, is a bug in the app and raises. `user` is what the rules read the user's attributes from: the
+    account, or an unsaved `User` holding the inputs given."""
     rules = get_hooks().password_policy
     failures: list[str] = []
     for rule in _DEFAULT_POLICY if rules is None else rules:
@@ -144,7 +144,8 @@ async def check_new_password(password: str, user: object | None = None, *, field
         if message is None:
             continue
         if not isinstance(message, str) or not message:
-            raise TypeError(f"password rule {rule!r} returned {message!r}: return a message or None")
+            # The type, never the value: a buggy rule's return may hold the password.
+            raise TypeError(f"password rule {rule!r} returned a {type(message).__name__}: return a message or None")
         failures.append(message)
     if failures:
         raise InvalidInput(_POLICY_REFUSED, details={field: failures})

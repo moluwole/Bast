@@ -213,5 +213,6 @@ async def test_a_cascade_from_the_built_in_user_keeps_its_rows_when_the_user_is_
         await ctx.session.flush()
     async with context(actor=SYSTEM, org=None):
         await (await User.find_or_fail(user.id)).soft_delete()
+    assert (await _row(User, user.id))["is_deleted"] is True
     kept = await _row(m.UserNote, note.id)
     assert kept is not None and kept["owner_id"] == user.id

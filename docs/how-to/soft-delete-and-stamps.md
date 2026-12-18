@@ -3,13 +3,14 @@
 A soft delete marks a row deleted instead of removing it. The row stays in the table, and every read Bast
 makes on your behalf skips it. This page turns soft delete on for a model, reads deleted rows back, restores
 and force-deletes one, and says what a soft delete does to unique fields, references and search. It also
-covers `TestFlag` and the `DELETE_MODE` setting. Stamps, the columns that record who created or changed a row,
-are covered in a later section of this page.
+covers `TestFlag` and the `DELETE_MODE` setting, the stamps that record which user created or last changed a
+row, and what a soft delete does to Bast's own `User`, `Organization` and `Membership`.
 
 ## Before you start
 
 - An app with the `database` feature on.
-- Import `SoftDelete` and `TestFlag` from `bast`.
+- Import `SoftDelete` and `TestFlag` from `bast`. The stamps, `CreatedBy` and `UserStamps`, also need the `auth`
+  feature. Import them from `bast` or `bast.auth`.
 - Adding the mixin to a model whose table already has rows needs a migration. See
   [Add it to an existing table](#add-it-to-an-existing-table).
 
@@ -184,6 +185,166 @@ are covered in a later section of this page.
     live, real row. Run `panther migration:create` and `panther migration:run` as for any model change. A second
     autogenerate is empty.
 
+## Stamps
+
+A stamp records which user wrote a row. `CreatedBy` adds `created_by`, for rows that never change once written,
+such as stock movements. `UserStamps` adds `created_by` and `updated_by`. Each is a nullable belongs-to to
+Bast's built-in `User`, with `on_delete="set_null"`.
+
+15. **Compose the stamps with the other mixins on an abstract base.** This is the base every Mayventory model
+    shares, with a global child and a tenant child:
+
+    ```python
+    from bast import SoftDelete, TestFlag, UserStamps, field
+
+
+    class Tracked(SoftDelete, TestFlag, UserStamps, abstract=True):
+        """Soft delete, the test flag and both stamps, for every business model."""
+
+
+    class Supplier(Tracked):
+        name: str = field(max_length=200)
+
+        class Meta:
+            global_model = True
+
+
+    class Bin(Tracked):
+        label: str = field(max_length=40)
+    ```
+
+    `Supplier` is shared by every organization and `Bin` belongs to one. Both are stamped the same way.
+
+16. **Know what the stamps record.** Bast sets them when the row is written, however the write reached the
+    database: `save()`, a soft delete, a restore or a commit.
+
+    - A new row's stamps take the acting user's id.
+    - A save that changes a saved row moves `updated_by` to the acting user. A soft delete and a restore are
+      changes. A save that changes nothing writes nothing, and `updated_by` stays.
+    - Only a user is recorded. `updated_by` names the last *user* to change the row. NULL means the last change
+      came from a job, an API key or the system. The [audit log](../features/audit.md) records which.
+    - So a script that runs as the system (`bast.system(...)`) and edits stamped rows sets their `updated_by` to
+      NULL. Run it as the user it acts for to keep a name there.
+
+17. **Set a stamp yourself when you need to.** App code may set `created_by` on a new row, and `updated_by` on
+    the save where it changes it. Bast keeps both. The next save that does not set `updated_by` moves it again.
+
+    ```python
+    from bast.auth import User
+
+
+    async def import_supplier(name: str, clerk: User) -> Supplier:
+        supplier = Supplier(name=name, created_by=clerk)  # kept: Bast fills only a stamp you left unset
+        await supplier.save()
+        return supplier
+    ```
+
+    `None` means two things. On a new row, a stamp set to `None` means "fill it in": Bast fills it with the
+    acting user, or leaves it NULL when there is none. On a saved row, an `updated_by` you set to `None` is kept
+    as NULL.
+
+18. **The doors never take a stamp.** The create and update input of every door, and `Model.input_model()`,
+    leave the stamps out. A client that sends one gets the answer any unknown field gets, on REST, GraphQL, MCP,
+    the WebSocket and internal calls alike. Output shows `created_by_id` and `updated_by_id`: the user's id, or
+    the user's public id when `User` has one. The user's other columns are never shown.
+
+19. **Deleting the user.** Hard-deleting the user (`force_delete()`) sets its stamps to NULL. Soft-deleting the
+    user leaves them as they are, so a restored user is still named on the rows they wrote.
+
+20. **A stamp of the wrong shape is refused.** Overriding `created_by` or `updated_by` with anything but a
+    nullable belongs-to to Bast's built-in `User`, with `on_delete="set_null"`, raises `ConfigurationError`
+    when the class is defined. An app model that is also called `User` is refused as a stamp's target.
+
+    ```python
+    from bast import ConfigurationError, UserStamps, field
+    from bast.auth import User
+
+    try:
+
+        class Shipment(UserStamps):
+            reference: str
+            created_by: User = field(on_delete="cascade")  # not nullable, and not set_null
+
+    except ConfigurationError as error:
+        print(error)  # Shipment.created_by: declared differently by CreatedBy and Shipment; ...
+    ```
+
+21. **Add them to an existing table with a migration.** The stamps are nullable columns, so rows already there
+    get NULL. Run `panther migration:create` and `panther migration:run`.
+
+## The built-in models
+
+Bast's own `User`, `Organization` and `Membership` are `SoftDelete` models. Each has an `is_deleted` column.
+
+22. **They hard-delete unless you choose soft.** `DELETE_MODE` is `hard` by default
+    (`bast.settings.DEFAULT_DELETE_MODE`). A plain `delete()` of one of these rows, and the built-in
+    `remove_member` action, remove the row unless your app sets `DELETE_MODE=soft`. `soft_delete()`, `restore()`
+    and `force_delete()` always work:
+
+    ```python
+    from bast.auth import User
+
+
+    async def close_account(user_id: int) -> None:
+        user = await User.find_or_fail(user_id)
+        await user.soft_delete()  # whatever DELETE_MODE says
+
+
+    async def reopen_account(user_id: int) -> None:
+        user = await User.only_deleted().where(id=user_id).first_or_fail()
+        await user.restore()
+    ```
+
+23. **A soft-deleted user is refused everywhere.** The account:
+
+    - cannot sign in, refresh a token, use an access token or an MCP token, or request or complete a password
+      reset or an email verification;
+    - gets the same answer an inactive account gets on each of these paths: "Invalid email or password" at
+      sign-in, "Invalid or expired refresh token", "Invalid or expired access token", "Invalid MCP token", a
+      reset or verification request that answers `ok` and mails nothing, and "This account is disabled" for an
+      invitation;
+    - has its credentials revoked at once: its browser sessions, refresh tokens, open password resets, email
+      verification links and MCP tokens. Its open realtime connections close.
+
+    A restore gives none of these back. The user signs in again with their password.
+
+    - **The email address stays taken** until `force_delete()` removes the row. Registration answers
+      `EMAIL_TAKEN`, and an email change to the address goes no further than one to a live user's address. This
+      is the same on every database. On MySQL and MariaDB, which have no partial unique index, nothing but
+      `force_delete()` can free the address.
+    - **The user drops out of member lists, owner counts and notifications.** `list_members` leaves them out,
+      they do not count as the owner an organization must keep, and `notify` skips them as it skips an inactive
+      user.
+    - **A user flagged by raw SQL** is still refused at the next request, because every account check reads the
+      flag. Raw SQL runs no hook, though, so nothing is revoked until a save flips the flag again.
+
+24. **A soft-deleted organization is unreachable.**
+
+    - Its members and API keys are refused on every door with the configured `ORGANIZATION_REFUSAL`, so its
+      rows cannot be reached. Open realtime connections in it close at once.
+    - Its API keys are refused while it is deleted. Restoring the organization brings them back as they were,
+      with its memberships. Whether they should instead be revoked is still open for security review.
+    - Under `ORGANIZATION_REFUSAL=forbidden`, an API key of a deleted organization gets "This API key's
+      organization has been deleted". Only a holder of the key sees it. Under `not_found` the answer is the
+      usual one.
+    - Its invitations are no longer accepted. The answer is "Invalid or expired invitation", the same as for an
+      unknown one, and nothing is written.
+    - The scheduler skips its per-organization fires. The job runner refuses its queued jobs and durable events,
+      and parks them as denied. They stay denied after a restore and are not queued again. Fires after the
+      restore run as usual.
+    - A notification sent with `organization=` set to it is still written, as in-app rows nobody can reach
+      while the organization stays deleted.
+    - Its slug stays taken until `force_delete()`.
+
+25. **A soft-deleted membership loses access at the next request.** The member's MCP tokens in that
+    organization are deleted, and their realtime connections there close at once. Under `DELETE_MODE=soft`,
+    `remove_member` soft-deletes the row. Re-adding the member, by an accepted invitation or by
+    `panther users:grant --organization`, restores the row with the new role, an active status and a new join
+    date. A suspension from before the removal does not come back, and neither do the old MCP tokens.
+
+26. **Delete rules apply on `force_delete()` only.** A soft delete runs no `on_delete` and no `set_null`. When
+    a parent is force-deleted, a `cascade` child that is itself a `SoftDelete` model is hard-deleted with it.
+
 ## Limits
 
 - **Bast's own integrity reads are not filtered.** The statements that emulate `on_delete` and refuse to delete
@@ -196,7 +357,9 @@ are covered in a later section of this page.
 - **There are no restore or force-delete door actions.** The doors expose the generated delete only. Write an
   [action](../actions.md) that calls `restore()` or `force_delete()` where you need one.
 - **`is_test` has no behaviour.** It is a column.
-
-## Stamps
-
-Stamps, the `created_by` and `updated_by` columns, are covered in a later section of this page.
+- **Concurrent restores and re-adds of one membership race.** The last role written wins.
+- **A soft delete of a user can deadlock with a refresh of the same account** made at the same moment. The
+  database detects it, and one side fails cleanly with nothing half done. Retry it.
+- **Your own MCP caller steps must check the organization.** When an app's own MCP caller steps resolve an API
+  key, Bast trusts them for its organization, so they must refuse a key of a soft-deleted organization
+  themselves.

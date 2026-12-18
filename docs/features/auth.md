@@ -332,7 +332,8 @@ class ExportData(Action):
 ```
 
 It calls `bast.auth.is_verified(actor)`. A user whose email counts as verified passes. A system actor
-passes. An API key and the anonymous actor are denied.
+passes. An API key, the anonymous actor, and an inactive or
+[soft-deleted](../how-to/soft-delete-and-stamps.md#the-built-in-models) user are denied.
 
 **Upgrading.** The feature adds a nullable column, `users.email_verified`, and a table,
 `email_verifications` (each link's address, purpose, token hash, the session generation it was made in,
@@ -649,7 +650,8 @@ Also:
 - Roles are plain names. Bast knows `owner` and `admin` (the managing roles); anything else (like the
   shop's `manager` and `clerk`) means whatever your policies say.
 - One role per membership with `organizations`; app-wide roles are a set without it.
-- Accounts cannot be deleted through the API, only deactivated (`users.is_active = false`).
+- Accounts cannot be deleted through the API, only deactivated (`users.is_active = false`). App code can
+  [soft-delete](../how-to/soft-delete-and-stamps.md#the-built-in-models) one.
 
 ## Common errors
 

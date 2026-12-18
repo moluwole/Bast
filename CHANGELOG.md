@@ -26,6 +26,26 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   SQL Server, and on MySQL and MariaDB a value held by a deleted row can never be reused.
   `TestFlag` adds a writable `is_test` column with no behaviour. See
   [Soft delete and stamps](https://bast.readthedocs.io/en/latest/how-to/soft-delete-and-stamps/).
+- **Stamps: `CreatedBy` and `UserStamps`** (`bast.CreatedBy`, `bast.UserStamps`, also in `bast.auth`,
+  17tnw2bu95x). `CreatedBy` adds `created_by` and `UserStamps` adds `created_by` and `updated_by`: nullable
+  belongs-to fields to the built-in `User` with `on_delete="set_null"`, on global and tenant models alike. A new
+  row's unset stamps take the acting user, and a save that changes a row moves `updated_by`, a soft delete and a
+  restore included. Only a user is recorded: NULL means the last change came from a job, an API key or the system,
+  and the audit log records which. App code may set either stamp and keeps its value; no door takes one, so a
+  client that sends one gets the unknown-field answer. Output shows `created_by_id` and `updated_by_id`.
+  Hard-deleting the user sets them to NULL; soft-deleting it leaves them. A stamp overridden with another shape is
+  a `ConfigurationError`. See
+  [Stamps](https://bast.readthedocs.io/en/latest/how-to/soft-delete-and-stamps/#stamps).
+- **The built-in `User`, `Organization` and `Membership` are soft-deletable** (17tnw2bu95x). Each gains
+  `is_deleted`, so every app must run one migration (see the upgrade guide). They follow `DELETE_MODE`, which is
+  `hard` by default, so plain deletes and `remove_member` stay hard unless the app sets `DELETE_MODE=soft`.
+  A soft-deleted user is refused everywhere an inactive one is, with the same answer, and loses its sessions,
+  refresh tokens, resets, verification links and MCP tokens at once; its email address stays taken until
+  `force_delete()`. A soft-deleted organization is refused on every door, its realtime connections close, its
+  invitations are refused, and its scheduled and queued jobs are skipped or denied; its API keys are refused while
+  it is deleted and come back with it. A soft-deleted membership loses access at the next request, and re-adding the
+  member restores the row with the new role. See
+  [The built-in models](https://bast.readthedocs.io/en/latest/how-to/soft-delete-and-stamps/#the-built-in-models).
 - **Money in minor units, and input checks that return problems** (`bast.money`, `bast.validation`, 17tnw2bu95x).
   `to_minor` turns a `Decimal` or `int` amount into a whole number of the currency's smallest unit (`Decimal("12.34")`
   USD is 1234, 500 JPY is 500) and `from_minor` turns it back into a `Decimal` with the currency's decimal places.
@@ -222,6 +242,9 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Changed
 
+- **The `email.verified` policy refuses an inactive user** (17tnw2bu95x), as it refuses a soft-deleted one. It
+  read only `email_verified` before. Inactive callers are refused before any policy runs, so only code that calls
+  `bast.auth.is_verified` itself sees the change.
 - **On SQL Server, no foreign key keeps an `ON DELETE` clause** (17tnw2bu798), the app's own included: a key a
   migration creates with `ondelete=...` is created `NO ACTION`, and a database migrated before keeps its clause.
   Declare the relation with `on_delete` so Bast runs the action there. See the upgrade guide.

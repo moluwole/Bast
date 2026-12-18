@@ -1,0 +1,139 @@
+"""The soft delete and stamps how-to (docs/how-to/soft-delete-and-stamps.md) says what the code does.
+
+- The stamps section's composed example (an abstract base with `SoftDelete`, `TestFlag` and `UserStamps`, a global
+  child and a tenant child) is written into a project as it stands on the page, the app is built in a fresh
+  interpreter, and the stamps must behave as the page says: a user's writes are recorded on both children, a
+  system edit sets `updated_by` to NULL, the doors' input leaves the stamps out while output shows
+  `created_by_id` and `updated_by_id`, soft-deleting the user keeps them and hard-deleting it clears them.
+- Every page that names the default `DELETE_MODE` names `bast.settings.DEFAULT_DELETE_MODE`'s value.
+"""
+
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+from bast.settings import DEFAULT_DELETE_MODE
+
+REPO = Path(__file__).resolve().parents[2]
+PAGE = REPO / "docs" / "how-to" / "soft-delete-and-stamps.md"
+UNTITLED_BLOCK = re.compile(r"^ *```python\n(.*?)^ *```", re.MULTILINE | re.DOTALL)
+DEFAULT_MODE = re.compile(
+    r"default[`\s(]*`?DELETE_MODE=(?P<a>soft|hard)"  # the default `DELETE_MODE=soft`
+    r"|DELETE_MODE=(?P<b>soft|hard)`?[`)\s,]*(?:is|by|as) (?:the )?default"  # DELETE_MODE=hard is the default
+    r"|`(?P<c>soft|hard)`,? \(?(?:is )?the default"  # `hard`, the default / `hard` (the default
+    r"|\b(?P<d>soft|hard) by default"  # hard by default
+    r"|by default \(`(?P<e>soft|hard)`",  # by default (`hard`
+    re.IGNORECASE,
+)
+
+APP = '''
+from bast import Bast, Settings
+
+app = Bast(
+    modules=["models"],
+    features=["database", "auth", "organizations"],
+    settings=Settings(database_url="sqlite+aiosqlite:///docs.db", app_key="docs-stamps-key-at-least-32-bytes-long!!"),
+)
+'''
+
+RUN = '''
+import asyncio, json
+import sqlalchemy as sa
+from bast import context
+from bast._context import Actor, system
+from bast.auth import User
+from bast.models import registry
+from bast.organizations.models import Organization
+from app import app
+from models.stock import Bin, Supplier
+
+SYSTEM = system("docs")
+
+
+async def stamps(model, id_):
+    async with context(actor=SYSTEM, org=None) as ctx:
+        row = (await ctx.session.execute(sa.select(model.__table__).where(model.__table__.c.id == id_))).mappings().one()
+    return [row["created_by_id"], row["updated_by_id"]]
+
+
+async def main():
+    async with app.database.engine.begin() as conn:
+        await conn.run_sync(registry.metadata.create_all)
+    async with context(actor=SYSTEM, org=None):
+        ada = User(email="ada@example.com", password_hash="x", name="Ada")
+        await ada.save()
+        acme = Organization(name="Acme", slug="acme")
+        await acme.save()
+    as_ada = Actor(type="user", id=str(ada.id))
+    async with context(actor=as_ada, org=None):
+        supplier = Supplier(name="Pens Ltd")
+        await supplier.save()
+    async with context(actor=as_ada, org=acme.id):
+        bin_ = Bin(label="A1")
+        await bin_.save()
+    created = [await stamps(Supplier, supplier.id), await stamps(Bin, bin_.id)]
+    async with context(actor=SYSTEM, org=None):
+        found = await Supplier.find_or_fail(supplier.id)
+        found.name = "Pens Limited"
+        await found.save()
+    after_system = await stamps(Supplier, supplier.id)
+    async with context(actor=SYSTEM, org=None):
+        await (await User.find_or_fail(ada.id)).soft_delete()
+    after_soft = await stamps(Bin, bin_.id)
+    async with context(actor=SYSTEM, org=None):
+        await (await User.with_deleted().where(id=ada.id).first_or_fail()).force_delete()
+    after_hard = [await stamps(Supplier, supplier.id), await stamps(Bin, bin_.id)]
+    fields = {
+        "input": sorted(Bin.input_model().model_fields),
+        "output": sorted(name for name in Bin.output_model().model_fields if "_by" in name),
+    }
+    print(json.dumps([ada.id, created, after_system, after_soft, after_hard, fields]))
+
+
+asyncio.run(main())
+'''
+
+
+def _stamps_example() -> str:
+    blocks = [block for block in UNTITLED_BLOCK.findall(PAGE.read_text(encoding="utf-8")) if "class Tracked(" in block]
+    assert len(blocks) == 1, "the stamps section shows the composed base `Tracked` once"
+    lines = blocks[0].splitlines()
+    indent = min(len(line) - len(line.lstrip()) for line in lines if line.strip())
+    return "\n".join(line[indent:] for line in lines) + "\n"
+
+
+def test_the_stamps_example_behaves_as_the_page_says(tmp_path: Path) -> None:
+    (tmp_path / "models").mkdir()
+    (tmp_path / "models" / "__init__.py").write_text("", encoding="utf-8")
+    (tmp_path / "models" / "stock.py").write_text(_stamps_example(), encoding="utf-8")
+    (tmp_path / "app.py").write_text(APP, encoding="utf-8")
+    (tmp_path / "run.py").write_text(RUN, encoding="utf-8")
+    result = subprocess.run([sys.executable, "run.py"], capture_output=True, text=True, cwd=tmp_path, timeout=120)
+    assert result.returncode == 0, result.stderr
+    ada, created, after_system, after_soft, after_hard, fields = json.loads(result.stdout.strip().splitlines()[-1])
+    assert created == [[ada, ada], [ada, ada]]  # the global child and the tenant child
+    assert after_system == [ada, None]  # a system edit: no user made the last change
+    assert after_soft == [ada, ada]  # soft-deleting the user keeps the stamps
+    assert after_hard == [[None, None], [None, None]]  # hard-deleting it clears them
+    assert "created_by_id" not in fields["input"] and "updated_by_id" not in fields["input"]
+    assert "created_by" not in fields["input"] and "updated_by" not in fields["input"]
+    assert fields["output"] == ["created_by_id", "updated_by_id"]
+
+
+def _default_modes() -> list[tuple[str, str]]:
+    named: list[tuple[str, str]] = []
+    pages = [REPO / "UPGRADE.md", REPO / "CHANGELOG.md", *sorted((REPO / "docs").rglob("*.md"))]
+    for page in pages:
+        text = " ".join(page.read_text(encoding="utf-8").split())  # a phrase may wrap
+        for match in DEFAULT_MODE.finditer(text):
+            mode = next(value for value in match.groupdict().values() if value)
+            named.append((page.relative_to(REPO).as_posix(), mode.lower()))
+    return named
+
+
+def test_every_page_naming_the_default_delete_mode_names_the_constant() -> None:
+    named = _default_modes()
+    assert {page for page, _ in named} >= {"docs/how-to/soft-delete-and-stamps.md", "CHANGELOG.md"}  # it finds them
+    assert [(page, mode) for page, mode in named if mode != DEFAULT_DELETE_MODE] == []

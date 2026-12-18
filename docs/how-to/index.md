@@ -33,7 +33,7 @@ See [the database feature](../features/database.md).
 
 ## Data
 
-- [Soft delete and stamps](soft-delete-and-stamps.md): mark rows deleted, read and restore them, and what happens to unique fields.
+- [Soft delete and stamps](soft-delete-and-stamps.md): mark rows deleted, read and restore them, what happens to unique fields, record who created or changed a row, and soft-delete users, organizations and memberships.
 
 ## Mail and jobs
 

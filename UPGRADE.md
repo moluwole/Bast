@@ -19,14 +19,38 @@ the newest pre-release, uv refuses it unless you pass `--prerelease=allow`).
 
 These changes are on `main` after 2.0.0a1.
 
+### Users, organizations and memberships can be soft-deleted: run a migration
+
+**Likelihood of impact: high** for every app with the `auth` feature. The `users`, `organizations` and
+`memberships` tables each have a new column, `is_deleted`, `NOT NULL` with a database default of false. Every read
+of these tables now selects or filters on it.
+
+- Run `panther migration:create` and `panther migration:run` **before** you deploy the new code. Autogenerate adds
+  the column to each table with its default, so every existing row stays live, on a table with rows too. Until it
+  has run, requests fail. This is needed once, whatever `DELETE_MODE` says.
+- Existing apps keep today's hard deletes. `DELETE_MODE` is `hard` by default, so a plain `delete()` of a user,
+  an organization or a membership, and `remove_member`, still remove the row.
+- To make them soft, set `DELETE_MODE=soft`. `soft_delete()`, `restore()` and `force_delete()` work under either
+  mode. A soft-deleted user is refused everywhere an inactive one is, with the same answer, and loses every
+  session and token at once. A soft-deleted user's email address, and a soft-deleted organization's slug, stay
+  taken until `force_delete()`.
+- **The `email.verified` policy also refuses an inactive user now**, as it refuses a soft-deleted one. Before, it
+  read only `email_verified`. Inactive callers were already refused before any policy ran, so only code that
+  calls `bast.auth.is_verified` itself sees the change.
+- **An organization's API keys come back with it.** A soft delete of an organization revokes nothing: its API keys
+  are refused while it is deleted, and work again, as they were, once it is restored. Revoke a key yourself if
+  it should not come back. Whether a restore should instead leave them revoked is still open for security review.
+
+See [The built-in models](docs/how-to/soft-delete-and-stamps.md#the-built-in-models).
+
 ### Soft delete, `TestFlag` and `DELETE_MODE`
 
 **Likelihood of impact: none** for an app that does not inherit `SoftDelete`. **Low** for an app that adopts it.
 A model without the mixin hard-deletes as before, whatever `DELETE_MODE` says.
 
-- Adding `SoftDelete` to a model changes what its doors' delete does. Under the default `DELETE_MODE=soft`, a
-  delete marks the row deleted instead of removing it, and every read then hides it. Set `DELETE_MODE=hard` to keep
-  hard deletes from `delete()` and the doors; `soft_delete()` and `restore()` still work.
+- Adding `SoftDelete` to a model changes nothing its doors' delete does until you set `DELETE_MODE=soft`. Under
+  `hard`, the default, `delete()` and the doors still remove the row. Under `soft`, a delete marks the row deleted
+  instead of removing it, and every read then hides it. `soft_delete()` and `restore()` work under either.
 - Adding `SoftDelete` or `TestFlag` to a model whose table already has rows needs a migration: a `NOT NULL` column
   with a false server default, so existing rows become live, real rows. Run `panther migration:create` and
   `panther migration:run`.
@@ -35,6 +59,15 @@ A model without the mixin hard-deletes as before, whatever `DELETE_MODE` says.
   reused.
 
 See [Soft delete and stamps](docs/how-to/soft-delete-and-stamps.md).
+
+### Stamps: `CreatedBy` and `UserStamps`
+
+**Likelihood of impact: none** unless a model inherits one. A stamped model gets nullable `created_by_id` (and
+`updated_by_id`) columns, so adding a stamp to a table with rows needs a migration, and the rows already there get
+NULL. The doors never take a stamp: a client that sends `created_by_id` or `updated_by_id` gets the unknown-field
+answer.
+
+See [Stamps](docs/how-to/soft-delete-and-stamps.md#stamps).
 
 ### Turning Bast's built-in auth actions off (`auth_actions`)
 

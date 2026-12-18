@@ -1,6 +1,7 @@
 # Soft delete
 
-Import `SoftDelete` and `TestFlag` from `bast`. They need the `database` feature. For the steps, see
+Import `SoftDelete` and `TestFlag` from `bast`. They need the `database` feature. Import `CreatedBy` and
+`UserStamps` from `bast` or `bast.auth`; they also need `auth`. For the steps, see
 [Soft delete and stamps](../how-to/soft-delete-and-stamps.md).
 
 ::: bast.models.soft_delete.SoftDelete
@@ -25,3 +26,30 @@ to a `SoftDelete` model, and so what the delete every door generates does. Hard 
 today's behaviour; set `DELETE_MODE=soft` to make plain deletes soft on opted-in models. A model without the mixin always hard-deletes. `soft_delete()`,
 `restore()` and `force_delete()` do what they say under either value. It is read each time `delete()` runs. See
 [Settings](settings.md).
+
+## Stamps
+
+`created_by` and `updated_by` are nullable belongs-to fields to Bast's built-in `User`, with
+`on_delete="set_null"`. Bast sets them when a row is written; `updated_by` names the last *user* to change the
+row, and NULL means a job, an API key or the system made the last change. No door takes either one. Output shows
+`created_by_id` and `updated_by_id`. An override of another shape raises `ConfigurationError` when the class is
+defined. See [Stamps](../how-to/soft-delete-and-stamps.md#stamps).
+
+::: bast.auth.stamps.CreatedBy
+
+::: bast.auth.stamps.UserStamps
+
+## Built-in models
+
+`bast.auth.User`, `bast.organizations.Organization` and `bast.organizations.Membership` are `SoftDelete` models.
+They follow `DELETE_MODE` (`hard` by default) like any other, and `soft_delete()`, `restore()` and
+`force_delete()` always work. What a soft delete does to each:
+
+| Model | Soft-deleted | Restored |
+|---|---|---|
+| `User` | Refused wherever an inactive account is, with the same answer. Its browser sessions, refresh tokens, open password resets, email verification links and MCP tokens are revoked at once, and its realtime connections close. Its email address stays taken until `force_delete()`. It drops out of member lists, owner counts and notifications | Signs in again with its password. Nothing revoked comes back |
+| `Organization` | Refused on every door with `ORGANIZATION_REFUSAL`, its API keys included; its realtime connections close at once. Its invitations answer "Invalid or expired invitation". The scheduler skips it and the job runner refuses its queued jobs and durable events. Its slug stays taken until `force_delete()` | Its memberships and API keys act again, as they were. Jobs denied while it was deleted stay denied |
+| `Membership` | Refused from the next request. The member's MCP tokens there are deleted and their realtime connections there close. `remove_member` soft-deletes it under `DELETE_MODE=soft` | Re-adding the member restores the row with the new role, an active status and a new join date. Old MCP tokens stay dead |
+
+A flag set by raw SQL runs no hook: the row is still refused at the next request, but nothing is revoked. See
+[The built-in models](../how-to/soft-delete-and-stamps.md#the-built-in-models).

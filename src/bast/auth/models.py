@@ -38,7 +38,7 @@ class User(SoftDelete):
 
     A user is a `SoftDelete` model: `delete()` follows `DELETE_MODE`, and a soft-deleted user's email stays taken
     (registration answers `EMAIL_TAKEN`) until `force_delete()` removes the row. A soft-deleted account is refused
-    wherever an inactive one is, with the same answer (`bast.auth.request.account_live`); soft-deleting it revokes
+    wherever an inactive one is, with the same answer (`bast.auth.models.account_live`); soft-deleting it revokes
     every credential it holds (`_bast_soft_deleted`), and restoring it revives none of them: it signs in again.
     """
 

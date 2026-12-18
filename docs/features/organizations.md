@@ -512,8 +512,9 @@ app = Bast(membership_check=membership_check)
   next periodic re-check.
 - A member's [personal MCP tokens](mcp-tokens.md#what-cuts-a-token-off) stop working when their
   `Membership` row is deleted ([removing a member](#members)) or while it is not active
-  ([suspending them](#suspending-members)). An app that "removes" a member by changing their role or
-  soft-deleting the row leaves those tokens working: set the status instead.
+  ([suspending them](#suspending-members)). Soft-deleting the row (`soft_delete()`, or `remove_member` under
+  `DELETE_MODE=soft`) deletes them too. An app that "removes" a member by changing their role leaves those
+  tokens working: set the status instead.
 - An owner cannot be suspended, and a membership has one status: a member is suspended in the whole
   organization, not in part of it (use [your own check](#your-own-membership-check) for that). Only active
   owners count as the owner an organization must keep: `users:grant --organization` changes a role in place

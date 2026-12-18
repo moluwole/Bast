@@ -367,7 +367,7 @@ async def test_extension_relations_load_and_set_null(client: TestClient) -> None
     app = _app()
     org = await client.orgs.create("Linked")
     ada = await client.users.create(email="ada@example.test", org=org)
-    founder = await client.users.create(email="founder@example.test")  # no membership: nothing else points at it
+    founder = await client.users.create(email="founder@example.test")
     async with context(actor=SYSTEM, org=None):
         region = app.XaRegion(name="North")
         await region.save()
@@ -384,6 +384,8 @@ async def test_extension_relations_load_and_set_null(client: TestClient) -> None
         assert (creator.id, creator.email) == (founder.id, "founder@example.test")
 
         await region.delete()
+        for own in await Membership.where(user_id=founder.id).get():  # their own organization's: it would refuse
+            await own.delete()
         await (await User.find_or_fail(founder.id)).delete()
         after_membership: Any = await Membership.find_or_fail(membership.id)
         after_org: Any = await Organization.find_or_fail(org.id)

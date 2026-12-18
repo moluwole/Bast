@@ -46,10 +46,10 @@ from bast.auth.actions import (
     Token,
     _normalise_email,  # pyright: ignore[reportPrivateUsage]
     email_holder,
-    refused_address,
     generation_of,
     locked_by_hash,
     locked_user,
+    refused_address,
     user_by_email,
     user_id_of,
     utcnow,

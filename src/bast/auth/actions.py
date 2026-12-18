@@ -85,6 +85,10 @@ def _normalise_email(value: str) -> str:
 
 
 Email = Annotated[str, Field(max_length=320), AfterValidator(_normalise_email)]
+NewPassword = Annotated[str, Field(min_length=MIN_PASSWORD_LENGTH, max_length=1024), SecretText()]
+"""A password being set: redacted from the audit log by its type (`bast._redaction.SecretText`), whatever the field is called."""
+Password = Annotated[str, Field(min_length=1, max_length=1024), SecretText()]
+"""A password being checked: redacted from the audit log by its type, whatever the field is called."""
 
 
 def refused_address(refusal: DatabaseRefusal) -> InvalidInput | None:
@@ -98,10 +102,8 @@ def refused_address(refusal: DatabaseRefusal) -> InvalidInput | None:
     refused = InvalidInput(details={"email": "Must be an email address"})
     refused.database = refusal  # named, as `save` names it: never its values
     return refused
-NewPassword = Annotated[str, Field(min_length=MIN_PASSWORD_LENGTH, max_length=1024), SecretText()]
-"""A password being set: redacted from the audit log by its type (`bast._redaction.SecretText`), whatever the field is called."""
-Password = Annotated[str, Field(min_length=1, max_length=1024), SecretText()]
-"""A password being checked: redacted from the audit log by its type, whatever the field is called."""
+
+
 _ROLE_RE: Final = re.compile(r"[a-z][a-z0-9_-]{0,63}")
 
 

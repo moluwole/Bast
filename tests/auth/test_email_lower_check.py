@@ -2,6 +2,8 @@
 lower-case every address, and the check refuses a row written any other way (a direct save, SQL) that is not.
 On the test database (SQLite file, or `TEST_DATABASE_URL`)."""
 
+from typing import Any
+
 import pytest
 from sqlalchemy.exc import IntegrityError
 
@@ -62,3 +64,14 @@ async def test_sqlite_lower_folds_ascii_letters_only(database: Database) -> None
         ctx.session.add(_user("Émile@example.test"))
     async with context(actor=system("t"), org=None):
         assert [u.email for u in await User.query().get()] == ["Émile@example.test"]
+
+
+def test_the_named_constant_is_the_check_the_table_has() -> None:
+    """`refused_address` matches a refusal by `EMAIL_LOWER_CHECK`: the name `User.Meta.checks` builds, kept in step."""
+    from sqlalchemy import CheckConstraint
+
+    from bast.auth.models import EMAIL_LOWER_CHECK
+
+    table: Any = User.__table__
+    names = {str(c.name) for c in table.constraints if isinstance(c, CheckConstraint)}
+    assert EMAIL_LOWER_CHECK in names

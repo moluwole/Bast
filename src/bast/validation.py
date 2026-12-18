@@ -188,7 +188,9 @@ def clean_email(raw: str, *, field: str = "email") -> tuple[str, list[Problem]]:
     such as `"a b"@x.com`) and a domain that is `localhost`, a hostname whose last label is two or more letters or
     `xn--` punycode (`a@x.com`, `a@bücher.de`; no `a@intranet`, `a@x.c0`, `_`, a label starting or ending with `-`,
     a trailing dot), or an IP literal (`a@[127.0.0.1]`, `a@[::1]`); at most 320 characters. An international domain is
-    kept as given, lower-cased, never converted to punycode.
+    kept as given, lower-cased, never converted to punycode. One deliberate departure from Django: the local part must
+    be ASCII once lower-cased, so `ſam@x.com` and `ıd@x.com` (U+017F, U+0131, which Django's case-insensitive pattern
+    lets through as look-alikes of `s` and `i`) are refused; the Kelvin sign lower-cases to `k` and is accepted.
 
     This is the rule alone. `auth` asks more of an account's address (`Register`, `InviteMember`, `ChangeEmail`):
     it must also be one the mail module can send to, so a quoted local part and an IP literal pass here but are
@@ -196,6 +198,8 @@ def clean_email(raw: str, *, field: str = "email") -> tuple[str, list[Problem]]:
     if not isinstance(raw, str):  # pyright: ignore[reportUnnecessaryIsInstance]
         raise TypeError(f"Expected text, got {type(raw).__name__}")
     email = raw.strip().lower()
-    if not _django_accepts_email(email):
+    # One departure from Django: its case-insensitive `[A-Z]` lets `ſ` (U+017F) and `ı` (U+0131) into the local
+    # part, look-alikes of `s` and `i`. Once lower-cased, the local part must be ASCII.
+    if not _django_accepts_email(email) or not email.rpartition("@")[0].isascii():
         return email, [Problem(ErrorCodes.INVALID_EMAIL, "Enter a valid email address.", field)]
     return email, []

@@ -42,7 +42,8 @@ register with unusual addresses.
     - `_` or another character that is not allowed in a hostname, in the domain (`a@exa_mple.com`);
     - a domain label that starts or ends with `-` (`a@-x.com`, `a@x-.com`);
     - a trailing dot (`a@example.com.`);
-    - a non-ASCII local part (`josé@example.com`).
+    - a non-ASCII local part (`josé@example.com`), and the look-alikes `ſam@x.com` and `ıd@x.com`, which Django
+      itself accepts (a deliberate departure from it).
 - **Existing accounts are not affected**: signing in and requesting a password reset or a verification link check
   an address with the mail rule alone, so an account saved at `a@intranet` still signs in and gets reset mail.
 

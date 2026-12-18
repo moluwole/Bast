@@ -21,7 +21,7 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   common passwords, BSD-3, shipped in `bast/auth/`) and `NumericPassword`. The default is `[MinimumLength(12)]`,
   today's rule. See [Password policy](https://bast.readthedocs.io/en/latest/features/auth/#password-policy).
 - **`bast.validation.clean_email`** (17tnw2bv188): Django 6.1's `validate_email` rule on the stripped, lower-cased
-  address, returning `(email, problems)`.
+  address, returning `(email, problems)`, with one departure: the local part must be ASCII once lower-cased.
 
 - **The change log** (`bast.ChangeLogged`, `bast.ChangeEntry`, `bast.record_event`, the `audit` feature,
   17tnw2bu95x). A model that inherits `ChangeLogged` gets one append-only entry in `bast_changes` for every row it
@@ -372,7 +372,7 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 - **A new account address must pass Django's rule too** (17tnw2bv188): registering, inviting and `ChangeEmail`'s
   `new_email` refuse addresses the mail rule accepted (a domain without a dot other than `localhost`, a top-level
   domain with a digit or of one letter, `_` in the domain, a label starting or ending with `-`, a trailing dot, a
-  non-ASCII local part). Signing in and requesting a reset or a verification link keep the mail rule alone.
+  non-ASCII local part, including the look-alikes `ſ` and `ı` Django lets through). Signing in and requesting a reset or a verification link keep the mail rule alone.
 
 - **Invitations** (17tnw2bux87). Inviting an address that is already a member, or that already has an open
   invitation in the organization, is refused (`422` on `email`). `InviteMember`'s `expires_at` may be `null` (a held

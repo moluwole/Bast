@@ -17,7 +17,7 @@ from tests.auth.test_auth_actions import outbox
 SYSTEM = system("test")
 PASSWORD = "correct horse battery staple"
 # Accepted by the mail rule before this change, refused now (Django's rule).
-NEWLY_REFUSED = ["a@intranet", "a@x.c0", "a@x.c", "a@exa_mple.com", "a@-x.com", "a@x-.com", "a@example.com.", "josé@example.com"]
+NEWLY_REFUSED = ["a@intranet", "a@x.c0", "a@x.c", "a@exa_mple.com", "a@-x.com", "a@x-.com", "a@example.com.", "josé@example.com", "ſam@x.com", "ıd@x.com"]
 # Accepted by Django's rule, refused by the mail rule.
 UNMAILABLE = ['"ab"@example.com', "a@[127.0.0.1]"]
 

@@ -103,3 +103,13 @@ def test_at_most_320_characters() -> None:
 def test_text_is_required() -> None:
     with pytest.raises(TypeError):
         clean_email(None)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("raw", ["ſam@x.com", "ıd@x.com"])
+def test_a_local_part_that_is_not_ascii_once_lower_cased_is_refused(raw: str) -> None:
+    # A deliberate departure from Django, whose case-insensitive [A-Z] lets U+017F and U+0131 through.
+    assert clean_email(raw) == (raw, INVALID)
+
+
+def test_the_kelvin_sign_lower_cases_to_ascii_and_is_accepted() -> None:
+    assert clean_email("\u212aim@x.com") == ("kim@x.com", [])

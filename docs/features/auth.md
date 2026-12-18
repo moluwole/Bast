@@ -412,6 +412,8 @@ lower-cased, then must pass two rules:
 - **Django's `validate_email`** (`bast.validation.clean_email`): an ASCII local part, and a domain that is
   `localhost`, a hostname whose last label is two or more letters or `xn--` punycode, or an IP literal.
   An international domain (`ada@bücher.de`) is kept as given, lower-cased, never converted to punycode.
+  One deliberate departure from Django: the local part must be ASCII once lower-cased, so the look-alikes
+  `ſam@x.com` and `ıd@x.com`, which Django accepts, are refused.
 - **The rule `mail` uses for every recipient**: a bare address (`ada@example.com`, never
   `Ada <ada@example.com>`), with no quoted local part (`"a b"@x.com`) and no IP literal
   (`a@[127.0.0.1]`), so every account can be mailed. At most 320 characters.

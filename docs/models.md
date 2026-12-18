@@ -110,7 +110,7 @@ Every model also gets three columns you do not declare:
 | `str` | text, or `VARCHAR(n)` with `max_length=n` | string |
 | `int` | 64-bit integer | number; GraphQL `Int`, which holds 32 bits (see [Numbers](#numbers-bigint-int32-and-asstring)) |
 | `BigInt` (`from bast import BigInt`) | 64-bit integer | string of digits, such as `"9223372036854775807"`; GraphQL `BigInt` |
-| `Annotated[int, Int32]` | 64-bit integer | number; GraphQL `Int`, with no start-up warning |
+| `Annotated[int, Int32]` | 64-bit integer | number, refused outside 32 bits on every door; GraphQL `Int`, with no start-up warning |
 | `bool` | boolean | `true` / `false` |
 | `float` | floating point | number |
 | `Decimal` | `NUMERIC(18, 2)` | string, such as `"13.50"`, never with an exponent, so no precision is lost; GraphQL `Decimal` |

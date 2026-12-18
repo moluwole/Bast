@@ -107,3 +107,18 @@ def test_decimal_text_writes_a_decimal_without_an_exponent_by_str_alone(monkeypa
     assert calls == []
     assert decimal_text(Decimal("1E+3")) == "1000"  # an exponent: written by `format`
     assert calls == [("format", Decimal("1E+3"))]
+
+
+def test_the_walks_quick_bound_never_undercounts() -> None:
+    """`bast.pipeline._written_at_most`: an upper bound on the written length of an exponent-form `Decimal`, read
+    from its `str` and `adjusted()` alone, so the walk passes a short `1e3` without computing its length."""
+    from bast.pipeline import _written_at_most  # pyright: ignore[reportPrivateUsage]
+
+    rng = random.Random(2039)
+    values = [Decimal(text) for text in EDGES] + _random_decimals(20000)
+    for _ in range(20000):
+        digits = "".join(rng.choice("0123456789") for _ in range(rng.randint(1, 39)))
+        values.append(Decimal(f"{rng.choice(['', '-'])}{digits}E{rng.randint(-1200, 1200)}"))
+    values += [Decimal("1E+999"), Decimal("1E-998"), Decimal("1.1E+999"), Decimal("5E-7"), Decimal("0E+999999999")]
+    for value in values:
+        assert _written_at_most(value, str(value)) >= decimal_text_length(value), value

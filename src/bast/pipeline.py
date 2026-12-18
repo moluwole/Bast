@@ -644,7 +644,16 @@ def _too_long(value: Decimal) -> bool:
     text = str(value)
     if "E" not in text and "e" not in text:
         return len(text) > DECIMAL_TEXT_MOST
+    if _written_at_most(value, text) <= DECIMAL_TEXT_MOST:  # a short `1e3`: no `as_tuple()` for it
+        return False
     return decimal_text_length(value) > DECIMAL_TEXT_MOST
+
+
+def _written_at_most(value: Decimal, text: str) -> int:
+    """An upper bound on the written length of a `Decimal` whose `str` is `text`: its digits (at most all of
+    `text`), the zeros its exponent adds or puts before them (at most `abs(adjusted())` beside the digits), a
+    sign and a point. Cheap: no `as_tuple()`."""
+    return 2 * len(text) + abs(value.adjusted()) + 2
 
 
 def _plain_floats(value: Any) -> Any:

@@ -13,7 +13,8 @@
 `sign_in`, `sign_out`, `renew_session` and `switch_organization` are internal actions: no door serves them, only
 these routes run them, through the pipeline (`via="page"`), so each run is rate-limited and audited like any action
 (`sign_in` with `login`'s limits and counters). `sign_in` checks the password exactly as `Login` does
-(`bast.auth.actions.signed_in_user`): the same answers, the same timing.
+(`bast.auth.actions.signed_in_user`), through the hooks of the app's `Login` override when it has one: the same
+answers, the same timing.
 
 **No fixation.** Every route that starts a session makes a new id and deletes the one the browser presented; an id is
 only ever read from the session cookie, never from a URL or a form. The new session gets a new CSRF secret, and the

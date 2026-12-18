@@ -27,7 +27,7 @@ import logging
 import re
 from datetime import UTC, datetime, timedelta
 from functools import cache
-from typing import TYPE_CHECKING, Annotated, Any, Final, cast
+from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Final, cast
 
 from pydantic import AfterValidator, Field, StringConstraints
 from sqlalchemy import CursorResult, Select, delete, or_, select, update
@@ -382,14 +382,52 @@ class RegisterWithoutOrganizations(Action):
         return await _registered(user)
 
 
+class Credential(str):
+    """What signed a user in: `Credential.PASSWORD` (the account's password), or an app's own, named by a short
+    lower-case word (`Credential("access_code")`), which a `Login` override's `credentials` hook returns."""
+
+    __slots__ = ()
+
+    PASSWORD: "ClassVar[Credential]"
+
+    def __new__(cls, value: str) -> "Credential":
+        if not _CREDENTIAL_RE.fullmatch(value):
+            raise ValueError(f"A credential is a lower-case word of at most 32 letters, digits or '_', got {value!r}")
+        return super().__new__(cls, value)
+
+
+_CREDENTIAL_RE: Final = re.compile(r"[a-z][a-z0-9_]{0,31}")
+Credential.PASSWORD = Credential("password")
+
+
 class Login(Action):
     """Sign in with email and password; returns access and refresh tokens."""
 
     __bast_switch__ = "login"
+    __bast_hooks__: ClassVar[tuple[str, ...]] = ("credentials", "confirm", "admit")
 
     policy = "public"
     requires = ("auth",)
     path = "/auth/login"
+
+    async def credentials(self, ctx: Context, user: User, password: str, password_ok: bool) -> Credential | None:
+        """Hook: which credential `password` is for `user` (an existing, active account), after Bast's one argon2
+        verify against the account's hash (`password_ok`). Return None for no match. Only cheap, constant-time
+        checks belong here (`hmac.compare_digest` against a stored sha256): a slow one makes the answer's timing
+        tell this account from an unknown address. Not locked. An exception is logged and answered as a wrong
+        password."""
+        return Credential.PASSWORD if password_ok else None
+
+    async def confirm(self, ctx: Context, user: User, credential: Credential) -> bool:
+        """Hook: whether `credential` still holds on the locked user row. For `Credential.PASSWORD` Bast also checks
+        the hash is the one it verified (a reset may have committed meanwhile), whatever this returns. False, or an
+        exception, is the one invalid-credentials answer."""
+        return credential == Credential.PASSWORD
+
+    async def admit(self, ctx: Context, user: User, credential: Credential) -> None:
+        """Hook: after the credential is confirmed, with the user row locked, and after Bast's own rule
+        (`EMAIL_VERIFICATION=required`): raise a refusal of the app's own to keep the user out. Its answer may differ
+        from the invalid-credentials one: it follows a correct credential."""
 
     async def handle(
         self, ctx: Context, email: Annotated[str, Field(max_length=320)], password: Password

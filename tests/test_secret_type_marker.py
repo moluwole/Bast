@@ -5,7 +5,7 @@ from collections.abc import Iterator
 from typing import Any
 
 import pytest
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from bast import Action, Context
 from bast._redaction import REDACTED, audit_inputs, inert_inputs, secret_field_names
@@ -70,11 +70,9 @@ def test_a_marked_field_is_not_inert() -> None:
 
 @pytest.mark.parametrize(("kind", "too_long"), [(Password, 1025), (NewPassword, 1025), (Token, 513)])
 def test_the_types_still_validate_as_before(kind: Any, too_long: int) -> None:
-    class Holder(BaseModel):
-        value: kind
-
-    assert Holder(value="x" * 12).value == "x" * 12
+    holder = TypeAdapter[str](kind)
+    assert holder.validate_python("x" * 12) == "x" * 12
     with pytest.raises(ValidationError):
-        Holder(value="x" * too_long)
+        holder.validate_python("x" * too_long)
     with pytest.raises(ValidationError):
-        Holder(value="")
+        holder.validate_python("")

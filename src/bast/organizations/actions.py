@@ -6,13 +6,14 @@ with secrets redacted, events). Invitation tokens appear only in mail; the datab
 sha256 hashes.
 """
 
+from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Any, Final, cast
+from typing import Any, ClassVar, Final, cast
 
 from sqlalchemy import ColumnElement, CursorResult, delete, func, or_, select, update
 
 from bast._context import Context
-from bast.actions import Action
+from bast.actions import Action, ExtraInput
 from bast.auth.actions import (
     MIN_PASSWORD_LENGTH,
     REVOKE_BATCH,
@@ -42,13 +43,33 @@ from bast.organizations.models import Invitation, Membership, MembershipStatus, 
 INVITATION_TTL: Final = timedelta(days=7)
 
 
+@dataclass(frozen=True)
+class InvitationDraft:
+    """The invitation `InviteMember` is about to save, as its `check` hook sees it."""
+
+    organization_id: int
+    email: str
+    role: str
+    invited_by_id: int | None
+    """The inviting user's id; None for an API key, an agent or the system."""
+
+
 class InviteMember(Action):
     """Invite someone by email to join the current organization with a role (the invitation lasts 7 days)."""
 
     __bast_switch__ = "invite_member"
+    __bast_hooks__: ClassVar[tuple[str, ...]] = ("check", "created")
     policy = "members.invite"
     requires = ("auth", "organizations", "mail")
     path = "/auth/invitations"
+
+    async def check(self, ctx: Context, draft: InvitationDraft, extra: ExtraInput) -> None:
+        """Hook: after Bast's checks, before the invitation is saved, with the organization row locked. Raise a
+        refusal (`InvalidInput`, `PolicyDenied`, `NotFound`, `Busy`) to refuse the invitation; nothing is saved."""
+
+    async def created(self, ctx: Context, invitation: Invitation, extra: ExtraInput) -> None:
+        """Hook: after the invitation is saved, before its mail, in the same transaction (write the app's own rows
+        for it here). A refusal rolls everything back, and no mail goes out."""
 
     async def handle(self, ctx: Context, email: Email, role: Role) -> dict[str, Any]:
         organization_id = require_organization(ctx)
@@ -135,9 +156,27 @@ class AcceptInvitation(Action):
     verification is unchanged."""
 
     __bast_switch__ = "accept_invitation"
+    __bast_hooks__: ClassVar[tuple[str, ...]] = ("check", "new_account", "accepted")
     policy = "public"
     requires = ("auth", "organizations", "mail")
     path = "/auth/invitations/accept"
+
+    async def check(self, ctx: Context, invitation: Invitation, user: User, extra: ExtraInput) -> None:
+        """Hook: once Bast found the invitation live and the caller proved the account, before the invitation is
+        spent. `user` is the existing account, or the one Bast is about to create (unsaved: `user.id` is None). It
+        runs in no organization: read the invitation's own rows with `invitation_rows`. A refusal leaves the
+        invitation unspent and writes nothing."""
+
+    async def new_account(self, ctx: Context, invitation: Invitation, user: User, extra: ExtraInput) -> None:
+        """Hook: only when Bast creates the account: `user` is unsaved, so set its extension fields here."""
+
+    async def accepted(
+        self, scoped: Context | None, invitation: Invitation, user: User, membership: Membership, extra: ExtraInput
+    ) -> None:
+        """Hook: after the invitation is spent and the account and the membership are written. `scoped` is a context
+        in the invitation's organization, acting as `user` with the membership's role, sharing the action's
+        transaction: write the app's tenant rows through it. None when the membership is not active (write no
+        tenant rows then). A refusal rolls everything back."""
 
     async def handle(
         self, ctx: Context, token: Token, password: Password | None = None, name: Name | None = None

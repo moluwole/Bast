@@ -999,3 +999,95 @@ def test_a_new_rung_in_the_retry_is_not_gated(tmp_path: Path) -> None:
     retry = _retry_of(tight(), QUOTE)
     retry["results"]["7"] = {"GET /orders": copy.deepcopy(tight()["results"]["2"]["GET /api/orders?first=25"])}
     assert _check_retry(tmp_path, current, retry, baseline) == 0
+
+
+# --- a slow runner cannot fail a row on its own: an attempt whose rival (FastAPI, or Celery for a jobs row) ran below
+# SLOW_RUNNER of the row's reference rate, and fell less than twice the limit, is not evidence of a regression
+
+
+def _referenced(data: dict[str, Any]) -> dict[str, Any]:
+    """`data` as a baseline whose meta names each row's reference rate: the rival's median in `tight()`."""
+    data["meta"]["reference_rates"] = {
+        "rung 1 POST /api/quote": 1005.0,
+        "rung 2 GET /api/orders?first=25": 402.0,
+        "jobs concurrency 1": 50.25,
+        "jobs concurrency 4": 804.0,
+    }
+    return data
+
+
+def _on_a_slow_runner(data: dict[str, Any], rung: str, endpoint: str, bast: float = 0.85) -> dict[str, Any]:
+    """Both apps of a row at half speed (a slow runner), Bast a further `bast` of that (its ratio drops to `bast`)."""
+    for name, factor in (("bast", 0.5 * bast), ("fastapi", 0.5)):
+        for r in data["results"][rung][endpoint][name]["runs"]:
+            r["rps"] *= factor
+    return data
+
+
+def test_a_row_too_slow_on_two_slow_runners_does_not_fail(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    baseline = _referenced(tight())
+    current = _on_a_slow_runner(tight(), *QUOTE)
+    retry = _retry_of(_on_a_slow_runner(tight(), *QUOTE), QUOTE)
+    assert _check_retry(tmp_path, current, retry, baseline) == 0
+    out = capsys.readouterr().out
+    line = next(line for line in out.splitlines() if line.startswith("SLOW-RUNNER rung 1 POST /api/quote"))
+    assert "both attempts ran on slow runners" in line and "REGRESSION" not in out
+
+
+def test_a_row_too_slow_on_a_slow_runner_and_a_normal_one_fails(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    baseline = _referenced(tight())
+    current = _on_a_slow_runner(tight(), *QUOTE)
+    normal = tight()
+    for r in normal["results"]["1"]["POST /api/quote"]["bast"]["runs"]:
+        r["rps"] *= 0.85  # the same drop, on a runner at full speed
+    assert _check_retry(tmp_path, current, _retry_of(normal, QUOTE), baseline) == 1
+    assert "REGRESSION rung 1 POST /api/quote" in capsys.readouterr().out
+    assert _check_retry(tmp_path, normal, _retry_of(_on_a_slow_runner(tight(), *QUOTE), QUOTE), baseline) == 1
+
+
+def test_a_drop_beyond_twice_the_limit_fails_even_on_slow_runners(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    baseline = _referenced(tight())
+    current = _on_a_slow_runner(tight(), *QUOTE, bast=0.7)
+    retry = _retry_of(_on_a_slow_runner(tight(), *QUOTE, bast=0.7), QUOTE)
+    assert _check_retry(tmp_path, current, retry, baseline) == 1
+    assert "REGRESSION rung 1 POST /api/quote" in capsys.readouterr().out
+
+
+def test_without_reference_rates_a_slow_runner_is_not_excused(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    baseline = tight()
+    current = _on_a_slow_runner(tight(), *QUOTE)
+    retry = _retry_of(_on_a_slow_runner(tight(), *QUOTE), QUOTE)
+    assert _check_retry(tmp_path, current, retry, baseline) == 1
+    out = capsys.readouterr().out
+    assert "REGRESSION rung 1 POST /api/quote" in out
+    assert "NOTE the baseline has no reference_rates" in out
+
+
+def test_a_job_row_too_slow_on_two_slow_runners_does_not_fail(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    baseline = _referenced(tight())
+    current = tight()
+    # Celery at half its reference (804 jobs/s), Bast/Celery 0.319 against 0.375: -15%
+    current["jobs"]["concurrency 4"] = {"bast": job_runs(127.5, 128.8), "fastapi": job_runs(400, 404)}
+    retry = copy.deepcopy(current)
+    retry["results"] = {}
+    del retry["jobs"]["concurrency 1"]
+    assert _check_retry(tmp_path, current, retry, baseline) == 0
+    assert "SLOW-RUNNER jobs concurrency 4" in capsys.readouterr().out
+
+
+def test_a_too_slow_message_names_the_rival_rate_against_its_reference(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    baseline = _referenced(tight())
+    current = _on_a_slow_runner(tight(), *QUOTE)
+    current["meta"]["shards"] = [{"rungs": [1, 2], "job_concurrency": [1, 4], "machine": "AMD EPYC 7763 64-Core Processor, 4 CPUs and 15.6 GiB"}]
+    _check(tmp_path, current, baseline)
+    line = next(line for line in capsys.readouterr().out.splitlines() if "rung 1 POST /api/quote" in line)
+    assert "FastAPI 502 requests/s, 50% of its reference 1,005: a slow runner" in line
+    assert "on AMD EPYC 7763 64-Core Processor" in line
+
+
+def test_a_shard_on_a_slow_runner_still_asks_for_a_second_attempt(tmp_path: Path) -> None:
+    baseline = _referenced(tight())
+    now, base = tmp_path / "now.json", tmp_path / "base.json"
+    now.write_text(json.dumps(_on_a_slow_runner(tight(), *QUOTE)))
+    base.write_text(json.dumps(baseline))
+    assert report.main(["check", "--shard", str(now), str(base)]) == 3

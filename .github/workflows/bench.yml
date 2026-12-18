@@ -18,12 +18,17 @@ name: Bench
 # `ladder` job then joins the shards (`bench.ladder.report merge`), and the second attempts apart, uploads both
 # and gates once (`check --retry`): a row fails only when it is too slow in both attempts. A broken shard
 # (partial, rungs missing, a rise of non-2xx responses) is never re-measured and fails; so does a second
-# attempt that fails. A rung new since the baseline (`UNBASELINED` in bench/ladder/report.py, now rung 7) is
-# noted, not gated, until a re-baseline. Numbers behind the second attempt: "Noisy runners" in bench/RESULTS.md.
+# attempt that fails. A slow runner cannot fail a row on its own: when FastAPI's (or Celery's) own median on a row is
+# below 0.75 of the row's reference rate (`meta.reference_rates` in the baseline) in both attempts, and the drop is
+# under 24%, the row is printed as SLOW-RUNNER and does not fail (SLOW_RUNNER in bench/ladder/report.py; the
+# call-budget test, tests/bench/test_ladder_call_budget.py, still holds Bast's Python work per request). A rung new
+# since the baseline (`UNBASELINED` in bench/ladder/report.py, now rung 7) is noted, not gated, until a re-baseline.
+# Numbers behind the second attempt: "Noisy runners" in bench/RESULTS.md; behind the slow runners: "Slow runners".
 #
 # To re-baseline: run this workflow on the integration branch (workflow_dispatch), download the
 # `bench-results` artifact of that workflow_dispatch run (never of a pull request's run, whose numbers come
-# from the pull request's code) and commit its bench-results.json as bench/ladder/baseline.json.
+# from the pull request's code) and commit its bench-results.json as bench/ladder/baseline.json, keeping the old
+# baseline's `meta.reference_rates` (without them no runner counts as slow).
 
 on:
   pull_request:

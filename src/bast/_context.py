@@ -6,7 +6,7 @@ sees only its own. This isolation is what keeps organizations apart.
 
 import asyncio
 import logging
-from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Generator, Iterable
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Generator, Iterable, Mapping
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -19,6 +19,16 @@ from bast.subscriptions import publication, queue
 # Key under which a session's owning Context is kept in `session.info`, read by the flush checks
 # (bast.database.session sets it for an action's own context, `child_context` for a child).
 SESSION_CONTEXT_KEY: Final = "bast_context"
+
+USER_AGENT_LENGTH: Final = 256
+"""The most characters of a caller's `User-Agent` header kept (`Context.user_agent`, the change log's column)."""
+
+
+def user_agent_of(headers: Mapping[str, str]) -> str | None:
+    """The `User-Agent` header of a door's request (lower-case names), cut to `USER_AGENT_LENGTH`; None when absent
+    or empty."""
+    value = headers.get("user-agent")
+    return value[:USER_AGENT_LENGTH] if value else None
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -95,6 +105,10 @@ class Context:
     """The caller's address after `TRUSTED_PROXIES`: the peer, or behind a trusted proxy the client it forwarded
     (`TRUSTED_PROXY_HEADER`); the address rate limits count. None with no network caller (jobs, even ones a
     request queued; `bast.context()` blocks; system actors; reports). Personal data: left out of `repr`."""
+    user_agent: str | None = field(default=None, repr=False)
+    """The caller's `User-Agent` header as the door read it (the WebSocket's handshake), cut to `USER_AGENT_LENGTH`
+    characters; None when it sent none or an empty one, and with no network caller, as for `client_address`. The
+    change log records it (`bast.change_log`). Personal data: left out of `repr`."""
     # Framework-internal state, set by the session provider (see `bast.hooks.SessionProvider`).
     read_only: bool = field(default=False, repr=False)
     wrote: bool = field(default=False, repr=False)
@@ -411,6 +425,7 @@ async def child_context(parent: Context, *, actor: Actor, organization_id: int) 
         features=parent.features,
         credential_id=None,
         client_address=parent.client_address,
+        user_agent=parent.user_agent,
         read_only=parent.read_only,
         invalidates=parent.invalidates,
         search_changes=parent.search_changes,

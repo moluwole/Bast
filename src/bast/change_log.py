@@ -15,6 +15,7 @@ administrator, so the runtime role gets INSERT and SELECT only and must not own 
 from collections.abc import Mapping
 from typing import Any, Final, Self, cast
 
+from bast._context import USER_AGENT_LENGTH as _USER_AGENT_LENGTH
 from bast._context import current_context
 from bast._redaction import REDACTED, hidden_names_of_class, is_sensitive_name
 from bast.audit import _clean  # pyright: ignore[reportPrivateUsage]  # the audit log's JSON cleaning, shared
@@ -31,7 +32,7 @@ TARGET_TYPE_LENGTH: Final = 100
 """The `target_type` column's length: the target's table name."""
 CLIENT_ADDRESS_LENGTH: Final = 45
 """The `client_address` column's length, as the audit log's."""
-USER_AGENT_LENGTH: Final = 256
+USER_AGENT_LENGTH: Final = _USER_AGENT_LENGTH
 """The `user_agent` column's length; `ctx.user_agent` is cut to it where a door reads the header."""
 
 AUTOMATIC_ACTIONS: Final = frozenset({"created", "updated", "deleted", "soft_deleted", "restored"})

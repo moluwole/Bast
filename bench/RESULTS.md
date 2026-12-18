@@ -646,6 +646,14 @@ Some rows have since been re-taken, each copied as is from a `workflow_dispatch`
 (rows measured together come from one run), with the owner's approval. At those rows the first baseline sat away from the medians of 28
 CI runs. It was high at rungs 2, 5 and 6 approve, and low at jobs/s at concurrency 1.
 
+- **Rung 1:** from run [50309003840](https://github.com/moluwole/Bast/actions/runs/50309003840) (2026-12-18,
+  commit `adae118`, an AMD EPYC 9V74 at 0.97 of rung 1's FastAPI reference rate), 1.178 → **1.057** (17tnw2bujpq).
+  Three runs were dispatched on main, and their rungs 1-3 shards read 1.063 (9V74, `450252d`), 1.057 (9V74, `adae118`)
+  and 1.016 (EPYC 7763, `adae118`). Adjusted for each CPU model's own median since the step ("Slow runners" below),
+  those are 1.062, 1.056 and 1.032, with a median of 1.056. The pick is the run on main's current code, on a
+  normal-speed runner, closest to that median. 1.178 was the 2026-12-06 draw, from before rung 1 stepped down on
+  2026-12-16, and its limit (1.037) failed slow runners for every branch. The new limit is 0.930, 8.5% below the
+  lowest reading seen (1.016).
 - **Rung 5:** from run [49779904703](https://github.com/moluwole/Bast/actions/runs/49779904703) (2026-12-16,
   commit `789fc40`).
 - **Rung 2:** from run [49801957491](https://github.com/moluwole/Bast/actions/runs/49801957491) (2026-12-16,
@@ -811,7 +819,8 @@ branch: PR #198 failed both attempts, at 1.036 on an EPYC 7763 and 1.034 on an E
 - **Most of it was a stale baseline.** Rung 1's ratio stepped down on 2026-12-16, between about 09:00 and 13:00 UTC,
   on every CPU model: median 1.151 over 23 runs before, 1.077 over 43 runs from 21:00 on (Bast's absolute rate fell
   about 8%, FastAPI's about 3%). Main merged #179 and #181 in that window; it is not bisected. The 2026-12-06 baseline
-  sat 9% above main, leaving the 12% limit about 3% of room. Rung 1 is re-taken below.
+  sat 9% above main, leaving the 12% limit about 3% of room. Rung 1 is re-taken (see "The baseline" above). The
+  dispatch runs of 2026-12-18 read a little lower again (Vera: about -1%, from the merges since), not bisected either.
 - **A slow runner reads rung 1 a little low.** FastAPI's own rate measures the runner: rung 1's medians by CPU are
   3,450 requests/s on an EPYC 7763, 4,590 on a Xeon Platinum 8573C, 5,090 on an EPYC 9V74, 5,710 on a Xeon 6973P-C,
   7,520 on a Xeon 6975P-C and 7,890 on an EPYC 9V45. Since the step, runners below 0.75 of the median read a ratio of
@@ -835,7 +844,8 @@ the reference and the runner's CPU model. `tests/bench/test_ladder_call_budget.p
 per request and so cannot be moved by a runner, is still the backstop.
 
 What it costs and buys (Vera, 17tnw2bujpq), resampled from rung 1's 43 readings since the step, as two independent
-runners per run, against a baseline of 1.077:
+runners per run, against a baseline at their median of 1.077 (against the re-taken 1.057, which sits below them, every
+catch rate is lower: 12% / 15% / 20% caught 3% / 52% / 91% without the rule, 1% / 48% / 91% with it):
 - **False alarms: none either way.** The limit is 0.948 and the lowest reading 1.036; slow runners read 1.060 (sd about
   0.014). With rung 1 re-baselined the rule has nothing left to clear, and it would not have saved #198 either: that
   run's second attempt was on an EPYC 9V74 at 0.97 of the reference, a normal runner. It is insurance against the next

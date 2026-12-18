@@ -354,7 +354,9 @@ new refusals. No column changes, so there is no migration. See
   131,072 containers (`{` and `[`) plus JSON numbers with a fraction or an exponent, counted outside
   its strings (a decimal sent as a string, `"12.50"`, does not count; every number counts when the body holds an
   integer too long for 64 bits, 20 digits or a minus and 19, which also sends the body to the exact read).
-  A body with neither is read as before and not counted. That is roughly 65,000 ledger lines of `{"amount": 12.50}`. Past it, REST
+  A body with neither is read as before and not counted. That is roughly 65,000 ledger lines of `{"amount": 12.50}`.
+  The whole body or frame is counted, a door's own wrapping included, so the limit falls a little differently on
+  each: for `{"values": [1.5, ...]}`, REST reads 131,070 numbers, the WebSocket 131,069 and MCP 131,068. Past it, REST
   answers 422 `validation_error`, MCP error `-32602`, and the WebSocket an `error` answering that call
   (`validation_error`; the connection stays open), all with "The request body holds too many values to read
   its decimals exactly", and nothing from the body is repeated. Before, such a body was read through a float. It

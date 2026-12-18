@@ -850,6 +850,24 @@ async def test_a_long_decimal_is_refused_in_a_list_a_nested_model_and_as_a_strin
     assert "9876543210" not in f"{shown.message} {shown.details} {shown.raw.text if shown.raw is not None else ''}"
 
 
+@pytest.mark.parametrize("via", ["rest", "tool", "websocket"])
+@pytest.mark.parametrize("where", ["keyed", "pair", "queued"])
+async def test_a_long_decimal_is_refused_as_a_dict_key_in_a_named_tuple_and_in_a_deque(
+    client: TestClient, via: Via, where: str
+) -> None:
+    """Every container the input walk meets is walked: a `Decimal` past the limit there is a `validation_error`
+    naming where it is and no part of it, as anywhere else (not an `internal_error` when it is written)."""
+    long, fits = PAST_LIMIT[0], AT_LIMIT[0]
+
+    def sent(text: str) -> dict[str, Any]:
+        return {where: {"keyed": {text: 1}, "pair": [text, "1"], "queued": ["1", text]}[where]}
+
+    assert (await client.call("decimal_shapes", sent(fits), via=via)).ok() in (1, 2)
+    refused = await client.call("decimal_shapes", sent(long), via=via)
+    _refused_naming_no_value(refused, via)
+    assert refused.details is not None and refused.details[0]["loc"][0] == where, refused.details
+
+
 @pytest.mark.parametrize("via", CLIENT_DOORS)
 @pytest.mark.parametrize("text", ["NaN", "-NaN", "sNaN", "Infinity", "-Infinity", "inf"])
 async def test_a_decimal_that_is_not_finite_is_refused(client: TestClient, via: Via, text: str) -> None:

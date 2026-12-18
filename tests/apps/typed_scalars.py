@@ -11,10 +11,11 @@ a union or a fixed tuple, `bigint_by_name` in a dict, and `bigint_tallied` in th
 class; `bigint_none` answers `None` where a `BigInt` is declared.
 `echo_small` echoes an `Annotated[int, Int32]`; `count_rows` answers 100 rows of an optional `int`, past 32 bits
 when asked. `computed_decimal` and `computed_line` answer a decimal they compute, of a given length written out (the
-1,000-character limit)."""
+1,000-character limit). `decimal_shapes` takes decimals as dict keys, in a named tuple and in a deque."""
 
+from collections import deque
 from decimal import Decimal
-from typing import Annotated, Any
+from typing import Annotated, Any, NamedTuple
 
 from pydantic import BaseModel
 
@@ -330,3 +331,26 @@ class CountRows(Action):
 
     async def handle(self, ctx: Context, big: bool = False) -> list[CountRow]:
         return [CountRow(count=2**40 + n if big else n) for n in range(100)]
+
+
+class DecimalPair(NamedTuple):
+    """Two decimals, as a named tuple."""
+
+    low: Decimal
+    high: Decimal
+
+
+class DecimalShapes(Action):
+    """Count the decimals sent as dict keys, in a named tuple and in a deque."""
+
+    policy = "public"
+    tool = True
+
+    async def handle(
+        self,
+        ctx: Context,
+        keyed: dict[Decimal, int] | None = None,
+        pair: DecimalPair | None = None,
+        queued: deque[Decimal] | None = None,
+    ) -> int:
+        return len(keyed or {}) + (0 if pair is None else 2) + len(queued or ())

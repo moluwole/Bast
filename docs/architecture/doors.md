@@ -152,7 +152,10 @@ containers (`{` and `[`) plus JSON numbers with a fraction or an exponent (`12.5
 strings. On multipart the count is per form field or `_json` part, and a refusal names the field (`details`:
 `{"<field>": "Too many values"}`). A decimal sent as a string (`"12.50"`) does not count, nor does any text inside a string; when the body
 holds an integer too long for 64 bits (20 digits, or a minus and 19), every number counts. That is roughly 65,000 ledger lines of
-`{"amount": 12.50}`. The WebSocket counts the whole `call` message, and only one within
+`{"amount": 12.50}`. The count is of the whole body or frame, so a door's own wrapping counts too and the limit
+falls a little differently on each: for `{"values": [1.5, ...]}`, REST reads 131,070 numbers, the WebSocket
+131,069 (its `call` message is one more object) and MCP 131,068 (its JSON-RPC `params` and `arguments` are two).
+The WebSocket counts the whole `call` message, and only one within
 `REALTIME_MAX_MESSAGE_BYTES` (64 KiB by default) gets that far: a larger frame closes the connection `1009`
 first, before any count. Past the limit, the body is refused, never read through
 a float: REST answers 422 `validation_error`, MCP error `-32602`, and the WebSocket an `error` answering that
@@ -171,8 +174,10 @@ Exactly 1,000 is accepted and 1,001 refused (`DECIMAL_TEXT_MOST`), on the way in
 - **An input** past it is a validation error that repeats no value: on REST (a JSON body, a multipart field, a
   query parameter), MCP and the WebSocket's `call`, 422 `validation_error` (MCP's tool error, the WebSocket's
   call error) with "A Decimal is at most 1000 characters written out, without an exponent" at its location in
-  `details`. The check is the pipeline's, after validation, for every `Decimal` of the input: a nested model, a list,
-  an `AsString` value. GraphQL's `Decimal` scalar refuses it first, `bad_request` naming the argument or variable.
+  `details`. The check is the pipeline's, after validation, for each `Decimal` the input holds in a model, a
+  dataclass, a dict (as a key or a value), a list, a deque, a tuple (a named tuple included) or a set, and an
+  `AsString` value; a `Decimal` inside another class under `Any` is not met, and is still refused if a result
+  writes it. GraphQL's `Decimal` scalar refuses it first, `bad_request` naming the argument or variable.
   A call from code (`via="internal"`) or a job is the app's own input and is not checked.
 - **A result** past it (a value the action computes) is an `internal_error`, as any result that does not match
   its declared type (`ResultMismatch`, naming no value), on every door.

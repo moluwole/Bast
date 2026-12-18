@@ -145,7 +145,7 @@ def _checked_model_extensions(
     given: "Mapping[type[Model], type[Model] | Sequence[type[Model]]] | None", features: frozenset[str]
 ) -> "dict[type[Model], tuple[type[Model], ...]]":
     """`given` as each target's abstract models in a tuple; `ConfigurationError` for a key that is not `User`,
-    `Organization` or `Membership` (or one whose feature is off), a value that is not an abstract model, a
+    `Organization`, `Membership` or `Invitation` (or one whose feature is off), a value that is not an abstract model, a
     model attached twice to one target, or an app without the `database` feature."""
     if not given:
         return {}
@@ -153,14 +153,20 @@ def _checked_model_extensions(
         raise ConfigurationError("model_extensions adds columns to tables: it needs the 'database' feature")
     from bast.auth.models import User
     from bast.models.base import Model, is_abstract
-    from bast.organizations.models import Membership, Organization
+    from bast.organizations.models import Invitation, Membership, Organization
 
-    targets: dict[type[Model], str] = {User: "auth", Organization: "organizations", Membership: "organizations"}
+    targets: dict[type[Model], str] = {
+        User: "auth",
+        Organization: "organizations",
+        Membership: "organizations",
+        Invitation: "organizations",
+    }
     checked: dict[type[Model], tuple[type[Model], ...]] = {}
     for key, value in given.items():
         if not any(key is target for target in targets):
             raise ConfigurationError(
-                f"model_extensions: {key!r} is not a model Bast lets an app extend; extend User, Organization or Membership"
+                f"model_extensions: {key!r} is not a model Bast lets an app extend; "
+                "extend User, Organization, Membership or Invitation"
             )
         needed = targets[key]
         if needed not in features:
@@ -212,7 +218,7 @@ class Bast:
     """The field every model has as its public id (`config/app.py`'s `public_ids`, or `Bast(public_ids=...)`):
     clients see it as `id` and never a primary key (`bast.models.ids`). None: each model's own `Meta.public_id`."""
     model_extensions: "dict[type[Model], tuple[type[Model], ...]]"
-    """The abstract models the app attached to Bast's own `User`, `Organization` and `Membership`
+    """The abstract models the app attached to Bast's own `User`, `Organization`, `Membership` and `Invitation`
     (`Bast(model_extensions=...)`), as checked: each target's models as a tuple, in order. Empty when none."""
     membership_check: MembershipCheck | None
     """The app's membership check (`Bast(membership_check=...)`, see `bast.organizations.request.allowed_role`);

@@ -33,7 +33,7 @@ a computed default. Methods you write in the factory body (`def`, `@classmethod`
 A name that is neither a field nor a belongs-to relation of the model raises `TypeError`: for the defaults,
 when the factory class is declared, and at the call for the overrides. A `SubFactory` on a name that is not a
 belongs-to relation does too. That catches a renamed field in the test, not in a confusing failure later. A
-factory of `User`, `Organization` or `Membership` checks its defaults at its first `build` or `create`
+factory of `User`, `Organization`, `Membership` or `Invitation` checks its defaults at its first `build` or `create`
 instead, because a default may name a field an app's extension adds to that model, which exists only once
 the app is configured.
 

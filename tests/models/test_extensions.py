@@ -283,6 +283,13 @@ def _no_default() -> "Extensions":
     return {User: (PhoneFields,)}
 
 
+def _invitation_no_default() -> "Extensions":
+    class CodeFields(Model, abstract=True):
+        code: str = field(max_length=12)
+
+    return {Invitation: (CodeFields,)}
+
+
 def _required_belongs_to() -> "Extensions":
     xt_region = _region()
 
@@ -325,6 +332,7 @@ REFUSALS: list[tuple[str, Callable[[], "Extensions"], str]] = [
     ("created_at", _reserved("created_at"), "'created_at' is reserved by Bast"),
     ("organization_id", _reserved("organization_id"), "User.organization_id (from Reserved_organization_id): only a tenant model has organization_id"),
     ("no-default", _no_default, "User.phone (from PhoneFields): an extension field must be nullable or have a default, because Bast creates User rows itself"),
+    ("invitation-no-default", _invitation_no_default, "Invitation.code (from CodeFields): an extension field must be nullable or have a default, because Bast creates Invitation rows itself"),
     ("required-belongs-to", _required_belongs_to, "Membership.owner (from OwnerFields): an extension field must be nullable or have a default, because Bast creates Membership rows itself"),
     *[
         (f"meta-{option}", _meta(option), f"MetaFields.Meta.{option}: an extension can set only indexes and checks; User owns {option}")
@@ -386,8 +394,8 @@ def _links(target: type[Model], linked: type[Model]) -> "Extensions":
 
 @pytest.mark.parametrize(
     ("target", "linked"),
-    [(Membership, Membership), (Membership, ApiKey), (User, Invitation)],
-    ids=["membership-membership", "membership-apikey", "user-invitation"],
+    [(Membership, Membership), (Membership, ApiKey), (User, Invitation), (Invitation, Membership)],
+    ids=["membership-membership", "membership-apikey", "user-invitation", "invitation-membership"],
 )
 def test_refuses_a_link_to_a_model_of_one_organization(target: type[Model], linked: type[Model]) -> None:
     with pytest.raises(ConfigurationError) as raised:
@@ -581,3 +589,22 @@ def test_a_str_subclass_default_is_no_constant() -> None:
     assert [constant_default(specs[name]) for name in ("label", "note")] == [(False, None), (False, None)]
     assert server_default(specs["label"]) is None
     assert _server_default("organizations", "label") is None
+
+
+def test_organization_column_reads_the_models_own_declaration() -> None:
+    """The column tying a global model's rows to one organization (17tnw2bux86): `organization_id`, the column of
+    a belongs-to `Organization` whatever its name, or None."""
+    from bast.models.extensions import organization_column
+
+    class XtBranch(Model):
+        home: Organization
+
+        class Meta:
+            global_model = True
+
+    registry.configure(features=ALL)
+    assert organization_column(Invitation) == "organization_id"
+    assert organization_column(Membership) == "organization_id"
+    assert organization_column(XtBranch) == "home_id"
+    assert organization_column(User) is None
+    assert organization_column(Organization) is None

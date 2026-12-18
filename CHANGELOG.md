@@ -85,7 +85,14 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   `client.orgs.create(name, **fields)` take extension fields, and a factory's defaults may name them (a `User`,
   `Organization` or `Membership` factory's defaults are now checked at its first build, not when it is declared). Loading them with the caller comes in a later
   release. Many-to-many is a tenant sibling model with a unique pair. See
-  [Adding fields to User, Organization and Membership](https://bast.readthedocs.io/en/latest/models/#adding-fields-to-user-organization-and-membership).
+  [Adding fields to Bast's own models](https://bast.readthedocs.io/en/latest/models/#adding-fields-to-basts-own-models).
+- **Your own fields on Invitation** (17tnw2bux86). `Invitation` is a fourth `model_extensions` key, needing the
+  `organizations` feature, under the same rules as the other three: `Bast(model_extensions={Invitation:
+  InvitationFields})`. `invite_member` saves each invitation with the fields' defaults and answers what it did
+  before; an app action that returns an `Invitation` shows them on every door, `hidden=True` respected. An
+  `Invitation` factory's defaults may name them. To link an invitation to many records, declare a tenant sibling
+  model (`invitation: Invitation`, `warehouse: Warehouse`, a unique pair). The heading of the docs section is now
+  [Adding fields to Bast's own models](https://bast.readthedocs.io/en/latest/models/#adding-fields-to-basts-own-models).
 - **Money in minor units, and input checks that return problems** (`bast.money`, `bast.validation`, 17tnw2bu95x).
   `to_minor` turns a `Decimal` or `int` amount into a whole number of the currency's smallest unit (`Decimal("12.34")`
   USD is 1234, 500 JPY is 500) and `from_minor` turns it back into a `Decimal` with the currency's decimal places.
@@ -366,6 +373,22 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   back with `ERROR_CODES`. See the [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).
 
 ### Fixed
+
+- **A tenant row can no longer link to another organization's membership or invitation** (17tnw2bux86). A
+  belongs-to from a tenant model to a global model whose rows each belong to one organization (it declares an
+  `organization_id` or a belongs-to `Organization`: `Membership`, `Invitation`, an app's own) was saved whatever
+  organization the target row was in. Bast now checks it as it checks a link to a tenant model: on create and
+  whenever the link changes, the target must be of the row's own organization, or the save is `InvalidInput`
+  naming the field (`membership_id: no Membership with id 7`) and nothing is written. A record built in the same
+  save is checked too, and a target whose organization is NULL is refused (it is no row of the caller's
+  organization). One indexed read per link written. A global row's link to such a model is not checked. See the
+  upgrade guide.
+- **Removing or suspending a member runs the `on_delete` of links to their membership and invitations**
+  (17tnw2bux86). `remove_member` and `suspend_member` delete the membership and invitations with plain statements,
+  so on SQLite and SQL Server, where Bast runs `on_delete` itself, a link declared `on_delete="set_null"` was left
+  pointing at the deleted row. Bast now runs those actions first, as a model delete does. A link with no
+  `on_delete` (the database refuses the delete) still makes the removal fail on the databases that enforce foreign
+  keys: declare links to `Membership` and `Invitation` `| None` with `on_delete="set_null"`, as the docs now show.
 
 - **On SQL Server, a migration that drops a column with a database default runs** (17tnw2bu3a4). SQL Server
   keeps the default as a constraint of its own and refused the drop (error 5074). `panther migration:create` now

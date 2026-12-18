@@ -20,8 +20,8 @@ written in the factory body (`def`, `@classmethod`, `@staticmethod`, `@property`
 defaults, and one named like a field is a TypeError. Overrides replace the defaults and are used as
 given; they may also set `id`, `created_at` and `updated_at`. A name that is no field or belongs-to
 relation of the model is a TypeError, at class definition for the defaults and at the call for the
-overrides; for User, Organization and Membership, whose fields an app can extend, a default is checked at
-the factory's first use instead, once the app's extensions are configured. No data library
+overrides; for User, Organization, Membership and Invitation, whose fields an app can extend, a default is
+checked at the factory's first use instead, once the app's extensions are configured. No data library
 is involved: values come from sequences and callables you write.
 """
 
@@ -227,10 +227,14 @@ def _settable(model: type[Model], *, extensions: bool = True) -> tuple[set[str],
 
 
 def _extendable(model: type[Model]) -> bool:
-    """Whether an app can add fields to `model` (`Bast(model_extensions=...)`): Bast's own User, Organization or
-    Membership. Answered from the modules already imported, never importing one: an app with `auth` off may
-    declare a `User` of its own, and Bast's would clash with it."""
-    for module, names in (("bast.auth.models", ("User",)), ("bast.organizations.models", ("Organization", "Membership"))):
+    """Whether an app can add fields to `model` (`Bast(model_extensions=...)`): Bast's own User, Organization,
+    Membership or Invitation. Answered from the modules already imported, never importing one: an app with `auth`
+    off may declare a `User` of its own, and Bast's would clash with it."""
+    extendable = (
+        ("bast.auth.models", ("User",)),
+        ("bast.organizations.models", ("Organization", "Membership", "Invitation")),
+    )
+    for module, names in extendable:
         loaded = sys.modules.get(module)
         if loaded is not None and any(getattr(loaded, name, None) is model for name in names):
             return True

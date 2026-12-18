@@ -754,3 +754,11 @@ async def test_rest_query_parameter_decimal_is_text(client: TestClient) -> None:
     response = await client.rest.get("/api/ledgers", params={"amount": "1.250"})
     assert response.status_code == 200, response.text
     assert [item["amount"] for item in response.json()["items"]] == ["1.25"]
+
+
+@pytest.mark.parametrize("via", ALL_DOORS)
+async def test_list_filter_on_an_as_string_field_every_door(client: TestClient, via: Via) -> None:
+    for shown in ("2.5", "3"):
+        (await client.call("create_ledger", {"minor": "1", "amount": "1", "shown": shown}, via=via)).ok()
+    found = (await client.call("list_ledgers", {"shown": "2.50"}, via=via)).ok()
+    assert [row["shown"] for row in found["items"]] == ["2.50"]

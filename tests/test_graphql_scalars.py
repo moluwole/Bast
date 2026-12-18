@@ -170,6 +170,28 @@ async def test_list_filter_uses_bigint(client: httpx.AsyncClient) -> None:
     assert args["minor"]["name"] == "BigInt"
 
 
+async def test_list_filter_types_follow_the_field(client: httpx.AsyncClient) -> None:
+    body = await gql(
+        client,
+        '{ __schema { queryType { fields { name args { name type { kind name ofType { name } } } } } } }',
+    )
+    fields = {f["name"]: f for f in body["data"]["__schema"]["queryType"]["fields"]}
+    args = {a["name"]: a["type"]["name"] for a in fields["ledgers"]["args"]}
+    assert args["shown"] == "String"  # `AsString`: one field, one GraphQL type
+    assert args["minor"] == "BigInt"
+    assert args["small"] == "Int"
+    assert args["amount"] == "Decimal"
+
+
+async def test_list_filter_on_an_as_string_field(client: httpx.AsyncClient) -> None:
+    for shown in ("2.5", "3"):
+        made = await gql(client, f'mutation {{ createLedger(minor: "1", amount: "1", shown: "{shown}") {{ id }} }}')
+        assert made.get("errors") is None, made
+    found = await gql(client, '{ ledgers(shown: "2.50") { items { shown } } }')
+    assert found.get("errors") is None, found
+    assert found["data"]["ledgers"]["items"] == [{"shown": "2.50"}]
+
+
 async def test_bigint_round_trip(client: httpx.AsyncClient) -> None:
     top = await gql(client, 'mutation { echoBigint(value: "9223372036854775807") }')
     assert top["data"]["echoBigint"] == "9223372036854775807"

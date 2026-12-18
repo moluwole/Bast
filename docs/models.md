@@ -158,7 +158,8 @@ class Ledger(Model):
 - **`Annotated[int, Int32]`** changes nothing on the wire. It says the field fits 32 bits, so the start-up
   warning below does not name it.
 - **`Annotated[Decimal, AsString]`** shows a `Decimal` as a GraphQL `String` instead of the `Decimal`
-  scalar, for a client whose tooling has no custom scalars. REST and MCP send it as they send any `Decimal`.
+  scalar, for a client whose tooling has no custom scalars: in the field, in create and update, and in the list
+  filter alike (the action still gets a `Decimal`). REST and MCP send it as they send any `Decimal`.
   It is the one explicit conversion of a number to a string: no door does it on its own. On a model it goes
   on a `Decimal` field only.
 

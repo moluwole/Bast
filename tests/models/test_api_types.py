@@ -6,7 +6,7 @@ import sys
 from collections.abc import AsyncIterator
 from decimal import Decimal
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Optional
 
 import pytest
 from pydantic import ValidationError
@@ -151,7 +151,8 @@ def test_bigint_passes_the_json_only_serializer_check() -> None:
     class Holds(BaseModel):
         n: BigInt
 
-    for tp in (BigInt, list[BigInt], BigInt | None, Holds):
+    declared: tuple[Any, ...] = (BigInt, list[BigInt], Optional[BigInt], Holds)  # noqa: UP045  (pyright reads no `|` on Annotated)
+    for tp in declared:
         assert json_only_serializer(TypeAdapter(tp).core_schema) is None, tp
 
 
@@ -166,3 +167,14 @@ def test_another_json_only_serializer_is_still_refused_beside_a_bigint() -> None
         other: Annotated[int, PlainSerializer(str, return_type=str, when_used="json")]
 
     assert json_only_serializer(TypeAdapter(Mixed).core_schema) is not None
+
+
+def test_an_as_string_filter_still_takes_a_decimal(ledger: Any) -> None:
+    from pydantic import TypeAdapter
+
+    from bast.crud import _filter_type  # pyright: ignore[reportPrivateUsage]
+
+    adapter = TypeAdapter(_filter_type(ledger, ledger.__bast__.fields["shown"]))
+    assert adapter.validate_python("2.50") == Decimal("2.50")
+    assert type(adapter.validate_python("2.50")) is Decimal
+    assert adapter.validate_python(None) is None

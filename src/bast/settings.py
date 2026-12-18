@@ -153,6 +153,25 @@ class Settings(BaseSettings):
     """Seconds `/ready` waits for its dependency checks before it answers 503 (`READY_TIMEOUT`)."""
     access_token_ttl: int = 900
     refresh_token_ttl: int = 2_592_000
+    session_max_age: int | None = Field(default=None, ge=60)
+    """Seconds a bearer-token sign-in (`Login` without `remember`, and `Register`) may last however its refresh
+    token is rotated (`SESSION_MAX_AGE`); unset, a sign-in lasts while its refresh token keeps being rotated. Each
+    refresh token still lasts at most `REFRESH_TOKEN_TTL`. The cookie sign-in keeps `SESSION_ABSOLUTE_TIMEOUT`."""
+    remember_session_max_age: int | None = Field(default=None, ge=60)
+    """Seconds a sign-in with `remember` may last (`REMEMBER_SESSION_MAX_AGE`): a `Login(remember=True)`'s chain of
+    refresh tokens, and the cookie sign-in's persistent cookie and session. Unset, a remembered token sign-in has no
+    cap, and a remembered cookie session lasts `SESSION_ABSOLUTE_TIMEOUT`."""
+    login_lockout_attempts: int = Field(default=0, ge=0)
+    """Password attempts one subject may make in `LOGIN_LOCKOUT_WINDOW` before it is locked out
+    (`LOGIN_LOCKOUT_ATTEMPTS`); 0 (the default) for no lockout. Needs `rate_limits`."""
+    login_lockout_window: int = Field(default=900, ge=1)
+    """Seconds over which `LOGIN_LOCKOUT_ATTEMPTS` are counted, from a subject's first attempt (`LOGIN_LOCKOUT_WINDOW`)."""
+    login_lockout_duration: int = Field(default=900, ge=1)
+    """Seconds a locked-out subject is refused (`LOGIN_LOCKOUT_DURATION`)."""
+    login_lockout_by: Literal["email_and_address", "email"] = "email_and_address"
+    """What a lockout counts (`LOGIN_LOCKOUT_BY`): `email_and_address`, per email and client address, with an
+    email-only ceiling of four times `LOGIN_LOCKOUT_ATTEMPTS` (a stranger at one address can lock only that
+    address out); `email`, per email alone (anyone can then keep a known address locked out)."""
     email_verification: Literal["off", "optional", "required"] = "off"
     """Email verification (`EMAIL_VERIFICATION`, the `auth` feature with `mail`): `off`; `optional` (a
     verification email is sent, nothing is blocked); `required` (an unverified user cannot sign in)."""

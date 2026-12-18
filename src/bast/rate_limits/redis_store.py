@@ -19,7 +19,7 @@ from typing import Final
 import redis.asyncio as aioredis
 from redis.exceptions import NoScriptError, RedisError
 
-from bast.rate_limits.store import MICROS, Decision, Hit, StoreUnavailable, micros
+from bast.rate_limits.store import MICROS, Decision, Hit, Lock, StoreUnavailable, micros
 
 # KEYS: one per hit. ARGV: for each hit, its interval then its tolerance, in integer microseconds.
 # Returns {allowed (1 or 0), retry_after in microseconds, index of the refusing hit with the largest
@@ -71,6 +71,37 @@ end
 return {1, '0', -1}
 """
 
+# The lockout counters (`lock_attempt`). KEYS: for each subject its count key, then its lock key. ARGV: for each
+# subject its attempts, then its window and duration in whole milliseconds. A count is an integer key
+# expiring a window after its first attempt (INCR, then PEXPIRE when it is new: both in this script, so a count
+# never outlives its window); a lock is a key whose value is its end in epoch milliseconds, expiring then.
+# Returns the wait in milliseconds as a string: "0" when counted and none is locked.
+_LOCK_ATTEMPT: Final = """
+local t = redis.call('TIME')
+local now = t[1] * 1000 + math.floor(t[2] / 1000)
+local n = #KEYS / 2
+local wait = 0
+for i = 1, n do
+  local until_ms = tonumber(redis.call('GET', KEYS[2 * i]))
+  if until_ms ~= nil and until_ms - now > wait then wait = until_ms - now end
+end
+if wait > 0 then return string.format('%.0f', wait) end
+local longest = 0
+for i = 1, n do
+  local attempts = tonumber(ARGV[3 * i - 2])
+  local window = tonumber(ARGV[3 * i - 1])
+  local duration = tonumber(ARGV[3 * i])
+  local count = redis.call('INCR', KEYS[2 * i - 1])
+  if count == 1 then redis.call('PEXPIRE', KEYS[2 * i - 1], window) end
+  if count > attempts then
+    redis.call('SET', KEYS[2 * i], string.format('%.0f', now + duration), 'PX', duration)
+    redis.call('DEL', KEYS[2 * i - 1])
+    if duration > longest then longest = duration end
+  end
+end
+return string.format('%.0f', longest)
+"""
+
 
 class RedisStore:
     """Rate-limit store on Redis or Valkey. Needs the `Bast[rate-limits]` extra (the redis client)."""
@@ -85,6 +116,7 @@ class RedisStore:
             socket_connect_timeout=timeout,
         )
         self._sha: str | None = None
+        self._lock_sha: str | None = None
 
     async def hit(self, hits: Sequence[Hit]) -> Decision:
         keys = [f"{self._prefix}{h.key}" for h in hits]
@@ -104,6 +136,44 @@ class RedisStore:
         except (RedisError, OSError) as exc:
             raise StoreUnavailable(str(exc)) from exc
         return bool(created)
+
+    async def lock_attempt(self, locks: Sequence[Lock]) -> float:
+        keys: list[str] = []
+        args: list[int] = []
+        for lock in locks:
+            keys += [self._lock_key("count", lock.key), self._lock_key("lock", lock.key)]
+            args += [lock.attempts, max(1, round(lock.window * 1000)), max(1, round(lock.duration * 1000))]
+        try:
+            if self._lock_sha is None:
+                self._lock_sha = await self._redis.script_load(_LOCK_ATTEMPT)
+            try:
+                reply = await self._redis.evalsha(self._lock_sha, len(keys), *keys, *args)
+            except NoScriptError:
+                self._lock_sha = await self._redis.script_load(_LOCK_ATTEMPT)
+                reply = await self._redis.evalsha(self._lock_sha, len(keys), *keys, *args)
+        except (RedisError, OSError) as exc:
+            raise StoreUnavailable(str(exc)) from exc
+        try:
+            wait = int(reply)  # pyright: ignore[reportArgumentType]
+        except (TypeError, ValueError) as exc:
+            raise StoreUnavailable(f"malformed lockout reply: {reply!r}") from exc
+        if wait < 0:
+            raise StoreUnavailable(f"malformed lockout reply: {reply!r}")
+        return wait / 1000
+
+    async def lock_clear(self, keys: Sequence[str], *, unlock: bool) -> None:
+        names = [self._lock_key("count", key) for key in keys]
+        if unlock:
+            names += [self._lock_key("lock", key) for key in keys]
+        if not names:
+            return
+        try:
+            await self._redis.delete(*names)
+        except (RedisError, OSError) as exc:
+            raise StoreUnavailable(str(exc)) from exc
+
+    def _lock_key(self, kind: str, key: str) -> str:
+        return f"{self._prefix}lockout:{kind}:{key}"
 
     async def close(self) -> None:
         await self._redis.aclose(close_connection_pool=True)

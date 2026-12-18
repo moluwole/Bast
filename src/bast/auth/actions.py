@@ -35,6 +35,7 @@ from sqlalchemy.exc import IntegrityError
 
 from bast.actions import Action, ActionSpec, override_of
 from bast.database.dialect import for_update
+from bast.auth import lockout
 from bast.auth.models import ApiKey, PasswordReset, RefreshToken, User, UserRole, account_live, email_verified
 from bast.auth.passwords import hash_password, verify_password
 from bast.auth.tokens import hash_token, issue_access_token, new_api_key, new_opaque_token
@@ -124,6 +125,18 @@ async def _verify(password: str, password_hash: str) -> bool:
 
 
 verify_password_async = _verify  # for other features' actions (an invitation checks an existing account's password)
+
+
+async def check_password(ctx: Context, user: User, password: str) -> bool:
+    """Whether `password` is `user`'s, counted against the sign-in lockout (`LOGIN_LOCKOUT_ATTEMPTS`) as `Login`
+    counts it: `LoginLocked` when the account's email is locked out (nothing checked), and a success forgets the
+    count once `ctx` commits. For an app's own action that asks for the current password; the plain
+    `verify_password` counts nothing."""
+    keys = await lockout.counted(ctx, user.email)
+    if not await _verify(password, user.password_hash):
+        return False
+    lockout.forget(ctx, keys)
+    return True
 
 
 def user_id_of(actor: Actor) -> int | None:
@@ -520,6 +533,8 @@ async def _signed_in(ctx: Context, email: str, password: str, flow: "Login | Non
     password verified and the locked row still has that hash (a reset may have committed during the slow verify),
     whatever the hooks say. Only then: `PolicyDenied` ("Email address not verified") under
     `EMAIL_VERIFICATION=required`, and the `admit` hook's own refusals."""
+    # Counted before anything is looked up, for an unknown address too: a locked one is refused here.
+    keys = await lockout.counted(ctx, email)
     # Any string: an account saved before the mailability rule (`Email`) must still sign in, and an
     # unknown or odd-shaped address gets the answer a wrong password does.
     user = await User.where(email=email.strip().lower()).first()
@@ -549,6 +564,7 @@ async def _signed_in(ctx: Context, email: str, password: str, flow: "Login | Non
         raise PolicyDenied("Email address not verified")
     if flow is not None:
         await flow.admit(ctx, locked, credential)
+    lockout.forget(ctx, keys)
     return locked
 
 
@@ -778,6 +794,7 @@ class ResetPassword(Action):
         # rotated while the password was hashed is refused, even where the revocation misses it.
         if not await _sign_out_everywhere(ctx, user.id, password_hash=password_hash):
             raise InvalidInput("Invalid or expired reset token", details={"token": "Invalid or expired"})
+        lockout.unlock(ctx, user.email)  # once this commits: the new password signs in at once
         return {"ok": True}
 
 
@@ -811,8 +828,10 @@ class ChangePassword(Action):
         if user is None or not account_live(user):
             raise Unauthenticated("Invalid or expired access token")
         verified_hash = user.password_hash
+        keys = await lockout.counted(ctx, user.email)
         if not await _verify(current_password, verified_hash):
             raise InvalidInput(WRONG_PASSWORD, details={"current_password": "Wrong password"})
+        lockout.forget(ctx, keys)
         password_hash = await hash_new_password(new_password)
         await _revoke_refresh_tokens(ctx, user_id)
         # The new password and the session marker in one UPDATE under the user lock, and only if the row still has

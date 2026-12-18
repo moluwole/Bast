@@ -258,7 +258,14 @@ def _register_override(cls: type[Action]) -> None:
     if current is not None and current is not builtin:
         raise ConfigurationError(f"Action {builtin.name!r} is already registered")
     extra, input_model = _extra_input(cls, builtin, label)
-    spec = replace(builtin, action_cls=cls, overrides=builtin, extra_model=extra, input_model=input_model)
+    spec = replace(
+        builtin,
+        action_cls=cls,
+        overrides=builtin,
+        extra_model=extra,
+        input_model=input_model,
+        takes_decimal=_holds_decimal(input_model.__pydantic_core_schema__),  # an `Extra` may add a `Decimal`
+    )
     displaced[builtin.name] = builtin
     registry[builtin.name] = spec
     type.__setattr__(cls, "__bast_override_of__", builtin_cls)

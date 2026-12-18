@@ -155,8 +155,8 @@ async def _flush_with_hook(ctx: Context, obj: Model, hook: Any) -> None:
     later takes back both. Only saves that flip the flag of a model defining the hook pay for the savepoint.
 
     - Starting a savepoint flushes whatever else is pending first, outside it. So `obj`'s own unsaved column values
-      are set back to their saved ones for that moment, and put again inside the savepoint: they go or stay with
-      the hook. A value set on an expired attribute has no saved value in memory: those are read first (one query).
+      and belongs-to assignments are set back to their saved ones for that moment, and put again inside the
+      savepoint: they go or stay with the hook. A value set on an expired attribute has no saved value in memory: those are read first (one query).
     - SQLite's driver sends no BEGIN until the first write, and a SAVEPOINT outside a transaction opens one that its
       RELEASE commits: the transaction is begun explicitly first (`_begin_sqlite`).
     - After a failed hook, every other record written inside the savepoint is expired, not read back: read it
@@ -175,6 +175,17 @@ async def _flush_with_hook(ctx: Context, obj: Model, hook: Any) -> None:
         if attr.key in columns and history.has_changes() and history.deleted:
             held[attr.key] = state.dict.get(attr.key)
             setattr(obj, attr.key, history.deleted[0])
+    # A belongs-to assigned on this save is written to its column only by the flush, so it is held too: expiring
+    # it drops the pending assignment (no saved value is needed, nothing is read), and it is assigned again inside.
+    # Has-many relations are view-only: they write nothing.
+    relations = [
+        relation.key for relation in state.mapper.relationships
+        if not relation.viewonly and state.attrs[relation.key].history.has_changes()
+    ]
+    for key in relations:
+        held[key] = state.dict.get(key)
+    if relations:
+        session.expire(obj, relations)
     connection = await session.connection()
     if connection.dialect.name == "sqlite":
         await connection.run_sync(_begin_sqlite)

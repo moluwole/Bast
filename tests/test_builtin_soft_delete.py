@@ -16,7 +16,7 @@ from sqlalchemy import pool
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import create_async_engine
 
-from bast import SoftDelete, field
+from bast import Model, SoftDelete, field
 from bast._context import Context, context, current_context, system
 from bast.actions import spec_for
 from bast.auth import User
@@ -247,6 +247,80 @@ async def test_a_caught_hook_failure_takes_back_a_hand_set_flag_on_an_expired_at
             pass
         assert thing.is_deleted is False
     assert await _left_behind(model, note, thing_id) == (False, ["a", "other"], [])
+
+
+@pytest.fixture
+def failing_child() -> Iterator[tuple[type[Any], type[Any]]]:
+    """A soft-delete model with a belongs-to `parent` whose `_bast_soft_deleted` raises for a row named "refuse"."""
+    with registry._registry_snapshot():  # pyright: ignore[reportPrivateUsage]
+
+        class HookParent(Model):
+            name: str = field(max_length=20)
+
+            class Meta:
+                global_model = True
+
+        class FailingChild(SoftDelete):
+            name: str = field(max_length=20)
+            parent: HookParent | None = field(on_delete="set_null")
+
+            class Meta:
+                global_model = True
+
+            async def _bast_soft_deleted(self, ctx: Context) -> None:
+                if self.name == "refuse":
+                    raise InvalidInput("refused by the hook")
+
+        registry.configure(features=frozenset(ALL_FEATURES))
+        yield HookParent, FailingChild
+
+
+async def test_a_caught_hook_failure_takes_back_a_belongs_to_assigned_in_the_same_save(
+    failing_child: tuple[type[Any], type[Any]], database: Database
+) -> None:
+    """A belongs-to assigned on the refused save is part of it, as a column is: starting the savepoint must not
+    flush it outside, so a caller that catches the hook's error commits the old reference."""
+    parent_model, model = failing_child
+    async with context(actor=SYSTEM, org=None):
+        first, second = parent_model(name="p1"), parent_model(name="p2")
+        await first.save()
+        await second.save()
+        child = model(name="refuse", parent_id=first.id)
+        await child.save()
+        child_id, first_id, second_id = child.id, first.id, second.id
+    async with context(actor=SYSTEM, org=None):
+        child = await model.find_or_fail(child_id)
+        child.parent = await parent_model.find_or_fail(second_id)
+        try:
+            await child.soft_delete()
+        except InvalidInput:
+            pass
+        assert child.parent_id == first_id
+    async with context(actor=SYSTEM, org=None):
+        stored = await model.with_deleted().where(id=child_id).first()
+        assert (stored.parent_id, stored.is_deleted) == (first_id, False)
+
+
+async def test_a_hooked_flip_saves_a_belongs_to_assigned_in_the_same_save(
+    failing_child: tuple[type[Any], type[Any]], database: Database
+) -> None:
+    """The held belongs-to is put back inside the savepoint: a hook that succeeds saves it with the flip."""
+    parent_model, model = failing_child
+    async with context(actor=SYSTEM, org=None):
+        first, second = parent_model(name="p1"), parent_model(name="p2")
+        await first.save()
+        await second.save()
+        child = model(name="kept", parent_id=first.id)
+        await child.save()
+        child_id, second_id = child.id, second.id
+    async with context(actor=SYSTEM, org=None):
+        child = await model.find_or_fail(child_id)
+        child.parent = await parent_model.find_or_fail(second_id)
+        await child.soft_delete()
+        assert child.parent_id == second_id
+    async with context(actor=SYSTEM, org=None):
+        stored = await model.with_deleted().where(id=child_id).first()
+        assert (stored.parent_id, stored.is_deleted) == (second_id, True)
 
 
 async def test_a_context_failing_after_a_hooked_flip_rolls_back_the_flip_and_the_hooks_writes(

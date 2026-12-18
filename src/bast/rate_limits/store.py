@@ -86,11 +86,16 @@ class MemoryStore:
     """Process-local store. Entries are swept lazily, so idle keys cost nothing but a dict slot."""
 
     SWEEP_EVERY = 1000
+    EXPIRE_PER_CALL = 16  # ended lockout entries dropped per `lock_attempt`, from each dict: more than it adds
 
     def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
         self._clock = clock
         self._entries: dict[str, int] = {}  # key -> TAT in µs; past its TAT a key equals a missing one
         self._seen: dict[str, float] = {}  # first_refusal key -> remembered until
+        # Lockout state, each dict in the order its entries end (one lockout's subjects share a window and a
+        # duration, and a restarted entry moves to the back), so expired ones leave from the front a few per call
+        # (`_expire`) instead of in a rebuild of the whole dict. An entry held behind a later one is still
+        # treated as missing once it has ended.
         self._counts: dict[str, tuple[int, int]] = {}  # lockout key -> (attempts, window end in µs)
         self._locks: dict[str, int] = {}  # lockout key -> locked until, in µs
         self._calls = 0
@@ -127,6 +132,7 @@ class MemoryStore:
         # No awaits below: on one event loop the whole batch is atomic.
         now = micros(self._clock())
         self._tick(now)
+        self._expire(now)
         waits = [until - now for lock in locks if (until := self._locks.get(lock.key, 0)) > now]
         if waits:
             return max(waits) / MICROS
@@ -135,9 +141,11 @@ class MemoryStore:
             count, ends = self._counts.get(lock.key, (0, 0))
             if ends <= now:
                 count, ends = 0, now + max(1, micros(lock.window))
+                self._counts.pop(lock.key, None)  # a new window: to the back
             count += 1
             if count > lock.attempts:
                 duration = max(1, micros(lock.duration))
+                self._locks.pop(lock.key, None)  # an ended lock may still be stored: to the back
                 self._locks[lock.key] = now + duration
                 self._counts.pop(lock.key, None)
                 longest = max(longest, duration)
@@ -162,9 +170,20 @@ class MemoryStore:
         if self._calls % self.SWEEP_EVERY == 0:
             self._sweep(now)
 
+    def _expire(self, now: int) -> None:
+        """Drop up to `EXPIRE_PER_CALL` ended lockout counts and locks from the front of each dict."""
+        for _ in range(self.EXPIRE_PER_CALL):
+            first = next(iter(self._counts.items()), None)
+            if first is None or first[1][1] > now:
+                break
+            del self._counts[first[0]]
+        for _ in range(self.EXPIRE_PER_CALL):
+            first_lock = next(iter(self._locks.items()), None)
+            if first_lock is None or first_lock[1] > now:
+                break
+            del self._locks[first_lock[0]]
+
     def _sweep(self, now: int) -> None:
         self._entries = {k: tat for k, tat in self._entries.items() if tat > now}
-        self._counts = {k: entry for k, entry in self._counts.items() if entry[1] > now}
-        self._locks = {k: until for k, until in self._locks.items() if until > now}
         seconds = now / MICROS
         self._seen = {k: until for k, until in self._seen.items() if until > seconds}

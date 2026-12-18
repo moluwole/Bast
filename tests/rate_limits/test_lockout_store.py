@@ -109,6 +109,37 @@ async def test_idle_counters_are_swept(memory: MemoryStore, now: list[float]):
     assert "gone" not in memory._counts  # pyright: ignore[reportPrivateUsage]
 
 
+async def test_expired_subjects_are_dropped_a_few_per_call_without_a_full_sweep(now: list[float]):
+    # A flood of distinct emails must not leave a periodic rebuild of every entry on the event loop: expired
+    # counts and locks go from the front of the store a few at a time, on each call.
+    memory = MemoryStore(clock=lambda: now[0])
+    memory.SWEEP_EVERY = 10**9  # pyright: ignore[reportAttributeAccessIssue]  # no periodic sweep in this test
+    for i in range(500):
+        await memory.lock_attempt([_lock(f"count{i}", attempts=5)])
+    for i in range(50):
+        for _ in range(4):
+            await memory.lock_attempt([_lock(f"lock{i}")])
+    now[0] = 1000.0  # every window and lock is over
+    for _ in range(100):
+        await memory.lock_attempt([_lock("fresh", attempts=10**6)])
+    stored = memory._counts.keys() | memory._locks.keys()  # pyright: ignore[reportPrivateUsage]
+    assert stored == {"fresh"}
+
+
+async def test_a_restarted_window_or_lock_moves_its_subject_behind_live_ones(now: list[float]):
+    memory = MemoryStore(clock=lambda: now[0])
+    memory.SWEEP_EVERY = 10**9  # pyright: ignore[reportAttributeAccessIssue]
+    await memory.lock_attempt([_lock("early", attempts=5)])
+    now[0] = 30.0
+    await memory.lock_attempt([_lock("later", attempts=5)])
+    now[0] = 61.0  # early's window is over, later's is not
+    await memory.lock_attempt([_lock("early", attempts=5)])  # restarts early's window: it ends at 121 now
+    now[0] = 95.0  # later's window is over; early's restarted one is not
+    await memory.lock_attempt([_lock("other", attempts=5)])
+    assert "later" not in memory._counts  # pyright: ignore[reportPrivateUsage]  # not held behind early
+    assert "early" in memory._counts  # pyright: ignore[reportPrivateUsage]
+
+
 # --- the Redis store --------------------------------------------------------------------------------------------
 
 

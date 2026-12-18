@@ -19,6 +19,21 @@ the newest pre-release, uv refuses it unless you pass `--prerelease=allow`).
 
 These changes are on `main` after 2.0.0a1.
 
+### The `audit` feature adds the change log: run a migration
+
+**Likelihood of impact: high** for every app with the `audit` feature. The feature has a new table, `bast_changes`,
+and two triggers on it, `bast_changes_no_update` and `bast_changes_no_delete`, which refuse every `UPDATE` and
+`DELETE` of an entry.
+
+- Run `panther migration:create` and `panther migration:run`. Autogenerate creates the table and both triggers. Until
+  it has run, the app starts, but any write to a `ChangeLogged` model fails.
+- On MySQL with binary logging on, creating the triggers needs `log_bin_trust_function_creators=1`, or a migration
+  user with `SUPER`.
+- Nothing is recorded until a model inherits `ChangeLogged` or your code calls `record_event()`. A model that does
+  not opt in writes exactly as before.
+- Run the app as a role with `SELECT` and `INSERT` on `bast_changes` only, which does not own it: `TRUNCATE` and
+  `DROP TRIGGER` skip the triggers. See [Record changes in the change log](docs/how-to/change-log.md).
+
 ### Users, organizations and memberships can be soft-deleted: run a migration
 
 **Likelihood of impact: high** for every app with the `auth` feature. The `users`, `organizations` and

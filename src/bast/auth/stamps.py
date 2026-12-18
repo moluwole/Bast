@@ -16,7 +16,8 @@ session (`save()`, an autoflush, a commit, a hook), on global and tenant models 
   a system actor, an API key, an agent or an anonymous caller, and a session with no Bast context, stores NULL.
   Most API keys belong to an organization, not a user; the stamp is a convenience column, not an audit trail.
 - `updated_by` names the last *user* to change the row; NULL means the last change came from a system-queued job
-  (the scheduler, `system("dispatch")`), an API key or the system (the audit log records which). A job runs as the
+  (the scheduler, `system("dispatch")`), an API key or the system (the audit log records which, and the change log
+  records the exact actor of every change to a `bast.ChangeLogged` model). A job runs as the
   actor that queued it, so a job a user queued is stamped with that user. A script running as `bast.system(...)`
   that edits stamped rows sets their `updated_by` to NULL; run it as the user it acts for to keep a name there.
 - App code may set a stamp itself, and its value is kept: `created_by` (or `created_by_id`) on a new row, and

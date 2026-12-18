@@ -14,6 +14,19 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Added
 
+- **The change log** (`bast.ChangeLogged`, `bast.ChangeEntry`, `bast.record_event`, the `audit` feature,
+  17tnw2bu95x). A model that inherits `ChangeLogged` gets one append-only entry in `bast_changes` for every row it
+  creates, changes or deletes: `created`, `updated`, `deleted`, `soft_deleted` or `restored`, with only the columns
+  that changed, hidden fields and secret-named keys masked after the diff. Entries are written in the change's own
+  transaction, so a rolled-back change, a failed action or a soft delete's rolled-back hook leaves none. Each names
+  the context's actor, the door, the caller's address and its `User-Agent`; a tenant row's entry carries its
+  organization and a global row's none. `record_event()` records a business event in the caller's transaction, in
+  the context's organization only. Bast refuses to change or delete an entry, and triggers refuse a raw `UPDATE` or
+  `DELETE` on every database. Raw SQL, bulk statements and `on_delete` actions are not captured. See
+  [Record changes in the change log](https://bast.readthedocs.io/en/latest/how-to/change-log/).
+- **`ctx.user_agent`** (17tnw2bu95x): the caller's `User-Agent` header on every door (REST, GraphQL, MCP, the
+  WebSocket handshake and pages), cut to 256 characters; `None` for a job, a script and an internal call, and for a
+  missing or empty header. A child context and a failed action's follow-ups see the request's.
 - **Soft delete, `TestFlag` and `DELETE_MODE`** (`bast.SoftDelete`, `bast.TestFlag`, `DELETE_MODE`, 17tnw2bu95x). A
   model that inherits `SoftDelete` gets an `is_deleted` column, and every scoped read hides its deleted rows: `get`,
   `find`, lists, `count`, `aggregate`, `paginate`, public-id lookups, has-many, search, realtime and every door.

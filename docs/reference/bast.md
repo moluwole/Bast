@@ -1,6 +1,6 @@
 # The kernel
 
-Import these from `bast`. They are always available; models and queries need the `database` feature at run time, and `AuditEntry` the `audit` feature.
+Import these from `bast`. They are always available; models and queries need the `database` feature at run time, and `AuditEntry`, `ChangeEntry`, `ChangeLogged` and `record_event` the `audit` feature.
 
 ::: bast.actions.Action
 
@@ -19,6 +19,10 @@ Import these from `bast`. They are always available; models and queries need the
 ::: bast.errors.BastError
 
 ::: bast._action_chain.CallNext
+
+::: bast.change_log.ChangeEntry
+
+::: bast.models.changes.ChangeLogged
 
 ::: bast.errors.ConfigurationError
 
@@ -61,6 +65,8 @@ Import these from `bast`. They are always available; models and queries need the
 ::: bast.events.on
 
 ::: bast.policies.policy
+
+::: bast.change_log.record_event
 
 ::: bast.pipeline.run_action
 

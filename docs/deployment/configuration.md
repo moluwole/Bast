@@ -313,6 +313,28 @@ keys from the environment, so run them with the same settings as your workers.
     system actor, which holds every role. Keep Redis private and password-protected, and set an
     `APP_KEY`. See [Deploying](../deploying.md#workers).
 
+## Database roles for the change log
+
+The `audit` feature's change log (`bast_changes`, see [Record changes in the change log](../how-to/change-log.md)) is
+append-only: Bast refuses to change or delete an entry, and two triggers refuse a raw `UPDATE` or `DELETE`. That
+protects the log from the app, not from whoever administers the database: `TRUNCATE`, `DROP TABLE` and
+`DROP TRIGGER` skip the triggers. Run the app as a role that cannot do those:
+
+- **The runtime role** (the user in `DATABASE_URL`) gets `SELECT` and `INSERT` on `bast_changes`, and must not own
+  it. On PostgreSQL, also `USAGE` on its id sequence.
+- **The migration role** owns the tables and runs `panther migration:run`. Give it to your deploy step only.
+- **SQLite** has no roles: whoever can write the database file can change the log. Keep the file readable and
+  writable by the app's user alone.
+- **MySQL and MariaDB with binary logging on**: creating the triggers needs `log_bin_trust_function_creators=1`,
+  or a migration user with `SUPER`.
+
+On PostgreSQL, for example:
+
+```sql
+GRANT SELECT, INSERT ON bast_changes TO app_runtime;
+GRANT USAGE ON SEQUENCE bast_changes_id_seq TO app_runtime;
+```
+
 ## `READY_TIMEOUT`
 
 `READY_TIMEOUT` applies to the `observability` feature (install the `otel` extra: `pip install "Bast[otel]"`). `GET /ready` runs the database check and, with `jobs` on Redis, the Redis check, and gives each this many seconds. A check that has not answered by then counts as failed and `/ready` answers `503`. The setting is checked for every app, with or without the feature: `READY_TIMEOUT=0` stops an app from starting even when `observability` is off. It is a number of seconds above 0 and the default is `2`; `0`, a negative number, `nan` and `inf` stop the app from starting. Keep it below your readiness probe's own timeout, so `/ready` answers before the probe gives up. See [Observability](observability.md#the-health-and-ready-endpoints).

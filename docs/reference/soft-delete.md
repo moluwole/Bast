@@ -40,7 +40,8 @@ that queued it, so a job a user queued is stamped with that user. No door takes 
 `created_by_id` and `updated_by_id`. An override of another shape raises `ConfigurationError` when the class is
 defined. On a global model every organization's readers see the stamps, so they show user ids across
 organizations; give `User` a public id, or hide the stamps' output, if that matters. See
-[Stamps](../how-to/soft-delete-and-stamps.md#stamps).
+[Stamps](../how-to/soft-delete-and-stamps.md#stamps). For the exact actor of every change, API keys and system
+actors included, use the [change log](../how-to/change-log.md).
 
 ::: bast.auth.stamps.CreatedBy
 

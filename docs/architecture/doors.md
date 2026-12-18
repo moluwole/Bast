@@ -141,8 +141,13 @@ they do with a JSON number that has a fraction, such as `12.50`:
   float: `12345678901234567.89` arrives as `Decimal("12345678901234567.89")`. This holds for a JSON body, a
   multipart body's `_json` part and its form fields, MCP tool arguments, and the `input` of a WebSocket `call`,
   for an action whose input holds a `Decimal` anywhere (a parameter, a nested model, a list). A `float` field,
-  and an `Any` or `dict` value, in the same input still receives a float. An action that takes no `Decimal`
-  reads its body as before, and so does every other WebSocket message.
+  and an `Any` or `dict` value, in the same input still receives a float, made from the number's text once. An
+  action that takes no `Decimal` reads its body as before, and so does every other WebSocket message.
+- **A union that holds a `Decimal` reads the number as Pydantic reads a float there.** `float | Decimal` gets
+  the float, and `Decimal | str` or `Decimal | int` the exact `Decimal` (for `int | Decimal`, a whole number such
+  as `1.0` is the int `1`). Declare the field `Decimal` (or `Decimal | None`) for an exact decimal. A validator
+  that runs before its type (`BeforeValidator`) sees the float too, which keeps the number's text (`str()` gives
+  it), and a strict `Decimal` field refuses a JSON number, as before.
 - A query-string or path parameter is text, so a `Decimal` there is read exactly too.
 
 The action always receives an exact `Decimal`.

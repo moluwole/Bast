@@ -277,7 +277,9 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 - **REST, MCP and the realtime WebSocket read a decimal sent as a JSON number exactly** (17tnw2bujnp), for an
   action whose input holds a `Decimal`: JSON bodies, a multipart body's `_json` part and form fields, MCP tool
   arguments, and a WebSocket `call`'s `input`. The number
-  is read from its text, never through a float; `float`, `Any` and `dict` values still get a float. Such a body
+  is read from its text, never through a float; `float`, `Any` and `dict` values still get a float, made from the
+  text once. A union holding a `Decimal` reads the number as Pydantic reads a float there: `float | Decimal` gets
+  the float, `Decimal | str` the exact `Decimal`. Such a body
   may hold at most 131,072 containers plus decimals (counted outside its strings); past that it is refused (REST
   422 `validation_error`, MCP `-32602`, a WebSocket call error, "The request body holds too many values to read its decimals exactly"),
   never read through a float. GraphQL still refuses a float, and the schemas still document a decimal string.

@@ -1,6 +1,7 @@
 """Secret redaction of audited inputs: the values of every `field(hidden=True)` of an action's
-models, and of every input typed as a pydantic secret (`SecretStr`, `SecretBytes`, `Secret[...]`),
-are replaced by `"[redacted]"`, whatever the field is called.
+models, of every input typed as a pydantic secret (`SecretStr`, `SecretBytes`, `Secret[...]`), and of every
+input whose type carries the `SecretText` mark (`bast.auth.actions.Password`, `NewPassword`, `Token`) are
+replaced by `"[redacted]"`, whatever the field is called.
 
 Key-pattern redaction (`bast.audit.redact`) only knows names such as `password` or `token`; a
 hidden field named anything else (`pin_code`) would otherwise reach the audit hook. "The action's
@@ -35,6 +36,32 @@ SENSITIVE_NAME: Final = re.compile(
     re.IGNORECASE,
 )
 """Key names whose value is never audited (matched against `str(key)`), at any depth."""
+
+SECRET_MARK: Final = "bast_secret"
+"""The core-schema metadata key `SecretText` sets: the field holds a secret kept as plain text (`Password`, `Token`)."""
+
+
+class SecretText:
+    """`Annotated` metadata marking a plain `str` input as a secret: the audit log redacts any field of a type that
+    carries it, whatever the field is called (`bast.auth.actions.Password`, `NewPassword`, `Token`). The value
+    validates and dumps as the plain string it is; only the redactor reads the mark."""
+
+    __slots__ = ()
+
+    def __get_pydantic_core_schema__(self, source: Any, handler: Any) -> Any:
+        schema = handler(source)
+        metadata = schema.setdefault("metadata", {})
+        metadata[SECRET_MARK] = True
+        return schema
+
+    def __repr__(self) -> str:
+        return "SecretText()"
+
+
+def _marked(node: Mapping[str, Any]) -> bool:
+    metadata = node.get("metadata")
+    return isinstance(metadata, Mapping) and cast("Mapping[str, Any]", metadata).get(SECRET_MARK) is True
+
 
 MODEL_TAG: Final = "__bast_model__"
 """The attribute a generated input model (`Model.input_model()`) carries: the Model it was built from."""
@@ -179,6 +206,8 @@ def _is_secret_type(
         kind = node.get("type")
         if kind in _FIELD_CONTAINERS and not through_fields:
             return False
+        if _marked(node):
+            return True
         if kind == "definition-ref":
             target = definitions.get(cast(str, node.get("schema_ref")))
             if target is not None and _is_secret_type(target, seen, definitions, through_fields=through_fields):
@@ -556,6 +585,8 @@ def _plain_schema(schema: Any, seen: set[int]) -> bool:
         if not isinstance(kind, str):  # not a node: a model's fields by name, a tagged union's choices
             return all(_plain_schema(value, seen) for value in node.values())
         if kind not in _PLAIN_NODES or any(key in node for key in _FUNCTION_KEYS) or node.get("computed_fields"):
+            return False
+        if _marked(node):  # a secret kept as plain text (`SecretText`)
             return False
         config = node.get("config")
         if node.get("extra_behavior") == "allow" or (

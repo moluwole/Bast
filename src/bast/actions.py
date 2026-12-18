@@ -27,7 +27,7 @@ import types
 import typing
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
-from dataclasses import dataclass, field, is_dataclass
+from dataclasses import dataclass, field, is_dataclass, replace
 from decimal import Decimal
 from typing import (
     TYPE_CHECKING,
@@ -113,6 +113,12 @@ class ActionSpec:
     """The input holds a `Decimal` somewhere (a parameter, a nested model, a list): REST, MCP and the realtime
     WebSocket's `call` read its JSON with each number's text kept (`bast._json.loads(..., exact_fractions=True)`), so
     a decimal sent as a number is exact."""
+    overrides: ActionSpec | None = None
+    """For an app's override of a built-in (`class X(InviteMember, override=True)`): the built-in's spec, whose
+    `handle` the pipeline runs on the override; None for every other action."""
+    extra_model: type[ExtraInput] | None = None
+    """An override's `Extra` (an `ExtraInput`): its fields are in `input_model` too; the pipeline takes them off the
+    values and hands them to the hooks as one `Extra` instance. None: no `Extra`."""
 
 
 class Action:
@@ -172,8 +178,21 @@ class Action:
     resource: ClassVar[type[Model] | None] = None
     """The model an action is about when it takes no record parameter (generated list/create)."""
 
-    def __init_subclass__(cls, *, abstract: bool = False, **kwargs: Any) -> None:
+    def __init_subclass__(cls, *, abstract: bool = False, override: bool = False, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
+        if override:
+            if abstract:
+                raise ConfigurationError(f"Action {cls.__name__}: an override cannot be abstract (drop one of the two)")
+            _register_override(cls)
+            return
+        served = next((base for base in cls.__mro__[1:] if "__bast_override_of__" in base.__dict__), None)
+        if served is not None:
+            # Bast's handle runs the hooks only for the served override: a subclass of it would be an action of its
+            # own whose inherited hooks never run.
+            raise ConfigurationError(
+                f"Action {cls.__name__}: a subclass of the override {served.__qualname__} is refused (its hooks would "
+                f"never run); subclass the built-in, or change {served.__qualname__} itself"
+            )
         if abstract:
             return
         spec = _build_spec(cls)
@@ -196,9 +215,184 @@ class Action:
             raise ConfigurationError(f"Action {spec.name!r} is already registered")
 
 
+class ExtraInput(BaseModel):
+    """The extra input an override of a built-in declares (`class Extra(ExtraInput)` inside it): its fields join the
+    built-in's input, documented and validated on every door, and every hook receives them as `extra`.
+
+    Plain fields only: no alias, validator, serializer, `model_config` or data-taking `default_factory` of its own, no
+    record or `Upload` type, and no name the built-in's input already has. `Login` takes none. The fields validate
+    before Bast's, so a validator in a field's type sees none of Bast's input. These refusals catch mistakes; app
+    code is trusted, and code set on reaching Bast's values through pydantic's internals is the app's to answer for."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+_SEALED: Final = (
+    "handle", "__init__", "__new__", "__getattribute__", "__getattr__", "__setattr__", "__delattr__",
+    "policy", "mutates", "audit_reads", "path", "internal", "requires", "excluded_by", "tool", "tool_description",
+    "rate_limits", "cached", "invalidates", "graphql_name", "organization_argument", "name", "crud_op", "resource",
+)  # fmt: skip
+"""What an override can never replace (besides every `__bast_*__` name): `handle`, the instance machinery the
+pipeline relies on, and every attribute the spec is read from. Checked across the whole MRO (`inspect.getattr_static`),
+so a mixin placed before the built-in cannot replace one either."""
+
+_OVERRIDABLE: Final = "InviteMember, AcceptInvitation or Login"
+_ABSENT: Final = object()
+
+
+def _register_override(cls: type[Action]) -> None:
+    """Register `cls` (`override=True`) in place of the built-in it subclasses: its spec is the built-in's, with the
+    override as the class the pipeline instantiates; the built-in moves to `displaced`."""
+    label = cls.__name__
+    if "name" in cls.__dict__:
+        raise ConfigurationError(f"Action {label}: an override cannot set `name`: it serves under the built-in's")
+    builtin_cls = _overridden(cls, label)
+    _check_sealed(cls, builtin_cls, label)
+    builtin = spec_for(builtin_cls)
+    current = registry.get(builtin.name)
+    if current is not None and current.overrides is not None:
+        theirs = current.action_cls
+        raise ConfigurationError(
+            f"Action {label}: Bast's {builtin.name!r} is already overridden by {theirs.__module__}.{theirs.__qualname__}"
+        )
+    if current is not None and current is not builtin:
+        raise ConfigurationError(f"Action {builtin.name!r} is already registered")
+    extra, input_model = _extra_input(cls, builtin, label)
+    spec = replace(builtin, action_cls=cls, overrides=builtin, extra_model=extra, input_model=input_model)
+    displaced[builtin.name] = builtin
+    registry[builtin.name] = spec
+    type.__setattr__(cls, "__bast_override_of__", builtin_cls)
+
+
+def _overridden(cls: type[Action], label: str) -> type[Action]:
+    """The built-in `cls` overrides: the first of Bast's switchable actions in its MRO that declares hooks. Refused when
+    there is none, or a registered action stands between (only abstract bases and mixins may)."""
+    for base in cls.__mro__[1:]:
+        if base is Action:
+            break
+        if not issubclass(base, Action):
+            continue  # a mixin
+        if base.__dict__.get("__bast_switch__") is not None and is_bast_action(base):
+            if "__bast_hooks__" not in base.__dict__:
+                raise ConfigurationError(
+                    f"Action {label}: override=True applies only to {_OVERRIDABLE}; Bast's {base.__name__} has no hooks"
+                )
+            return base
+        if any(spec.action_cls is base for spec in candidates()):
+            raise ConfigurationError(
+                f"Action {label}: override=True needs a direct subclass of {_OVERRIDABLE} (abstract bases between are "
+                f"fine), but {base.__name__} is a registered action of its own"
+            )
+    raise ConfigurationError(f"Action {label}: override=True applies only to a subclass of {_OVERRIDABLE}")
+
+
+def _check_sealed(cls: type[Action], builtin: type[Action], label: str) -> None:
+    """ConfigurationError when anything in `cls`'s MRO replaces a sealed name (`_SEALED`, any `__bast_*__`) or a
+    hook in the wrong shape, or `cls` has a metaclass of its own."""
+    if type(cls) is not type(builtin):
+        raise ConfigurationError(f"Action {label}: an override cannot have a metaclass of its own")
+    names: set[str] = set(_SEALED)
+    for base in cls.__mro__:
+        names.update(name for name in vars(base) if name.startswith("__bast_") and name.endswith("__"))
+    for name in sorted(names):
+        if inspect.getattr_static(cls, name, _ABSENT) is not inspect.getattr_static(builtin, name, _ABSENT):
+            raise ConfigurationError(f"Action {label}: `{name}` is Bast's and sealed: an override cannot replace it")
+    hooks: tuple[str, ...] = builtin.__dict__["__bast_hooks__"]
+    for hook in hooks:
+        original = builtin.__dict__[hook]
+        found = inspect.getattr_static(cls, hook)
+        if found is original:
+            continue
+        expected = list(inspect.signature(original).parameters)[1:]
+        if not (inspect.isfunction(found) and inspect.iscoroutinefunction(found)):
+            raise ConfigurationError(
+                f"Action {label}: the hook `{hook}` must be a plain `async def` method (not a property, static or "
+                f"class method), taking ({', '.join(expected)})"
+            )
+        given = list(inspect.signature(found).parameters)[1:]
+        if given != expected:
+            raise ConfigurationError(
+                f"Action {label}: the hook `{hook}` must take the built-in's parameters ({', '.join(expected)}), "
+                f"got ({', '.join(given)})"
+            )
+
+
+def _extra_input(cls: type[Action], builtin: ActionSpec, label: str) -> tuple[type[ExtraInput] | None, type[BaseModel]]:
+    """The override's `Extra` and the input model with its fields; (None, the built-in's) without one."""
+    declared: object = inspect.getattr_static(cls, "Extra", None)
+    if declared is None:
+        return None, builtin.input_model
+    where = f"Action {label}: Extra"
+    if not (isinstance(declared, type) and issubclass(declared, ExtraInput)) or declared is ExtraInput:
+        raise ConfigurationError(f"{where} must be a subclass of bast.ExtraInput, got {declared!r}")
+    if builtin.name == "login":
+        raise ConfigurationError(f"{where}: Login takes no Extra: sign-in input stays email and password")
+    extra = declared
+    if extra.model_config != ExtraInput.model_config:
+        raise ConfigurationError(f"{where} cannot set model_config: its fields are validated as ExtraInput's")
+    decorators = extra.__pydantic_decorators__
+    if any((decorators.validators, decorators.field_validators, decorators.root_validators,
+            decorators.field_serializers, decorators.model_serializers, decorators.model_validators,
+            decorators.computed_fields)):  # fmt: skip
+        raise ConfigurationError(
+            f"{where} cannot have a validator, serializer or computed field: none may see or change Bast's fields"
+        )
+    # The Extra's fields come first: fields validate in order, and a validator inside an Extra field's type gets
+    # the fields validated before it (`info.data`), so it sees none of Bast's input (a token, a password, the
+    # role), and what it writes there is replaced when Bast's fields validate after it.
+    fields: dict[str, Any] = {}
+    for name, info in extra.model_fields.items():
+        if name in builtin.input_model.model_fields:
+            raise ConfigurationError(f"{where}: the field {name!r} is already the built-in's input")
+        if any(getattr(info, alias) is not None for alias in _ALIASES):
+            raise ConfigurationError(f"{where}: the field {name!r} cannot have an alias: its input key is its name")
+        if info.default_factory_takes_validated_data:
+            raise ConfigurationError(
+                f"{where}: the field {name!r} cannot have a default_factory that takes the validated data: it would "
+                "hold Bast's input once validation ends"
+            )
+        annotation = info.annotation
+        if _mentions_model(annotation) or _mentions(annotation, lambda tp: tp is Upload or tp is UploadValue):
+            raise ConfigurationError(f"{where}: the field {name!r} cannot hold a record or an Upload: take an id")
+        _refuse_held_record(annotation, f"{where}: the field {name!r}")
+        fields[name] = (annotation, info)
+    for name, info in builtin.input_model.model_fields.items():
+        fields[name] = (info.annotation, info)
+    try:
+        merged = create_model(f"{label}Input", __config__=_INPUT_CONFIG, **fields)
+    except Exception as exc:
+        raise ConfigurationError(f"{where} has a field that cannot be validated: {exc}") from exc
+    return extra, merged
+
+
+_EXTRA: Final = "__bast_extra__"
+
+
+def extra_of(action: Action) -> ExtraInput:
+    """The `Extra` the pipeline built for this run of an override (an empty `ExtraInput` when it declares none):
+    what Bast's `handle` passes to every hook as `extra`."""
+    found: object = vars(action).get(_EXTRA)
+    return found if isinstance(found, ExtraInput) else ExtraInput()
+
+
+def give_extra(action: Action, extra: ExtraInput) -> None:
+    """Framework-internal (the pipeline): hand `action` the `Extra` of this run."""
+    vars(action)[_EXTRA] = extra
+
+
+def override_of(cls: type) -> type[Action] | None:
+    """The built-in `cls` was registered to override (`override=True`), or None: a hook runs only for such a class."""
+    found: object = cls.__dict__.get("__bast_override_of__")
+    return cast("type[Action]", found) if isinstance(found, type) else None
+
+
 def candidates() -> tuple[ActionSpec, ...]:
-    """Every spec an app may choose from: the registered ones, then the displaced built-ins."""
-    return (*registry.values(), *displaced.values())
+    """Every spec an app may choose from: the registered ones, then the displaced built-ins, except a built-in an
+    override replaces (the override is served in its place, never both)."""
+    overridden = {id(spec.overrides) for spec in registry.values() if spec.overrides is not None}
+    if not overridden:
+        return (*registry.values(), *displaced.values())
+    return (*registry.values(), *(spec for spec in displaced.values() if id(spec) not in overridden))
 
 
 def is_bast_action(cls: type) -> bool:
@@ -208,9 +402,15 @@ def is_bast_action(cls: type) -> bool:
     return module == "bast" or module.startswith("bast.")
 
 
+def is_bast_spec(spec: ActionSpec) -> bool:
+    """Whether `spec` is Bast's own action: its class is Bast's, or it is an app's `override=True` of one, served
+    under the built-in's name, limits and shared counters (an override is the built-in, extended)."""
+    return is_bast_action(spec.overrides.action_cls if spec.overrides is not None else spec.action_cls)
+
+
 def spec_for(action_cls: type[Action]) -> ActionSpec:
     """The registered ActionSpec of `action_cls`."""
-    for spec in candidates():
+    for spec in (*registry.values(), *displaced.values()):  # an overridden built-in too
         if spec.action_cls is action_cls:
             return spec
     raise ConfigurationError(f"{action_cls.__name__} is not a registered action")

@@ -43,8 +43,8 @@ from bast import policies
 from bast._json import JsonNumber
 from bast._lazy import is_model_instance
 from bast._redaction import audit_inputs
-from bast.actions import ActionSpec, runs_with
-from bast._context import NOTHING, Actor, Context, Via, open_context, owned_by_job
+from bast.actions import ActionSpec, ExtraInput, give_extra, runs_with
+from bast._context import NOTHING, Actor, Context, Via, current_context_or_none, open_context, owned_by_job
 from bast.errors import BastError, ConfigurationError, FollowUp, InvalidInput, NotFound, PolicyDenied
 from bast.events import dispatch
 from bast.serialization import CHECKING_RENDERERS, DECIMAL_TEXT_MOST, declared_check
@@ -117,6 +117,10 @@ async def run_action(
     `dict[str, Any]` comes back a plain `str`)."""
     hooks = get_hooks()
     _ensure_available(spec, hooks.features)
+    if (running := current_context_or_none()) is not None and running.parent is not None:
+        raise ConfigurationError(
+            f"{spec.name} cannot run inside a hook's child context (an override's `accepted`): write the rows directly"
+        )
     deadline = None if timeout is None else asyncio.get_running_loop().time() + timeout
     validated: BaseModel | None = None
     details: list[Any] = []
@@ -202,7 +206,12 @@ async def run_action(
                 if record_id is None and first is not None:
                     record_id = _record_id(first)
                 await policies.check(spec.policy, actor, first)
-                handle = getattr(spec.action_cls(), "handle")
+                instance = spec.action_cls()
+                if spec.overrides is None:
+                    handle = getattr(instance, "handle")
+                else:
+                    handle = _sealed_handle(spec, instance, values)
+                    values = {name: value for name, value in values.items() if name not in _extra_names(spec)}
                 runtime = hooks.cache if spec.cached is not None else None
                 form = None if runtime is None else cached_form(spec, render)
                 if runtime is not None and form is not None:
@@ -287,14 +296,39 @@ async def run_action(
     if auditing or opened.write_refused:
         outcome: Literal["succeeded", "failed"] = "failed" if opened.write_refused else "succeeded"
         error = ConfigurationError.__name__ if opened.write_refused else None
+        # A public action whose hook wrote in another organization (`AcceptInvitation`'s `accepted`) records that one.
+        audited_organization = organization_id if opened.audit_organization_id is None else opened.audit_organization_id
         await record_audit(
-            spec, actor, organization_id, via, record_id, inputs, outcome, error,
+            spec, actor, audited_organization, via, record_id, inputs, outcome, error,
             force=opened.write_refused, credential=credential, chunks=opened.chunks_committed, client_address=client_address,
         )
     await _release_request()
     if events:
         await dispatch(events)
     return result
+
+
+def _extra_names(spec: ActionSpec) -> frozenset[str]:
+    extra = spec.extra_model
+    return frozenset() if extra is None else frozenset(extra.model_fields)
+
+
+def _sealed_handle(spec: ActionSpec, instance: Any, values: Mapping[str, Any]) -> Callable[..., Awaitable[Any]]:
+    """An override's run: Bast's own `handle` (the built-in's function, never one looked up on the override) bound to
+    the override instance, which is handed its `Extra` built from the extra fields of `values`."""
+    builtin = spec.overrides
+    assert builtin is not None
+    extra_model = spec.extra_model
+    if extra_model is None:
+        give_extra(instance, ExtraInput())
+    else:  # validated already, with the rest of the input: built as they are
+        give_extra(instance, extra_model.model_construct(**{name: values[name] for name in extra_model.model_fields}))
+    sealed: Callable[..., Awaitable[Any]] = builtin.action_cls.__dict__["handle"]
+
+    async def handle(*args: Any, **kwargs: Any) -> Any:
+        return await sealed(instance, *args, **kwargs)
+
+    return handle
 
 
 async def _check_organization_argument(

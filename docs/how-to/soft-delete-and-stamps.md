@@ -249,9 +249,9 @@ Bast's built-in `User`, with `on_delete="set_null"`.
     the user's public id when `User` has one. The user's other columns are never shown.
 
 19. **Deleting the user.** Hard-deleting the user (`force_delete()`) sets its stamps to NULL. Soft-deleting the
-    user leaves them as they are, so a restored user is still named on the rows they wrote. Bast's own rows that
-    reference a user do not follow a delete rule, so the hard delete can be refused: see
-    [the built-in models](#the-built-in-models).
+    user leaves them as they are, so a restored user is still named on the rows they wrote. The rows of Bast's
+    own that reference a user, and yours without an `on_delete`, follow no delete rule, so the hard delete can be
+    refused: see [the built-in models](#the-built-in-models).
 
 20. **A stamp of the wrong shape is refused.** Overriding `created_by` or `updated_by` with anything but a
     nullable belongs-to to Bast's built-in `User`, with `on_delete="set_null"`, raises `ConfigurationError`
@@ -315,9 +315,11 @@ Bast's own `User`, `Organization` and `Membership` are `SoftDelete` models. Each
 
     - **The email address stays taken** until `force_delete()` removes the row, on every database. Registration
       answers `EMAIL_TAKEN`, and an email change to the address goes no further than one to a live user's
-      address. On databases that enforce foreign keys (all but SQLite), `force_delete()` of a user is
-      refused while a refresh token, password reset, email verification link, role, membership, MCP token or in-app
-      notification still references it. Delete those first.
+      address. On every database but SQLite, `force_delete()` of a user is refused while a refresh token,
+      password reset, email verification link, role, membership, MCP token, browser session or in-app
+      notification, or any row of your own that references it without an `on_delete`, still references it. A soft
+      delete leaves all of these rows in place. Delete them first. On SQLite, where Bast leaves foreign keys off,
+      the delete goes through and those rows are left pointing at a user that is gone.
     - **The user drops out of member lists, owner counts and notifications.** `list_members` leaves them out,
       they do not count as the owner an organization must keep, and `notify` skips them as it skips an inactive
       user.
@@ -340,9 +342,11 @@ Bast's own `User`, `Organization` and `Membership` are `SoftDelete` models. Each
       restore run as usual.
     - A notification sent in it, with `organization=` or as the context's organization, writes and sends
       nothing on any channel, mail included. It is skipped quietly, as a notification with no recipients is.
-    - Its slug stays taken until `force_delete()`. On databases that enforce foreign keys (all but SQLite),
-      `force_delete()` of an organization is refused while a membership, invitation, API key, MCP token, in-app
-      notification or audit entry still references it. Delete those first.
+    - Its slug stays taken until `force_delete()`. On every database but SQLite, `force_delete()` of an
+      organization is refused while a membership, invitation, API key, MCP token, in-app notification or audit
+      entry, or any row of your own that references it without an `on_delete`, still references it. That includes
+      every row of your tenant models, whose `organization_id` has no ON DELETE. Delete them first. On SQLite the
+      delete goes through and those rows are left pointing at an organization that is gone.
 
 25. **A soft-deleted membership loses access at the next request.** The member's MCP tokens in that
     organization are deleted, and their realtime connections there close at once. Under `DELETE_MODE=soft`,

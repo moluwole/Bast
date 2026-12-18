@@ -32,11 +32,15 @@ of these tables now selects or filters on it.
   an organization or a membership, and `remove_member`, still remove the row.
 - To make them soft, set `DELETE_MODE=soft`. `soft_delete()`, `restore()` and `force_delete()` work under either
   mode. A soft-deleted user is refused everywhere an inactive one is, with the same answer, and loses every
-  session and token at once, so a reset token it already holds is refused, where an inactive user's still works. A soft-deleted user's email address, and a soft-deleted organization's slug, stay
-  taken until `force_delete()`. On databases that enforce foreign keys (all but SQLite), `force_delete()` of a
-  user is refused while a refresh token, reset, verification link, role, membership, MCP token or in-app
-  notification still references it, and of an organization while a membership, invitation, API key, MCP token,
-  in-app notification or audit entry does. Delete those first.
+  session and token at once, so a reset token it already holds is refused, where an inactive user's still works.
+  A soft-deleted user's email address, and a soft-deleted organization's slug, stay taken until `force_delete()`.
+  On every database but SQLite, `force_delete()` of a user is refused while a refresh token, password reset, email
+  verification link, role, membership, MCP token, browser session or in-app notification, or any row of your own
+  that references it without an `on_delete`, still references it. `force_delete()` of an organization is refused
+  while a membership, invitation, API key, MCP token, in-app notification or audit entry, or any row of your own
+  that references it without an `on_delete`, still references it, and every row of your tenant models does. A
+  soft delete leaves all of these rows in place: delete them first. On SQLite, where Bast leaves foreign keys
+  off, the delete goes through and those rows are left pointing at a row that is gone.
 - **The `email.verified` policy also refuses an inactive user now**, as it refuses a soft-deleted one. Before, it
   read only `email_verified`. Inactive callers were already refused before any policy ran, so only code that
   calls `bast.auth.is_verified` itself sees the change.

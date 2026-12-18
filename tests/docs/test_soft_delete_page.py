@@ -137,3 +137,62 @@ def test_every_page_naming_the_default_delete_mode_names_the_constant() -> None:
     named = _default_modes()
     assert {page for page, _ in named} >= {"docs/how-to/soft-delete-and-stamps.md", "CHANGELOG.md"}  # it finds them
     assert [(page, mode) for page, mode in named if mode != DEFAULT_DELETE_MODE] == []
+
+
+# What names each of Bast's own tables whose key to `users` or `organizations` has no ON DELETE, in the order the
+# docs list them. A new such table must be named here, and so on the pages.
+USER_BLOCKERS: dict[str, str] = {
+    "refresh_tokens": "refresh token",
+    "password_resets": "password reset",
+    "email_verifications": "email verification link",
+    "user_roles": "role",
+    "memberships": "membership",
+    "bast_mcp_tokens": "MCP token",
+    "browser_sessions": "browser session",
+    "in_app_notifications": "in-app notification",
+}
+ORGANIZATION_BLOCKERS: dict[str, str] = {
+    "memberships": "membership",
+    "invitations": "invitation",
+    "api_keys": "API key",
+    "bast_mcp_tokens": "MCP token",
+    "in_app_notifications": "in-app notification",
+    "bast_audit_entries": "audit entry",
+}
+BLOCKER_PAGES = ("docs/how-to/soft-delete-and-stamps.md", "docs/reference/soft-delete.md", "UPGRADE.md", "docs/project/upgrading.md")
+APP_ROWS = "any row of your own that references it without an `on_delete`"
+
+FOREIGN_KEYS = '''
+import json
+import bast.auth, bast.organizations, bast.notifications.models, bast.mcp.tokens, bast.views.models, bast.audit
+from bast.models import registry
+
+registry.configure(features=frozenset({"database", "auth", "organizations", "audit", "mail", "mcp", "notifications", "views"}))
+found = {"users": set(), "organizations": set()}
+for features in (None, frozenset({"database", "auth", "mcp", "notifications", "views"})):
+    if features is not None:
+        registry.configure(features=features)
+    for table in registry.metadata.tables.values():
+        for key in table.foreign_keys:
+            target = key.column.table.name
+            if target in found and key.ondelete is None:
+                found[target].add(table.name)
+print(json.dumps({target: sorted(tables) for target, tables in found.items()}))
+'''
+
+
+def _listed(phrases: list[str]) -> str:
+    return "a " + ", ".join(phrases[:-1]) + " or " + phrases[-1]
+
+
+def test_the_force_delete_blockers_named_on_the_pages_are_every_built_in_key_without_on_delete(tmp_path: Path) -> None:
+    result = subprocess.run([sys.executable, "-c", FOREIGN_KEYS], capture_output=True, text=True, cwd=tmp_path, timeout=120)
+    assert result.returncode == 0, result.stderr
+    keys = json.loads(result.stdout.strip().splitlines()[-1])
+    assert keys == {"users": sorted(USER_BLOCKERS), "organizations": sorted(ORGANIZATION_BLOCKERS)}
+    wanted = [_listed(list(USER_BLOCKERS.values())), _listed(list(ORGANIZATION_BLOCKERS.values())), APP_ROWS]
+    missing = []
+    for page in BLOCKER_PAGES:
+        text = " ".join((REPO / page).read_text(encoding="utf-8").split())
+        missing += [(page, phrase) for phrase in wanted if phrase not in text]
+    assert missing == []

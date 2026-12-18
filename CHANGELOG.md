@@ -338,7 +338,9 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   422 `validation_error`, MCP `-32602`, a WebSocket call error, "The request body holds too many values to read its decimals exactly"),
   never read through a float. At most 8,192 of the numbers may be read for a union holding a `Decimal` or a
   `Decimal` with a validator before it; past that the body is refused the same way. A number `Decimal` cannot hold
-  (`1e-99999999999999999999`) is invalid input, in a union too (`Decimal | int` does not read it as 0).
+  (`1e-99999999999999999999`) is invalid input, in a union of number types holding a `Decimal` too (`Decimal | int`, `float | Decimal`:
+  not read as 0). A union with a validator or a non-number arm, and a GraphQL union argument, still read it
+  through a float (17tnw2buzqp).
   GraphQL still refuses a float, and the schemas still document a decimal string.
 - **A `Decimal` is at most 1,000 characters written out** (17tnw2bujnp), sign and point included, computed from
   its digits and exponent without writing it: an input past it is refused on every door (`validation_error`;

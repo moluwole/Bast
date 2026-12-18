@@ -173,7 +173,10 @@ alone sends a body to the exact read, where it is counted. Numbers read for a un
 (`Decimal | int`, `float | Decimal`) or for a `Decimal` with a validator before it cost more to read, so an input
 may hold at most 8,192 of them; past that it is refused with the same answer. An integer is never counted.
 A number a `Decimal` cannot hold (`1e-99999999999999999999`) is invalid input, a validation error naming the field,
-even in a union whose other arm would take it: `Decimal | int` does not read it as the integer 0.
+even in a union of number types (`Decimal`, `int`, `float`, `bool`, `None`) whose other arm would take it:
+`Decimal | int` does not read it as the integer 0. Not yet covered: a union with a validator around it or a
+non-number arm (`Decimal | int | str`, `Decimal | datetime`, `Decimal | Literal[0]`), and a GraphQL union argument,
+which is typed `JSON`; these still read the number through a float (17tnw2buzqp).
 
 **A `Decimal` is at most 1,000 characters written out.** The length is that of the text a door sends for it
 (`1E+3` is `"1000"`), sign and point included, and it is computed from the value's digits and exponent

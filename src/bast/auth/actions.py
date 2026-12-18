@@ -38,6 +38,7 @@ from bast.auth.models import ApiKey, PasswordReset, RefreshToken, User, UserRole
 from bast.auth.passwords import hash_password, verify_password
 from bast.auth.tokens import hash_token, issue_access_token, new_api_key, new_opaque_token
 from bast._context import Actor, Context, system
+from bast._redaction import SecretText
 from bast._naming import slugify
 from bast._address import check_address
 from bast.hooks import get_hooks
@@ -74,8 +75,10 @@ def _normalise_email(value: str) -> str:
 
 
 Email = Annotated[str, Field(max_length=320), AfterValidator(_normalise_email)]
-NewPassword = Annotated[str, Field(min_length=MIN_PASSWORD_LENGTH, max_length=1024)]
-Password = Annotated[str, Field(min_length=1, max_length=1024)]
+NewPassword = Annotated[str, Field(min_length=MIN_PASSWORD_LENGTH, max_length=1024), SecretText()]
+"""A password being set: redacted from the audit log by its type (`bast._redaction.SecretText`), whatever the field is called."""
+Password = Annotated[str, Field(min_length=1, max_length=1024), SecretText()]
+"""A password being checked: redacted from the audit log by its type, whatever the field is called."""
 _ROLE_RE: Final = re.compile(r"[a-z][a-z0-9_-]{0,63}")
 
 
@@ -94,7 +97,8 @@ def _role(value: str) -> str:
 
 Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200), AfterValidator(_printable)]
 Role = Annotated[str, Field(max_length=64), AfterValidator(_role)]
-Token = Annotated[str, Field(min_length=1, max_length=512)]
+Token = Annotated[str, Field(min_length=1, max_length=512), SecretText()]
+"""A token (an invitation's, a reset link's, a refresh token): redacted from the audit log by its type."""
 
 
 # --- helpers -------------------------------------------------------------------------------------

@@ -267,9 +267,16 @@ def unwrap_field(annotation: Any) -> tuple[Any, bool, ApiMarker | None]:
         return base, nullable, None
     marker = api_marker(base)
     inner, *metadata = get_args(base)
-    if marker is None or len(metadata) != 1 or inner is not (Decimal if marker.kind == "string" else int):
+    if marker is not None and len(metadata) != 1:
+        raise UnsupportedType(MARKER_ALONE)
+    if marker is None or inner is not (Decimal if marker.kind == "string" else int):
         raise UnsupportedType
     return inner, nullable, marker
+
+
+MARKER_ALONE: Final = (
+    "a marker (BigInt, Int32, AsString) must be the only item of its Annotated: anything beside it would be lost"
+)
 
 
 def is_json_dict(annotation: Any) -> bool:

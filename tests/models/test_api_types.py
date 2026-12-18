@@ -189,17 +189,17 @@ def test_a_marker_beside_other_metadata_is_refused() -> None:
     from bast.types import AsString, Int32
 
     with registry._registry_snapshot():  # pyright: ignore[reportPrivateUsage]
-        with pytest.raises(ConfigurationError, match="unsupported field type"):
+        with pytest.raises(ConfigurationError, match=r"unsupported field type .*: a marker \(BigInt, Int32, AsString\) must be the only item of its Annotated"):
 
             class WithInt32(Model):  # pyright: ignore[reportUnusedClass]
                 n: Annotated[int, Int32, Field(ge=0)]
 
-        with pytest.raises(ConfigurationError, match="unsupported field type"):
+        with pytest.raises(ConfigurationError, match=r"unsupported field type .*: a marker \(BigInt, Int32, AsString\) must be the only item of its Annotated"):
 
             class WithAsString(Model):  # pyright: ignore[reportUnusedClass]
                 n: Annotated[Decimal, Field(max_digits=4), AsString]
 
-        with pytest.raises(ConfigurationError, match="unsupported field type"):
+        with pytest.raises(ConfigurationError, match=r"unsupported field type .*: a marker \(BigInt, Int32, AsString\) must be the only item of its Annotated"):
 
             class WithBigInt(Model):  # pyright: ignore[reportUnusedClass]
                 n: Annotated[BigInt, Field(ge=0)] | None = None

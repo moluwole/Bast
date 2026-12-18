@@ -812,8 +812,9 @@ def _parse(
 
         try:
             inner, nullable, marker = unwrap_field(annotation)
-        except UnsupportedType:
-            raise ConfigurationError(f"{where}: unsupported field type {raw!r}") from None
+        except UnsupportedType as exc:
+            why = f": {exc}" if str(exc) else ""
+            raise ConfigurationError(f"{where}: unsupported field type {raw!r}{why}") from None
 
         target_name = _model_name(where, inner)
         if target_name is not None:

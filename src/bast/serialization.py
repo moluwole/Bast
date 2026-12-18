@@ -96,10 +96,38 @@ def stored_jsonable(value: object) -> Any:
     return to_jsonable(value)
 
 
+DECIMAL_TEXT_MOST: Final = 1000
+"""The most characters a `Decimal` may take written out (`decimal_text`, sign and point included): a longer one is
+refused at every door, on the way in (a validation error) and on the way out (an internal error). Writing out a
+client's exponent costs a character for each unit of it (`1E+999999999` is a gigabyte), so the length is computed
+first (`decimal_text_length`), never by writing it."""
+
+
+def decimal_text_length(value: Decimal) -> int:
+    """How many characters `decimal_text` writes for `value`, from its digits and exponent alone (`as_tuple`), at
+    the same cost for `1E+999999999` as for `1`. A value that is not finite is its `str`'s length."""
+    sign, digits, exponent = value.as_tuple()
+    if not isinstance(exponent, int):
+        return len(str(value))
+    count = len(digits)
+    if exponent >= 0:
+        body = 1 if digits == (0,) else count + exponent  # a zero is written `0`, whatever its exponent
+    elif count + exponent > 0:
+        body = count + 1  # the point among the digits
+    else:
+        body = 2 - exponent  # `0.`, then a figure for each place
+    return body + sign
+
+
 def decimal_text(value: Decimal) -> str:
     """A `Decimal` as every door writes it, the one place that decides it: `format(value, "f")`, never an exponent
     (`Decimal("1E+3")` is `"1000"`), its scale and a `-0` kept as Python gives them. Not the spelling of stored
-    state (`bast._json.canonical`: the cache keys, the audit entries), which stays `str`."""
+    state (`bast._json.canonical`: the cache keys, the audit entries), which stays `str`.
+
+    A value longer than `DECIMAL_TEXT_MOST` written out is a `ResultMismatch` naming no value, before anything is
+    written: a door refuses the result as any result that does not match its type."""
+    if decimal_text_length(value) > DECIMAL_TEXT_MOST:
+        raise ResultMismatch(f"The result holds a Decimal longer than {DECIMAL_TEXT_MOST} characters written out")
     return format(value, "f")
 
 

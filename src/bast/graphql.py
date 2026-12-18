@@ -220,7 +220,15 @@ from bast.types import ApiMarker, api_marker, bigint_text, parse_bigint
 from bast.output_types import bare, contains_object_output, has_serializer, is_object_output, object_fields, reshapes, serializes_itself
 from bast.output_types import typeddict_required_keys, valid_graphql_name
 from bast.output_types import is_typeddict as _is_typeddict
-from bast.serialization import ResultMismatch, json_values, not_utf8, result_mismatch, to_jsonable
+from bast.serialization import (
+    DECIMAL_TEXT_MOST,
+    ResultMismatch,
+    decimal_text_length,
+    json_values,
+    not_utf8,
+    result_mismatch,
+    to_jsonable,
+)
 from bast.settings import Settings
 from bast.subscriptions import subscription
 from bast.uploads.multipart import (
@@ -370,16 +378,27 @@ def _warn_plain_int(model: "type[Model]", name: str) -> None:
 _DECIMAL_RULE: Final = "a Decimal is a decimal string or an integer"
 
 
+_DECIMAL_TOO_LONG: Final = f"a Decimal is at most {DECIMAL_TEXT_MOST} characters written out, without an exponent"
+_INT_BITS_MOST: Final = 3322
+"""The bit length past which an integer has more than `DECIMAL_TEXT_MOST` digits (`2**3322` has 1,001): an integer
+argument longer is refused before `str` writes it."""
+
+
 def _parse_decimal(value: object) -> str:
-    """A `Decimal` argument: an integer, or a string `Decimal` reads and that is finite, as sent."""
+    """A `Decimal` argument: an integer, or a string `Decimal` reads and that is finite, as sent; at most
+    `DECIMAL_TEXT_MOST` characters written out (`decimal_text_length`, computed without writing it)."""
     if isinstance(value, int) and not isinstance(value, bool):
-        return str(value)
+        if value.bit_length() > _INT_BITS_MOST or len(text := str(value)) > DECIMAL_TEXT_MOST:
+            raise ScalarRefused("Decimal", _DECIMAL_TOO_LONG)
+        return text
     if isinstance(value, str):
         try:
-            finite = Decimal(value).is_finite()
+            read = Decimal(value)
         except InvalidOperation:
-            finite = False
-        if finite:
+            read = None
+        if read is not None and read.is_finite():
+            if decimal_text_length(read) > DECIMAL_TEXT_MOST:
+                raise ScalarRefused("Decimal", _DECIMAL_TOO_LONG)
             return value
     raise ScalarRefused("Decimal", _DECIMAL_RULE)
 
@@ -391,13 +410,16 @@ def _parse_decimal_literal(node: Any, variables: Mapping[str, Any] | None = None
 
 
 def _serialize_decimal(value: object) -> str:
-    """A `Decimal` result, never with an exponent; a string is a result already in REST's spelling."""
+    """A `Decimal` result, never with an exponent; a string is a result already in REST's spelling. A value longer
+    than `DECIMAL_TEXT_MOST` written out is `ScalarUnfit` (an internal error naming the field, not the value)."""
     if isinstance(value, str):
         try:
             value = Decimal(value)
         except InvalidOperation:
             raise TypeError("Expected a Decimal") from None
     if isinstance(value, Decimal) and value.is_finite():
+        if decimal_text_length(value) > DECIMAL_TEXT_MOST:
+            raise ScalarUnfit("Decimal")
         return format(value, "f")
     raise TypeError(f"Expected a Decimal, got {type(value).__name__}")
 

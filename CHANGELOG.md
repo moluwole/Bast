@@ -253,6 +253,12 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   may hold at most 131,072 containers plus decimals (counted outside its strings); past that it is refused (REST
   422 `validation_error`, MCP `-32602`, a WebSocket call error, "The request body holds too many values to read its decimals exactly"),
   never read through a float. GraphQL still refuses a float, and the schemas still document a decimal string.
+- **A `Decimal` is at most 1,000 characters written out** (17tnw2bujnp), sign and point included, computed from
+  its digits and exponent without writing it: an input past it is refused on every door (`validation_error`;
+  GraphQL's scalar `bad_request`), and a result past it is an `internal_error`, neither repeating the value. Before,
+  a 10-byte `1E+5000000` was echoed as 5,000,001 characters.
+- **A GraphQL `Decimal` result that is a float fails its field with `internal_error`** (17tnw2bujnp): it was a
+  `String` and wrote the float.
 - **MCP tool schemas give a `Decimal` as `{"type": "string", "format": "decimal"}`** (17tnw2bujnp), in input
   and output schemas, where the input schema was `anyOf [number, string]`.
 - **GraphQL `Int` refusals name the argument or variable, not the value** (17tnw2bujnp): every value an `Int`

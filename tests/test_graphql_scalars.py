@@ -522,3 +522,30 @@ async def test_warning_with_only_graphql_door(
     finally:
         await app.database.engine.dispose()
         bast_db.reset()
+
+
+async def test_a_decimal_variable_integer_past_64_bits_is_read_exactly(client: httpx.AsyncClient) -> None:
+    """The GraphQL door decodes a request with the standard library's `json` (Strawberry's), which keeps an integer
+    past 64 bits exact: a `Decimal` variable reads it as the integer it is, as a string and a literal are."""
+    big = 123456789012345678901234
+    for sent in (big, str(big)):
+        variable = await gql(client, "mutation($v: Decimal!) { echoDecimal(value: $v) }", v=sent)
+        assert variable["data"]["echoDecimal"] == str(big)
+    literal = await gql(client, f"mutation {{ echoDecimal(value: {big}) }}")
+    assert literal["data"]["echoDecimal"] == str(big)
+
+
+@pytest.mark.parametrize("sent", [10**999, -(10**998)], ids=["1000-digits", "minus-999-digits"])
+async def test_a_decimal_variable_integer_at_the_limit_is_read(client: httpx.AsyncClient, sent: int) -> None:
+    body = await gql(client, "mutation($v: Decimal!) { echoDecimal(value: $v) }", v=sent)
+    assert body["data"]["echoDecimal"] == str(sent)
+
+
+@pytest.mark.parametrize("sent", [10**1000, -(10**999), 7 * 10**4000], ids=["1001-digits", "minus-1000-digits", "4001-digits"])
+async def test_a_decimal_variable_integer_past_the_limit_is_refused(client: httpx.AsyncClient, sent: int) -> None:
+    body = await gql(client, "mutation($v: Decimal!) { echoDecimal(value: $v) }", v=sent)
+    assert body.get("data") is None
+    assert [e["message"] for e in body["errors"]] == [
+        "Variable '$v': a Decimal is at most 1000 characters written out, without an exponent"
+    ]
+    assert "0" * 50 not in str(body)

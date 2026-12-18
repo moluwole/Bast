@@ -371,6 +371,24 @@ new refusals. No column changes, so there is no migration. See
   (`validation_error`; the connection stays open), all with "The request body holds too many values to read
   its decimals exactly", and nothing from the body is repeated. Before, such a body was read through a float. It
   is not a setting: send fewer lines per call, or send the decimals as strings.
+- **A `Decimal` is at most 1,000 characters written out, on every door.** Its length is that of the text a door
+  sends (`1E+3` is `"1000"`, four), sign and point included, and it is computed from the value's digits and
+  exponent without writing it. Before, a 10-byte `"1E+5000000"` echoed by an action was answered with 5,000,001
+  characters, and `1E+999999999` with a gigabyte or a `MemoryError`. An input past the limit is refused: as a
+  string or a JSON number, in a nested model or a list, an `AsString` value, a multipart field, a query
+  parameter, or a WebSocket `call`'s `input`, with 422 `validation_error` (MCP: a tool error), and on GraphQL's
+  `Decimal` scalar with `bad_request`, "Argument 'total': a Decimal is at most 1000 characters written out,
+  without an exponent". The refusal repeats no value. Exactly 1,000 characters is accepted. A result past the
+  limit, a value the action computes, fails with `internal_error`, as any result that does not match its type,
+  and nothing of it is logged. A model's `Decimal` field (18 digits) never comes near it. It is not a setting,
+  and, like the 131,072 limit above, it keeps one request from costing much more than another. `NaN`, `sNaN` and
+  `Infinity` are refused at every door, as before.
+- **A GraphQL `Decimal` result that is a float fails.** An action declared `-> Decimal` that returns a `float`
+  now fails its field with `internal_error`, as REST refuses it. Before, the field was `String` and wrote the
+  float. Return a `Decimal`.
+- **Cached results keep the spelling they were written with until they expire.** An action cached in its JSON
+  form (`cached = Cached(...)`, a result REST sends as JSON) that stored `"1E+3"` before the deploy answers it from
+  the cache until the entry's TTL ends; entries written after it answer `"1000"`. Flush the cache to switch at once.
 - **`Int` refusals have new messages.** Any value an `Int` refuses (out of range, a float such as `1.0` or
   `1.5`, a string such as `"1"`, a boolean) is still `bad_request`, now with "Argument 'count': an Int is a whole
   number from -2147483648 to 2147483647" (or "Variable '$count': ..."). Before, it was graphql-core's own

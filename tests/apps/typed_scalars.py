@@ -7,7 +7,9 @@ one value of each type, `big_int_result` returns a plain `int` that does not fit
 `updated` GraphQL subscription. `echo_decimals` echoes a list of decimals and `float_kinds` names the types a `float` and
 a `dict[str, Any]` parameter receive beside a `Decimal` (REST and MCP read a decimal sent as a JSON number exactly).
 `bigint_or_text`, `bigint_or_int`, `bigint_or_line` and `bigint_pair` hold a `BigInt` in
-a union or a fixed tuple; `bigint_none` answers `None` where a `BigInt` is declared."""
+a union or a fixed tuple; `bigint_none` answers `None` where a `BigInt` is declared.
+`computed_decimal` and `computed_line` answer a decimal they compute, of a given length written out (the
+1,000-character limit)."""
 
 from decimal import Decimal
 from typing import Annotated, Any
@@ -244,3 +246,30 @@ class BigintNone(Action):
 
     async def handle(self, ctx: Context) -> BigInt:
         return None  # pyright: ignore[reportReturnType]  (the mismatch under test)
+
+
+def _sized(length: int, digits: bool) -> Decimal:
+    """A positive `Decimal` whose fixed-point text is `length` characters: `length` ones, or a one and an exponent."""
+    return Decimal("1" * length) if digits else Decimal(f"1E+{length - 1}")
+
+
+class ComputedDecimal(Action):
+    """Answer a decimal the action computes itself, `length` characters written out."""
+
+    policy = "public"
+    tool = True
+    mutates = False
+
+    async def handle(self, ctx: Context, length: int, digits: bool = False) -> Decimal:
+        return _sized(length, digits)
+
+
+class ComputedLine(Action):
+    """Answer a ledger line whose amount the action computes itself, `length` characters written out."""
+
+    policy = "public"
+    tool = True
+    mutates = False
+
+    async def handle(self, ctx: Context, length: int, digits: bool = False) -> LedgerLine:
+        return LedgerLine(minor=1, amount=_sized(length, digits))

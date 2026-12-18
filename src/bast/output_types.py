@@ -394,8 +394,8 @@ class ShapeCheck:
     `ResultMismatch`.
 
     `scan` is the generated checker that also refuses a naive `datetime` (and any `datetime` at a `date`) and a
-    `Decimal` Python spells with an exponent, raising `_Failed`: a value it passes may be written by Pydantic's JSON dump (see
-    `serialization.JsonRenderer`). Unlike `fast`, it may run before Pydantic dumped the value: a value holding
+    `Decimal` Python spells with an exponent or that is too long written out, raising `_Failed`: a value it passes
+    may be written by Pydantic's JSON dump (see `serialization.JsonRenderer`). Unlike `fast`, it may run before Pydantic dumped the value: a value holding
     itself recurses, and anything it raises means "take the other path"."""
 
     __slots__ = ("fast", "output_type", "scan", "slow")
@@ -515,7 +515,8 @@ def bare(tp: Any) -> Any:
 def _generate(root: _Node, plans: dict[type, _Plan], scan: bool) -> Callable[[Any], None]:
     """The plan as Python source, compiled once: one function per object class, its field reads inlined
     (`v.sku is None or v.qty is None`). It raises `_Failed` where the plan refuses; with `scan`, also at a naive
-    `datetime` (any `datetime` at a `date`) and a `Decimal` with an exponent. Returns the root's function itself (the root class's, when the
+    `datetime` (any `datetime` at a `date`) and a `Decimal` with an exponent or longer than the limit
+    (`serialization.DECIMAL_TEXT_MOST`). Returns the root's function itself (the root class's, when the
     root is one), so a call is one call."""
     names: dict[type, str] = {cls: f"_o{index}" for index, cls in enumerate(plans)}
     constants: dict[str, Any] = {
@@ -553,10 +554,14 @@ def _generate(root: _Node, plans: dict[type, _Plan], scan: bool) -> Callable[[An
             case _Stamp(_, day, decimal):
                 lines.append(f"{pad}if {var} is None: raise _Failed")
                 if scan and decimal:  # `str` (Pydantic's JSON) and `decimal_text` (the doors') differ on it
-                    # Inlined, on every request that returns a Decimal: no function of ours, no Decimal method.
+                    from bast.serialization import DECIMAL_TEXT_MOST  # on use: each module takes the other on use
+
+                    # Inlined, on every request that returns a Decimal: no function of ours, no Decimal method. With
+                    # no exponent, `str` is the text written out, so a slice past the limit finds a value too long
+                    # (the slow path refuses it), without a call.
                     lines.append(
                         f"{pad}if ({var}.__class__ is _DECIMAL or isinstance({var}, _DECIMAL)) and "
-                        f"('E' in (_t := str({var})) or 'e' in _t): raise _Failed"
+                        f"('E' in (_t := str({var})) or 'e' in _t or _t[{DECIMAL_TEXT_MOST}:]): raise _Failed"
                     )
                 elif scan and day:
                     lines.append(f"{pad}if isinstance({var}, _DATETIME): raise _Failed")

@@ -355,3 +355,19 @@ async def test_the_too_costly_refusal_in_a_multipart_body_repeats_no_value(
     assert response.json()["error"]["message"] == TOO_COSTLY_MESSAGE
     assert "987654" not in response.text
     assert "987654" not in caplog.text
+
+
+@pytest.mark.parametrize("field", ["_json", "price"])
+async def test_a_multipart_decimal_past_the_limit_is_refused_naming_no_value(client: TestClient, field: str) -> None:
+    """A decimal is at most 1,000 characters written out, in a multipart body too: exactly 1,000 is read, 1,001 refused."""
+    from bast.testing.doors import multipart_body, rest_routes
+
+    view, _, _ = await _member(client)
+    route = rest_routes(client.app)["priced_upload"]
+    for price, status in (("0." + "1" * 998, 200), ("0." + "9876543210" * 99 + "987654321", 422), ("9876543210E+999999999", 422)):
+        sent = '{"price": ' + price + "}" if field == "_json" and "E" not in price else '{"price": "' + price + '"}'
+        fields = [("_json", sent)] if field == "_json" else [("price", price)]
+        body, content_type = multipart_body(fields, [("file", TestFile(CSV, "text/csv", "people.csv"))])
+        response = await view.rest.request(route.method, route.path, content=body, headers={"Content-Type": content_type})
+        assert response.status_code == status, response.text[:300]
+        assert "9876543210" not in response.text

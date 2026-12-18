@@ -163,6 +163,23 @@ strings. A body with no such number outside its strings and no integer too long 
 body and not counted, and so is the body of an action that takes no `Decimal`. An integer too long for 64 bits
 alone sends a body to the exact read, where it is counted.
 
+**A `Decimal` is at most 1,000 characters written out.** The length is that of the text a door sends for it
+(`1E+3` is `"1000"`), sign and point included, and it is computed from the value's digits and exponent
+(`bast.serialization.decimal_text_length`), never by writing it, so `1E+999999999` is refused as fast as `1E+1001`.
+Exactly 1,000 is accepted and 1,001 refused (`DECIMAL_TEXT_MOST`), on the way in and on the way out:
+
+- **An input** past it is a validation error that repeats no value: on REST (a JSON body, a multipart field, a
+  query parameter), MCP and the WebSocket's `call`, 422 `validation_error` (MCP's tool error, the WebSocket's
+  call error) with "A Decimal is at most 1000 characters written out, without an exponent" at its location in
+  `details`. The check is the pipeline's, after validation, for every `Decimal` of the input: a nested model, a list,
+  an `AsString` value. GraphQL's `Decimal` scalar refuses it first, `bad_request` naming the argument or variable.
+  A call from code (`via="internal"`) or a job is the app's own input and is not checked.
+- **A result** past it (a value the action computes) is an `internal_error`, as any result that does not match
+  its declared type (`ResultMismatch`, naming no value), on every door.
+
+A model's `Decimal` field never comes near it (18 digits). Like the exact read's limit, it is not a setting: it
+keeps one request from costing far more than another. `NaN`, `sNaN` and `Infinity` are refused on the way in.
+
 ## REST
 
 Every route is under `/api`. `{plural}` and `{name}` are kebab-cased (`order_items` becomes

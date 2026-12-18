@@ -522,11 +522,13 @@ async def test_mcp_refuses_a_body_too_costly_to_read_exactly(client: TestClient)
 
 
 @pytest.mark.parametrize(
-    ("via", "walked"), [("rest", True), ("tool", True), ("websocket", True), ("internal", False), ("graphql", False)]
+    ("via", "walked"), [("rest", True), ("tool", True), ("websocket", True), ("graphql", True), ("internal", False)]
 )
-async def test_only_rest_and_mcp_calls_walk_for_json_numbers(
+async def test_only_client_doors_walk_a_decimal_input(
     client: TestClient, via: Via, walked: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """REST, MCP and the WebSocket walk for `JsonNumber`s, and every client door for a `Decimal` past the limit
+    (GraphQL's `AsString` is a `String` its scalar does not check); a call from code is the app's own input."""
     from bast import pipeline
 
     calls: list[object] = []
@@ -762,3 +764,134 @@ async def test_list_filter_on_an_as_string_field_every_door(client: TestClient, 
         (await client.call("create_ledger", {"minor": "1", "amount": "1", "shown": shown}, via=via)).ok()
     found = (await client.call("list_ledgers", {"shown": "2.50"}, via=via)).ok()
     assert [row["shown"] for row in found["items"]] == ["2.50"]
+
+
+# --- a Decimal is at most 1,000 characters written out -------------------------------------------------------------
+
+CLIENT_DOORS: tuple[Via, ...] = ("rest", "graphql", "tool", "websocket")
+AT_LIMIT = ["1" * 1000, "1E+999", "-1E+998", "0." + "1" * 998, "-0." + "0" * 996 + "1"]
+PAST_LIMIT = ["9876543210" * 100 + "1", "9876543210E+991", "-9876543210E+990", "0." + "9876543210" * 99 + "987654321",
+              "9876543210E+999999999", "-9876543210E-999999999"]
+
+
+def _refused_naming_no_value(result: Result, via: Via) -> None:
+    result.assert_error("bad_request" if via == "graphql" else "validation_error")
+    shown = f"{result.message} {result.details} {result.raw.text if result.raw is not None else ''}"
+    assert "9876543210" not in shown and "E+99" not in shown
+
+
+@pytest.mark.parametrize("via", CLIENT_DOORS)
+async def test_a_decimal_input_at_the_limit_is_read(client: TestClient, via: Via) -> None:
+    for text in AT_LIMIT:
+        assert len(format(Decimal(text), "f")) == 1000
+        assert (await client.call("echo_decimal", {"value": text}, via=via)).ok() == format(Decimal(text), "f"), text
+
+
+@pytest.mark.parametrize("via", CLIENT_DOORS)
+async def test_a_decimal_input_past_the_limit_is_refused_naming_no_value(
+    client: TestClient, via: Via, caplog: pytest.LogCaptureFixture
+) -> None:
+    import time
+
+    caplog.set_level("DEBUG")
+    for text in PAST_LIMIT:
+        started = time.perf_counter()
+        _refused_naming_no_value(await client.call("echo_decimal", {"value": text}, via=via), via)
+        assert time.perf_counter() - started < 1, text
+    assert "9876543210" not in caplog.text
+
+
+@pytest.mark.parametrize("via", CLIENT_DOORS)
+async def test_a_long_decimal_is_refused_in_a_list_a_nested_model_and_as_a_string(client: TestClient, via: Via) -> None:
+    long, fits = PAST_LIMIT[0], AT_LIMIT[0]
+    assert (await client.call("echo_decimals", {"values": ["1", fits]}, via=via)).ok() == ["1", fits]
+    _refused_naming_no_value(await client.call("echo_decimals", {"values": ["1", long]}, via=via), via)
+    assert (await client.call("entry", {"item": {"minor": "1", "amount": fits}}, via=via)).ok()["amount"] == fits
+    _refused_naming_no_value(await client.call("entry", {"item": {"minor": "1", "amount": long}}, via=via), via)
+    assert (await client.call("echo_shown", {"value": fits}, via=via)).ok() == fits
+    shown = await client.call("echo_shown", {"value": long}, via=via)  # GraphQL `String`: refused by the action's input
+    shown.assert_error("validation_error")
+    assert "9876543210" not in f"{shown.message} {shown.details} {shown.raw.text if shown.raw is not None else ''}"
+
+
+@pytest.mark.parametrize("via", CLIENT_DOORS)
+@pytest.mark.parametrize("text", ["NaN", "-NaN", "sNaN", "Infinity", "-Infinity", "inf"])
+async def test_a_decimal_that_is_not_finite_is_refused(client: TestClient, via: Via, text: str) -> None:
+    (await client.call("echo_decimal", {"value": text}, via=via)).assert_error(
+        "bad_request" if via == "graphql" else "validation_error"
+    )
+    (await client.call("echo_shown", {"value": text}, via=via)).assert_error("validation_error")
+
+
+@pytest.mark.parametrize(
+    "body", [b'{"value": 0.' + b"1" * 998 + b"}", b'{"value": -0.' + b"0" * 996 + b"1}"], ids=["fraction", "negative"]
+)
+async def test_a_decimal_number_at_the_limit_is_read_on_rest_mcp_and_the_websocket(client: TestClient, body: bytes) -> None:
+    """A JSON number reaches the limit with a fraction only: an integer of 1,000 digits is past a float's range, which
+    the JSON reader refuses before (`bast._json`)."""
+    text = body.decode().removeprefix('{"value": ').removesuffix("}")
+    response = await _rest_raw(client, "echo_decimal", body)
+    assert response.status_code == 200, response.text[:300]
+    assert response.json() == text
+    assert _tool_answer(await _tool_raw(client, "echo_decimal", body)) == text
+    async with client.websocket() as socket:
+        assert (await _ws_answer(socket, "echo_decimal", body))["data"] == text
+
+
+async def test_a_decimal_number_past_the_limit_is_refused_on_rest_mcp_and_the_websocket(client: TestClient) -> None:
+    body = b'{"value": 0.' + b"9876543210" * 99 + b"987654321}"
+    response = await _rest_raw(client, "echo_decimal", body)
+    assert response.status_code == 422, response.text[:300]
+    assert "9876543210" not in response.text
+    tool = await _tool_raw(client, "echo_decimal", body)
+    assert "9876543210" not in tool.text and tool.json()["result"]["isError"]
+    async with client.websocket() as socket:
+        answer = await _ws_answer(socket, "echo_decimal", body)
+    assert answer["type"] == "error" and answer["error"]["code"] == "validation_error"
+    assert "9876543210" not in str(answer)
+
+
+async def test_a_decimal_query_parameter_past_the_limit_is_refused(client: TestClient) -> None:
+    """A query parameter (`list_ledgers`' `amount` filter) is read as text, then checked as any input."""
+    fits = await client.rest.get("/api/ledgers", params={"amount": "1.25"})
+    assert fits.status_code == 200, fits.text
+    for text in PAST_LIMIT:
+        past = await client.rest.get("/api/ledgers", params={"amount": text})
+        assert past.status_code == 422, past.text[:300]
+        assert "9876543210" not in past.text
+
+
+async def test_a_graphql_decimal_literal_past_the_limit_is_refused(client: TestClient) -> None:
+    import json
+
+    at = await client.graphql(f'mutation {{ echoDecimal(value: "{AT_LIMIT[1]}") }}')
+    assert at["data"]["echoDecimal"] == "1" + "0" * 999
+    for literal in (f'"{PAST_LIMIT[1]}"', "1" + "0" * 1000):
+        past = await client.graphql(f"mutation {{ echoDecimal(value: {literal}) }}")
+        assert past.get("data") is None
+        assert [e["extensions"]["code"] for e in past["errors"]] == ["bad_request"]
+        assert "9876543210" not in json.dumps(past) and "0" * 50 not in json.dumps(past)
+
+
+@pytest.mark.parametrize("action", ["computed_decimal", "computed_line"])
+@pytest.mark.parametrize("digits", [False, True], ids=["exponent", "digits"])
+@pytest.mark.parametrize("via", CLIENT_DOORS)
+async def test_a_computed_decimal_past_the_limit_is_an_internal_error(
+    client: TestClient, via: Via, action: str, digits: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level("DEBUG")
+    at = (await client.call(action, {"length": 1000, "digits": digits}, via=via)).ok()
+    assert len(at if action == "computed_decimal" else at["amount"]) == 1000
+    past = await client.call(action, {"length": 1001, "digits": digits}, via=via)
+    past.assert_error("internal_error")
+    shown = f"{past.message} {past.details} {past.raw.text if past.raw is not None else ''}"
+    assert "1" * 50 not in shown and "0" * 50 not in shown and "E+1000" not in shown
+    assert "1" * 50 not in caplog.text and "0" * 50 not in caplog.text and "E+1000" not in caplog.text
+
+
+@pytest.mark.parametrize("action", ["computed_decimal", "computed_line"])
+async def test_a_computed_decimal_past_the_limit_is_refused_in_code(client: TestClient, action: str) -> None:
+    from bast.serialization import ResultMismatch
+
+    with pytest.raises(ResultMismatch):
+        await client.call(action, {"length": 1001}, via="internal")

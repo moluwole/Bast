@@ -33,6 +33,7 @@ import asyncio
 import dataclasses
 import logging
 from collections.abc import Awaitable, Callable, Mapping
+from decimal import Decimal
 from typing import Any, Final, Literal, cast
 
 from pydantic import BaseModel, ValidationError
@@ -45,7 +46,7 @@ from bast.actions import ActionSpec, runs_with
 from bast._context import NOTHING, Actor, Context, Via, open_context, owned_by_job
 from bast.errors import BastError, ConfigurationError, FollowUp, InvalidInput, NotFound, PolicyDenied
 from bast.events import dispatch
-from bast.serialization import CHECKING_RENDERERS, declared_check
+from bast.serialization import CHECKING_RENDERERS, DECIMAL_TEXT_MOST, declared_check, decimal_text_length
 from bast.hooks import AuditRecord, OrganizationNotFound, get_hooks
 from bast.uploads.resolve import audit_forms, resolve_uploads, stored_audit_forms
 from bast.uploads.upload import JOB_CONTEXT
@@ -128,8 +129,10 @@ async def run_action(
         details = exc.errors(include_url=False, include_context=False, include_input=False)
     if validated is None:  # raised outside the `except`, so the exception has no __context__ (the input values)
         raise InvalidInput(details=details)
-    if spec.takes_decimal and via in _EXACT_DOORS:  # read exactly: a `Decimal` has its number; anything else, a float
-        _plain_floats(validated)
+    if spec.takes_decimal and via in _CLIENT_DOORS:  # each `Decimal` fits the limit; each `JsonNumber` left, a float
+        too_long = _read_numbers(validated)
+        if too_long is not None:
+            raise InvalidInput(details=[too_long])
     if spec.organization_argument is not None:
         await _check_organization_argument(spec, validated, actor, organization_id, via, credential, client_address)
     # The audited inputs, as received (dumped before `handle` can touch them); with no audit
@@ -602,38 +605,75 @@ async def _write_audit(
     )
 
 
-_EXACT_DOORS: Final = ("rest", "tool", "websocket")
-"""The doors that read a decimal-taking action's JSON exactly (`bast._json.JsonNumber`): REST, MCP and the realtime
-WebSocket's `call`. No other door or caller hands an action a `JsonNumber`, so no other walks its input."""
+_CLIENT_DOORS: Final = ("rest", "graphql", "tool", "websocket", "page")
+"""The doors whose callers send a decimal-taking action's input: each `Decimal` in it is checked against the limit
+(`serialization.DECIMAL_TEXT_MOST`). REST, MCP and the realtime WebSocket's `call` read its JSON exactly
+(`bast._json.JsonNumber`); no other door or caller hands an action a `JsonNumber`. A job's or code's input is the
+app's own: not walked."""
+
+
+class _TooLong(Exception):  # noqa: N818  (not an error a caller sees: the walk's way out, with where)
+    """A `Decimal` past the limit, met by `_plain_floats`: `where` holds its location, innermost first."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.where: list[str | int] = []
+
+
+def _read_numbers(validated: BaseModel) -> dict[str, Any] | None:
+    """`_plain_floats` on a validated input, in place: None, or, for a `Decimal` longer than the limit written out,
+    the validation error's detail that names where it is and no part of it."""
+    try:
+        _plain_floats(validated)
+    except _TooLong as exc:
+        return {"type": "value_error", "loc": tuple(reversed(exc.where)), "msg": f"Value error, {DECIMAL_TOO_LONG}"}
+    return None
+
+
+DECIMAL_TOO_LONG: Final = f"A Decimal is at most {DECIMAL_TEXT_MOST} characters written out, without an exponent"
 
 
 def _plain_floats(value: Any) -> Any:
     """`value` with each `JsonNumber` left in it (where the input takes anything: `Any`, `dict[str, Any]`) made the
     plain float `loads` reads, in place in models, dataclasses, dicts and lists; a tuple or a set is made again (a
     named tuple, or another subclass, is left as it is). A `float` field already holds a plain float, and a `Decimal`
-    its number exactly."""
+    its number exactly: one longer than `DECIMAL_TEXT_MOST` written out raises `_TooLong` (its length computed, never
+    written: `decimal_text_length`)."""
     if type(value) is JsonNumber:
         return float(value)
-    if isinstance(value, BaseModel):
-        fields = cast(dict[str, Any], value.__dict__)
-        for name, item in fields.items():
-            fields[name] = _plain_floats(item)
-        extra = value.__pydantic_extra__
-        if extra:
-            for name, item in extra.items():
-                extra[name] = _plain_floats(item)
-    elif isinstance(value, dict):
-        mapping = cast(dict[Any, Any], value)
-        for key, item in mapping.items():
-            mapping[key] = _plain_floats(item)
-    elif isinstance(value, list):
-        items = cast(list[Any], value)
-        for at, item in enumerate(items):
-            items[at] = _plain_floats(item)
-    # A tuple or set subclass under `Any` keeps its `JsonNumber`s: harmless, each equal to the float `loads` reads.
-    elif type(value) in (tuple, set, frozenset):  # not a named tuple, which is made from its fields
-        return type(value)(_plain_floats(item) for item in cast(tuple[Any, ...], value))
-    elif dataclasses.is_dataclass(value) and not isinstance(value, type):
-        for field in dataclasses.fields(value):
-            object.__setattr__(value, field.name, _plain_floats(getattr(value, field.name)))
+    if isinstance(value, Decimal):
+        if decimal_text_length(value) > DECIMAL_TEXT_MOST:
+            raise _TooLong
+        return value
+    key: str | int = ""
+    try:
+        if isinstance(value, BaseModel):
+            fields = cast(dict[str, Any], value.__dict__)
+            for key, item in fields.items():
+                fields[key] = _plain_floats(item)
+            extra = value.__pydantic_extra__
+            if extra:
+                for key, item in extra.items():
+                    extra[key] = _plain_floats(item)
+        elif isinstance(value, dict):
+            mapping = cast(dict[Any, Any], value)
+            for key, item in mapping.items():
+                mapping[key] = _plain_floats(item)
+        elif isinstance(value, list):
+            items = cast(list[Any], value)
+            for key, item in enumerate(items):
+                items[key] = _plain_floats(item)
+        # A tuple or set subclass under `Any` keeps its `JsonNumber`s: harmless, each equal to the float `loads` reads.
+        elif type(value) in (tuple, set, frozenset):  # not a named tuple, which is made from its fields
+            made: list[Any] = []
+            for key, item in enumerate(cast(tuple[Any, ...], value)):
+                made.append(_plain_floats(item))
+            return type(value)(made)
+        elif dataclasses.is_dataclass(value) and not isinstance(value, type):
+            for field in dataclasses.fields(value):
+                key = field.name
+                object.__setattr__(value, key, _plain_floats(getattr(value, key)))
+    except _TooLong as exc:
+        exc.where.append(key)
+        raise
     return cast(Any, value)

@@ -389,8 +389,17 @@ new refusals. No column changes, so there is no migration. See
   `Order.total is a 64-bit int shown as GraphQL Int (32 bits): declare it bast.types.BigInt, or Int32 to
   accept the limit`. The app still starts. Declare the field `BigInt` if it can pass 2,147,483,647: it is then
   the GraphQL `BigInt` scalar, and a string of digits on REST and MCP too, so their clients change as well. Or
-  declare it `Annotated[int, Int32]`, which changes nothing but the warning. `id`, `organization_id`, a
-  relation's `<name>_id`, hidden fields, and `BigInt` and `Int32` fields are not named.
+  declare it `Annotated[int, Int32]`, which silences the warning and refuses a value outside 32 bits (next
+  bullet). `id`, `organization_id`, a relation's `<name>_id`, hidden fields, and `BigInt` and `Int32` fields
+  are not named.
+- **An `Int32` field or parameter refuses a value outside 32 bits, on every door.** A model field or an action
+  parameter declared `Annotated[int, Int32]` takes -2,147,483,648 to 2,147,483,647 only: past either end, REST,
+  MCP, the WebSocket, a call from code and a queued job refuse it with `validation_error` ("An Int32 is a whole
+  number from -2147483648 to 2147483647", repeating no value), as GraphQL's `Int` already did. So a stored row
+  can never break a GraphQL read of that field. Before, those doors stored any 64-bit value. A row stored past
+  the range before the deploy still reads on REST, and still fails that field on GraphQL: find such rows with a
+  query, and declare the field `BigInt` if they are real. Its MCP input schema gains `minimum` and `maximum`. A
+  plain `int` is unchanged.
 
 **One type, three doors.** Every door's schema documents a `Decimal` as a decimal string: GraphQL's `Decimal`
 scalar and MCP's `{"type": "string", "format": "decimal"}` (REST publishes no schema). Send `"12.50"`. They

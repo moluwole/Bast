@@ -2,12 +2,13 @@
 
 This module owns three rows of the type table. `BigInt` is a 64-bit integer (`-2**63` to `2**63 - 1`): a
 Python `int` in code, and a base-10 string in JSON and GraphQL, because a JSON number loses integers past
-`2**53`. `Int32` marks an `int` field as a 32-bit integer (`-2**31` to `2**31 - 1`). `AsString` marks a field
-whose value is carried as a string. `AsString` is the one explicit conversion: nothing else turns a number
-into a string, and no door does it silently.
+`2**53`. `Int32` marks an `int` field as a 32-bit integer (`-2**31` to `2**31 - 1`), and refuses any other on
+the way in. `AsString` marks a field whose value is carried as a string. `AsString` is the one explicit
+conversion: nothing else turns a number into a string, and no door does it silently.
 
-`Int32` and `AsString` are markers: `Annotated[int, Int32]`. They carry no behaviour here; a door reads one
-with `api_marker`. Their names are provisional and live only in this module.
+`Int32` and `AsString` are markers: `Annotated[int, Int32]`, read by a door with `api_marker`. `AsString` carries
+no behaviour here; `Int32` also checks the range when Pydantic validates the value. Their names are provisional
+and live only in this module.
 
 This module imports no engine.
 """
@@ -109,8 +110,40 @@ class BigIntSpec(ApiMarker):
         return {"type": "string", "format": "int64", "pattern": r"^-?[0-9]+$"}
 
 
+INT32_RULE: Final = f"An Int32 is a whole number from {INT32_MIN} to {INT32_MAX}"
+
+
+def _refuse_stand_in(value: object, handler: ValidatorFunctionWrapHandler) -> int:
+    if isinstance(value, _Refused):
+        raise ValueError(value.reason)  # noqa: TRY004 (Pydantic turns a ValueError into the refusal)
+    return handler(value)
+
+
+def _validate_int32(value: object, handler: ValidatorFunctionWrapHandler) -> int:
+    number: int = handler(value)  # Pydantic's own `int` rules first (a string of digits in lax mode, never a float part)
+    if INT32_MIN <= number <= INT32_MAX:
+        return number
+    return handler(_Refused(INT32_RULE))  # raises: the error then names the stand-in, not the value
+
+
+@dataclass(frozen=True)
+class Int32Spec(ApiMarker):
+    """The `ApiMarker` of `Int32`, which also teaches Pydantic to refuse an `int` outside 32 bits on the way in, on
+    every input door (a model field and an action parameter alike), so a stored value always fits GraphQL's `Int`.
+    The refusal holds no part of the value."""
+
+    kind: Literal["bigint", "int32", "string"] = "int32"
+
+    def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> CoreSchema:
+        inner = core_schema.no_info_wrap_validator_function(_refuse_stand_in, handler(source))
+        return core_schema.no_info_wrap_validator_function(_validate_int32, inner)
+
+    def __get_pydantic_json_schema__(self, schema: CoreSchema, handler: GetJsonSchemaHandler) -> JsonSchemaValue:
+        return {**handler(schema), "minimum": INT32_MIN, "maximum": INT32_MAX}
+
+
 BigInt: TypeAlias = Annotated[int, BigIntSpec()]  # noqa: UP040 (`api_marker` reads an `Annotated`, not a `type` alias)
-Int32: Final = ApiMarker("int32")
+Int32: Final = Int32Spec()
 AsString: Final = ApiMarker("string")
 
 

@@ -17,7 +17,7 @@ from pydantic import (
 
 from bast._redaction import MODEL_TAG
 from bast.models.fields import DECIMAL_PRECISION, DECIMAL_SCALE, FieldSpec
-from bast.types import AsString, BigInt
+from bast.types import AsString, BigInt, Int32
 
 if TYPE_CHECKING:
     from bast.models.base import Model
@@ -45,7 +45,8 @@ def input_type(spec: FieldSpec, model: "type[Model] | None" = None) -> Any:
     disagree: a bounded `str` carries its `max_length`, a `Decimal` the column's precision and
     scale, a `datetime` must be timezone-aware, and a belongs-to's `<name>_id` of `model` names its
     target as the target's records are named (`bast.models.ids.record_ref`: its public id when it has one).
-    A field declared `AsString` keeps its marker, for the GraphQL door to read.
+    A field declared `AsString` keeps its marker, for the GraphQL door to read; one declared `Int32` keeps its
+    marker, which refuses a value outside 32 bits.
     """
     tp: Any = BigInt if spec.api_type == "bigint" else spec.python_type
     relation = None if model is None or spec.relation is None else model.__bast__.relations.get(spec.relation)
@@ -62,6 +63,8 @@ def input_type(spec: FieldSpec, model: "type[Model] | None" = None) -> Any:
         tp = Annotated[str, Field(max_length=spec.max_length)]
     if spec.api_type == "string":
         tp = Annotated[tp, AsString]
+    elif spec.api_type == "int32":  # refused outside 32 bits, so a stored value always fits GraphQL's `Int`
+        tp = Annotated[tp, Int32]
     return tp | None if spec.nullable else tp
 
 

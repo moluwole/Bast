@@ -8,12 +8,13 @@ from collections.abc import AsyncIterator
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, TypedDict
+from typing import Annotated, Any, TypedDict
 
 import pytest
 from pydantic import BaseModel
 
 from bast import Bast, BigInt
+from bast.types import Int32
 from bast.database import engine as bast_db
 from bast.settings import Settings
 from bast.testing import Result, TestClient
@@ -135,6 +136,9 @@ async def test_mcp_schemas(client: TestClient) -> None:
     create = tools["create_ledger"]["inputSchema"]
     created = create["$defs"]["LedgerInput"]["properties"] if "$defs" in create else create["properties"]
     assert _without_title(created["amount"]) == DECIMAL_SCHEMA
+    int32 = {"type": "integer", "minimum": -(2**31), "maximum": 2**31 - 1}
+    assert _without_title(tools["echo_small"]["inputSchema"]["properties"]["value"]) == int32
+    assert {key: created["small"][key] for key in ("minimum", "maximum")} == {"minimum": -(2**31), "maximum": 2**31 - 1}
     assert "outputSchema" not in tools["get_ledger"]  # a record is no object output: no structured content
 
 
@@ -915,3 +919,68 @@ async def test_a_computed_decimal_past_the_limit_is_refused_in_code(client: Test
 
     with pytest.raises(ResultMismatch):
         await client.call(action, {"length": 1001}, via="internal")
+
+
+# --- an Int32 refuses a value outside 32 bits on every input door ---------------------------------------------------
+
+INT32_LIMITS = (-(2**31), 2**31 - 1)
+INT32_PAST = (-(2**31) - 1, 2**31)
+
+
+def _repeats(text: str, value: int) -> bool:
+    """Whether `text` holds `value` as a number of its own (the rule's `-2147483648` does not hold `2147483648`)."""
+    import re
+
+    return re.search(rf"(?<![\d-]){re.escape(str(value))}(?!\d)", text) is not None
+
+
+def _int32_refused(result: Result, via: Via, value: int) -> None:
+    result.assert_error("bad_request" if via == "graphql" else "validation_error")
+    shown = f"{result.message} {result.details} {result.raw.text if result.raw is not None else ''}"
+    assert not _repeats(shown, value), shown
+
+
+@pytest.mark.parametrize("via", ALL_DOORS)
+async def test_an_int32_parameter_takes_its_limits_and_refuses_past_them(client: TestClient, via: Via) -> None:
+    for value in INT32_LIMITS:
+        assert (await client.call("echo_small", {"value": value}, via=via)).ok() == value
+    for value in INT32_PAST:
+        _int32_refused(await client.call("echo_small", {"value": value}, via=via), via, value)
+
+
+@pytest.mark.parametrize("via", ["rest", "tool", "websocket", "internal"])
+async def test_an_int32_model_field_takes_its_limits_and_refuses_past_them(client: TestClient, via: Via) -> None:
+    made: dict[str, Any] = {}
+    for value in INT32_LIMITS:
+        made = (await client.call("create_ledger", {"minor": "1", "amount": "1", "small": value}, via=via)).ok()
+        assert made["small"] == value
+    for value in INT32_PAST:
+        _int32_refused(await client.call("create_ledger", {"minor": "1", "amount": "1", "small": value}, via=via), via, value)
+        _int32_refused(await client.call("update_ledger", {"ledger_id": made["id"], "small": value}, via=via), via, value)
+    assert (await client.call("get_ledger", {"ledger_id": made["id"]}, via=via)).ok()["small"] == INT32_LIMITS[1]
+
+
+async def test_an_int32_job_input_is_refused_past_its_limits(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A job's inputs are validated when it is queued (`bast.jobs.job._prepare`), by the same input model."""
+    from bast.errors import InvalidInput
+    from bast.jobs import job as jobs
+    from bast.jobs.job import Job
+
+    class SmallJob(Job):
+        """Take an `Int32`."""
+
+        policy = "public"
+
+        async def handle(self, ctx: Any, value: Annotated[int, Int32]) -> None: ...
+
+    def runs(spec: Any, features: Any) -> bool:
+        return True
+
+    monkeypatch.setattr(jobs, "runs_with", runs)
+    for value in INT32_LIMITS:
+        validated: Any = jobs._prepare(SmallJob, {"value": value})[1]  # pyright: ignore[reportPrivateUsage]
+        assert validated.value == value
+    for value in INT32_PAST:
+        with pytest.raises(InvalidInput) as caught:
+            jobs._prepare(SmallJob, {"value": value})  # pyright: ignore[reportPrivateUsage]
+        assert not _repeats(f"{caught.value} {caught.value.details}", value)

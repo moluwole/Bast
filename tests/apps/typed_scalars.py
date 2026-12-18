@@ -9,7 +9,7 @@ a `dict[str, Any]` parameter receive beside a `Decimal` (REST and MCP read a dec
 `bigint_or_text`, `bigint_or_int`, `bigint_or_line` and `bigint_pair` hold a `BigInt` in
 a union or a fixed tuple, `bigint_by_name` in a dict, and `bigint_tallied` in the dict and union fields of a result
 class; `bigint_none` answers `None` where a `BigInt` is declared.
-`computed_decimal` and `computed_line` answer a decimal they compute, of a given length written out (the
+`echo_small` echoes an `Annotated[int, Int32]`. `computed_decimal` and `computed_line` answer a decimal they compute, of a given length written out (the
 1,000-character limit)."""
 
 from decimal import Decimal
@@ -93,6 +93,16 @@ class EchoBigints(Action):
 
     async def handle(self, ctx: Context, values: list[BigInt]) -> list[BigInt]:
         return values
+
+
+class EchoSmall(Action):
+    """Answer the `Int32` sent."""
+
+    policy = "public"
+    tool = True
+
+    async def handle(self, ctx: Context, value: Annotated[int, Int32]) -> int:
+        return value
 
 
 class EchoInt(Action):

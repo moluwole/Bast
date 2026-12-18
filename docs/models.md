@@ -155,8 +155,10 @@ class Ledger(Model):
   underscores, an exponent and a number outside 64 bits are refused without repeating the value. Its JSON
   Schema (the MCP tool schemas) is `{"type": "string", "format": "int64", "pattern": "^-?[0-9]+$"}`. It also
   works on an action's parameters and results (`-> BigInt`, `list[BigInt]`, a field of a result class).
-- **`Annotated[int, Int32]`** changes nothing on the wire. It says the field fits 32 bits, so the start-up
-  warning below does not name it.
+- **`Annotated[int, Int32]`** says the field fits 32 bits, so the start-up warning below does not name it, and
+  holds it to that: a value outside -2,147,483,648 to 2,147,483,647 is refused on every door (`validation_error`,
+  repeating no value), on a model field and an action parameter alike, so a stored row always fits GraphQL's
+  `Int`. It is a number on the wire, as an `int` is; its JSON Schema adds `minimum` and `maximum`.
 - **`Annotated[Decimal, AsString]`** shows a `Decimal` as a GraphQL `String` instead of the `Decimal`
   scalar, for a client whose tooling has no custom scalars: in the field, in create and update, and in the list
   filter alike (the action still gets a `Decimal`). REST, MCP and the WebSocket send it as they send any `Decimal`.

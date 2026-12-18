@@ -24,6 +24,8 @@ Import these from `bast.auth` (the `auth` feature).
 
 ::: bast.auth.credentials.CredentialStep
 
+::: bast.auth.credentials.credential_refusal
+
 ::: bast.auth.actions.ListApiKeys
 
 ::: bast.auth.actions.Login

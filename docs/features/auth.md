@@ -626,10 +626,44 @@ Where the steps run:
   once when the app emits `bast.events.CREDENTIALS_CHANGED` for the user, as `EndSession` above does. Until
   then its subscriptions keep delivering.
 - **Public actions.** They still resolve the credential and refuse a bad or expired one; they run in no
-  organization.
+  organization. A step can opt out of that refusal: see [A refused credential as anonymous](#a-refused-credential-as-anonymous).
 - **The test client.** `client.call(..., via=...)` runs the same steps on every door, `internal` included,
   so a test signs in with the app's own token as a real caller would.
 - **Not the [page door](sign-in.md),** which keeps its own cookie sign-in.
+
+### A refused credential as anonymous
+
+By default, a credential a step refuses ends the request on every action, public ones included. So a client still
+holding a stale token cannot call `login` until it drops the token. A step that sets `refusal_is_anonymous = True`
+changes that for its own refusals:
+
+```python
+class Sessions:
+    refusal_is_anonymous = True  # True or False; anything else is refused when the app is built
+
+    async def authenticate(self, headers: Mapping[str, str]) -> Credential | None:
+        ...  # raises Unauthenticated / CredentialExpired exactly as before
+```
+
+- **The caller is anonymous.** When the step raises `Unauthenticated` (`CredentialExpired` and the app's own
+  subclasses included), the request goes on as an anonymous caller and keeps the refusal. No later step is asked,
+  `BUILTIN_CREDENTIALS` included. Any other exception the step raises is still a 500.
+- **What anonymous may run, runs.** Public actions (`Login`, `Register`, `RequestPasswordReset`) run as for a
+  request with no credential.
+- **Everything else answers the kept refusal.** A policy that refuses the anonymous caller answers the step's own
+  error, with its code, message and 401, in place of `forbidden`. So does an organization header. The client sees
+  exactly what it sees without the opt-in. A policy that raises an error of its own keeps it. The audit log
+  records it as without the opt-in: "denied" as `Unauthenticated`, with none of the inputs.
+- **Reading the mark.** `ctx.credential_refusal` in an action, and `bast.auth.credential_refusal()` in a policy
+  (or an action), give the kept refusal: `refusal.code` tells `session_expired` from `unauthenticated`. Both are
+  None for every other caller.
+- **On every door.** REST, GraphQL (each field on its own), the MCP tool door and the realtime WebSocket. A socket
+  whose `auth` token is refused opens as anonymous, and its guarded subscriptions answer the kept refusal. A
+  socket that opened signed in never turns anonymous: once its session ends or expires, the re-check closes it
+  with `4441`, or `4440` for `CredentialExpired`, as without the opt-in.
+- **What stays refused.** Bast's own check of the account after a step answered a `Credential` (an inactive user,
+  a user signed out everywhere), a guarded header that no step recognised, and `BUILTIN_CREDENTIALS`. A step that
+  wants a deactivated user's token to read as anonymous refuses it itself.
 
 Bast's own tokens:
 

@@ -5,7 +5,10 @@ one or more `CredentialStep`s. Each looks at the request's headers and answers a
 user's session generation when the credential was issued, and optionally the credential's own id), None ("not
 mine"), or raises: `CredentialExpired` (`session_expired`, 401) for a session of the app's that was valid and has
 run out, so clients can tell "sign in again" from "never signed in"; `Unauthenticated` for anything else it
-refuses; or any `BastError` subclass of the app's with a code of its own. Bast does the rest, exactly as for its
+refuses; or any `BastError` subclass of the app's with a code of its own. A step that sets
+`refusal_is_anonymous = True` has its `Unauthenticated` leave the caller anonymous instead, keeping the refusal
+(`Actor.credential_refusal`, `credential_refusal()`): public actions run, and a policy refusing anonymous answers the
+kept refusal (`bast.policies.check`). Bast does the rest, exactly as for its
 own access tokens: the account must exist, be active and still be in that session generation (so signing out
 everywhere, a password change and a password reset end the app's sessions too); with `organizations`, the user
 must be a member of the organization the request names, and acts with that membership's role; without it, with
@@ -87,7 +90,10 @@ class CredentialStep(Protocol):
         recognise the credential (the next step is asked). For a credential the step recognises and refuses,
         raise `CredentialExpired` (`session_expired`) when it is the app's own session, once valid, past its
         expiry (only once the credential checked out: never for one the caller may never have held), else
-        `Unauthenticated` (or a subclass with a code of the app's)."""
+        `Unauthenticated` (or a subclass with a code of the app's).
+
+        A step class may set `refusal_is_anonymous = True` (a bool; checked when the app is built): its
+        `Unauthenticated` then leaves the request anonymous, carrying the refusal, instead of refusing it."""
         ...
 
 
@@ -148,6 +154,8 @@ class AppCredentialSteps:
     account and the membership in one query, and the fold refuses it if nothing checks it; elsewhere it is
     checked here. Without `organizations`, the account and the user's app-wide roles are checked and loaded
     here, in one query. The caller carries the credential's id (`Caller.credential_id`).
+    A step with `refusal_is_anonymous` that raises `Unauthenticated` ends the chain with an anonymous caller carrying
+    the refusal (`Actor.credential_refusal`, its traceback cleared); no later step is asked.
     `BUILTIN_CREDENTIALS` (last) hands the request to Bast's own step (`builtin`). No step answering: the caller
     it was given (anonymous), unless the request carries an `Authorization` or `X-API-Key` header no step
     recognised (`Unauthenticated`, as Bast's own step refuses a token it cannot read).

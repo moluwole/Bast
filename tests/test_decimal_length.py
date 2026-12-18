@@ -124,3 +124,26 @@ def test_the_walks_quick_bound_never_undercounts() -> None:
     values += [Decimal("1E+999"), Decimal("1E-998"), Decimal("1.1E+999"), Decimal("5E-7"), Decimal("0E+999999999")]
     for value in values:
         assert _written_at_most(value, str(value)) >= decimal_text_length(value), value
+
+
+def test_the_walks_exact_length_of_an_exponent_form_is_the_length_of_the_text() -> None:
+    """`bast.pipeline._written_length`: the written length of a `Decimal` whose `str` has an exponent, read from that
+    `str` and `adjusted()` alone (no `as_tuple()`, never written), equal to `decimal_text_length` for each."""
+    import decimal
+
+    from bast.pipeline import _written_length  # pyright: ignore[reportPrivateUsage]
+
+    rng = random.Random(3039)
+    values = [Decimal(text) for text in EDGES] + _random_decimals(20000)
+    for _ in range(20000):
+        digits = "".join(rng.choice("0123456789") for _ in range(rng.randint(1, 39)))
+        values.append(Decimal(f"{rng.choice(['', '-'])}{digits}E{rng.randint(-1200, 1200)}"))
+    values += [Decimal(text) for text in ("1E+999", "-1E+998", "1E+1000", "-1E+999", "1E-998", "1E-999", "-1E-997",
+                                          "-1E-998", "1E-995", "1.1E+998", "1.1E+999", "0E+999999999", "-0E-999999999",
+                                          "0E-7", "5E-7", "1E+3", "-12.5E-9", "9.99E-6")]
+    for capitals in (1, 0):
+        with decimal.localcontext(capitals=capitals):
+            for value in values:
+                text = str(value)
+                if "E" in text or "e" in text:
+                    assert _written_length(value, text) == decimal_text_length(value), (text, capitals)

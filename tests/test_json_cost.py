@@ -244,11 +244,18 @@ def test_a_body_of_strings_past_the_raw_count_costs_well_within_the_bound(unit: 
     _assert_at_most(CEILING / 2, lambda: _json.loads(body, exact_fractions=True), lambda: _json.loads(nested))
 
 
-@pytest.mark.parametrize("number", [b"0.5", b"1e3", b"5e-7"])
-def test_the_worst_body_the_cap_admits_costs_no_more_than_the_costliest_ordinary_request(number: bytes) -> None:
+@pytest.mark.parametrize(
+    ("first", "number"),
+    [(b"0.5", b"0.5"), (b"1e3", b"1e3"), (b"5e-7", b"5e-7"), (b"1e-995", b"1e-995"), (b"1e300", b"1e-995")],
+    ids=["fraction", "exponent", "small-exponent", "near-limit", "near-limit-after-1e300"],
+)
+def test_the_worst_body_the_cap_admits_costs_no_more_than_the_costliest_ordinary_request(
+    first: bytes, number: bytes
+) -> None:
     """End to end for the input, short of the action: a `list[Decimal]` input of as many numbers as the cap admits
-    (a fraction, or an exponent form, whose `str` keeps its exponent: the walk's slower kind), padded with a string
-    to 1 MiB, decoded exactly, validated into `Decimal`s and walked for their length (`bast.pipeline._read_numbers`),
+    (a fraction, or an exponent form, whose `str` keeps its exponent: the walk's slower kind; `1e-995`, 997
+    characters written out, is past the walk's quick bound and has its length counted; a `1e300` first turns on
+    the decode's check of each number), padded with a string to 1 MiB, decoded exactly, validated into `Decimal`s and walked for their length (`bast.pipeline._read_numbers`),
     against the costliest ordinary 1 MiB request (10-deep chunks, decoded and validated as `Any`). Measured about
     0.6 on an idle arm64 host for each form, the decode half of it (the standard library's, which is about twice
     as slow on CI's x86 runners, #180), validation a third and the walk a fifth: CEILING leaves room for that CPU
@@ -262,7 +269,7 @@ def test_the_worst_body_the_cap_admits_costs_no_more_than_the_costliest_ordinary
     from bast.pipeline import _read_numbers  # pyright: ignore[reportPrivateUsage]
 
     count = _json._EXACT_MOST - 3  # pyright: ignore[reportPrivateUsage]  # the object, the list, and `pad`'s none
-    numbers = b'{"values": [' + b",".join([number] * count) + b'], "pad": "'
+    numbers = b'{"values": [' + b",".join([first] + [number] * (count - 1)) + b'], "pad": "'
     worst = numbers + b"a" * (MiB - len(numbers) - 2) + b'"}'
     nested = _body(MiB, CHUNK, b"1")
     half = _body(len(numbers), CHUNK, b"1")

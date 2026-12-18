@@ -47,7 +47,7 @@ from bast.actions import ActionSpec, runs_with
 from bast._context import NOTHING, Actor, Context, Via, open_context, owned_by_job
 from bast.errors import BastError, ConfigurationError, FollowUp, InvalidInput, NotFound, PolicyDenied
 from bast.events import dispatch
-from bast.serialization import CHECKING_RENDERERS, DECIMAL_TEXT_MOST, declared_check, decimal_text_length
+from bast.serialization import CHECKING_RENDERERS, DECIMAL_TEXT_MOST, declared_check
 from bast.hooks import AuditRecord, OrganizationNotFound, get_hooks
 from bast.uploads.resolve import audit_forms, resolve_uploads, stored_audit_forms
 from bast.uploads.upload import JOB_CONTEXT
@@ -640,13 +640,34 @@ _LEAVES: Final = frozenset({str, int, bool, float, type(None), bytes})
 
 def _too_long(value: Decimal) -> bool:
     """Whether `value` is longer than the limit written out: by its `str` when that has no exponent (then it is the
-    text itself, `bast.serialization.decimal_text`), else computed from its digits (`decimal_text_length`)."""
+    text itself, `bast.serialization.decimal_text`), else by a cheap upper bound (`_written_at_most`) and, past it,
+    the exact length counted from that `str` (`_written_length`)."""
     text = str(value)
     if "E" not in text and "e" not in text:
         return len(text) > DECIMAL_TEXT_MOST
     if _written_at_most(value, text) <= DECIMAL_TEXT_MOST:  # a short `1e3`: no `as_tuple()` for it
         return False
-    return decimal_text_length(value) > DECIMAL_TEXT_MOST
+    return _written_length(value, text) > DECIMAL_TEXT_MOST
+
+
+def _written_length(value: Decimal, text: str) -> int:
+    """The written length (`bast.serialization.decimal_text_length`) of a `Decimal` whose `str` is `text`, in its
+    exponent form `[-]d[.ddd]E±n` (`e` in a context with `capitals=0`): counted from `text` and `adjusted()`, with
+    no `as_tuple()`, and never written."""
+    at = text.find("E")
+    if at < 0:
+        at = text.find("e")
+    sign = 1 if text[0] == "-" else 0
+    mantissa = at - sign  # its characters, the point included
+    count = mantissa - 1 if mantissa > 1 else 1  # its digits
+    exponent = value.adjusted() - count + 1
+    if exponent >= 0:
+        body = 1 if mantissa == 1 and text[sign] == "0" else count + exponent
+    elif count + exponent > 0:
+        body = count + 1
+    else:
+        body = 2 - exponent
+    return body + sign
 
 
 def _written_at_most(value: Decimal, text: str) -> int:

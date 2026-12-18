@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal
 from bast.models.base import Model, register_stamp_target
 from bast.models.fields import field
 from bast.models.soft_delete import SoftDelete
+from bast.models.table_schema import Check
 
 if TYPE_CHECKING:
     from bast._context import Context
@@ -41,6 +42,10 @@ class User(SoftDelete):
     wherever an inactive one is, with the same answer (`bast.auth.models.account_live`); soft-deleting it revokes
     every credential it holds (`_bast_soft_deleted`), and restoring it revokes them again (`_bast_restored`), so
     none comes back however the delete was done: it signs in again.
+
+    `email` is lower-case in the database itself (`ck_users_email_lower`, `email = lower(email)` by the database's
+    own `lower()`): Bast's doors lower-case every address, and the check refuses a row saved directly or written by
+    SQL that is not. SQLite's `lower()` folds ASCII letters only, so there the check holds for ASCII letters only.
     """
 
     email: str = field(unique=True, max_length=320)
@@ -53,6 +58,7 @@ class User(SoftDelete):
     class Meta:
         global_model = True
         requires = ("auth",)
+        checks = (Check("email = lower(email)", name="email_lower"),)
 
     async def _bast_soft_deleted(self, ctx: "Context") -> None:
         """Run by `save()` when this user is flagged soft-deleted, in the same transaction: revoke every

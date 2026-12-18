@@ -478,7 +478,8 @@ def test_global_unique_str_may_use_the_whole_key_limit(length: int, accepted: bo
 
 
 async def test_builtin_unique_keys_behave_identically(database: Database) -> None:
-    """`User.email` and `Organization.slug`: an exact duplicate is refused, a different case is a different value."""
+    """`User.email` and `Organization.slug`: an exact duplicate is refused. A different case is a different slug; a
+    mixed-case email is refused outright (`ck_users_email_lower`)."""
     async with context(actor=system("t"), org=None) as ctx:
         ctx.session.add(Organization(name="Acme", slug="acme"))
         ctx.session.add(User(email="dup@example.com", password_hash="x", name="A"))
@@ -489,10 +490,12 @@ async def test_builtin_unique_keys_behave_identically(database: Database) -> Non
         with pytest.raises(IntegrityError):
             async with context(actor=system("t"), org=None) as ctx:
                 ctx.session.add(build())
+    with pytest.raises(IntegrityError):
+        async with context(actor=system("t"), org=None) as ctx:
+            ctx.session.add(User(email="Dup@example.com", password_hash="z", name="C"))
     async with context(actor=system("t"), org=None) as ctx:
-        ctx.session.add(User(email="Dup@example.com", password_hash="z", name="C"))
         ctx.session.add(Organization(name="Upper", slug="ACME"))
     async with context(actor=system("t"), org=None):
         assert [u.name for u in await User.where(email="dup@example.com").get()] == ["A"]
-        assert [u.name for u in await User.where(email="Dup@example.com").get()] == ["C"]
+        assert [u.name for u in await User.where(email="Dup@example.com").get()] == []
         assert [o.name for o in await Organization.where(slug="ACME").get()] == ["Upper"]

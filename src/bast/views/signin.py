@@ -39,7 +39,7 @@ from bast.settings import get_settings
 from bast.views.cookies import cookie_header, hash_id
 from bast.views.models import BrowserSession as BrowserSession  # registers the session model with `auth`
 from bast.views.pages import Page, PageSpec, Redirect, Rendered, local_path
-from bast.views.sessions import new_record, store
+from bast.views.sessions import new_record, remembered_lifetime, store
 
 SIGN_OUT_PATH: Final = "/sign-out"
 SIGN_OUT_EVERYWHERE_PATH: Final = "/sign-out-everywhere"
@@ -57,6 +57,8 @@ class StartedSession:
     """A session just stored: its id goes into the cookie, and nowhere else."""
 
     session_id: str
+    max_age: int | None = None
+    """For a remembered sign-in, the seconds its persistent cookie lasts; None: a cookie that ends with the browser."""
 
 
 # --- actions -----------------------------------------------------------------------------------------------------
@@ -69,9 +71,12 @@ def _calling_user(ctx: Context) -> int:
     return user_id
 
 
-async def _start(ctx: Context, user_id: int, organization_id: int | None, replaced: str | None) -> StartedSession:
+async def _start(
+    ctx: Context, user_id: int, organization_id: int | None, replaced: str | None, *, remember: bool = False
+) -> StartedSession:
     """Store a new session for the locked user `user_id` in `organization_id`, deleting `replaced` and the user's
-    ended sessions; in the current action's transaction."""
+    ended sessions; in the current action's transaction. With `remember`, the session lasts `remembered_lifetime`
+    and its cookie persists that long."""
     user = await locked_user(ctx, user_id)
     if user is None or not account_live(user):
         raise Unauthenticated("Invalid email or password")
@@ -80,9 +85,9 @@ async def _start(ctx: Context, user_id: int, organization_id: int | None, replac
     if replaced is not None:
         await sessions.delete(replaced)
     await sessions.delete_stale(user_id, datetime.now(UTC), settings.session_idle_timeout, generation_of(user))
-    session_id, record = new_record(user_id, generation_of(user), organization_id, settings)
+    session_id, record = new_record(user_id, generation_of(user), organization_id, settings, remember=remember)
     await sessions.create(record)
-    return StartedSession(session_id)
+    return StartedSession(session_id, remembered_lifetime(settings) if remember else None)
 
 
 async def _only_organization(user_id: int) -> int | None:
@@ -113,11 +118,16 @@ class SignIn(Action):
     internal = True
 
     async def handle(
-        self, ctx: Context, email: Annotated[str, Field(max_length=320)], password: Password, replaced_session: SessionHash
+        self,
+        ctx: Context,
+        email: Annotated[str, Field(max_length=320)],
+        password: Password,
+        replaced_session: SessionHash,
+        remember: bool = False,
     ) -> StartedSession:
         views = get_hooks().views
         user = await signed_in_user(ctx, email, password, login_flow(views.login if views is not None else None))
-        return await _start(ctx, user.id, await _only_organization(user.id), replaced_session)
+        return await _start(ctx, user.id, await _only_organization(user.id), replaced_session, remember=remember)
 
 
 class SignOut(Action):
@@ -189,7 +199,9 @@ class BuiltinPage(Page):
     def start(self, started: StartedSession) -> None:
         """Set the new session's cookie, and clear the anonymous CSRF cookie."""
         cookies = self._runtime.cookies
-        self._state.cookies.append(cookie_header(cookies.session, started.session_id, secure=cookies.secure))
+        self._state.cookies.append(
+            cookie_header(cookies.session, started.session_id, secure=cookies.secure, max_age=started.max_age)
+        )
         self._state.cookies.append(cookie_header(cookies.csrf, "", secure=cookies.secure, clear=True))
         self._state.signed_in = True
 
@@ -231,7 +243,11 @@ async def sign_in(page: Page) -> Rendered | Redirect:
     email = page.form.get("email", "")
     try:
         started = await own.run_own(
-            "sign_in", email=email, password=page.form.get("password", ""), replaced_session=own.presented_session
+            "sign_in",
+            email=email,
+            password=page.form.get("password", ""),
+            replaced_session=own.presented_session,
+            remember=page.form.get("remember") in ("on", "true", "1"),
         )
     except (Unauthenticated, PolicyDenied, InvalidInput) as exc:
         message = "Enter your email and password" if isinstance(exc, InvalidInput) else exc.message

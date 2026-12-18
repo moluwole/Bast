@@ -50,11 +50,14 @@ def cookie_names(settings: Settings) -> CookieNames:
     return CookieNames(SESSION_COOKIE, CSRF_COOKIE, secure=True)
 
 
-def cookie_header(name: str, value: str, *, secure: bool, clear: bool = False) -> str:
-    """A `Set-Cookie` value: `HttpOnly; SameSite=Lax; Path=/`, `Secure` when `secure`; `clear` expires it now."""
+def cookie_header(name: str, value: str, *, secure: bool, clear: bool = False, max_age: int | None = None) -> str:
+    """A `Set-Cookie` value: `HttpOnly; SameSite=Lax; Path=/`, `Secure` when `secure`; `clear` expires it now;
+    `max_age` makes it persistent for that many seconds (a remembered sign-in), else it ends with the browser."""
     parts = [f"{name}={'' if clear else value}", "Path=/", "HttpOnly", "SameSite=Lax"]
     if secure:
         parts.append("Secure")
+    if max_age is not None and not clear:
+        parts.append(f"Max-Age={max_age}")
     if clear:
         parts.extend(["Max-Age=0", "Expires=Thu, 01 Jan 1970 00:00:00 GMT"])
     return "; ".join(parts)

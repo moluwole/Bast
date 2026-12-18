@@ -6,7 +6,9 @@ organization pages act in, a CSRF secret, the last-seen time and the absolute ex
 (`BrowserSession`, `SESSION_STORE=database`, the default) or in Redis (`SESSION_STORE=redis`).
 
 **The cookie** is `__Host-bast_session`, `HttpOnly; Secure; SameSite=Lax; Path=/`, with no `Domain` and no
-`Max-Age` (the server enforces the timeouts). Only when `DEBUG` is on and `APP_URL` is plain http on `localhost`,
+`Max-Age` (the server enforces the timeouts), unless the browser was signed in with "keep me signed in"
+(`remember`): then its `Max-Age` is the session's whole life, `REMEMBER_SESSION_MAX_AGE` (or
+`SESSION_ABSOLUTE_TIMEOUT` unset), and so is the session's absolute expiry. The idle timeout applies either way. Only when `DEBUG` is on and `APP_URL` is plain http on `localhost`,
 `127.0.0.1` or `[::1]` is it `bast_session` without `Secure`, which a browser refuses for a `__Host-` name. That is
 decided from the settings, never from the request.
 
@@ -421,8 +423,16 @@ async def after_request(resolved: Resolved, settings: Settings) -> None:
             await store().touch(session.token_hash, utcnow(), session.last_seen_at)
 
 
-def new_record(user_id: int, generation: int, organization_id: int | None, settings: Settings) -> tuple[str, SessionRecord]:
-    """A new session id and the record the server keeps of it."""
+def remembered_lifetime(settings: Settings) -> int:
+    """Seconds a remembered cookie session lasts: `REMEMBER_SESSION_MAX_AGE`, or `SESSION_ABSOLUTE_TIMEOUT` unset."""
+    return settings.remember_session_max_age or settings.session_absolute_timeout
+
+
+def new_record(
+    user_id: int, generation: int, organization_id: int | None, settings: Settings, *, remember: bool = False
+) -> tuple[str, SessionRecord]:
+    """A new session id and the record the server keeps of it: it ends `SESSION_ABSOLUTE_TIMEOUT` from now, or
+    with `remember` `remembered_lifetime` from now; either way after `SESSION_IDLE_TIMEOUT` unused."""
     session_id = new_secret()
     now = utcnow()
     record = SessionRecord(
@@ -432,7 +442,7 @@ def new_record(user_id: int, generation: int, organization_id: int | None, setti
         organization_id=organization_id,
         csrf_secret=new_secret(),
         last_seen_at=now,
-        expires_at=now + timedelta(seconds=settings.session_absolute_timeout),
+        expires_at=now + timedelta(seconds=remembered_lifetime(settings) if remember else settings.session_absolute_timeout),
     )
     return session_id, record
 

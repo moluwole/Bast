@@ -152,13 +152,34 @@ def generation_of(user: User) -> int:
     return user.session_generation or 0
 
 
-async def _issue_tokens(user: User) -> dict[str, Any]:
+def session_cap(remember: bool) -> datetime | None:
+    """When a sign-in starting now ends however its refresh token is rotated: `REMEMBER_SESSION_MAX_AGE` with
+    `remember`, `SESSION_MAX_AGE` without; None when that one is unset."""
+    settings = get_settings()
+    seconds = settings.remember_session_max_age if remember else settings.session_max_age
+    return None if seconds is None else utcnow() + timedelta(seconds=seconds)
+
+
+async def _issue_tokens(
+    user: User, *, credential: str | None = "password", session_expires_at: datetime | None = None
+) -> dict[str, Any]:
     """A new access token and a new stored refresh token for `user`, stamped with its current session
-    generation, in the current context. `user` is locked (`locked_user`) or was created in this transaction."""
+    generation, in the current context. `user` is locked (`locked_user`) or was created in this transaction.
+    The refresh token expires after `REFRESH_TOKEN_TTL`, but never after `session_expires_at` (the sign-in's cap,
+    carried by every rotation); `credential` is what signed the user in."""
     generation = generation_of(user)
     plaintext, token_hash = new_opaque_token()
     expires_at = utcnow() + timedelta(seconds=get_settings().refresh_token_ttl)
-    await RefreshToken(user_id=user.id, token_hash=token_hash, expires_at=expires_at, generation=generation).save()
+    if session_expires_at is not None:
+        expires_at = min(expires_at, session_expires_at)
+    await RefreshToken(
+        user_id=user.id,
+        token_hash=token_hash,
+        expires_at=expires_at,
+        generation=generation,
+        session_expires_at=session_expires_at,
+        credential=credential,
+    ).save()
     access = issue_access_token(user.id, generation=generation)
     return {"access_token": access, "refresh_token": plaintext, "token_type": "bearer"}
 
@@ -398,7 +419,7 @@ async def _registered(user: User) -> dict[str, Any]:
         await start_verification(user, user.email)
     if mode == "required":
         return {"ok": True, "verification": "sent"}
-    return await _issue_tokens(user)
+    return await _issue_tokens(user, session_expires_at=session_cap(False))
 
 
 class Register(Action):
@@ -500,11 +521,12 @@ class Login(Action):
         from the invalid-credentials one: it follows a correct credential."""
 
     async def handle(
-        self, ctx: Context, email: Annotated[str, Field(max_length=320)], password: Password
+        self, ctx: Context, email: Annotated[str, Field(max_length=320)], password: Password, remember: bool = False
     ) -> dict[str, Any]:
         # The hooks run only for an app's override (`override=True`); the built-in itself runs none.
         flow = self if override_of(type(self)) is not None else None
-        return await _issue_tokens(await _signed_in(ctx, email, password, flow))
+        user, credential = await _signed_in(ctx, email, password, flow)
+        return await _issue_tokens(user, credential=credential, session_expires_at=session_cap(remember))
 
 
 def login_flow(spec: "ActionSpec | None") -> "Login | None":
@@ -519,11 +541,13 @@ async def signed_in_user(ctx: Context, email: str, password: str, flow: "Login |
     """The account `email` and `password` sign in to, locked (`locked_user`) for the rest of the action: what
     `Login` and the cookie sign-in (`bast.views`) both check, with the same answers, through `flow`'s hooks (the
     app's served `Login` override, `login_flow`) when there is one (`_signed_in`)."""
-    return await _signed_in(ctx, email, password, flow)
+    user, _ = await _signed_in(ctx, email, password, flow)
+    return user
 
 
-async def _signed_in(ctx: Context, email: str, password: str, flow: "Login | None") -> User:
-    """The account `email` and `password` sign in to, locked for the rest of the action; with `flow` (an override),
+async def _signed_in(ctx: Context, email: str, password: str, flow: "Login | None") -> tuple[User, LoginCredential]:
+    """The account `email` and `password` sign in to, locked for the rest of the action, and the credential that
+    signed it in; with `flow` (an override),
     through its hooks.
 
     Exactly one argon2 verify, whatever happens: against the account's hash, or a dummy one for an unknown or
@@ -565,7 +589,7 @@ async def _signed_in(ctx: Context, email: str, password: str, flow: "Login | Non
     if flow is not None:
         await flow.admit(ctx, locked, credential)
     lockout.forget(ctx, keys)
-    return locked
+    return locked, credential
 
 
 async def _hook_credential(flow: Login, ctx: Context, user: User, password: str, password_ok: bool) -> "LoginCredential | None":
@@ -656,7 +680,7 @@ class Refresh(Action):
                 revoke_family, actor=_AUTH_ACTOR, label="auth.revoke_refresh_tokens"
             )
         now = utcnow()
-        if token.expires_at <= now:
+        if token.expires_at <= now or (token.session_expires_at is not None and token.session_expires_at <= now):
             raise Unauthenticated(_BAD_REFRESH)
         # Locked, so the generation is current (MySQL and MariaDB would otherwise read their snapshot) and a
         # sign-out running now either finished first or waits for this rotation to commit.
@@ -677,7 +701,8 @@ class Refresh(Action):
         # locks; this guard covers those without (SQLite), where the loser simply fails.
         if cast(CursorResult[Any], result).rowcount != 1:
             raise Unauthenticated(_BAD_REFRESH)
-        return await _issue_tokens(user)
+        # The sign-in's cap and credential carry over: a rotated token never outlives the sign-in.
+        return await _issue_tokens(user, credential=token.credential, session_expires_at=token.session_expires_at)
 
 
 class Logout(Action):

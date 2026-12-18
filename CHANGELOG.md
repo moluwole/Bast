@@ -14,6 +14,21 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Added
 
+- **The change log** (`bast.ChangeLogged`, `bast.ChangeEntry`, `bast.record_event`, the `audit` feature,
+  17tnw2bu95x). A model that inherits `ChangeLogged` gets one append-only entry in `bast_changes` for every row it
+  creates, changes or deletes: `created`, `updated`, `deleted`, `soft_deleted` or `restored`, with only the columns
+  that changed, hidden fields and secret-named keys masked after the diff. Entries are written in the change's own
+  transaction, so a rolled-back change, a failed action or a soft delete's rolled-back hook leaves none. Each names
+  the context's actor, the door, the caller's address and its `User-Agent`; a tenant row's entry carries its
+  organization and a global row's none. `record_event()` records a business event in the caller's transaction, in
+  the context's organization only; `ChangeEntry.for_record()` shows an organization only its own entries and those
+  of none. Bast refuses to change or delete an entry, or to save one built by hand, and triggers refuse a raw
+  `UPDATE` or `DELETE` on every database. A value longer than 10,000 characters of JSON is kept as its length. Raw
+  SQL, bulk statements and `on_delete` actions are not captured. See
+  [Record changes in the change log](https://bast.readthedocs.io/en/latest/how-to/change-log/).
+- **`ctx.user_agent`** (17tnw2bu95x): the caller's `User-Agent` header on every door (REST, GraphQL, MCP, the
+  WebSocket handshake and pages), cut to 256 characters; `None` for a job, a script and an internal call, and for a
+  missing or empty header. A child context and a failed action's follow-ups see the request's.
 - **Soft delete, `TestFlag` and `DELETE_MODE`** (`bast.SoftDelete`, `bast.TestFlag`, `DELETE_MODE`, 17tnw2bu95x). A
   model that inherits `SoftDelete` gets an `is_deleted` column, and every scoped read hides its deleted rows: `get`,
   `find`, lists, `count`, `aggregate`, `paginate`, public-id lookups, has-many, search, realtime and every door.
@@ -319,6 +334,14 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Changed
 
+- **The audit log redacts more key names** (17tnw2bu95x). An audited input, or a value at any depth inside one, whose
+  key contains `reset_code`, `recovery_code`, `backup_code`, `mfa_code`, `totp`, `invite_link`, `link_token`,
+  `signature` (the `_` optional, any case), `passphrase`, `passcode` or `bearer`, whose name ends in the word `mac`,
+  `hmac`, `mac_key` or `hmac_key` (`mac`, `request_mac`, `webhook_mac`, `requestMac`, `X-Mac`, `macKey`), or that has
+  `auth` or `otp` as a whole word (`auth`, `basic_auth`, `otp_seed`), is now recorded as `"[redacted]"`. An app that
+  audits a field under one of these names sees its value turn into `"[redacted]"`. A bare `code`, `sku_code`,
+  `machine`, `macro`, `mac_address`, `author`, `authority` and `pin_code` are not redacted. The change log masks by
+  the same rule.
 - **A `Decimal` is the GraphQL `Decimal` scalar, not `String`** (17tnw2bujnp), in model fields, arguments, input
   object fields, filters and typed results. It is sent as a decimal string and takes a decimal string or an
   integer; a float, as a literal or a variable, is refused (`bad_request`, "Argument 'total': a Decimal is a

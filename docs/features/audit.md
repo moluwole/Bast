@@ -15,6 +15,10 @@ features = ["database", "audit"]
 Needs: `database`. No settings, no extra install. Create the table with
 `panther migration:create` and `panther migration:run`. Without the feature, nothing is recorded.
 
+The feature also brings the **change log** (`bast_changes`): one append-only entry per row changed, for the models
+that opt in with `ChangeLogged`, written in the change's own transaction, and `record_event()` for business events.
+See [Record changes in the change log](../how-to/change-log.md).
+
 ## A basic example
 
 No code is needed: every mutating action is audited by the pipeline. After the shop has registered a
@@ -210,4 +214,5 @@ None.
 - Concepts: [the action pipeline](../architecture/action-pipeline.md),
   [transactions and events](../architecture/transactions-and-events.md),
   [actions](../actions.md), [events](events.md).
-- Guides: [scripts and seeds](../how-to/scripts-and-seeds.md), [protect an action](../how-to/protect-an-action.md).
+- Guides: [scripts and seeds](../how-to/scripts-and-seeds.md), [protect an action](../how-to/protect-an-action.md),
+  [the change log](../how-to/change-log.md).

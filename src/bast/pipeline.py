@@ -93,6 +93,7 @@ async def run_action(
     audited_inputs: Mapping[str, Any] | None = None,
     credential_id: str | None = None,
     client_address: str | None = None,
+    user_agent: str | None = None,
 ) -> Any:
     """Run the action described by `spec` for `actor` in `organization_id`; return what `handle`
     returns, or with `render`, `render(` that `)`, computed inside the action's context before its
@@ -109,7 +110,8 @@ async def run_action(
 
     `client_address` is the caller's address after the trusted proxies, as the doors resolve it (`run_served`):
     the action reads it as `ctx.client_address`, and so do the follow-ups of a failed action. None (a job,
-    code) means no network caller.
+    code) means no network caller. `user_agent` is the caller's `User-Agent` as the door read it (`run_served`):
+    `ctx.user_agent`, for the action and its follow-ups; None likewise.
 
     `audited_inputs`, when given, are what the audit entries record in place of the validated inputs
     (still redacted by the secret names): the job runner gives a job's public copy, redacted where each
@@ -188,6 +190,7 @@ async def run_action(
                 opened = ctx
                 ctx.credential_id = credential_id
                 ctx.client_address = client_address
+                ctx.user_agent = user_agent
                 events = ctx.pending_events
                 if spec.invalidates:  # once the action commits; a rollback drops them with the context
                     segment = "-" if organization_id is None else str(organization_id)
@@ -267,7 +270,7 @@ async def run_action(
                 client_address=client_address,
             )
 
-        await _finish_failed(exc, spec.name, leaving.follow_ups, via, deadline, audit_denied, client_address)
+        await _finish_failed(exc, spec.name, leaving.follow_ups, via, deadline, audit_denied, client_address, user_agent)
         raise
     except BaseException as exc:  # CancelledError too: a mutating action never goes unaudited
         name = type(exc).__name__
@@ -284,7 +287,7 @@ async def run_action(
                     client_address=client_address,
                 )
 
-        await _finish_failed(exc, spec.name, leaving.follow_ups, via, deadline, audit_failed, client_address)
+        await _finish_failed(exc, spec.name, leaving.follow_ups, via, deadline, audit_failed, client_address, user_agent)
         raise
     if record_id is None:
         record_id = _record_id(result)
@@ -427,6 +430,7 @@ async def _finish_failed(
     deadline: float | None,
     audit: Callable[[], Awaitable[None]],
     client_address: str | None,
+    user_agent: str | None = None,
 ) -> None:
     """After a failed action's context has rolled back: the follow-ups recorded when its error left the
     context, then its audit entry and the release of the request's connection, then the events the
@@ -447,7 +451,7 @@ async def _finish_failed(
             # raised while the context committed (a flush listener's refusal) left after the recorder had
             # exited. The recorder consumed what it took, so nothing runs twice; no chain is walked.
             follow_ups = [*follow_ups, *_take_follow_ups(exc)]
-            await _run_follow_ups(follow_ups, via, deadline, emitted, client_address)
+            await _run_follow_ups(follow_ups, via, deadline, emitted, client_address, user_agent)
         except BaseException as stopped:
             pending = stopped
             raise
@@ -475,9 +479,10 @@ async def _run_follow_ups(
     deadline: float | None,
     emitted: list[tuple[str, Any]],
     client_address: str | None,
+    user_agent: str | None = None,
 ) -> None:
     """Run each follow-up in a context of its own (committed, its events deferred into `emitted`), with the
-    failed action's `client_address`.
+    failed action's `client_address` and `user_agent`.
 
     They share one budget: what is left of the action's time limit, but at least FOLLOW_UP_FLOOR, and at
     most FOLLOW_UP_TIMEOUT. One that wrote is audited as succeeded; one that fails, whatever it wrote,
@@ -492,7 +497,7 @@ async def _run_follow_ups(
     end = now + min(FOLLOW_UP_TIMEOUT, max(remaining, FOLLOW_UP_FLOOR))
     for index, follow_up in enumerate(follow_ups):
         try:
-            await _run_follow_up(follow_up, via, max(0.0, end - loop.time()), emitted, client_address)
+            await _run_follow_up(follow_up, via, max(0.0, end - loop.time()), emitted, client_address, user_agent)
         except BaseException as stopped:
             for skipped in follow_ups[index + 1 :]:
                 logger.error(
@@ -502,7 +507,12 @@ async def _run_follow_ups(
 
 
 async def _run_follow_up(
-    follow_up: FollowUp, via: Via, limit: float, emitted: list[tuple[str, Any]], client_address: str | None
+    follow_up: FollowUp,
+    via: Via,
+    limit: float,
+    emitted: list[tuple[str, Any]],
+    client_address: str | None,
+    user_agent: str | None = None,
 ) -> None:
     """One follow-up: an Exception is audited and logged; a BaseException is audited and propagates.
     A committed one's events go into `emitted` before its audit entry is written."""
@@ -520,6 +530,7 @@ async def _run_follow_up(
                 join_request="follow_up",
             ) as own:
                 own.client_address = client_address
+                own.user_agent = user_agent
                 await follow_up.work(own)
     except BaseException as failure:
         await _audit_follow_up(follow_up, via, type(failure).__name__, client_address)

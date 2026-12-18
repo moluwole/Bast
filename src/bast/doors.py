@@ -12,7 +12,7 @@ from typing import Any, Final, NoReturn, cast
 from starlette.datastructures import Headers
 
 from bast._action_chain import ActionCall, run_chain
-from bast._context import ANONYMOUS, Actor, Via, caller_lookup
+from bast._context import ANONYMOUS, Actor, Via, caller_lookup, user_agent_of
 from bast._redaction import audit_inputs
 from bast.actions import ActionSpec, runs_with
 from bast.errors import BastError, ConfigurationError, CredentialExpired, InvalidInput, PolicyDenied, Unauthenticated
@@ -372,14 +372,17 @@ async def run_served(
     """Run `spec` for a door's request: `run_action` inside the installed action middleware
     (`Hooks.action_middleware`, the first the outermost; see `bast.middleware`). With none, exactly
     `run_action(...)`. `client`: the peer as the server saw it; the client's address is resolved from it and
-    `headers` once, through the trusted proxies (`Hooks.client_addresses`), for the middleware and the action."""
+    `headers` once, through the trusted proxies (`Hooks.client_addresses`), for the middleware and the action. The
+    action's `ctx.user_agent` is the `User-Agent` header, cut to `USER_AGENT_LENGTH` (`user_agent_of`)."""
     hooks = get_hooks()
     address = hooks.client_addresses.resolve(client, headers)
+    agent = user_agent_of(headers)
     entries = hooks.action_middleware
     if not entries:
         return await run_action(
             spec, raw, actor=caller.actor, organization_id=caller.organization_id, via=via, render=render,
             credential=caller.credential, credential_id=caller.credential_id, client_address=address,
+            user_agent=agent,
         )
     call = ActionCall(
         action=spec.name,
@@ -396,6 +399,7 @@ async def run_served(
         return run_action(
             spec, raw, actor=caller.actor, organization_id=caller.organization_id, via=via, render=render,
             credential=caller.credential, credential_id=caller.credential_id, client_address=address,
+            user_agent=agent,
         )
 
     return await run_chain(entries, call, action, mutates=spec.mutates)

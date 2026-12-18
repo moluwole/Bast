@@ -153,4 +153,4 @@ print(json.dumps({{
         env={"PYTHONPATH": str(repo), "PATH": "/usr/bin:/bin"},
     )
     seen = json.loads(out.stdout)
-    assert seen == {"loaded": [], "tables": ["bast_audit_entries"]}
+    assert seen == {"loaded": [], "tables": ["bast_audit_entries", "bast_changes"]}  # the audit log and the change log

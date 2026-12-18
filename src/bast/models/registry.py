@@ -54,6 +54,9 @@ _built: list[type["Model"]] = []
 """Every model given a table and mapped since the last start-over (registered or not)."""
 _generation = 0
 """Counts start-overs, so a registry snapshot can tell whether one happened inside it."""
+_change_logged = False
+"""Whether a model mapped since the last start-over records its changes (`bast.ChangeLogged`): until one does, the
+flush does not look for changes to record (`has_change_logged`)."""
 
 # Relations never load implicitly: reading `order.customer` raises a Bast error pointing at
 # `await order.related("customer")`, which goes through the scoped query API. This is SQLAlchemy's
@@ -147,6 +150,12 @@ def has_tenants() -> bool:
     return _configured is None or "organizations" in _configured[0]
 
 
+def has_change_logged() -> bool:
+    """Could a flush write a row of a model that records its changes (`bast.ChangeLogged`, `bast.models.changes`)?
+    False until `configure()` maps one, so an app with none pays nothing at the flush."""
+    return _change_logged
+
+
 def configured_public_ids() -> str | None:
     """The app-wide public id field name of the last `configure()` (None: none, or not configured)."""
     return None if _configured is None else _configured[1]
@@ -176,7 +185,7 @@ def configure(
     feature that is off, a has-many with no single back reference, a public id model whose belongs-to
     target has none, a refused extension) leaves nothing half-built.
     """
-    global _configured, _extensions
+    global _configured, _extensions, _change_logged
     features = frozenset(features)
     if public_ids is not None and (not isinstance(public_ids, str) or not public_ids.isidentifier()):  # pyright: ignore[reportUnnecessaryIsInstance]
         raise ConfigurationError(f"public_ids must be the name of a field, got {public_ids!r}")
@@ -190,6 +199,10 @@ def configure(
             raise ConfigurationError(
                 "The 'organizations' feature is on but its models are not loaded: import bast.organizations"
             )
+    if "audit" not in features:
+        for model in pending:
+            if getattr(model, "_bast_change_logged", False):
+                raise ConfigurationError(f"{model.__name__} is ChangeLogged, which needs the audit feature")
     from bast.models.extensions import check_extension_targets, parse_extension
 
     parsed = {model: parse_extension(model, attached[model], public_ids) for model in pending if model in attached}
@@ -227,6 +240,7 @@ def configure(
     _index_referrers()
     _configured = (features, public_ids, attached)
     _extensions = attached
+    _change_logged = _change_logged or any(getattr(model, "_bast_change_logged", False) for model in pending)
 
 
 def _set_extensions(model: type["Model"], parsed: "ParsedExtension | None") -> None:
@@ -276,7 +290,8 @@ def _index_referrers() -> None:
 def _start_over() -> None:
     """Unmap every model, forget the extensions and empty the metadata; the next `configure()` builds everything
     again."""
-    global _configured, _generation, _extensions
+    global _configured, _generation, _extensions, _change_logged
+    _change_logged = False
     _orm.dispose()
     for model in {*models.values(), *_built}:
         info = model.__bast__

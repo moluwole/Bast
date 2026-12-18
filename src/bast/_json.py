@@ -58,7 +58,17 @@ from uuid import UUID
 
 from pydantic_core import PydanticSerializationError, SchemaValidator, core_schema, from_json, to_json
 
-__all__ = ["JSONDecodeError", "JSONEncodeError", "JSONTooCostly", "JsonNumber", "canonical", "dumps", "loads", "loads_exact"]
+__all__ = [
+    "TOO_COSTLY_MESSAGE",
+    "JSONDecodeError",
+    "JSONEncodeError",
+    "JSONTooCostly",
+    "JsonNumber",
+    "canonical",
+    "dumps",
+    "loads",
+    "loads_exact",
+]
 
 
 class JSONDecodeError(ValueError):

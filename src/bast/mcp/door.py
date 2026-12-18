@@ -66,7 +66,6 @@ _UNAVAILABLE_MESSAGE: Final = "Service unavailable"
 _PARSE_ERROR: Final = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}}
 _INVALID_REQUEST: Final = {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}}
 
-
 type _Ctx = ServerRequestContext[dict[str, Any]]
 
 

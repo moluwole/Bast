@@ -20,20 +20,20 @@ _policies: dict[str, PolicyFn] = {}
 _scopes: dict[type, list[ScopeFn]] = {}
 _checked: ContextVar[Actor | None] = ContextVar("bast_policy_actor", default=None)
 _tracking = False
-"""Whether `check` records the actor it checks (`checked_actor`): only once a credential step opts in to
-`refusal_is_anonymous`, so an app with none pays nothing for it on every request."""
+"""Whether `check` records the actor it checks (`checked_actor`): only for an app with a credential step that opts
+in to `refusal_is_anonymous`, so an app with none pays nothing for it on every request. Set by each app build."""
 
 
-def track_checked_actors() -> None:
-    """Framework-internal (`bast.auth.check_credential_steps`, for a step with `refusal_is_anonymous`): from now on
-    `check` records the actor whose policy it asks, for `bast.auth.credential_refusal()`."""
+def track_checked_actors(on: bool) -> None:
+    """Framework-internal (`Bast(...)`, from its `credential_steps`): whether `check` records the actor whose policy
+    it asks, for `bast.auth.credential_refusal()`. Each build sets it, so an app never inherits an earlier one's."""
     global _tracking
-    _tracking = True
+    _tracking = on
 
 
 def checked_actor() -> Actor | None:
     """Framework-internal (`bast.auth.credential_refusal`): the actor whose policy `check` is asking, while it runs
-    (once `track_checked_actors` was called; None before)."""
+    (with `track_checked_actors` on; None otherwise)."""
     return _checked.get()
 
 

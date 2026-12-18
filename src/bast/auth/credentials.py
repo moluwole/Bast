@@ -141,10 +141,6 @@ def check_credential_steps(steps: Sequence[object]) -> tuple["CredentialStep | B
             raise ConfigurationError(
                 f"credential step {type(step).__name__}: refusal_is_anonymous must be True or False, not {flag!r}"
             )
-        if flag:
-            from bast.policies import track_checked_actors
-
-            track_checked_actors()  # `credential_refusal()` in a policy names the checked actor's
     return checked  # pyright: ignore[reportReturnType]  # each one checked above
 
 

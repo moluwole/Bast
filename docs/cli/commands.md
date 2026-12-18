@@ -526,6 +526,13 @@ WARNING: this migration drops data: table legacy
 Review it before running `panther migration:run`.
 ```
 
+A revision that adds a `NOT NULL` column with no database default to a table that already exists also gets a
+warning on standard error, one line per column: nothing fills the rows already there.
+
+```text
+WARNING: existing rows need a value for column users.bio: give it a database default or fill it in the revision
+```
+
 If you turned on `organizations` in a project whose tables already have rows, the command refuses
 (exit code 2) and points to [`organizations:backfill`](#organizationsbackfill). If the database is
 behind:

@@ -54,6 +54,14 @@ _plan_cache: "_Cache[InputPlan]" = {}
 """Each spec's `InputPlan`, held the same way."""
 
 
+def forget_all() -> None:
+    """Drop every cached answer: the registry calls this when it starts over (`registry.configure()`), because a
+    spec outlives it and its models' hidden fields change with the app's extensions (`bast.models.extensions`)."""
+    _cache.clear()
+    _secret_cache.clear()
+    _plan_cache.clear()
+
+
 def _cached[T](cache: _Cache[T], spec: "ActionSpec") -> T | None:
     entry = cache.get(id(spec))
     return entry[1] if entry is not None and entry[0]() is spec else None

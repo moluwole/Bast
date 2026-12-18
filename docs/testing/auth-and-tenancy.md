@@ -61,7 +61,7 @@ user = await client.users.create(email="ada@example.com", org=org, role="owner")
 key = await client.api_keys.create(org=org, role="member")
 ```
 
-- `users.create(*, email=None, name="Test User", password="password-for-tests", org=None, role=None, roles=())`
+- `users.create(*, email=None, name="Test User", password="password-for-tests", org=None, role=None, roles=(), **fields)`
   saves a user who can log in: the password is stored as its argon2 hash and the email is lower-cased
   (a fresh address by default). With `organizations`, the user is a member of `org` with `role`; a
   string `org` creates that organization, and `None` creates "<name>'s organization". `role`
@@ -69,7 +69,10 @@ key = await client.api_keys.create(org=org, role="member")
   existing organization: pass `role="owner"` to make a second owner. `roles=` are
   app-wide roles, which an app with `organizations` does not have: it is refused there. Without
   `organizations`, `org` must be `None` and each of `roles` is saved as an app-wide role.
-- `orgs.create(name)` saves an organization with a slug made from the name, unique.
+- `orgs.create(name, **fields)` saves an organization with a slug made from the name, unique.
+- `fields` are the app's [extension fields](../models.md#adding-fields-to-user-organization-and-membership) of
+  `User` or `Organization` (a belongs-to by its `<name>_id`): `users.create(is_test=True)`,
+  `orgs.create("Acme", onboarding_step=2)`. Any other name is a `TypeError`.
 - `api_keys.create(*, org=None, role="member", name="test key")` saves an API key the way the
   `create_api_key` action builds one: only the hash of the secret is stored. With `organizations` the key
   belongs to an organization, so `org=` is required. It answers a `TestApiKey`: the saved row as `model`

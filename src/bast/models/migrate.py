@@ -13,6 +13,7 @@ import warnings
 from collections.abc import Callable
 from typing import Any, Final, Literal, cast
 
+from alembic.autogenerate import render as alembic_render
 from alembic.autogenerate import renderers
 from alembic.autogenerate.compare import comparators
 from alembic.operations import ops as alembic_ops
@@ -218,12 +219,65 @@ def drop_tables_whole(script: Any) -> None:
 
     - `key_app_wide_ai_limits`: the app-wide `bast_ai_limits` rows merged into one keyed 0;
     - `check_public_id_repeats`: a check for public ids held by more than one row, before a public id's key across
-      the whole table is added.
+      the whole table is added;
+    - `_drop_column_defaults`: a dropped column that has a database default is dropped with it on SQL Server.
     """
     for container in (*script.upgrade_ops_list, *script.downgrade_ops_list):
         container.ops = _without_index_drops_of_dropped_tables(container.ops)
+        container.ops = _drop_column_defaults(container.ops)
     key_app_wide_ai_limits(script)
     check_public_id_repeats(script)
+
+
+def unfilled_columns(directives: list[Any]) -> list[str]:
+    """Every NOT NULL column with no database default the revisions in `directives` add to a table that exists
+    (`column <table>.<name>`), for the warning `panther migration:create` prints: nothing fills the rows already
+    there. A new table is created whole, never by an `add_column`."""
+    found: list[str] = []
+
+    def walk(operations: list[Any]) -> None:
+        for op in operations:
+            if isinstance(op, alembic_ops.AddColumnOp):
+                if not op.column.nullable and op.column.server_default is None:
+                    found.append(f"column {op.table_name}.{op.column.name}")
+            elif isinstance(op, alembic_ops.OpContainer):
+                walk(op.ops)
+
+    for script in directives:
+        for container in script.upgrade_ops_list:
+            walk(container.ops)
+    return found
+
+
+# Alembic's own renderer, from its module: through the dispatcher a second import of this module would find ours.
+_alembic_drop_column = alembic_render._drop_column  # pyright: ignore[reportPrivateUsage]  # noqa: SLF001
+
+
+def _drop_column_defaults(operations: list[Any]) -> list[Any]:
+    """Mark each drop of a column that has a database default with `mssql_drop_default=True`, in place.
+
+    SQL Server keeps a default as a constraint of its own, named by the server when the column was added, and
+    refuses to drop a column one is on (error 5074); with the flag Alembic drops that constraint first. The other
+    databases ignore the flag, so the revision runs on every one. The op stays a `DropColumnOp`, its `if_exists`
+    and other keywords kept: every project's env.py lists a revision's drops by that exact class name, for the
+    data-loss warning of `panther migration:create`."""
+    for op in operations:
+        if isinstance(op, alembic_ops.ModifyTableOps):
+            _drop_column_defaults(op.ops)
+        elif isinstance(op, alembic_ops.DropColumnOp) and op.to_column().server_default is not None:
+            op.kw["mssql_drop_default"] = True
+    return operations
+
+
+@renderers.dispatch_for(alembic_ops.DropColumnOp, replace=True)
+def _render_drop_column(autogen_context: Any, op: alembic_ops.DropColumnOp) -> str:
+    """Alembic's `drop_column`, with `mssql_drop_default=True` when `_drop_column_defaults` set it (Alembic's own
+    renderer leaves the op's keywords out). Only that keyword: another one's value may not be a Python literal."""
+    text: str = _alembic_drop_column(autogen_context, op)
+    if op.kw.get("mssql_drop_default") is not True:
+        return text
+    assert text.endswith(")"), text  # Alembic renders the call whole: the keyword goes before its closing parenthesis
+    return text[:-1] + ", mssql_drop_default=True)"
 
 
 class PublicIdRepeatsCheckOp(alembic_ops.MigrateOperation):

@@ -348,6 +348,13 @@ Registering an address that exists is refused (`An account with this email alrea
 tells a caller the account exists. With the [`rate_limits`](rate-limiting.md) feature on, registration is limited per address; without it, put a limiter
 in front of the app ([reverse proxy](../deployment/reverse-proxy.md)).
 
+### Your own fields on users
+
+`User` is Bast's model, so you cannot subclass it, but you can add columns to the `users` table: declare them on
+an abstract model and pass `Bast(model_extensions={User: AccountFields})`. Each field must be nullable or have a
+default, because `register` and accepting an invitation create users without knowing your fields. See
+[Adding fields to User, Organization and Membership](../models.md#adding-fields-to-user-organization-and-membership).
+
 ### Turning built-in actions off
 
 An app with its own sign-in rules (its own codes, its own lockout, its own password policy) keeps Bast's users,

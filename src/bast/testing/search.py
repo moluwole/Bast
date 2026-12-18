@@ -88,7 +88,9 @@ def _isolated() -> Generator[None]:
             sys.modules.pop(SUITE_MODELS, None)
             registry._start_over()  # pyright: ignore[reportPrivateUsage]  # the suite's model was mapped: unmap it
             if saved_features is not None:  # and map the session's models again
-                registry.configure(features=saved_features[0], public_ids=saved_features[1])
+                registry.configure(
+                    features=saved_features[0], public_ids=saved_features[1], extensions=saved_features[2]
+                )
             hooks.install(saved_hooks)
             configure_settings(saved_settings)
 

@@ -134,9 +134,9 @@ def _checks(url: str) -> set[str]:
     return _on_database(url, look)
 
 
-# The check's add (upgrade) and drop (downgrade) as this Bast writes them into the initial revision, each up to the
-# next comment at the function's indentation.
-_CHECK_BLOCKS = re.compile(r"    # Bast: (?:add|drop) check ck_users_email_lower on users\n.*?(?=\n    # )", re.DOTALL)
+# The check's add (upgrade) and drop (downgrade) as this Bast writes them into the initial revision: each block ends
+# with two blank lines (its parts are separated by one).
+_CHECK_BLOCKS = re.compile(r"    # Bast: (?:add|drop) check ck_users_email_lower on users\n.*?\n\n\n", re.DOTALL)
 
 
 def _database_made_by_an_earlier_bast(project: Path) -> None:

@@ -64,18 +64,20 @@ the reverse. Bast never issues a token of the wrong kind: `issue_access_token` r
 A token's signature proves it was issued, not that the account is still good. For every request the
 auth step also checks, in one query, that the user exists, is active and that the token's `gen` equals
 the user's current generation. That is why a deactivated user is cut off at once, not when the token
-expires. A token with a `sid` is also refused unless that sign-in still has an unrevoked refresh token: the same
-query LEFT JOINs `refresh_tokens` on `user_id`, `session_id` and `revoked_at IS NULL` (one probe of the
-`(user_id, session_id)` index), so a `logout` ends that sign-in's access tokens at once and leaves the user's other
-sign-ins alone. Expiry is not read there: an expired refresh token does not end its access tokens early. A token
-without `sid` (issued before the claim, or by `issue_access_token` without `session`) has no session, and is checked
-as before. The pending caller carries the token's session (`Caller.pending_session`) to the organizations step,
-and the doors' fold records it with each pending user, so a step that drops the pending user still has it checked. With public ids that same query finds the user by the public id and reads the primary key back,
+expires. With public ids that same query finds the user by the public id and reads the primary key back,
 so there is still one query (with `organizations`, one for the account and the membership together). Inside
 Bast the actor's id stays the primary key, as audit entries, ownership and rate limits use it. Until that check
 has run, a pending caller named by public id has no actor id (`Caller.pending_user_id` holds the public id). The
 doors' caller steps never hand an action such a caller, so a rate limit, a policy or an audit entry always sees the
 checked user.
+
+A token with a `sid` is also refused unless that sign-in still has an unrevoked refresh token: the same
+query LEFT JOINs `refresh_tokens` on `user_id`, `session_id` and `revoked_at IS NULL` (one probe of the
+`(user_id, session_id)` index), so a `logout` ends that sign-in's access tokens at once and leaves the user's other
+sign-ins alone. Expiry is not read there: an expired refresh token does not end its access tokens early. A token
+without `sid` (issued before the claim, or by `issue_access_token` without `session`) has no session, and is checked
+as before. The pending caller carries the token's session (`Caller.pending_session`) to the organizations step,
+and the doors' fold records it with each pending user, so a step that drops the pending user still has it checked.
 
 ### Refresh tokens
 

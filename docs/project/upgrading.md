@@ -36,11 +36,12 @@ These changes are on `main` after 2.0.0a1.
 **Likelihood of impact: high** for every app with the `auth` feature. `refresh_tokens` has a new nullable column,
 `session_id`, and a new index, `ix_refresh_tokens_user_id_session_id` on `(user_id, session_id)`.
 
-- Run `panther migration:create` and `panther migration:run`. Until it has run, signing in, refreshing and logging
-  out fail.
+- Run `panther migration:create` and `panther migration:run`. Until it has run, signing in, registering and
+  refreshing fail.
 - **`logout` now ends that sign-in's access tokens at once**, on every door, and closes its open realtime
   connections. The user's other sign-ins keep working. A client that kept using an access token after logging out
-  now gets `401 unauthenticated`.
+  now gets `401 unauthenticated`. Log out with the client's latest refresh token: one already rotated (by another
+  tab, say) is revoked already, so logging it out ends nothing.
 - **Access tokens carry a new claim, `sid`.** A token without it (every access token issued before the upgrade, and
   any you issue with `issue_access_token` without the new `session=` keyword) is accepted as before, but no logout
   ends it: it lives until it expires (`ACCESS_TOKEN_TTL`) or the user is signed out everywhere. A refresh token from

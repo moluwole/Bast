@@ -157,8 +157,8 @@ def user_confirmed(user_id: int | UUID | str, generation: int | None, session: s
     caller's `pending_user_id`: the primary key or the public id, as the token named the user) was checked
     and may act with an access token of session `generation` and sign-in `session` (`pending_session`, None for a
     token with none). Call it only after a real check of the account against both
-    (`bast.auth.request.account_usable`): the built-in checks call it once they pass. Outside a fold it does nothing; a pending user the fold did not see confirmed is checked again
-    once every step has run."""
+    (`bast.auth.request.account_usable`): the built-in checks call it once they pass. Outside a fold it does
+    nothing; a pending user the fold did not see confirmed is checked again once every step has run."""
     checks = _user_checks.get()
     if checks is not None and generation is not None:
         checks.confirmed.add((user_id, generation, session))
@@ -238,8 +238,11 @@ class CallerStep(Protocol):
         (or passes it on unchanged, if it does not look at users); a step returns a new pending
         caller only while `bast.doors.user_check_deferred()` is true, and otherwise a checked one. A
         pending caller carries the access token's session generation (`pending_generation`; a Caller
-        refuses `pending_user_id` without it), and the step that checks the account refuses the token unless
-        it is the user's current generation (`bast.auth.request.account_usable`). The doors' fold
+        refuses `pending_user_id` without it) and its session (`pending_session`, None for a token without
+        `sid`), and the step that checks the account refuses the token unless it is the user's current
+        generation and, with a session, that sign-in still has an unrevoked refresh token
+        (`bast.auth.request.account_usable`). A step that rebuilds a pending caller passes both along: one
+        that drops `pending_session` leaves that token's session unchecked. The doors' fold
         remembers every pending caller built while it runs (`track_user_checks`) and, once every step has
         run, checks the account of any it did not see confirmed (`bast.hooks.user_confirmed`), so a step that drops
         `pending_user_id` cannot skip the check; a step that checks the account itself without calling

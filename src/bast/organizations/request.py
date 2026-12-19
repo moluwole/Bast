@@ -407,7 +407,9 @@ async def _membership_role(
     if not rows or not account_usable(rows[0], generation, session):
         raise invalid_access_token()
     user_confirmed(user_id, generation, session)
-    row = rows[0]  # one membership per user and organization: at most one row
+    # One membership per user and organization, and at most one unrevoked refresh token per session (a rotation
+    # revokes the old one in its own transaction): every row carries the same account and membership.
+    row = rows[0]
     key: int = row.id
     if row.organization_id is None:
         return None, None, key

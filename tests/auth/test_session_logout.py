@@ -280,3 +280,28 @@ async def test_logout_of_a_rotated_token_answers_ok_and_ends_nothing(auth_app: A
             await _logout(client, first["refresh_token"])
         events.assert_not_emitted(CREDENTIALS_CHANGED)
         assert (await _who(client, rotated["access_token"], "rest")).ok()["id"] == str(user.id)
+
+
+async def test_a_session_id_nobody_was_given_does_not_serve(auth_app: AppFactory) -> None:
+    """A well-formed `sid` that no refresh token has is refused, like a logged-out one."""
+    from bast.auth.tokens import new_session_id
+
+    async with auth_app() as client:
+        user = await client.users.create()
+        async with context(actor=SEED, org=None):
+            found = await User.find_or_fail(user.id)
+            forged = issue_access_token(
+                access_subject(found), generation=found.session_generation or 0, session=new_session_id()
+            )
+        _refused(await _who(client, forged, "rest"))
+
+
+async def test_a_capped_sign_in_keeps_its_session_and_its_cap_across_a_rotation(auth_app: AppFactory) -> None:
+    async with auth_app(session_max_age=3600) as client:
+        user = await client.users.create()
+        first = await _login(client, user.email)
+        rotated = await _refresh(client, first["refresh_token"])
+        before, after = await _row(first["refresh_token"]), await _row(rotated["refresh_token"])
+        assert before.session_expires_at is not None
+        assert (after.session_id, after.session_expires_at) == (before.session_id, before.session_expires_at)
+        assert _sid(rotated["access_token"]) == before.session_id

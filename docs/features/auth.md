@@ -165,7 +165,8 @@ sign-in has one session id however often it rotates.
   [sign-in cap](#remember-me-and-sign-in-length), does not end its access tokens early: they end at their own expiry,
   at most `ACCESS_TOKEN_TTL` later.
 - **`logout` always answers `{"ok": true}`.** An unknown, already revoked or rotated refresh token changes nothing:
-  logging out a rotated token does not end the session it was rotated into.
+  logging out a rotated token does not end the session it was rotated into. So a client logs out with its latest
+  refresh token; tabs sharing one sign-in share its newest refresh token.
 - **A token without `sid` has no session to end.** Access tokens issued before this release, and those you issue
   yourself with `issue_access_token` without `session=`, are accepted as before, but no `logout` ends them: they
   live until they expire (`ACCESS_TOKEN_TTL`), or until the user is signed out everywhere. A refresh token from

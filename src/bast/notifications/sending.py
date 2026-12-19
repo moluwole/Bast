@@ -211,12 +211,17 @@ async def _check_members(ctx: Context, users: list["User"], organization: int) -
         table.c.organization_id == organization, table.c.user_id.in_(ids), table.c.is_deleted == false()
     )
     members = set((await ctx.session.execute(statement)).scalars().all())
-    outsiders = [id for id in ids if id not in members]
+    outsiders = [user for user in users if user.id not in members]
     if outsiders:
-        shown = ", ".join(str(id) for id in outsiders[:5])
+        from bast.models.ids import shown_id, shown_key
+        from bast.organizations.models import Organization
+
+        # The ids a client sees: with public ids, the users' and the organization's, never a primary key.
+        shown = ", ".join(str(shown_id(user)) for user in outsiders[:5])
         more = " and others" if len(outsiders) > 5 else ""
+        named = await shown_key(Organization, organization)
         raise InvalidInput(
-            f"User {shown}{more} is not a member of organization {organization}: an in-app notification sent in "
+            f"User {shown}{more} is not a member of organization {named}: an in-app notification sent in "
             "an organization goes only to its members (pass organization=None to send a personal notification)"
         )
 

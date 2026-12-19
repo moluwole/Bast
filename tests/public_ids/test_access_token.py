@@ -3,6 +3,7 @@ a token of the other kind, every token issued before the change included, is ref
 door; and the caller is still resolved in one account query."""
 
 import hashlib
+import re
 import hmac
 import time
 from collections.abc import AsyncIterator
@@ -13,12 +14,13 @@ import jwt
 import pytest
 from starlette.datastructures import Headers
 
-from bast import Bast
+from bast import Action, Bast, Context
 from bast._context import context
 from bast.actions import registry as action_registry
 from bast.auth.request import AuthStep
 from bast.doors import run_caller_steps
 from bast.hooks import Caller
+from bast.notifications import InAppContent, Notification, notify
 from bast.auth import User, access_subject, decode_access_claims, hash_password, issue_access_token, resolve_request
 from bast.errors import ConfigurationError, Unauthenticated
 from bast.testing import TestClient
@@ -258,3 +260,53 @@ async def test_the_organization_rules_step_names_a_public_id_user_by_primary_key
     with pytest.raises((CallerDenied, OrganizationNotFound)) as refused:
         await run_caller_steps(action_registry["list_orders"], foreign, steps)
     assert refused.value.actor.id == str(member.user.id)
+
+
+# --- no error text names a user's primary key -------------------------------------------------------------------
+
+
+class _Hello(Notification):
+    def to_in_app(self, user: User) -> InAppContent:  # pyright: ignore[reportIncompatibleMethodOverride]
+        return InAppContent(title="Hello")
+
+
+def _define_notify_stranger() -> None:
+    """An app action that notifies a user, in the caller's organization, whether or not they are a member."""
+
+    class NotifyStranger(Action):
+        """Send `email`'s user an in-app hello in this organization."""
+
+        policy = "authenticated"
+        tool = True
+
+        async def handle(self, ctx: Context, email: str) -> dict[str, bool]:
+            user = await User.where(email=email).first()
+            assert user is not None
+            await notify([user], _Hello(), organization=ctx.organization_id)
+            return {"sent": True}
+
+    del NotifyStranger
+
+
+@pytest.fixture
+async def notifying(tmp_path: Path, fresh_process: None) -> AsyncIterator[TestClient]:
+    _define_notify_stranger()
+    features = (*ORG_FEATURES, "notifications")
+    async with (
+        public_shop(tmp_path, features, module=ORG_APP, realtime_broker="memory", rate_limit_store="memory") as built,
+        TestClient(built) as running,
+    ):
+        yield running
+
+
+@pytest.mark.parametrize("via", ["rest", "graphql", "tool", "websocket"])
+async def test_the_member_check_names_users_and_the_organization_by_public_id(notifying: TestClient, via: Via) -> None:
+    mine = await notifying.orgs.create("Mine")
+    ada = await notifying.users.create(email="ada@example.test", org=mine, role="owner")
+    stranger = await notifying.users.create(email="stranger@example.test")
+    refused = await notifying.as_user(ada, org=mine).call("notify_stranger", {"email": "stranger@example.test"}, via=via)
+    assert refused.error == "validation_error", refused
+    message = refused.message or ""
+    assert uid(stranger) in message and uid(mine) in message, message
+    without_public_ids = message.replace(uid(stranger), "").replace(uid(mine), "")
+    assert not re.search(r"\d", without_public_ids), message

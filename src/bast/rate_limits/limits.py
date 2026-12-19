@@ -29,8 +29,8 @@ class RateLimit:
     (default: the whole `count`). `doors` limits which doors enforce it; `fail` overrides the app's
     store-outage behaviour for this limit. `refuse` is what being over it does: `"raise"` (the default) refuses
     the call before it runs; `"pass"` runs it with `ctx.rate_limited` set, for the action to answer in its own
-    payload (an app's own action only: start-up refuses it in `default` and on Bast's built-ins). Everything is validated on construction, so a typo fails at
-    import time, not on the first request.
+    payload (an app's own action only: start-up refuses it in `default`, on Bast's built-ins and on cached actions).
+    Everything is validated on construction, so a typo fails at import time, not on the first request.
     """
 
     rate: str
@@ -107,7 +107,6 @@ class RateLimit:
     def tolerance(self) -> float:
         """The slack the limiter allows ahead of the steady rate: `interval * (burst_size - 1)`."""
         return self.interval * (self.burst_size - 1)
-
 
 
 @dataclass(frozen=True)

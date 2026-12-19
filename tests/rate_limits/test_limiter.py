@@ -640,3 +640,18 @@ async def test_var_reset_after_call(store: RecordingStore):
             await middleware(info, action)
     assert seen[0] is None and seen[1] is not None
     assert PASSED.get() is None
+
+
+@pytest.mark.parametrize("pass_first", [True, False], ids=["pass-then-raise", "raise-then-pass"])
+@pytest.mark.parametrize("other", ["ip", "credential", "caller"])
+async def test_a_raise_limit_sharing_a_pass_limits_counter_still_raises(
+    store: RecordingStore, pass_first: bool, other: str
+):
+    # For an anonymous caller `credential` and `caller` count the address, as `ip` does: at one rate, the two
+    # limits are one counter, charged once. Whichever is listed first, the raise limit must still refuse.
+    passing, raising = RateLimit("1/hour", by="ip", refuse="pass"), RateLimit("1/hour", by=other)
+    lim = limiter(store, {"login": (passing, raising) if pass_first else (raising, passing)})
+    assert await lim.check(call()) is None
+    assert len(store.batches[-1]) == 1  # still one counter: the keys are unchanged
+    error = await refused(lim, call())
+    assert error.retry_after == 3600

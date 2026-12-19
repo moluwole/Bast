@@ -49,7 +49,6 @@ def take_passed(action: str, via: str) -> "RateLimitResult | None":
     return handed[2]
 
 
-
 @dataclass(frozen=True)
 class ActionCall:
     """One action a door is about to run, as action middleware sees it."""

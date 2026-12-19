@@ -34,7 +34,6 @@ if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
 
     from bast.rate_limits.limits import RateLimitResult
-
     from bast.search.drivers import Entry, EntryKey
 
 _logger = logging.getLogger("bast.cache")

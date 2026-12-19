@@ -334,8 +334,8 @@ The fourth call within the hour is answered by the action (`RATE_LIMIT_STORE=mem
     {"data": {"requestCode": {"sent": false, "errors": [{"code": "RATE_LIMITED", "field": "email", "retryAfterSeconds": 1200}]}}}
     ```
 
-Every door answers it as the action's own result: REST `200` with no `Retry-After` header, a GraphQL field value
-with no error, an MCP tool result that is not an error, and a WebSocket `result`. What it sends is whatever the
+REST, GraphQL, MCP and the WebSocket answer it as the action's own result: REST `200` with no `Retry-After` header,
+a GraphQL field value with no error, an MCP tool result that is not an error, and a WebSocket `result`. What it sends is whatever the
 action returns; `bast.UserError` ([Errors](../reference/errors.md)) is the shape Bast's own payloads use.
 
 - **Nothing is charged.** A call passed to the action does not use up its limits, as a refused call does not.
@@ -354,6 +354,11 @@ action returns; `bast.UserError` ([Errors](../reference/errors.md)) is the shape
   `default`, which would reach every action, most of which never read it
   (`config/rate_limits.py: a 'pass' limit cannot be the default; put refuse='pass' on the action's own rate_limits,
   or in its entry in limits`).
+- **Not on a cached action.** Its answer to a call over the limit would be cached for other callers, and a cache hit
+  never runs `handle`, so start-up refuses a `"pass"` limit on an action with `cached`
+  (`'request_code' is cached, so it cannot handle a limit itself ...`); keep `"raise"` there.
+- **One counter, the stricter answer.** Two limits that count the same thing at the same rate share one counter; if
+  either is `"raise"`, being over it refuses the call.
 
 ## Logging and audit
 

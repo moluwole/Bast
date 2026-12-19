@@ -13,7 +13,7 @@ import logging
 import math
 import time
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from typing import Any, Final, cast
 
@@ -227,7 +227,7 @@ class Limiter:
         parts = _Parts(call, self._config)
         charged: list[RateLimit] = []
         hits: list[Hit] = []
-        seen: set[str] = set()
+        seen: dict[str, int] = {}  # key -> its index in `hits`
         for limit in limits:
             values = [parts.value(part) for part in limit.parts]
             if any(v is None for v in values):
@@ -241,10 +241,14 @@ class Limiter:
             ).hexdigest()
             key = f"{self._config.shared.get(call.action, call.action)}:{digest}"
             # Two limits that count the same thing at the same rate (`ip` and `credential` for an anonymous
-            # caller) are one counter: charge it once, or it would allow half its count.
+            # caller) are one counter: charge it once, or it would allow half its count. It passes only if every
+            # limit sharing it does: a "raise" one listed after a "pass" one takes the counter over, so it refuses.
             if key in seen:
+                index = seen[key]
+                if limit.refuse == "raise" and hits[index].passes:
+                    charged[index], hits[index] = limit, replace(hits[index], passes=False)
                 continue
-            seen.add(key)
+            seen[key] = len(hits)
             charged.append(limit)
             hits.append(Hit(key, *limit_timings(limit), passes=limit.refuse == "pass"))
         if not hits:

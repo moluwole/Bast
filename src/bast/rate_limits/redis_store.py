@@ -23,7 +23,8 @@ from bast.rate_limits.store import MICROS, Decision, Hit, Lock, StoreUnavailable
 
 # KEYS: one per hit. ARGV: for each hit, its interval then its tolerance, in integer microseconds, then 1 if it
 # passes (`refuse="pass"`) or 0. Returns {allowed (1 or 0), retry_after in microseconds, index of the refusing hit
-# with the largest wait (0-based, -1 when allowed), raised (1 if any refusing hit does not pass, else 0)}; errors, writing nothing, when a TAT would be out of range.
+# with the largest wait (0-based, -1 when allowed), raised (1 if any refusing hit does not pass, else 0)}; errors,
+# writing nothing, when a TAT would be out of range.
 # Numbers are formatted with %.0f: epoch microseconds are far under 2^53, so doubles hold them exactly,
 # and `tostring` would render large ones in exponent form.
 _HIT: Final = """

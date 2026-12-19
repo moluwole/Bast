@@ -338,3 +338,28 @@ def test_pass_reaching_sign_in_through_an_unserved_login_extension_refused() -> 
     extension = replace(registry["login"], action_cls=AppOwn, overrides=registry["login"], rate_limits=PASS)
     with pytest.raises(ConfigurationError, match=r"'sign_in' is Bast's built-in"):
         resolve_table([extension, registry["sign_in"]], [registry["sign_in"]], (), {})
+
+
+def _cached_spec(name: str, own: tuple[RateLimit, ...] | None = None) -> ActionSpec:
+    from bast.cache import Cached
+
+    return replace(_app_spec(name, own), cached=Cached(ttl=60))
+
+
+def test_pass_on_a_cached_action_refused() -> None:
+    # A cached answer would reach other callers, and a cache hit never runs `handle` to see the limit.
+    spec = _cached_spec("cached_own", PASS)
+    with pytest.raises(ConfigurationError, match=r"AppOwn\.rate_limits: 'cached_own' is cached"):
+        resolve_table([spec], [spec], (), {})
+
+
+def test_pass_on_a_cached_action_through_its_limits_entry_refused() -> None:
+    spec = _cached_spec("cached_entry")
+    with pytest.raises(ConfigurationError, match=r"config/rate_limits\.py: 'cached_entry' is cached"):
+        resolve_table([spec], [spec], (), {"cached_entry": PASS})
+
+
+def test_raise_on_a_cached_action_accepted() -> None:
+    limits = (RateLimit("5/minute"),)
+    spec = _cached_spec("cached_raise", limits)
+    assert resolve_table([spec], [spec], (), {}) == {"cached_raise": limits}

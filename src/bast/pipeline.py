@@ -40,11 +40,11 @@ from typing import Any, Final, Literal, cast
 from pydantic import BaseModel, ValidationError
 
 from bast import policies
+from bast._action_chain import take_passed
 from bast._json import JsonNumber
 from bast._lazy import is_model_instance
 from bast._redaction import audit_inputs
 from bast.actions import ActionSpec, ExtraInput, give_extra, runs_with
-from bast._action_chain import take_passed
 from bast._context import ANONYMOUS, NOTHING, Actor, Context, Via, current_context_or_none, open_context, owned_by_job
 from bast.errors import BastError, ConfigurationError, FollowUp, InvalidInput, NotFound, PolicyDenied, Unauthenticated
 from bast.events import dispatch

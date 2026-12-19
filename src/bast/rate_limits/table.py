@@ -156,11 +156,20 @@ def without_pages(table: Mapping[str, tuple[RateLimit, ...]]) -> list[str]:
 
 def _check_pass(spec: ActionSpec, limits: tuple[RateLimit, ...], where: str) -> None:
     """Refuse a `refuse="pass"` limit on Bast's own action (`is_bast_spec`): its handler never reads
-    `ctx.rate_limited`, so the limit would let every call through, silently."""
-    if is_bast_spec(spec) and any(limit.refuse == "pass" for limit in limits):
+    `ctx.rate_limited`, so the limit would let every call through, silently. And on a `cached` action: its answer to
+    a call over the limit would reach other callers, and a cache hit skips `handle`."""
+    if not any(limit.refuse == "pass" for limit in limits):
+        return
+    if is_bast_spec(spec):
         raise ConfigurationError(
             f"{where}: {spec.name!r} is Bast's built-in, which cannot handle a limit itself; "
             "use refuse='raise' (the default) on its limits"
+        )
+    if spec.cached is not None:
+        # Its answer to a call over the limit would be cached for other callers, and a cache hit never runs `handle`.
+        raise ConfigurationError(
+            f"{where}: {spec.name!r} is cached, so it cannot handle a limit itself (a cached answer reaches other "
+            "callers): use refuse='raise' (the default), or drop `cached`"
         )
 
 

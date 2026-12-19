@@ -208,3 +208,73 @@ def test_issuing_a_bool_is_a_configuration_error() -> None:
 
     with pytest.raises(ConfigurationError, match="^An access token names a user by an id, not a bool$"):
         issue_access_token(True)
+
+
+# --- the session id (`sid`, 17tnw2bv5tg) -----------------------------------------------------------
+
+
+def _signed(settings: Settings, **extra: object) -> str:
+    now = int(time.time())
+    claims = {"sub": "7", "iat": now, "exp": now + 60, "typ": "access", "gen": 0, **extra}
+    return jwt.encode(claims, _key(settings), algorithm="HS256")
+
+
+def test_a_token_issued_with_a_session_carries_it_as_sid(settings: Settings) -> None:
+    from bast.auth.tokens import decode_access_session, new_session_id
+
+    session = new_session_id()
+    token = issue_access_token(7, generation=3, session=session)
+    assert jwt.decode(token, _key(settings), algorithms=["HS256"])["sid"] == session
+    assert decode_access_session(token) == (7, 3, session)
+
+
+def test_a_token_issued_without_a_session_has_no_sid(settings: Settings) -> None:
+    from bast.auth.tokens import decode_access_session
+
+    token = issue_access_token(7, generation=3)
+    assert "sid" not in jwt.decode(token, _key(settings), algorithms=["HS256"])
+    assert decode_access_session(token) == (7, 3, None)
+
+
+def test_decode_access_claims_keeps_its_two_values_with_a_session() -> None:
+    from bast.auth.tokens import decode_access_claims, new_session_id
+
+    assert decode_access_claims(issue_access_token(7, generation=1, session=new_session_id())) == (7, 1)
+
+
+def test_session_ids_are_random_url_safe_and_22_characters() -> None:
+    import re
+
+    from bast.auth.tokens import new_session_id
+
+    sessions = {new_session_id() for _ in range(50)}
+    assert len(sessions) == 50
+    assert all(re.fullmatch(r"[A-Za-z0-9_-]{22}", session) for session in sessions)
+
+
+@pytest.mark.parametrize("sid", [1, True, None, "", "short", "a" * 33, "bad sid with spaces!", ["x" * 22]])
+def test_a_malformed_sid_is_refused(settings: Settings, sid: object) -> None:
+    from bast.auth.tokens import decode_access_session
+
+    token = _signed(settings, sid=sid)
+    with pytest.raises(Unauthenticated, match="^Invalid or expired access token$"):
+        decode_access_session(token)
+    with pytest.raises(Unauthenticated, match="^Invalid or expired access token$"):
+        decode_access_token(token)
+
+
+def test_a_malformed_sid_is_refused_not_called_expired(settings: Settings) -> None:
+    now = int(time.time())
+    claims = {"sub": "7", "iat": now - 120, "exp": now - 60, "typ": "access", "gen": 0, "sid": "no good"}
+    token = jwt.encode(claims, _key(settings), algorithm="HS256")
+    with pytest.raises(Unauthenticated, match="^Invalid or expired access token$") as refused:
+        decode_access_token(token)
+    assert type(refused.value) is Unauthenticated
+
+
+@pytest.mark.parametrize("session", ["", "short", "a" * 33, "has a space in it......"])
+def test_issuing_a_malformed_session_is_a_configuration_error(session: str) -> None:
+    from bast.errors import ConfigurationError
+
+    with pytest.raises(ConfigurationError, match="session id"):
+        issue_access_token(7, session=session)

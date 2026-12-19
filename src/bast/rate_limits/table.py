@@ -79,6 +79,13 @@ def resolve_table(
     the config file (`config/rate_limits.py` in the app's config package) in those errors.
     """
     served = tuple(served)
+    if any(limit.refuse == "pass" for limit in default):
+        # The default reaches Bast's built-ins and actions that never read `ctx.rate_limited`: there a passed limit
+        # would let every call through, silently.
+        raise ConfigurationError(
+            f"{where}: a 'pass' limit cannot be the default; put refuse='pass' on the action's own rate_limits, "
+            "or in its entry in limits"
+        )
     # One spec per name for the overrides and `SHARED_COUNTERS`: the served one, else the registered one (`registered`
     # lists the displaced built-ins first, so an app action that took a name wins over Bast's it set aside).
     specs = {**{spec.name: spec for spec in registered}, **{spec.name: spec for spec in served}}
@@ -87,6 +94,7 @@ def resolve_table(
         if spec is None:
             raise ConfigurationError(f"{where}: no action named {name!r}")
         _check_inputs(spec, limits, where)
+        _check_pass(spec, limits, where)
     table: dict[str, tuple[RateLimit, ...]] = {}
     for spec in served:
         shares = specs.get(SHARED_COUNTERS.get(spec.name, ""))
@@ -97,11 +105,13 @@ def resolve_table(
         elif spec.rate_limits is not None:
             limits = spec.rate_limits
             _check_inputs(spec, limits, f"{spec.action_cls.__qualname__}.rate_limits")
+            _check_pass(spec, limits, f"{spec.action_cls.__qualname__}.rate_limits")
         elif shares is not None and (shares.name in overrides or shares.rate_limits is not None):
             # `sign_in` follows whatever `login` resolves to: an app that tightens login's limits tightens the
             # sign-in form's too, and the two keep one counter (the counter key includes the rate).
             limits = overrides.get(shares.name, shares.rate_limits or ())
             _check_inputs(spec, limits, f"{where} ({shares.name}, which {spec.name} shares)")
+            _check_pass(spec, limits, f"{where} ({shares.name}, which {spec.name} shares)")
         elif spec.name in BUILT_IN:
             limits = BUILT_IN[spec.name]
             _check_inputs(spec, limits, "built-in limits", took_name=not is_bast_spec(spec))
@@ -142,6 +152,16 @@ def unservable(
 def without_pages(table: Mapping[str, tuple[RateLimit, ...]]) -> list[str]:
     """`without_door(table, "page")`."""
     return without_door(table, "page")
+
+
+def _check_pass(spec: ActionSpec, limits: tuple[RateLimit, ...], where: str) -> None:
+    """Refuse a `refuse="pass"` limit on Bast's own action (`is_bast_spec`): its handler never reads
+    `ctx.rate_limited`, so the limit would let every call through, silently."""
+    if is_bast_spec(spec) and any(limit.refuse == "pass" for limit in limits):
+        raise ConfigurationError(
+            f"{where}: {spec.name!r} is Bast's built-in, which cannot handle a limit itself; "
+            "use refuse='raise' (the default) on its limits"
+        )
 
 
 def _check_inputs(spec: ActionSpec, limits: tuple[RateLimit, ...], where: str, *, took_name: bool = False) -> None:

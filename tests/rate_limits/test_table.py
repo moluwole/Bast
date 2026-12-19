@@ -279,3 +279,62 @@ def test_limits_whose_doors_leave_out_the_websocket_door_are_named() -> None:
     }
     assert without_door(table, "websocket") == ["b"]
     assert without_door(table, "page") == ["b", "c"]
+
+
+PASS = (RateLimit("5/minute", refuse="pass"),)
+
+
+class AppOwn:
+    """Stands in for an app's own action class (its module is not under `bast`)."""
+
+
+def _app_spec(name: str, own: tuple[RateLimit, ...] | None = None) -> ActionSpec:
+    return replace(registry["login"], name=name, action_cls=AppOwn, overrides=None, rate_limits=own)
+
+
+def test_pass_in_default_refused() -> None:
+    with pytest.raises(ConfigurationError, match=r"config/rate_limits\.py: a 'pass' limit cannot be the default"):
+        resolve_table([_app_spec("x")], [_app_spec("x")], PASS, {})
+
+
+def test_pass_in_default_refused_even_when_no_action_gets_it() -> None:
+    with pytest.raises(ConfigurationError, match="cannot be the default"):
+        resolve_table([_app_spec("x", ())], [_app_spec("x", ())], PASS, {})
+
+
+def test_pass_on_a_built_in_through_an_override_refused() -> None:
+    with pytest.raises(ConfigurationError, match=r"config/rate_limits\.py: 'login' is Bast's built-in"):
+        resolve_table(registry.values(), [registry["login"]], (), {"login": PASS})
+
+
+def test_pass_on_an_unserved_built_in_refused() -> None:
+    with pytest.raises(ConfigurationError, match=r"'register' is Bast's built-in"):
+        resolve_table(registry.values(), [registry["register_without_organizations"]], (), {"register": PASS})
+
+
+def test_pass_on_sign_in_through_logins_override_refused() -> None:
+    import bast.views.signin  # noqa: F401  (registers sign_in)
+
+    with pytest.raises(ConfigurationError, match=r"'login' is Bast's built-in"):
+        resolve_table(registry.values(), [registry["sign_in"]], (), {"login": PASS})
+
+
+def test_pass_on_an_override_extension_refused() -> None:
+    # An app's `override=True` of a built-in is the built-in, extended (`is_bast_spec`): it cannot pass either.
+    extension = replace(registry["login"], action_cls=AppOwn, overrides=registry["login"], rate_limits=PASS)
+    with pytest.raises(ConfigurationError, match=r"AppOwn\.rate_limits: 'login' is Bast's built-in"):
+        resolve_table([extension], [extension], (), {})
+
+
+def test_pass_on_an_apps_own_action_accepted() -> None:
+    own, entry = _app_spec("own", PASS), _app_spec("entry")
+    table = resolve_table([own, entry], [own, entry], (), {"entry": PASS})
+    assert table == {"own": PASS, "entry": PASS}
+
+
+def test_pass_reaching_sign_in_through_an_unserved_login_extension_refused() -> None:
+    import bast.views.signin  # noqa: F401  (registers sign_in)
+
+    extension = replace(registry["login"], action_cls=AppOwn, overrides=registry["login"], rate_limits=PASS)
+    with pytest.raises(ConfigurationError, match=r"'sign_in' is Bast's built-in"):
+        resolve_table([extension, registry["sign_in"]], [registry["sign_in"]], (), {})

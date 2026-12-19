@@ -3,6 +3,7 @@ how an action is run (`run_served`: inside the action middleware), and what an e
 """
 
 import asyncio
+from dataclasses import replace
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -274,8 +275,17 @@ async def run_caller_steps(spec: ActionSpec, headers: Headers, steps: Sequence[C
                     "a caller step left the user unchecked (is the 'organizations' caller step installed after 'auth'?)"
                 )
             # One query per unconfirmed user: more than one only with unusual custom steps.
-            for user_id, generation in sorted(checks.pending - checks.confirmed, key=lambda pending: (str(pending[0]), pending[1])):
+            checked = [
                 await _confirm_dropped_user(user_id, generation)
+                for user_id, generation in sorted(
+                    checks.pending - checks.confirmed, key=lambda pending: (str(pending[0]), pending[1])
+                )
+            ]
+    if caller.actor.type == "user" and caller.actor.id is None:
+        # A step dropped a pending user its token named by public id: the actor is that user, now checked.
+        if len(set(checked)) != 1:
+            raise ConfigurationError("a caller step returned a user with no id (keep pending_user_id until it is checked)")
+        caller = replace(caller, actor=replace(caller.actor, id=checked[0]))
     return caller
 
 
@@ -297,13 +307,15 @@ async def fold_caller_steps(
     return caller
 
 
-async def _confirm_dropped_user(user_id: int | UUID | str, generation: int) -> None:
+async def _confirm_dropped_user(user_id: int | UUID | str, generation: int) -> str:
     """Check the account of a pending user a caller step dropped unchecked (`user_id` as their token named them),
-    in the fold's lookup."""
+    in the fold's lookup: their actor id (the primary key)."""
     from bast.auth.request import confirm_user, pending_actor  # the auth feature is what returns pending users
 
     pending = Caller(pending_actor(user_id), None, pending_user_id=user_id, pending_generation=generation)
-    await confirm_user(pending)
+    confirmed = await confirm_user(pending)
+    assert confirmed.actor.id is not None
+    return confirmed.actor.id
 
 
 async def audit_refused_caller(

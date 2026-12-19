@@ -11,14 +11,20 @@ from typing import Any, Final
 
 import jwt
 import pytest
+from starlette.datastructures import Headers
 
 from bast import Bast
 from bast._context import context
-from bast.auth import User, access_subject, decode_access_claims, hash_password, issue_access_token
+from bast.actions import registry as action_registry
+from bast.auth.request import AuthStep
+from bast.doors import run_caller_steps
+from bast.hooks import Caller
+from bast.auth import User, access_subject, decode_access_claims, hash_password, issue_access_token, resolve_request
 from bast.errors import ConfigurationError, Unauthenticated
 from bast.testing import TestClient
 from bast.testing.result import Via
-from tests.support.public_ids import SECRET, SYSTEM, public_shop, uid
+from tests.support.caller_counts import count_caller_queries
+from tests.support.public_ids import SECRET, SYSTEM, http_client, make_member, public_shop, uid
 
 INVALID = "^Invalid or expired access token$"
 
@@ -149,3 +155,46 @@ async def test_a_token_issued_before_the_change_is_unauthenticated_on_every_door
     refused = await _bearer(client, old).call("add_note", {"organization_id": uid(mine), "text": "hi"}, via=via)
     assert refused.error == "unauthenticated", refused
     assert str(ada.id) not in (refused.message or "")
+
+
+# --- still one query ----------------------------------------------------------------------------------------------
+
+
+async def test_a_public_id_bearer_and_header_resolve_in_one_query(app: Bast) -> None:
+    member = await make_member("walker@shop.io")
+    async with http_client(app) as http:
+        with count_caller_queries(app.database.engine) as counts:
+            response = await http.get("/api/orders", headers=member.headers)
+    assert response.status_code == 200, response.text
+    assert (counts.caller_checkouts, counts.caller_transactions, counts.caller_statements) == (1, 1, 1)
+
+
+async def test_without_organizations_a_public_id_bearer_resolves_in_one_query(tmp_path: Path) -> None:
+    async with public_shop(tmp_path, ("database", "auth")) as built:
+        user = await _user()
+        with count_caller_queries(built.database.engine) as counts:
+            actor, organization = await resolve_request(
+                {"Authorization": f"Bearer {issue_access_token(access_subject(user))}"}, built.settings
+            )
+        assert (actor.type, actor.id, organization) == ("user", str(user.id), None)
+        assert counts.caller_statements == 1
+
+
+class _DropsPending:
+    """A custom caller step that rebuilds the caller and loses `pending_user_id` (and its generation)."""
+
+    async def resolve(self, spec: Any, headers: Any, caller: Caller) -> Caller:
+        return Caller(caller.actor, caller.organization_id, credential=caller.credential)
+
+
+async def test_a_step_dropping_a_pending_public_id_user_still_gets_the_checked_user(app: Bast) -> None:
+    member = await make_member("walker@shop.io")
+    steps = [AuthStep(app.settings), _DropsPending()]
+    bearer = Headers({"Authorization": member.headers["Authorization"]})
+    caller = await run_caller_steps(action_registry["list_orders"], bearer, steps)
+    assert caller.actor.id == str(member.user.id)
+    async with context(actor=SYSTEM, org=None):
+        member.user.is_active = False
+        await member.user.save()
+    with pytest.raises(Unauthenticated):
+        await run_caller_steps(action_registry["list_orders"], bearer, steps)

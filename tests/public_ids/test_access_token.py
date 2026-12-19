@@ -171,6 +171,26 @@ async def test_a_public_id_bearer_and_header_resolve_in_one_query(app: Bast) -> 
     assert (counts.caller_checkouts, counts.caller_transactions, counts.caller_statements) == (1, 1, 1)
 
 
+async def test_a_public_id_session_with_a_header_is_one_query_and_refused_after_logout(app: Bast) -> None:
+    """17tnw2bv5tg: the session's check is in the same one query on the public-id path, and logout ends it."""
+    member = await make_member("logout@shop.io")
+    async with http_client(app) as http:
+        signed = await http.post("/api/auth/login", json={"email": "logout@shop.io", "password": "correct horse battery"})
+        assert signed.status_code == 200, signed.text
+        tokens = signed.json()
+        headers = {**member.headers, "Authorization": f"Bearer {tokens['access_token']}"}
+        with count_caller_queries(app.database.engine) as counts:
+            response = await http.get("/api/orders", headers=headers)
+        assert response.status_code == 200, response.text
+        assert (counts.caller_checkouts, counts.caller_transactions, counts.caller_statements) == (1, 1, 1)
+        ended = await http.post("/api/auth/logout", json={"refresh_token": tokens["refresh_token"]})
+        assert ended.json() == {"ok": True}
+        with count_caller_queries(app.database.engine) as counts:
+            response = await http.get("/api/orders", headers=headers)
+    assert response.status_code == 401, response.text
+    assert counts.caller_statements == 1
+
+
 async def test_without_organizations_a_public_id_bearer_resolves_in_one_query(tmp_path: Path) -> None:
     async with public_shop(tmp_path, ("database", "auth")) as built:
         user = await _user()

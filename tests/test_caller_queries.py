@@ -288,6 +288,36 @@ def test_the_account_statement_probes_the_membership_by_its_unique_key_on_sqlite
     assert any(step.startswith("SEARCH memberships USING") and "user_id=?" in step for step in plan), plan
 
 
+@pytest.mark.parametrize("by_key", [False, True])
+def test_the_account_statement_with_a_session_probes_the_refresh_token_by_its_index_on_sqlite(
+    app_all: Bast, by_key: bool
+) -> None:
+    """The session's refresh token is one probe of `ix_refresh_tokens_user_id_session_id` (17tnw2bv5tg)."""
+    statement = organization_request._statement("account", by_key, with_a_session=True)  # pyright: ignore[reportPrivateUsage]
+    plan = sqlite_plan(statement, user_id=1, organization=1, session="s" * 22)
+    assert not any("MATERIALIZE" in step or step.startswith("SCAN") for step in plan), plan
+    assert any(
+        step.startswith("SEARCH refresh_tokens USING INDEX ix_refresh_tokens_user_id_session_id") for step in plan
+    ), plan
+
+
+def test_the_orgs_off_account_statement_with_a_session_probes_the_refresh_token_by_its_index_on_sqlite(
+    app_no_orgs: Bast,
+) -> None:
+    from sqlalchemy import bindparam
+
+    from bast.auth.request import with_session
+
+    users, user_roles = User.__table__, UserRole.__table__
+    from_, extra = with_session(users.outerjoin(user_roles, user_roles.c.user_id == users.c.id), users, bindparam("session"))
+    statement = select(users.c.id, *extra).select_from(from_).where(users.c.id == bindparam("user_id"))
+    plan = sqlite_plan(statement, user_id=1, session="s" * 22)
+    assert not any(step.startswith("SCAN") for step in plan), plan
+    assert any(
+        step.startswith("SEARCH refresh_tokens USING INDEX ix_refresh_tokens_user_id_session_id") for step in plan
+    ), plan
+
+
 async def test_a_member_of_a_soft_deleted_organization_is_denied_after_one_query(app_all: Bast, world: World) -> None:
     async with context(actor=SYSTEM, org=None):
         await (await Organization.find_or_fail(world.org)).soft_delete()
@@ -743,3 +773,112 @@ async def test_a_pending_user_dropped_inside_a_composite_step_is_still_checked(a
             await resolve_caller(spec("list_orders"), Headers({**stale, **extra}), settings, steps)
     fresh = Headers({"Authorization": f"Bearer {issue_access_token(world.member, generation=1)}"})
     assert (await resolve_caller(spec("list_orders"), fresh, settings, steps)).actor.id == str(world.member)
+
+
+# --- a token's session (`sid`, 17tnw2bv5tg): checked in the same one query -------------------------
+
+
+async def signed_in(app: Bast, email: str) -> tuple[dict[str, str], str]:
+    """Sign `email` in through the REST door: the headers its access token (with a session) is sent in, and its
+    refresh token."""
+    async with _client(app) as client:
+        response = await client.post("/api/auth/login", json={"email": email, "password": PASSWORD})
+    assert response.status_code == 200, response.text
+    tokens = response.json()
+    return {"Authorization": f"Bearer {tokens['access_token']}"}, tokens["refresh_token"]
+
+
+async def log_out(app: Bast, refresh_token: str) -> None:
+    async with _client(app) as client:
+        response = await client.post("/api/auth/logout", json={"refresh_token": refresh_token})
+    assert response.status_code == 200 and response.json() == {"ok": True}, response.text
+
+
+async def test_orgs_off_a_session_token_is_one_query_and_refused_after_logout_in_one(app_no_orgs: Bast) -> None:
+    await make_user("editor@x.io", roles=("editor", "reviewer"))
+    headers, refresh_token = await signed_in(app_no_orgs, "editor@x.io")
+    async with _client(app_no_orgs) as client:
+        response, counts = await count_during(app_no_orgs, lambda: client.post("/api/publish", headers=headers))
+        assert response.status_code == 200, response.text
+        assert response.json()["roles"] == ["editor", "reviewer"]  # the session's join does not repeat a role
+        assert (counts.caller_checkouts, counts.caller_transactions, counts.caller_statements) == (1, 1, 1)
+        await log_out(app_no_orgs, refresh_token)
+        response, counts = await count_during(app_no_orgs, lambda: client.post("/api/publish", headers=headers))
+    assert response.status_code == 401
+    assert counts.caller_statements == 1
+
+
+async def test_orgs_on_a_session_token_without_a_header_is_one_query_and_refused_after_logout(
+    app_all: Bast, world: World
+) -> None:
+    headers, refresh_token = await signed_in(app_all, "member@x.io")
+    async with _client(app_all) as client:
+        response, counts = await count_during(app_all, lambda: client.post("/api/me", headers=headers))
+        assert response.status_code == 200, response.text
+        assert (counts.caller_checkouts, counts.caller_statements) == (1, 1)
+        await log_out(app_all, refresh_token)
+        response, counts = await count_during(app_all, lambda: client.post("/api/me", headers=headers))
+    assert response.status_code == 401
+    assert counts.caller_statements == 1
+
+
+async def test_orgs_on_a_session_token_with_a_header_is_one_query_and_refused_after_logout(
+    app_all: Bast, world: World
+) -> None:
+    headers, refresh_token = await signed_in(app_all, "member@x.io")
+    headers = {**headers, "X-Organization": str(world.org)}
+    async with _client(app_all) as client:
+        response, counts = await count_during(app_all, lambda: client.get("/api/orders", headers=headers))
+        assert response.status_code == 200, response.text
+        assert (counts.caller_checkouts, counts.caller_transactions, counts.caller_statements) == (1, 1, 1)
+        await log_out(app_all, refresh_token)
+        response, counts = await count_during(app_all, lambda: client.get("/api/orders", headers=headers))
+    assert response.status_code == 401
+    assert counts.caller_statements == 1
+
+
+async def test_the_membership_query_with_a_session_is_built_once_and_bound_per_request(app_all: Bast, world: World) -> None:
+    async with context(actor=SYSTEM, org=None):
+        await Membership(user_id=world.outsider, organization_id=world.other_org, role="viewer").save()
+    signed = [
+        ({**(await signed_in(app_all, email))[0], "X-Organization": str(org)}, user)
+        for email, org, user in (("member@x.io", world.org, world.member), ("outsider@x.io", world.other_org, world.outsider))
+    ]
+    with caller_executions(app_all.database.engine) as executed:
+        callers = [await resolve_caller(spec("list_orders"), Headers(headers), app_all.settings) for headers, _ in signed]
+    assert [caller.actor.id for caller in callers] == [str(world.member), str(world.outsider)]
+    assert len(executed) == 2
+    (first, first_values), (second, second_values) = executed
+    assert first is second
+    assert first_values["user_id"] == world.member and second_values["user_id"] == world.outsider
+    assert first_values["session"] != second_values["session"]
+
+
+async def test_the_organization_rules_step_refuses_a_logged_out_session_in_one_query(app_all: Bast, world: World) -> None:
+    """The MCP door's replaced steps (`OrganizationRulesStep`) check the session in their one query too."""
+    from bast.organizations.request import OrganizationRulesStep
+
+    steps = [AuthStep(app_all.settings), OrganizationRulesStep(app_all.settings)]
+    bearer_headers, refresh_token = await signed_in(app_all, "member@x.io")
+    for extra in ({}, {"X-Organization": str(world.org)}):
+        with count_caller_queries(app_all.database.engine) as counts:
+            await run_caller_steps(spec("list_orders"), Headers({**bearer_headers, **extra}), steps)
+        assert counts.caller_statements == 1
+    await log_out(app_all, refresh_token)
+    for extra in ({}, {"X-Organization": str(world.org)}):
+        with count_caller_queries(app_all.database.engine) as counts, pytest.raises(Unauthenticated):
+            await run_caller_steps(spec("list_orders"), Headers({**bearer_headers, **extra}), steps)
+        assert counts.caller_statements == 1
+
+
+async def test_a_step_dropping_the_pending_user_still_refuses_a_logged_out_session(
+    app_all: Bast, world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _with_step_after_auth(monkeypatch, DropsPending())
+    headers, refresh_token = await signed_in(app_all, "member@x.io")
+    async with _client(app_all) as client:
+        assert (await client.post("/api/me", headers=headers)).status_code == 200
+        await log_out(app_all, refresh_token)
+        for extra in ({}, {"X-Organization": str(world.org)}):
+            response = await client.post("/api/me", headers={**headers, **extra})
+            assert response.status_code == 401, response.text

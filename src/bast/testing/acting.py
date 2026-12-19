@@ -98,9 +98,10 @@ async def caller_headers(app: "Bast", acting: Acting) -> dict[str, str]:
     if acting.kind == "headers":
         return dict(acting.headers)
     if acting.user is not None:
-        from bast.auth.tokens import issue_access_token
+        from bast.auth.tokens import access_subject, issue_access_token
 
-        token = issue_access_token(_saved_id(acting.user), generation=acting.user.session_generation or 0)
+        _saved_id(acting.user)  # an unsaved user is refused before a token is built for them
+        token = issue_access_token(access_subject(acting.user), generation=acting.user.session_generation or 0)
         headers["Authorization"] = f"Bearer {token}"
     elif acting.key is not None:
         headers[API_KEY_HEADER] = acting.key.secret

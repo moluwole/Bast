@@ -179,3 +179,25 @@ def test_an_access_token_without_a_session_generation_is_refused() -> None:
         {"sub": "42", "iat": now, "exp": now + 60, "typ": "access", "gen": 2}, key, algorithm="HS256"
     )
     assert decode_access_claims(good) == (42, 2)
+
+
+def test_an_access_token_has_exactly_todays_claims_without_public_ids(settings: Settings) -> None:
+    claims = jwt.decode(issue_access_token(7), _key(settings), algorithms=["HS256"])
+    assert set(claims) == {"sub", "iat", "exp", "typ", "gen"}
+
+
+def test_a_public_id_token_is_refused_without_public_ids(settings: Settings) -> None:
+    now = int(time.time())
+    claims = {"sub": "7", "iat": now, "exp": now + 60, "typ": "access", "gen": 0, "sk": "public"}
+    token = jwt.encode(claims, _key(settings), algorithm="HS256")
+    with pytest.raises(Unauthenticated, match="^Invalid or expired access token$"):
+        decode_access_token(token)
+
+
+def test_issuing_a_public_id_without_public_ids_is_a_configuration_error() -> None:
+    from uuid import UUID
+
+    from bast.errors import ConfigurationError
+
+    with pytest.raises(ConfigurationError, match="public id"):
+        issue_access_token(UUID("0b6d1c1e-8f9a-4c55-9a43-2f1d7f0e5a10"))

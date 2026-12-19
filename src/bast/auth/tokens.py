@@ -7,6 +7,7 @@ import secrets
 import string
 import time
 from typing import Any, Final
+from uuid import UUID
 
 import jwt
 
@@ -42,28 +43,87 @@ def _signing_key() -> bytes:
 GENERATION_CLAIM: Final = "gen"
 """The access token claim holding the user's `session_generation` when it was issued."""
 
+PUBLIC_SUBJECT_CLAIM: Final = "sk"
+"""The access token claim saying its `sub` is the user's public id: `"public"`, only on such a token. It keeps a
+public id that looks like a primary key (a slug of digits) from ever being read as one, and the reverse, when an app
+turns public ids on or off."""
+PUBLIC_SUBJECT: Final = "public"
 
-def issue_access_token(user_id: int, *, generation: int = 0, ttl: int | None = None) -> str:
-    """A signed access token for `user_id` in session generation `generation`, valid for `ttl` seconds
-    (default `settings.access_token_ttl`)."""
-    settings = get_settings()
-    now = int(time.time())
-    lifetime = settings.access_token_ttl if ttl is None else ttl
-    claims = {
-        "sub": str(user_id),
+
+def _user_public_id() -> str | None:
+    """The field that is the User model's public id (the app's `public_ids`), or None."""
+    from bast.models import registry
+
+    user = registry.models.get("User")
+    return None if user is None else user.__bast__.public_id
+
+
+type AccessSubject = int | UUID | str
+"""Who an access token is for: the user's primary key, or their public id (a `UUID`, or a str public id) when the
+app's User model has one (`public_ids`)."""
+
+
+def _access_claims(subject: AccessSubject, *, generation: int, now: int, lifetime: int) -> dict[str, Any]:
+    """Every claim of an access token, built here alone: `sub` (the subject as text), `iat`, `exp`, `typ`, `gen`,
+    and `sk` when `sub` is a public id. A claim added later belongs here too."""
+    claims: dict[str, Any] = {
+        "sub": str(subject),
         "iat": now,
         "exp": now + lifetime,
         "typ": ACCESS_TOKEN_TYPE,
         GENERATION_CLAIM: generation,
     }
+    if not isinstance(subject, int):
+        claims[PUBLIC_SUBJECT_CLAIM] = PUBLIC_SUBJECT
+    return claims
+
+
+def _check_subject_kind(subject: AccessSubject) -> None:
+    """`ConfigurationError` unless `subject` is the kind of id the app's tokens carry: a public id when User has
+    one, else a primary key. Bast never issues a token it would refuse, nor one naming a primary key the app hides."""
+    public = _user_public_id()
+    if isinstance(subject, bool) or (isinstance(subject, int) and public is not None):
+        raise ConfigurationError(
+            f"User has a public id ({public!r}): an access token names the user by it, never by the primary key "
+            "(use bast.auth.access_subject(user))"
+        )
+    if not isinstance(subject, int) and public is None:
+        raise ConfigurationError("User has no public id: an access token names the user by the primary key")
+
+
+def access_subject(user: Any) -> AccessSubject:
+    """The subject an access token names `user` by: their public id when the app's User model has one, else their
+    primary key. A user whose public id is not set is a `ConfigurationError`: never the primary key instead."""
+    public = _user_public_id()
+    if public is None:
+        return user.id
+    value = getattr(user, public)
+    if value is None:
+        raise ConfigurationError(f"The user has no public id ({public!r}): an access token cannot name them")
+    return value
+
+
+def issue_access_token(subject: AccessSubject, *, generation: int = 0, ttl: int | None = None) -> str:
+    """A signed access token for the user `subject` in session generation `generation`, valid for `ttl` seconds
+    (default `settings.access_token_ttl`).
+
+    `subject` is the user's public id when the app's User model has one (`public_ids`), else the primary key:
+    `access_subject(user)` gives the right one. The other kind is a `ConfigurationError`."""
+    _check_subject_kind(subject)
+    settings = get_settings()
+    now = int(time.time())
+    lifetime = settings.access_token_ttl if ttl is None else ttl
+    claims = _access_claims(subject, generation=generation, now=now, lifetime=lifetime)
     # PyJWT types its key with optional `cryptography` key classes, unknown when that is not installed.
     return jwt.encode(  # pyright: ignore[reportUnknownMemberType]
         claims, _signing_key(), algorithm=ALGORITHM
     )
 
 
-def decode_access_token(token: str) -> int:
-    """The user id of a valid access token; `Unauthenticated` for anything else.
+def decode_access_token(token: str) -> AccessSubject:
+    """The user a valid access token names (its subject): their public id (a `UUID`, or a str public id) when the
+    app's User model has one (`public_ids`), else their primary key; `Unauthenticated` for anything else, a token
+    of the other kind included (every token issued before an app turned public ids on, or off).
 
     It checks the token alone (signature, expiry, form), not the account: not that the user still exists
     and is active, nor that the token is of the user's current session generation (a token issued before a
@@ -92,9 +152,11 @@ def access_token_expiry(token: str) -> int | None:
     return None
 
 
-def decode_access_claims(token: str) -> tuple[int, int]:
-    """(user id, session generation) of a valid access token; `Unauthenticated` for anything else (a token
-    without a generation included: it was issued before generations, and is refused). Like
+def decode_access_claims(token: str) -> tuple[AccessSubject, int]:
+    """(subject, session generation) of a valid access token; `Unauthenticated` for anything else (a token
+    without a generation included: it was issued before generations, and is refused). The subject is the user's
+    public id when the app's User model has one, else their primary key (`decode_access_token`); a token of the other
+    kind is refused, before its expiry is looked at, so it is never called expired. Like
     `decode_access_token`, it does not look at the account: compare the generation with the user row's.
 
     A token valid in every other way (signature, `typ`, `sub`, generation, `iat`/`nbf`) whose `exp` has come
@@ -124,10 +186,10 @@ def decode_access_claims(token: str) -> tuple[int, int]:
         raise Unauthenticated("Invalid or expired access token")
     sub = claims.get("sub")
     generation = claims.get(GENERATION_CLAIM)
+    subject = _subject(claims, sub)
     if (
-        claims.get("typ") != ACCESS_TOKEN_TYPE
-        or not isinstance(sub, str)
-        or not _USER_ID_RE.fullmatch(sub)
+        subject is None
+        or claims.get("typ") != ACCESS_TOKEN_TYPE
         or type(generation) is not int
         or generation < 0
     ):
@@ -139,7 +201,26 @@ def decode_access_claims(token: str) -> tuple[int, int]:
         raise Unauthenticated("Invalid or expired access token")
     if exp <= time.time():
         raise CredentialExpired()
-    return int(sub), generation
+    return subject, generation
+
+
+def _subject(claims: dict[str, Any], sub: object) -> AccessSubject | None:
+    """The token's subject, read as the kind the app's tokens carry; None when it is not that kind. With a User
+    public id, `sk` must say so and `sub` must be such an id; without one, there is no `sk` and `sub` is a primary
+    key. So a token of the other kind (every token issued before an app turned public ids on, included) is refused."""
+    if not isinstance(sub, str):
+        return None
+    public = _user_public_id()
+    marked = PUBLIC_SUBJECT_CLAIM in claims
+    if public is None:
+        return int(sub) if not marked and _USER_ID_RE.fullmatch(sub) else None
+    if claims.get(PUBLIC_SUBJECT_CLAIM) != PUBLIC_SUBJECT:
+        return None
+    from bast.models import registry
+    from bast.models.ids import parse_public_id
+
+    value: AccessSubject | None = parse_public_id(registry.models["User"], sub)
+    return value
 
 
 def hash_token(token: str) -> str:

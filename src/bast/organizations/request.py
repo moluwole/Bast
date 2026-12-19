@@ -22,7 +22,9 @@ from bast.auth.request import (
     single_valued,
     stored_actor_lookup,
     stored_record_id,
+    user_condition,
 )
+from bast.auth.tokens import AccessSubject
 from bast.errors import InvalidInput, Unauthenticated
 from bast.hooks import ActorResolver, Caller, CallerDenied, get_hooks, organization_refused, user_confirmed
 from bast.models.ids import (
@@ -81,12 +83,13 @@ class OrganizationStep:
             return await confirm_user(caller)
         actor = caller.actor
         if actor.type == "user":
-            assert actor.id is not None
             if caller.pending_user_id is not None:
-                role, org_id = await _account_and_membership(
+                role, org_id, user_id = await _account_and_membership(
                     caller.pending_user_id, claim, caller.pending_generation, by_key=False
                 )
+                actor = Actor(type="user", id=str(user_id))  # the checked user: the token may name them by public id
             else:
+                assert actor.id is not None
                 role, org_id = await _member_role(int(actor.id), claim)
             if role is None or org_id is None:
                 raise organization_refused("You are not a member of this organization", actor, self._hidden)
@@ -196,14 +199,13 @@ class OrganizationRulesStep:
         named = caller.organization_id
         if named is None and claimed is None:
             if user_id is not None:
-                await _check_account(user_id, generation)
+                actor = _checked_actor(actor, await _check_account(user_id, generation))
             return Caller(actor, None, credential=caller.credential, credential_id=caller.credential_id)
         organization = named if named is not None else claimed
-        role, org_id = (
-            (None, named)
-            if user_id is None
-            else await _account_and_membership(user_id, organization, generation, by_key=named is not None)
-        )
+        role, org_id = None, named
+        if user_id is not None:
+            role, org_id, key = await _account_and_membership(user_id, organization, generation, by_key=named is not None)
+            actor = _checked_actor(actor, key)
         if named is not None and claimed is not None and not await claim_names(claimed, named):
             raise organization_refused("This caller belongs to another organization", actor, self._hidden)
         if role is None or org_id is None:
@@ -212,16 +214,25 @@ class OrganizationRulesStep:
         return Caller(member, org_id, credential=caller.credential, credential_id=caller.credential_id)
 
 
-async def _check_account(user_id: int, generation: int | None) -> None:
-    """One query: `Unauthenticated` if the account is gone, inactive or soft-deleted, or (with a token's `generation`)
-    signed out of that generation."""
+def _checked_actor(actor: Actor, user_id: int) -> Actor:
+    """`actor` once its account is checked: named by the user's primary key (the token may name them by public id)."""
+    return replace(actor, id=str(user_id))
+
+
+async def _check_account(user_id: AccessSubject, generation: int | None) -> int:
+    """One query: the user's primary key; `Unauthenticated` if the account is gone, inactive or soft-deleted, or (with a
+    token's `generation`) signed out of that generation."""
     users = User.__table__
     async with lookup("organizations.resolve"):
-        statement = select(*account_columns(users), users.c.session_generation).where(users.c.id == user_id)
+        statement = select(*account_columns(users), users.c.id, users.c.session_generation).where(
+            user_condition(users, user_id)
+        )
         rows = await lookup_rows(statement)
     if not rows or not account_usable(rows[0], generation):
         raise invalid_access_token()
     user_confirmed(user_id, generation)
+    key: int = rows[0].id
+    return key
 
 
 async def allowed_role(user_id: int, org_id: int, role: str | None) -> str | None:
@@ -245,7 +256,7 @@ async def allowed_role(user_id: int, org_id: int, role: str | None) -> str | Non
 # was built from (a new `registry.configure()`), or the organization's public id changes. The check is by
 # identity: `configure()` always builds new tables, and the entry holds the old ones, so an id is never reused.
 
-_STATEMENTS: dict[tuple[str, bool], tuple[tuple[Any, ...], Executable]] = {}
+_STATEMENTS: dict[tuple[str, bool, bool], tuple[tuple[Any, ...], Executable]] = {}
 
 
 def _public_id(by_key: bool) -> str | None:
@@ -268,7 +279,7 @@ def live_membership(memberships: Any) -> Any:
     return and_(memberships.c.status == MembershipStatus.ACTIVE, memberships.c.is_deleted == false())
 
 
-def _statement(kind: str, by_key: bool) -> Executable:
+def _statement(kind: str, by_key: bool, user_public: str | None = None) -> Executable:
     """The membership statement `kind` (`member` or `account`), built once for the current tables. Its
     organization condition is against the bound `organization`: `Membership.organization_id`, a primary key
     (`by_key`), or a header's claim, matched by the organization's public id when it has one.
@@ -286,8 +297,8 @@ def _statement(kind: str, by_key: bool) -> Executable:
 
     organizations = registry.models["Organization"].__table__
     public = _public_id(by_key)
-    built_from = (users, memberships, public, organizations)
-    cached = _STATEMENTS.get((kind, by_key))
+    built_from = (users, memberships, public, organizations, user_public)
+    cached = _STATEMENTS.get((kind, by_key, user_public is not None))
     if cached is not None and all(a is b for a, b in zip(cached[0], built_from, strict=True)):
         return cached[1]
     organization: BindParameter[Any] = bindparam("organization")
@@ -310,12 +321,16 @@ def _statement(kind: str, by_key: bool) -> Executable:
         )
         statement = (
             select(
-                *account_columns(users), users.c.session_generation, memberships.c.role, memberships.c.organization_id
+                *account_columns(users),
+                users.c.id,
+                users.c.session_generation,
+                memberships.c.role,
+                memberships.c.organization_id,
             )
             .select_from(users.outerjoin(organizations, live_organization).outerjoin(memberships, member_of_it))
-            .where(users.c.id == bindparam("user_id"))
+            .where((users.c.id if user_public is None else users.c[user_public]) == bindparam("user_id"))
         )
-    _STATEMENTS[(kind, by_key)] = (built_from, statement)
+    _STATEMENTS[(kind, by_key, user_public is not None)] = (built_from, statement)
     return statement
 
 
@@ -341,11 +356,12 @@ async def live_memberships(user_id: int, organization_id: int | None = None, lim
 
 
 async def _account_and_membership(
-    user_id: int, organization: Any, generation: int | None, *, by_key: bool
-) -> tuple[str | None, int | None]:
+    user_id: AccessSubject, organization: Any, generation: int | None, *, by_key: bool
+) -> tuple[str | None, int | None, int]:
     """The user's role in `organization` (its primary key with `by_key`, else a header's claim: a primary key
-    or a public id, `claimed_organization`) and that organization's id ((None, None): not a member), with the
-    account checked in the same query: `Unauthenticated` if it is gone, inactive or soft-deleted."""
+    or a public id, `claimed_organization`), that organization's id ((None, None, ...): not a member) and the user's
+    primary key, with the account checked in the same query: `Unauthenticated` if it is gone, inactive or
+    soft-deleted. `user_id` is the user's primary key, or their public id as an access token names them."""
     async with lookup("organizations.resolve"):
         return await _membership_role(user_id, organization, generation, by_key=by_key)
 
@@ -363,18 +379,19 @@ async def _member_role(user_id: int, claim: Any) -> tuple[str | None, int | None
 
 
 async def _membership_role(
-    user_id: int, organization: Any, generation: int | None, *, by_key: bool
-) -> tuple[str | None, int | None]:
+    user_id: AccessSubject, organization: Any, generation: int | None, *, by_key: bool
+) -> tuple[str | None, int | None, int]:
     """`_account_and_membership`'s one query, in the current lookup."""
-    statement = _statement("account", by_key)
+    statement = _statement("account", by_key, None if isinstance(user_id, int) else User.__bast__.public_id)
     rows = await lookup_rows(statement, {"user_id": user_id, "organization": organization})
     if not rows or not account_usable(rows[0], generation):
         raise invalid_access_token()
     user_confirmed(user_id, generation)
     row = rows[0]  # one membership per user and organization: at most one row
+    key: int = row.id
     if row.organization_id is None:
-        return None, None
-    return await allowed_role(user_id, row.organization_id, row.role), row.organization_id
+        return None, None, key
+    return await allowed_role(key, row.organization_id, row.role), row.organization_id, key
 
 
 async def resolve_stored_member(user_id: int, org_id: int) -> Actor:
@@ -382,7 +399,7 @@ async def resolve_stored_member(user_id: int, org_id: int) -> Actor:
     `Unauthenticated` if the account is gone or inactive, `CallerDenied` if they are no longer an
     active member (or the app's membership check refuses them). One query, in a read-only lookup of its own (`bast.auth.request.stored_actor_lookup`)."""
     async with stored_actor_lookup():
-        role, _ = await _membership_role(user_id, org_id, None, by_key=True)  # a stored actor: no token generation
+        role, _, _ = await _membership_role(user_id, org_id, None, by_key=True)  # a stored actor: no token generation
     if role is None:
         raise CallerDenied("You are not a member of this organization", Actor(type="user", id=str(user_id)))
     return Actor(type="user", id=str(user_id), roles=frozenset({role}))

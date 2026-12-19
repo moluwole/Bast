@@ -248,7 +248,7 @@ def test_every_membership_statement_is_built_once(app_all: Bast, kind: str, by_k
 
 
 _ACCOUNT_STATEMENT = (
-    "SELECT users.is_active, users.is_deleted, users.session_generation, memberships.role, memberships.organization_id "
+    "SELECT users.is_active, users.is_deleted, users.id, users.session_generation, memberships.role, memberships.organization_id "
     "FROM users LEFT OUTER JOIN organizations ON organizations.id = :organization "
     "AND organizations.is_deleted = false LEFT OUTER JOIN memberships ON memberships.user_id = users.id "
     "AND memberships.organization_id = organizations.id AND memberships.status = :status_1 "

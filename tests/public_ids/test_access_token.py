@@ -1,0 +1,151 @@
+"""The access token with public ids: its `sub` is the user's public id (with `sk: "public"`), never the primary key;
+a token of the other kind, every token issued before the change included, is refused as `unauthenticated` on every
+door; and the caller is still resolved in one account query."""
+
+import hashlib
+import hmac
+import time
+from collections.abc import AsyncIterator
+from pathlib import Path
+from typing import Any, Final
+
+import jwt
+import pytest
+
+from bast import Bast
+from bast._context import context
+from bast.auth import User, access_subject, decode_access_claims, hash_password, issue_access_token
+from bast.errors import ConfigurationError, Unauthenticated
+from bast.testing import TestClient
+from bast.testing.result import Via
+from tests.support.public_ids import SECRET, SYSTEM, public_shop, uid
+
+INVALID = "^Invalid or expired access token$"
+
+
+def _key() -> bytes:
+    """The key access tokens are signed with: derived from APP_KEY for "bast.auth"."""
+    return hmac.new(SECRET.get_secret_value().encode(), b"bast.auth", hashlib.sha256).digest()
+
+
+def _signed(**claims: Any) -> str:
+    """A token signed with the app's access token key, holding exactly `claims` (with a fresh `iat` and `exp`)."""
+    now = int(time.time())
+    return jwt.encode({"iat": now, "exp": now + 60, "typ": "access", "gen": 0, **claims}, _key(), algorithm="HS256")
+
+
+@pytest.fixture
+async def app(tmp_path: Path) -> AsyncIterator[Bast]:
+    async with public_shop(tmp_path) as built:
+        yield built
+
+
+async def _user(email: str = "ada@shop.io") -> User:
+    async with context(actor=SYSTEM, org=None):
+        user = User(email=email, password_hash=hash_password("correct horse battery"), name="Ada")
+        await user.save()
+        return user
+
+
+# --- the token itself --------------------------------------------------------------------------------------------
+
+
+async def test_the_token_names_the_user_by_public_id_only(app: Bast) -> None:
+    user = await _user()
+    claims = jwt.decode(issue_access_token(access_subject(user)), _key(), algorithms=["HS256"])
+    assert claims["sub"] == uid(user)
+    assert claims["sk"] == "public"
+    assert user.id not in claims.values() and str(user.id) not in claims.values()
+    assert decode_access_claims(issue_access_token(access_subject(user))) == (getattr(user, "uid"), 0)
+
+
+async def test_a_token_issued_before_the_change_is_refused(app: Bast) -> None:
+    user = await _user()
+    with pytest.raises(Unauthenticated, match=INVALID):
+        decode_access_claims(_signed(sub=str(user.id)))
+
+
+async def test_a_primary_key_with_the_marker_is_refused(app: Bast) -> None:
+    user = await _user()
+    with pytest.raises(Unauthenticated, match=INVALID):
+        decode_access_claims(_signed(sub=str(user.id), sk="public"))
+
+
+async def test_the_public_id_without_the_marker_is_refused(app: Bast) -> None:
+    user = await _user()
+    with pytest.raises(Unauthenticated, match=INVALID):
+        decode_access_claims(_signed(sub=uid(user)))
+
+
+async def test_a_token_of_the_wrong_kind_is_never_called_expired(app: Bast) -> None:
+    user = await _user()
+    now = int(time.time())
+    expired = jwt.encode(
+        {"sub": str(user.id), "iat": now - 120, "exp": now - 60, "typ": "access", "gen": 0}, _key(), algorithm="HS256"
+    )
+    with pytest.raises(Unauthenticated, match=INVALID):
+        decode_access_claims(expired)
+
+
+async def test_issuing_by_primary_key_is_a_configuration_error(app: Bast) -> None:
+    user = await _user()
+    with pytest.raises(ConfigurationError, match="public id"):
+        issue_access_token(user.id)
+
+
+async def test_a_user_without_a_public_id_value_gets_no_token(app: Bast) -> None:
+    user = await _user()
+    setattr(user, "uid", None)
+    with pytest.raises(ConfigurationError, match="no public id"):
+        access_subject(user)
+
+
+# --- every door ---------------------------------------------------------------------------------------------------
+
+ORG_APP: Final = "tests.apps.org_argument_app"
+ORG_FEATURES: Final = ("database", "auth", "organizations", "audit", "mcp", "realtime")
+DOORS: Final[tuple[Via, ...]] = ("rest", "graphql", "tool", "websocket", "internal")
+PASSWORD: Final = "correct horse battery"
+
+
+@pytest.fixture
+async def client(tmp_path: Path, fresh_process: None) -> AsyncIterator[TestClient]:
+    async with (
+        public_shop(tmp_path, ORG_FEATURES, module=ORG_APP, realtime_broker="memory", rate_limit_store="memory") as built,
+        TestClient(built) as running,
+    ):
+        yield running
+
+
+def _bearer(client: TestClient, token: str, **headers: str) -> TestClient:
+    return client.with_headers({"Authorization": f"Bearer {token}", **headers})
+
+
+async def _signed_in(client: TestClient) -> tuple[Any, Any, str]:
+    """An organization, its owner, and the access token signing in answered them (over REST)."""
+    mine = await client.orgs.create("Mine")
+    ada = await client.users.create(email="ada@example.test", password=PASSWORD, org=mine, role="owner")
+    answer = (await client.call("login", {"email": "ada@example.test", "password": PASSWORD})).ok()
+    return mine, ada, answer["access_token"]
+
+
+@pytest.mark.parametrize("via", DOORS)
+async def test_signing_in_names_the_user_by_public_id_and_the_token_acts(client: TestClient, via: Via) -> None:
+    mine, ada, token = await _signed_in(client)
+    claims = jwt.decode(token, _key(), algorithms=["HS256"])
+    assert claims["sub"] == uid(ada) and str(ada.id) not in map(str, claims.values())
+    added = await _bearer(client, token).call("add_note", {"organization_id": uid(mine), "text": "hi"}, via=via)
+    assert added.ok()["text"] == "hi"
+    listed = await _bearer(client, token, **{"X-Organization": uid(mine)}).call(
+        "list_notes", {"organization_id": uid(mine)}, via=via
+    )
+    assert listed.error is None, listed
+
+
+@pytest.mark.parametrize("via", DOORS)
+async def test_a_token_issued_before_the_change_is_unauthenticated_on_every_door(client: TestClient, via: Via) -> None:
+    mine, ada, _ = await _signed_in(client)
+    old = _signed(sub=str(ada.id))
+    refused = await _bearer(client, old).call("add_note", {"organization_id": uid(mine), "text": "hi"}, via=via)
+    assert refused.error == "unauthenticated", refused
+    assert str(ada.id) not in (refused.message or "")

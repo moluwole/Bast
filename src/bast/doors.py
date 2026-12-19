@@ -8,11 +8,12 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from types import MappingProxyType
 from typing import Any, Final, NoReturn, cast
+from uuid import UUID
 
 from starlette.datastructures import Headers
 
 from bast._action_chain import ActionCall, run_chain
-from bast._context import ANONYMOUS, Actor, Via, caller_lookup, user_agent_of
+from bast._context import ANONYMOUS, Via, caller_lookup, user_agent_of
 from bast._redaction import audit_inputs
 from bast.actions import ActionSpec, runs_with
 from bast.errors import BastError, ConfigurationError, CredentialExpired, InvalidInput, PolicyDenied, Unauthenticated, bare_copy
@@ -273,7 +274,7 @@ async def run_caller_steps(spec: ActionSpec, headers: Headers, steps: Sequence[C
                     "a caller step left the user unchecked (is the 'organizations' caller step installed after 'auth'?)"
                 )
             # One query per unconfirmed user: more than one only with unusual custom steps.
-            for user_id, generation in sorted(checks.pending - checks.confirmed):
+            for user_id, generation in sorted(checks.pending - checks.confirmed, key=lambda pending: (str(pending[0]), pending[1])):
                 await _confirm_dropped_user(user_id, generation)
     return caller
 
@@ -296,11 +297,12 @@ async def fold_caller_steps(
     return caller
 
 
-async def _confirm_dropped_user(user_id: int, generation: int) -> None:
-    """Check the account of a pending user a caller step dropped unchecked, in the fold's lookup."""
-    from bast.auth.request import confirm_user  # the auth feature is what returns pending users
+async def _confirm_dropped_user(user_id: int | UUID | str, generation: int) -> None:
+    """Check the account of a pending user a caller step dropped unchecked (`user_id` as their token named them),
+    in the fold's lookup."""
+    from bast.auth.request import confirm_user, pending_actor  # the auth feature is what returns pending users
 
-    pending = Caller(Actor(type="user", id=str(user_id)), None, pending_user_id=user_id, pending_generation=generation)
+    pending = Caller(pending_actor(user_id), None, pending_user_id=user_id, pending_generation=generation)
     await confirm_user(pending)
 
 

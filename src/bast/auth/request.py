@@ -4,16 +4,17 @@ import hmac
 import re
 from collections.abc import Iterable, Mapping, Sequence, Set
 from contextlib import AbstractAsyncContextManager
+from dataclasses import replace
 from typing import Any, Final, cast
 
-from sqlalchemy import Executable, Row, select
+from sqlalchemy import ColumnElement, Executable, Row, Table, select
 from starlette.datastructures import Headers as RequestHeaders
 
 from bast._context import ANONYMOUS, Actor, Context, current_context, open_context, shared_caller_lookup, system
 from bast.actions import ActionSpec
 from bast.actors import ActorRef, builtin_actor, check_organizations_enabled
 from bast.auth.models import ApiKey, User, UserRole, account_columns, account_live
-from bast.auth.tokens import decode_access_claims, hash_token, parse_api_key
+from bast.auth.tokens import AccessSubject, decode_access_claims, hash_token, parse_api_key
 from bast.doors import API_KEY_HEADER, organizations_disabled, user_check_deferred
 from bast.errors import ConfigurationError, InvalidInput, Unauthenticated
 from bast.hooks import Caller, CallerDenied, get_hooks, organization_refused, user_confirmed
@@ -158,34 +159,54 @@ def _bearer_token(authorization: str) -> str:
 
 
 async def _resolve_user(token: str, *, defer_user_check: bool) -> Caller:
-    user_id, generation = decode_access_claims(token)
+    subject, generation = decode_access_claims(token)
     if "organizations" in get_hooks().features:
-        pending = Caller(
-            Actor(type="user", id=str(user_id)), None, pending_user_id=user_id, pending_generation=generation
-        )
+        pending = Caller(pending_actor(subject), None, pending_user_id=subject, pending_generation=generation)
         if defer_user_check:
             # The organizations step checks the account, with the membership when it needs one.
             return pending
         return await confirm_user(pending)
     async with lookup("auth.resolve"):
-        roles = await _active_user_roles(user_id, generation)
+        user_id, roles = await _active_user(subject, generation)
     return Caller(Actor(type="user", id=str(user_id), roles=roles), None)
 
 
-async def _active_user_roles(user_id: int, generation: int | None) -> frozenset[str]:
+def pending_actor(subject: AccessSubject) -> Actor:
+    """The actor of a caller pending its account check for the user `subject` names: its id is the primary key when
+    the token named the user by it, else None until the check reads the key (`Caller.pending_user_id`)."""
+    return Actor(type="user", id=str(subject) if isinstance(subject, int) else None)
+
+
+def user_condition(users: Table, subject: AccessSubject) -> ColumnElement[bool]:
+    """The condition that finds the user `subject` names: by primary key for an int, else by the User model's
+    public id (an access token's subject, `bast.auth.access_subject`)."""
+    if isinstance(subject, int):
+        return users.c.id == subject
+    public = User.__bast__.public_id
+    if public is None:
+        raise ConfigurationError("User has no public id: a user is named by the primary key")
+    return users.c[public] == subject
+
+
+async def _active_user_roles(user_id: AccessSubject, generation: int | None) -> frozenset[str]:
     """The user's app-wide roles (`UserRole`, organizations off), with the account checked in the
     same query, in the current lookup: `Unauthenticated` if it is gone, inactive or soft-deleted, or signed out of the
     token's session generation."""
+    return (await _active_user(user_id, generation))[1]
+
+
+async def _active_user(subject: AccessSubject, generation: int | None) -> tuple[int, frozenset[str]]:
+    """`_active_user_roles`, with the user's primary key, read in the same one query."""
     users, user_roles = User.__table__, UserRole.__table__
     statement = (
-        select(*account_columns(users), users.c.session_generation, user_roles.c.role)
+        select(*account_columns(users), users.c.id, users.c.session_generation, user_roles.c.role)
         .select_from(users.outerjoin(user_roles, user_roles.c.user_id == users.c.id))
-        .where(users.c.id == user_id)
+        .where(user_condition(users, subject))
     )
     rows = await lookup_rows(statement)
     if not rows or not account_usable(rows[0], generation):
         raise invalid_access_token()
-    return frozenset(row.role for row in rows if row.role is not None)
+    return rows[0].id, frozenset(row.role for row in rows if row.role is not None)
 
 
 def account_usable(row: Any, generation: int | None) -> bool:
@@ -197,23 +218,28 @@ def account_usable(row: Any, generation: int | None) -> bool:
 async def confirm_user(caller: Caller) -> Caller:
     """`caller` with its pending user (`Caller.pending_user_id`) checked, in one query:
     `Unauthenticated` if the account is gone or inactive. A caller with none is returned as is."""
-    user_id = caller.pending_user_id
-    if user_id is None:
+    subject = caller.pending_user_id
+    if subject is None:
         return caller
     async with lookup("auth.resolve"):
-        await _check_account(user_id, caller.pending_generation)
-    user_confirmed(user_id, caller.pending_generation)
-    return Caller(caller.actor, caller.organization_id, credential_id=caller.credential_id)
+        user_id = await _check_account(subject, caller.pending_generation)
+    user_confirmed(subject, caller.pending_generation)
+    actor = replace(caller.actor, id=str(user_id))
+    return Caller(actor, caller.organization_id, credential_id=caller.credential_id)
 
 
-async def _check_account(user_id: int, generation: int | None) -> None:
-    """In the current lookup, one query: `Unauthenticated` if the account is gone, inactive or soft-deleted, or signed out of
-    the access token's session generation."""
+async def _check_account(subject: AccessSubject, generation: int | None) -> int:
+    """In the current lookup, one query: the user's primary key; `Unauthenticated` if the account is gone, inactive or
+    soft-deleted, or signed out of the access token's session generation."""
     users = User.__table__
-    statement = select(*account_columns(users), users.c.session_generation).where(users.c.id == user_id)
+    statement = select(*account_columns(users), users.c.id, users.c.session_generation).where(
+        user_condition(users, subject)
+    )
     rows = await lookup_rows(statement)
     if not rows or not account_usable(rows[0], generation):
         raise invalid_access_token()
+    user_id: int = rows[0].id
+    return user_id
 
 
 def invalid_access_token() -> Unauthenticated:

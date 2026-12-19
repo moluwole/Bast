@@ -6,7 +6,12 @@ organization pages act in, a CSRF secret, the last-seen time and the absolute ex
 (`BrowserSession`, `SESSION_STORE=database`, the default) or in Redis (`SESSION_STORE=redis`).
 
 **The cookie** is `__Host-bast_session`, `HttpOnly; Secure; SameSite=Lax; Path=/`, with no `Domain` and no
-`Max-Age` (the server enforces the timeouts). Only when `DEBUG` is on and `APP_URL` is plain http on `localhost`,
+`Max-Age` (the server enforces the timeouts), unless the browser was signed in with "keep me signed in"
+(`remember`): then its `Max-Age` is the session's whole life, `REMEMBER_SESSION_MAX_AGE` (or
+`SESSION_ABSOLUTE_TIMEOUT` unset), and so is the session's absolute expiry; such a session is exempt from
+`SESSION_IDLE_TIMEOUT`. A session that replaces one (`renew_session` after a password change,
+`switch_organization`; never a new sign-in) keeps a remembered one's expiry and "remembered", with `Max-Age` the
+seconds left, so neither extends a sign-in. Only when `DEBUG` is on and `APP_URL` is plain http on `localhost`,
 `127.0.0.1` or `[::1]` is it `bast_session` without `Secure`, which a browser refuses for a `__Host-` name. That is
 decided from the settings, never from the request.
 
@@ -14,7 +19,7 @@ decided from the settings, never from the request.
 the organization header. In one read-only lookup:
 
 1. no cookie, or one that is not an id's shape: anonymous;
-2. no such session, idle for `SESSION_IDLE_TIMEOUT` or past `SESSION_ABSOLUTE_TIMEOUT`: anonymous, the cookie is
+2. no such session, idle for `SESSION_IDLE_TIMEOUT` (unless remembered) or past its absolute expiry: anonymous, the cookie is
    cleared and the session deleted;
 3. the account gone, inactive or soft-deleted, of another `session_generation` (signed out everywhere since: a reset, a password
    change, reuse detection, a confirmed address change), or unverified under `EMAIL_VERIFICATION=required`:
@@ -32,7 +37,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Final, Protocol
 
-from sqlalchemy import and_, delete, select, update
+from sqlalchemy import and_, delete, false, select, update
 
 from bast._context import Actor, context, current_context, system
 from bast.auth.models import User, UserRole
@@ -87,12 +92,13 @@ class SessionStore(Protocol):
     async def delete(self, token_hash: str) -> None: ...
 
     async def delete_stale(self, user_id: int, now: datetime, idle_timeout: int, generation: int) -> None:
-        """Delete `user_id`'s sessions that have ended (past their expiry, idle, or of another generation: signed out
-        everywhere): cleanup, run at sign-in under the user's lock. An ended session signs nobody in either way."""
+        """Delete `user_id`'s sessions that have ended (past their expiry, idle and not remembered, or of another
+        generation: signed out everywhere): cleanup, run at sign-in under the user's lock. An ended session signs nobody in either way."""
         ...
 
     async def purge(self, now: datetime, idle_timeout: int) -> int:
-        """Delete every session past its expiry or idle timeout (`panther sessions:purge`); how many."""
+        """Delete every session past its expiry, or past its idle timeout and not remembered (`panther
+        sessions:purge`); how many."""
         ...
 
     async def touch(self, token_hash: str, when: datetime, seen: datetime) -> None:
@@ -167,6 +173,7 @@ class DatabaseSessions:
             sessions.c.csrf_secret,
             sessions.c.last_seen_at,
             sessions.c.expires_at,
+            sessions.c.remembered,
             *_account_columns(),
         )
         base = sessions.join(users, users.c.id == sessions.c.user_id)
@@ -184,6 +191,7 @@ class DatabaseSessions:
             csrf_secret=first.csrf_secret,
             last_seen_at=first.last_seen_at,
             expires_at=first.expires_at,
+            remembered=bool(first.remembered),
         )
         return record, _account(first), [row.role for row in rows if row.role is not None]
 
@@ -198,6 +206,7 @@ class DatabaseSessions:
             csrf_secret=record.csrf_secret,
             last_seen_at=record.last_seen_at,
             expires_at=record.expires_at,
+            remembered=record.remembered,
         ).save()
 
     async def delete(self, token_hash: str) -> None:
@@ -207,8 +216,8 @@ class DatabaseSessions:
         await current_context().session.execute(delete(table).where(table.c.token_hash == token_hash))
 
     async def delete_stale(self, user_id: int, now: datetime, idle_timeout: int, generation: int) -> None:
-        """Delete `user_id`'s sessions that have ended (past their expiry, idle, or of another generation): cleanup,
-        run at sign-in under the user's lock."""
+        """Delete `user_id`'s sessions that have ended (past their expiry, idle and not remembered, or of another
+        generation): cleanup, run at sign-in under the user's lock."""
         from bast.views.models import BrowserSession
 
         table = BrowserSession.__table__
@@ -216,7 +225,9 @@ class DatabaseSessions:
         await current_context().session.execute(
             delete(table).where(
                 table.c.user_id == user_id,
-                (table.c.expires_at <= now) | (table.c.last_seen_at <= idle_since) | (table.c.generation != generation),
+                (table.c.expires_at <= now)
+                | ((table.c.last_seen_at <= idle_since) & (table.c.remembered == false()))
+                | (table.c.generation != generation),
             )
         )
 
@@ -226,7 +237,9 @@ class DatabaseSessions:
         table = BrowserSession.__table__
         idle_since = now - timedelta(seconds=idle_timeout)
         result = await current_context().session.execute(
-            delete(table).where((table.c.expires_at <= now) | (table.c.last_seen_at <= idle_since))
+            delete(table).where(
+                (table.c.expires_at <= now) | ((table.c.last_seen_at <= idle_since) & (table.c.remembered == false()))
+            )
         )
         return int(getattr(result, "rowcount", 0) or 0)
 
@@ -290,6 +303,7 @@ class RedisSessions:
                 csrf_secret=str(data["csrf_secret"]),
                 last_seen_at=datetime.fromtimestamp(float(data["last_seen_at"]), UTC),
                 expires_at=datetime.fromtimestamp(float(data["expires_at"]), UTC),
+                remembered=data.get("remembered") is True,  # a session written before the field: not remembered
             )
         except (ValueError, KeyError, TypeError):
             return None
@@ -309,6 +323,7 @@ class RedisSessions:
                 "csrf_secret": record.csrf_secret,
                 "last_seen_at": _aware(record.last_seen_at).timestamp(),
                 "expires_at": _aware(record.expires_at).timestamp(),
+                "remembered": record.remembered,
             }
         )
 
@@ -336,7 +351,11 @@ class RedisSessions:
         for member, raw in zip(members, raws, strict=True):
             try:
                 data = json.loads(raw) if raw is not None else None
-                live = data is not None and int(data["generation"]) == generation and float(data["last_seen_at"]) > idle_since
+                live = (
+                    data is not None
+                    and int(data["generation"]) == generation
+                    and (data.get("remembered") is True or float(data["last_seen_at"]) > idle_since)
+                )
             except (ValueError, KeyError, TypeError):
                 live = False
             if not live:
@@ -421,10 +440,29 @@ async def after_request(resolved: Resolved, settings: Settings) -> None:
             await store().touch(session.token_hash, utcnow(), session.last_seen_at)
 
 
-def new_record(user_id: int, generation: int, organization_id: int | None, settings: Settings) -> tuple[str, SessionRecord]:
-    """A new session id and the record the server keeps of it."""
+def remembered_lifetime(settings: Settings) -> int:
+    """Seconds a remembered cookie session lasts: `REMEMBER_SESSION_MAX_AGE`, or `SESSION_ABSOLUTE_TIMEOUT` unset."""
+    return settings.remember_session_max_age or settings.session_absolute_timeout
+
+
+def new_record(
+    user_id: int,
+    generation: int,
+    organization_id: int | None,
+    settings: Settings,
+    *,
+    remember: bool = False,
+    expires_at: datetime | None = None,
+) -> tuple[str, SessionRecord]:
+    """A new session id and the record the server keeps of it: it ends `SESSION_ABSOLUTE_TIMEOUT` from now, after
+    `SESSION_IDLE_TIMEOUT` unused; with `remember`, `remembered_lifetime` from now (or at `expires_at`, the expiry of
+    the remembered session it replaces), with no idle timeout."""
     session_id = new_secret()
     now = utcnow()
+    if remember and expires_at is not None:
+        ends = expires_at
+    else:
+        ends = now + timedelta(seconds=remembered_lifetime(settings) if remember else settings.session_absolute_timeout)
     record = SessionRecord(
         token_hash=hash_id(session_id),
         user_id=user_id,
@@ -432,7 +470,8 @@ def new_record(user_id: int, generation: int, organization_id: int | None, setti
         organization_id=organization_id,
         csrf_secret=new_secret(),
         last_seen_at=now,
-        expires_at=now + timedelta(seconds=settings.session_absolute_timeout),
+        expires_at=ends,
+        remembered=remember,
     )
     return session_id, record
 

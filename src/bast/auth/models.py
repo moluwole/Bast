@@ -113,6 +113,12 @@ class RefreshToken(Model):
     revoked_reason: Literal["rotated", "logout", "sign_out"] | None = field(default=None, hidden=True, read_only=True)
     """Why it was revoked: rotated by Refresh, revoked by Logout, or by a sign-out everywhere (a reset, reuse
     detection). Only a rotated one presented again can be reuse (NULL, from before the column: never)."""
+    session_expires_at: datetime | None = field(default=None, hidden=True, read_only=True)
+    """When the whole sign-in this token belongs to ends, however often it is rotated (`SESSION_MAX_AGE`,
+    `REMEMBER_SESSION_MAX_AGE`); copied to each rotated token, which never outlives it. NULL: no cap."""
+    credential: str | None = field(default=None, max_length=32, hidden=True, read_only=True)
+    """What signed the user in (`LoginCredential`: `password`, or an app's own); copied to each rotated token.
+    NULL: a token from before the column."""
 
     class Meta:
         global_model = True

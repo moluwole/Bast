@@ -8,7 +8,12 @@ step (`Bast(credential_steps=...)`), on every door.
 - `queue_who` queues `RecordWho`, which records who it ran as and its credential id (in `runs`), and needs
   the role "owner";
 - `public_who` (public) answers who is calling, and `raise_alert` raises the GraphQL subscription
-  `alerts.raised`.
+  `alerts.raised` (the realtime topic `shop.alerts` is for signed-in callers too);
+- `own_denial` has a policy that refuses with an error of its own (`OwnDenial`), for anyone;
+- `refusal_seen` (public) answers the code of the refused credential it came with (`ctx.credential_refusal`), and
+  `peek`'s policy records what `bast.auth.credential_refusal()` answers inside it (in `peeked`), then allows;
+- `raise_flip` (public) raises the GraphQL subscription `flips.raised`, whose policy allows anyone while
+  `flips_open[0]` is True and no one otherwise (checked again at each push).
 
 A session stores the user's `session_generation` at sign-in, so signing out everywhere ends it.
 
@@ -19,13 +24,19 @@ from datetime import datetime
 from typing import Any
 
 from bast import Action, Context, Job, Model, field, policy
+from bast.errors import PolicyDenied
 from bast._context import Actor
 from bast.events import CREDENTIALS_CHANGED
+from bast.realtime import channel
 from bast.subscriptions import subscription
 
 runs: list[tuple[Actor, int | None, str | None]] = []
+peeked: list[str | None] = []
+flips_open: list[bool] = [True]
 
 subscription("alerts.raised", policy="authenticated")
+subscription("flips.raised", policy="sessions.flip")
+channel("shop.alerts", policy="authenticated")  # a realtime topic for signed-in callers
 
 
 class AppSession(Model):
@@ -127,4 +138,74 @@ class RaiseAlert(Action):
 
     async def handle(self, ctx: Context, text: str) -> dict[str, bool]:
         ctx.emit("alerts.raised", {"text": text})
+        return {"ok": True}
+
+
+class OwnDenial(PolicyDenied):
+    """The `sessions.own_denial` policy's own refusal."""
+
+    code = "own_denial"
+
+
+@policy("sessions.own_denial")
+def _own_denial(actor: Actor, record: Any | None) -> bool:
+    raise OwnDenial()
+
+
+class OwnDenialAction(Action):
+    """Refused by its policy's own error, for anyone."""
+
+    name = "own_denial"
+    policy = "sessions.own_denial"
+    mutates = False
+    tool = True
+
+    async def handle(self, ctx: Context) -> dict[str, bool]:
+        return {"ok": True}
+
+
+class RefusalSeen(Action):
+    """The code of the refused credential the call came with, for anyone."""
+
+    policy = "public"
+    mutates = False
+    tool = True
+
+    async def handle(self, ctx: Context) -> dict[str, str | None]:
+        refusal = ctx.credential_refusal
+        return {"refusal": None if refusal is None else refusal.code}
+
+
+@policy("sessions.peek")
+def _peek(actor: Actor, record: Any | None) -> bool:
+    from bast.auth import credential_refusal
+
+    refusal = credential_refusal()
+    peeked.append(None if refusal is None else refusal.code)
+    return True
+
+
+class Peek(Action):
+    """Allowed by a policy that records the refused credential it sees."""
+
+    policy = "sessions.peek"
+    mutates = False
+    tool = True
+
+    async def handle(self, ctx: Context) -> dict[str, bool]:
+        return {"ok": True}
+
+
+@policy("sessions.flip")
+def _flip(actor: Actor, record: Any | None) -> bool:
+    return flips_open[0]
+
+
+class RaiseFlip(Action):
+    """Raise the `flips.raised` subscription, for anyone."""
+
+    policy = "public"
+
+    async def handle(self, ctx: Context, text: str) -> dict[str, bool]:
+        ctx.emit("flips.raised", {"text": text})
         return {"ok": True}

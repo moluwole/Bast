@@ -15,7 +15,7 @@ from bast._action_chain import ActionCall, run_chain
 from bast._context import ANONYMOUS, Actor, Via, caller_lookup, user_agent_of
 from bast._redaction import audit_inputs
 from bast.actions import ActionSpec, runs_with
-from bast.errors import BastError, ConfigurationError, CredentialExpired, InvalidInput, PolicyDenied, Unauthenticated
+from bast.errors import BastError, ConfigurationError, CredentialExpired, InvalidInput, PolicyDenied, Unauthenticated, bare_copy
 from bast.hooks import (
     AuditRecord,
     Caller,
@@ -267,8 +267,7 @@ async def run_caller_steps(spec: ActionSpec, headers: Headers, steps: Sequence[C
     with track_user_checks() as checks:
         async with caller_lookup():
             with _defer_user_check():
-                for step in get_hooks().callers if steps is None else steps:
-                    caller = await step.resolve(spec, headers, caller)
+                caller = await fold_caller_steps(get_hooks().callers if steps is None else steps, spec, headers, caller)
             if caller.pending_user_id is not None:
                 raise ConfigurationError(
                     "a caller step left the user unchecked (is the 'organizations' caller step installed after 'auth'?)"
@@ -276,6 +275,24 @@ async def run_caller_steps(spec: ActionSpec, headers: Headers, steps: Sequence[C
             # One query per unconfirmed user: more than one only with unusual custom steps.
             for user_id, generation in sorted(checks.pending - checks.confirmed):
                 await _confirm_dropped_user(user_id, generation)
+    return caller
+
+
+async def fold_caller_steps(
+    steps: Sequence[CallerStep], spec: ActionSpec, headers: Headers, caller: Caller
+) -> Caller:
+    """`caller` after each of `steps` in turn. A step refusing (`Unauthenticated`) the anonymous caller an earlier
+    step left with a refused credential (`Actor.credential_refusal`, a credential step's `refusal_is_anonymous`),
+    the organizations step for an organization header say, answers a copy of that credential's own refusal
+    instead: the request is refused as it would have been without the opt-in."""
+    for step in steps:
+        try:
+            caller = await step.resolve(spec, headers, caller)
+        except Unauthenticated:
+            kept = caller.actor.credential_refusal if caller.actor.type == "anonymous" else None
+            if kept is None:
+                raise
+            raise bare_copy(kept) from None
     return caller
 
 
@@ -382,7 +399,7 @@ async def run_served(
         return await run_action(
             spec, raw, actor=caller.actor, organization_id=caller.organization_id, via=via, render=render,
             credential=caller.credential, credential_id=caller.credential_id, client_address=address,
-            user_agent=agent,
+            user_agent=agent, headers=headers,
         )
     call = ActionCall(
         action=spec.name,
@@ -399,7 +416,7 @@ async def run_served(
         return run_action(
             spec, raw, actor=caller.actor, organization_id=caller.organization_id, via=via, render=render,
             credential=caller.credential, credential_id=caller.credential_id, client_address=address,
-            user_agent=agent,
+            user_agent=agent, headers=headers,
         )
 
     return await run_chain(entries, call, action, mutates=spec.mutates)

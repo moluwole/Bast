@@ -23,6 +23,7 @@ as a user error with an UPPER_CASE code. See [Two kinds of error](#two-kinds-of-
 | `TooLarge` | 413 | `too_large` | Bast raises it only in and below the doors: a request body over `REQUEST_MAX_BYTES`, or a multipart body over `REQUEST_UPLOAD_MAX_BYTES` (a REST route whose action takes an `Upload`, or GraphQL). Nothing ran, and it is not audited | Yes, if raised by `handle` |
 | `UnsupportedMediaType` | 415 | `unsupported_media_type` | Bast raises it only in the REST door: a body of a content type the action does not take (see [uploads](../features/storage.md#sending-a-file-over-rest)). Nothing ran | Yes, if raised by `handle` |
 | `RateLimited` | 429 | `rate_limited` | The caller is over a [rate limit](../features/rate-limiting.md). Nothing ran | Yes. Jobs are never rate limited, so a job meets it only when its own code raises it |
+| `LoginLocked` | 429 | `login_locked` | Too many password attempts for one email (see [lockout](../features/auth.md#lockout)). A `RateLimited`, with `Retry-After`; nothing was checked, and an address with no account is answered the same | Yes, as `RateLimited` |
 | `InvitationMailLimit` | 422 | `invitation_mail_limit` | An invitation mail over `INVITATION_MAILS_PER_ADDRESS_PER_DAY` or `INVITATION_MAILS_PER_ORGANIZATION_PER_DAY` (see [mail caps](../features/organizations.md#mail-caps)). A `DeliveryRefused`: nothing was saved | No: parked as `failed` |
 | `Busy` | 503 | `busy` | A database lock wait or statement timed out | Yes |
 | `RateLimitUnavailable` | 503 | `busy` | The rate-limit store could not be reached and a limit on the action fails closed. A `Busy`, answered the same way | Yes |
@@ -157,6 +158,10 @@ These are Bast's shared codes, in the order `bast.ErrorCodes` lists them:
 Bast's request-level `rate_limited`, and `ERROR_CODES` never touches it. Mapping a Bast code to the same
 UPPER_CASE text, such as `ERROR_CODES='{"rate_limited":"RATE_LIMITED"}'`, is allowed: the two appear in
 different places of a response, a raised code in the error and a returned one inside the result.
+
+`LOGIN_LOCKED` is the same: Bast raises a locked sign-in as `login_locked` (a `LoginLocked`, 429 with
+`Retry-After`), not as a returned code. A client that expects the UPPER_CASE name gets it with
+`ERROR_CODES='{"login_locked":"LOGIN_LOCKED"}'`.
 
 `PERMISSION_NOT_HELD` is for a choice in a form that the caller may not make, such as giving someone a role
 or permission the caller cannot grant. It is not a way to refuse the call: a policy that says no raises
@@ -318,7 +323,7 @@ door:
 
 - **Keys** are Bast's own codes. These are all of them: `unauthenticated`, `session_expired`, `forbidden`,
   `not_found`, `organization_not_found`, `validation_error`, `too_large`, `unsupported_media_type`, `busy`,
-  `rate_limited`, `invitation_mail_limit`, `ai_limit_reached`, `ai_unavailable`, `ai_refused`, `ai_invalid_answer`, `internal_error`,
+  `rate_limited`, `login_locked`, `invitation_mail_limit`, `ai_limit_reached`, `ai_unavailable`, `ai_refused`, `ai_invalid_answer`, `internal_error`,
   `bad_request`, `method_not_allowed`, `unavailable`, `too_many_connections`, `conflict` and
   `request_timeout`. Any other key stops the app at start-up, with a message that names the codes it can
   take (`bast.errors.BAST_ERROR_CODES` holds the set). `ai_invalid_answer` is never shown: it is a server

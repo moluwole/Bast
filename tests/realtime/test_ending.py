@@ -95,6 +95,27 @@ async def test_changing_the_password_closes_the_users_connections_at_once(shop: 
             assert (await bystander.ping("p"))["type"] == "pong"
 
 
+async def test_logging_out_closes_that_sessions_connection_at_once_and_keeps_the_others(shop: ShopFactory) -> None:
+    """17tnw2bv5tg: logout ends that sign-in's access token, and the user's open connections are re-checked at once:
+    the logged-out session's closes, another session of the same user stays."""
+    async with shop(realtime_recheck_interval=3600) as client:
+        owner = await client.users.create(org="Acme")
+        credentials = {"email": owner.email, "password": "password-for-tests"}
+        ended = (await client.anonymous().call("login", credentials)).ok()
+        kept = (await client.anonymous().call("login", credentials)).ok()
+
+        def bearer(tokens: dict[str, Any]) -> TestClient:
+            return client.with_headers({"Authorization": f"Bearer {tokens['access_token']}"})
+
+        async with bearer(ended).websocket() as ws, bearer(kept).websocket() as other:
+            assert (await client.anonymous().call("logout", {"refresh_token": ended["refresh_token"]})).ok() == {"ok": True}
+            assert await ws.closed(timeout=3) == CloseCode.REVOKED
+            assert (await other.ping("p"))["type"] == "pong"
+        async with bearer(ended).websocket(authenticate=False) as refused:
+            answer = await refused.auth(token=ended["access_token"])
+            assert answer["type"] != "ready", answer
+
+
 async def test_a_removed_member_is_closed_at_once(shop: ShopFactory) -> None:
     async with shop(realtime_recheck_interval=3600) as client:
         owner = await client.users.create(org="Acme")

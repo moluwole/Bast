@@ -290,6 +290,8 @@ class Bast:
             from bast.auth.credentials import check_credential_steps
 
             self.credential_steps = check_credential_steps(credential_steps)
+        # `credential_refusal()` in a policy names the checked actor's mark: tracked only when a step can keep one.
+        policies.track_checked_actors(any(getattr(step, "refusal_is_anonymous", False) is True for step in self.credential_steps or ()))
         self.membership_check = _checked_membership_check(membership_check, self.features)
         if (middleware is None or action_middleware is None) and self.config_package is not None:
             configured, configured_action = find_middleware(self.config_package)

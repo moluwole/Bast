@@ -19,7 +19,7 @@ from bast.actions import ActionSpec
 from bast.cors import CorsConfig, parse_origin, url_origin
 from bast.doors import audit_refused_caller, has_organization, organizations_disabled, run_caller_steps
 from bast.hooks import Caller, get_hooks
-from bast.errors import BastError, NotFound, PolicyDenied
+from bast.errors import BastError, NotFound, PolicyDenied, Unauthenticated
 from bast.realtime import CloseCode
 from bast.realtime.broker import Broker, MemoryBroker, RedisBroker
 from bast.realtime.channels import topic_policy
@@ -550,7 +550,7 @@ class Realtime:
                 return None
             try:
                 await policies.check(spec.policy, actor, record)
-            except PolicyDenied:
+            except (PolicyDenied, Unauthenticated):  # Unauthenticated: a refused credential kept as anonymous
                 return None
             return record
 
@@ -564,7 +564,7 @@ class Realtime:
         ):
             try:
                 await policies.check(policy, actor, None)
-            except PolicyDenied:
+            except (PolicyDenied, Unauthenticated):  # Unauthenticated: a refused credential kept as anonymous
                 return None
             return True
 

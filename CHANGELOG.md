@@ -14,6 +14,13 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Added
 
+- **A credential step can treat a refused credential as anonymous** (`refusal_is_anonymous = True` on the step,
+  17tnw2bv187). Its `Unauthenticated` (`CredentialExpired` and the app's own codes included) no longer ends the
+  request: the caller is anonymous, public actions run, and a policy that refuses anonymous answers the kept refusal
+  (its code, message and 401) in place of `forbidden`, as does an organization header. The audit log records it as
+  before. `ctx.credential_refusal` and `bast.auth.credential_refusal()` read it (`Actor.credential_refusal`). It
+  works on every door; a signed-in WebSocket still closes 4440/4441 at the re-check. Steps without the flag are
+  unchanged. See [A refused credential as anonymous](https://bast.readthedocs.io/en/latest/features/auth/#a-refused-credential-as-anonymous).
 - **The change log** (`bast.ChangeLogged`, `bast.ChangeEntry`, `bast.record_event`, the `audit` feature,
   17tnw2bu95x). A model that inherits `ChangeLogged` gets one append-only entry in `bast_changes` for every row it
   creates, changes or deletes: `created`, `updated`, `deleted`, `soft_deleted` or `restored`, with only the columns

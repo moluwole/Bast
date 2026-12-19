@@ -407,7 +407,7 @@ def codes(body: dict[str, Any]) -> list[str]:
 
 
 async def make_member(email: str, role: str = "owner", org: Any = None) -> tuple[Any, dict[str, str]]:
-    from bast.auth import User, hash_password, issue_access_token
+    from bast.auth import User, access_subject, hash_password, issue_access_token
     from bast.organizations import Membership, Organization
 
     async with context(actor=SYSTEM, org=None):
@@ -418,7 +418,7 @@ async def make_member(email: str, role: str = "owner", org: Any = None) -> tuple
         await user.save()
         await Membership(user_id=user.id, organization_id=org.id, role=role).save()
     org_key = str(getattr(org, "uid", None) or org.id)
-    return org, {"Authorization": f"Bearer {issue_access_token(user.id)}", "X-Organization": org_key}
+    return org, {"Authorization": f"Bearer {issue_access_token(access_subject(user))}", "X-Organization": org_key}
 
 
 async def test_select_into_both(app_for: Any) -> None:

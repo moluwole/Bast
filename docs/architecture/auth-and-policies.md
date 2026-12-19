@@ -51,10 +51,25 @@ An access token is an HS256 JWT signed with `APP_KEY`, which must be at least 32
 are `sub` (the user id), `iat`, `exp`, `typ` (`access`) and `gen` (the user's session generation). The
 lifetime is `ACCESS_TOKEN_TTL` (900 seconds by default).
 
+A token is signed, not encrypted: anyone holding one can read its claims. So with
+[public ids](../models.md#public-ids) on the User model (`public_ids`), `sub` is the user's public id, and the token
+carries one more claim, `sk: "public"`. The primary key appears nowhere in it. Without public ids `sub` is the
+primary key and there is no `sk`. A token of the other kind is refused as `unauthenticated` ("Invalid or expired
+access token"), before its expiry is read, so it is never called expired. That covers every token issued before an
+app turned public ids on (or off): its clients refresh, since a refresh token is opaque and still works, and
+get a token of the new kind. `sk` keeps a public id made of digits from ever being read as a primary key, and
+the reverse. Bast never issues a token of the wrong kind: `issue_access_token` refuses it, and
+`access_subject(user)` refuses a user whose public id is not set, rather than fall back to the primary key.
+
 A token's signature proves it was issued, not that the account is still good. For every request the
 auth step also checks, in one query, that the user exists, is active and that the token's `gen` equals
 the user's current generation. That is why a deactivated user is cut off at once, not when the token
-expires.
+expires. With public ids that same query finds the user by the public id and reads the primary key back,
+so there is still one query (with `organizations`, one for the account and the membership together). Inside
+Bast the actor's id stays the primary key, as audit entries, ownership and rate limits use it. Until that check
+has run, a pending caller named by public id has no actor id (`Caller.pending_user_id` holds the public id). The
+doors' caller steps never hand an action such a caller, so a rate limit, a policy or an audit entry always sees the
+checked user.
 
 ### Refresh tokens
 

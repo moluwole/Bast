@@ -31,6 +31,21 @@ for where the notes are.
 
 These changes are on `main` after 2.0.0a1.
 
+### With public ids, the access token names the user by their public id
+
+**Likelihood of impact: only for an app with `public_ids`.** Without public ids nothing changes.
+
+- **An access token's `sub` is the user's public id**, and the token carries `sk: "public"`. Every access token
+  issued before the upgrade names the user by primary key, and is refused as `401 unauthenticated`. Clients refresh
+  (a refresh token still works) or sign in again. See
+  [Access tokens and public ids](../features/auth.md#access-tokens-and-public-ids).
+- **`decode_access_token` and `decode_access_claims` return `int | UUID | str`**: the public id with public ids,
+  else the primary key, as before. Code that used the result as a primary key should resolve the caller
+  (`resolve_request`) instead.
+- **`issue_access_token(user.id)` is a `ConfigurationError`** with public ids: pass `access_subject(user)`.
+- **A refused in-app notification names users and the organization by public id**: the `422` for sending one
+  in an organization to a non-member.
+
 ### Passwords follow a policy, and new addresses follow Django's rule
 
 **Likelihood of impact: medium** for a client that reads a refused password's details, and for an app whose users

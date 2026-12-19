@@ -655,3 +655,31 @@ async def test_a_raise_limit_sharing_a_pass_limits_counter_still_raises(
     assert len(store.batches[-1]) == 1  # still one counter: the keys are unchanged
     error = await refused(lim, call())
     assert error.retry_after == 3600
+
+
+@pytest.mark.parametrize("pass_first", [True, False], ids=["pass-then-raise", "raise-then-pass"])
+async def test_a_closed_limit_sharing_a_counter_with_a_pass_limit_fails_closed(pass_first: bool):
+    # Store down: whichever of the two limits on the shared counter is kept, the closed one must still refuse.
+    passing = RateLimit("1/hour", by="ip", refuse="pass", fail="closed")
+    raising = RateLimit("1/hour", by="caller", fail="open")
+    lim = limiter(DownStore(), {"login": (passing, raising) if pass_first else (raising, passing)})
+    with pytest.raises(RateLimitUnavailable):
+        await lim.check(call())
+
+
+@pytest.mark.parametrize("pass_first", [True, False], ids=["pass-then-raise", "raise-then-pass"])
+async def test_a_closed_raise_limit_sharing_a_counter_with_an_open_pass_limit_fails_closed(pass_first: bool):
+    passing = RateLimit("1/hour", by="ip", refuse="pass", fail="open")
+    raising = RateLimit("1/hour", by="caller", fail="closed")
+    lim = limiter(DownStore(), {"login": (passing, raising) if pass_first else (raising, passing)})
+    with pytest.raises(RateLimitUnavailable):
+        await lim.check(call())
+
+
+async def test_raise_only_limits_sharing_a_counter_keep_todays_outage_behaviour():
+    # Unchanged by G22 (a follow-up ticket covers it): of two "raise" limits on one counter, the first listed is the
+    # one whose `fail` applies.
+    first_open = (RateLimit("1/hour", by="ip", fail="open"), RateLimit("1/hour", by="caller", fail="closed"))
+    assert await limiter(DownStore(), {"login": first_open}).check(call()) is None
+    with pytest.raises(RateLimitUnavailable):
+        await limiter(DownStore(), {"login": first_open[::-1]}).check(call())

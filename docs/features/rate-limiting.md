@@ -335,8 +335,9 @@ The fourth call within the hour is answered by the action (`RATE_LIMIT_STORE=mem
     ```
 
 REST, GraphQL, MCP and the WebSocket answer it as the action's own result: REST `200` with no `Retry-After` header,
-a GraphQL field value with no error, an MCP tool result that is not an error, and a WebSocket `result`. What it sends is whatever the
-action returns; `bast.UserError` ([Errors](../reference/errors.md)) is the shape Bast's own payloads use.
+a GraphQL field value with no error, an MCP tool result that is not an error, and a WebSocket `result`. What it
+sends is whatever the action returns; `bast.UserError` ([Errors](../reference/errors.md)) is the shape Bast's own
+payloads use.
 
 - **Nothing is charged.** A call passed to the action does not use up its limits, as a refused call does not.
 - **A `"raise"` limit still refuses.** When an action has both kinds and a `"raise"` limit is over, the call is

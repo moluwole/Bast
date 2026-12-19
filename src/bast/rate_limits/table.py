@@ -166,7 +166,6 @@ def _check_pass(spec: ActionSpec, limits: tuple[RateLimit, ...], where: str) -> 
             "use refuse='raise' (the default) on its limits"
         )
     if spec.cached is not None:
-        # Its answer to a call over the limit would be cached for other callers, and a cache hit never runs `handle`.
         raise ConfigurationError(
             f"{where}: {spec.name!r} is cached, so it cannot handle a limit itself (a cached answer reaches other "
             "callers): use refuse='raise' (the default), or drop `cached`"

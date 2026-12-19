@@ -228,6 +228,7 @@ class Limiter:
         charged: list[RateLimit] = []
         hits: list[Hit] = []
         seen: dict[str, int] = {}  # key -> its index in `hits`
+        sharing: list[list[RateLimit]] = []  # per index in `hits`: every limit that resolved to that counter
         for limit in limits:
             values = [parts.value(part) for part in limit.parts]
             if any(v is None for v in values):
@@ -245,10 +246,12 @@ class Limiter:
             # limit sharing it does: a "raise" one listed after a "pass" one takes the counter over, so it refuses.
             if key in seen:
                 index = seen[key]
+                sharing[index].append(limit)
                 if limit.refuse == "raise" and hits[index].passes:
                     charged[index], hits[index] = limit, replace(hits[index], passes=False)
                 continue
             seen[key] = len(hits)
+            sharing.append([limit])
             charged.append(limit)
             hits.append(Hit(key, *limit_timings(limit), passes=limit.refuse == "pass"))
         if not hits:
@@ -261,7 +264,12 @@ class Limiter:
                 raise StoreUnavailable(f"refusal names hit {refused} of {len(hits)}")
         except StoreUnavailable as exc:
             self._log_outage(exc)
-            if any((limit.fail or self._config.fail) == "closed" for limit in charged):
+            if any(self._closed(limit) for limit in charged) or any(
+                # A counter a "pass" limit shares fails closed if any limit on it does, whichever was kept. Counters
+                # of "raise" limits alone keep the kept limit's `fail`, as they always have.
+                any(limit.refuse == "pass" for limit in group) and any(self._closed(limit) for limit in group)
+                for group in sharing
+            ):
                 raise RateLimitUnavailable() from exc
             return None
         if decision.allowed:
@@ -285,6 +293,10 @@ class Limiter:
         if passed:
             return RateLimitResult(error.retry_after, limit)
         raise error
+
+    def _closed(self, limit: RateLimit) -> bool:
+        """Whether `limit` refuses when the store is down: its own `fail`, else the app's `RATE_LIMIT_FAIL`."""
+        return (limit.fail or self._config.fail) == "closed"
 
     async def _audit(self, call: CallInfo, key: str, limit: RateLimit, *, passed: bool) -> None:
         """One audit entry for the first refusal per key per period; a failure here is logged, never raised

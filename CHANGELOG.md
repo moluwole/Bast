@@ -21,6 +21,21 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   before. `ctx.credential_refusal` and `bast.auth.credential_refusal()` read it (`Actor.credential_refusal`). It
   works on every door; a signed-in WebSocket still closes 4440/4441 at the re-check. Steps without the flag are
   unchanged. See [A refused credential as anonymous](https://bast.readthedocs.io/en/latest/features/auth/#a-refused-credential-as-anonymous).
+- **Sign-in lockout** (`LOGIN_LOCKOUT_ATTEMPTS`, `LOGIN_LOCKOUT_WINDOW`, `LOGIN_LOCKOUT_DURATION`, `LOGIN_LOCKOUT_BY`,
+  `bast.auth.LoginLocked`, `bast.auth.check_password`, 17tnw2bux88). With `rate_limits`, an email is locked out after
+  that many password attempts in the window, counted before the password is checked and for unknown addresses alike,
+  under HMAC keys in the rate-limit store. A locked caller gets `429 login_locked` with `Retry-After`. By default the
+  email is counted per client address, with an email-only ceiling of four times the attempts; `email` counts it
+  alone. `login`, the cookie sign-in, `accept_invitation`'s password proof, `change_password`, `change_email` and
+  `check_password` all count; a success forgets the count; `reset_password` lifts the email-wide lock and the one at its own address; a store outage refuses
+  password checks. Off by default.
+- **Remember me and sign-in caps** (`login(remember=...)`, `SESSION_MAX_AGE`, `REMEMBER_SESSION_MAX_AGE`,
+  `RefreshToken.session_expires_at` and `credential`, 17tnw2bux88). A sign-in can be capped as a whole: each rotated
+  refresh token expires no later than the sign-in's end, which rotation never moves. `login(remember=true)` falls back to `SESSION_MAX_AGE` when
+  `REMEMBER_SESSION_MAX_AGE` is unset, so remember never lifts a cap. The cookie sign-in's "Keep me
+  signed in" box gives a persistent cookie and a session of `REMEMBER_SESSION_MAX_AGE` (`BrowserSession.remembered`),
+  exempt from the idle timeout; a password change or an organization switch keeps it remembered and keeps its expiry.
+  Both caps are unset by default.
 - **The change log** (`bast.ChangeLogged`, `bast.ChangeEntry`, `bast.record_event`, the `audit` feature,
   17tnw2bu95x). A model that inherits `ChangeLogged` gets one append-only entry in `bast_changes` for every row it
   creates, changes or deletes: `created`, `updated`, `deleted`, `soft_deleted` or `restored`, with only the columns

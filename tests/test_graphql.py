@@ -977,7 +977,7 @@ def test_schema_shape(app: Bast) -> None:
         "checkout(customerId: Int!, total: Decimal!): Order\n",
         "deleteCustomer(id: Int!): Boolean\n",
         "ping(message: String): JSON\n",
-        "login(email: String!, password: String!): JSON\n",
+        "login(email: String!, password: String!, remember: Boolean): JSON\n",
     ):
         assert expected in sdl, expected
     # Order exposes no create, so there is no createOrder; OrderItem has no get, so no orderItem(id).

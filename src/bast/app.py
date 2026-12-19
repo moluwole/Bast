@@ -358,6 +358,10 @@ class Bast:
             self.auth_actions_off = frozenset()
             self.organization_actions_off = frozenset()
             runnable = [spec for spec in actions.candidates() if runs_with(spec, self.features)]
+        if "auth" in self.features:
+            from bast.auth.lockout import check_lockout
+
+            check_lockout(self.features, self.settings)
         if "organizations" in self.features:
             from bast.organizations.mail_cap import check_caps
 

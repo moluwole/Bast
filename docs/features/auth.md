@@ -78,7 +78,8 @@ tokens are unchanged: a bad or expired one is `unauthenticated`.
   `Authorization: Bearer <token>`.
 - **Refresh tokens** are random opaque strings, valid for `REFRESH_TOKEN_TTL` seconds. Only their
   SHA-256 hash is stored. `POST /api/auth/refresh` with `{"refresh_token": "..."}` exchanges one for a
-  new pair and revokes the old one: each token works once.
+  new pair and revokes the old one: each token works once. A sign-in can also be capped as a whole
+  ([remember me and sign-in length](#remember-me-and-sign-in-length)).
 - **Passwords** are stored as argon2 hashes only, in a hidden field that never appears in any output.
 - **The actor.** For each request Bast resolves who is calling: a user (from the bearer token), an API
   key (from `X-API-Key`), or the anonymous actor (no credentials). The actor and its roles are what
@@ -705,8 +706,13 @@ Also:
 - **Passwords:** at least 12 characters and at most 1024, argon2-hashed. Login verifies a hash even for
   an unknown address, so timing does not tell whether an account exists.
 - **Refresh-token theft is detected**: presenting a rotated token again signs the user out everywhere.
-- **No lockout and no CAPTCHA.** Turn on the [`rate_limits`](rate-limiting.md) feature to limit login, refresh, registration
-  and password reset (its built-in limits); without it, brute-force protection belongs in front of the app.
+- **No CAPTCHA, and no lockout unless you turn it on.** Turn on the [`rate_limits`](rate-limiting.md) feature to limit login,
+  refresh, registration and password reset (its built-in limits), and set `LOGIN_LOCKOUT_ATTEMPTS` for a
+  [lockout](#lockout) per account; without `rate_limits`, brute-force protection belongs in front of the app.
+- **A lockout can be used against an account.** Keyed by email alone (`LOGIN_LOCKOUT_BY=email`), a few requests
+  every window from anyone keep a known address locked out of new sign-ins, and a password reset does not stop
+  them for long. The default, `email_and_address`, locks out only the guessing address until the email-only
+  ceiling (four times the attempts) is reached. Sessions already signed in are not affected.
 - **Registering an address does not prove you own it.** With `EMAIL_VERIFICATION` off (the default)
   nothing checks it. Even with it on, someone can register **your** address first, with a password of
   their own, and wait. If you later confirm the mailed link, the account is yours in name only: they
@@ -749,6 +755,58 @@ Also:
 - Accounts cannot be deleted through the API, only deactivated (`users.is_active = false`). App code can
   [soft-delete](../how-to/soft-delete-and-stamps.md#the-built-in-models) one.
 
+### Lockout
+
+With the [`rate_limits`](rate-limiting.md) feature, set `LOGIN_LOCKOUT_ATTEMPTS` to lock an account's email out
+after that many password attempts in `LOGIN_LOCKOUT_WINDOW` seconds (900), for `LOGIN_LOCKOUT_DURATION` seconds
+(900):
+
+```sh
+LOGIN_LOCKOUT_ATTEMPTS=5
+```
+
+- **Every attempt is counted before the password is checked**, for an address with no account too, so a burst of
+  guesses gets no more checks than the limit, and the answer never says whether an account exists. The attempt
+  after the limit, and every one while the lock lasts, is refused with `429 login_locked` and `Retry-After`
+  (`LoginLocked`), even with the right password. A refused attempt is not counted, so it does not lengthen the lock.
+- **What is counted** (`LOGIN_LOCKOUT_BY`): `email_and_address` (the default) counts the email at each client
+  address, and the email alone up to four times the attempts, so a stranger guessing from one address locks only
+  that address out; `email` counts the email alone. Emails are matched trimmed and lower-cased. The store keeps
+  only HMACs, never an email or an address.
+- **Every password check counts**: `login`, the [cookie sign-in](sign-in.md), `accept_invitation` with an existing
+  account's password, `change_password`, `change_email` and `bast.auth.check_password(ctx, user, password)`, which
+  your own actions should use to check a current password. The plain `verify_password` does not count.
+- **A success forgets the count** once its action commits. A right password the sign-in then refuses (an
+  unverified email under `EMAIL_VERIFICATION=required`, your `admit` hook) is still counted. `reset_password` lifts
+  the email-wide lock and the lock of the email at the address the reset came from; a lock of the email at another
+  address runs out on its own.
+- **The built-in `login` rate limit answers first** past five tries an email: it allows a burst of 5 an hour
+  per email (see [Rate limiting](rate-limiting.md)), counting right and wrong answers alike. With
+  `LOGIN_LOCKOUT_ATTEMPTS` above 5, override `login`'s limits in `config/rate_limits.py` so the lockout is the one
+  a caller meets.
+- **The client address** is the one `TRUSTED_PROXIES` gives (see [Settings](../reference/settings.md)). Behind a
+  proxy you have not listed there, every caller shares the proxy's address, so `email_and_address` counts like
+  `email` with the higher ceiling. The memory store counts per process; with several workers use Redis.
+- **It fails closed:** when the rate-limit store cannot be reached, a password check is refused (`503 busy`)
+  whatever `RATE_LIMIT_FAIL` says.
+
+### Remember me and sign-in length
+
+`login` takes `remember` (default `false`). A refresh token lasts `REFRESH_TOKEN_TTL` from each rotation, so a
+client that keeps refreshing stays signed in for good. Two settings cap a whole sign-in instead:
+`SESSION_MAX_AGE` without `remember` (and for `register`), `REMEMBER_SESSION_MAX_AGE` with it, falling back to
+`SESSION_MAX_AGE` when unset, so ticking remember never lifts a cap (the cookie sign-in falls back to
+`SESSION_ABSOLUTE_TIMEOUT` the same way). Both are unset by default (no cap). Rotating a refresh token never
+extends a sign-in: each new token expires at the earlier of `REFRESH_TOKEN_TTL` from now and the sign-in's end,
+and past its end the refresh is refused.
+
+```sh
+SESSION_MAX_AGE=43200            # 12 hours
+REMEMBER_SESSION_MAX_AGE=2592000 # 30 days
+```
+
+The cookie sign-in has a "Keep me signed in" box; see [Cookie sign-in](sign-in.md#remember-me).
+
 ## Common errors
 
 | Message | Where | Cause and fix |
@@ -759,7 +817,9 @@ Also:
 | `'auth' needs: pip install 'Bast[auth]'` | start-up | install the extra |
 | `401 unauthenticated`: `Invalid email or password` | login | wrong address or password (or an inactive or soft-deleted account) |
 | `401 session_expired`: `Your session has expired; sign in again` | any door | the access token was valid and has expired: refresh it or sign in again |
-| `401 unauthenticated`: `Invalid or expired refresh token` | refresh | the token was used, logged out, expired, or from before a sign-out; sign in again |
+| `401 unauthenticated`: `Invalid or expired refresh token` | refresh | the token was used, logged out, expired, from before a sign-out, or the sign-in reached `SESSION_MAX_AGE` (`REMEMBER_SESSION_MAX_AGE`); sign in again |
+| `429 login_locked`: `Too many sign-in attempts; try again later` | login, cookie sign-in, change password, change email, accept invitation | [the lockout](#lockout): wait `Retry-After` seconds, or reset the password |
+| `LOGIN_LOCKOUT_ATTEMPTS needs the 'rate_limits' feature, ...` | start-up | add `rate_limits`, or set `LOGIN_LOCKOUT_ATTEMPTS=0` |
 | `credential_steps needs the 'auth' feature: ...`, `... needs at least one step ...`, `... needs an async def authenticate(self, headers) method`, `credential_steps takes an instance of each step ...`, `BUILTIN_CREDENTIALS may appear only once ...`, `BUILTIN_CREDENTIALS must be last ...` | start-up | fix `Bast(credential_steps=...)` ([your own credentials](#your-own-credentials)) |
 | `401 unauthenticated`: `Invalid credentials` | any door | with `credential_steps`, no step recognised the `Authorization` or `X-API-Key` header (Bast's own tokens are off unless `BUILTIN_CREDENTIALS` is listed) |
 | `resolve_request runs Bast's own credential step, which this app's credential_steps leave out: ...` | `resolve_request` | the app turned Bast's own step off: resolve callers through the doors, or end `credential_steps` with `BUILTIN_CREDENTIALS` |
@@ -787,6 +847,12 @@ Also:
 | `APP_KEY` | none | signing key, at least 32 bytes. Required by `auth` |
 | `ACCESS_TOKEN_TTL` | `900` | seconds an access token lives |
 | `REFRESH_TOKEN_TTL` | `2592000` | seconds a refresh token lives (thirty days) |
+| `SESSION_MAX_AGE` | unset | seconds a sign-in without `remember` may last however often it is refreshed |
+| `REMEMBER_SESSION_MAX_AGE` | unset | seconds a sign-in with `remember` may last; unset, `SESSION_MAX_AGE` |
+| `LOGIN_LOCKOUT_ATTEMPTS` | `0` | password attempts before a [lockout](#lockout); 0 for none. Needs `rate_limits` |
+| `LOGIN_LOCKOUT_WINDOW` | `900` | seconds the attempts are counted over |
+| `LOGIN_LOCKOUT_DURATION` | `900` | seconds a lockout lasts |
+| `LOGIN_LOCKOUT_BY` | `email_and_address` | `email_and_address` or `email` |
 | `EMAIL_VERIFICATION` | `off` | `off`, `optional` or `required`. Anything but `off` needs `mail` |
 | `EMAIL_VERIFICATION_URL` | unset | the link in the mail: an absolute `https` URL (plain `http` only to localhost) containing `{token}` once. Unset: the mail carries the bare token |
 | `EMAIL_VERIFICATION_TTL` | `86400` | seconds a verification link lives (a day; at least `60`) |

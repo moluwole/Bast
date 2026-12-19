@@ -54,7 +54,7 @@ from bast.auth.actions import (
     utcnow,
 )
 from bast.auth.actions import _sign_out_everywhere  # pyright: ignore[reportPrivateUsage]  # the one sign-out
-from bast.auth.actions import _verify  # pyright: ignore[reportPrivateUsage]  # argon2, off the event loop
+from bast.auth.actions import check_password
 from bast.auth.models import EmailVerification, PasswordReset, User, account_live, email_verified
 from bast.auth.tokens import hash_token, new_opaque_token
 from bast.errors import InvalidInput, PolicyDenied
@@ -367,7 +367,7 @@ class ChangeEmail(Action):
 
     async def handle(self, ctx: Context, password: Password, new_email: Email) -> dict[str, Any]:
         user = await _signed_in_user(ctx)
-        if not await _verify(password, user.password_hash):
+        if not await check_password(ctx, user, password):
             raise InvalidInput("Incorrect password", details={"password": "Incorrect password"})
         if new_email == user.email:
             raise InvalidInput("This is already the account's email", details={"new_email": "Unchanged"})

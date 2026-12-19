@@ -70,6 +70,12 @@ nothing is written. See [`worker`](../cli/commands.md#worker) and
 |---|---|---|---|---|
 | `ACCESS_TOKEN_TTL` | integer (seconds) | `900` | `auth` | Lifetime of an access token |
 | `REFRESH_TOKEN_TTL` | integer (seconds) | `2592000` | `auth` | Lifetime of a refresh token (30 days) |
+| `SESSION_MAX_AGE` | integer (seconds), at least 60 | unset | `auth` | How long a token sign-in (`login` without `remember`, `register`) may last however often its refresh token is rotated. Unset: no cap. The cookie sign-in keeps `SESSION_ABSOLUTE_TIMEOUT` |
+| `REMEMBER_SESSION_MAX_AGE` | integer (seconds), at least 60 | unset | `auth` | How long a sign-in with `remember` may last: `login(remember=true)`'s tokens, and the cookie sign-in's persistent cookie and session. Unset: `SESSION_MAX_AGE` for tokens (so `remember` never lifts a cap), `SESSION_ABSOLUTE_TIMEOUT` for the cookie |
+| `LOGIN_LOCKOUT_ATTEMPTS` | integer, at least 0 | `0` | `auth` with `rate_limits` | Password attempts per subject in `LOGIN_LOCKOUT_WINDOW` before a [lockout](../features/auth.md#lockout); 0 for none. Without `rate_limits`, anything but 0 is refused at start-up |
+| `LOGIN_LOCKOUT_WINDOW` | integer (seconds), at least 1 | `900` | `auth` with `rate_limits` | The window the attempts are counted in, from a subject's first attempt |
+| `LOGIN_LOCKOUT_DURATION` | integer (seconds), at least 1 | `900` | `auth` with `rate_limits` | How long a locked-out subject is refused |
+| `LOGIN_LOCKOUT_BY` | `email_and_address` or `email` | `email_and_address` | `auth` with `rate_limits` | What is counted: the email and the client address, with an email-only ceiling of four times the attempts; or the email alone |
 | `EMAIL_VERIFICATION` | `off`, `optional` or `required` | `off` | `auth` with `mail` | Whether registering verifies the address. `optional` mails a link and blocks nothing; `required` also returns no tokens and refuses login and refresh until verified. Anything but `off` without `mail` is refused at start-up |
 | `EMAIL_VERIFICATION_URL` | text | unset | `auth` with `mail` | The link mailed to verify an address. Must contain `{token}` exactly once and be an absolute `https` URL (plain `http` only to `localhost`, `127.0.0.1` or `[::1]`); an empty value reads as unset. Unset: the mail carries the bare token |
 | `EMAIL_VERIFICATION_TTL` | integer (seconds), at least 60 | `86400` | `auth` with `mail` | Lifetime of a verification link |
@@ -232,7 +238,7 @@ The cross-site guard is on by default. See [Refuse cross-site requests (CSRF)](.
 | `VIEWS_CSP` | text | `default-src 'self'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'; object-src 'none'` | `views` | Every page's `Content-Security-Policy`. One line, with a `frame-ancestors` directive |
 | `VIEWS_FORM_MAX_BYTES` | integer, at least 1 | `1000000` | `views` | The largest form body a page accepts; larger is a `413` page |
 | `SESSION_STORE` | `database` or `redis` | `database` | `views` with `auth` | Where cookie sessions are kept. `redis` needs `REDIS_URL` |
-| `SESSION_IDLE_TIMEOUT` | integer, at least 60 | `1800` | `views` with `auth` | Seconds of inactivity that end a session |
+| `SESSION_IDLE_TIMEOUT` | integer, at least 60 | `1800` | `views` with `auth` | Seconds of inactivity that end a cookie session; a remembered one ("Keep me signed in") is exempt |
 | `SESSION_ABSOLUTE_TIMEOUT` | integer, at least 60 | `28800` | `views` with `auth` | Seconds after sign-in that end a session however active |
 | `SIGN_IN_PATH` | text | `/sign-in` | `views` with `auth` | The sign-in page's path |
 

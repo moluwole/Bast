@@ -216,7 +216,7 @@ async def limited(tmp_path: Path, fresh_process: None) -> AsyncIterator[TestClie
 @pytest.mark.parametrize("via", ["rest", "graphql"])
 async def test_two_public_id_users_get_their_own_caller_budget(limited: TestClient, via: Via) -> None:
     """`change_password` is limited to 10 an hour `by="caller"`: each user counts apart."""
-    tokens = []
+    tokens: list[str] = []
     for name in ("ada", "bob"):
         await limited.users.create(email=f"{name}@example.test", password=PASSWORD)
         tokens.append((await limited.call("login", {"email": f"{name}@example.test", "password": PASSWORD})).ok()["access_token"])

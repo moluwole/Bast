@@ -49,7 +49,7 @@ from bast.auth.lockout import LoginLocked
 from bast.auth.models import ApiKey, EmailVerification, PasswordReset, RefreshToken, User, UserRole
 from bast.auth.policies import MANAGER_ROLES, is_verified  # importing it registers the built-in policies
 from bast.auth.passwords import hash_password, verify_password
-from bast.auth.credentials import BUILTIN_CREDENTIALS, BuiltinCredentials, Credential, CredentialStep
+from bast.auth.credentials import BUILTIN_CREDENTIALS, BuiltinCredentials, Credential, CredentialStep, credential_refusal
 from bast.auth.request import AuthStep, Headers, resolve_request
 from bast.auth.stamps import CreatedBy, UserStamps
 from bast.auth.verification import (  # importing it registers the verification actions
@@ -101,6 +101,7 @@ __all__ = [
     "SignOutEverywhere",
     "User",
     "UserRole",
+    "credential_refusal",
     "UserStamps",
     "check_password",
     "decode_access_claims",

@@ -3,10 +3,11 @@
 import inspect
 from collections.abc import Awaitable, Callable, Generator, Iterable
 from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
 from bast._context import Actor
-from bast.errors import ConfigurationError, PolicyDenied
+from bast.errors import ConfigurationError, PolicyDenied, bare_copy
 
 if TYPE_CHECKING:
     from bast.models.base import Model
@@ -17,6 +18,23 @@ type ScopeFn = Callable[[Actor, Any], Any]
 
 _policies: dict[str, PolicyFn] = {}
 _scopes: dict[type, list[ScopeFn]] = {}
+_checked: ContextVar[Actor | None] = ContextVar("bast_policy_actor", default=None)
+_tracking = False
+"""Whether `check` records the actor it checks (`checked_actor`): only for an app with a credential step that opts
+in to `refusal_is_anonymous`, so an app with none pays nothing for it on every request. Set by each app build."""
+
+
+def track_checked_actors(on: bool) -> None:
+    """Framework-internal (`Bast(...)`, from its `credential_steps`): whether `check` records the actor whose policy
+    it asks, for `bast.auth.credential_refusal()`. Each build sets it, so an app never inherits an earlier one's."""
+    global _tracking
+    _tracking = on
+
+
+def checked_actor() -> Actor | None:
+    """Framework-internal (`bast.auth.credential_refusal`): the actor whose policy `check` is asking, while it runs
+    (with `track_checked_actors` on; None otherwise)."""
+    return _checked.get()
 
 
 def _public(actor: Actor, record: Any | None) -> bool:
@@ -114,18 +132,28 @@ def has_scopes(model: type) -> bool:
 async def check(name: str, actor: Actor, record: Any | None = None) -> None:
     """Raise PolicyDenied unless policy `name` allows `actor` (for `record`, when given).
 
-    A policy returning False raises a plain `PolicyDenied`; one that raises a `PolicyDenied` subclass of the app's
-    (its own code, message and 4xx status) has it propagate as it is, audited as denied either way. Any other
-    exception the policy raises propagates as an error."""
+    A policy returning False raises a plain `PolicyDenied`, or for an anonymous actor that carries a refused
+    credential (`Actor.credential_refusal`, from a credential step with `refusal_is_anonymous`) a copy of that
+    refusal, as the request would have been answered had the step not opted in. One that raises a `PolicyDenied`
+    subclass of the app's (its own code, message and 4xx status) has it propagate as it is, audited as denied either
+    way. Any other exception the policy raises propagates as an error."""
     fn = _policies.get(name)
     if fn is None:
         raise ConfigurationError(f"Unknown policy {name!r}")
-    result = fn(actor, record)
-    # A bool is the answer as it is (no awaitable check on every request); anything else as before.
-    allowed = result if result is True or result is False else await result if inspect.isawaitable(result) else result
+    token = _checked.set(actor) if _tracking else None
+    try:
+        result = fn(actor, record)
+        # A bool is the answer as it is (no awaitable check on every request); anything else as before.
+        allowed = result if result is True or result is False else await result if inspect.isawaitable(result) else result
+    finally:
+        if token is not None:
+            _checked.reset(token)
     if not isinstance(allowed, bool):  # pyright: ignore[reportUnnecessaryIsInstance]
         raise ConfigurationError(f"Policy {name!r} must return a bool, got {type(allowed).__name__}")
     if not allowed:
+        refusal = actor.credential_refusal if actor.type == "anonymous" else None
+        if refusal is not None:
+            raise bare_copy(refusal)  # a fresh exception each time: one request may answer it from several fields
         raise PolicyDenied()
 
 

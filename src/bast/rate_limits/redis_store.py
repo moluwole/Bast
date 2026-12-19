@@ -21,9 +21,9 @@ from redis.exceptions import NoScriptError, RedisError
 
 from bast.rate_limits.store import MICROS, Decision, Hit, Lock, StoreUnavailable, micros
 
-# KEYS: one per hit. ARGV: for each hit, its interval then its tolerance, in integer microseconds.
-# Returns {allowed (1 or 0), retry_after in microseconds, index of the refusing hit with the largest
-# wait (0-based, -1 when allowed)}; errors, writing nothing, when a TAT would be out of range.
+# KEYS: one per hit. ARGV: for each hit, its interval then its tolerance, in integer microseconds, then 1 if it
+# passes (`refuse="pass"`) or 0. Returns {allowed (1 or 0), retry_after in microseconds, index of the refusing hit
+# with the largest wait (0-based, -1 when allowed), raised (1 if any refusing hit does not pass, else 0)}; errors, writing nothing, when a TAT would be out of range.
 # Numbers are formatted with %.0f: epoch microseconds are far under 2^53, so doubles hold them exactly,
 # and `tostring` would render large ones in exponent form.
 _HIT: Final = """
@@ -34,10 +34,11 @@ local pending = {}
 local order = {}
 local worst = -1
 local worst_wait = 0
+local raised = 0
 for i = 1, #KEYS do
   local key = KEYS[i]
-  local interval = tonumber(ARGV[2 * i - 1])
-  local tolerance = tonumber(ARGV[2 * i])
+  local interval = tonumber(ARGV[3 * i - 2])
+  local tolerance = tonumber(ARGV[3 * i - 1])
   local tat = pending[key]
   if tat == nil then
     tat = tonumber(redis.call('GET', key))
@@ -49,6 +50,7 @@ for i = 1, #KEYS do
     pending[key] = base + interval
   else
     local wait = tat - tolerance - now
+    if ARGV[3 * i] == '0' then raised = 1 end
     if worst == -1 or wait > worst_wait then
       worst = i - 1
       worst_wait = wait
@@ -56,7 +58,7 @@ for i = 1, #KEYS do
   end
 end
 if worst ~= -1 then
-  return {0, string.format('%.0f', worst_wait), worst}
+  return {0, string.format('%.0f', worst_wait), worst, raised}
 end
 -- Check every TAT before writing any: a Redis error midway is not rolled back, so a key written
 -- without its expiry would lock its limit out for good.
@@ -68,7 +70,7 @@ end
 for _, key in ipairs(order) do
   redis.call('SET', key, string.format('%.0f', pending[key]), 'PXAT', string.format('%.0f', math.ceil(pending[key] / 1000)))
 end
-return {1, '0', -1}
+return {1, '0', -1, 0}
 """
 
 # The lockout counters (`lock_attempt`). KEYS: for each subject its count key, then its lock key. ARGV: for each
@@ -123,7 +125,7 @@ class RedisStore:
         args: list[int] = []
         for h in hits:
             # At least 1 µs, or a sub-microsecond interval would round to 0 and never refuse.
-            args += [max(1, micros(h.interval)), micros(h.tolerance)]
+            args += [max(1, micros(h.interval)), micros(h.tolerance), 1 if h.passes else 0]
         try:
             reply = await self._evalsha(keys, args)
         except (RedisError, OSError) as exc:
@@ -194,14 +196,14 @@ def _decision(reply: object, count: int) -> Decision:
     edited script) raises `StoreUnavailable`, so it gets the outage behaviour the limits configure rather
     than a server error."""
     try:
-        if not isinstance(reply, list) or len(reply) != 3:  # pyright: ignore[reportUnknownArgumentType]
-            raise ValueError("not a list of three")
+        if not isinstance(reply, list) or len(reply) != 4:  # pyright: ignore[reportUnknownArgumentType]
+            raise ValueError("not a list of four")
         values: list[object] = list(reply)  # pyright: ignore[reportUnknownArgumentType]
-        allowed, wait, index = (int(value) for value in values)  # pyright: ignore[reportArgumentType, reportCallIssue]
+        allowed, wait, index, raised = (int(value) for value in values)  # pyright: ignore[reportArgumentType, reportCallIssue]
     except (TypeError, ValueError) as exc:
         raise StoreUnavailable(f"malformed rate-limit reply: {reply!r}") from exc
     if allowed == 1:
         return Decision(True, 0.0, None)
-    if allowed != 0 or wait < 0 or not 0 <= index < count:
+    if allowed != 0 or wait < 0 or not 0 <= index < count or raised not in (0, 1):
         raise StoreUnavailable(f"malformed rate-limit reply: {reply!r}")
-    return Decision(False, wait / MICROS, index)
+    return Decision(False, wait / MICROS, index, raised == 1)

@@ -3,7 +3,7 @@
 import pytest
 
 from bast.rate_limits.gcra import gcra
-from bast.rate_limits.store import Hit, MemoryStore, Store, StoreUnavailable
+from bast.rate_limits.store import Decision, Hit, MemoryStore, Store, StoreUnavailable
 
 
 @pytest.fixture
@@ -89,3 +89,28 @@ def test_gcra_pure_cases():
     allowed, new_tat, retry_after = gcra(15.0, 10.0, 5.0, 4.0)
     assert (allowed, new_tat) == (False, 15.0)
     assert retry_after == pytest.approx(1.0)
+
+
+async def test_raised_when_any_refusing_hit_raises(store: MemoryStore):
+    # The pass limit has the longest wait, but a raise limit refuses too: the call must still be refused.
+    raises, passes = Hit("raise", 10.0, 0.0), Hit("pass", 100.0, 0.0, passes=True)
+    assert (await store.hit([raises, passes])).allowed
+    decision = await store.hit([raises, passes])
+    assert not decision.allowed
+    assert decision.raised
+    assert decision.refused == 1
+    assert decision.retry_after == pytest.approx(100.0)
+
+
+async def test_not_raised_when_only_pass_hits_refuse(store: MemoryStore):
+    room, passes = Hit("room", 10.0, 10.0), Hit("pass", 100.0, 0.0, passes=True)
+    assert (await store.hit([room, passes])).allowed
+    decision = await store.hit([room, passes])
+    assert not decision.allowed
+    assert not decision.raised
+    assert decision.refused == 1
+
+
+def test_decision_defaults_to_raised():
+    # A store written before `raised` existed builds a refusal positionally: it must still refuse.
+    assert Decision(False, 5.0, 0).raised

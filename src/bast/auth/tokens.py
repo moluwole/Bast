@@ -49,6 +49,19 @@ public id that looks like a primary key (a slug of digits) from ever being read 
 turns public ids on or off."""
 PUBLIC_SUBJECT: Final = "public"
 
+SESSION_CLAIM: Final = "sid"
+"""The access token claim naming the sign-in it belongs to: the `session_id` of its refresh-token rows
+(`RefreshToken.session_id`), kept by every rotation. The account check refuses a token whose session has no
+unrevoked refresh token left (`Logout` ended it). A token without it (issued before the claim, or by
+`issue_access_token` without `session`) has no session to end: it lives until it expires."""
+_SESSION_RE: Final = re.compile(r"[A-Za-z0-9_-]{16,32}")
+
+
+def new_session_id() -> str:
+    """A fresh random session id for a new sign-in: 22 url-safe characters (128 bits). Not secret on its own: it
+    names a session, and grants nothing without a signed access token."""
+    return secrets.token_urlsafe(16)
+
 
 def _user_public_id() -> str | None:
     """The field that is the User model's public id (the app's `public_ids`), or None."""
@@ -63,9 +76,12 @@ type AccessSubject = int | UUID | str
 app's User model has one (`public_ids`)."""
 
 
-def _access_claims(subject: AccessSubject, *, generation: int, now: int, lifetime: int) -> dict[str, Any]:
+def _access_claims(
+    subject: AccessSubject, *, generation: int, now: int, lifetime: int, session: str | None
+) -> dict[str, Any]:
     """Every claim of an access token, built here alone: `sub` (the subject as text), `iat`, `exp`, `typ`, `gen`,
-    and `sk` when `sub` is a public id. A claim added later belongs here too."""
+    `sk` when `sub` is a public id, and `sid` when the token belongs to a session. A claim added later belongs here
+    too."""
     claims: dict[str, Any] = {
         "sub": str(subject),
         "iat": now,
@@ -75,6 +91,8 @@ def _access_claims(subject: AccessSubject, *, generation: int, now: int, lifetim
     }
     if not isinstance(subject, int):
         claims[PUBLIC_SUBJECT_CLAIM] = PUBLIC_SUBJECT
+    if session is not None:
+        claims[SESSION_CLAIM] = session
     return claims
 
 
@@ -111,17 +129,25 @@ def access_subject(user: Any) -> AccessSubject:
     return value
 
 
-def issue_access_token(subject: AccessSubject, *, generation: int = 0, ttl: int | None = None) -> str:
+def issue_access_token(
+    subject: AccessSubject, *, generation: int = 0, ttl: int | None = None, session: str | None = None
+) -> str:
     """A signed access token for the user `subject` in session generation `generation`, valid for `ttl` seconds
     (default `settings.access_token_ttl`).
 
     `subject` is the user's public id when the app's User model has one (`public_ids`), else the primary key:
-    `access_subject(user)` gives the right one. The other kind is a `ConfigurationError`."""
+    `access_subject(user)` gives the right one. The other kind is a `ConfigurationError`.
+
+    `session` is the sign-in the token belongs to (`RefreshToken.session_id`): the token is refused once that session
+    has no unrevoked refresh token (a `Logout`). Without it the token has no session: no logout can end it, only its
+    expiry or a sign-out everywhere. A session that is not one `new_session_id` could make is a `ConfigurationError`."""
     _check_subject_kind(subject)
+    if session is not None and not _valid_session(session):
+        raise ConfigurationError("Not a session id: an access token's session is a RefreshToken.session_id")
     settings = get_settings()
     now = int(time.time())
     lifetime = settings.access_token_ttl if ttl is None else ttl
-    claims = _access_claims(subject, generation=generation, now=now, lifetime=lifetime)
+    claims = _access_claims(subject, generation=generation, now=now, lifetime=lifetime, session=session)
     # PyJWT types its key with optional `cryptography` key classes, unknown when that is not installed.
     return jwt.encode(  # pyright: ignore[reportUnknownMemberType]
         claims, _signing_key(), algorithm=ALGORITHM
@@ -160,6 +186,10 @@ def access_token_expiry(token: str) -> int | None:
     return None
 
 
+def _valid_session(value: object) -> bool:
+    return isinstance(value, str) and _SESSION_RE.fullmatch(value) is not None
+
+
 def decode_access_claims(token: str) -> tuple[AccessSubject, int]:
     """(subject, session generation) of a valid access token; `Unauthenticated` for anything else (a token
     without a generation included: it was issued before generations, and is refused). The subject is the user's
@@ -172,6 +202,13 @@ def decode_access_claims(token: str) -> tuple[AccessSubject, int]:
     invalid) is `CredentialExpired`: only a token Bast
     issued may be called expired, so it tells a caller nothing about a token they never held. Both refusals are
     raised outside any `except`."""
+    subject, generation, _ = decode_access_session(token)
+    return subject, generation
+
+
+def decode_access_session(token: str) -> tuple[AccessSubject, int, str | None]:
+    """`decode_access_claims`, with the token's session (`sid`; None for a token without one, which no logout ends).
+    A `sid` that is not a session id is refused, as any malformed claim is, before expiry is looked at."""
     keys = candidate_keys(AUTH_KEY_LABEL)
     if not keys:
         raise ConfigurationError("APP_KEY is not set: it signs access tokens")
@@ -200,6 +237,7 @@ def decode_access_claims(token: str) -> tuple[AccessSubject, int]:
         or claims.get("typ") != ACCESS_TOKEN_TYPE
         or type(generation) is not int
         or generation < 0
+        or (SESSION_CLAIM in claims and not _valid_session(claims[SESSION_CLAIM]))
     ):
         raise Unauthenticated("Invalid or expired access token")
     exp = claims.get("exp")
@@ -209,7 +247,8 @@ def decode_access_claims(token: str) -> tuple[AccessSubject, int]:
         raise Unauthenticated("Invalid or expired access token")
     if exp <= time.time():
         raise CredentialExpired()
-    return subject, generation
+    session: str | None = claims.get(SESSION_CLAIM)
+    return subject, generation, session
 
 
 def _subject(claims: dict[str, Any], sub: object) -> AccessSubject | None:

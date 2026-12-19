@@ -48,8 +48,8 @@ cookie, and no OAuth or single sign-on. See
 
 An access token is an HS256 JWT signed with `APP_KEY`, which must be at least 32 bytes
 ([`auth/tokens.py`](https://github.com/moluwole/Bast/blob/main/src/bast/auth/tokens.py)). Its claims
-are `sub` (the user id), `iat`, `exp`, `typ` (`access`) and `gen` (the user's session generation). The
-lifetime is `ACCESS_TOKEN_TTL` (900 seconds by default).
+are `sub` (the user id), `iat`, `exp`, `typ` (`access`), `gen` (the user's session generation) and `sid` (the
+sign-in's session id). The lifetime is `ACCESS_TOKEN_TTL` (900 seconds by default).
 
 A token is signed, not encrypted: anyone holding one can read its claims. So with
 [public ids](../models.md#public-ids) on the User model (`public_ids`), `sub` is the user's public id, and the token
@@ -71,10 +71,21 @@ has run, a pending caller named by public id has no actor id (`Caller.pending_us
 doors' caller steps never hand an action such a caller, so a rate limit, a policy or an audit entry always sees the
 checked user.
 
+A token with a `sid` is also refused unless that sign-in still has an unrevoked refresh token: the same
+query LEFT JOINs `refresh_tokens` on `user_id`, `session_id` and `revoked_at IS NULL` (one probe of the
+`(user_id, session_id)` index), so a `logout` ends that sign-in's access tokens at once and leaves the user's other
+sign-ins alone. Expiry is not read there: an expired refresh token does not end its access tokens early. A token
+without `sid` (issued before the claim, or by `issue_access_token` without `session`) has no session, and is checked
+as before. The pending caller carries the token's session (`Caller.pending_session`) to the organizations step,
+and the doors' fold records it with each pending user, so a step that drops the pending user still has it checked.
+
 ### Refresh tokens
 
 Refresh tokens are random opaque strings. Only a hash is stored. They rotate: each use revokes the
-presented token and issues a new one. The lifetime is `REFRESH_TOKEN_TTL` (30 days by default).
+presented token and issues a new one. The lifetime is `REFRESH_TOKEN_TTL` (30 days by default). Each one
+records its sign-in's session id (`session_id`, the access tokens' `sid`), which a rotation copies, and a row from
+before the column gets one at its first rotation. `Logout` revokes the row, and when it did revoke a live one it
+emits `CREDENTIALS_CHANGED` for the user, so their open realtime connections are re-checked at once.
 
 **Reuse detection.** Presenting a token that was already rotated in the current session generation,
 and has not expired, is treated as theft. The user is signed out everywhere: the session generation is

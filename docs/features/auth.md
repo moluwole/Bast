@@ -74,7 +74,7 @@ tokens are unchanged: a bad or expired one is `unauthenticated`.
 ## How it works
 
 - **Access tokens** are signed JWTs (HS256, signed with `APP_KEY`), valid for `ACCESS_TOKEN_TTL`
-  seconds. They carry the user's id and session generation. Send them as
+  seconds. They carry the user's id, session generation and the sign-in's session id. Send them as
   `Authorization: Bearer <token>`. A JWT is signed, not encrypted, so anyone holding one can read it: with
   [public ids](#access-tokens-and-public-ids) the id it carries is the user's public id, never the primary key.
 - **Refresh tokens** are random opaque strings, valid for `REFRESH_TOKEN_TTL` seconds. Only their
@@ -110,7 +110,7 @@ tokens are unchanged: a bad or expired one is `unauthenticated`.
   | register | `POST /api/auth/register` | public |
   | login | `POST /api/auth/login` | public |
   | refresh | `POST /api/auth/refresh` | public |
-  | logout | `POST /api/auth/logout` (revokes the refresh token; always answers `{"ok": true}`) | public |
+  | logout | `POST /api/auth/logout` (ends that sign-in: its refresh token and its access tokens, [at once](#logging-out-ends-that-sign-in); always answers `{"ok": true}`) | public |
   | request password reset | `POST /api/auth/password-reset/request` (needs `mail`) | public |
   | reset password | `POST /api/auth/password-reset/confirm` (needs `mail`) | public |
   | resend verification | `POST /api/auth/email-verification/resend` (needs `mail`) | public |
@@ -147,6 +147,32 @@ token holds no primary key, so a client holding it cannot read one. Without publ
 - **Your own caller steps.** A step after `auth` may be handed a caller pending its account check. With public
   ids that caller's `actor.id` is None until the check: key anything you read before it on
   `caller.pending_user_id`, which holds the token's subject.
+
+### Logging out ends that sign-in
+
+Every sign-in (a `login` or a `register`) has a session id: a random 22-character string, stored with its refresh
+token (`refresh_tokens.session_id`) and carried by its access tokens as the `sid` claim. A `refresh` keeps it, so a
+sign-in has one session id however often it rotates.
+
+- **`logout` ends the access token at once.** It revokes the refresh token, and the next request with any access
+  token of that sign-in is `401 unauthenticated` ("Invalid or expired access token") on every door: REST, GraphQL,
+  MCP and the WebSocket. An open realtime connection of that sign-in closes at once (`4441`). The user's other
+  sign-ins (other devices) keep working. To end them all, use `sign_out_everywhere`.
+- **Still one query.** The account check reads the session's refresh token in the same query as the account (and,
+  with `organizations`, the membership), through the `(user_id, session_id)` index.
+- **What ends a session.** Only having no unrevoked refresh token left: a `logout`, or a sign-out everywhere (a
+  password reset or change, reuse detection). A refresh token that merely expired, or reached its
+  [sign-in cap](#remember-me-and-sign-in-length), does not end its access tokens early: they end at their own expiry,
+  at most `ACCESS_TOKEN_TTL` later.
+- **`logout` always answers `{"ok": true}`.** An unknown, already revoked or rotated refresh token changes nothing:
+  logging out a rotated token does not end the session it was rotated into. So a client logs out with its latest
+  refresh token; tabs sharing one sign-in share its newest refresh token.
+- **A token without `sid` has no session to end.** Access tokens issued before this release, and those you issue
+  yourself with `issue_access_token` without `session=`, are accepted as before, but no `logout` ends them: they
+  live until they expire (`ACCESS_TOKEN_TTL`), or until the user is signed out everywhere. A refresh token from
+  before this release starts a session at its next rotation, and the tokens issued from then on have one.
+- **Issuing your own.** `issue_access_token(subject, generation=..., session=...)` takes the sign-in's session id
+  (`RefreshToken.session_id`). Passing a value that is not one is a `ConfigurationError`.
 
 ### API keys
 
@@ -850,9 +876,9 @@ Also:
   a browser marks as sent from another origin. It is on by default. See
   [Refuse cross-site requests (CSRF)](../how-to/csrf.md). Bast does not do OAuth or single sign-on.
 - **Registering reveals whether an address exists** (the duplicate-address refusal above).
-- **Access tokens cannot be revoked one by one**; they die when they expire or when the user's
-  session generation moves on. For sessions that can be, sign callers in with
-  [your own credentials](#your-own-credentials).
+- **Logout ends one sign-in's access tokens at once** ([logging out](#logging-out-ends-that-sign-in)), but a token
+  without a session id (issued before this release, or by `issue_access_token` without `session=`) cannot be ended
+  that way: it dies when it expires or when the user's session generation moves on.
 
 ## Limitations
 

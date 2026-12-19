@@ -48,7 +48,14 @@ from bast.auth.models import (
 )
 from bast.auth.password_policy import PASSWORD_MAX_LENGTH, check_new_password
 from bast.auth.passwords import hash_password, verify_password
-from bast.auth.tokens import access_subject, hash_token, issue_access_token, new_api_key, new_opaque_token
+from bast.auth.tokens import (
+    access_subject,
+    hash_token,
+    issue_access_token,
+    new_api_key,
+    new_opaque_token,
+    new_session_id,
+)
 from bast._context import Actor, Context, system
 from bast._redaction import SecretText
 from bast._naming import slugify
@@ -203,12 +210,20 @@ def session_cap(remember: bool) -> datetime | None:
 
 
 async def _issue_tokens(
-    user: User, *, credential: str | None = "password", session_expires_at: datetime | None = None
+    user: User,
+    *,
+    session_id: str | None = None,
+    credential: str | None = "password",
+    session_expires_at: datetime | None = None,
 ) -> dict[str, Any]:
     """A new access token and a new stored refresh token for `user`, stamped with its current session
     generation, in the current context. `user` is locked (`locked_user`) or was created in this transaction.
     The refresh token expires after `REFRESH_TOKEN_TTL`, but never after `session_expires_at` (the sign-in's cap,
-    carried by every rotation); `credential` is what signed the user in."""
+    carried by every rotation); `credential` is what signed the user in. `session_id` is the sign-in both belong to:
+    the rotated token's for a refresh, None for a new sign-in (a new session id). Its access tokens end when it is
+    logged out."""
+    if session_id is None:
+        session_id = new_session_id()
     generation = generation_of(user)
     plaintext, token_hash = new_opaque_token()
     expires_at = utcnow() + timedelta(seconds=get_settings().refresh_token_ttl)
@@ -221,8 +236,9 @@ async def _issue_tokens(
         generation=generation,
         session_expires_at=session_expires_at,
         credential=credential,
+        session_id=session_id,
     ).save()
-    access = issue_access_token(access_subject(user), generation=generation)
+    access = issue_access_token(access_subject(user), generation=generation, session=session_id)
     return {"access_token": access, "refresh_token": plaintext, "token_type": "bearer"}
 
 
@@ -749,12 +765,21 @@ class Refresh(Action):
         # locks; this guard covers those without (SQLite), where the loser simply fails.
         if cast(CursorResult[Any], result).rowcount != 1:
             raise Unauthenticated(_BAD_REFRESH)
-        # The sign-in's cap and credential carry over: a rotated token never outlives the sign-in.
-        return await _issue_tokens(user, credential=token.credential, session_expires_at=token.session_expires_at)
+        # The sign-in's session, cap and credential carry over: a rotated token never outlives the sign-in, and a
+        # logout of it ends its access tokens. A token from before session ids starts one here.
+        return await _issue_tokens(
+            user,
+            session_id=token.session_id or new_session_id(),
+            credential=token.credential,
+            session_expires_at=token.session_expires_at,
+        )
 
 
 class Logout(Action):
-    """Revoke a refresh token. Always succeeds, whether or not the token was valid."""
+    """End one sign-in: revoke its refresh token, which ends its access tokens at once (their `sid` session has no
+    unrevoked refresh token left; the user's other sessions go on). Always succeeds, whether or not the token was
+    valid. Only when it revoked a live token, the user's open realtime connections are re-checked once it commits
+    (`CREDENTIALS_CHANGED`), so this session's close and the others stay."""
 
     __bast_switch__ = "logout"
 
@@ -766,14 +791,20 @@ class Logout(Action):
         # Found by hash without a lock, then updated by primary key, as `locked_by_hash` does: an UPDATE
         # through the unique `token_hash` index takes a next-key lock on MariaDB, and a refresh rotating
         # this token deadlocks on it when its new token's hash sorts just before this one.
-        row_id = await token_row_id(ctx, RefreshToken, hash_token(refresh_token))
-        if row_id is not None:
-            table = RefreshToken.__table__
+        table = RefreshToken.__table__
+        found = (
             await ctx.session.execute(
+                select(table.c.id, table.c.user_id).where(table.c.token_hash == hash_token(refresh_token))
+            )
+        ).first()
+        if found is not None:
+            result = await ctx.session.execute(
                 update(table)
-                .where(table.c.id == row_id, table.c.revoked_at.is_(None))
+                .where(table.c.id == found.id, table.c.revoked_at.is_(None))
                 .values(revoked_at=utcnow(), revoked_reason="logout")
             )
+            if cast(CursorResult[Any], result).rowcount == 1:
+                ctx.emit(CREDENTIALS_CHANGED, {"actor_type": "user", "actor_id": str(found.user_id)})
         return {"ok": True}
 
 

@@ -276,9 +276,10 @@ async def run_caller_steps(spec: ActionSpec, headers: Headers, steps: Sequence[C
                 )
             # One query per unconfirmed user: more than one only with unusual custom steps.
             checked = [
-                await _confirm_dropped_user(user_id, generation)
-                for user_id, generation in sorted(
-                    checks.pending - checks.confirmed, key=lambda pending: (str(pending[0]), pending[1])
+                await _confirm_dropped_user(user_id, generation, session)
+                for user_id, generation, session in sorted(
+                    checks.pending - checks.confirmed,
+                    key=lambda pending: (str(pending[0]), pending[1], pending[2] or ""),
                 )
             ]
     if caller.actor.type == "user" and caller.actor.id is None:
@@ -307,12 +308,14 @@ async def fold_caller_steps(
     return caller
 
 
-async def _confirm_dropped_user(user_id: int | UUID | str, generation: int) -> str:
-    """Check the account of a pending user a caller step dropped unchecked (`user_id` as their token named them),
-    in the fold's lookup: their actor id (the primary key)."""
+async def _confirm_dropped_user(user_id: int | UUID | str, generation: int, session: str | None) -> str:
+    """Check the account of a pending user a caller step dropped unchecked (`user_id` as their token named them,
+    with its token's generation and session), in the fold's lookup: their actor id (the primary key)."""
     from bast.auth.request import confirm_user, pending_actor  # the auth feature is what returns pending users
 
-    pending = Caller(pending_actor(user_id), None, pending_user_id=user_id, pending_generation=generation)
+    pending = Caller(
+        pending_actor(user_id), None, pending_user_id=user_id, pending_generation=generation, pending_session=session
+    )
     confirmed = await confirm_user(pending)
     assert confirmed.actor.id is not None
     return confirmed.actor.id

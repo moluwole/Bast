@@ -776,7 +776,10 @@ class Refresh(Action):
 
 
 class Logout(Action):
-    """Revoke a refresh token. Always succeeds, whether or not the token was valid."""
+    """End one sign-in: revoke its refresh token, which ends its access tokens at once (their `sid` session has no
+    unrevoked refresh token left; the user's other sessions go on). Always succeeds, whether or not the token was
+    valid. Only when it revoked a live token, the user's open realtime connections are re-checked once it commits
+    (`CREDENTIALS_CHANGED`), so this session's close and the others stay."""
 
     __bast_switch__ = "logout"
 
@@ -788,14 +791,20 @@ class Logout(Action):
         # Found by hash without a lock, then updated by primary key, as `locked_by_hash` does: an UPDATE
         # through the unique `token_hash` index takes a next-key lock on MariaDB, and a refresh rotating
         # this token deadlocks on it when its new token's hash sorts just before this one.
-        row_id = await token_row_id(ctx, RefreshToken, hash_token(refresh_token))
-        if row_id is not None:
-            table = RefreshToken.__table__
+        table = RefreshToken.__table__
+        found = (
             await ctx.session.execute(
+                select(table.c.id, table.c.user_id).where(table.c.token_hash == hash_token(refresh_token))
+            )
+        ).first()
+        if found is not None:
+            result = await ctx.session.execute(
                 update(table)
-                .where(table.c.id == row_id, table.c.revoked_at.is_(None))
+                .where(table.c.id == found.id, table.c.revoked_at.is_(None))
                 .values(revoked_at=utcnow(), revoked_reason="logout")
             )
+            if cast(CursorResult[Any], result).rowcount == 1:
+                ctx.emit(CREDENTIALS_CHANGED, {"actor_type": "user", "actor_id": str(found.user_id)})
         return {"ok": True}
 
 

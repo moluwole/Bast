@@ -97,6 +97,12 @@ class Caller:
     account check refuses it unless it is the user row's current one (`users.session_generation`). Required
     with `pending_user_id`: a caller step that defers the account check passes the token's generation along,
     or the check could not refuse a token issued before the user was signed out everywhere."""
+    pending_session: str | None = None
+    """The sign-in the pending user's access token belongs to (its `sid`, `RefreshToken.session_id`): the account
+    check also refuses it unless a refresh token of that session is still unrevoked (`Logout` ended it). None: a
+    token with no session (issued before the claim, by `issue_access_token` without `session`, or an app's own
+    credential), which only its expiry or a sign-out everywhere ends. A caller step that defers the account check
+    passes it along with `pending_generation`."""
     credential: str | None = None
     """The name of the credential the caller presented, when it has one worth recording: a personal MCP
     token's name (`bast.mcp.tokens.PersonalTokenStep`). None for every other caller."""
@@ -112,16 +118,21 @@ class Caller:
                 )
             checks = _user_checks.get()
             if checks is not None:  # the doors' fold: it checks this user at its end unless confirmed
-                checks.pending.add((self.pending_user_id, self.pending_generation))
+                checks.pending.add((self.pending_user_id, self.pending_generation, self.pending_session))
+
+
+type PendingUser = tuple[int | UUID | str, int, str | None]
+"""A pending user as the doors' fold records it: the subject, the token's generation and its session (or None)."""
 
 
 @dataclass
 class UserChecks:
-    """The doors' fold's record of pending users (`track_user_checks`): each `(user id, token generation)` a
-    `Caller` was built pending for while it ran, and each one an account check passed for (`user_confirmed`)."""
+    """The doors' fold's record of pending users (`track_user_checks`): each `(user id, token generation, token
+    session)` a `Caller` was built pending for while it ran, and each one an account check passed for
+    (`user_confirmed`)."""
 
-    pending: set[tuple[int | UUID | str, int]] = field(default_factory=set[tuple[int | UUID | str, int]])
-    confirmed: set[tuple[int | UUID | str, int]] = field(default_factory=set[tuple[int | UUID | str, int]])
+    pending: set[PendingUser] = field(default_factory=set[PendingUser])
+    confirmed: set[PendingUser] = field(default_factory=set[PendingUser])
 
 
 _user_checks: ContextVar[UserChecks | None] = ContextVar("bast_user_checks", default=None)
@@ -141,16 +152,16 @@ def track_user_checks() -> Generator[UserChecks]:
         _user_checks.reset(token)
 
 
-def user_confirmed(user_id: int | UUID | str, generation: int | None) -> None:
+def user_confirmed(user_id: int | UUID | str, generation: int | None, session: str | None = None) -> None:
     """Record, during the doors' fold (`bast.doors.run_caller_steps`), that the account of `user_id` (a pending
     caller's `pending_user_id`: the primary key or the public id, as the token named the user) was checked
-    and may act with an access token of session `generation`. Call it only after a real check of the account
-    against that generation (`bast.auth.request.account_usable`): the built-in checks call it once they
-    pass. Outside a fold it does nothing; a pending user the fold did not see confirmed is checked again
+    and may act with an access token of session `generation` and sign-in `session` (`pending_session`, None for a
+    token with none). Call it only after a real check of the account against both
+    (`bast.auth.request.account_usable`): the built-in checks call it once they pass. Outside a fold it does nothing; a pending user the fold did not see confirmed is checked again
     once every step has run."""
     checks = _user_checks.get()
     if checks is not None and generation is not None:
-        checks.confirmed.add((user_id, generation))
+        checks.confirmed.add((user_id, generation, session))
 
 
 class CallerDenied(PolicyDenied):

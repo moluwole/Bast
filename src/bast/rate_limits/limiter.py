@@ -7,6 +7,7 @@ or secrets beyond the client address the log is meant to show.
 """
 
 import asyncio
+import contextvars
 import hashlib
 import json
 import logging
@@ -25,7 +26,7 @@ from bast._redaction import audit_inputs
 from bast.actions import ActionSpec
 from bast.errors import RateLimited, RateLimitUnavailable
 from bast.hooks import AuditRecord, get_hooks
-from bast.rate_limits.limits import Fail, RateLimit
+from bast.rate_limits.limits import Fail, RateLimit, RateLimitResult
 from bast.rate_limits.store import MICROS, Hit, Store, StoreUnavailable
 from bast.rate_limits.table import LimiterConfig, decimal_input_keys
 
@@ -33,6 +34,19 @@ logger = logging.getLogger("bast.rate_limits")
 
 OUTAGE_LOG_EVERY: Final = 60.0
 """Seconds between two warnings about an unreachable store: an outage must not flood the log."""
+
+PASSED: Final[contextvars.ContextVar[RateLimitResult | None]] = contextvars.ContextVar("bast_rate_limited", default=None)
+"""Framework-internal: the result the limiter hands the action it is about to run, set only around `call_next()`.
+`run_action` takes it (`take_passed`) as it builds the Context, so a call it runs from inside `handle` sees none."""
+
+
+def take_passed() -> RateLimitResult | None:
+    """Framework-internal: the result handed to the action about to run, cleared as it is read."""
+    result = PASSED.get()
+    if result is not None:
+        PASSED.set(None)
+    return result
+
 
 _CREDENTIAL_HEADERS: Final = ("authorization", "x-api-key")  # the bearer value first, as the doors read it
 _INPUT_PREFIX: Final = "input:"
@@ -214,12 +228,13 @@ class Limiter:
         """The app's store-outage behaviour (`RATE_LIMIT_FAIL`)."""
         return self._config.fail
 
-    async def check(self, call: CallInfo) -> None:
-        """Return if the call may run; raise `RateLimited` if it is over a limit, or `RateLimitUnavailable`
-        (a `Busy`) if the store is unreachable or answers nonsense and an applicable limit fails closed."""
+    async def check(self, call: CallInfo) -> RateLimitResult | None:
+        """Return None if the call may run; raise `RateLimited` if it is over a limit, or `RateLimitUnavailable`
+        (a `Busy`) if the store is unreachable or answers nonsense and an applicable limit fails closed. Over only
+        `refuse="pass"` limits, return the `RateLimitResult` for the action, which runs anyway (nothing charged)."""
         limits = [limit for limit in self._config.table.get(call.action, ()) if call.via in limit.doors]
         if not limits:
-            return
+            return None
         parts = _Parts(call, self._config)
         charged: list[RateLimit] = []
         hits: list[Hit] = []
@@ -242,9 +257,9 @@ class Limiter:
                 continue
             seen.add(key)
             charged.append(limit)
-            hits.append(Hit(key, *limit_timings(limit)))
+            hits.append(Hit(key, *limit_timings(limit), passes=limit.refuse == "pass"))
         if not hits:
-            return
+            return None
 
         try:
             decision = await self._config.store.hit(hits)
@@ -255,9 +270,9 @@ class Limiter:
             self._log_outage(exc)
             if any((limit.fail or self._config.fail) == "closed" for limit in charged):
                 raise RateLimitUnavailable() from exc
-            return
+            return None
         if decision.allowed:
-            return
+            return None
 
         limit, key = charged[refused], hits[refused].key
         error = RateLimited(math.ceil(decision.retry_after))
@@ -270,11 +285,15 @@ class Limiter:
             parts.address or "unknown",
             error.retry_after,
         )
+        # The store sets `raised` when any refusing limit is not a "pass" one: then the call is refused as ever.
+        passed = not decision.raised
         if call.audited:
-            await self._audit(call, key, limit)
+            await self._audit(call, key, limit, passed=passed)
+        if passed:
+            return RateLimitResult(error.retry_after, limit)
         raise error
 
-    async def _audit(self, call: CallInfo, key: str, limit: RateLimit) -> None:
+    async def _audit(self, call: CallInfo, key: str, limit: RateLimit, *, passed: bool) -> None:
         """One audit entry for the first refusal per key per period; a failure here is logged, never raised
         (the refusal stands either way)."""
         sink = get_hooks().audit
@@ -283,15 +302,16 @@ class Limiter:
         try:
             if not await self._config.store.first_refusal(key, limit.period):
                 return
-            # No inputs: they may hold the very values (an email) the limiter keeps only as digests. No
-            # credential name either: an action call does not carry the MCP token's name.
+            # No inputs: they may hold the very values (an email) the limiter keeps only as digests; only the marker
+            # of a limit passed to the action. No credential name either: an action call does not carry the MCP
+            # token's name.
             entry = AuditRecord(
                 actor=call.actor,
                 organization_id=None,
                 action=call.action,
                 via=call.via,
                 record_id=None,
-                inputs=audit_inputs({}),
+                inputs=audit_inputs({"rate_limit": "passed"} if passed else {}),
                 outcome="denied",
                 error="RateLimited",
                 client_address=call.client_address,
@@ -322,7 +342,7 @@ def rate_limit_middleware(limiter: Limiter, specs: Iterable[ActionSpec]) -> Acti
     none: frozenset[str] = frozenset()
 
     async def rate_limit(call: ActionCall, call_next: CallNext) -> Any:
-        await limiter.check(
+        result = await limiter.check(
             CallInfo(
                 action=call.action,
                 via=call.via,
@@ -336,6 +356,10 @@ def rate_limit_middleware(limiter: Limiter, specs: Iterable[ActionSpec]) -> Acti
                 decimal_inputs=decimals.get(call.action, none),
             )
         )
-        return await call_next()
+        token = PASSED.set(result)
+        try:
+            return await call_next()
+        finally:
+            PASSED.reset(token)
 
     return rate_limit

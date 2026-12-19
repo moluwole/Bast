@@ -38,7 +38,7 @@ if TYPE_CHECKING:
     from bast.pipeline import run_action
     from bast.policies import policy, scope
     from bast.problems import ErrorCodes, Problem, UserError, user_errors
-    from bast.rate_limits import RateLimit
+    from bast.rate_limits import RateLimit, RateLimitResult
     from bast.settings import Settings
     from bast.types import BigInt
     from bast.uploads import Accept, Upload
@@ -84,6 +84,7 @@ _EXPORTS: Final[dict[str, str]] = {
     "Problem": "bast.problems",
     "Query": "bast.models.query",
     "RateLimit": "bast.rate_limits",
+    "RateLimitResult": "bast.rate_limits",
     "RateLimited": "bast.errors",
     "RelationNotLoaded": "bast.errors",
     "Schedule": "bast.jobs",
@@ -181,6 +182,7 @@ __all__ = [
     "Problem",
     "Query",
     "RateLimit",
+    "RateLimitResult",
     "RateLimited",
     "RelationNotLoaded",
     "Schedule",

@@ -140,3 +140,11 @@ def test_refuse_defaults_to_raise():
 def test_bad_refuse_refused():
     with pytest.raises(ConfigurationError, match=r"refuse must be one of \('raise', 'pass'\)"):
         RateLimit("1/second", refuse="drop")  # type: ignore[arg-type]
+
+
+def test_rate_limit_result_is_public():
+    import bast
+    from bast.rate_limits.limits import RateLimitResult
+
+    assert bast.RateLimitResult is RateLimitResult
+    assert "RateLimitResult" in bast.__all__

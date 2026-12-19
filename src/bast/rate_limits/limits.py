@@ -108,3 +108,14 @@ class RateLimit:
         """The slack the limiter allows ahead of the steady rate: `interval * (burst_size - 1)`."""
         return self.interval * (self.burst_size - 1)
 
+
+
+@dataclass(frozen=True)
+class RateLimitResult:
+    """Being over a `refuse="pass"` limit, as the action reads it from `ctx.rate_limited`: the call ran, nothing
+    was charged, and the action answers it in its own payload."""
+
+    retry_after: int
+    """Whole seconds before the same call would be within its limits; never below 1 (what `RateLimited` says)."""
+    limit: RateLimit
+    """The limit that is over (the one with the longest wait, when several are)."""

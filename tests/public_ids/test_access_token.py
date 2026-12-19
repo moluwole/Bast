@@ -198,3 +198,63 @@ async def test_a_step_dropping_a_pending_public_id_user_still_gets_the_checked_u
         await member.user.save()
     with pytest.raises(Unauthenticated):
         await run_caller_steps(action_registry["list_orders"], bearer, steps)
+
+
+# --- nothing keyed on the caller before the check sees a missing id -----------------------------------------------
+
+
+@pytest.fixture
+async def limited(tmp_path: Path, fresh_process: None) -> AsyncIterator[TestClient]:
+    features = (*ORG_FEATURES, "rate_limits")
+    async with (
+        public_shop(tmp_path, features, module=ORG_APP, realtime_broker="memory", rate_limit_store="memory") as built,
+        TestClient(built) as running,
+    ):
+        yield running
+
+
+@pytest.mark.parametrize("via", ["rest", "graphql"])
+async def test_two_public_id_users_get_their_own_caller_budget(limited: TestClient, via: Via) -> None:
+    """`change_password` is limited to 10 an hour `by="caller"`: each user counts apart."""
+    tokens = []
+    for name in ("ada", "bob"):
+        await limited.users.create(email=f"{name}@example.test", password=PASSWORD)
+        tokens.append((await limited.call("login", {"email": f"{name}@example.test", "password": PASSWORD})).ok()["access_token"])
+    wrong = {"current_password": "not it", "new_password": "a new password for tests"}
+    ada, bob = (_bearer(limited, token) for token in tokens)
+    answers = [await ada.call("change_password", wrong, via=via) for _ in range(11)]
+    assert [answer.error for answer in answers[:10]] == ["validation_error"] * 10, answers[0]
+    assert answers[10].error == "rate_limited"
+    assert (await bob.call("change_password", wrong, via=via)).error == "validation_error"
+
+
+@pytest.mark.parametrize("via", ["rest", "graphql", "tool", "websocket"])
+async def test_a_refused_non_member_is_audited_by_their_primary_key(client: TestClient, via: Via) -> None:
+    from bast.audit import AuditEntry
+
+    _, ada, token = await _signed_in(client)
+    theirs = await client.orgs.create("Theirs")
+    refused = await _bearer(client, token).call("add_note", {"organization_id": uid(theirs), "text": "hi"}, via=via)
+    assert refused.error == "organization_not_found"
+    async with context(actor=SYSTEM, org=None):
+        denied = await AuditEntry.where(outcome="denied").get()
+    assert [(entry.action, entry.actor_id) for entry in denied] == [("add_note", str(ada.id))]
+
+
+async def test_the_organization_rules_step_names_a_public_id_user_by_primary_key(app: Bast) -> None:
+    from bast.hooks import CallerDenied, OrganizationNotFound
+    from bast.organizations.request import OrganizationRulesStep
+
+    member = await make_member("walker@shop.io")
+    other = await make_member("other@shop.io")
+    steps = [AuthStep(app.settings), OrganizationRulesStep(app.settings)]
+    own = await run_caller_steps(action_registry["list_orders"], Headers(member.headers), steps)
+    assert (own.actor.id, own.organization_id) == (str(member.user.id), member.org.id)
+    alone = await run_caller_steps(
+        action_registry["list_orders"], Headers({"Authorization": member.headers["Authorization"]}), steps
+    )
+    assert alone.actor.id == str(member.user.id)
+    foreign = Headers({**member.headers, "X-Organization": other.org_uid})
+    with pytest.raises((CallerDenied, OrganizationNotFound)) as refused:
+        await run_caller_steps(action_registry["list_orders"], foreign, steps)
+    assert refused.value.actor.id == str(member.user.id)

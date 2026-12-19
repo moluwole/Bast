@@ -203,6 +203,9 @@ class Limiter:
         self._config = config
         self._clock = clock
         self._outage_logged_at: float | None = None
+        self.passes: bool = any(limit.refuse == "pass" for limits in config.table.values() for limit in limits)
+        """Whether any limit hands being over it to the action: only then does `run_action` look for a result
+        (a plain attribute, so an app with no "pass" limit pays no call per request)."""
 
     @property
     def store(self) -> Store:

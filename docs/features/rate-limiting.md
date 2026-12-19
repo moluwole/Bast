@@ -2,7 +2,8 @@
 
 The `rate_limits` feature gives you **limits on how often an action may be called**. You declare
 a limit on an action, such as "10 a minute per caller", and Bast refuses the calls over it with a
-`429` before the action runs. It works the same on REST, GraphQL, the MCP tool door and the WebSocket door. Login, registration and
+`429` before the action runs, or, for a limit you mark `refuse="pass"`, lets the action answer them in its own
+payload ([below](#handling-a-limit-in-the-action)). It works the same on REST, GraphQL, the MCP tool door and the WebSocket door. Login, registration and
 password reset are limited out of the box once the feature is on.
 
 Use it to slow password guessing, stop one client from using up a costly action, or cap what an
@@ -94,6 +95,7 @@ RateLimit("20/day", by="credential", doors=("rest", "tool", "websocket"), fail="
 | `burst` | the whole `count` | how many calls may arrive back to back before the steady rate applies |
 | `doors` | all five | which doors enforce it: `"rest"`, `"graphql"`, `"tool"` (MCP), `"websocket"` ([Realtime](realtime.md)), `"page"` (the [`views` feature](views.md)'s pages). A list written before pages existed (`("rest", "graphql", "tool")`) leaves pages and WebSocket connections out: with `views` on, start-up logs a warning naming each such action, and with `realtime` on, another for the `"websocket"` door. In an app that [turns a door off](../architecture/doors.md#turning-a-door-off), a limit whose doors meet none of the doors it serves (`("rest",)` with `doors = ["graphql"]`) could never count, so start-up refuses it; an app serving no rate-limit door at all (`doors = []` without `mcp`, `realtime` or `views`) keeps every limit as it is |
 | `fail` | the app's `RATE_LIMIT_FAIL` | `"open"` or `"closed"`: what this limit does when the store is down ([below](#when-the-store-is-down)) |
+| `refuse` | `"raise"` | `"raise"` refuses a call over the limit before the action runs; `"pass"` runs the action with `ctx.rate_limited` set, for it to answer in its own payload ([below](#handling-a-limit-in-the-action)) |
 
 Everything is checked when the `RateLimit` is built, so a typo such as `"10/minut"` or `by="user"` stops
 the app at import time with a message naming the fix, not at the first request.
@@ -275,6 +277,84 @@ the longest wait. A refused call does not use up any of the other limits.
 A GraphQL document with several root fields counts each field as its own call, so batching fields in one
 document does not get round a limit.
 
+## Handling a limit in the action
+
+An API that returns expected problems inside its payload, next to the field they are about, can keep doing so for
+a limit. Mark the limit `refuse="pass"`: a call over it still runs, and the action reads `ctx.rate_limited`, a
+`bast.RateLimitResult` with `retry_after` (whole seconds, at least 1) and `limit` (the `RateLimit` that is over).
+Within its limits, `ctx.rate_limited` is `None`.
+
+```python
+from pydantic import BaseModel
+
+from bast import Action, Context, ErrorCodes, Problem, RateLimit, UserError, user_errors
+
+
+class RequestCodePayload(BaseModel):
+    sent: bool
+    errors: list[UserError]
+
+
+class RequestCode(Action):
+    """Email a sign-in code, three an hour per email; past that, say so in the payload."""
+
+    policy = "public"
+    path = "/request-code"
+    rate_limits = (RateLimit("3/hour", by="input:email", refuse="pass"),)
+
+    async def handle(self, ctx: Context, email: str) -> RequestCodePayload:
+        if ctx.rate_limited is not None:
+            problem = Problem(
+                ErrorCodes.RATE_LIMITED,
+                "Too many codes requested; try again later",
+                field="email",
+                retry_after_seconds=ctx.rate_limited.retry_after,
+            )
+            return RequestCodePayload(sent=False, errors=user_errors([problem]))
+        # ... send the code ...
+        return RequestCodePayload(sent=True, errors=[])
+```
+
+The fourth call within the hour is answered by the action (`RATE_LIMIT_STORE=memory`):
+
+=== "REST"
+
+    ```sh
+    curl -s localhost:8000/api/request-code -X POST -d '{"email": "ada@example.com"}'    # fourth call
+    # {"sent":false,"errors":[{"code":"RATE_LIMITED","field":"email","message":"Too many codes requested; try again later","retry_after_seconds":1200}]}
+    ```
+
+=== "GraphQL"
+
+    ```graphql
+    mutation { requestCode(email: "ada@example.com") { sent errors { code field retryAfterSeconds } } }
+    ```
+
+    ```json
+    {"data": {"requestCode": {"sent": false, "errors": [{"code": "RATE_LIMITED", "field": "email", "retryAfterSeconds": 1200}]}}}
+    ```
+
+Every door answers it as the action's own result: REST `200` with no `Retry-After` header, a GraphQL field value
+with no error, an MCP tool result that is not an error, and a WebSocket `result`. What it sends is whatever the
+action returns; `bast.UserError` ([Errors](../reference/errors.md)) is the shape Bast's own payloads use.
+
+- **Nothing is charged.** A call passed to the action does not use up its limits, as a refused call does not.
+- **A `"raise"` limit still refuses.** When an action has both kinds and a `"raise"` limit is over, the call is
+  refused as before, with the longest wait. The action runs only when every limit that is over is a `"pass"` one.
+- **A store outage is not a limit.** With the store down, a `fail="closed"` limit is still refused with `503`,
+  `"pass"` or not; a `fail="open"` one runs the action with `ctx.rate_limited` `None`.
+- **Logged and audited as a refusal.** The same warning line, and the same audit entry once per key per period
+  ([below](#logging-and-audit)).
+- **Only for the call the door ran.** An action that `handle` runs with `bast.run_action`, jobs and other internal
+  calls see `None`; the action keeps its own value after such a call returns.
+- **Only on your own actions.** Bast's built-in actions (`login`, `request_password_reset`, ...) do not read
+  `ctx.rate_limited`, so a `"pass"` limit on one would let every call through: start-up refuses it, whether it comes
+  from a `limits` entry or an `override=True` of the action, with `config/rate_limits.py: 'login' is Bast's built-in,
+  which cannot handle a limit itself; use refuse='raise' (the default) on its limits`. So does a `"pass"` limit in
+  `default`, which would reach every action, most of which never read it
+  (`config/rate_limits.py: a 'pass' limit cannot be the default; put refuse='pass' on the action's own rate_limits,
+  or in its entry in limits`).
+
 ## Logging and audit
 
 Each refusal is logged at WARNING on `bast.rate_limits`:
@@ -289,7 +369,8 @@ counted value (no email, no token).
 An action that changes data (`mutates`) or sets `audit_reads` also gets an [audit](audit.md) entry for a
 refusal, with outcome `denied` and error `RateLimited`. It is written **once per key per period**, so a
 client hammering a limit leaves one entry, not thousands. A read-only action without `audit_reads` is only
-logged.
+logged. A call over a `refuse="pass"` limit gets the same entry, with inputs `{"rate_limit": "passed"}` to say the
+action ran and answered it; a refused call's inputs are empty.
 
 ## Client addresses and trusted proxies
 
@@ -336,7 +417,7 @@ Keep a limit at the proxy as well. It stops floods before Bast reads the request
 The limiter is [feature action middleware](middleware.md). It runs outside all of the app's own
 `action_middleware`, so your middleware never sees a call the limiter refused: do not count or log refused
 calls there, because the limiter already logs and audits them. It refuses before the action runs, so a
-refused call never changes data.
+refused call never changes data. A call over a `refuse="pass"` limit does reach your middleware, as any call does.
 
 Among features, the order is the install order (`database`, `auth`, `organizations`, `audit`, `jobs`, `mail`,
 `storage`, `notifications`, `mcp`, `realtime`, `views`, `rate_limits`, `cache`, `reports`), and the first installed is the outermost.

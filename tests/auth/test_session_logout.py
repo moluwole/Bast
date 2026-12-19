@@ -7,7 +7,7 @@ working. A token with no `sid` (issued before the claim, or by `issue_access_tok
 no logout ends it, only its expiry. On tests/apps/testing_auth_app.py (`who_am_i`, policy `authenticated`)."""
 
 import sys
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncGenerator, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from pathlib import Path
 from typing import Any, Final
@@ -42,7 +42,7 @@ def auth_app(tmp_path: Path, settings: Settings, fresh_process: None) -> AppFact
     """Build and run the app: `async with auth_app(features) as client`."""
 
     @asynccontextmanager
-    async def build(features: tuple[str, ...] = WITHOUT_ORGANIZATIONS, **overrides: Any) -> AsyncIterator[TestClient]:
+    async def build(features: tuple[str, ...] = WITHOUT_ORGANIZATIONS, **overrides: Any) -> AsyncGenerator[TestClient]:
         sys.modules.pop(APP, None)
         configured = settings.model_copy(
             update={"database_url": test_database_url(tmp_path), "realtime_broker": "memory", **overrides}

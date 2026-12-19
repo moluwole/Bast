@@ -9,7 +9,12 @@ from typing import Final
 
 from sqlalchemy import Connection, inspect, text
 
-from tests.auth.test_refresh_token_migration import _on_database, _revisions, ok, project  # noqa: F401  # the fixture
+from tests.auth.test_refresh_token_migration import (  # the fixture `project` too
+    _on_database,  # pyright: ignore[reportPrivateUsage]
+    _revisions,  # pyright: ignore[reportPrivateUsage]
+    ok,
+    project,  # noqa: F401  # pyright: ignore[reportUnusedImport]
+)
 
 INDEX: Final = "ix_refresh_tokens_user_id_session_id"
 

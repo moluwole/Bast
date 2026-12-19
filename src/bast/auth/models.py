@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal
 from bast.models.base import Model, register_stamp_target
 from bast.models.fields import field
 from bast.models.soft_delete import SoftDelete
-from bast.models.table_schema import Check
+from bast.models.table_schema import Check, Index
 
 if TYPE_CHECKING:
     from bast._context import Context
@@ -119,10 +119,16 @@ class RefreshToken(Model):
     credential: str | None = field(default=None, max_length=32, hidden=True, read_only=True)
     """What signed the user in (`LoginCredential`: `password`, or an app's own); copied to each rotated token.
     NULL: a token from before the column."""
+    session_id: str | None = field(default=None, max_length=32, hidden=True, read_only=True)
+    """The sign-in this token belongs to (`bast.auth.tokens.new_session_id`, made by Login and Register), copied to
+    each rotated token and carried by its access tokens as `sid`. An access token is refused once its session has no
+    unrevoked refresh token (`Logout` revoked it). NULL: a token from before the column; its first rotation starts
+    one."""
 
     class Meta:
         global_model = True
         requires = ("auth",)
+        indexes = (Index("user_id", "session_id"),)  # the account check's join, one probe per request
 
 
 class PasswordReset(Model):

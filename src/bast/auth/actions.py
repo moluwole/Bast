@@ -48,7 +48,14 @@ from bast.auth.models import (
 )
 from bast.auth.password_policy import PASSWORD_MAX_LENGTH, check_new_password
 from bast.auth.passwords import hash_password, verify_password
-from bast.auth.tokens import access_subject, hash_token, issue_access_token, new_api_key, new_opaque_token
+from bast.auth.tokens import (
+    access_subject,
+    hash_token,
+    issue_access_token,
+    new_api_key,
+    new_opaque_token,
+    new_session_id,
+)
 from bast._context import Actor, Context, system
 from bast._redaction import SecretText
 from bast._naming import slugify
@@ -203,12 +210,20 @@ def session_cap(remember: bool) -> datetime | None:
 
 
 async def _issue_tokens(
-    user: User, *, credential: str | None = "password", session_expires_at: datetime | None = None
+    user: User,
+    *,
+    session_id: str | None = None,
+    credential: str | None = "password",
+    session_expires_at: datetime | None = None,
 ) -> dict[str, Any]:
     """A new access token and a new stored refresh token for `user`, stamped with its current session
     generation, in the current context. `user` is locked (`locked_user`) or was created in this transaction.
     The refresh token expires after `REFRESH_TOKEN_TTL`, but never after `session_expires_at` (the sign-in's cap,
-    carried by every rotation); `credential` is what signed the user in."""
+    carried by every rotation); `credential` is what signed the user in. `session_id` is the sign-in both belong to:
+    the rotated token's for a refresh, None for a new sign-in (a new session id). Its access tokens end when it is
+    logged out."""
+    if session_id is None:
+        session_id = new_session_id()
     generation = generation_of(user)
     plaintext, token_hash = new_opaque_token()
     expires_at = utcnow() + timedelta(seconds=get_settings().refresh_token_ttl)
@@ -221,8 +236,9 @@ async def _issue_tokens(
         generation=generation,
         session_expires_at=session_expires_at,
         credential=credential,
+        session_id=session_id,
     ).save()
-    access = issue_access_token(access_subject(user), generation=generation)
+    access = issue_access_token(access_subject(user), generation=generation, session=session_id)
     return {"access_token": access, "refresh_token": plaintext, "token_type": "bearer"}
 
 
@@ -749,8 +765,14 @@ class Refresh(Action):
         # locks; this guard covers those without (SQLite), where the loser simply fails.
         if cast(CursorResult[Any], result).rowcount != 1:
             raise Unauthenticated(_BAD_REFRESH)
-        # The sign-in's cap and credential carry over: a rotated token never outlives the sign-in.
-        return await _issue_tokens(user, credential=token.credential, session_expires_at=token.session_expires_at)
+        # The sign-in's session, cap and credential carry over: a rotated token never outlives the sign-in, and a
+        # logout of it ends its access tokens. A token from before session ids starts one here.
+        return await _issue_tokens(
+            user,
+            session_id=token.session_id or new_session_id(),
+            credential=token.credential,
+            session_expires_at=token.session_expires_at,
+        )
 
 
 class Logout(Action):

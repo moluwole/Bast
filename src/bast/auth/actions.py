@@ -36,7 +36,16 @@ from sqlalchemy.exc import IntegrityError
 from bast.actions import Action, ActionSpec, override_of
 from bast.database.dialect import for_update
 from bast.auth import lockout
-from bast.auth.models import ApiKey, PasswordReset, RefreshToken, User, UserRole, account_live, email_verified
+from bast.auth.models import (
+    EMAIL_LOWER_CHECK,
+    ApiKey,
+    PasswordReset,
+    RefreshToken,
+    User,
+    UserRole,
+    account_live,
+    email_verified,
+)
 from bast.auth.passwords import hash_password, verify_password
 from bast.auth.tokens import hash_token, issue_access_token, new_api_key, new_opaque_token
 from bast._context import Actor, Context, system
@@ -81,6 +90,23 @@ NewPassword = Annotated[str, Field(min_length=MIN_PASSWORD_LENGTH, max_length=10
 """A password being set: redacted from the audit log by its type (`bast._redaction.SecretText`), whatever the field is called."""
 Password = Annotated[str, Field(min_length=1, max_length=1024), SecretText()]
 """A password being checked: redacted from the audit log by its type, whatever the field is called."""
+
+
+def refused_address(refusal: DatabaseRefusal) -> InvalidInput | None:
+    """The answer to a save of a `User`'s email that the database refused with `ck_users_email_lower`, or None for
+    any other refusal. The address was lower-cased by `_normalise_email`, so the check refuses it only where the
+    database's `lower()` folds a character Python's left alone: the address is refused as one (a 422 on `email`, the
+    message an address the mail rule refuses gets), not as taken, which would say an account holds it. A driver that
+    does not name the constraint (`refusal.constraint` None: SQL Server) leaves it indistinguishable from the unique
+    key. MySQL and MariaDB raise a broken CHECK constraint as an `OperationalError`, which never reaches this: their
+    answer is `save`'s own."""
+    if refusal.constraint != EMAIL_LOWER_CHECK:
+        return None
+    refused = InvalidInput(details={"email": "Must be an email address"})
+    refused.database = refusal  # named, as `save` names it: never its values
+    return refused
+
+
 _ROLE_RE: Final = re.compile(r"[a-z][a-z0-9_-]{0,63}")
 
 
@@ -394,7 +420,8 @@ async def _create_user(email: str, password: str, name: str) -> User:
     if get_settings().email_verification != "off":
         user.email_verified = False
     # A registration racing this one for the address passes the check too, and the unique `users.email` refuses
-    # the loser's insert: its only unique column, so an IntegrityError here is that one. Same answer as the check.
+    # the loser's insert: its only unique column, so an IntegrityError here is that one (same answer as the check),
+    # or `ck_users_email_lower` (`refused_address`), told apart where the driver names the constraint.
     taken: DatabaseRefusal | None = None
     try:
         await user.save()
@@ -403,6 +430,9 @@ async def _create_user(email: str, password: str, name: str) -> User:
             raise
         taken = error.database
     if taken is not None:  # raised outside the `except`: chained to nothing (the refused row's values)
+        not_an_address = refused_address(taken)
+        if not_an_address is not None:
+            raise not_an_address
         refused = InvalidInput(EMAIL_TAKEN, details={"email": "Already registered"})
         refused.database = taken  # still named, as `save` names it: never its values
         raise refused

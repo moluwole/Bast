@@ -376,6 +376,20 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Changed
 
+- **`users.email` is lower-case in the database** (17tnw2bv189). The `users` table has a check,
+  `ck_users_email_lower` (`email = lower(email)`), on every database. A `User` saved directly
+  (`User(email="Ada@Example.com", ...).save()`) with an email that is not lower-case is now refused with
+  `InvalidInput` (`.database.constraint` is `ck_users_email_lower`), and one written by SQL with the database's
+  `IntegrityError`; Bast's doors, `panther` and the test seed already lower-case every address, and Bast
+  does not lower-case on save. The migration that adds the check first counts the rows that would break it and
+  stops, before any change, naming the count and never an address. See 'Lower-case emails in users' in the
+  upgrade guide. SQLite's `lower()` folds ASCII letters only, as PostgreSQL's does with `LC_CTYPE` `C`, so there the
+  check holds for ASCII letters only. Where the check refuses an address the doors lower-cased (the database's
+  `lower()` folds a character Python's left alone), `Register` and `ConfirmEmail` answer `422` on `email` (`Must be
+  an email address`), not that the address is taken. On MySQL and MariaDB, which raise a broken CHECK constraint as an
+  `OperationalError`, the answer is `save()`'s own `422` (`This User conflicts with existing data or is missing a
+  required value`); on SQL Server, whose driver does not name the constraint, it stays `An account with this email
+  already exists`.
 - **Invitations** (17tnw2bux87). Inviting an address that is already a member, or that already has an open
   invitation in the organization, is refused (`422` on `email`). `InviteMember`'s `expires_at` may be `null` (a held
   invitation, or `INVITATION_EXPIRY_STARTS=sent`). `RemoveMember` and `SuspendMember` cancel invitations by setting

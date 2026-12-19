@@ -81,14 +81,22 @@ def _access_claims(subject: AccessSubject, *, generation: int, now: int, lifetim
 def _check_subject_kind(subject: AccessSubject) -> None:
     """`ConfigurationError` unless `subject` is the kind of id the app's tokens carry: a public id when User has
     one, else a primary key. Bast never issues a token it would refuse, nor one naming a primary key the app hides."""
+    if isinstance(subject, bool):
+        raise ConfigurationError("An access token names a user by an id, not a bool")
     public = _user_public_id()
-    if isinstance(subject, bool) or (isinstance(subject, int) and public is not None):
+    if isinstance(subject, int) and public is not None:
         raise ConfigurationError(
             f"User has a public id ({public!r}): an access token names the user by it, never by the primary key "
             "(use bast.auth.access_subject(user))"
         )
     if not isinstance(subject, int) and public is None:
         raise ConfigurationError("User has no public id: an access token names the user by the primary key")
+    if not isinstance(subject, int):
+        from bast.models import registry
+        from bast.models.ids import parse_public_id
+
+        if parse_public_id(registry.models["User"], str(subject)) is None:
+            raise ConfigurationError(f"{subject!r} is not a User public id ({public!r}): no token is issued for it")
 
 
 def access_subject(user: Any) -> AccessSubject:

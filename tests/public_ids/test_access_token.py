@@ -310,3 +310,8 @@ async def test_the_member_check_names_users_and_the_organization_by_public_id(no
     assert uid(stranger) in message and uid(mine) in message, message
     without_public_ids = message.replace(uid(stranger), "").replace(uid(mine), "")
     assert not re.search(r"\d", without_public_ids), message
+
+
+async def test_issuing_a_value_that_is_not_a_public_id_is_a_configuration_error(app: Bast) -> None:
+    with pytest.raises(ConfigurationError, match="not a User public id"):
+        issue_access_token("not-a-uuid")

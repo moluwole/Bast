@@ -201,3 +201,10 @@ def test_issuing_a_public_id_without_public_ids_is_a_configuration_error() -> No
 
     with pytest.raises(ConfigurationError, match="public id"):
         issue_access_token(UUID("0b6d1c1e-8f9a-4c55-9a43-2f1d7f0e5a10"))
+
+
+def test_issuing_a_bool_is_a_configuration_error() -> None:
+    from bast.errors import ConfigurationError
+
+    with pytest.raises(ConfigurationError, match="^An access token names a user by an id, not a bool$"):
+        issue_access_token(True)

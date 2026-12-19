@@ -130,8 +130,8 @@ tokens are unchanged: a bad or expired one is `unauthenticated`.
 ### Access tokens and public ids
 
 With public ids on the User model (`public_ids = "uid"` in `config/app.py`, or `Bast(public_ids=...)`), an access
-token names the user by their public id: its `sub` is the `uid`, and an extra claim, `sk: "public"`, says so. No
-token, answer or error shows the user's primary key. Without public ids, `sub` is the primary key, as before.
+token names the user by their public id: its `sub` is the `uid`, and an extra claim, `sk: "public"`, says so. The
+token holds no primary key, so a client holding it cannot read one. Without public ids, `sub` is the primary key, as before.
 
 - **Tokens issued before you turn public ids on are refused** as `401 unauthenticated` ("Invalid or expired
   access token") on every door, never as `session_expired`. A refresh token is not a JWT and keeps working, so

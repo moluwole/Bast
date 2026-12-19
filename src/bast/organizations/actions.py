@@ -35,6 +35,7 @@ from bast.auth.actions import (
     utcnow,
     verify_password_async,
 )
+from bast.auth import lockout
 from bast.auth.models import User, account_live
 from bast.auth.password_policy import check_new_password
 from bast.auth.tokens import hash_token, new_opaque_token
@@ -273,11 +274,13 @@ async def _proven(ctx: Context, user: User, password: str | None) -> User:
         raise missing
     verified_hash = user.password_hash
     incorrect = InvalidInput("Incorrect password", details={"password": "Incorrect password"})
+    keys = await lockout.counted(ctx, user.email)  # counted as a sign-in is (`LOGIN_LOCKOUT_ATTEMPTS`)
     if not await verify_password_async(password, verified_hash):
         raise incorrect
     locked = await locked_user(ctx, user.id)
     if locked is None or locked.password_hash != verified_hash or not account_live(locked):
         raise incorrect
+    lockout.forget(ctx, keys)
     return locked
 
 

@@ -8,13 +8,14 @@ from typing import Any, Literal
 
 import pytest
 import sqlalchemy as sa
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy import Boolean, DateTime, Index, String, Text, UniqueConstraint
 from sqlalchemy.dialects import mssql, mysql, oracle, postgresql, sqlite
 
 from bast import Model, field
 from bast._context import context, system
 from bast.database import Database
+from bast.database.refusal import is_constraint_refusal
 from bast.errors import ConfigurationError
 from bast.models import registry
 from bast.models.fields import UTCDateTime, column_type, server_utc_now, string_type
@@ -478,7 +479,8 @@ def test_global_unique_str_may_use_the_whole_key_limit(length: int, accepted: bo
 
 
 async def test_builtin_unique_keys_behave_identically(database: Database) -> None:
-    """`User.email` and `Organization.slug`: an exact duplicate is refused, a different case is a different value."""
+    """`User.email` and `Organization.slug`: an exact duplicate is refused. A different case is a different slug; a
+    mixed-case email is refused outright (`ck_users_email_lower`)."""
     async with context(actor=system("t"), org=None) as ctx:
         ctx.session.add(Organization(name="Acme", slug="acme"))
         ctx.session.add(User(email="dup@example.com", password_hash="x", name="A"))
@@ -489,10 +491,13 @@ async def test_builtin_unique_keys_behave_identically(database: Database) -> Non
         with pytest.raises(IntegrityError):
             async with context(actor=system("t"), org=None) as ctx:
                 ctx.session.add(build())
+    with pytest.raises(DBAPIError) as refused:  # MySQL and MariaDB raise a CHECK violation as an OperationalError
+        async with context(actor=system("t"), org=None) as ctx:
+            ctx.session.add(User(email="Dup@example.com", password_hash="z", name="C"))
+    assert is_constraint_refusal(refused.value), refused.value
     async with context(actor=system("t"), org=None) as ctx:
-        ctx.session.add(User(email="Dup@example.com", password_hash="z", name="C"))
         ctx.session.add(Organization(name="Upper", slug="ACME"))
     async with context(actor=system("t"), org=None):
         assert [u.name for u in await User.where(email="dup@example.com").get()] == ["A"]
-        assert [u.name for u in await User.where(email="Dup@example.com").get()] == ["C"]
+        assert [u.name for u in await User.where(email="Dup@example.com").get()] == []
         assert [o.name for o in await Organization.where(slug="ACME").get()] == ["Upper"]

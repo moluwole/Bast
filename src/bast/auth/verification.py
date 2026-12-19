@@ -49,15 +49,16 @@ from bast.auth.actions import (
     generation_of,
     locked_by_hash,
     locked_user,
+    refused_address,
     user_by_email,
     user_id_of,
     utcnow,
 )
 from bast.auth.actions import _sign_out_everywhere  # pyright: ignore[reportPrivateUsage]  # the one sign-out
-from bast.auth.actions import _verify  # pyright: ignore[reportPrivateUsage]  # argon2, off the event loop
+from bast.auth.actions import check_password
 from bast.auth.models import EmailVerification, PasswordReset, User, account_live, email_verified
 from bast.auth.tokens import hash_token, new_opaque_token
-from bast.errors import InvalidInput, PolicyDenied
+from bast.errors import DatabaseRefusal, InvalidInput, PolicyDenied
 from bast.settings import get_settings
 
 logger = logging.getLogger("bast.auth")
@@ -291,16 +292,20 @@ async def _confirm_change(ctx: Context, row: EmailVerification, now: datetime) -
     user.email = row.email
     user.email_verified = True
     # Only `email` and `email_verified` are unsaved here (the generation was saved by the sign-out), and
-    # `email_verified` has no constraint: an IntegrityError from this save can only be the unique `users.email`.
-    taken = False
+    # `email_verified` has no constraint: an IntegrityError from this save is the unique `users.email`, or
+    # `ck_users_email_lower` (`refused_address`), told apart where the driver names the constraint.
+    taken: DatabaseRefusal | None = None
     try:
         await user.save()
     except InvalidInput as error:
         # `save` turns a unique violation into a generic answer, naming the refusal in `database`.
         if error.database is None or error.database.error != IntegrityError.__name__:
             raise
-        taken = True
-    if taken:  # raised outside the `except`: Register's answer, chained to nothing
+        taken = error.database
+    if taken is not None:  # raised outside the `except`: Register's answers, chained to nothing
+        not_an_address = refused_address(taken)
+        if not_an_address is not None:
+            raise not_an_address
         raise _taken()
     await _spend_unused(ctx, user.id, now)
     from bast.mail import send  # only apps with the `mail` feature serve this action
@@ -367,7 +372,7 @@ class ChangeEmail(Action):
 
     async def handle(self, ctx: Context, password: Password, new_email: Email) -> dict[str, Any]:
         user = await _signed_in_user(ctx)
-        if not await _verify(password, user.password_hash):
+        if not await check_password(ctx, user, password):
             raise InvalidInput("Incorrect password", details={"password": "Incorrect password"})
         if new_email == user.email:
             raise InvalidInput("This is already the account's email", details={"new_email": "Unchanged"})

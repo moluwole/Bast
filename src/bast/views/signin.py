@@ -21,6 +21,7 @@ only ever read from the session cookie, never from a URL or a form. The new sess
 anonymous CSRF cookie is cleared.
 """
 
+import math
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Annotated, Any, Final, cast
@@ -36,10 +37,11 @@ from bast.errors import InvalidInput, PolicyDenied, Unauthenticated
 from bast.hooks import get_hooks
 from bast.models.query import BIGINT_MAX
 from bast.settings import get_settings
+from bast.views import sessions as session_clock
 from bast.views.cookies import cookie_header, hash_id
 from bast.views.models import BrowserSession as BrowserSession  # registers the session model with `auth`
 from bast.views.pages import Page, PageSpec, Redirect, Rendered, local_path
-from bast.views.sessions import new_record, store
+from bast.views.sessions import new_record, remembered_lifetime, store
 
 SIGN_OUT_PATH: Final = "/sign-out"
 SIGN_OUT_EVERYWHERE_PATH: Final = "/sign-out-everywhere"
@@ -57,6 +59,8 @@ class StartedSession:
     """A session just stored: its id goes into the cookie, and nowhere else."""
 
     session_id: str
+    max_age: int | None = None
+    """For a remembered sign-in, the seconds its persistent cookie lasts; None: a cookie that ends with the browser."""
 
 
 # --- actions -----------------------------------------------------------------------------------------------------
@@ -69,20 +73,50 @@ def _calling_user(ctx: Context) -> int:
     return user_id
 
 
-async def _start(ctx: Context, user_id: int, organization_id: int | None, replaced: str | None) -> StartedSession:
+async def _start(
+    ctx: Context,
+    user_id: int,
+    organization_id: int | None,
+    replaced: str | None,
+    *,
+    remember: bool = False,
+    carry: bool = False,
+) -> StartedSession:
     """Store a new session for the locked user `user_id` in `organization_id`, deleting `replaced` and the user's
-    ended sessions; in the current action's transaction."""
+    ended sessions; in the current action's transaction. With `remember`, the session lasts `remembered_lifetime`
+    and its cookie persists that long. With `carry` (a renewal or a switch, never a sign-in), a remembered `replaced`
+    session of the same user is carried over: the new one is remembered too and keeps its expiry, its cookie
+    persisting for the seconds left, so neither extends a sign-in."""
     user = await locked_user(ctx, user_id)
     if user is None or not account_live(user):
         raise Unauthenticated("Invalid email or password")
     settings = get_settings()
     sessions = store()
+    now = session_clock.utcnow()
+    keeps: datetime | None = None
+    if replaced is not None and carry:
+        old = await sessions.load(replaced, "organizations" in get_hooks().features)
+        if old is not None and old[0].user_id == user_id and old[0].remembered:
+            keeps = _aware(old[0].expires_at)
+            if keeps <= now:
+                raise Unauthenticated("Your session has ended; sign in again")
+            remember = True
     if replaced is not None:
         await sessions.delete(replaced)
-    await sessions.delete_stale(user_id, datetime.now(UTC), settings.session_idle_timeout, generation_of(user))
-    session_id, record = new_record(user_id, generation_of(user), organization_id, settings)
+    await sessions.delete_stale(user_id, now, settings.session_idle_timeout, generation_of(user))
+    session_id, record = new_record(
+        user_id, generation_of(user), organization_id, settings, remember=remember, expires_at=keeps
+    )
     await sessions.create(record)
-    return StartedSession(session_id)
+    if not remember:
+        return StartedSession(session_id, None)
+    if keeps is None:
+        return StartedSession(session_id, remembered_lifetime(settings))
+    return StartedSession(session_id, max(1, math.ceil((keeps - now).total_seconds())))
+
+
+def _aware(value: datetime) -> datetime:
+    return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
 
 
 async def _only_organization(user_id: int) -> int | None:
@@ -113,11 +147,16 @@ class SignIn(Action):
     internal = True
 
     async def handle(
-        self, ctx: Context, email: Annotated[str, Field(max_length=320)], password: Password, replaced_session: SessionHash
+        self,
+        ctx: Context,
+        email: Annotated[str, Field(max_length=320)],
+        password: Password,
+        replaced_session: SessionHash,
+        remember: bool = False,
     ) -> StartedSession:
         views = get_hooks().views
         user = await signed_in_user(ctx, email, password, login_flow(views.login if views is not None else None))
-        return await _start(ctx, user.id, await _only_organization(user.id), replaced_session)
+        return await _start(ctx, user.id, await _only_organization(user.id), replaced_session, remember=remember)
 
 
 class SignOut(Action):
@@ -144,7 +183,7 @@ class RenewSession(Action):
     async def handle(
         self, ctx: Context, replaced_session: SessionHash, organization: Annotated[int | None, Field(default=None, ge=1, le=BIGINT_MAX)]
     ) -> StartedSession:
-        return await _start(ctx, _calling_user(ctx), organization, replaced_session)
+        return await _start(ctx, _calling_user(ctx), organization, replaced_session, carry=True)
 
 
 class SwitchOrganization(Action):
@@ -164,7 +203,7 @@ class SwitchOrganization(Action):
         if not found or await allowed_role(user_id, organization, found[0].role) is None:
             # Suspended, soft-deleted, of a soft-deleted organization, or refused: the same as no membership.
             raise PolicyDenied("You are not a member of this organization")
-        return await _start(ctx, user_id, organization, replaced_session)
+        return await _start(ctx, user_id, organization, replaced_session, carry=True)
 
 
 OWN_ACTIONS: Final = ("sign_in", "sign_out", "renew_session", "switch_organization")
@@ -189,7 +228,9 @@ class BuiltinPage(Page):
     def start(self, started: StartedSession) -> None:
         """Set the new session's cookie, and clear the anonymous CSRF cookie."""
         cookies = self._runtime.cookies
-        self._state.cookies.append(cookie_header(cookies.session, started.session_id, secure=cookies.secure))
+        self._state.cookies.append(
+            cookie_header(cookies.session, started.session_id, secure=cookies.secure, max_age=started.max_age)
+        )
         self._state.cookies.append(cookie_header(cookies.csrf, "", secure=cookies.secure, clear=True))
         self._state.signed_in = True
 
@@ -231,7 +272,11 @@ async def sign_in(page: Page) -> Rendered | Redirect:
     email = page.form.get("email", "")
     try:
         started = await own.run_own(
-            "sign_in", email=email, password=page.form.get("password", ""), replaced_session=own.presented_session
+            "sign_in",
+            email=email,
+            password=page.form.get("password", ""),
+            replaced_session=own.presented_session,
+            remember=page.form.get("remember") in ("on", "true", "1"),
         )
     except (Unauthenticated, PolicyDenied, InvalidInput) as exc:
         message = "Enter your email and password" if isinstance(exc, InvalidInput) else exc.message

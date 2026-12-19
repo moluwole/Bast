@@ -34,7 +34,7 @@ from bast.auth.actions import (
 )
 from bast._context import ANONYMOUS, Actor, Context, context, system
 from bast.database import Database
-from bast.errors import InvalidInput, PolicyDenied, Unauthenticated
+from bast.errors import DatabaseRefusal, InvalidInput, PolicyDenied, Unauthenticated
 from bast.hooks import get_hooks
 from bast.mail.mailers import Mailer, Mailers
 from bast.mail.message import Message
@@ -112,6 +112,58 @@ async def test_register_slug_is_unique_and_email_is_unique(database: Database) -
         assert (await Organization.find_or_fail(second["organization_id"])).slug == "acme-corp-2"
     with pytest.raises(InvalidInput):
         await register("A@EXAMPLE.COM", "Other")
+
+
+@pytest.mark.parametrize(
+    ("constraint", "answer"),
+    [
+        ("ck_users_email_lower", ("Invalid input", {"email": "Must be an email address"})),
+        (None, ("An account with this email already exists", {"email": "Already registered"})),
+    ],
+    ids=["check-named", "unnamed"],
+)
+async def test_register_refused_by_the_lower_case_check_is_not_taken(
+    database: Database, monkeypatch: pytest.MonkeyPatch, constraint: str | None, answer: tuple[str, dict[str, str]]
+) -> None:
+    """A refusal by `ck_users_email_lower` (the database's `lower()` folds a character Python's left) is not a
+    taken address: a 422 on `email` with the address's own message. A driver that does not name the constraint
+    gives no way to tell it from the unique key: still taken."""
+
+    async def refuse(self: User) -> None:
+        error = InvalidInput("refused")
+        error.database = DatabaseRefusal("IntegrityError", "23514", constraint)
+        raise error
+
+    monkeypatch.setattr(User, "save", refuse)
+    with pytest.raises(InvalidInput) as refused:
+        await register("ada@example.com")
+    assert (refused.value.message, refused.value.details) == answer
+    assert refused.value.database is not None and refused.value.database.constraint == constraint
+    assert [refused.value.__cause__, refused.value.__context__] == [None, None]  # not the save's refusal
+
+
+async def test_the_lower_case_check_s_real_refusal_is_answered_on_email(database: Database) -> None:
+    """The database's own refusal, past the doors' lower-casing (`_create_user` is handed the address as is), per
+    driver. PostgreSQL and SQLite name the constraint: the address's answer. MySQL and MariaDB raise a CHECK
+    violation as an `OperationalError`, not the unique key's `IntegrityError`: the save's own refusal, never
+    taken. SQL Server raises an `IntegrityError` naming no constraint, like the unique key's: taken."""
+    from bast.auth.actions import _create_user  # pyright: ignore[reportPrivateUsage]
+
+    with pytest.raises(InvalidInput) as refused:
+        async with context(actor=SYSTEM, org=None):
+            await _create_user("Ada@Example.com", PASSWORD, "Ada")
+    found = refused.value.database
+    assert found is not None
+    answer = (refused.value.message, refused.value.details)
+    dialect = database.engine.dialect.name
+    if dialect in ("postgresql", "sqlite"):
+        assert found.constraint == "ck_users_email_lower"
+        assert answer == ("Invalid input", {"email": "Must be an email address"})
+    elif dialect in ("mysql", "mariadb"):
+        assert found.error == "OperationalError"
+        assert answer == ("This User conflicts with existing data or is missing a required value", None)
+    else:
+        assert answer == ("An account with this email already exists", {"email": "Already registered"})
 
 
 async def test_register_rejects_short_password_and_bad_email(database: Database) -> None:

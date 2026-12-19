@@ -10,11 +10,12 @@ Memberships and invitations are the `organizations` feature's (`bast.organizatio
 """
 
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, ClassVar, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal
 
 from bast.models.base import Model, register_stamp_target
 from bast.models.fields import field
 from bast.models.soft_delete import SoftDelete
+from bast.models.table_schema import Check
 
 if TYPE_CHECKING:
     from bast._context import Context
@@ -41,6 +42,10 @@ class User(SoftDelete):
     wherever an inactive one is, with the same answer (`bast.auth.models.account_live`); soft-deleting it revokes
     every credential it holds (`_bast_soft_deleted`), and restoring it revokes them again (`_bast_restored`), so
     none comes back however the delete was done: it signs in again.
+
+    `email` is lower-case in the database itself (`ck_users_email_lower`, `email = lower(email)` by the database's
+    own `lower()`): Bast's doors lower-case every address, and the check refuses a row saved directly or written by
+    SQL that is not. SQLite's `lower()` folds ASCII letters only, so there the check holds for ASCII letters only.
     """
 
     email: str = field(unique=True, max_length=320)
@@ -53,6 +58,7 @@ class User(SoftDelete):
     class Meta:
         global_model = True
         requires = ("auth",)
+        checks = (Check("email = lower(email)", name="email_lower"),)  # `EMAIL_LOWER_CHECK`
 
     async def _bast_soft_deleted(self, ctx: "Context") -> None:
         """Run by `save()` when this user is flagged soft-deleted, in the same transaction: revoke every
@@ -68,6 +74,10 @@ class User(SoftDelete):
         from bast.auth.actions import revoke_deleted_account  # the actions import this module
 
         await revoke_deleted_account(ctx, self.id)
+
+
+EMAIL_LOWER_CHECK: Final = "ck_users_email_lower"
+"""The name of `User`'s check that `email` is lower-case (`ck_<table>_<name>`, from `User.Meta.checks`)."""
 
 
 def account_live(row: Any) -> bool:
@@ -103,6 +113,12 @@ class RefreshToken(Model):
     revoked_reason: Literal["rotated", "logout", "sign_out"] | None = field(default=None, hidden=True, read_only=True)
     """Why it was revoked: rotated by Refresh, revoked by Logout, or by a sign-out everywhere (a reset, reuse
     detection). Only a rotated one presented again can be reuse (NULL, from before the column: never)."""
+    session_expires_at: datetime | None = field(default=None, hidden=True, read_only=True)
+    """When the whole sign-in this token belongs to ends, however often it is rotated (`SESSION_MAX_AGE`,
+    `REMEMBER_SESSION_MAX_AGE`); copied to each rotated token, which never outlives it. NULL: no cap."""
+    credential: str | None = field(default=None, max_length=32, hidden=True, read_only=True)
+    """What signed the user in (`LoginCredential`: `password`, or an app's own); copied to each rotated token.
+    NULL: a token from before the column."""
 
     class Meta:
         global_model = True

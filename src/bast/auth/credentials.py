@@ -5,7 +5,10 @@ one or more `CredentialStep`s. Each looks at the request's headers and answers a
 user's session generation when the credential was issued, and optionally the credential's own id), None ("not
 mine"), or raises: `CredentialExpired` (`session_expired`, 401) for a session of the app's that was valid and has
 run out, so clients can tell "sign in again" from "never signed in"; `Unauthenticated` for anything else it
-refuses; or any `BastError` subclass of the app's with a code of its own. Bast does the rest, exactly as for its
+refuses; or any `BastError` subclass of the app's with a code of its own. A step that sets
+`refusal_is_anonymous = True` has its `Unauthenticated` leave the caller anonymous instead, keeping the refusal
+(`Actor.credential_refusal`, `credential_refusal()`): public actions run, and a policy refusing anonymous answers the
+kept refusal (`bast.policies.check`). Bast does the rest, exactly as for its
 own access tokens: the account must exist, be active and still be in that session generation (so signing out
 everywhere, a password change and a password reset end the app's sessions too); with `organizations`, the user
 must be a member of the organization the request names, and acts with that membership's role; without it, with
@@ -27,7 +30,7 @@ from typing import TYPE_CHECKING, Final, Protocol, final
 
 from bast._context import Actor
 from bast.doors import API_KEY_HEADER, user_check_deferred
-from bast.errors import ConfigurationError, InvalidInput, Unauthenticated
+from bast.errors import ConfigurationError, InvalidInput, Unauthenticated, bare_copy
 from bast.hooks import Caller, CallerStep, get_hooks
 
 if TYPE_CHECKING:
@@ -40,6 +43,7 @@ __all__ = [
     "Credential",
     "CredentialStep",
     "check_credential_steps",
+    "credential_refusal",
 ]
 
 _LOOKUP_LABEL: Final = "auth.credentials"
@@ -86,7 +90,10 @@ class CredentialStep(Protocol):
         recognise the credential (the next step is asked). For a credential the step recognises and refuses,
         raise `CredentialExpired` (`session_expired`) when it is the app's own session, once valid, past its
         expiry (only once the credential checked out: never for one the caller may never have held), else
-        `Unauthenticated` (or a subclass with a code of the app's)."""
+        `Unauthenticated` (or a subclass with a code of the app's).
+
+        A step class may set `refusal_is_anonymous = True` (a bool; checked when the app is built): its
+        `Unauthenticated` then leaves the request anonymous, carrying the refusal, instead of refusing it."""
         ...
 
 
@@ -129,6 +136,11 @@ def check_credential_steps(steps: Sequence[object]) -> tuple["CredentialStep | B
             raise ConfigurationError(
                 f"credential step {type(step).__name__} needs an `async def authenticate(self, headers)` method"
             )
+        flag = getattr(step, "refusal_is_anonymous", False)
+        if not isinstance(flag, bool):
+            raise ConfigurationError(
+                f"credential step {type(step).__name__}: refusal_is_anonymous must be True or False, not {flag!r}"
+            )
     return checked  # pyright: ignore[reportReturnType]  # each one checked above
 
 
@@ -142,6 +154,8 @@ class AppCredentialSteps:
     account and the membership in one query, and the fold refuses it if nothing checks it; elsewhere it is
     checked here. Without `organizations`, the account and the user's app-wide roles are checked and loaded
     here, in one query. The caller carries the credential's id (`Caller.credential_id`).
+    A step with `refusal_is_anonymous` that raises `Unauthenticated` ends the chain with an anonymous caller carrying
+    the refusal (`Actor.credential_refusal`, a copy with no traceback or chain); no later step is asked.
     `BUILTIN_CREDENTIALS` (last) hands the request to Bast's own step (`builtin`). No step answering: the caller
     it was given (anonymous), unless the request carries an `Authorization` or `X-API-Key` header no step
     recognised (`Unauthenticated`, as Bast's own step refuses a token it cannot read).
@@ -150,6 +164,7 @@ class AppCredentialSteps:
     def __init__(self, steps: Sequence["CredentialStep | BuiltinCredentials"], builtin: CallerStep) -> None:
         self._steps = tuple(steps)
         self._builtin = builtin
+        self._anonymous = tuple(getattr(step, "refusal_is_anonymous", False) is True for step in self._steps)
 
     @property
     def includes_builtin(self) -> bool:
@@ -163,13 +178,19 @@ class AppCredentialSteps:
         lowered = single_valued(headers, _GUARDED)
         if "authorization" in lowered and API_KEY_HEADER in lowered:
             raise InvalidInput("Send either an Authorization header or an X-API-Key header, not both")
-        for step in self._steps:
+        for step, anonymous in zip(self._steps, self._anonymous, strict=True):
             if isinstance(step, BuiltinCredentials):
                 if lowered.keys() & _GUARDED:
                     return await self._builtin.resolve(spec, headers, caller)  # pyright: ignore[reportArgumentType]  # the doors' Headers
                 break  # it is last
-            async with lookup(_LOOKUP_LABEL):
-                credential = await step.authenticate(headers)
+            try:
+                async with lookup(_LOOKUP_LABEL):
+                    credential = await step.authenticate(headers)
+            except Unauthenticated as refused:
+                if not anonymous:
+                    raise
+                # Anonymous, keeping the refusal: a policy that refuses anonymous answers it (`bast.policies.check`).
+                return Caller(Actor(type="anonymous", id=None, credential_refusal=bare_copy(refused)))
             if credential is None:
                 continue
             if not isinstance(credential, Credential):  # pyright: ignore[reportUnnecessaryIsInstance]
@@ -199,3 +220,17 @@ async def _user_caller(credential: Credential) -> Caller:
     async with lookup(_LOOKUP_LABEL):
         roles = await _active_user_roles(credential.user_id, credential.generation)
     return Caller(Actor(type="user", id=actor.id, roles=roles), None, credential_id=credential.id)
+
+
+def credential_refusal() -> Unauthenticated | None:
+    """The refused credential the call runs anonymous with (`Actor.credential_refusal`, kept by a step with
+    `refusal_is_anonymous`): in a policy, the checked actor's; elsewhere, the running context's
+    (`ctx.credential_refusal`). None with no such refusal, and outside any policy and context."""
+    from bast._context import current_context_or_none
+    from bast.policies import checked_actor
+
+    actor = checked_actor()
+    if actor is None:
+        ctx = current_context_or_none()
+        actor = None if ctx is None else ctx.actor
+    return None if actor is None else actor.credential_refusal

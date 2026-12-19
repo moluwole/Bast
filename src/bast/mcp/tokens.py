@@ -18,7 +18,7 @@ from bast.auth.actions import REVOKE_BATCH, utcnow
 from bast.auth.models import User, UserRole
 from bast.auth.request import account_columns, account_live, lookup, lookup_rows, single_valued
 from bast.auth.tokens import hash_token
-from bast.doors import API_KEY_HEADER
+from bast.doors import API_KEY_HEADER, fold_caller_steps
 from bast.errors import CredentialExpired, InvalidInput, Unauthenticated
 from bast.hooks import Caller, CallerStep, CredentialRefused, get_hooks, organization_refused
 from bast.models.base import Model
@@ -153,9 +153,7 @@ class PersonalTokenStep:
         lowered = single_valued(headers, {"authorization", API_KEY_HEADER})
         token = _personal_token(lowered.get("authorization"))
         if token is None:
-            for step in self._inner:
-                caller = await step.resolve(spec, headers, caller)
-            return caller
+            return await fold_caller_steps(self._inner, spec, headers, caller)
         if API_KEY_HEADER in lowered:
             raise InvalidInput("Send either an Authorization header or an X-API-Key header, not both")
         return await self._token_caller(token, headers)

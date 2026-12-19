@@ -35,7 +35,17 @@ from sqlalchemy.exc import IntegrityError
 
 from bast.actions import Action, ActionSpec, override_of
 from bast.database.dialect import for_update
-from bast.auth.models import ApiKey, PasswordReset, RefreshToken, User, UserRole, account_live, email_verified
+from bast.auth import lockout
+from bast.auth.models import (
+    EMAIL_LOWER_CHECK,
+    ApiKey,
+    PasswordReset,
+    RefreshToken,
+    User,
+    UserRole,
+    account_live,
+    email_verified,
+)
 from bast.auth.password_policy import PASSWORD_MAX_LENGTH, check_new_password
 from bast.auth.passwords import hash_password, verify_password
 from bast.auth.tokens import hash_token, issue_access_token, new_api_key, new_opaque_token
@@ -95,6 +105,23 @@ NewPassword = Annotated[str, Field(min_length=1, max_length=PASSWORD_MAX_LENGTH)
 Only the hard bounds (1 to 1024 characters) are here; the action checks the password policy (`check_new_password`)."""
 Password = Annotated[str, Field(min_length=1, max_length=PASSWORD_MAX_LENGTH), SecretText()]
 """A password being checked: redacted from the audit log by its type, whatever the field is called."""
+
+
+def refused_address(refusal: DatabaseRefusal) -> InvalidInput | None:
+    """The answer to a save of a `User`'s email that the database refused with `ck_users_email_lower`, or None for
+    any other refusal. The address was lower-cased by `_normalise_email`, so the check refuses it only where the
+    database's `lower()` folds a character Python's left alone: the address is refused as one (a 422 on `email`, the
+    message an address the mail rule refuses gets), not as taken, which would say an account holds it. A driver that
+    does not name the constraint (`refusal.constraint` None: SQL Server) leaves it indistinguishable from the unique
+    key. MySQL and MariaDB raise a broken CHECK constraint as an `OperationalError`, which never reaches this: their
+    answer is `save`'s own."""
+    if refusal.constraint != EMAIL_LOWER_CHECK:
+        return None
+    refused = InvalidInput(details={"email": "Must be an email address"})
+    refused.database = refusal  # named, as `save` names it: never its values
+    return refused
+
+
 _ROLE_RE: Final = re.compile(r"[a-z][a-z0-9_-]{0,63}")
 
 
@@ -141,6 +168,18 @@ async def _verify(password: str, password_hash: str) -> bool:
 verify_password_async = _verify  # for other features' actions (an invitation checks an existing account's password)
 
 
+async def check_password(ctx: Context, user: User, password: str) -> bool:
+    """Whether `password` is `user`'s, counted against the sign-in lockout (`LOGIN_LOCKOUT_ATTEMPTS`) as `Login`
+    counts it: `LoginLocked` when the account's email is locked out (nothing checked), and a success forgets the
+    count once `ctx` commits. For an app's own action that asks for the current password; the plain
+    `verify_password` counts nothing."""
+    keys = await lockout.counted(ctx, user.email)
+    if not await _verify(password, user.password_hash):
+        return False
+    lockout.forget(ctx, keys)
+    return True
+
+
 def user_id_of(actor: Actor) -> int | None:
     """The id of the user `actor` is; None for any other actor (anonymous, an API key, an agent, the system)
     or a user id that is not a number."""
@@ -154,13 +193,35 @@ def generation_of(user: User) -> int:
     return user.session_generation or 0
 
 
-async def _issue_tokens(user: User) -> dict[str, Any]:
+def session_cap(remember: bool) -> datetime | None:
+    """When a sign-in starting now ends however its refresh token is rotated: `SESSION_MAX_AGE`, or with `remember`
+    `REMEMBER_SESSION_MAX_AGE`, falling back to `SESSION_MAX_AGE` when unset (ticking remember never lifts a cap);
+    None when neither applies."""
+    settings = get_settings()
+    seconds = (settings.remember_session_max_age if remember else None) or settings.session_max_age
+    return None if seconds is None else utcnow() + timedelta(seconds=seconds)
+
+
+async def _issue_tokens(
+    user: User, *, credential: str | None = "password", session_expires_at: datetime | None = None
+) -> dict[str, Any]:
     """A new access token and a new stored refresh token for `user`, stamped with its current session
-    generation, in the current context. `user` is locked (`locked_user`) or was created in this transaction."""
+    generation, in the current context. `user` is locked (`locked_user`) or was created in this transaction.
+    The refresh token expires after `REFRESH_TOKEN_TTL`, but never after `session_expires_at` (the sign-in's cap,
+    carried by every rotation); `credential` is what signed the user in."""
     generation = generation_of(user)
     plaintext, token_hash = new_opaque_token()
     expires_at = utcnow() + timedelta(seconds=get_settings().refresh_token_ttl)
-    await RefreshToken(user_id=user.id, token_hash=token_hash, expires_at=expires_at, generation=generation).save()
+    if session_expires_at is not None:
+        expires_at = min(expires_at, session_expires_at)
+    await RefreshToken(
+        user_id=user.id,
+        token_hash=token_hash,
+        expires_at=expires_at,
+        generation=generation,
+        session_expires_at=session_expires_at,
+        credential=credential,
+    ).save()
     access = issue_access_token(user.id, generation=generation)
     return {"access_token": access, "refresh_token": plaintext, "token_type": "bearer"}
 
@@ -376,7 +437,8 @@ async def _create_user(email: str, password: str, name: str) -> User:
     if get_settings().email_verification != "off":
         user.email_verified = False
     # A registration racing this one for the address passes the check too, and the unique `users.email` refuses
-    # the loser's insert: its only unique column, so an IntegrityError here is that one. Same answer as the check.
+    # the loser's insert: its only unique column, so an IntegrityError here is that one (same answer as the check),
+    # or `ck_users_email_lower` (`refused_address`), told apart where the driver names the constraint.
     taken: DatabaseRefusal | None = None
     try:
         await user.save()
@@ -385,6 +447,9 @@ async def _create_user(email: str, password: str, name: str) -> User:
             raise
         taken = error.database
     if taken is not None:  # raised outside the `except`: chained to nothing (the refused row's values)
+        not_an_address = refused_address(taken)
+        if not_an_address is not None:
+            raise not_an_address
         refused = InvalidInput(EMAIL_TAKEN, details={"email": "Already registered"})
         refused.database = taken  # still named, as `save` names it: never its values
         raise refused
@@ -402,7 +467,7 @@ async def _registered(user: User) -> dict[str, Any]:
         await start_verification(user, user.email)
     if mode == "required":
         return {"ok": True, "verification": "sent"}
-    return await _issue_tokens(user)
+    return await _issue_tokens(user, session_expires_at=session_cap(False))
 
 
 class Register(Action):
@@ -504,11 +569,12 @@ class Login(Action):
         from the invalid-credentials one: it follows a correct credential."""
 
     async def handle(
-        self, ctx: Context, email: Annotated[str, Field(max_length=320)], password: Password
+        self, ctx: Context, email: Annotated[str, Field(max_length=320)], password: Password, remember: bool = False
     ) -> dict[str, Any]:
         # The hooks run only for an app's override (`override=True`); the built-in itself runs none.
         flow = self if override_of(type(self)) is not None else None
-        return await _issue_tokens(await _signed_in(ctx, email, password, flow))
+        user, credential = await _signed_in(ctx, email, password, flow)
+        return await _issue_tokens(user, credential=credential, session_expires_at=session_cap(remember))
 
 
 def login_flow(spec: "ActionSpec | None") -> "Login | None":
@@ -523,11 +589,13 @@ async def signed_in_user(ctx: Context, email: str, password: str, flow: "Login |
     """The account `email` and `password` sign in to, locked (`locked_user`) for the rest of the action: what
     `Login` and the cookie sign-in (`bast.views`) both check, with the same answers, through `flow`'s hooks (the
     app's served `Login` override, `login_flow`) when there is one (`_signed_in`)."""
-    return await _signed_in(ctx, email, password, flow)
+    user, _ = await _signed_in(ctx, email, password, flow)
+    return user
 
 
-async def _signed_in(ctx: Context, email: str, password: str, flow: "Login | None") -> User:
-    """The account `email` and `password` sign in to, locked for the rest of the action; with `flow` (an override),
+async def _signed_in(ctx: Context, email: str, password: str, flow: "Login | None") -> tuple[User, LoginCredential]:
+    """The account `email` and `password` sign in to, locked for the rest of the action, and the credential that
+    signed it in; with `flow` (an override),
     through its hooks.
 
     Exactly one argon2 verify, whatever happens: against the account's hash, or a dummy one for an unknown or
@@ -537,6 +605,8 @@ async def _signed_in(ctx: Context, email: str, password: str, flow: "Login | Non
     password verified and the locked row still has that hash (a reset may have committed during the slow verify),
     whatever the hooks say. Only then: `PolicyDenied` ("Email address not verified") under
     `EMAIL_VERIFICATION=required`, and the `admit` hook's own refusals."""
+    # Counted before anything is looked up, for an unknown address too: a locked one is refused here.
+    keys = await lockout.counted(ctx, email)
     # Any string: an account saved before the mailability rule (`Email`) must still sign in, and an
     # unknown or odd-shaped address gets the answer a wrong password does.
     user = await User.where(email=email.strip().lower()).first()
@@ -566,7 +636,8 @@ async def _signed_in(ctx: Context, email: str, password: str, flow: "Login | Non
         raise PolicyDenied("Email address not verified")
     if flow is not None:
         await flow.admit(ctx, locked, credential)
-    return locked
+    lockout.forget(ctx, keys)
+    return locked, credential
 
 
 async def _hook_credential(flow: Login, ctx: Context, user: User, password: str, password_ok: bool) -> "LoginCredential | None":
@@ -657,7 +728,7 @@ class Refresh(Action):
                 revoke_family, actor=_AUTH_ACTOR, label="auth.revoke_refresh_tokens"
             )
         now = utcnow()
-        if token.expires_at <= now:
+        if token.expires_at <= now or (token.session_expires_at is not None and token.session_expires_at <= now):
             raise Unauthenticated(_BAD_REFRESH)
         # Locked, so the generation is current (MySQL and MariaDB would otherwise read their snapshot) and a
         # sign-out running now either finished first or waits for this rotation to commit.
@@ -678,7 +749,8 @@ class Refresh(Action):
         # locks; this guard covers those without (SQLite), where the loser simply fails.
         if cast(CursorResult[Any], result).rowcount != 1:
             raise Unauthenticated(_BAD_REFRESH)
-        return await _issue_tokens(user)
+        # The sign-in's cap and credential carry over: a rotated token never outlives the sign-in.
+        return await _issue_tokens(user, credential=token.credential, session_expires_at=token.session_expires_at)
 
 
 class Logout(Action):
@@ -796,6 +868,7 @@ class ResetPassword(Action):
         # rotated while the password was hashed is refused, even where the revocation misses it.
         if not await _sign_out_everywhere(ctx, user.id, password_hash=password_hash):
             raise InvalidInput("Invalid or expired reset token", details={"token": "Invalid or expired"})
+        lockout.unlock(ctx, user.email)  # once this commits: the new password signs in at once
         return {"ok": True}
 
 
@@ -831,8 +904,10 @@ class ChangePassword(Action):
         # Before the current password: a refused new password is not a password guess.
         await check_new_password(new_password, user, field="new_password")
         verified_hash = user.password_hash
+        keys = await lockout.counted(ctx, user.email)
         if not await _verify(current_password, verified_hash):
             raise InvalidInput(WRONG_PASSWORD, details={"current_password": "Wrong password"})
+        lockout.forget(ctx, keys)
         password_hash = await hash_new_password(new_password)
         await _revoke_refresh_tokens(ctx, user_id)
         # The new password and the session marker in one UPDATE under the user lock, and only if the row still has

@@ -91,6 +91,16 @@ class BastError(Exception):
         return self
 
 
+def bare_copy[E: BaseException](exc: E) -> E:
+    """A copy of `exc` made without calling its `__init__` (an app's error may take keywords only), with no
+    traceback and no chain (`__cause__`, `__context__`): what the frames held, a token or a database error's
+    values, stays out of it. Its attributes are the same objects as `exc`'s (a shallow copy)."""
+    copied = type(exc).__new__(type(exc), *exc.args)
+    copied.__dict__.update(vars(exc))
+    copied.__suppress_context__ = True
+    return copied
+
+
 class Unauthenticated(BastError):
     """No valid caller: missing, bad or expired credentials, or an inactive account (401, `unauthenticated`)."""
 
@@ -299,6 +309,7 @@ BAST_ERROR_CODES: Final = frozenset(
         "unsupported_media_type",
         "busy",
         "rate_limited",
+        "login_locked",
         "invitation_mail_limit",
         "ai_limit_reached",
         "ai_unavailable",

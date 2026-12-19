@@ -133,9 +133,9 @@ async def test_concurrent_refresh_survives_a_new_token_that_sorts_before_the_old
 
     with Statements(database, _locked_token_read, wanted=2) as reads:
 
-        async def issue_after_the_loser_queues(user_id: int) -> dict[str, Any]:
+        async def issue_after_the_loser_queues(user_id: int, **options: Any) -> dict[str, Any]:
             await reads.wait_until_sent()  # the winner holds the lock; the loser's locking read is queued on it
-            tokens = await issue(user_id)
+            tokens = await issue(user_id, **options)
             issued.append(time.monotonic())
             return tokens
 
@@ -174,9 +174,9 @@ async def test_logout_racing_a_refresh_does_not_deadlock(database: Database, mon
 
     with Statements(database, _locked_token_read, wanted=1) as reads, Statements(database, logout_write, wanted=1) as writes:
 
-        async def issue_after_logout_queues(user_id: int) -> dict[str, Any]:
+        async def issue_after_logout_queues(user_id: int, **options: Any) -> dict[str, Any]:
             await writes.wait_until_sent()  # Logout's write is queued on the refresh's row lock
-            return await issue(user_id)
+            return await issue(user_id, **options)
 
         monkeypatch.setattr(auth_actions, "_issue_tokens", issue_after_logout_queues)
         refreshing = asyncio.create_task(_refresh(first["refresh_token"]), name="refresh")

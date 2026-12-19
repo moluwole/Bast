@@ -40,6 +40,7 @@ from typing import Any, Final, Literal, cast
 from pydantic import BaseModel, ValidationError
 
 from bast import policies
+from bast._action_chain import take_passed
 from bast._json import JsonNumber
 from bast._lazy import is_model_instance
 from bast._redaction import audit_inputs
@@ -196,6 +197,8 @@ async def run_action(
                 ctx.credential_id = credential_id
                 ctx.client_address = client_address
                 ctx.user_agent = user_agent
+                if (limiter := hooks.rate_limiter) is not None and limiter.passes:  # no call without "pass" limits
+                    ctx.rate_limited = take_passed(spec.name, via)
                 events = ctx.pending_events
                 if spec.invalidates:  # once the action commits; a rollback drops them with the context
                     segment = "-" if organization_id is None else str(organization_id)

@@ -60,6 +60,23 @@ async def test_largest_wait_reported(store: RedisStore):
     assert (await store.hit([long_, short])).refused == 0
 
 
+async def test_raised_when_any_refusing_hit_raises(store: RedisStore):
+    raises, passes = Hit("raise", 100.0, 0.0), Hit("pass", 1000.0, 0.0, passes=True)
+    assert (await store.hit([raises, passes])).allowed
+    decision = await store.hit([raises, passes])
+    assert (decision.allowed, decision.raised, decision.refused) == (False, True, 1)
+    assert 900 < decision.retry_after <= 1000
+
+
+async def test_not_raised_when_only_pass_hits_refuse(store: RedisStore):
+    room, passes = Hit("room", 100.0, 100.0), Hit("pass", 1000.0, 0.0, passes=True)
+    assert (await store.hit([room, passes])).allowed
+    decision = await store.hit([room, passes])
+    assert (decision.allowed, decision.raised, decision.refused) == (False, False, 1)
+    assert (await store.hit([room])).allowed  # the passed call charged nothing: room still has its second slot
+    assert not (await store.hit([room])).allowed
+
+
 async def test_repeated_key_in_one_batch_sees_its_own_charge(store: RedisStore):
     hit = Hit("k", 3600.0, 0.0)
     decision = await store.hit([hit, hit])
@@ -182,13 +199,15 @@ class JunkRedis:
         "OK",
         [],
         [1, "0"],  # too short
-        [0, "5", 0, 9],  # too long
-        ["yes", "0", -1],  # allowed is not a number
-        [0, "soon", 0],  # the wait is not a number
-        [0, "5", "first"],  # the index is not a number
-        [0, "5", 2],  # the index is past the two hits given
-        [0, "5", -1],  # refused, but names no hit
-        [0, "-5", 0],  # a negative wait
+        [0, "5", 0],  # without `raised` (the reply before refuse="pass")
+        [0, "5", 0, 9],  # `raised` is neither 0 nor 1
+        [0, "5", 0, 1, 1],  # too long
+        ["yes", "0", -1, 0],  # allowed is not a number
+        [0, "soon", 0, 1],  # the wait is not a number
+        [0, "5", "first", 1],  # the index is not a number
+        [0, "5", 2, 1],  # the index is past the two hits given
+        [0, "5", -1, 1],  # refused, but names no hit
+        [0, "-5", 0, 1],  # a negative wait
     ],
 )
 async def test_malformed_reply_is_an_outage(reply: object):
@@ -200,10 +219,13 @@ async def test_malformed_reply_is_an_outage(reply: object):
         await s.hit([Hit("a", 1.0, 0.0), Hit("b", 1.0, 0.0)])
 
 
-@pytest.mark.parametrize(("reply", "allowed", "refused"), [([1, "0", -1], True, None), ([0, "1500000", 1], False, 1)])
-async def test_well_formed_reply_is_read(reply: object, allowed: bool, refused: int | None):
+@pytest.mark.parametrize(
+    ("reply", "allowed", "refused", "raised"),
+    [([1, "0", -1, 0], True, None, True), ([0, "1500000", 1, 1], False, 1, True), ([0, "1500000", 1, 0], False, 1, False)],
+)
+async def test_well_formed_reply_is_read(reply: object, allowed: bool, refused: int | None, raised: bool):
     s = RedisStore("redis://127.0.0.1:1")
     s._redis = JunkRedis(reply)  # pyright: ignore[reportAttributeAccessIssue, reportPrivateUsage]
     decision = await s.hit([Hit("a", 1.0, 0.0), Hit("b", 1.0, 0.0)])
-    assert (decision.allowed, decision.refused) == (allowed, refused)
+    assert (decision.allowed, decision.refused, decision.raised) == (allowed, refused, raised)
     assert decision.retry_after == (0.0 if allowed else 1.5)

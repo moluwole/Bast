@@ -24,11 +24,13 @@ def micros(seconds: float) -> int:
 
 @dataclass(frozen=True)
 class Hit:
-    """One limit to charge: the storage key and that limit's GCRA timings, in seconds."""
+    """One limit to charge: the storage key and that limit's GCRA timings, in seconds. `passes`: the limit hands
+    being over it to the action (`refuse="pass"`) rather than refusing the call."""
 
     key: str
     interval: float
     tolerance: float
+    passes: bool = False
 
 
 @dataclass(frozen=True)
@@ -36,12 +38,15 @@ class Decision:
     """The outcome of a batch of hits.
 
     `retry_after` is seconds (0.0 when allowed). `refused` is the index, into the hits given, of the
-    refusing hit with the largest wait, or None when allowed.
+    refusing hit with the largest wait, or None when allowed. `raised`, on a refusal: whether any refusing hit
+    has `passes` False, so the call is refused rather than passed to the action. It defaults to True, so a
+    refusal built without it is never let through.
     """
 
     allowed: bool
     retry_after: float
     refused: int | None
+    raised: bool = True
 
 
 @dataclass(frozen=True)
@@ -110,16 +115,19 @@ class MemoryStore:
         pending: dict[str, int] = {}  # new TATs, so a key repeated in one batch sees its own charge
         worst: int | None = None
         worst_wait = 0
+        raised = False
         for index, h in enumerate(hits):
             tat = pending.get(h.key, self._entries.get(h.key))
             # As the Redis store does: at least 1 µs, or a sub-microsecond interval would never refuse.
             allowed, new_tat, retry_after = gcra(tat, now, max(1, micros(h.interval)), micros(h.tolerance))
             if allowed:
                 pending[h.key] = new_tat
-            elif worst is None or retry_after > worst_wait:
+                continue
+            raised = raised or not h.passes
+            if worst is None or retry_after > worst_wait:
                 worst, worst_wait = index, retry_after
         if worst is not None:
-            return Decision(False, worst_wait / MICROS, worst)
+            return Decision(False, worst_wait / MICROS, worst, raised)
         self._entries.update(pending)
         return Decision(True, 0.0, None)
 

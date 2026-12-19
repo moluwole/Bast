@@ -8,9 +8,11 @@ from bast.errors import ConfigurationError
 
 type Door = Literal["rest", "graphql", "tool", "websocket", "page"]
 type Fail = Literal["open", "closed"]
+type Refuse = Literal["raise", "pass"]
 
 _DOORS: Final[tuple[str, ...]] = get_args(Door.__value__)
 _FAILS: Final[tuple[str, ...]] = get_args(Fail.__value__)
+_REFUSES: Final[tuple[str, ...]] = get_args(Refuse.__value__)
 _UNIT_SECONDS: Final[dict[str, int]] = {"second": 1, "minute": 60, "hour": 3600, "day": 86400}
 _RATE: Final = re.compile(r"(\d{1,9})/(\d{0,9})(second|minute|hour|day)s?", re.ASCII)
 _PLAIN_PARTS: Final[tuple[str, ...]] = ("caller", "ip", "actor", "credential", "organization")
@@ -25,8 +27,10 @@ class RateLimit:
     `input:<name>` for one of the action's input fields (named so it cannot be read as `bast.field`, the
     model-field helper); a tuple counts per combination. `burst` is how many requests may arrive at once
     (default: the whole `count`). `doors` limits which doors enforce it; `fail` overrides the app's
-    store-outage behaviour for this limit. Everything is validated on construction, so a typo fails at
-    import time, not on the first request.
+    store-outage behaviour for this limit. `refuse` is what being over it does: `"raise"` (the default) refuses
+    the call before it runs; `"pass"` runs it with `ctx.rate_limited` set, for the action to answer in its own
+    payload (an app's own action only: start-up refuses it in `default`, on Bast's built-ins and on cached actions).
+    Everything is validated on construction, so a typo fails at import time, not on the first request.
     """
 
     rate: str
@@ -34,6 +38,7 @@ class RateLimit:
     burst: int | None = None
     doors: tuple[Door, ...] = ("rest", "graphql", "tool", "websocket", "page")
     fail: Fail | None = None
+    refuse: Refuse = "raise"
     _count: int = field(default=0, init=False, repr=False, compare=False)
     _period: float = field(default=0.0, init=False, repr=False, compare=False)
 
@@ -53,6 +58,8 @@ class RateLimit:
             raise ConfigurationError(f"RateLimit doors must be a non-empty tuple drawn from {_DOORS}, got {self.doors!r}")
         if self.fail is not None and self.fail not in _FAILS:
             raise ConfigurationError(f"RateLimit fail must be one of {_FAILS} or None, got {self.fail!r}")
+        if self.refuse not in _REFUSES:
+            raise ConfigurationError(f"RateLimit refuse must be one of {_REFUSES}, got {self.refuse!r}")
 
     def _check_parts(self) -> None:
         if not isinstance(self.by, (str, tuple)):  # pyright: ignore[reportUnnecessaryIsInstance]
@@ -101,3 +108,13 @@ class RateLimit:
         """The slack the limiter allows ahead of the steady rate: `interval * (burst_size - 1)`."""
         return self.interval * (self.burst_size - 1)
 
+
+@dataclass(frozen=True)
+class RateLimitResult:
+    """Being over a `refuse="pass"` limit, as the action reads it from `ctx.rate_limited`: the call ran, nothing
+    was charged, and the action answers it in its own payload."""
+
+    retry_after: int
+    """Whole seconds before the same call would be within its limits; never below 1 (what `RateLimited` says)."""
+    limit: RateLimit
+    """The limit that is over (the one with the longest wait, when several are)."""

@@ -14,6 +14,15 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Added
 
+- **A rate limit the action answers itself** (`RateLimit(..., refuse="pass")`, `ctx.rate_limited`,
+  `bast.RateLimitResult`, 17tnw2btzf4). A call over such a limit still runs, with `ctx.rate_limited` holding the
+  `retry_after` and the limit, so the action can return the problem in its payload (a `RATE_LIMITED` `UserError`)
+  rather than the top-level `rate_limited` error; REST, GraphQL, MCP and the WebSocket answer it as the action's
+  result. Nothing is charged; a `"raise"` limit over as well still refuses; a store outage under `fail="closed"` is
+  still a `503`. It is logged and audited as a refusal, the audit entry's inputs `{"rate_limit": "passed"}`. Start-up
+  refuses `"pass"` in `default`, on Bast's built-in actions and on `cached` actions. The default, `refuse="raise"`, is
+  unchanged. See [Handling a limit in the
+  action](https://bast.readthedocs.io/en/latest/features/rate-limiting/#handling-a-limit-in-the-action).
 - **A configurable password policy** (`Bast(password_policy=[...])`, `bast.auth.check_new_password`, 17tnw2bv188).
   A list of rules every built-in password set checks (register, reset, change password, accepting an invitation as
   a new account), each a callable `rule(password, user) -> message | None`, sync or async. Built-ins port Django's:

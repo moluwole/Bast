@@ -27,8 +27,8 @@ writes one); `pip install "Bast[auth]"`. `ACCESS_TOKEN_TTL` (default 900 seconds
 ## A basic example
 
 Register, then sign in. Without `organizations` registering takes `email`, `password` and `name`; with
-it, also `organization_name` (see [organizations](organizations.md)). The password must be at least 12
-characters. The examples below are the shop's, which has `organizations` on, and were run against
+it, also `organization_name` (see [organizations](organizations.md)). The password must meet the
+[password policy](#password-policy): by default, at least 12 characters. The examples below are the shop's, which has `organizations` on, and were run against
 it.
 
 === "REST"
@@ -342,11 +342,89 @@ expiry and use). Run `panther migration:create` and `panther migration:run` **be
 the new code. Nothing changes for anyone until you set `EMAIL_VERIFICATION`. See the
 [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).
 
+### Password policy
+
+Every built-in action that sets a password checks it against the app's password policy: register,
+reset password, change password, and accepting an invitation as a new account. The policy is a list of
+rules given to the app. Without one it is `[MinimumLength(12)]`, today's rule. The app needs the `auth`
+feature (in `config/app.py`, as above); without it, `password_policy` is refused at start-up:
+
+```python title="app.py"
+from bast import Bast
+from bast.auth import CommonPassword, MaximumLength, MinimumLength, NumericPassword, UserAttributeSimilarity
+
+
+def has_a_digit(password: str, user: object | None) -> str | None:
+    return None if any(c.isdigit() for c in password) else "Must contain a digit"
+
+
+app = Bast(
+    password_policy=[
+        MinimumLength(8),
+        MaximumLength(128),
+        UserAttributeSimilarity(),  # ("email", "name"), 0.7
+        CommonPassword(),
+        NumericPassword(),
+        has_a_digit,
+    ]
+)
+```
+
+The built-in rules port Django's, with Django's defaults:
+
+| Rule | Refuses |
+|---|---|
+| `MinimumLength(min_length=12)` | fewer than `min_length` characters |
+| `MaximumLength(max_length)` | more than `max_length` characters (at most 1024, the bound every door keeps) |
+| `UserAttributeSimilarity(attributes=("email", "name"), max_similarity=0.7)` | a password too close to an attribute of the user, or to a part of one (`lovelace` in `ada.lovelace@example.com`) |
+| `CommonPassword(path=None)` | a password in Django's list of 19,640 common ones (shipped with Bast), or in your own file (gzipped or plain, one lower-case password a line), compared lower-cased and stripped |
+| `NumericPassword()` | a password of digits only |
+
+A rule of your own is any callable `rule(password, user)` that returns a message when the password fails
+and `None` when it passes; an `async def` rule is awaited, so one can ask a breached-password service.
+`user` is the account (reset, change), or an unsaved `User` holding the email and name given (register,
+accepting an invitation); read it with `getattr`. Every rule runs, and a refusal lists every failure in
+order:
+
+```json
+{"error": {"code": "validation_error", "message": "The password does not meet the password policy",
+  "details": {"password": ["Must be at least 8 characters", "Must contain a digit"]}}}
+```
+
+Change password names `new_password` instead. An empty password, or one over 1024 characters, is
+refused before the policy runs, with the usual input-validation list (`string_too_short`,
+`string_too_long`). The policy runs before anything is written or spent: a refused reset leaves its token
+usable, and a refused change is checked before the current password, so it is never a password guess. A
+rule that raises, or returns anything but a message or `None`, is a bug in the app and answers `500`; a
+class given instead of an instance (`MinimumLength`, not `MinimumLength(12)`) is refused at start-up.
+`password_policy=[]` is a policy of no rules (any password from 1 to 1024 characters), not the default.
+
+Reset password and accepting an invitation check the password while they hold a row lock on the token, so
+keep an async rule quick and give its network call a timeout of its own: a slow breached-password service
+holds that lock, and a database connection, until it answers.
+
+Your own actions that set a password call the same check: `await check_new_password(password, user)` (from
+`bast.auth`; pass `field="..."` to name another input).
+
 ### Email addresses
 
-An email is trimmed and lower-cased, then checked by the same rule `mail` uses for every recipient. It
-must be a bare address (`ada@example.com`, never `Ada <ada@example.com>`) and at most 320 characters.
-The database holds it lower-case too: the `users` table's check `ck_users_email_lower` (`email = lower(email)`)
+A new address (registering, inviting, changing the address with `ChangeEmail`) is trimmed and
+lower-cased, then must pass two rules:
+
+- **Django's `validate_email`** (`bast.validation.clean_email`): an ASCII local part, and a domain that is
+  `localhost`, a hostname whose last label is two or more letters or `xn--` punycode, or an IP literal.
+  An international domain (`ada@bücher.de`) is kept as given, lower-cased, never converted to punycode.
+  One deliberate departure from Django: the local part must be ASCII once lower-cased, so the look-alikes
+  `ſam@x.com` and `ıd@x.com`, which Django accepts, are refused.
+- **The rule `mail` uses for every recipient**: a bare address (`ada@example.com`, never
+  `Ada <ada@example.com>`), with no quoted local part (`"a b"@x.com`) and no IP literal
+  (`a@[127.0.0.1]`), so every account can be mailed. At most 320 characters.
+
+An address already on an account is checked by the mail rule alone wherever it is typed again (signing
+in, requesting a password reset or a new verification link), so an account saved before Django's rule
+(`a@intranet`) keeps signing in and getting reset mail.
+
+The database holds every account's address lower-case too: the `users` table's check `ck_users_email_lower` (`email = lower(email)`)
 refuses a row saved directly or written by SQL whose email is not: `save()` raises `InvalidInput` (its
 `.database.constraint` is `ck_users_email_lower` where the driver names it), and SQL the database's `IntegrityError`.
 Bast does not lower-case on save, so lower-case an address before you save a `User` yourself. The check uses the
@@ -715,7 +793,8 @@ Also:
   leaks, replace it and every access token it signed is refused: clients refresh, because refresh tokens
   are random strings kept in the database, not signed with the key. See
   [Rotating `APP_KEY`](../deployment/configuration.md#rotating-app_key).
-- **Passwords:** at least 12 characters and at most 1024, argon2-hashed. Login verifies a hash even for
+- **Passwords:** checked by the [password policy](#password-policy) (by default at least 12 characters), at
+  most 1024, argon2-hashed. Login verifies a hash even for
   an unknown address, so timing does not tell whether an account exists.
 - **Refresh-token theft is detected**: presenting a rotated token again signs the user out everywhere.
 - **No CAPTCHA, and no lockout unless you turn it on.** Turn on the [`rate_limits`](rate-limiting.md) feature to limit login,
@@ -835,7 +914,8 @@ The cookie sign-in has a "Keep me signed in" box; see [Cookie sign-in](sign-in.m
 | `credential_steps needs the 'auth' feature: ...`, `... needs at least one step ...`, `... needs an async def authenticate(self, headers) method`, `credential_steps takes an instance of each step ...`, `BUILTIN_CREDENTIALS may appear only once ...`, `BUILTIN_CREDENTIALS must be last ...` | start-up | fix `Bast(credential_steps=...)` ([your own credentials](#your-own-credentials)) |
 | `401 unauthenticated`: `Invalid credentials` | any door | with `credential_steps`, no step recognised the `Authorization` or `X-API-Key` header (Bast's own tokens are off unless `BUILTIN_CREDENTIALS` is listed) |
 | `resolve_request runs Bast's own credential step, which this app's credential_steps leave out: ...` | `resolve_request` | the app turned Bast's own step off: resolve callers through the doors, or end `credential_steps` with `BUILTIN_CREDENTIALS` |
-| `422 validation_error` with `String should have at least 12 characters` under `password` | register, reset | the password is too short |
+| `422 validation_error`: `The password does not meet the password policy` | register, reset, change password, accept invitation | `details.password` (`details.new_password` for change password) lists each rule it failed |
+| `password_policy needs the 'auth' feature: ...`, `password_policy[N] is not callable: ...` | start-up | fix `Bast(password_policy=...)` ([password policy](#password-policy)) |
 | `An account with this email already exists` | register | the address is registered |
 | `Only an owner can grant the owner role` | assign role, invite, API key | an admin tried to grant `owner` |
 | `Invalid or expired reset token` | reset password | a token that is used, expired (one hour) or unknown |

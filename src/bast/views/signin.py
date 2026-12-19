@@ -24,7 +24,7 @@ anonymous CSRF cookie is cleared.
 import math
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Annotated, Any, Final
+from typing import Annotated, Any, Final, cast
 from urllib.parse import urlencode
 
 from pydantic import Field
@@ -331,8 +331,11 @@ async def switch_organization(page: Page) -> Redirect:
 
 
 def _input_message(exc: InvalidInput) -> str:
-    """A readable message for a refused change-password form."""
+    """A readable message for a refused change-password form: a password-policy refusal names each rule it failed."""
     details: Any = getattr(exc, "details", None)
+    reasons: Any = cast("dict[str, Any]", details).get("new_password") if isinstance(details, dict) else None
+    if isinstance(reasons, list) and reasons:
+        return f"{exc.message}: {'; '.join(str(reason) for reason in reasons)}."  # pyright: ignore[reportUnknownVariableType, reportUnknownArgumentType]
     if exc.message and exc.message != InvalidInput.default_message:
         return exc.message
     if isinstance(details, list) and details:

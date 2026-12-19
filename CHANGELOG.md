@@ -14,6 +14,15 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Added
 
+- **A configurable password policy** (`Bast(password_policy=[...])`, `bast.auth.check_new_password`, 17tnw2bv188).
+  A list of rules every built-in password set checks (register, reset, change password, accepting an invitation as
+  a new account), each a callable `rule(password, user) -> message | None`, sync or async. Built-ins port Django's:
+  `MinimumLength`, `MaximumLength`, `UserAttributeSimilarity`, `CommonPassword` (with Django's list of 19,640
+  common passwords, BSD-3, shipped in `bast/auth/`) and `NumericPassword`. The default is `[MinimumLength(12)]`,
+  today's rule. See [Password policy](https://bast.readthedocs.io/en/latest/features/auth/#password-policy).
+- **`bast.validation.clean_email`** (17tnw2bv188): Django 6.1's `validate_email` rule on the stripped, lower-cased
+  address, returning `(email, problems)`, with one departure: the local part must be ASCII once lower-cased.
+
 - **A credential step can treat a refused credential as anonymous** (`refusal_is_anonymous = True` on the step,
   17tnw2bv187). Its `Unauthenticated` (`CredentialExpired` and the app's own codes included) no longer ends the
   request: the caller is anonymous, public actions run, and a policy that refuses anonymous answers the kept refusal
@@ -375,6 +384,17 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   `Int32` fields are not named. Keys of a model without a public id stay `Int` (a follow-up, 17tnw2bujnw).
 
 ### Changed
+
+- **A refused password answers the policy's shape** (17tnw2bv188). `422 validation_error`, message "The password
+  does not meet the password policy", `details.password` (`details.new_password` for change password) a list of
+  messages, instead of pydantic's `string_too_short` list (an empty password, or one over 1024 characters, keeps
+  pydantic's list); `AcceptInvitation`'s detail is now a list too. The input
+  schemas of register, reset and change password no longer carry `minLength: 12` (now 1; the maximum stays 1024),
+  and the cookie change-password form no longer sets `minlength`.
+- **A new account address must pass Django's rule too** (17tnw2bv188): registering, inviting and `ChangeEmail`'s
+  `new_email` refuse addresses the mail rule accepted (a domain without a dot other than `localhost`, a top-level
+  domain with a digit or of one letter, `_` in the domain, a label starting or ending with `-`, a trailing dot, a
+  non-ASCII local part, including the look-alikes `ſ` and `ı` Django lets through). Signing in and requesting a reset or a verification link keep the mail rule alone.
 
 - **`users.email` is lower-case in the database** (17tnw2bv189). The `users` table has a check,
   `ck_users_email_lower` (`email = lower(email)`), on every database. A `User` saved directly

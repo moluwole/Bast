@@ -13,7 +13,9 @@ the app for migrations):
    packages, the settings each module needs); any problem is a `ConfigurationError`, as is
    `mcp_caller_steps` (the MCP door's own caller steps) without `mcp`, and `membership_check` (an
    `async def check(user_id, organization_id, role) -> bool` asked about every active membership a
-   caller acts through) without `organizations` or not async. `middleware` and
+   caller acts through) without `organizations` or not async, and `password_policy` (the rules a new
+   password must meet, see `bast.auth.password_policy`) without `auth` or holding a rule that is not
+   callable. `middleware` and
    `action_middleware` are read the same way, each independently: the given list (`[]` is none),
    else the same name in the config package's `app.py` (nothing when features were given in code
    without a `config_package`). The settings then become the process-wide settings, and the CORS
@@ -119,6 +121,7 @@ from bast.settings import Settings, configure_settings, get_settings
 
 if TYPE_CHECKING:
     from bast.auth.credentials import BuiltinCredentials, CredentialStep
+    from bast.auth.password_policy import PasswordValidator
     from bast.database.engine import Database
     from bast.models.base import Model
 
@@ -200,6 +203,28 @@ def _checked_membership_check(check: MembershipCheck | None, features: frozenset
     return check
 
 
+def _checked_password_policy(
+    policy: "Iterable[PasswordValidator] | None", features: frozenset[str]
+) -> "tuple[PasswordValidator, ...] | None":
+    """`policy` as a tuple, if the app may have it: it needs `auth`, and every rule must be a callable that is not a
+    class (`MinimumLength(12)`, never `MinimumLength`); `ConfigurationError` otherwise. `[]` is a policy of no rules."""
+    if policy is None:
+        return None
+    if "auth" not in features:
+        raise ConfigurationError("password_policy needs the 'auth' feature: it checks the passwords accounts set")
+    rules = tuple(policy)
+    for index, rule in enumerate(rules):
+        if inspect.isclass(rule):
+            raise ConfigurationError(
+                f"password_policy[{index}] is a class: pass an instance, such as MinimumLength(12)"
+            )
+        if not callable(rule):
+            raise ConfigurationError(
+                f"password_policy[{index}] is not callable: a rule is rule(password, user) -> message or None"
+            )
+    return rules
+
+
 class Bast:
     """The ASGI application serving every registered action (see the module docstring)."""
 
@@ -223,6 +248,9 @@ class Bast:
     membership_check: MembershipCheck | None
     """The app's membership check (`Bast(membership_check=...)`, see `bast.organizations.request.allowed_role`);
     None: a member acts while their membership is active."""
+    password_policy: "tuple[PasswordValidator, ...] | None"
+    """The app's password rules (`Bast(password_policy=...)`, see `bast.auth.password_policy`); None: the default,
+    `[MinimumLength(12)]`."""
     credential_steps: "tuple[CredentialStep | BuiltinCredentials, ...] | None"
     """The app's own credential steps (`bast.auth.CredentialStep`, and `BUILTIN_CREDENTIALS` where Bast's own
     step runs), as given and checked; None: Bast's own step alone."""
@@ -270,6 +298,7 @@ class Bast:
         doors: Sequence[str] | AbstractSet[str] | None = None,
         auth_actions: bool | Mapping[str, bool] | None = None,
         organization_actions: bool | Mapping[str, bool] | None = None,
+        password_policy: "Iterable[PasswordValidator] | None" = None,
     ) -> None:
         self.settings = settings if settings is not None else get_settings()
         self.modules = tuple(modules)
@@ -293,6 +322,7 @@ class Bast:
         # `credential_refusal()` in a policy names the checked actor's mark: tracked only when a step can keep one.
         policies.track_checked_actors(any(getattr(step, "refusal_is_anonymous", False) is True for step in self.credential_steps or ()))
         self.membership_check = _checked_membership_check(membership_check, self.features)
+        self.password_policy = _checked_password_policy(password_policy, self.features)
         if (middleware is None or action_middleware is None) and self.config_package is not None:
             configured, configured_action = find_middleware(self.config_package)
             middleware = configured if middleware is None else middleware
@@ -400,6 +430,7 @@ class Bast:
 
         self._hooks = install_modules(self.features, self)
         self._hooks.membership_check = self.membership_check
+        self._hooks.password_policy = self.password_policy
         self._hooks.client_addresses = ClientAddresses.from_settings(self.settings)
         if csrf is not None:
             # The cross-site guard covers the doors a browser page could spend ambient trust on (REST, GraphQL,

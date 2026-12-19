@@ -32,6 +32,8 @@ combining marks.
 
 ::: bast.validation.clean_phone_number
 
+::: bast.validation.clean_email
+
 ::: bast.validation.MAX_PHONE_LENGTH
 
 ::: bast.validation.is_unfit_for_display

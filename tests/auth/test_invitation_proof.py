@@ -174,8 +174,8 @@ async def test_new_account_still_needs_long_password(database: Database) -> None
     _, org_id, token = await _invite("new@example.com", "member")
     with pytest.raises(InvalidInput) as raised:
         await run(AcceptInvitation, {"token": token, "password": "short", "name": "New"})
-    assert str(raised.value) == "The password must be at least 12 characters"
-    assert raised.value.details == {"password": "Must be at least 12 characters"}
+    assert str(raised.value) == "The password does not meet the password policy"
+    assert raised.value.details == {"password": ["Must be at least 12 characters"]}
     async with context(actor=SYSTEM, org=None):
         assert await User.where(email="new@example.com").count() == 0
     assert await run(AcceptInvitation, {"token": token, "password": PASSWORD, "name": "New"}) == {

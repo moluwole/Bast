@@ -331,6 +331,21 @@ async def test_password_change_with_wrong_current_password_changes_nothing(app: 
         assert "solo@x.io" in (await client.get("/")).text
 
 
+async def test_password_change_refused_by_the_policy_shows_why(app: Bast, world: World) -> None:
+    async with browser(app) as client:
+        await sign_in(client, "solo@x.io")
+        response = await post_form(client, "/change-password", {"current_password": PASSWORD, "new_password": "short"})
+        assert response.status_code == 422
+        assert "Must be at least 12 characters" in response.text
+        assert "solo@x.io" in (await client.get("/")).text  # still signed in: nothing changed
+
+
+async def test_the_change_password_form_leaves_the_minimum_to_the_policy(app: Bast, world: World) -> None:
+    async with browser(app) as client:
+        await sign_in(client, "solo@x.io")
+        assert "minlength" not in (await client.get("/change-password")).text
+
+
 async def test_password_reset_ends_every_session(app: Bast, world: World) -> None:
     token = "reset-token-for-the-views-tests"
     async with context(actor=SYSTEM, org=None):

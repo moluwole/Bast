@@ -4,9 +4,11 @@ raise for bad input, so an action can answer them as `user_errors`. A value of t
 
     text, problems = clean_text(name, field="name", label="a name", max_length=80)
     number, problems = clean_phone_number(phone)
+    email, problems = clean_email(address)
 
 Imports only the standard library and `bast.problems`."""
 
+import ipaddress
 import re
 import unicodedata
 from typing import Final
@@ -131,3 +133,73 @@ def clean_phone_number(raw: str, *, field: str = "phoneNumber") -> tuple[str, li
             )
         ]
     return number, []
+
+
+# The address rule of Django 6.1's `django.core.validators.EmailValidator` (BSD-3, Django Software Foundation and
+# individual contributors; see bast/auth/COMMON-PASSWORDS-LICENSE), ported with its patterns and flags unchanged.
+_EMAIL_MAX_LENGTH: Final = 320
+_UNICODE_LETTERS: Final = "\u00a1-\uffff"
+_HOSTNAME: Final = r"[a-z" + _UNICODE_LETTERS + r"0-9](?:[a-z" + _UNICODE_LETTERS + r"0-9-]{0,61}[a-z" + _UNICODE_LETTERS + r"0-9])?"
+_DOMAIN: Final = r"(?:\.(?!-)[a-z" + _UNICODE_LETTERS + r"0-9-]{1,63}(?<!-))*"
+_TLD: Final = r"\.(?!-)(?:[a-z" + _UNICODE_LETTERS + "-]{2,63}" + r"|xn--[a-z0-9]{1,59})(?<!-)"
+_EMAIL_USER: Final = re.compile(
+    r"(^[-!#$%&'*+/=?^_`{}|~0-9A-Z]+(\.[-!#$%&'*+/=?^_`{}|~0-9A-Z]+)*\Z"
+    r'|^"([\001-\010\013\014\016-\037!#-\[\]-\177]|\\[\001-\011\013\014\016-\177])*"\Z)',
+    re.IGNORECASE,
+)
+_EMAIL_DOMAIN: Final = re.compile(r"^" + _HOSTNAME + _DOMAIN + _TLD + r"\Z", re.IGNORECASE)
+_EMAIL_LITERAL: Final = re.compile(r"\[([A-F0-9:.]+)\]\Z", re.IGNORECASE)
+_EMAIL_DOMAIN_ALLOWLIST: Final = frozenset({"localhost"})
+_IPV6_MAX_LENGTH: Final = 39
+
+
+def _is_ip_address(text: str) -> bool:
+    """Django's `validate_ipv46_address`: an IPv4 address, or an IPv6 one of at most 39 characters."""
+    try:
+        ipaddress.IPv4Address(text)
+        return True
+    except ValueError:
+        pass
+    if len(text) > _IPV6_MAX_LENGTH:
+        return False
+    try:
+        ipaddress.IPv6Address(text)
+    except ValueError:
+        return False
+    return True
+
+
+def _django_accepts_email(value: str) -> bool:
+    """Whether Django 6.1's `validate_email` accepts `value`."""
+    if not value or "@" not in value or len(value) > _EMAIL_MAX_LENGTH:
+        return False
+    user, domain = value.rsplit("@", 1)
+    if not _EMAIL_USER.match(user):
+        return False
+    if domain in _EMAIL_DOMAIN_ALLOWLIST or _EMAIL_DOMAIN.match(domain):
+        return True
+    literal = _EMAIL_LITERAL.match(domain)
+    return literal is not None and _is_ip_address(literal[1])
+
+
+def clean_email(raw: str, *, field: str = "email") -> tuple[str, list[Problem]]:
+    """Return `(email, problems)`: `raw` stripped and lower-cased, and an `INVALID_EMAIL` problem on `field` unless
+    Django 6.1's `validate_email` accepts it. That rule needs an ASCII local part (a dot-atom, or a quoted string
+    such as `"a b"@x.com`) and a domain that is `localhost`, a hostname whose last label is two or more letters or
+    `xn--` punycode (`a@x.com`, `a@bücher.de`; no `a@intranet`, `a@x.c0`, `_`, a label starting or ending with `-`,
+    a trailing dot), or an IP literal (`a@[127.0.0.1]`, `a@[::1]`); at most 320 characters. An international domain is
+    kept as given, lower-cased, never converted to punycode. One deliberate departure from Django: the local part must
+    be ASCII once lower-cased, so `ſam@x.com` and `ıd@x.com` (U+017F, U+0131, which Django's case-insensitive pattern
+    lets through as look-alikes of `s` and `i`) are refused; the Kelvin sign lower-cases to `k` and is accepted.
+
+    This is the rule alone. `auth` asks more of an account's address (`Register`, `InviteMember`, `ChangeEmail`):
+    it must also be one the mail module can send to, so a quoted local part and an IP literal pass here but are
+    refused there. A `raw` that is not a `str` raises `TypeError`."""
+    if not isinstance(raw, str):  # pyright: ignore[reportUnnecessaryIsInstance]
+        raise TypeError(f"Expected text, got {type(raw).__name__}")
+    email = raw.strip().lower()
+    # One departure from Django: its case-insensitive `[A-Z]` lets `ſ` (U+017F) and `ı` (U+0131) into the local
+    # part, look-alikes of `s` and `i`. Once lower-cased, the local part must be ASCII.
+    if not _django_accepts_email(email) or not email.rpartition("@")[0].isascii():
+        return email, [Problem(ErrorCodes.INVALID_EMAIL, "Enter a valid email address.", field)]
+    return email, []

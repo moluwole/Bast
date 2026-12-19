@@ -48,7 +48,7 @@ from bast.auth.models import (
 )
 from bast.auth.password_policy import PASSWORD_MAX_LENGTH, check_new_password
 from bast.auth.passwords import hash_password, verify_password
-from bast.auth.tokens import hash_token, issue_access_token, new_api_key, new_opaque_token
+from bast.auth.tokens import access_subject, hash_token, issue_access_token, new_api_key, new_opaque_token
 from bast._context import Actor, Context, system
 from bast._redaction import SecretText
 from bast._naming import slugify
@@ -222,7 +222,7 @@ async def _issue_tokens(
         session_expires_at=session_expires_at,
         credential=credential,
     ).save()
-    access = issue_access_token(user.id, generation=generation)
+    access = issue_access_token(access_subject(user), generation=generation)
     return {"access_token": access, "refresh_token": plaintext, "token_type": "bearer"}
 
 

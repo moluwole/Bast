@@ -75,7 +75,8 @@ tokens are unchanged: a bad or expired one is `unauthenticated`.
 
 - **Access tokens** are signed JWTs (HS256, signed with `APP_KEY`), valid for `ACCESS_TOKEN_TTL`
   seconds. They carry the user's id and session generation. Send them as
-  `Authorization: Bearer <token>`.
+  `Authorization: Bearer <token>`. A JWT is signed, not encrypted, so anyone holding one can read it: with
+  [public ids](#access-tokens-and-public-ids) the id it carries is the user's public id, never the primary key.
 - **Refresh tokens** are random opaque strings, valid for `REFRESH_TOKEN_TTL` seconds. Only their
   SHA-256 hash is stored. `POST /api/auth/refresh` with `{"refresh_token": "..."}` exchanges one for a
   new pair and revokes the old one: each token works once. A sign-in can also be capped as a whole
@@ -125,6 +126,27 @@ tokens are unchanged: a bad or expired one is `unauthenticated`.
   role`). A role name is a lower-case letter, then letters, digits, `_` or `-`, at most 64.
 
 ## Advanced use
+
+### Access tokens and public ids
+
+With public ids on the User model (`public_ids = "uid"` in `config/app.py`, or `Bast(public_ids=...)`), an access
+token names the user by their public id: its `sub` is the `uid`, and an extra claim, `sk: "public"`, says so. The
+token holds no primary key, so a client holding it cannot read one. Without public ids, `sub` is the primary key, as before.
+
+- **Tokens issued before you turn public ids on are refused** as `401 unauthenticated` ("Invalid or expired
+  access token") on every door, never as `session_expired`. A refresh token is not a JWT and keeps working, so
+  clients refresh and get a token of the new kind. Turning public ids off refuses the public-id tokens the same way.
+- **Issuing your own.** `issue_access_token(access_subject(user), generation=user.session_generation or 0)`.
+  `access_subject(user)` is the public id when the app has one, else the primary key. Passing the other kind to
+  `issue_access_token` is a `ConfigurationError`, and so is a user whose public id is not set: Bast never falls
+  back to the primary key.
+- **Reading one.** `decode_access_token(token)` and `decode_access_claims(token)` return the token's subject,
+  typed `int | UUID | str`: the public id (a `UUID`, or the text of a string public id) with public ids, else
+  the primary key. They check the token alone. To find who is calling, resolve the caller
+  (`resolve_request`), which reads the account in the same one query and gives the actor its primary key.
+- **Your own caller steps.** A step after `auth` may be handed a caller pending its account check. With public
+  ids that caller's `actor.id` is None until the check: key anything you read before it on
+  `caller.pending_user_id`, which holds the token's subject.
 
 ### API keys
 
@@ -908,6 +930,10 @@ The cookie sign-in has a "Keep me signed in" box; see [Cookie sign-in](sign-in.m
 | `'auth' needs: pip install 'Bast[auth]'` | start-up | install the extra |
 | `401 unauthenticated`: `Invalid email or password` | login | wrong address or password (or an inactive or soft-deleted account) |
 | `401 session_expired`: `Your session has expired; sign in again` | any door | the access token was valid and has expired: refresh it or sign in again |
+| `401 unauthenticated`: `Invalid or expired access token` | any door | the token is bad, of an older session generation, or of the other kind: issued before the app turned public ids on (or off). Refresh it, or sign in again |
+| `User has a public id ('uid'): an access token names the user by it, never by the primary key ...` | `issue_access_token` | pass `access_subject(user)`, not `user.id` |
+| `User has no public id: an access token names the user by the primary key` | `issue_access_token` | the app has no public ids: pass `user.id` (or `access_subject(user)`) |
+| `The user has no public id ('uid'): an access token cannot name them` | `access_subject` | the user's public id is not set: save the user first |
 | `401 unauthenticated`: `Invalid or expired refresh token` | refresh | the token was used, logged out, expired, from before a sign-out, or the sign-in reached `SESSION_MAX_AGE` (`REMEMBER_SESSION_MAX_AGE`); sign in again |
 | `429 login_locked`: `Too many sign-in attempts; try again later` | login, cookie sign-in, change password, change email, accept invitation | [the lockout](#lockout): wait `Retry-After` seconds, or reset the password |
 | `LOGIN_LOCKOUT_ATTEMPTS needs the 'rate_limits' feature, ...` | start-up | add `rate_limits`, or set `LOGIN_LOCKOUT_ATTEMPTS=0` |

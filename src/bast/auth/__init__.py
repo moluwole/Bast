@@ -67,6 +67,8 @@ from bast.auth.verification import (  # importing it registers the verification 
     RequestEmailVerification,
 )
 from bast.auth.tokens import (
+    AccessSubject,
+    access_subject,
     decode_access_claims,
     decode_access_token,
     hash_token,
@@ -120,6 +122,8 @@ __all__ = [
     "UserStamps",
     "check_new_password",
     "check_password",
+    "AccessSubject",
+    "access_subject",
     "decode_access_claims",
     "decode_access_token",
     "hash_password",

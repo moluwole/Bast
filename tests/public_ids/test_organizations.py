@@ -8,7 +8,7 @@ from typing import Any, Final
 import pytest
 
 from bast import Action, Context
-from bast.auth import issue_access_token
+from bast.auth import access_subject, issue_access_token
 from bast.testing import TestClient
 from bast.testing.result import Result, Via
 from tests.support.public_ids import public_shop
@@ -48,7 +48,7 @@ async def client(tmp_path: Path, fresh_process: None) -> AsyncIterator[TestClien
 
 def bearer(client: TestClient, user: Any) -> TestClient:
     """A view sending only `user`'s access token: no organization header."""
-    return client.with_headers({"Authorization": f"Bearer {issue_access_token(user.id)}"})
+    return client.with_headers({"Authorization": f"Bearer {issue_access_token(access_subject(user))}"})
 
 
 def refusal(result: Result) -> tuple[str | None, str | None, Any]:
@@ -92,7 +92,7 @@ async def test_another_and_an_unknown_organization_get_the_same_not_found(client
 
 async def test_the_header_takes_the_public_id_only(client: TestClient) -> None:
     mine, theirs, ada = await _world(client)
-    token = {"Authorization": f"Bearer {issue_access_token(ada.id)}"}
+    token = {"Authorization": f"Bearer {issue_access_token(access_subject(ada))}"}
     by_public = await client.with_headers({**token, "X-Organization": str(mine.uid)}).call("header_notes", via="rest")
     assert by_public.ok()["notes"] == []
     by_integer = await client.with_headers({**token, "X-Organization": str(mine.id)}).rest.post("/api/header-notes", json={})
@@ -106,8 +106,8 @@ async def test_the_header_takes_the_public_id_only(client: TestClient) -> None:
 
 async def test_a_header_naming_another_organization_than_the_argument_is_refused(client: TestClient) -> None:
     mine, theirs, ada = await _world(client)
-    view = client.with_headers({"Authorization": f"Bearer {issue_access_token(ada.id)}", "X-Organization": str(theirs.uid)})
+    view = client.with_headers({"Authorization": f"Bearer {issue_access_token(access_subject(ada))}", "X-Organization": str(theirs.uid)})
     result = await view.call("list_notes", {"organization_id": str(mine.uid)}, via="rest")
     assert result.error == "validation_error"
-    same = client.with_headers({"Authorization": f"Bearer {issue_access_token(ada.id)}", "X-Organization": str(mine.uid).upper()})
+    same = client.with_headers({"Authorization": f"Bearer {issue_access_token(access_subject(ada))}", "X-Organization": str(mine.uid).upper()})
     assert (await same.call("list_notes", {"organization_id": str(mine.uid)}, via="rest")).ok()["notes"] == []

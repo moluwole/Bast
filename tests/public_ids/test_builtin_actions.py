@@ -141,7 +141,7 @@ async def test_graphql_types_the_builtin_ids_as_id(client: httpx.AsyncClient) ->
 async def test_assigning_a_role_names_the_user_by_public_id(tmp_path: Path) -> None:
     from bast.auth.models import User
     from bast.auth.passwords import hash_password
-    from bast.auth.tokens import issue_access_token
+    from bast.auth.tokens import access_subject, issue_access_token
 
     async with public_shop(tmp_path, ("database", "auth")) as app, http_client(app) as client:
         async with context(actor=SYSTEM, org=None):
@@ -152,7 +152,7 @@ async def test_assigning_a_role_names_the_user_by_public_id(tmp_path: Path) -> N
             from bast.auth.models import UserRole
 
             await UserRole(user_id=owner.id, role="owner").save()
-        headers = {"Authorization": f"Bearer {issue_access_token(owner.id)}"}
+        headers = {"Authorization": f"Bearer {issue_access_token(access_subject(owner))}"}
         assigned = await client.post("/api/auth/roles", json={"user_id": uid(clerk), "role": "member"}, headers=headers)
         assert assigned.status_code == 200, assigned.text
         assert assigned.json() == {"user_id": uid(clerk), "role": "member"}
@@ -164,14 +164,14 @@ async def test_assigning_a_role_names_the_user_by_public_id(tmp_path: Path) -> N
 async def test_suspending_names_the_member_by_public_id_and_refuses_them_by_the_organizations(
     client: httpx.AsyncClient,
 ) -> None:
-    from bast.auth.tokens import issue_access_token
+    from bast.auth.tokens import access_subject, issue_access_token
 
     owner = await make_member("owner@shop.io")
     async with context(actor=SYSTEM, org=None):
         clerk = User(email="clerk@shop.io", password_hash=hash_password(PASSWORD), name="Clerk")
         await clerk.save()
         await Membership(user_id=clerk.id, organization_id=owner.org.id, role="admin").save()
-    clerk_headers = {"Authorization": f"Bearer {issue_access_token(clerk.id)}", "X-Organization": owner.org_uid}
+    clerk_headers = {"Authorization": f"Bearer {issue_access_token(access_subject(clerk))}", "X-Organization": owner.org_uid}
     assert (await client.post("/api/auth/members/list", json={}, headers=clerk_headers)).status_code == 200
 
     guessed = await _post(client, "/auth/members/suspend", owner, user_id=clerk.id)

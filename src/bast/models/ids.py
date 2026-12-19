@@ -70,6 +70,15 @@ def _public_value(model: "type[Model]", value: object) -> Any:
         ) from None
 
 
+def parse_public_id(model: "type[Model]", text: str) -> Any | None:
+    """`text` as `model`'s public id holds it (a `UUID`, or a str within the field's length), or None when it is
+    not one. `model` must have a public id. For a value Bast itself signed (an access token's `sub`)."""
+    try:
+        return _public_value(model, text)
+    except PydanticCustomError:
+        return None
+
+
 def _primary_key(value: object, adapter: TypeAdapter[int] = _INT) -> int:
     try:
         return adapter.validate_python(value)

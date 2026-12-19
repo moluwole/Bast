@@ -47,6 +47,7 @@ from contextlib import AbstractAsyncContextManager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, Protocol
+from uuid import UUID
 
 from bast._client import ClientAddresses
 from bast._context import ANONYMOUS, Actor, RequestJoin
@@ -87,7 +88,10 @@ class Caller:
 
     actor: Actor = ANONYMOUS
     organization_id: int | None = None
-    pending_user_id: int | None = None
+    pending_user_id: int | UUID | str | None = None
+    """Who the pending user is, as their access token names them (`bast.auth.access_subject`): the primary key, or
+    the public id when the app's User model has one. With a public id the pending caller's `actor.id` is None until
+    the account check reads the primary key: key anything read before the check on this, never on `actor.id`."""
     pending_generation: int | None = None
     """The session generation of the pending user's access token (`bast.auth.decode_access_claims`): the
     account check refuses it unless it is the user row's current one (`users.session_generation`). Required
@@ -116,8 +120,8 @@ class UserChecks:
     """The doors' fold's record of pending users (`track_user_checks`): each `(user id, token generation)` a
     `Caller` was built pending for while it ran, and each one an account check passed for (`user_confirmed`)."""
 
-    pending: set[tuple[int, int]] = field(default_factory=set[tuple[int, int]])
-    confirmed: set[tuple[int, int]] = field(default_factory=set[tuple[int, int]])
+    pending: set[tuple[int | UUID | str, int]] = field(default_factory=set[tuple[int | UUID | str, int]])
+    confirmed: set[tuple[int | UUID | str, int]] = field(default_factory=set[tuple[int | UUID | str, int]])
 
 
 _user_checks: ContextVar[UserChecks | None] = ContextVar("bast_user_checks", default=None)
@@ -137,8 +141,9 @@ def track_user_checks() -> Generator[UserChecks]:
         _user_checks.reset(token)
 
 
-def user_confirmed(user_id: int, generation: int | None) -> None:
-    """Record, during the doors' fold (`bast.doors.run_caller_steps`), that the account of `user_id` was checked
+def user_confirmed(user_id: int | UUID | str, generation: int | None) -> None:
+    """Record, during the doors' fold (`bast.doors.run_caller_steps`), that the account of `user_id` (a pending
+    caller's `pending_user_id`: the primary key or the public id, as the token named the user) was checked
     and may act with an access token of session `generation`. Call it only after a real check of the account
     against that generation (`bast.auth.request.account_usable`): the built-in checks call it once they
     pass. Outside a fold it does nothing; a pending user the fold did not see confirmed is checked again

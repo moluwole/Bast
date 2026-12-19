@@ -15,7 +15,7 @@ from pydantic import SecretStr
 
 from bast import Bast, Settings
 from bast._context import context, system
-from bast.auth import User, hash_password, issue_access_token
+from bast.auth import User, access_subject, hash_password, issue_access_token
 from bast.database import engine as bast_db
 from bast.models import registry
 from bast.organizations import Membership, Organization
@@ -81,7 +81,7 @@ async def make_member(email: str, role: str = "owner") -> Member:
         user = User(email=email, password_hash=hash_password("correct horse battery"), name="Member")
         await user.save()
         await Membership(user_id=user.id, organization_id=org.id, role=role).save()
-    token = issue_access_token(user.id)
+    token = issue_access_token(access_subject(user))
     return Member(org, user, {"Authorization": f"Bearer {token}", "X-Organization": uid(org)})
 
 

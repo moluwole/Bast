@@ -7,7 +7,6 @@ or secrets beyond the client address the log is meant to show.
 """
 
 import asyncio
-import contextvars
 import hashlib
 import json
 import logging
@@ -19,7 +18,7 @@ from decimal import Decimal
 from typing import Any, Final, cast
 
 from bast import _json
-from bast._action_chain import ActionCall, ActionMiddleware, CallNext
+from bast._action_chain import PASSED, ActionCall, ActionMiddleware, CallNext
 from bast._client import address_bucket
 from bast._context import Actor
 from bast._redaction import audit_inputs
@@ -34,19 +33,6 @@ logger = logging.getLogger("bast.rate_limits")
 
 OUTAGE_LOG_EVERY: Final = 60.0
 """Seconds between two warnings about an unreachable store: an outage must not flood the log."""
-
-PASSED: Final[contextvars.ContextVar[RateLimitResult | None]] = contextvars.ContextVar("bast_rate_limited", default=None)
-"""Framework-internal: the result the limiter hands the action it is about to run, set only around `call_next()`.
-`run_action` takes it (`take_passed`) as it builds the Context, so a call it runs from inside `handle` sees none."""
-
-
-def take_passed() -> RateLimitResult | None:
-    """Framework-internal: the result handed to the action about to run, cleared as it is read."""
-    result = PASSED.get()
-    if result is not None:
-        PASSED.set(None)
-    return result
-
 
 _CREDENTIAL_HEADERS: Final = ("authorization", "x-api-key")  # the bearer value first, as the doors read it
 _INPUT_PREFIX: Final = "input:"
@@ -356,7 +342,7 @@ def rate_limit_middleware(limiter: Limiter, specs: Iterable[ActionSpec]) -> Acti
                 decimal_inputs=decimals.get(call.action, none),
             )
         )
-        token = PASSED.set(result)
+        token = PASSED.set(None if result is None else (call.action, call.via, result))
         try:
             return await call_next()
         finally:

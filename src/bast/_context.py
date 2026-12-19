@@ -33,6 +33,8 @@ def user_agent_of(headers: Mapping[str, str]) -> str | None:
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
 
+    from bast.rate_limits.limits import RateLimitResult
+
     from bast.search.drivers import Entry, EntryKey
 
 _logger = logging.getLogger("bast.cache")
@@ -114,6 +116,10 @@ class Context:
     """The caller's `User-Agent` header as the door read it (the WebSocket's handshake), cut to `USER_AGENT_LENGTH`
     characters; None when it sent none or an empty one, and with no network caller, as for `client_address`. The
     change log records it (`bast.change_log`). Personal data: left out of `repr`."""
+    rate_limited: "RateLimitResult | None" = field(default=None, repr=False)
+    """Set when a door ran this action over a `RateLimit(refuse="pass")` limit (`bast.RateLimitResult`: the
+    retry-after and the limit), for the action to answer in its own payload; None within every limit, and for any
+    call that is not that door's (internal, a job, a call made from `handle`)."""
     # Framework-internal state, set by the session provider (see `bast.hooks.SessionProvider`).
     read_only: bool = field(default=False, repr=False)
     wrote: bool = field(default=False, repr=False)

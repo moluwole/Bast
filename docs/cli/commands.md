@@ -532,7 +532,14 @@ The revision's downgrade puts a dropped table or column back, and it writes it w
 use, not the ones the database you generated on reads back. So a revision that drops a table or a column,
 generated on any supported database (SQLite, PostgreSQL, MySQL or MariaDB, SQL Server), migrates, rolls back
 with [`migration:rollback`](#migrationrollback) and migrates again on every one of them. Afterwards
-`migration:create` finds no changes. A table of one of Bast's own modules, such as `user_roles` once
+`migration:create` finds no changes.
+
+There is one exception, which has nothing to do with the dropped columns. A revision generated on PostgreSQL,
+MySQL, MariaDB or SQL Server that also adds or drops a constraint, as turning `organizations` on does, does
+not yet run on SQLite, neither up nor back: SQLite needs such a change in Alembic's batch mode, which
+`migration:create` uses only when it runs on SQLite. Generate such a revision on SQLite and it runs everywhere.
+
+A table of one of Bast's own modules, such as `user_roles` once
 `organizations` is on, is rebuilt from Bast's own definition of it. Any other column gets the Bast type that is
 stored the way the database reads it back: a timestamp is `DateTime(timezone=True)` with its MySQL, SQL Server
 and Oracle forms, a string gets its collations, and a public id is a UUID. The primary key gets its name

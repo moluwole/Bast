@@ -399,6 +399,7 @@ def migration_create(ctx: click.Context, message: str | None, allow_drop_tables:
         if "organizations" in app.features and guard_organization_columns(context.connection, directives):
             raise BackfillNeeded()
         unfilled[:] = unfilled_columns(directives)
+        # Last: it retypes, in place, the reflected columns the revision's drops share with their downgrade.
         portable_rollbacks(
             directives,
             features=frozenset(app.features),

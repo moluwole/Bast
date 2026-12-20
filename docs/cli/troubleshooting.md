@@ -229,7 +229,8 @@ Error: Cannot write the rollback of dropping legacy.photo: its type, BLOB(), is 
 
 The revision drops a table or a column (here with `--allow-drop-tables`), and its downgrade would have to put
 back a column that no Bast field type is stored as, or with a database default Bast does not write. Panther
-wrote no revision, because the downgrade would roll back only on this database. See
+wrote no revision at all, so the other changes in your models wait too, because the downgrade would roll back
+only on this database. See
 [Dropped tables and columns](commands.md#dropped-tables-and-columns).
 
 **Fix.** Drop that table or column in a revision you write yourself (`migrations/versions/`), with the downgrade

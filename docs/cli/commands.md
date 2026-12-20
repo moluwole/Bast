@@ -526,6 +526,27 @@ WARNING: this migration drops data: table legacy
 Review it before running `panther migration:run`.
 ```
 
+A revision that adds a `NOT NULL` column with no database default to a table that already exists also gets a
+warning on standard error, one line per column: nothing fills the rows already there.
+
+```text
+WARNING: existing rows need a value for column users.bio: give it a database default or fill it in the revision
+```
+
+If you turned on `organizations` in a project whose tables already exist, the command checks them. It
+refuses (exit code 2) and points to [`organizations:backfill`](#organizationsbackfill) if any table
+that gains `organization_id`, or `users` or `user_roles`, has a row. When all of them are empty it
+writes the ordinary revision. The revision's upgrade checks those tables again before it changes
+anything, and stops if one has a row, because the database it runs on may not be the one it was
+written against. See
+[An app with no data](../how-to/add-organizations.md#an-app-with-no-data). If the database is
+behind:
+
+```text
+$ panther migration:create -m "again"
+Error: Target database is not up to date. Run `panther migration:run` first.
+```
+
 ### Dropped tables and columns
 
 The revision's downgrade puts a dropped table or column back, and it writes it with the types Bast's models
@@ -548,33 +569,15 @@ and Oracle forms, a string gets its collations, and a public id is a UUID. The p
 The restored column works on every database, but it may not be identical to the one that was dropped. A
 database that has no type of its own for a UUID, or for JSON, stores one as text, and a column read back from it
 is put back as what it reads back as. Off PostgreSQL, a 36-character string is taken for a public id only when it
-has your app's public id name (`public_ids` in `config/app.py`), and on MariaDB and SQL Server a JSON column
-comes back as text.
+has your app's public id name (`public_ids` in `config/app.py`), and then it comes back as a UUID even if that
+public id was a `str` field. On MariaDB and SQL Server a JSON column comes back as text.
 
-A column whose type no Bast field uses, such as a binary column in a table no model declares, or whose
-database default Bast does not write, is refused by name (exit code 1), and no revision is written. See
+A column whose type no Bast field uses is refused by name (exit code 1), and no revision is written. Examples
+are a binary column, a native enum, or an integer narrower than a Bast `int` (BIGINT) in a table no model
+declares. On SQLite every integer is stored the same way, so there one comes back as a Bast id. A database
+default Bast does not write is refused the same way: an expression, a function call, or any default on a text
+or JSON column (MySQL and MariaDB refuse those). See
 [The rollback of a dropped column can't be written](troubleshooting.md#the-rollback-of-a-dropped-column-cant-be-written).
-
-A revision that adds a `NOT NULL` column with no database default to a table that already exists also gets a
-warning on standard error, one line per column: nothing fills the rows already there.
-
-```text
-WARNING: existing rows need a value for column users.bio: give it a database default or fill it in the revision
-```
-
-If you turned on `organizations` in a project whose tables already exist, the command checks them. It
-refuses (exit code 2) and points to [`organizations:backfill`](#organizationsbackfill) if any table
-that gains `organization_id`, or `users` or `user_roles`, has a row. When all of them are empty it
-writes the ordinary revision. The revision's upgrade checks those tables again before it changes
-anything, and stops if one has a row, because the database it runs on may not be the one it was
-written against. See
-[An app with no data](../how-to/add-organizations.md#an-app-with-no-data). If the database is
-behind:
-
-```text
-$ panther migration:create -m "again"
-Error: Target database is not up to date. Run `panther migration:run` first.
-```
 
 Related: [Database](../features/database.md).
 

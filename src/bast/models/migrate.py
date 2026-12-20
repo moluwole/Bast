@@ -8,6 +8,7 @@ a database reflects it under another name (MySQL's `TINYINT(1)` for a boolean, `
 """
 
 import copy
+import dataclasses
 import re
 import sys
 import warnings
@@ -1644,7 +1645,9 @@ _UTC_NOW_SPELLINGS: Final = frozenset(
 """How the supported databases reflect `server_utc_now()`, lower-cased, outer parentheses removed."""
 _CAST: Final = re.compile(r"::[a-z_ ]+(\(\d+\))?(\[\])?$")
 """A PostgreSQL cast at the end of a reflected default (`'active'::character varying`)."""
-_INTEGER: Final = re.compile(r"-?\d+")
+_NUMBER: Final = re.compile(r"-?\d+(\.\d+)?")
+_QUOTED: Final = re.compile(r"'((?:[^']|'')*)'")
+"""One SQL string literal, whole: anything else (`'a' || 'b'`) is an expression."""
 
 
 class UnportableRollback(CommandError):
@@ -1729,7 +1732,7 @@ def _bast_definition(table_name: str, features: frozenset[str], public_ids: str 
             return None
         enabling = (features - set(info.excluded_by)) | set(info.requires)
         own = model.__bast__
-        model.__bast__ = copy.copy(own)
+        model.__bast__ = dataclasses.replace(own, schemas={}, adapters={})  # its caches: `apply_features` clears them
         try:
             model.__bast__.apply_features(frozenset(enabling), public_ids)
             return build_table(model, MetaData(naming_convention=registry.NAMING_CONVENTION))
@@ -1780,6 +1783,8 @@ def _bast_type(column: Column[Any], *, public_ids: str | None, dialect: str) -> 
         if column.primary_key or column.foreign_keys or sqlite_id:
             return ID_TYPE  # an id, or a reference to one: BIGINT, INTEGER on SQLite (its rowid)
         return BigInteger() if isinstance(reflected, BigInteger) else None
+    if isinstance(reflected, types.Enum):
+        return None  # a native enum: Bast's `Literal` is a string, and the enum's values would be lost
     if isinstance(reflected, String):
         if _is_unbounded_text(reflected):
             return _portable_string(None)
@@ -1799,9 +1804,15 @@ def _is_keyed(column: Column[Any]) -> bool:
     return any(column.name in key.columns for key in [*keyed, *table.indexes])
 
 
-def _bast_default(column: Column[Any], table: str, found: TypeEngine[Any]) -> DefaultClause:
+def _shown(sql: str, limit: int = 60) -> str:
+    """A reflected default as an error message shows it: quoted, and cut short (the message lands in CI logs)."""
+    return repr(sql if len(sql) <= limit else sql[:limit] + "...")
+
+
+def _bast_default(column: Column[Any], table: str, found: TypeEngine[Any]) -> DefaultClause | None:
     """`column`'s reflected database default, as Bast writes it: `server_utc_now()` for a timestamp's current time,
-    else the literal's plain text (`'0'` and PostgreSQL's `false` both "0")."""
+    else the literal's plain text (`'0'` and PostgreSQL's `false` both "0"); None for `DEFAULT NULL`. Text and JSON
+    get no literal default: MySQL and MariaDB refuse one (error 1101), and Bast never writes one there."""
     default = column.server_default
     sql = str(getattr(getattr(default, "arg", None), "text", getattr(default, "arg", ""))).strip()
     while sql.startswith("(") and sql.endswith(")"):
@@ -1811,16 +1822,23 @@ def _bast_default(column: Column[Any], table: str, found: TypeEngine[Any]) -> De
     sql = _CAST.sub("", sql).strip()
     while sql.startswith("(") and sql.endswith(")"):
         sql = sql[1:-1].strip()
+    if sql.upper() == "NULL":
+        return None
     value: str | None = None
-    if len(sql) >= 2 and sql[0] == sql[-1] == "'":
-        value = sql[1:-1].replace("''", "'")
-    elif _INTEGER.fullmatch(sql):
+    if isinstance(found, types.JSON) or _is_unbounded_text(found):
+        pass  # refused below
+    elif quoted := _QUOTED.fullmatch(sql):
+        literal = quoted.group(1).replace("''", "'")
+        # Alembic writes a string default without one leading and one trailing quote: such a value would lose its own.
+        if not (literal.startswith("'") or literal.endswith("'")):
+            value = literal
+    elif _NUMBER.fullmatch(sql):
         value = sql
     elif sql.lower() in ("true", "false"):
         value = "1" if sql.lower() == "true" else "0"
     if value is None:
         raise UnportableRollback(
-            f"Cannot write the rollback of dropping {table}.{column.name}: its database default, {sql!r}, is not one "
+            f"Cannot write the rollback of dropping {table}.{column.name}: its database default, {_shown(sql)}, is not one "
             "Bast writes, so the restored column would work only on this database. Drop it in a revision you write "
             "yourself."
         )

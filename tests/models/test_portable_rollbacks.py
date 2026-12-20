@@ -359,3 +359,140 @@ def test_a_bast_module_s_table_is_rebuilt_from_bast_s_definition_not_from_reflec
     assert isinstance(columns["role"], String) and columns["role"].length == 64  # Bast's `max_length=64`
     assert type(columns["uid"]).__name__ == "PortableUUID"
     assert {name: value for name, value in vars(UserRole.__bast__).items()} == before  # the model is left as it was
+
+
+def test_rebuilding_from_bast_s_definition_leaves_the_model_s_caches_alone() -> None:
+    from bast.auth.models import UserRole
+    from bast.models.migrate import portable_rollbacks
+
+    info = UserRole.__bast__
+    sentinel = object()
+    info.schemas["probe"] = sentinel  # pyright: ignore[reportArgumentType]
+    info.adapters["probe"] = sentinel  # pyright: ignore[reportArgumentType]
+    fields, tenant, public_id = dict(info.fields), info.tenant, info.public_id
+    try:
+        portable_rollbacks(
+            [_user_roles_drop(Text())],
+            features=frozenset({"database", "auth", "organizations"}),
+            public_ids="uid",
+            dialect="sqlite",
+        )
+        assert UserRole.__bast__ is info
+        assert info.schemas.get("probe") is sentinel and info.adapters.get("probe") is sentinel
+        assert (dict(info.fields), info.tenant, info.public_id) == (fields, tenant, public_id)
+    finally:
+        info.schemas.pop("probe", None)
+        info.adapters.pop("probe", None)
+
+
+def _downgrade_of_dropping(dialect: str, *columns: Any, public_ids: str | None = "uid") -> str:
+    """The downgrade code `migration:create` writes for dropping a table `things` that `dialect` reflects with
+    `columns` (after `id`), as Alembic renders it with Bast's `render_item`."""
+    from alembic.autogenerate import render_python_code
+    from alembic.operations import ops
+
+    from bast.models.migrate import portable_rollbacks, render_item
+
+    reflected = Table("things", MetaData(), Column("id", Integer, primary_key=True), *columns)
+    upgrade = ops.UpgradeOps(ops=[ops.DropTableOp.from_table(reflected)])
+    script = ops.MigrationScript("rev", upgrade, upgrade.reverse())
+    portable_rollbacks([script], features=frozenset({"database"}), public_ids=public_ids, dialect=dialect)
+    assert script.downgrade_ops is not None
+    return render_python_code(script.downgrade_ops, render_item=render_item)
+
+
+BOOLEAN_CODE = "sa.Boolean()"
+TEXT_CODE = "sa.Text().with_variant(mysql.TEXT(charset='utf8mb4', collation='utf8mb4_bin'), 'mariadb')"
+UUID_CODE = "sa.String(36).with_variant(postgresql.UUID(as_uuid=True), 'postgresql')"
+DATETIME_CODE = 'sa.DateTime(timezone=True).with_variant(mysql.DATETIME(fsp=6), "mysql", "mariadb")'
+UTC_NOW_CODE = "server_default=sa.text({'postgresql': 'now()'"
+
+
+def _reflected_cases() -> list[Any]:
+    from sqlalchemy import BigInteger, DateTime, Float, Numeric, text
+    from sqlalchemy.dialects import mssql, mysql, postgresql
+
+    def col(type_: Any, default: str | None = None, *, name: str = "c", unique: bool = False) -> Column[Any]:
+        return Column(name, type_, server_default=None if default is None else text(default), unique=unique)
+
+    return [
+        pytest.param("mysql", col(mysql.TINYINT(display_width=1), "'0'"), (BOOLEAN_CODE, "server_default='0'"), id="mysql-tinyint1"),
+        pytest.param("mssql", col(mssql.BIT(), "((1))"), (BOOLEAN_CODE, "server_default='1'"), id="mssql-bit"),
+        pytest.param("postgresql", col(postgresql.BOOLEAN(), "false"), (BOOLEAN_CODE, "server_default='0'"), id="pg-false"),
+        pytest.param("postgresql", col(postgresql.UUID()), (UUID_CODE,), id="pg-uuid"),
+        pytest.param("postgresql", col(postgresql.JSONB()), ("sa.JSON().with_variant(postgresql.JSONB(",), id="pg-jsonb"),
+        pytest.param("mssql", col(mssql.DATETIME2(precision=6), "(sysutcdatetime())"), (DATETIME_CODE, UTC_NOW_CODE), id="mssql-datetime2"),
+        pytest.param("mysql", col(mysql.DATETIME(fsp=6), "utc_timestamp(6)"), (DATETIME_CODE, UTC_NOW_CODE), id="mysql-datetime"),
+        pytest.param("postgresql", col(postgresql.TIMESTAMP(timezone=True), "now()"), (DATETIME_CODE, UTC_NOW_CODE), id="pg-now"),
+        pytest.param("mssql", col(mssql.NVARCHAR(None)), ("sa.Text()",), id="mssql-nvarchar-max"),
+        pytest.param("postgresql", col(postgresql.TEXT()), (TEXT_CODE,), id="pg-text"),
+        pytest.param(
+            "postgresql",
+            col(postgresql.VARCHAR(20), "'active'::character varying"),
+            ("sa.String(length=20)", "Latin1_General_100_CS_AS_SC", "server_default='active'"),
+            id="pg-cast-default",
+        ),
+        pytest.param(
+            "mssql", col(mssql.NVARCHAR(40), unique=True), ("sa.String(length=40)", "Latin1_General_100_BIN2"), id="keyed-exact"
+        ),
+        pytest.param("sqlite", col(String(36), name="uid"), (UUID_CODE,), id="sqlite-public-id"),
+        pytest.param("sqlite", col(String(36), name="token"), ("sa.String(length=36)",), id="sqlite-other-36"),
+        pytest.param("postgresql", col(BigInteger(), "0"), ("sa.BigInteger()", "server_default='0'"), id="pg-bigint"),
+        pytest.param("sqlite", col(Integer()), ("sa.BigInteger().with_variant(sa.Integer(), 'sqlite')",), id="sqlite-integer"),
+        pytest.param(
+            "postgresql", col(Numeric(18, 2), "0.00"), ("sa.Numeric(precision=18, scale=2)", "server_default='0.00'"), id="pg-numeric"
+        ),
+        pytest.param("mssql", col(Float(), "((0.5))"), ("sa.Float()", "server_default='0.5'"), id="mssql-float"),
+        pytest.param("mysql", col(DateTime()), (DATETIME_CODE,), id="mysql-plain-datetime"),
+        pytest.param("sqlite", col(String(5), "'it''s'"), ("server_default=\"it's\"",), id="doubled-quote"),
+        pytest.param("postgresql", col(postgresql.VARCHAR(5), "NULL::character varying"), ("nullable=True)",), id="default-null"),
+    ]
+
+
+@pytest.mark.parametrize(("dialect", "column", "expected"), _reflected_cases())
+def test_each_database_s_reflected_type_and_default_comes_back_as_bast_s(dialect: str, column: Any, expected: tuple[str, ...]) -> None:
+    code = _downgrade_of_dropping(dialect, column)
+    line = next(line for line in code.splitlines() if "sa.Column('c'" in line or "sa.Column('uid'" in line or "sa.Column('token'" in line)
+    for part in expected:
+        assert part in line, line
+    if column.server_default is not None and "NULL" in str(column.server_default.arg):
+        assert "server_default" not in line, line
+    assert "name=op.f('pk_things')" in code and "sqlite_autoincrement=True" in code, code
+
+
+def _refused_cases() -> list[Any]:
+    from sqlalchemy import BigInteger, Enum, SmallInteger, text
+    from sqlalchemy.dialects import mssql, mysql, postgresql
+
+    return [
+        pytest.param("postgresql", Column("c", postgresql.BYTEA()), "things.c", id="binary"),
+        # A Bast `int` is a BIGINT; a narrower integer is only an id on SQLite, where every id is an INTEGER.
+        pytest.param("postgresql", Column("c", Integer()), "things.c", id="pg-integer"),
+        pytest.param("mssql", Column("c", SmallInteger()), "things.c", id="mssql-smallint"),
+        pytest.param("mssql", Column("c", mssql.UNIQUEIDENTIFIER()), "things.c", id="mssql-uniqueidentifier"),
+        pytest.param("mysql", Column("c", mysql.ENUM("a", "b")), "things.c", id="mysql-enum"),
+        pytest.param("postgresql", Column("c", Enum("a", "b", name="kind")), "things.c", id="pg-enum"),
+        pytest.param("postgresql", Column("c", BigInteger(), server_default=text("nextval('seq')")), "nextval", id="expression-default"),
+        pytest.param("sqlite", Column("c", String(9), server_default=text("'a' || 'b'")), "things.c", id="concatenation"),
+        pytest.param("sqlite", Column("c", String(9), server_default=text("'''lead'")), "things.c", id="leading-quote"),
+        # MySQL and MariaDB refuse a literal DEFAULT on TEXT and JSON (error 1101): Bast never writes one there.
+        pytest.param("postgresql", Column("c", postgresql.TEXT(), server_default=text("'x'::text")), "things.c", id="text-default"),
+        pytest.param("postgresql", Column("c", postgresql.JSONB(), server_default=text("'{}'::jsonb")), "things.c", id="json-default"),
+    ]
+
+
+@pytest.mark.parametrize(("dialect", "column", "named"), _refused_cases())
+def test_a_column_or_default_bast_does_not_write_is_refused_by_name(dialect: str, column: Any, named: str) -> None:
+    from bast.models.migrate import UnportableRollback
+
+    with pytest.raises(UnportableRollback, match=re.escape(named)):
+        _downgrade_of_dropping(dialect, column)
+
+
+def test_a_dropped_foreign_key_column_comes_back_as_a_bast_id() -> None:
+    from sqlalchemy import ForeignKey
+
+    users = Table("users", MetaData(), Column("id", Integer, primary_key=True))
+    code = _downgrade_of_dropping("postgresql", Column("owner_id", Integer, ForeignKey(users.c.id)))
+    line = next(line for line in code.splitlines() if "sa.Column('owner_id'" in line)
+    assert "sa.BigInteger().with_variant(sa.Integer(), 'sqlite')" in line, line

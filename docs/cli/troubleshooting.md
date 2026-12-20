@@ -221,6 +221,21 @@ written. Two things look like this and are not: a model that is not in `models/`
 imports it), and a table in the database that no model declares. Panther leaves that table alone
 unless you pass `--allow-drop-tables`.
 
+### The rollback of a dropped column can't be written
+
+```text
+Error: Cannot write the rollback of dropping legacy.photo: its type, BLOB(), is not one Bast's models use, so the restored column would work only on this database. Drop it in a revision you write yourself, or change it to a type a Bast field uses in an earlier revision first.
+```
+
+The revision drops a table or a column (here with `--allow-drop-tables`), and its downgrade would have to put
+back a column that no Bast field type is stored as, or with a database default Bast does not write. Panther
+wrote no revision, because the downgrade would roll back only on this database. See
+[Dropped tables and columns](commands.md#dropped-tables-and-columns).
+
+**Fix.** Drop that table or column in a revision you write yourself (`migrations/versions/`), with the downgrade
+your databases need. Or, in an earlier revision, change the column to a type a Bast field uses, then run
+`migration:create` again.
+
 ### Can't locate revision
 
 ```text

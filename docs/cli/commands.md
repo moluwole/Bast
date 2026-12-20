@@ -526,6 +526,28 @@ WARNING: this migration drops data: table legacy
 Review it before running `panther migration:run`.
 ```
 
+### Dropped tables and columns
+
+The revision's downgrade puts a dropped table or column back, and it writes it with the types Bast's models
+use, not the ones the database you generated on reads back. So a revision that drops a table or a column,
+generated on any supported database (SQLite, PostgreSQL, MySQL or MariaDB, SQL Server), migrates, rolls back
+with [`migration:rollback`](#migrationrollback) and migrates again on every one of them. Afterwards
+`migration:create` finds no changes. A table of one of Bast's own modules, such as `user_roles` once
+`organizations` is on, is rebuilt from Bast's own definition of it. Any other column gets the Bast type that is
+stored the way the database reads it back: a timestamp is `DateTime(timezone=True)` with its MySQL, SQL Server
+and Oracle forms, a string gets its collations, and a public id is a UUID. The primary key gets its name
+(`pk_<table>`).
+
+The restored column works on every database, but it may not be identical to the one that was dropped. A
+database that has no type of its own for a UUID, or for JSON, stores one as text, and a column read back from it
+is put back as what it reads back as. Off PostgreSQL, a 36-character string is taken for a public id only when it
+has your app's public id name (`public_ids` in `config/app.py`), and on MariaDB and SQL Server a JSON column
+comes back as text.
+
+A column whose type no Bast field uses, such as a binary column in a table no model declares, or whose
+database default Bast does not write, is refused by name (exit code 1), and no revision is written. See
+[The rollback of a dropped column can't be written](troubleshooting.md#the-rollback-of-a-dropped-column-cant-be-written).
+
 A revision that adds a `NOT NULL` column with no database default to a table that already exists also gets a
 warning on standard error, one line per column: nothing fills the rows already there.
 

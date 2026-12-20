@@ -12,6 +12,7 @@ is, and warns when it cannot.
 import itertools
 import textwrap
 from collections.abc import Iterator
+from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -814,3 +815,23 @@ def test_sql_server_comparison_leaves_the_rest_alone(
 ) -> None:
     keys = case.pop("keys", _OLD_CONSTRAINT)
     assert _compare(monkeypatch, keys, **case) == []
+
+
+def test_the_organizations_check_names_a_table_with_its_schema(tmp_path: Path) -> None:
+    """A tenant table in a schema is named `schema.table` in the refusal, so the right one is found."""
+    import sqlalchemy as sa
+    from alembic.autogenerate import render_python_code
+
+    from bast.models.migrate import OrganizationsEmptyCheckOp
+
+    engine = sa.create_engine(f"sqlite:///{tmp_path / 'main.db'}")
+    with engine.begin() as conn:
+        conn.exec_driver_sql(f"ATTACH DATABASE '{tmp_path / 'tenant.db'}' AS tenant")
+        conn.exec_driver_sql("CREATE TABLE tenant.customers (id INTEGER)")
+        conn.exec_driver_sql("INSERT INTO tenant.customers VALUES (1)")
+        code = render_python_code(ops.UpgradeOps([OrganizationsEmptyCheckOp((("customers", "tenant"),))]))
+        operations = Operations(MigrationContext.configure(conn))
+        with pytest.raises(CommandError, match=r"^Tables with rows: tenant\.customers\. "):
+            namespace: dict[str, Any] = {"op": operations, "sa": sa, "CommandError": CommandError}
+            exec("def upgrade():\n    " + code + "\n", namespace)
+            namespace["upgrade"]()

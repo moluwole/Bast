@@ -496,8 +496,10 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   creates an organization the app does not want, though the docs said the refusal was for tables that have rows.
   It now counts them: when every table gaining `organization_id`, and `users` and `user_roles`, is empty, it writes
   the ordinary revision, whose upgrade first checks those tables again and stops before any change if one has a
-  row (the database it runs on may not be the one it was written against). With a row in any of them it still
-  refuses, exit code 2. This works with every project's `migrations/env.py`, including one scaffolded before the
+  row (the database it runs on may not be the one it was written against). On PostgreSQL and SQL Server that check
+  locks the tables against writes until the run ends; MySQL and MariaDB, which commit each change on its own, check
+  each table again right before its column, and the docs say to stop writes while the migration runs there. With a
+  row in any of them it still refuses, exit code 2. This works with every project's `migrations/env.py`, including one scaffolded before the
   fix: nothing to edit. `user_roles` stays (`--allow-drop-tables` drops it). See [Add organizations to an app with
   no data](https://bast.readthedocs.io/en/latest/how-to/add-organizations/#an-app-with-no-data).
 - **A tenant row can no longer link to another organization's membership or invitation** (17tnw2bux86). A

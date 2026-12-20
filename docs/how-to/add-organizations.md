@@ -88,8 +88,9 @@ feature on with the ordinary commands. There is no organization to create and no
     panther migration:create -m "organizations"
     ```
 
-    `migration:create` checks the tables first. Every table that gains `organization_id` (your tenant
-    models' and `api_keys`) must be empty, and so must `users` and `user_roles`. If one has a row, it
+    `migration:create` checks the tables first. Every table the revision adds `organization_id` to
+    (your tenant models', `api_keys`, and those of Bast's other features that are on, such as
+    `bast_mcp_tokens`) must be empty, and so must `users` and `user_roles`. If one has a row, it
     refuses with exit code 2 and points to the backfill, as in step 2 above. Otherwise it writes the
     ordinary revision: it creates the organizations tables and adds a `NOT NULL organization_id` to the
     existing ones. The `user_roles` table stays, empty and unused; `migration:create --allow-drop-tables`
@@ -103,9 +104,19 @@ feature on with the ordinary commands. There is no organization to create and no
     Error: Tables with rows: customers. This revision turns organizations on for empty tables only. Delete it and run `panther organizations:backfill --name <organization name>` instead.
     ```
 
-    Then delete the revision and follow the [steps](#steps) above for that database.
+    Then roll the revision back with `panther migration:rollback` on every database where it already
+    ran, delete it, and follow the [steps](#steps) above.
 
 4. **Run it:** `panther migration:run`. Then update what talks to the app, as in step 6 above.
+
+    On PostgreSQL and SQL Server the check locks those tables against writes until the run ends, and
+    SQLite runs the revision as one change, so a row written meanwhile cannot slip in. MySQL and MariaDB
+    commit each change on its own and the check cannot lock across them: **stop writes to the app while
+    this migration runs there.** Each table is checked again right before its column is added, but a row
+    written in that last instant gets `organization_id = 0`, and the run then stops at the foreign key.
+    Either way a run that stops part-way leaves the changes before it in place. See
+    [The organizations revision finds rows](../cli/troubleshooting.md#the-organizations-revision-finds-rows)
+    to recover.
 
 ## Manage members afterwards
 

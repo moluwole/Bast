@@ -236,7 +236,7 @@ Error: Turning on organizations for existing tables needs a backfill: run 'panth
 ```
 
 **Cause.** `organizations` is on, and `migration:create` would add `organization_id` to a table
-that already exists. That table, `users` or `user_roles` has a row. A row needs an organization, a
+that already exists, and one of those tables, or `users` or `user_roles`, has a row. A row needs an organization, a
 user needs a membership, and an app-wide role would be lost. When all of them are empty, the command
 writes the ordinary revision instead.
 
@@ -252,12 +252,27 @@ Error: Tables with rows: customers. This revision turns organizations on for emp
 
 **Cause.** `migration:create` wrote the revision that turns `organizations` on while the tables were
 empty. The database it runs on now has rows in the tables it names: another database (staging,
-production), or rows added since. The upgrade checks before it changes anything, so the database is
-as it was. `migration:run` exits with code 1.
+production), or rows added since. The upgrade checks before it changes anything, so on PostgreSQL,
+SQL Server and SQLite the database is as it was. `migration:run` exits with code 1.
 
-**Fix.** Delete that revision from `migrations/versions/`, run
+**Fix.** On any database where the revision already ran (development, CI), run
+`panther migration:rollback` first, while the file is still there. Then delete the revision from
+`migrations/versions/`, run
 `panther organizations:backfill --name "Your organization"`, and run `panther migration:run`. See
 [Add organizations to an existing app](../how-to/add-organizations.md).
+
+**On MySQL and MariaDB.** These commit each change on its own, so the check cannot lock the tables for
+the whole run: stop writes to the app while this migration runs. Each table is checked again right
+before its `organization_id` is added. If a row arrived after the first check, the run stops there and
+the message adds `On MySQL and MariaDB, the changes this revision made before this table stay`. A row
+written in the instant between that check and the column gets `organization_id = 0`, and the run stops
+at the foreign key with `Error: Migration failed: IntegrityError: ...`. Either way the database is
+part-way: the organizations tables exist and some tables have the column, but `alembic_version` still
+names the previous revision, so `panther migration:rollback` does not undo it. Restore the backup you
+took before the run. Without one, undo by hand what the upgrade did before it stopped: read the upgrade
+from the top to the line that stopped it, and reverse each step in reverse order (drop the
+`organization_id` columns and their indexes and foreign keys, then the tables it created). Then delete
+the revision and use the backfill, as above.
 
 ### Could not reach the database
 

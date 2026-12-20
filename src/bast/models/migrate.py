@@ -564,21 +564,37 @@ class OrganizationsEmptyCheckOp(alembic_ops.MigrateOperation):
         return ("check_organizations_empty", self.tables)
 
 
+# Rendered into the checks below: one SELECT of a constant, at most one row, from the table (SQL Server reads it
+# `WITH (TABLOCK, HOLDLOCK)`, a shared table lock held to the end of the run's transaction).
+_ROW_QUERY = (
+    "sa.select(sa.literal_column('1')).select_from({table})"
+    ".with_hint({table}, 'WITH (TABLOCK, HOLDLOCK)', 'mssql').limit(1)"
+)
+
+
 @renderers.dispatch_for(OrganizationsEmptyCheckOp)
 def _render_organizations_empty_check(autogen_context: Any, op: OrganizationsEmptyCheckOp) -> list[str]:
     autogen_context.imports.add("from alembic.util import CommandError")
     # As `_render_public_id_repeats_check`: no indentation here, Mako's printer indents after a line ending in `:`.
-    # One expression, no nested block: the printer ends a block only at a blank line.
+    # No nested block: the printer ends a block only at a blank line. PostgreSQL locks the tables against writes
+    # (SHARE MODE, held to the end of the run's transaction) before reading them, SQL Server as it reads them.
     return [
         "# Bast: stop, before any change, if a table turning organizations on needs to be empty has a row",
         "bast_bind = op.get_bind()",
         "bast_inspector = sa.inspect(bast_bind)",
-        "bast_filled = [",
-        "    name",
+        "bast_tables = [",
+        "    ((schema + '.' if schema else '') + name, sa.table(name, schema=schema))",
         f"    for name, schema in {op.tables!r}",
         "    if bast_inspector.has_table(name, schema=schema)",
-        "    and bast_bind.execute(sa.select(sa.literal(1)).select_from(sa.table(name, schema=schema)).limit(1)).first()",
-        "    is not None",
+        "]",
+        "if bast_tables and bast_bind.dialect.name == 'postgresql':",
+        "op.execute('LOCK TABLE ' + ', '.join(bast_bind.dialect.identifier_preparer.format_table(table) "
+        "for _, table in bast_tables) + ' IN SHARE MODE')",
+        "",
+        "bast_filled = [",
+        "    name",
+        "    for name, table in bast_tables",
+        f"    if bast_bind.execute({_ROW_QUERY.format(table='table')}).first() is not None",
         "]",
         "if bast_filled:",
         f"raise CommandError('Tables with rows: ' + ', '.join(bast_filled) + '. ' + {_ORGANIZATIONS_EMPTY_GUIDE!r})",
@@ -587,24 +603,79 @@ def _render_organizations_empty_check(autogen_context: Any, op: OrganizationsEmp
     ]
 
 
+class OrganizationTableEmptyCheckOp(alembic_ops.MigrateOperation):
+    """Stop the upgrade if `table` has a row, right before its `organization_id` is added. MySQL and MariaDB commit
+    each DDL statement on its own and lock nothing between the first check (`OrganizationsEmptyCheckOp`) and a
+    later table's ADD COLUMN, so a row written meanwhile would get the column's implicit default; checked again
+    here, that window is one statement wide. Rendered as plain Alembic and SQLAlchemy code."""
+
+    def __init__(self, table: str, schema: str | None) -> None:
+        self.table = table
+        self.schema = schema
+
+    def reverse(self) -> alembic_ops.MigrateOperation:
+        raise NotImplementedError("an organizations emptiness check has no reverse: the downgrade needs none")
+
+    def to_diff_tuple(self) -> tuple[Any, ...]:
+        return ("check_organization_table_empty", self.table, self.schema)
+
+
+_ORGANIZATIONS_PARTLY_RUN = (
+    " On MySQL and MariaDB, the changes this revision made before this table stay: see "
+    "'The organizations revision finds rows' in the CLI troubleshooting guide."
+)
+
+
+@renderers.dispatch_for(OrganizationTableEmptyCheckOp)
+def _render_organization_table_empty_check(autogen_context: Any, op: OrganizationTableEmptyCheckOp) -> list[str]:
+    autogen_context.imports.add("from alembic.util import CommandError")
+    name = f"{op.schema}.{op.table}" if op.schema else op.table
+    message = f"Tables with rows: {name}. {_ORGANIZATIONS_EMPTY_GUIDE}{_ORGANIZATIONS_PARTLY_RUN}"
+    return [
+        f"# Bast: check {name} is still empty right before its organization_id (MySQL commits each change on its own)",
+        f"bast_table = sa.table({op.table!r}, schema={op.schema!r})",
+        f"if op.get_bind().execute({_ROW_QUERY.format(table='bast_table')}).first() is not None:",
+        f"raise CommandError({message!r})",
+        "",
+        "",
+    ]
+
+
 def _organization_column_adds(operations: list[Any]) -> list[alembic_ops.AddColumnOp]:
     found: list[alembic_ops.AddColumnOp] = []
     for op in operations:
-        if type(op) is alembic_ops.AddColumnOp and op.column.name == ORGANIZATION_COLUMN:
+        if _is_organization_add(op):
             found.append(op)
         elif isinstance(op, alembic_ops.OpContainer):
             found.extend(_organization_column_adds(op.ops))
     return found
 
 
+def _is_organization_add(op: Any) -> bool:
+    return type(op) is alembic_ops.AddColumnOp and op.column.name == ORGANIZATION_COLUMN
+
+
 def _as_guarded(operations: list[Any]) -> list[Any]:
-    """`operations` with each `add_column` of `organization_id` an `OrganizationColumnAddOp`, in place."""
+    """`operations` with each `add_column` of `organization_id` an `OrganizationColumnAddOp`, right after an
+    `OrganizationTableEmptyCheckOp` of its table: a table's ops (`ModifyTableOps`) are split there, the check
+    between the two parts, as an op inside them would render within a batch block."""
+    guarded: list[Any] = []
     for op in operations:
-        if type(op) is alembic_ops.AddColumnOp and op.column.name == ORGANIZATION_COLUMN:
+        if _is_organization_add(op):
+            guarded += [OrganizationTableEmptyCheckOp(op.table_name, op.schema), op]
             op.__class__ = OrganizationColumnAddOp  # every attribute kept (it adds none), whatever Alembic's version
-        elif isinstance(op, alembic_ops.OpContainer):
-            _as_guarded(op.ops)
-    return operations
+        elif isinstance(op, alembic_ops.ModifyTableOps) and any(_is_organization_add(o) for o in op.ops):
+            at = next(i for i, o in enumerate(op.ops) if _is_organization_add(o))
+            if at:
+                guarded.append(alembic_ops.ModifyTableOps(op.table_name, op.ops[:at], schema=op.schema))
+            add = cast(alembic_ops.AddColumnOp, op.ops[at])
+            guarded.append(OrganizationTableEmptyCheckOp(add.table_name, add.schema))
+            add.__class__ = OrganizationColumnAddOp
+            op.ops = op.ops[at:]
+            guarded.append(op)
+        else:
+            guarded.append(op)
+    return guarded
 
 
 def guard_organization_columns(connection: Connection, directives: list[Any]) -> list[str]:
@@ -634,9 +705,10 @@ def guard_organization_columns(connection: Connection, directives: list[Any]) ->
 
 
 def _has_a_row(connection: Connection, name: str, schema: str | None) -> bool:
-    from sqlalchemy import literal, select, table
+    from sqlalchemy import Integer, literal_column, select, table
 
-    return connection.execute(select(literal(1)).select_from(table(name, schema=schema)).limit(1)).first() is not None
+    query = select(literal_column("1", Integer)).select_from(table(name, schema=schema)).limit(1)
+    return connection.execute(query).first() is not None
 
 
 _AI_LIMITS = "bast_ai_limits"

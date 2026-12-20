@@ -1,8 +1,8 @@
 """Turning `organizations` on in a project that already has rows (Review Focus 5).
 
 `panther migration:create` refuses to add `organization_id` to existing tables that have rows (or
-when `users` has one) and points to `panther organizations:backfill`, whose migration moves every row, API key and user into one
-organization (and whose downgrade restores the app-wide state). The project is a directory with
+when `users` has one) and points to `panther organizations:backfill`, whose migration moves every
+row, API key and user into one organization (and whose downgrade restores the app-wide state). The project is a directory with
 `config/app.py`, its own models and an app module; the switch from `["database", "auth"]` to
 `["database", "auth", "organizations"]` rewrites `config/app.py`. SQLite file, or Postgres with
 `TEST_DATABASE_URL`.
@@ -725,3 +725,78 @@ def test_no_check_when_organizations_add_no_column_to_an_existing_table(project_
     _ok("migration:create", "-m", "initial")
     (revision,) = _revisions(project_db)
     assert "organizations:backfill" not in revision.read_text()
+
+
+def test_allow_drop_tables_drops_user_roles_on_the_empty_path(project_db: Path) -> None:
+    """`user_roles` has no model once organizations are on: kept by default, dropped when asked, as any such table."""
+    _migrated_without_rows()
+    _set_features(project_db, WITH)
+    created = _ok("migration:create", "-m", "orgs", "--allow-drop-tables")
+    assert "WARNING: this migration drops data: table user_roles" in created.output
+    _ok("migration:run")
+    assert "user_roles" not in _tables()
+    assert "organizations" in _tables()
+
+
+def _after_the_check(project: Path, code: str) -> None:
+    """Put `code`, one line, in the organizations revision's upgrade right after its first emptiness check."""
+    (revision,) = [path for path in _revisions(project) if "bast_filled" in path.read_text()]
+    lines = revision.read_text().splitlines(keepends=True)
+    at = next(i for i, line in enumerate(lines) if "', '.join(bast_filled)" in line)
+    lines.insert(at + 1, f"    {code}\n")
+    revision.write_text("".join(lines))
+
+
+def test_each_table_is_checked_again_right_before_its_column(project_db: Path) -> None:
+    """MySQL and MariaDB commit each change on its own, so a row can come between the first check and a table's
+    ADD COLUMN: each table is checked again right before its column, and the run stops there."""
+    _migrated_without_rows()
+    _set_features(project_db, WITH)
+    _ok("migration:create", "-m", "orgs")
+    _after_the_check(
+        project_db,
+        'op.execute("INSERT INTO customers (name, email, created_at, updated_at) '
+        "VALUES ('Ann', 'ann@x.io', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)\")",
+    )
+    version = _alembic_version()
+    ran = invoke("migration:run")
+    assert ran.exit_code == 1, ran.output
+    assert "Error: Tables with rows: customers. This revision turns organizations on for empty tables only." in ran.output
+    assert "panther organizations:backfill --name <organization name>" in ran.output
+    assert "Traceback" not in ran.output
+    if _conn_dialect() not in ("mysql", "mariadb"):  # one transaction: nothing of the run is left
+        assert _alembic_version() == version
+        assert "organization_id" not in _columns("customers")
+
+
+_HELD_LOCKS = {
+    "postgresql": (
+        "SELECT c.relname FROM pg_locks l JOIN pg_class c ON c.oid = l.relation "
+        "WHERE l.pid = pg_backend_pid() AND l.mode = 'ShareLock'"
+    ),
+    "mssql": (
+        "SELECT OBJECT_NAME(resource_associated_entity_id) FROM sys.dm_tran_locks "
+        "WHERE request_session_id = @@SPID AND resource_type = 'OBJECT' AND request_mode = 'S'"
+    ),
+}
+
+
+def test_the_check_locks_the_tables_it_checks_until_the_run_ends(project_db: Path) -> None:
+    """PostgreSQL and SQL Server: the checked tables stay locked against writes from the check to the end of the
+    run's transaction, so no row can come between the check and the ADD COLUMN."""
+    dialect = _conn_dialect()
+    if dialect not in _HELD_LOCKS:
+        pytest.skip(f"no table lock on {dialect}")
+    _migrated_without_rows()
+    _set_features(project_db, WITH)
+    _ok("migration:create", "-m", "orgs")
+    _after_the_check(
+        project_db,
+        "raise CommandError('locked: ' + ','.join(sorted(str(r[0]) for r in op.get_bind().execute(sa.text("
+        f"{_HELD_LOCKS[dialect]!r})))))",
+    )
+    ran = invoke("migration:run")
+    assert ran.exit_code == 1, ran.output
+    assert "locked: " in ran.output, ran.output
+    locked = set(ran.output.split("locked: ", 1)[1].strip().split(","))
+    assert {"customers", "invoices", "api_keys", "users", "user_roles"} <= locked, ran.output

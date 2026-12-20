@@ -533,8 +533,13 @@ warning on standard error, one line per column: nothing fills the rows already t
 WARNING: existing rows need a value for column users.bio: give it a database default or fill it in the revision
 ```
 
-If you turned on `organizations` in a project whose tables already have rows, the command refuses
-(exit code 2) and points to [`organizations:backfill`](#organizationsbackfill). If the database is
+If you turned on `organizations` in a project whose tables already exist, the command checks them. It
+refuses (exit code 2) and points to [`organizations:backfill`](#organizationsbackfill) if any table
+that gains `organization_id`, or `users` or `user_roles`, has a row. When all of them are empty it
+writes the ordinary revision. The revision's upgrade checks those tables again before it changes
+anything, and stops if one has a row, because the database it runs on may not be the one it was
+written against. See
+[An app with no data](../how-to/add-organizations.md#an-app-with-no-data). If the database is
 behind:
 
 ```text
@@ -636,8 +641,8 @@ panther organizations:backfill --name NAME [--slug SLUG]
 
 **Needs the `database` and `organizations` features.** It is for a project that already has data
 and is turning `organizations` on: [`migration:create`](#migrationcreate) refuses to add
-`organization_id` to tables that have rows and points here. The command writes the migration; it
-does not run it.
+`organization_id` to tables that have rows (or when `users` or `user_roles` has one) and points
+here. An app with no rows needs no backfill. The command writes the migration; it does not run it.
 
 ```text
 $ panther organizations:backfill --name "Acme Inc"

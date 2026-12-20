@@ -379,7 +379,7 @@ def main(ctx: click.Context, app_spec: str | None) -> None:
 @click.pass_context
 def migration_create(ctx: click.Context, message: str | None, allow_drop_tables: bool) -> None:
     """Write a migration for the changes in your models."""
-    spec, _ = _database_app(ctx)
+    spec, app = _database_app(ctx)
     from alembic import command
     from alembic.util.exc import CommandError
     from sqlalchemy.exc import SQLAlchemyError
@@ -387,12 +387,15 @@ def migration_create(ctx: click.Context, message: str | None, allow_drop_tables:
     directory = Path.cwd() / MIGRATIONS_DIR
     _scaffold(directory)
     config = _alembic_config(spec, skip_empty=True, allow_drop_tables=allow_drop_tables)
-    from bast.models.migrate import unfilled_columns
+    from bast.models.migrate import guard_organization_columns, unfilled_columns
 
     unfilled: list[str] = []
 
     def find_unfilled(context: Any, revision: Any, directives: list[Any]) -> None:
-        # Alembic runs this before env.py's own hook, so every project gets the warning, whatever its env.py.
+        # Alembic runs this before env.py's own hook, so every project gets these, whatever its env.py: tables
+        # gaining `organization_id` must be empty (else the backfill), and the warning about unfilled columns.
+        if "organizations" in app.features and guard_organization_columns(context.connection, directives):
+            raise BackfillNeeded()
         unfilled[:] = unfilled_columns(directives)
 
     try:

@@ -236,11 +236,28 @@ Error: Turning on organizations for existing tables needs a backfill: run 'panth
 ```
 
 **Cause.** `organizations` is on, and `migration:create` would add `organization_id` to a table
-that already exists (it may hold rows, and the column cannot be empty).
+that already exists. That table, `users` or `user_roles` has a row. A row needs an organization, a
+user needs a membership, and an app-wide role would be lost. When all of them are empty, the command
+writes the ordinary revision instead.
 
 **Fix.** Run `panther organizations:backfill --name "Your organization"`, review the migration it
 writes and run `panther migration:run`. See
 [Add organizations to an existing app](../how-to/add-organizations.md). This exits with code 2.
+
+### The organizations revision finds rows
+
+```text
+Error: Tables with rows: customers. This revision turns organizations on for empty tables only. Delete it and run `panther organizations:backfill --name <organization name>` instead.
+```
+
+**Cause.** `migration:create` wrote the revision that turns `organizations` on while the tables were
+empty. The database it runs on now has rows in the tables it names: another database (staging,
+production), or rows added since. The upgrade checks before it changes anything, so the database is
+as it was. `migration:run` exits with code 1.
+
+**Fix.** Delete that revision from `migrations/versions/`, run
+`panther organizations:backfill --name "Your organization"`, and run `panther migration:run`. See
+[Add organizations to an existing app](../how-to/add-organizations.md).
 
 ### Could not reach the database
 

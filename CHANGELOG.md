@@ -491,6 +491,15 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Fixed
 
+- **`migration:create` turns `organizations` on for an app whose tables hold no rows** (17tnw2bv7xa). It refused
+  every `organization_id` added to an existing table and pointed to `organizations:backfill`, whose migration
+  creates an organization the app does not want, though the docs said the refusal was for tables that have rows.
+  It now counts them: when every table gaining `organization_id`, and `users` and `user_roles`, is empty, it writes
+  the ordinary revision, whose upgrade first checks those tables again and stops before any change if one has a
+  row (the database it runs on may not be the one it was written against). With a row in any of them it still
+  refuses, exit code 2. This works with every project's `migrations/env.py`, including one scaffolded before the
+  fix: nothing to edit. `user_roles` stays (`--allow-drop-tables` drops it). See [Add organizations to an app with
+  no data](https://bast.readthedocs.io/en/latest/how-to/add-organizations/#an-app-with-no-data).
 - **A tenant row can no longer link to another organization's membership or invitation** (17tnw2bux86). A
   belongs-to from a tenant model to a global model whose rows each belong to one organization (it declares an
   `organization_id` or a belongs-to `Organization`: `Membership`, `Invitation`, an app's own) was saved whatever

@@ -3,11 +3,13 @@
 The `organizations` feature gives every row an `organization_id` and confines each request to one
 organization. On a project that already has data, turning it on is a data migration: the existing rows
 and users have to go into an organization. `panther organizations:backfill` writes that migration. This
-page runs it from start to finish.
+page runs it from start to finish. A project whose tables hold no rows yet needs no backfill: see
+[An app with no data](#an-app-with-no-data).
 
 ## Before you start
 
-- An app with `database`, `auth` and rows in its tables, with migrations applied (`migration:run`
+- An app with `database`, `auth` and rows in its tables (with none, see [An app with no data](#an-app-with-no-data)),
+  with migrations applied (`migration:run`
   reports `Migrated to head`).
 - **A backup of the database.** The migration changes every tenant table and drops the `user_roles`
   table. On MySQL and MariaDB it cannot be rolled back part-way, and the command warns you.
@@ -73,6 +75,38 @@ page runs it from start to finish.
       `panther users:grant EMAIL ROLE --organization SLUG`. `POST /api/auth/roles` is gone in this mode.
     - Policies need no change: another organization's rows are `404` before any policy runs.
 
+## An app with no data
+
+An app that has migrations but has never held rows (nothing deployed yet, or every row deleted) turns the
+feature on with the ordinary commands. There is no organization to create and nothing to move.
+
+1. **Turn the feature on** in `config/app.py`, as in step 1 above.
+
+2. **Write the migration:**
+
+    ```sh
+    panther migration:create -m "organizations"
+    ```
+
+    `migration:create` checks the tables first. Every table that gains `organization_id` (your tenant
+    models' and `api_keys`) must be empty, and so must `users` and `user_roles`. If one has a row, it
+    refuses with exit code 2 and points to the backfill, as in step 2 above. Otherwise it writes the
+    ordinary revision: it creates the organizations tables and adds a `NOT NULL organization_id` to the
+    existing ones. The `user_roles` table stays, empty and unused; `migration:create --allow-drop-tables`
+    drops it.
+
+3. **Read the migration.** Its upgrade starts with a check, written by Bast, that the same tables are
+   still empty. A database that has rows by the time the revision runs, such as staging or production,
+   stops there with nothing changed:
+
+    ```text
+    Error: Tables with rows: customers. This revision turns organizations on for empty tables only. Delete it and run `panther organizations:backfill --name <organization name>` instead.
+    ```
+
+    Then delete the revision and follow the [steps](#steps) above for that database.
+
+4. **Run it:** `panther migration:run`. Then update what talks to the app, as in step 6 above.
+
 ## Manage members afterwards
 
 Owners and admins list the members of an organization with `POST /api/auth/members/list` and remove one with
@@ -100,7 +134,8 @@ header the same call returns an empty list.
 
 | What you see | Cause and fix |
 |---|---|
-| `migration:create` exits with code 2 and names the backfill | Expected. Run `panther organizations:backfill` instead |
+| `migration:create` exits with code 2 and names the backfill | Expected when a table has rows. Run `panther organizations:backfill` instead |
+| `migration:run` stops with `Tables with rows: ...` | The revision was written for empty tables, and this database has rows. Delete it and run the backfill |
 | `Target database is not up to date. Run panther migration:run first.` | Apply the earlier migrations before writing the backfill |
 | The data is there but the API returns nothing | The request has no `X-Organization` header, or names another organization |
 | 403 `You are not a member of this organization` | The user is not a member of the organization in the header |

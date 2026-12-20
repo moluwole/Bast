@@ -1,7 +1,7 @@
 """Turning `organizations` on in a project that already has rows (Review Focus 5).
 
-`panther migration:create` refuses to add `organization_id` to existing tables and points to
-`panther organizations:backfill`, whose migration moves every row, API key and user into one
+`panther migration:create` refuses to add `organization_id` to existing tables that have rows (or
+when `users` has one) and points to `panther organizations:backfill`, whose migration moves every row, API key and user into one
 organization (and whose downgrade restores the app-wide state). The project is a directory with
 `config/app.py`, its own models and an app module; the switch from `["database", "auth"]` to
 `["database", "auth", "organizations"]` rewrites `config/app.py`. SQLite file, or Postgres with
@@ -593,3 +593,135 @@ def test_backfill_migration_imports_nothing_from_bast(project_db: Path) -> None:
     assert "import bast" not in source
     ran = _ok("migration:run")  # and it still runs on this database
     assert "Migrated to head" in ran.output
+
+
+# Turning organizations on in a project whose tables hold no rows (17tnw2bv7xa): `migration:create` writes the
+# ordinary revision, whose upgrade checks the tables are still empty before any DDL; tables with rows still need
+# the backfill.
+
+ORG_CHECK = (
+    '    if "organizations" in app.features and _adds_organization_column(upgrade_ops.ops):\n'
+    "        raise BackfillNeeded()\n"
+)
+ORG_COLUMN_WARNING = "existing rows need a value for column customers.organization_id"
+
+
+def _migrated_without_rows() -> None:
+    _ok("migration:create", "-m", "initial")
+    _ok("migration:run")
+
+
+def _insert_customer() -> None:
+    _in_database(
+        _url(),
+        lambda conn: conn.execute(
+            text(
+                "INSERT INTO customers (name, email, created_at, updated_at) "
+                "VALUES ('Ann', 'ann@x.io', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+            )
+        ),
+    )
+
+
+def _register(organization_name: str | None = None) -> int:
+    async def go(client: httpx.AsyncClient) -> int:
+        body = {"email": "ada@example.com", "password": PASSWORD, "name": "Ada"}
+        if organization_name is not None:
+            body["organization_name"] = organization_name
+        r = await client.post("/api/auth/register", json=body)
+        return r.status_code
+
+    return _http(go)
+
+
+def _alembic_version() -> list[tuple[Any, ...]]:
+    return _rows("SELECT version_num FROM alembic_version")
+
+
+def _assert_turned_on_without_a_backfill(project: Path) -> None:
+    revisions = _revisions(project)
+    created = _ok("migration:create", "-m", "orgs")
+    assert len(_revisions(project)) == len(revisions) + 1
+    assert BACKFILL_NEEDED not in created.output
+    assert "organization_id" not in created.output, created.output  # no "existing rows need a value" warning
+    _ok("migration:run")
+    for table in ("customers", "invoices", "api_keys"):
+        assert _columns(table)["organization_id"]["nullable"] is False, table
+    assert {"organizations", "memberships", "user_roles"} <= _tables()  # user_roles is left alone
+    assert _register("Acme") in (200, 201)
+    assert ((1,),) == tuple(_rows("SELECT count(*) FROM memberships"))
+    assert "No changes detected" in _ok("migration:create", "-m", "again").output
+
+
+def test_empty_tables_turn_organizations_on_without_a_backfill(project_db: Path) -> None:
+    _migrated_without_rows()
+    _set_features(project_db, WITH)
+    _assert_turned_on_without_a_backfill(project_db)
+
+
+def test_empty_tables_turn_organizations_on_with_the_env_py_check_of_earlier_builds(project_db: Path) -> None:
+    """A project scaffolded before the fix keeps env.py's inline refusal of every `organization_id` added to an
+    existing table: Bast's own hook runs first and lets the guarded columns past it."""
+    _migrated_without_rows()
+    env = project_db / "migrations" / "env.py"
+    assert ORG_CHECK in env.read_text()
+    _set_features(project_db, WITH)
+    _assert_turned_on_without_a_backfill(project_db)
+
+
+@pytest.mark.parametrize("env", ["scaffolded", "without_the_env_py_check"])
+@pytest.mark.parametrize("rows", ["customer", "user"])
+def test_rows_still_need_a_backfill(project_db: Path, rows: str, env: str) -> None:
+    """A row in a table that gains `organization_id`, or a user (who would be left with no membership): refused
+    as before, whatever the project's env.py."""
+    _migrated_without_rows()
+    if rows == "customer":
+        _insert_customer()
+    else:
+        assert _register() in (200, 201)
+    path = project_db / "migrations" / "env.py"
+    if env == "without_the_env_py_check":
+        path.write_text(path.read_text().replace(ORG_CHECK, ""))
+        assert ORG_CHECK not in path.read_text()
+    _set_features(project_db, WITH)
+    revisions = _revisions(project_db)
+    refused = invoke("migration:create", "-m", "orgs")
+    assert refused.exit_code == 2, refused.output
+    assert BACKFILL_NEEDED in refused.output
+    assert "Traceback" not in refused.output
+    assert _revisions(project_db) == revisions
+
+
+@pytest.mark.parametrize("rows", ["customer", "user"])
+def test_the_revision_refuses_rows_added_before_it_runs(project_db: Path, rows: str) -> None:
+    """Written against empty tables, run where they are not (another database): the upgrade stops before any
+    DDL, names the table and the backfill, and the database is as it was."""
+    _migrated_without_rows()
+    _set_features(project_db, WITH)
+    _ok("migration:create", "-m", "orgs")
+    if rows == "customer":
+        _insert_customer()
+        table = "customers"
+    else:
+        _set_features(project_db, WITHOUT)
+        assert _register() in (200, 201)
+        _set_features(project_db, WITH)
+        table = "users"
+    version = _alembic_version()
+    tables = _tables()
+    ran = invoke("migration:run")
+    assert ran.exit_code == 1, ran.output
+    assert f"Error: Tables with rows: {table}. This revision turns organizations on for empty tables only." in ran.output
+    assert "panther organizations:backfill --name <organization name>" in ran.output
+    assert "Traceback" not in ran.output
+    assert _alembic_version() == version
+    assert _tables() == tables
+    assert "organization_id" not in _columns("customers")
+
+
+def test_no_check_when_organizations_add_no_column_to_an_existing_table(project_db: Path) -> None:
+    """Organizations on from the start: the revision creates tables whole and has no emptiness check."""
+    _set_features(project_db, WITH)
+    _ok("migration:create", "-m", "initial")
+    (revision,) = _revisions(project_db)
+    assert "organizations:backfill" not in revision.read_text()

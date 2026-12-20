@@ -239,6 +239,8 @@ def unfilled_columns(directives: list[Any]) -> list[str]:
 
     def walk(operations: list[Any]) -> None:
         for op in operations:
+            if isinstance(op, OrganizationColumnAddOp):  # the revision checks its table is empty first
+                continue
             if isinstance(op, alembic_ops.AddColumnOp):
                 if not op.column.nullable and op.column.server_default is None:
                     found.append(f"column {op.table_name}.{op.column.name}")
@@ -521,6 +523,120 @@ def check_email_lower(script: Any) -> None:
         )
         if adds and not created:
             container.ops = [EmailLowerCheckOp(table), *container.ops]
+
+
+ORGANIZATION_COLUMN = "organization_id"
+# Tables that must be empty too when `organizations` comes on without a backfill: a user would be left with no
+# membership, and an app-wide role in `user_roles` would be lost (the backfill turns both into memberships).
+_ORGANIZATIONS_ALSO_EMPTY = ("users", "user_roles")
+_ORGANIZATIONS_EMPTY_GUIDE = (
+    "This revision turns organizations on for empty tables only. Delete it and run "
+    "`panther organizations:backfill --name <organization name>` instead."
+)
+
+
+class OrganizationColumnAddOp(alembic_ops.AddColumnOp):
+    """An `add_column` of `organization_id` to a table that exists, written because that table was empty
+    (`guard_organization_columns`); an `OrganizationsEmptyCheckOp` first in the upgrade keeps it so.
+
+    It renders as Alembic's own `add_column` (the renderers dispatch on the class's MRO). Its class name is not
+    `AddColumnOp` on purpose: the env.py of a project scaffolded before 17tnw2bv7xa refuses every op of that exact
+    name adding `organization_id`, and an earlier build's `_unfilled` hook would warn about it, though nothing is
+    there to fill."""
+
+
+class OrganizationsEmptyCheckOp(alembic_ops.MigrateOperation):
+    """Stop the upgrade, before any change, if any of `tables` (`(name, schema)` pairs) exists and has a row: the
+    revision adds `NOT NULL organization_id` to tables that were empty when it was written, and the database it runs
+    on may not be the one it was written against. One Alembic `CommandError` naming the tables, never a value
+    (migration output ends up in CI and deploy logs), then the way to the backfill. Rendered as plain Alembic and
+    SQLAlchemy code (`_render_organizations_empty_check`): a revision imports nothing from Bast."""
+
+    def __init__(self, tables: tuple[tuple[str, str | None], ...]) -> None:
+        self.tables = tables
+
+    def reverse(self) -> alembic_ops.MigrateOperation:
+        # `guard_organization_columns` adds it to an upgrade after autogenerate has made the downgrade, so nothing
+        # reverses it; the downgrade drops the columns and needs none.
+        raise NotImplementedError("an organizations emptiness check has no reverse: the downgrade needs none")
+
+    def to_diff_tuple(self) -> tuple[Any, ...]:
+        return ("check_organizations_empty", self.tables)
+
+
+@renderers.dispatch_for(OrganizationsEmptyCheckOp)
+def _render_organizations_empty_check(autogen_context: Any, op: OrganizationsEmptyCheckOp) -> list[str]:
+    autogen_context.imports.add("from alembic.util import CommandError")
+    # As `_render_public_id_repeats_check`: no indentation here, Mako's printer indents after a line ending in `:`.
+    # One expression, no nested block: the printer ends a block only at a blank line.
+    return [
+        "# Bast: stop, before any change, if a table turning organizations on needs to be empty has a row",
+        "bast_bind = op.get_bind()",
+        "bast_inspector = sa.inspect(bast_bind)",
+        "bast_filled = [",
+        "    name",
+        f"    for name, schema in {op.tables!r}",
+        "    if bast_inspector.has_table(name, schema=schema)",
+        "    and bast_bind.execute(sa.select(sa.literal(1)).select_from(sa.table(name, schema=schema)).limit(1)).first()",
+        "    is not None",
+        "]",
+        "if bast_filled:",
+        f"raise CommandError('Tables with rows: ' + ', '.join(bast_filled) + '. ' + {_ORGANIZATIONS_EMPTY_GUIDE!r})",
+        "",
+        "",
+    ]
+
+
+def _organization_column_adds(operations: list[Any]) -> list[alembic_ops.AddColumnOp]:
+    found: list[alembic_ops.AddColumnOp] = []
+    for op in operations:
+        if type(op) is alembic_ops.AddColumnOp and op.column.name == ORGANIZATION_COLUMN:
+            found.append(op)
+        elif isinstance(op, alembic_ops.OpContainer):
+            found.extend(_organization_column_adds(op.ops))
+    return found
+
+
+def _as_guarded(operations: list[Any]) -> list[Any]:
+    """`operations` with each `add_column` of `organization_id` an `OrganizationColumnAddOp`, in place."""
+    for op in operations:
+        if type(op) is alembic_ops.AddColumnOp and op.column.name == ORGANIZATION_COLUMN:
+            op.__class__ = OrganizationColumnAddOp  # every attribute kept (it adds none), whatever Alembic's version
+        elif isinstance(op, alembic_ops.OpContainer):
+            _as_guarded(op.ops)
+    return operations
+
+
+def guard_organization_columns(connection: Connection, directives: list[Any]) -> list[str]:
+    """Turning `organizations` on adds `organization_id` to tables that exist: allowed while they and the users
+    tables are empty (17tnw2bv7xa), else the existing rows need `panther organizations:backfill`.
+
+    Returns the tables (of those, and `users` and `user_roles` where they exist) that have a row, leaving
+    `directives` as they are: the caller refuses. When none has, each such `add_column` becomes an
+    `OrganizationColumnAddOp` and an `OrganizationsEmptyCheckOp` goes first in the upgrade, which checks the same
+    tables again when it runs. Call it only with `organizations` on, from `panther migration:create`'s own hook,
+    which Alembic runs before every project's env.py (whose own refusal it so gets past)."""
+    inspector = sa_inspect(connection)
+    for script in directives:
+        for container in script.upgrade_ops_list:
+            adds = _organization_column_adds(container.ops)
+            if not adds:
+                continue
+            schemas = {op.schema for op in adds}
+            tables = [(op.table_name, op.schema) for op in adds]
+            tables += [(name, schema) for schema in sorted(schemas, key=str) for name in _ORGANIZATIONS_ALSO_EMPTY]
+            tables = [pair for pair in dict.fromkeys(tables) if inspector.has_table(pair[0], schema=pair[1])]
+            filled = [name for name, schema in tables if _has_a_row(connection, name, schema)]
+            if filled:
+                return filled
+            container.ops = [OrganizationsEmptyCheckOp(tuple(tables)), *_as_guarded(container.ops)]
+    return []
+
+
+def _has_a_row(connection: Connection, name: str, schema: str | None) -> bool:
+    from sqlalchemy import literal, select, table
+
+    return connection.execute(select(literal(1)).select_from(table(name, schema=schema)).limit(1)).first() is not None
 
 
 _AI_LIMITS = "bast_ai_limits"

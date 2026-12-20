@@ -496,3 +496,41 @@ def test_a_dropped_foreign_key_column_comes_back_as_a_bast_id() -> None:
     code = _downgrade_of_dropping("postgresql", Column("owner_id", Integer, ForeignKey(users.c.id)))
     line = next(line for line in code.splitlines() if "sa.Column('owner_id'" in line)
     assert "sa.BigInteger().with_variant(sa.Integer(), 'sqlite')" in line, line
+
+
+def _downgrade_of_dropping_table(dialect: str, *columns: Any) -> str:
+    """As `_downgrade_of_dropping`, for a table `things` that `dialect` reflects with exactly `columns`."""
+    from alembic.autogenerate import render_python_code
+    from alembic.operations import ops
+
+    from bast.models.migrate import portable_rollbacks, render_item
+
+    upgrade = ops.UpgradeOps(ops=[ops.DropTableOp.from_table(Table("things", MetaData(), *columns))])
+    script = ops.MigrationScript("rev", upgrade, upgrade.reverse())
+    portable_rollbacks([script], features=frozenset({"database"}), public_ids="uid", dialect=dialect)
+    assert script.downgrade_ops is not None
+    return render_python_code(script.downgrade_ops, render_item=render_item)
+
+
+@pytest.mark.parametrize("dialect", ["mssql", "postgresql"])
+def test_an_identity_key_comes_back_as_a_bast_id_that_counts_on_every_database(dialect: str) -> None:
+    """SQL Server (and a PostgreSQL identity column) reflects an id's counting as an `Identity`, which SQLAlchemy keeps
+    as the column's database default. The rollback gives the id Bast's own counting instead, as Bast's tables have."""
+    from sqlalchemy import BigInteger, Identity
+
+    code = _downgrade_of_dropping_table(dialect, Column("id", BigInteger, Identity(start=1, increment=1), primary_key=True))
+    line = next(line for line in code.splitlines() if "sa.Column('id'" in line)
+    assert "sa.BigInteger().with_variant(sa.Integer(), 'sqlite')" in line, line
+    assert "Identity" not in line and "server_default" not in line, line
+    assert "sqlite_autoincrement=True" in code, code
+
+
+def test_an_identity_column_that_is_not_the_key_is_refused_by_name() -> None:
+    from sqlalchemy import BigInteger, Identity
+
+    from bast.models.migrate import UnportableRollback
+
+    with pytest.raises(UnportableRollback, match=r"things\.seq"):
+        _downgrade_of_dropping_table(
+            "mssql", Column("id", Integer, primary_key=True), Column("seq", BigInteger, Identity(start=1, increment=1))
+        )

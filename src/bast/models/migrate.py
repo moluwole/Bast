@@ -30,6 +30,7 @@ from sqlalchemy import (
     DateTime,
     DefaultClause,
     Float,
+    Identity,
     Index,
     Integer,
     MetaData,
@@ -1757,7 +1758,17 @@ def _portable_column(
             "yourself, or change it to a type a Bast field uses in an earlier revision first."
         )
     column.type = found
-    if column.server_default is not None:
+    if isinstance(column.server_default, Identity) or column.identity is not None:
+        # SQL Server reflects an id's counting as an `Identity`, which SQLAlchemy keeps as its database default too.
+        if not (column.primary_key and found is ID_TYPE):
+            raise UnportableRollback(
+                f"Cannot write the rollback of dropping {table}.{column.name}: it counts by itself (an identity column) "
+                "but is not its table's id, and a Bast field never does. Drop it in a revision you write yourself."
+            )
+        column.server_default = None
+        column.identity = None
+        column.autoincrement = True  # Bast's own counting for an id, on every database
+    elif column.server_default is not None:
         column.server_default = _bast_default(column, table, found)
 
 

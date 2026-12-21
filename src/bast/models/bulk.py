@@ -19,8 +19,10 @@ module enforces them itself, before the statement:
   with the acting user unless the values set it.
 
 Refused outright (ConfigurationError), because their every write must be recorded row by row and one statement does
-not say which rows it wrote: a `bast.ChangeLogged` model, an append-only model, and a model with realtime subscriptions.
-A query with `order_by` or `limit` is refused too: an UPDATE with a LIMIT is not portable.
+not say which rows it wrote: a `bast.ChangeLogged` model, an append-only model, a model with realtime subscriptions,
+and, on a searchable model, values touching a field its search entry holds (`Meta.search` text, filters, facets).
+Values touching none leave every entry as it is, so the search layer's bulk-write warning is not logged for them
+(`SEARCH_SAFE`). A query with `order_by` or `limit` is refused too: an UPDATE with a LIMIT is not portable.
 
 Pending changes in the session are flushed first, through the flush's checks. Records of the model already loaded in
 the session read the new values afterwards (`synchronize_session="fetch"`). A value the database refuses (a unique
@@ -45,6 +47,9 @@ if TYPE_CHECKING:
     from bast.models.base import Model
     from bast.models.query import Query
 
+SEARCH_SAFE: Final = "bast_search_safe"
+"""The execution option `update()` sets once it checked its values leave every search entry as it is: the search
+layer's warning about bulk writes (`bast.search.indexing`) is not logged for such a statement."""
 NOT_UPDATED: Final[frozenset[str]] = frozenset({"id", "created_at", "updated_at", "organization_id", "is_deleted"})
 """Columns `update()` never sets: generated ones, the organization, and the soft-delete flag (`soft_delete()`)."""
 
@@ -75,7 +80,7 @@ async def update_rows(query: "Query[Any]", values: dict[str, Any]) -> int:
         update(model)
         .where(*query._scoped_conditions(ctx))  # pyright: ignore[reportPrivateUsage]
         .values(**written)
-        .execution_options(synchronize_session="fetch")
+        .execution_options(synchronize_session="fetch", **{SEARCH_SAFE: True})
     )
     try:
         result = cast("CursorResult[Any]", await ctx.session.execute(statement))
@@ -102,10 +107,29 @@ def _refuse_model(query: "Query[Any]", values: dict[str, Any]) -> None:
         raise ConfigurationError(
             f"{name} has realtime subscriptions: update() would publish no change; save each record"
         )
+    search = model.__bast__.search
+    if search is not None:
+        held = {field for field, _ in search.text} | set(search.filters) | set(search.facets)
+        touched = sorted(_search_columns(model, held) & set(values))
+        if touched:
+            raise ConfigurationError(
+                f"{name}.{touched[0]} is in its search entry: update() would leave the entry stale; save each record"
+            )
     if query._ordering:  # pyright: ignore[reportPrivateUsage]
         raise ConfigurationError("update() takes no order_by: it writes every matching row")
     if query._limit is not None:  # pyright: ignore[reportPrivateUsage]
         raise ConfigurationError("update() takes no limit: it writes every matching row")
+
+
+def _search_columns(model: type["Model"], held: set[str]) -> set[str]:
+    """The fields `held` names (`Meta.search`), as `update()` takes them: a belongs-to's name stands for its
+    `<name>_id`."""
+    columns = set(held)
+    for name in held:
+        relation = model.__bast__.relations.get(name)
+        if relation is not None and relation.column is not None:
+            columns.add(relation.column)
+    return columns
 
 
 def _value(model: type["Model"], name: str, value: Any) -> Any:

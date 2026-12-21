@@ -411,9 +411,7 @@ async def test_a_failing_hook_is_logged_and_audited_and_the_answer_stands(
 # --- where it runs, what it writes --------------------------------------------------------------------------------
 
 
-async def test_a_page_runs_the_hook_as_the_signed_in_member(
-    tmp_path: Path, fresh_process: None, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_a_page_runs_the_hook_as_the_signed_in_member(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from tests.views.support import browser, built_app, make_world, sign_in
 
     monkeypatch.chdir(tmp_path)  # the pages' templates and static files are written to the working directory

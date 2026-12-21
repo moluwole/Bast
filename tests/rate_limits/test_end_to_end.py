@@ -368,3 +368,13 @@ async def test_a_scope_is_one_budget_across_actions_and_doors(serve: Served) -> 
     refused = await client.post("/api/rl/complete")
     assert refused.status_code == 429, refused.text
     assert (await client.post("/api/rl/step")).status_code == 429
+
+
+async def test_graphql_batching_counts_each_scoped_field(serve: Served) -> None:
+    define_onboarding()
+    client = await serve()
+    query = "mutation { a: rlUpdateStep b: rlComplete c: rlUpdateStep d: rlComplete }"
+    response = await client.post("/graphql", json={"query": query})
+    assert response.status_code == 200, response.text
+    by_field = {error["path"][0]: error["extensions"]["code"] for error in response.json()["errors"]}
+    assert by_field == {"d": "rate_limited"}  # three calls in all, across the two actions

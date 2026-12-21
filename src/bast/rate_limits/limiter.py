@@ -308,13 +308,15 @@ class Limiter:
         return (limit.fail or self._config.fail) == "closed"
 
     async def _audit(self, call: CallInfo, key: str, limit: RateLimit, *, passed: bool) -> None:
-        """One audit entry for the first refusal per key per period; a failure here is logged, never raised
-        (the refusal stands either way)."""
+        """One audit entry for the first refusal per key per period (per key and action, for a scoped limit); a
+        failure here is logged, never raised (the refusal stands either way)."""
         sink = get_hooks().audit
         if sink is None:
             return
         try:
-            if not await self._config.store.first_refusal(key, limit.period):
+            # A shared (scoped) counter is audited once per action that hits it: each action's first refusal shows.
+            marker = key if limit.scope is None else f"{key}:{call.action}"
+            if not await self._config.store.first_refusal(marker, limit.period):
                 return
             # No inputs: they may hold the very values (an email) the limiter keeps only as digests; only the marker
             # of a limit passed to the action. No credential name either: an action call does not carry the MCP

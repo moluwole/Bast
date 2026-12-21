@@ -128,6 +128,7 @@ def resolve_table(
         if limits:
             table[spec.name] = limits
     _check_scopes(table)
+    _check_shared_scopes(table, shared_counters(served))
     return table
 
 
@@ -141,16 +142,35 @@ def _check_scopes(table: Mapping[str, tuple[RateLimit, ...]]) -> None:
                 continue
             seen = first.setdefault(limit.scope, (name, limit))
             other_name, other = seen
-            if (other.count, other.period, other.burst_size, other.parts) != (
-                limit.count,
-                limit.period,
-                limit.burst_size,
-                limit.parts,
-            ):
+            if _counter(other) != _counter(limit):
                 raise ConfigurationError(
                     f"Rate limits in scope {limit.scope!r} differ: {other_name} counts {_described(other)}, "
                     f"{name} counts {_described(limit)}; give every limit in one scope the same rate, burst and by"
                 )
+
+
+def _check_shared_scopes(table: Mapping[str, tuple[RateLimit, ...]], shared: Mapping[str, str]) -> None:
+    """Refuse a limit that `shared` (`sign_in` and Bast's `login`) would count on one counter but that a scope sets
+    apart: in a scope on one action, and outside it (or in another) on the other, the two count apart, and a guesser
+    alternating between them gets twice the budget."""
+    for name, other in shared.items():
+        for limit in table.get(name, ()):
+            for theirs in table.get(other, ()):
+                if limit.scope != theirs.scope and _counter(limit) == _counter(theirs):
+                    raise ConfigurationError(
+                        f"Rate limits on {name} and {other} would count apart: {other} counts {_described(theirs)} "
+                        f"{_where(theirs)}, {name} counts it {_where(limit)}. {name} shares {other}'s counters, so give "
+                        f"both the same scope, or drop {name}'s own limits so it follows {other}'s"
+                    )
+
+
+def _counter(limit: RateLimit) -> tuple[object, ...]:
+    """What a limit's counter is, scope aside: two limits with the same one count together in one key prefix."""
+    return (limit.count, limit.period, limit.burst_size, limit.parts)
+
+
+def _where(limit: RateLimit) -> str:
+    return "outside any scope" if limit.scope is None else f"in scope {limit.scope!r}"
 
 
 def _described(limit: RateLimit) -> str:

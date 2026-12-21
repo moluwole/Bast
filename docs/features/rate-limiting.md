@@ -181,6 +181,11 @@ scope that way).
 - **Each action keeps the rest.** `doors`, `fail` and `refuse` may differ between the actions in a scope. A call is
   judged by its own action's limit: a call over the budget through a `refuse="pass"` limit runs with
   `ctx.rate_limited` set, while one through a `"raise"` limit is refused.
+- **`sign_in` and `login` stay together.** The cookie sign-in shares Bast's `login` counters, so a limit they share
+  must be in the same scope on both, or start-up stops (`Rate limits on sign_in and login would count apart: ...`).
+  Leaving `sign_in` without an entry of its own does that: it follows `login`'s limits, scope included.
+- **Audited per action.** A refusal is [audited](#logging-and-audit) once per counter per period; on a scope's
+  shared counter that is once per action per period, so the first refusal of each action in the scope is recorded.
 - **Not in `default`.** `default` gives each action its own counters, so a scope there is refused at start-up
   (`config/rate_limits.py: a scoped limit cannot be the default; ...`).
 - **The name** is 1 to 64 ASCII letters, digits, `_`, `-` or `.`, checked when the `RateLimit` is built. A limit
@@ -422,8 +427,8 @@ It names the action, the door, the limit, what the limit counts by and the clien
 counted value (no email, no token).
 
 An action that changes data (`mutates`) or sets `audit_reads` also gets an [audit](audit.md) entry for a
-refusal, with outcome `denied` and error `RateLimited`. It is written **once per key per period**, so a
-client hammering a limit leaves one entry, not thousands. A read-only action without `audit_reads` is only
+refusal, with outcome `denied` and error `RateLimited`. It is written **once per key per period** (once per action per period on a [scope's](#one-budget-for-several-actions)
+shared counter), so a client hammering a limit leaves one entry, not thousands. A read-only action without `audit_reads` is only
 logged. A call over a `refuse="pass"` limit gets the same entry, with inputs `{"rate_limit": "passed"}` to say the
 action ran and answered it; a refused call's inputs are empty.
 

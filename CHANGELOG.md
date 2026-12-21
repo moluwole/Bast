@@ -18,7 +18,8 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   with the same `scope` count together, whichever action they are on: two actions with
   `RateLimit("60/10minutes", by="ip", scope="onboarding")` allow 60 calls per address in all, not 60 each. It works
   on every door and store, from an action's own `rate_limits` or a `limits` entry (Bast's built-ins included), and
-  each action keeps its own `doors`, `fail` and `refuse`. Start-up refuses a scope whose limits differ in rate,
+  each action keeps its own `doors`, `fail` and `refuse`. A refusal on a shared counter is audited once per action
+  per period. Start-up refuses a scope whose limits differ in rate,
   burst or `by`, naming both actions, and a scope in `default`. Limits without a scope count exactly as before. See
   [One budget for several
   actions](https://bast.readthedocs.io/en/latest/features/rate-limiting/#one-budget-for-several-actions).

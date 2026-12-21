@@ -771,3 +771,22 @@ async def test_an_action_named_like_a_scope_keeps_its_own_counter(store: Recordi
     for _ in range(3):
         await lim.check(call("complete"))
     await lim.check(call("scope:onboarding"))
+
+
+async def test_a_scope_audits_each_actions_first_refusal(store: RecordingStore, sink: Sink):
+    # The coordinator's ruling: one audit entry per action, per shared counter, per period.
+    lim = limiter(store, {"update_step": (ONBOARDING,), "complete": (ONBOARDING,)})
+    for _ in range(3):
+        await lim.check(call("update_step"))
+    for _ in range(2):
+        await refused(lim, call("update_step"))
+        await refused(lim, call("complete"))
+    assert [entry.action for entry in sink.entries] == ["update_step", "complete"]
+
+
+async def test_an_unscoped_refusal_marker_is_the_counter_key(store: RecordingStore, sink: Sink):
+    lim = limiter(store, {"login": (RateLimit("1/hour", by="ip"),)})
+    await lim.check(call())
+    await refused(lim, call())
+    [[hit], _] = store.batches
+    assert store.marker_keys == [hit.key]

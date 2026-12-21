@@ -363,3 +363,87 @@ def test_raise_on_a_cached_action_accepted() -> None:
     limits = (RateLimit("5/minute"),)
     spec = _cached_spec("cached_raise", limits)
     assert resolve_table([spec], [spec], (), {}) == {"cached_raise": limits}
+
+
+# --- scope: one counter several actions share (17tnw2bv7wf) ------------------------------------------------------
+
+SCOPED = RateLimit("60/10minutes", by="ip", scope="onboarding")
+
+
+def test_scope_in_default_refused() -> None:
+    with pytest.raises(ConfigurationError, match=r"config/rate_limits\.py: a scoped limit cannot be the default"):
+        resolve_table([_app_spec("x")], [_app_spec("x")], (SCOPED,), {})
+
+
+def test_scope_in_default_refused_even_when_no_action_gets_it() -> None:
+    with pytest.raises(ConfigurationError, match="a scoped limit cannot be the default"):
+        resolve_table([_app_spec("x", ())], [_app_spec("x", ())], (SCOPED,), {})
+
+
+def test_one_scope_on_several_actions_accepted() -> None:
+    a, b = _app_spec("update_step", (SCOPED,)), _app_spec("complete")
+    table = resolve_table([a, b], [a, b], (), {"complete": (SCOPED,)})
+    assert table == {"update_step": (SCOPED,), "complete": (SCOPED,)}
+
+
+def test_doors_fail_and_refuse_may_differ_within_a_scope() -> None:
+    other = RateLimit("60/10minutes", by="ip", scope="onboarding", doors=("rest",), fail="closed", refuse="pass")
+    a, b = _app_spec("update_step", (SCOPED,)), _app_spec("complete", (other,))
+    assert resolve_table([a, b], [a, b], (), {}) == {"update_step": (SCOPED,), "complete": (other,)}
+
+
+@pytest.mark.parametrize(
+    ("other", "described"),
+    [
+        (RateLimit("30/10minutes", by="ip", scope="onboarding"), "30/10minutes by ip"),
+        (RateLimit("60/10minutes", by="ip", burst=5, scope="onboarding"), "60/10minutes by ip, burst 5"),
+        (RateLimit("60/10minutes", by="caller", scope="onboarding"), "60/10minutes by caller"),
+    ],
+    ids=["rate", "burst", "by"],
+)
+def test_a_scope_whose_limits_differ_refused_naming_both_actions(other: RateLimit, described: str) -> None:
+    a, b = _app_spec("update_step", (SCOPED,)), _app_spec("complete", (other,))
+    with pytest.raises(ConfigurationError) as caught:
+        resolve_table([a, b], [a, b], (), {})
+    assert str(caught.value) == (
+        "Rate limits in scope 'onboarding' differ: update_step counts 60/10minutes by ip, complete counts "
+        f"{described}; give every limit in one scope the same rate, burst and by"
+    )
+
+
+def test_a_scope_whose_by_parts_are_in_another_order_refused() -> None:
+    # The parts' order is part of the counter, so ("ip", "actor") and ("actor", "ip") would count apart.
+    a = _app_spec("a", (RateLimit("5/minute", by=("ip", "actor"), scope="s"),))
+    b = _app_spec("b", (RateLimit("5/minute", by=("actor", "ip"), scope="s"),))
+    with pytest.raises(ConfigurationError, match=r"a counts 5/minute by ip\+actor, b counts 5/minute by actor\+ip"):
+        resolve_table([a, b], [a, b], (), {})
+
+
+def test_two_rates_in_one_scope_on_one_action_refused() -> None:
+    a = _app_spec("a", (RateLimit("5/minute", by="ip", scope="s"), RateLimit("50/hour", by="ip", scope="s")))
+    with pytest.raises(ConfigurationError, match=r"scope 's' differ: a counts 5/minute by ip, a counts 50/hour by ip"):
+        resolve_table([a], [a], (), {})
+
+
+def test_a_scope_on_unserved_actions_is_not_checked() -> None:
+    # Only what the app serves counts; a registered action it does not serve has no counter.
+    a, b = _app_spec("a", (SCOPED,)), _app_spec("b", (RateLimit("1/minute", by="ip", scope="onboarding"),))
+    assert resolve_table([a, b], [a], (), {}) == {"a": (SCOPED,)}
+
+
+def test_a_scope_on_built_ins_through_overrides_accepted() -> None:
+    shared = (RateLimit("10/hour", by="ip", fail="closed", scope="auth"),)
+    table = resolve_table(
+        registry.values(),
+        [registry["login"], registry["request_password_reset"]],
+        (),
+        {"login": shared, "request_password_reset": shared},
+    )
+    assert table == {"login": shared, "request_password_reset": shared}
+
+
+def test_limits_on_one_counter_written_differently_accepted() -> None:
+    # The counter is the count, period, burst and parts: `burst` left out is the whole count, and 10minutes is 600s.
+    a = _app_spec("a", (RateLimit("60/10minutes", by="ip", scope="onboarding"),))
+    b = _app_spec("b", (RateLimit("60/600seconds", by=("ip",), burst=60, scope="onboarding"),))
+    assert set(resolve_table([a, b], [a, b], (), {})) == {"a", "b"}

@@ -86,6 +86,13 @@ def resolve_table(
             f"{where}: a 'pass' limit cannot be the default; put refuse='pass' on the action's own rate_limits, "
             "or in its entry in limits"
         )
+    if any(limit.scope is not None for limit in default):
+        # `default` gives each action it reaches its own counters; a scope there would make every one of them, Bast's
+        # built-ins included, draw on one budget.
+        raise ConfigurationError(
+            f"{where}: a scoped limit cannot be the default; put scope= on the actions' own rate_limits, "
+            "or in their entries in limits"
+        )
     # One spec per name for the overrides and `SHARED_COUNTERS`: the served one, else the registered one (`registered`
     # lists the displaced built-ins first, so an app action that took a name wins over Bast's it set aside).
     specs = {**{spec.name: spec for spec in registered}, **{spec.name: spec for spec in served}}
@@ -120,7 +127,36 @@ def resolve_table(
             _check_inputs(spec, limits, f"{where} (default)")
         if limits:
             table[spec.name] = limits
+    _check_scopes(table)
     return table
+
+
+def _check_scopes(table: Mapping[str, tuple[RateLimit, ...]]) -> None:
+    """Refuse a scope whose limits differ in rate, burst or `by` (in order: it is part of the counter): they would
+    count on separate counters, silently splitting the one budget the scope names."""
+    first: dict[str, tuple[str, RateLimit]] = {}
+    for name, limits in table.items():
+        for limit in limits:
+            if limit.scope is None:
+                continue
+            seen = first.setdefault(limit.scope, (name, limit))
+            other_name, other = seen
+            if (other.count, other.period, other.burst_size, other.parts) != (
+                limit.count,
+                limit.period,
+                limit.burst_size,
+                limit.parts,
+            ):
+                raise ConfigurationError(
+                    f"Rate limits in scope {limit.scope!r} differ: {other_name} counts {_described(other)}, "
+                    f"{name} counts {_described(limit)}; give every limit in one scope the same rate, burst and by"
+                )
+
+
+def _described(limit: RateLimit) -> str:
+    """`limit`'s counter as an error names it: `60/10minutes by ip`, with `, burst 5` when it sets one."""
+    burst = f", burst {limit.burst}" if limit.burst is not None else ""
+    return f"{limit.rate} by {'+'.join(limit.parts)}{burst}"
 
 
 def without_door(table: Mapping[str, tuple[RateLimit, ...]], door: str) -> list[str]:

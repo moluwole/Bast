@@ -326,3 +326,45 @@ async def test_config_file_override_removal_and_default(
     assert 429 not in refreshes
     # `default`: an action with no limits of its own gets it.
     assert [(await client.post("/api/rl/open")).status_code for _ in range(2)] == [200, 429]
+
+
+# --- scope: one counter several actions share (17tnw2bv7wf) ---------------------------------------------------
+
+
+def define_onboarding() -> None:
+    """`rl_update_step` and `rl_complete`, public: 3 calls per address per minute across both (scope `onboarding`)."""
+    shared = (RateLimit("3/minute", by="ip", scope="onboarding"),)
+
+    class RlUpdateStep(Action):
+        """Record an onboarding step."""
+
+        policy = "public"
+        path = "/rl/step"
+        rate_limits = shared
+
+        async def handle(self, ctx: Context) -> dict[str, bool]:
+            return {"ok": True}
+
+    class RlComplete(Action):
+        """Finish onboarding."""
+
+        policy = "public"
+        path = "/rl/complete"
+        rate_limits = shared
+
+        async def handle(self, ctx: Context) -> dict[str, bool]:
+            return {"ok": True}
+
+    del RlUpdateStep, RlComplete
+
+
+async def test_a_scope_is_one_budget_across_actions_and_doors(serve: Served) -> None:
+    define_onboarding()
+    client = await serve()
+    assert (await client.post("/api/rl/step")).status_code == 200
+    assert (await client.post("/api/rl/complete")).status_code == 200
+    graphql = await client.post("/graphql", json={"query": "mutation { rlUpdateStep }"})
+    assert graphql.json().get("errors") is None, graphql.text
+    refused = await client.post("/api/rl/complete")
+    assert refused.status_code == 429, refused.text
+    assert (await client.post("/api/rl/step")).status_code == 429

@@ -683,3 +683,91 @@ async def test_raise_only_limits_sharing_a_counter_keep_todays_outage_behaviour(
     assert await limiter(DownStore(), {"login": first_open}).check(call()) is None
     with pytest.raises(RateLimitUnavailable):
         await limiter(DownStore(), {"login": first_open[::-1]}).check(call())
+
+
+# --- scope: one counter several actions share (17tnw2bv7wf) ------------------------------------------------------
+
+ONBOARDING = RateLimit("3/minute", by="ip", scope="onboarding")
+
+
+async def test_a_scope_is_one_budget_across_actions(store: RecordingStore):
+    lim = limiter(store, {"update_step": (ONBOARDING,), "complete": (ONBOARDING,)})
+    await lim.check(call("update_step"))
+    await lim.check(call("update_step"))
+    await lim.check(call("complete"))
+    await refused(lim, call("complete"))
+    await refused(lim, call("update_step"))
+
+
+async def test_a_scoped_counter_is_keyed_by_its_scope_not_the_action(store: RecordingStore):
+    await limiter(store, {"update_step": (ONBOARDING,)}).check(call("update_step"))
+    [[hit]] = store.batches
+    assert hit.key.startswith("scope:onboarding:")
+
+
+async def test_identical_unscoped_limits_still_count_per_action(store: RecordingStore):
+    same = RateLimit("1/minute", by="ip")
+    lim = limiter(store, {"update_step": (same,), "complete": (same,)})
+    await lim.check(call("update_step"))
+    await lim.check(call("complete"))
+    assert [h.key.split(":")[0] for [h] in store.batches] == ["update_step", "complete"]
+
+
+async def test_different_scopes_count_apart(store: RecordingStore):
+    lim = limiter(
+        store,
+        {"a": (RateLimit("1/minute", by="ip", scope="one"),), "b": (RateLimit("1/minute", by="ip", scope="two"),)},
+    )
+    await lim.check(call("a"))
+    await lim.check(call("b"))
+
+
+async def test_a_scope_counts_each_value_of_by_apart(store: RecordingStore):
+    one = RateLimit("1/minute", by="ip", scope="onboarding")
+    lim = limiter(store, {"update_step": (one,), "complete": (one,)})
+    await lim.check(call("update_step", client="203.0.113.5"))
+    await lim.check(call("complete", client="198.51.100.7"))
+    await refused(lim, call("complete", client="203.0.113.5"))
+
+
+async def test_a_scope_wins_over_a_shared_counter_name(store: RecordingStore):
+    # `sign_in` counts under `login`'s name; a scoped limit on it counts under the scope, with every other action in it.
+    config = LimiterConfig({"sign_in": (ONBOARDING,), "complete": (ONBOARDING,)}, store, "open", b"k" * 64)
+    lim = Limiter(config)
+    for _ in range(3):
+        await lim.check(call("sign_in"))
+    await refused(lim, call("complete"))
+
+
+async def test_a_scope_shared_by_a_pass_action_and_a_raise_action(store: RecordingStore):
+    passing = RateLimit("1/minute", by="ip", scope="onboarding", refuse="pass")
+    raising = RateLimit("1/minute", by="ip", scope="onboarding")
+    lim = limiter(store, {"update_step": (passing,), "complete": (raising,)})
+    await lim.check(call("complete"))
+    result = await lim.check(call("update_step"))
+    assert result is not None and result.limit == passing
+    await refused(lim, call("complete"))
+
+
+async def test_a_scope_is_one_budget_across_actions_in_redis(redis_url: str):
+    from bast.rate_limits.redis_store import RedisStore
+    from tests.conftest import REDIS_PREFIX
+
+    redis_store = RedisStore(redis_url, prefix=f"{REDIS_PREFIX}rl:", timeout=5.0)  # see test_redis_store.py's store
+    try:
+        lim = limiter(redis_store, {"update_step": (ONBOARDING,), "complete": (ONBOARDING,)})
+        await lim.check(call("update_step"))
+        await lim.check(call("complete"))
+        await lim.check(call("update_step"))
+        await refused(lim, call("complete"))
+    finally:
+        await redis_store.close()
+
+
+async def test_an_action_named_like_a_scope_keeps_its_own_counter(store: RecordingStore):
+    # An action's explicit `name` is free text: one called "scope:onboarding" must not draw on the scope's counter.
+    unscoped = RateLimit("3/minute", by="ip")
+    lim = limiter(store, {"scope:onboarding": (unscoped,), "complete": (ONBOARDING,)})
+    for _ in range(3):
+        await lim.check(call("complete"))
+    await lim.check(call("scope:onboarding"))

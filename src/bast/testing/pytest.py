@@ -160,6 +160,7 @@ def bast_settings(tmp_path: Path, _bast_worker_url: str | None) -> Settings:
         cache_store="memory",
         storage_root=str(tmp_path / "storage"),
         app_url="http://test",
+        app_env="test",  # the sign-in protections check is for deployed apps (`bast.auth.protections`)
     )
 
 

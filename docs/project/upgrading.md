@@ -31,6 +31,25 @@ for where the notes are.
 
 These changes are on `main` after 2.0.0a1.
 
+### An `auth` app outside local and test must turn on the sign-in protections, or name them
+
+**Likelihood of impact: high** for every deployed app with the `auth` feature. A new setting, `APP_ENV`, says
+where the app runs, and **unset it is `production`**. Outside `APP_ENV=local` and `APP_ENV=test`, start-up now
+refuses an `auth` app (a `ConfigurationError` naming each setting) whose `EMAIL_VERIFICATION` is `off`, whose
+`LOGIN_LOCKOUT_ATTEMPTS` is 0 or whose `SESSION_MAX_AGE` is unset. All three were the defaults, so an app that
+never set them no longer starts.
+
+- **A production sign-in app must turn on the `rate_limits` and `mail` features**, because the lockout needs
+  `rate_limits` and email verification needs `mail`, then set `EMAIL_VERIFICATION` (`optional` or `required`),
+  `LOGIN_LOCKOUT_ATTEMPTS` and `SESSION_MAX_AGE`. **Or opt out by name:** list each protection the app leaves off
+  on purpose in `AUTH_PROTECTIONS_OFF` (`EMAIL_VERIFICATION`, `LOGIN_LOCKOUT_ATTEMPTS`, `SESSION_MAX_AGE`); start-up
+  logs a warning for each.
+- On a developer's machine, set `APP_ENV=local` in `.env`. A project from `panther new` has it already in new
+  projects; add it to an older project's `.env` (never to what you deploy).
+- Test suites on the `bast_settings` fixture need nothing: it sets `APP_ENV=test`. A suite that builds its own
+  `Settings(...)` passes `app_env="test"`.
+- See [In production: the sign-in protections](../features/auth.md#in-production-the-sign-in-protections).
+
 ### Logout ends that sign-in's access token at once: run a migration
 
 **Likelihood of impact: high** for every app with the `auth` feature. `refresh_tokens` has a new nullable column,

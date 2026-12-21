@@ -28,6 +28,7 @@ async def app(tmp_path: Path) -> AsyncIterator[Bast]:
         queue_driver="memory",
         mail_mailer="memory",
         realtime_broker="memory",
+        app_env="test",  # a test suite: skips the sign-in protections check deployed apps get
     )
     built = create_app(settings)
     await create_tables(built.database.engine)

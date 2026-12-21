@@ -148,17 +148,23 @@ def test_new_project_tests_pass(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
 
 
 def test_new_project_env_turns_debug_on_and_example_keeps_it_off(new_project: Path) -> None:
-    """The local .env is for development (DEBUG=true, so the GraphiQL playground is on); .env.example is the
-    template for every other environment and keeps DEBUG off. Otherwise .env is .env.example with a key."""
+    """The local .env is for development (DEBUG=true, so the GraphiQL playground is on, and APP_ENV=local, so the
+    sign-in protections check is skipped); .env.example is the template for every other environment and keeps DEBUG
+    off and APP_ENV at production. Otherwise .env is .env.example with a key."""
     env = (new_project / ".env").read_text()
     example = (new_project / ".env.example").read_text()
     assert re.search(r"^DEBUG=true$", env, re.M)
     assert not re.search(r"^#? ?DEBUG=false$", env, re.M)
     assert re.search(r"^# DEBUG=false$", example, re.M)
     assert not re.search(r"^DEBUG=", example, re.M)
+    assert re.search(r"^APP_ENV=local$", env, re.M)
+    assert not re.search(r"^#? ?APP_ENV=production$", env, re.M)
+    assert re.search(r"^# APP_ENV=production$", example, re.M)
+    assert not re.search(r"^APP_ENV=", example, re.M)
     assert re.search(r"^# GRAPHQL_IDE=", env, re.M)  # unset: follows DEBUG
     normalized = re.sub(r"^APP_KEY=\S+$", "APP_KEY=", env, flags=re.M)
     normalized = re.sub(r"^DEBUG=true$", "# DEBUG=false", normalized, flags=re.M)
+    normalized = re.sub(r"^APP_ENV=local$", "# APP_ENV=production", normalized, flags=re.M)
     assert normalized == example
 
 

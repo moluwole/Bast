@@ -14,6 +14,14 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Added
 
+- **`APP_ENV` and the sign-in protections start-up check** (`AUTH_PROTECTIONS_OFF`, 17tnw2bv6un). `APP_ENV` says
+  where the app runs (`local`, `test`, or anything else; unset, `production`). Outside `local` and `test`, start-up
+  refuses an `auth` app whose `EMAIL_VERIFICATION` is `off`, whose `LOGIN_LOCKOUT_ATTEMPTS` is 0 or whose
+  `SESSION_MAX_AGE` is unset, with one `ConfigurationError` naming each, unless `AUTH_PROTECTIONS_OFF` names that
+  setting (logged at start-up). `panther new` writes `APP_ENV=local` into the local `.env`, and the testing plugin's
+  `bast_settings` is `APP_ENV=test`. A breaking change for deployed `auth` apps: see the upgrade guide. See [In
+  production: the sign-in
+  protections](https://bast.readthedocs.io/en/latest/features/auth/#in-production-the-sign-in-protections).
 - **A rate limit the action answers itself** (`RateLimit(..., refuse="pass")`, `ctx.rate_limited`,
   `bast.RateLimitResult`, 17tnw2btzf4). A call over such a limit still runs, with `ctx.rate_limited` holding the
   `retry_after` and the limit, so the action can return the problem in its payload (a `RATE_LIMITED` `UserError`)

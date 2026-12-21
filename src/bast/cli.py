@@ -1011,10 +1011,14 @@ def _check_project_name(name: str) -> None:
 
 
 def _development_env(example: str) -> str:
-    """The new project's own .env: `.env.example` with DEBUG on, since it is the developer's local file."""
+    """The new project's own .env: `.env.example` with DEBUG on and APP_ENV=local, since it is the developer's
+    local file."""
     env, count = re.subn(r"^# DEBUG=false$", "DEBUG=true", example, count=1, flags=re.M)
     if count != 1:  # the template is ours: a test keeps the line there
         raise RuntimeError("the project template's .env.example has no '# DEBUG=false' line")
+    env, count = re.subn(r"^# APP_ENV=production$", "APP_ENV=local", env, count=1, flags=re.M)
+    if count != 1:
+        raise RuntimeError("the project template's .env.example has no '# APP_ENV=production' line")
     return env
 
 

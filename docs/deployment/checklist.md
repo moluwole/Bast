@@ -15,6 +15,9 @@ a feature apply only when that feature is on in `config/app.py`.
 - [ ] `DEBUG` is unset (it turns on the GraphiQL playground), and `GRAPHQL_IDE` is unset or `false`.
       You treat the GraphQL schema as public. [`DEBUG`](configuration.md#debug),
       [`GRAPHQL_IDE`](configuration.md#graphql_ide)
+- [ ] `APP_ENV` is unset or `production` (never `local` or `test`), and with `auth` the sign-in protections are on
+      (`EMAIL_VERIFICATION`, `LOGIN_LOCKOUT_ATTEMPTS`, `SESSION_MAX_AGE`) or each one left off is named in
+      `AUTH_PROTECTIONS_OFF` on purpose. [The sign-in protections](../features/auth.md#in-production-the-sign-in-protections)
 
 ## Database
 

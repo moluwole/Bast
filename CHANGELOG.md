@@ -491,6 +491,14 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Fixed
 
+- **The rollback of a dropped table or column works on every database** (17tnw2bv8eh). `migration:create` wrote
+  the downgrade that puts a dropped table or column back with the types the database it ran on reads back
+  (`sa.DATETIME()`, `sa.INTEGER()`, a public id as a 36-character string, an unnamed primary key), so a revision
+  generated on SQLite failed to roll back on PostgreSQL (`type "datetime" does not exist`). The downgrade now uses
+  the types Bast's models write: a table of one of Bast's own modules (`user_roles` once `organizations` is on) from
+  Bast's own definition, any other column from the Bast type stored that way. A column no Bast type is stored as
+  is refused by name, and no revision is written. See
+  [Dropped tables and columns](https://bast.readthedocs.io/en/latest/cli/commands/#dropped-tables-and-columns).
 - **`migration:create` turns `organizations` on for an app whose tables hold no rows** (17tnw2bv7xa). It refused
   every `organization_id` added to an existing table and pointed to `organizations:backfill`, whose migration
   creates an organization the app does not want, though the docs said the refusal was for tables that have rows.

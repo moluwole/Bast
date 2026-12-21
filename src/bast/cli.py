@@ -387,16 +387,25 @@ def migration_create(ctx: click.Context, message: str | None, allow_drop_tables:
     directory = Path.cwd() / MIGRATIONS_DIR
     _scaffold(directory)
     config = _alembic_config(spec, skip_empty=True, allow_drop_tables=allow_drop_tables)
-    from bast.models.migrate import guard_organization_columns, unfilled_columns
+    from bast.models import registry
+    from bast.models.migrate import guard_organization_columns, portable_rollbacks, unfilled_columns
 
     unfilled: list[str] = []
 
     def find_unfilled(context: Any, revision: Any, directives: list[Any]) -> None:
         # Alembic runs this before env.py's own hook, so every project gets these, whatever its env.py: tables
-        # gaining `organization_id` must be empty (else the backfill), and the warning about unfilled columns.
+        # gaining `organization_id` must be empty (else the backfill), the warning about unfilled columns, and
+        # Bast's own types in the downgrade of a dropped table or column (a rollback that works on every database).
         if "organizations" in app.features and guard_organization_columns(context.connection, directives):
             raise BackfillNeeded()
         unfilled[:] = unfilled_columns(directives)
+        # Last: it retypes, in place, the reflected columns the revision's drops share with their downgrade.
+        portable_rollbacks(
+            directives,
+            features=frozenset(app.features),
+            public_ids=registry.configured_public_ids(),
+            dialect=context.dialect.name,
+        )
 
     try:
         revisions = command.revision(

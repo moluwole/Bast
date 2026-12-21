@@ -547,6 +547,38 @@ $ panther migration:create -m "again"
 Error: Target database is not up to date. Run `panther migration:run` first.
 ```
 
+### Dropped tables and columns
+
+The revision's downgrade puts a dropped table or column back, and it writes it with the types Bast's models
+use, not the ones the database you generated on reads back. So a revision that drops a table or a column,
+generated on any supported database (SQLite, PostgreSQL, MySQL or MariaDB, SQL Server), migrates, rolls back
+with [`migration:rollback`](#migrationrollback) and migrates again on every one of them. Afterwards
+`migration:create` finds no changes.
+
+There is one exception, which has nothing to do with the dropped columns. A revision generated on PostgreSQL,
+MySQL, MariaDB or SQL Server that also adds or drops a constraint, as turning `organizations` on does, does
+not yet run on SQLite, neither up nor back: SQLite needs such a change in Alembic's batch mode, which
+`migration:create` uses only when it runs on SQLite. Generate such a revision on SQLite and it runs everywhere.
+
+A table of one of Bast's own modules, such as `user_roles` once
+`organizations` is on, is rebuilt from Bast's own definition of it. Any other column gets the Bast type that is
+stored the way the database reads it back: a timestamp is `DateTime(timezone=True)` with its MySQL, SQL Server
+and Oracle forms, a string gets its collations, and a public id is a UUID. The primary key gets its name
+(`pk_<table>`).
+
+The restored column works on every database, but it may not be identical to the one that was dropped. A
+database that has no type of its own for a UUID, or for JSON, stores one as text, and a column read back from it
+is put back as what it reads back as. Off PostgreSQL, a 36-character string is taken for a public id only when it
+has your app's public id name (`public_ids` in `config/app.py`), and then it comes back as a UUID even if that
+public id was a `str` field. On MariaDB and SQL Server a JSON column comes back as text.
+
+A column whose type no Bast field uses is refused by name (exit code 1), and no revision is written. Examples
+are a binary column, a native enum, or an integer narrower than a Bast `int` (BIGINT) in a table no model
+declares. On SQLite every integer is stored the same way, so there one comes back as a Bast id. A database
+default Bast does not write is refused the same way: an expression, a function call, or any default on a text
+or JSON column (MySQL and MariaDB refuse those). See
+[The rollback of a dropped column can't be written](troubleshooting.md#the-rollback-of-a-dropped-column-cant-be-written).
+
 Related: [Database](../features/database.md).
 
 ## `migration:run`

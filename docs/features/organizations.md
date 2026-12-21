@@ -386,12 +386,25 @@ membership, added = await add_member(user.id, organization.id, "viewer")
 
 Accepting an invitation and `panther users:grant --organization` re-add a removed member the same way.
 
+`add_member` checks nothing, so the action that calls it must:
+
+- **Authorise the caller.** It does not look at who is acting.
+- **Validate the role.** It takes any string, `"owner"` included: do not let an admin pass `"owner"`.
+- **Check the organization and the user if it matters.** It adds or restores a membership in a soft-deleted
+  organization, or of a soft-deleted user, as asked. Such a membership gives no access while the organization or
+  the account stays deleted.
+
+**What your app keys to the membership comes back with it.** Bast clears its own MCP tokens and invitations on a
+re-add, but rows of yours that point at the membership's id or public id (per-member grants, assignments) are
+live again under the new role. Clear them in a [`member.removed` handler](events.md), or after `add_member`
+returns `added` for a member who was removed.
+
 There is one membership row per user and organization: a unique key refuses a second one, removed or not. So do
-not save a new `Membership(...)` yourself for someone who was removed. Bast refuses that save before anything is
-written, with `This user's membership in this organization was removed: re-add it with
-bast.organizations.add_member, which restores the removed row` (422, details: `user_id`), and the context stays
-usable. A new membership for someone already a live member is refused as any duplicate row is (`This Membership
-conflicts with existing data ...`), and that refusal ends the whole context.
+not save a new `Membership(...)` yourself. When the user already has a row in the organization, removed or live,
+Bast refuses that save before anything is written, with `This user already has a membership in this
+organization: add members with bast.organizations.add_member, which restores a removed one` (422, details:
+`user_id`), and the context stays usable. The message is the same for a removed member and a live one, so a
+client cannot tell them apart by it.
 
 ### Suspending members
 
@@ -889,7 +902,7 @@ app = Bast(membership_check=membership_check)
 | `'organizations' needs 'auth': add it to features in config/app.py` | start-up | add `auth` |
 | `Invalid or expired invitation` | 422 | the token is unknown, used, replaced by a resend, cancelled, expired, or its invitation is held or not yet sent |
 | `This address is already a member of the organization` | 422 | inviting a member; nothing is saved |
-| `This user's membership in this organization was removed: re-add it with bast.organizations.add_member, ...` | 422 | a new `Membership(...)` saved for a removed member; call [`add_member`](#adding-a-member-from-your-code) instead |
+| `This user already has a membership in this organization: add members with bast.organizations.add_member, ...` | 422 | a new `Membership(...)` saved for a user who has one there, removed or live; call [`add_member`](#adding-a-member-from-your-code) instead |
 | `An invitation to this address is already open` | 422 | a second invitation to one address; resend or cancel the open one |
 | `The invitation could not be delivered now` | 422 | a delivery hook raised `DeliveryRefused` |
 | `Too many invitation mails to this address today; try again later` | 422 (`invitation_mail_limit`) | over `INVITATION_MAILS_PER_ADDRESS_PER_DAY` |

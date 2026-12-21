@@ -81,20 +81,22 @@ class Membership(SoftDelete):
         requires = ("organizations",)
 
     async def save(self) -> None:
-        """Save as any model does, but a new membership for a user whose membership in the organization was removed
-        (a soft-deleted row) is refused before anything is written, naming `add_member`, which re-adds the member on
-        that row: the unique key would refuse the insert and fail the whole context. One read, only for a new row."""
-        if cast("int | None", self.id) is None and not self.is_deleted:  # unsaved: no id until the insert
-            removed = await (
-                Membership.with_deleted()
-                .where(user_id=self.user_id, organization_id=self.organization_id, is_deleted=True)
-                .first()
+        """Save as any model does, but a new membership for a user who already has a row in the organization, removed
+        (soft-deleted) or live, is refused before anything is written, naming `add_member`, which restores a removed
+        row and leaves a live one as it is: the unique key would refuse the insert and fail the whole context. One
+        message either way, so a client cannot tell a removed member from a live one by it. One read, only for a new
+        row."""
+        if cast("int | None", self.id) is None:  # unsaved: no id until the insert
+            existing = await (
+                Membership.with_deleted().where(user_id=self.user_id, organization_id=self.organization_id).first()
             )
-            if removed is not None:
+            if existing is not None:
                 raise InvalidInput(
-                    "This user's membership in this organization was removed: re-add it with"
-                    " bast.organizations.add_member, which restores the removed row",
-                    details={"user_id": "This user's membership here was removed: re-add it with add_member"},
+                    "This user already has a membership in this organization: add members with"
+                    " bast.organizations.add_member, which restores a removed one",
+                    details={
+                        "user_id": "This user already has a membership row in this organization: add members with add_member"
+                    },
                 )
         await super().save()
 

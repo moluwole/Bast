@@ -342,10 +342,14 @@ async def add_member(user_id: int, organization_id: int, role: str) -> tuple[Mem
       back) and joined now (`created_at`, set by the restore itself, so a personal MCP token minted under the old
       membership stays cut off, `mcp.tokens`), and `added` True. The old role, status and join date are
       overwritten: the `member.removed` event carries the removed role; nothing else keeps them. One row per user
-      and organization: the unique key refuses a second, and a plain `Membership(...).save()` over a removed row
-      is refused (`Membership.save`).
+      and organization: the unique key refuses a second, and a plain new `Membership(...).save()` over any
+      existing row is refused (`Membership.save`).
     - A live one, whatever its status: unchanged, and `added` is False (the caller decides what a live member's
-      re-add does)."""
+      re-add does).
+
+    It checks nothing: not the actor, not the role (any string, `owner` included), not whether the organization or
+    the user is live. The calling action authorises and validates; a membership in a soft-deleted organization, or
+    of a soft-deleted user, gives no access while it stays deleted."""
     existing = await Membership.with_deleted().where(user_id=user_id, organization_id=organization_id).first()
     if existing is None:
         membership = Membership(user_id=user_id, organization_id=organization_id, role=role)

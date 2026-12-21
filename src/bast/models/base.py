@@ -86,7 +86,7 @@ if TYPE_CHECKING:
     from bast.search.declaration import SearchSpec
     from bast.search.results import SearchPage
     from bast.models.on_delete import Referrer
-    from bast.models.query import Query
+    from bast.models.query import Q, Query
 
 Operation = Literal["list", "get", "create", "update", "delete"]
 OPERATIONS: Final[frozenset[str]] = frozenset({"list", "get", "create", "update", "delete"})
@@ -300,7 +300,7 @@ class Model:
     @classmethod
     def query(cls) -> "Query[Self]":
         """A query over this model, scoped to the current context when it runs."""
-        from bast.models.query import Query
+        from bast.models.query import Q, Query
 
         if is_abstract(cls):
             raise _abstract_model_error(cls.__name__)
@@ -308,9 +308,9 @@ class Model:
         return Query(cls)
 
     @classmethod
-    def where(cls, **filters: Any) -> "Query[Self]":
-        """`Model.query().where(...)`."""
-        return cls.query().where(**filters)
+    def where(cls, *groups: "Q", **filters: Any) -> "Query[Self]":
+        """`Model.query().where(...)`: keyword filters, and `bast.Q` groups for OR."""
+        return cls.query().where(*groups, **filters)
 
     @classmethod
     async def find(cls, id: int) -> Self | None:

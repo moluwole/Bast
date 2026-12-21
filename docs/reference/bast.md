@@ -48,6 +48,8 @@ Import these from `bast`. They are always available; models and queries need the
 
 ::: bast.problems.Problem
 
+::: bast.models.query.Q
+
 ::: bast.models.query.Query
 
 ::: bast.errors.RelationNotLoaded

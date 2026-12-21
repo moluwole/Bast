@@ -14,6 +14,14 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Added
 
+- **OR in queries, and conditional and bulk updates** (`bast.Q`, `Query.update()`, 17tnw2bv7wd).
+  `where(Q(a) | Q(b))` matches either filter, and `&` and parentheses group; the organization filter and the
+  scopes still wrap it. `update(**values)` sets values on every row the query matches in one `UPDATE` and returns
+  how many rows changed, so `where(id=x, completed_at=None).update(...)` is a compare-and-set. It writes only the
+  rows `get()` returns. It keeps the save's rules (context, read-only, organization, references, `updated_at`,
+  `updated_by`) and writes values unconverted. It refuses change-logged, append-only and realtime-subscribed
+  models, values in a searchable model's search entry, and queries with `order_by` or `limit`. See [Updating many
+  rows at once](https://bast.readthedocs.io/en/latest/models/#updating-many-rows-at-once-update).
 - **A rate limit the action answers itself** (`RateLimit(..., refuse="pass")`, `ctx.rate_limited`,
   `bast.RateLimitResult`, 17tnw2btzf4). A call over such a limit still runs, with `ctx.rate_limited` holding the
   `retry_after` and the limit, so the action can return the problem in its payload (a `RATE_LIMITED` `UserError`)

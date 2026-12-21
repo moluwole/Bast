@@ -14,7 +14,7 @@ from decimal import Decimal
 from typing import Any
 
 import pytest
-import sqlalchemy as sa
+from sqlalchemy import event
 
 import bast
 from bast import Model, Q, SoftDelete, field
@@ -122,12 +122,12 @@ async def test_a_bulk_update_writes_every_matching_row_in_one_statement(database
         if statement.lstrip().upper().startswith("UPDATE"):
             statements.append(statement)
 
-    sa.event.listen(database.engine.sync_engine, "before_cursor_execute", note)
+    event.listen(database.engine.sync_engine, "before_cursor_execute", note)
     try:
         async with context(actor=SYSTEM, org=org):
             changed = await Order.where(total__gte=Decimal("50")).update(status="approved")
     finally:
-        sa.event.remove(database.engine.sync_engine, "before_cursor_execute", note)
+        event.remove(database.engine.sync_engine, "before_cursor_execute", note)
     assert changed == 2
     assert len(statements) == 1
     assert await statuses(org) == {small: "pending", big: "approved", bigger: "approved"}

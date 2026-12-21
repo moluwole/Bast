@@ -57,6 +57,7 @@ NOT_UPDATED: Final[frozenset[str]] = frozenset({"id", "created_at", "updated_at"
 async def update_rows(query: "Query[Any]", values: dict[str, Any]) -> int:
     """`query.update(**values)`: see the module docstring."""
     from bast.models.persistence import check_reference, stamp_user_id
+    from bast.models.query import _execute  # pyright: ignore[reportPrivateUsage]
 
     model = query.model
     _refuse_model(query, values)
@@ -83,7 +84,7 @@ async def update_rows(query: "Query[Any]", values: dict[str, Any]) -> int:
         .execution_options(synchronize_session="fetch", **{SEARCH_SAFE: True})
     )
     try:
-        result = cast("CursorResult[Any]", await ctx.session.execute(statement))
+        result = cast("CursorResult[Any]", await _execute(ctx.session, statement))  # a refused value: InvalidInput
     except DBAPIError as exc:
         if not is_constraint_refusal(exc):
             raise

@@ -31,11 +31,13 @@ never set them no longer starts.
   `rate_limits` and email verification needs `mail`, then set `EMAIL_VERIFICATION` (`optional` or `required`),
   `LOGIN_LOCKOUT_ATTEMPTS` and `SESSION_MAX_AGE`. **Or opt out by name:** list each protection the app leaves off
   on purpose in `AUTH_PROTECTIONS_OFF` (`EMAIL_VERIFICATION`, `LOGIN_LOCKOUT_ATTEMPTS`, `SESSION_MAX_AGE`); start-up
-  logs a warning for each.
+  logs a warning for each. Every `panther` command that builds the app is refused the same way, so a deploy
+  step that runs `panther migration:run` or `panther key:rotate` needs the settings too.
 - On a developer's machine, set `APP_ENV=local` in `.env`. A project from `panther new` has it already in new
   projects; add it to an older project's `.env` (never to what you deploy).
-- Test suites on the `bast_settings` fixture need nothing: it sets `APP_ENV=test`. A suite that builds its own
-  `Settings(...)` passes `app_env="test"`.
+- Test suites on the `bast_settings` fixture need nothing for the apps it builds: it sets `APP_ENV=test`. A suite
+  that builds its own `Settings(...)` passes `app_env="test"`, and a `tests/conftest.py` that imports an `app.py`
+  building `app = create_app()` at import sets `os.environ["APP_ENV"] = "test"` before it, as `panther new`'s does.
 - See [In production: the sign-in protections](docs/features/auth.md#in-production-the-sign-in-protections).
 
 ### Logout ends that sign-in's access token at once: run a migration

@@ -6,6 +6,7 @@ import os
 os.environ["DATABASE_URL"] = "sqlite+aiosqlite:///:memory:"
 os.environ["APP_KEY"] = "test-key-for-the-memos-tests-at-least-32-bytes"
 os.environ["REALTIME_BROKER"] = "memory"
+os.environ["APP_ENV"] = "test"  # a test suite: the sign-in protections check is for deployed apps
 
 from collections.abc import AsyncIterator  # noqa: E402
 from pathlib import Path  # noqa: E402

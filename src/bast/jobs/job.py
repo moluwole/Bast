@@ -46,7 +46,7 @@ from bast._redaction import (
 )  # fmt: skip
 from bast.actions import Action, ActionSpec, runs_with, spec_for
 from bast.actors import ActorRef, check_organizations_enabled, ref_of
-from bast.errors import ConfigurationError, InvalidInput, MissingContextError
+from bast.errors import ConfigurationError, InvalidInput, MissingContextError, validation_details
 from bast.hooks import OrganizationNotFound, get_hooks
 from bast.jobs.envelope import Envelope, sign
 from bast.jobs.runtime import QUEUE_EVENT, runtime
@@ -215,12 +215,12 @@ def _prepare(
     if spec.upload_params:
         inputs = _stored_uploads(spec, inputs)
     validated: BaseModel | None = None
-    details: list[Any] = []
+    details: dict[str, list[str]] = {}
     try:
         # The stored form of an upload is allowed here, as in the worker (`bast.uploads.upload.JOB_CONTEXT`).
         validated = spec.input_model.model_validate(inputs, context={JOB_CONTEXT: True} if spec.upload_params else None)
     except ValidationError as exc:
-        details = exc.errors(include_url=False, include_context=False, include_input=False)
+        details = validation_details(exc, inputs)
     if validated is None:  # raised outside the `except`, so the exception has no __context__ (the input values)
         raise InvalidInput(details=details)
     full, public = envelope_inputs(spec, validated)  # InvalidInput for secret inputs that cannot be queued

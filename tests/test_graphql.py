@@ -1316,7 +1316,7 @@ async def test_crud_create_and_update_enforce_max_length(client: httpx.AsyncClie
     refused = await gql(client, create, auth, name=too_long)
     assert refused["data"] == {"createCustomer": None}
     assert codes(refused) == ["validation_error"]
-    assert [d["loc"] for d in refused["errors"][0]["extensions"]["details"]] == [["name"]]
+    assert list(refused["errors"][0]["extensions"]["details"]) == ["name"]
 
     created = await gql(client, create, auth, name=at_limit)
     customer_id = created["data"]["createCustomer"]["id"]
@@ -1324,7 +1324,7 @@ async def test_crud_create_and_update_enforce_max_length(client: httpx.AsyncClie
     update = "mutation($id: Int!, $name: String!) { updateCustomer(id: $id, name: $name) { name } }"
     patched = await gql(client, update, auth, id=customer_id, name=too_long)
     assert codes(patched) == ["validation_error"]
-    assert [d["loc"] for d in patched["errors"][0]["extensions"]["details"]] == [["name"]]
+    assert list(patched["errors"][0]["extensions"]["details"]) == ["name"]
 
     fetched = await gql(client, "query($id: Int!) { customer(id: $id) { name } }", auth, id=customer_id)
     assert fetched["data"]["customer"]["name"] == at_limit

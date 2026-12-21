@@ -31,6 +31,36 @@ for where the notes are.
 
 These changes are on `main` after 2.0.0a1.
 
+### `validation_error` details have one shape: field to messages
+
+**Likelihood of impact: high** for a client that reads `details` of a `422 validation_error`, and for an app that
+raises `InvalidInput` with `details` of its own.
+
+`details` is now always an object from field path to a list of messages, or `null`, on REST, GraphQL
+(`extensions.details`), MCP tools, the WebSocket and `bast.testing`'s `Result`. See
+[Validation error details](https://bast.readthedocs.io/en/latest/reference/errors/#validation-error-details).
+
+- **A failed input check is no longer pydantic's list.** `[{"type": "string_too_short", "loc": ["title"], "msg":
+  "String should have at least 1 character"}]` is now `{"title": ["String should have at least 1 character"]}`.
+  A nested field's path joins its parts with `.` (`items.0.name`), and a problem with the input as a whole is
+  under `__root__`. The `type` is gone, and pydantic's `Value error, ` prefix is removed from messages. The same
+  holds for an oversized `Decimal`, and for `InvalidInput` raised by a job's `dispatch`. Update a client that
+  reads `type`, `loc` or `msg`.
+- **Bast's own field errors are lists.** `{"email": "Already registered"}` is now `{"email": ["Already
+  registered"]}`, and so for every refusal Bast names a field in (tokens, invitations, members, organization
+  headers, uploads, queries). Update a client that reads the value as a string. The password policy's details
+  were already lists and are unchanged.
+- **`limit` and `first` name the problem, not the number.** A query's, aggregate's or search's `{"limit": -1}` or
+  `{"first": 0}` is now `{"limit": ["Must be a non-negative integer"]}` or `{"first": ["Must be a positive
+  integer"]}`.
+- **`InvalidInput(details=...)` takes only that shape.** Give each field one message or a list of messages:
+  `details={"title": "Already used"}` still works, and comes back as a list of one. Any other shape (a list, a
+  nested object, a number, an empty list) is a `TypeError` where the error is built, so the request answers
+  `500 internal_error` until the raise is changed. The same applies to `DeliveryRefused`, which already used
+  this shape.
+- **Unchanged:** the code, status and message of every error, `details: null` for a request refused as a whole,
+  and `rate_limited`'s `{"retry_after": n}`.
+
 ### Logout ends that sign-in's access token at once: run a migration
 
 **Likelihood of impact: high** for every app with the `auth` feature. `refresh_tokens` has a new nullable column,

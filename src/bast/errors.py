@@ -1,10 +1,12 @@
 """Framework errors. Each carries a stable machine `code` and an HTTP `status`."""
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Final, Self
+from typing import TYPE_CHECKING, Final, Self, cast
 
 if TYPE_CHECKING:
+    from pydantic import ValidationError
+
     from bast._context import Actor, Context
 
 
@@ -142,16 +144,81 @@ class NotFound(BastError):
     default_message = "Not found"
 
 
+ROOT_FIELD: Final = "__root__"
+"""The `InvalidInput.details` key for a problem with the input as a whole rather than one field (an action input's
+`model_validator`, say)."""
+
+
 class InvalidInput(BastError):
-    """The input was refused (422, `validation_error`); `details` says which fields and why."""
+    """The input was refused (422, `validation_error`); `details` says which fields and why.
+
+    `details` has one shape, on every door: an object from field path to a list of messages, such as
+    `{"email": ["Already registered"], "items.0.name": ["Field required"]}` (a path joins its fields and list
+    indexes with `.`; `__root__` is the input as a whole), or None when the request as a whole is refused. Give
+    each field one message or a list of them; any other shape is a `TypeError` here, where it is raised."""
 
     code = "validation_error"
     status = 422
     default_message = "Invalid input"
 
-    def __init__(self, message: str = "", details: Any = None) -> None:
+    def __init__(self, message: str = "", details: "Mapping[str, str | Sequence[str]] | None" = None) -> None:
         super().__init__(message)
-        self.details: Any = details
+        self.details: dict[str, list[str]] | None = None if details is None else _field_messages(details)
+
+
+def _field_messages(details: object) -> dict[str, list[str]]:
+    """`details` as field path to messages, a copy; TypeError for any other shape."""
+    if not isinstance(details, Mapping):
+        raise TypeError(f"InvalidInput details must map field paths to messages, not {type(details).__name__}")
+    shaped: dict[str, list[str]] = {}
+    for field, messages in cast(Mapping[object, object], details).items():
+        if not isinstance(field, str):
+            raise TypeError(f"InvalidInput details keys are field paths (str), not {type(field).__name__}")
+        listed = [messages] if isinstance(messages, str) else messages
+        if (
+            not isinstance(listed, Sequence)
+            or not listed
+            or not all(isinstance(m, str) for m in cast(Sequence[object], listed))
+        ):
+            raise TypeError(f"InvalidInput details for {field!r} must be a message or a non-empty list of messages")
+        shaped[field] = list(cast(Sequence[str], listed))
+    return shaped
+
+
+_VALUE_ERROR_PREFIX: Final = "Value error, "
+"""What Pydantic puts before the message of a `ValueError` raised in a validator."""
+
+
+def validation_details(exc: "ValidationError", submitted: object) -> dict[str, list[str]]:
+    """`exc`'s problems in `InvalidInput.details`' shape: each field path (see `field_path`) to its messages, in
+    Pydantic's order, without the "Value error, " prefix. Never the submitted values: `submitted` is only walked to
+    tell a field from a union's branch."""
+    details: dict[str, list[str]] = {}
+    for error in exc.errors(include_url=False, include_context=False, include_input=False):
+        message = error["msg"].removeprefix(_VALUE_ERROR_PREFIX)
+        details.setdefault(field_path(error["loc"], submitted), []).append(message)
+    return details
+
+
+def field_path(loc: tuple[str | int, ...], submitted: object) -> str:
+    """`loc` as a field path: its parts joined with `.` (`items.0.name`), or `ROOT_FIELD` when it names none.
+
+    Pydantic also puts in a part for each branch of a union it tried (`either.int`, `either.str`) and `[key]` for
+    a dict key; neither is a field. A part is kept when it indexes into the submitted value (a key of the object
+    there, an index of the list), or when it is the last part and the value there is an object (a missing or
+    unknown field); the rest are dropped."""
+    parts: list[str] = []
+    here: object = submitted
+    for at, part in enumerate(loc):
+        items = cast(Sequence[object], here) if isinstance(here, list | tuple) else None
+        if isinstance(here, Mapping) and part in here:
+            here = cast(Mapping[object, object], here)[part]
+        elif items is not None and isinstance(part, int) and 0 <= part < len(items):
+            here = items[part]
+        elif not (at == len(loc) - 1 and isinstance(here, Mapping)):
+            continue
+        parts.append(str(part))
+    return ".".join(parts) or ROOT_FIELD
 
 
 class TooLarge(BastError):

@@ -46,7 +46,7 @@ from bast._lazy import is_model_instance
 from bast._redaction import audit_inputs
 from bast.actions import ActionSpec, ExtraInput, give_extra, runs_with
 from bast._context import ANONYMOUS, NOTHING, Actor, Context, Via, current_context_or_none, open_context, owned_by_job
-from bast.errors import BastError, ConfigurationError, FollowUp, InvalidInput, NotFound, PolicyDenied, Unauthenticated
+from bast.errors import BastError, ConfigurationError, FollowUp, InvalidInput, NotFound, PolicyDenied, Unauthenticated, field_path, validation_details
 from bast.events import dispatch
 from bast.serialization import CHECKING_RENDERERS, DECIMAL_TEXT_MOST, declared_check
 from bast.hooks import AuditRecord, OrganizationNotFound, get_hooks
@@ -130,21 +130,20 @@ async def run_action(
         )
     deadline = None if timeout is None else asyncio.get_running_loop().time() + timeout
     validated: BaseModel | None = None
-    details: list[Any] = []
+    details: dict[str, list[str]] = {}
+    submitted = dict(raw_input)
     try:
         # Only a job's inputs may hold an upload's stored form (`bast.uploads.upload.JOB_CONTEXT`).
-        validated = spec.input_model.model_validate(
-            dict(raw_input), context={JOB_CONTEXT: True} if via == "job" else None
-        )
+        validated = spec.input_model.model_validate(submitted, context={JOB_CONTEXT: True} if via == "job" else None)
     except ValidationError as exc:
         # Neither the submitted values nor exception objects are echoed back: only where and why.
-        details = exc.errors(include_url=False, include_context=False, include_input=False)
+        details = validation_details(exc, submitted)
     if validated is None:  # raised outside the `except`, so the exception has no __context__ (the input values)
         raise InvalidInput(details=details)
     if spec.takes_decimal and via in _CLIENT_DOORS:  # each `Decimal` fits the limit; each `JsonNumber` left, a float
         too_long = _read_numbers(validated)
         if too_long is not None:
-            raise InvalidInput(details=[too_long])
+            raise InvalidInput(details={field_path(too_long, submitted): [DECIMAL_TOO_LONG]})
     if spec.organization_argument is not None:
         await _check_organization_argument(spec, validated, actor, organization_id, via, credential, client_address)
     # The audited inputs, as received (dumped before `handle` can touch them); with no audit
@@ -691,14 +690,15 @@ class _TooLong(Exception):  # noqa: N818  (not an error a caller sees: the walk'
         self.where: list[str | int] = []
 
 
-def _read_numbers(validated: BaseModel) -> dict[str, Any] | None:
+def _read_numbers(validated: BaseModel) -> tuple[str | int, ...] | None:
     """`_plain_floats` on a validated input, in place: None, or, for a `Decimal` longer than the limit written out,
-    the validation error's detail that names where it is and no part of it."""
+    where it is (outermost first), and no part of it."""
     try:
         _plain_floats(validated)
     except _TooLong as exc:
-        return {"type": "value_error", "loc": tuple(reversed(exc.where)), "msg": f"Value error, {DECIMAL_TOO_LONG}"}
+        return tuple(reversed(exc.where))
     return None
+
 
 
 DECIMAL_TOO_LONG: Final = f"A Decimal is at most {DECIMAL_TEXT_MOST} characters written out, without an exponent"

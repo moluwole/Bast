@@ -44,7 +44,7 @@ async def test_rest_validation_error_is_422_result(client: TestClient) -> None:
     result = await client.call("create_gizmo", {"name": "x" * 41})
     assert (result.error, result.status) == ("validation_error", 422)
     assert result.failed_with("validation_error")
-    assert isinstance(result.details, list) and result.details[0]["loc"] == ["name"]
+    assert isinstance(result.details, dict) and list(result.details) == ["name"]
     assert result.message
 
 
@@ -86,7 +86,7 @@ async def test_tool_error_is_result_with_rest_status(client: TestClient) -> None
 async def test_tool_validation_error_carries_details(client: TestClient) -> None:
     result = await client.tool("rename_gizmo", {"gizmo_id": 1})
     assert (result.error, result.status) == ("validation_error", 422)
-    assert isinstance(result.details, list) and result.details[0]["loc"] == ["name"]
+    assert isinstance(result.details, dict) and list(result.details) == ["name"]
 
 
 async def test_tool_delete_gives_none_data_and_200(client: TestClient) -> None:
@@ -137,7 +137,7 @@ async def test_internal_error_is_result(client: TestClient) -> None:
 
     invalid = await client.call("create_gizmo", {"name": "x" * 41}, via="internal")
     assert (invalid.error, invalid.status) == ("validation_error", 422)
-    assert isinstance(invalid.details, list) and invalid.details[0]["loc"] == ["name"]
+    assert isinstance(invalid.details, dict) and list(invalid.details) == ["name"]
 
 
 # --- every door ------------------------------------------------------------------------------------

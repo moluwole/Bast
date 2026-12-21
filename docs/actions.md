@@ -212,14 +212,16 @@ validates each request against it before your code runs:
 - **Unknown fields are refused**, so a client cannot slip in `"pinned": true`:
 
 ```json
-{"error":{"code":"validation_error","message":"Invalid input","details":[{"type":"extra_forbidden","loc":["pinned"],"msg":"Extra inputs are not permitted"}]}}
+{"error":{"code":"validation_error","message":"Invalid input","details":{"pinned":["Extra inputs are not permitted"]}}}
 ```
 
 ```json
-{"error":{"code":"validation_error","message":"Invalid input","details":[{"type":"string_too_short","loc":["title"],"msg":"String should have at least 1 character"}]}}
+{"error":{"code":"validation_error","message":"Invalid input","details":{"title":["String should have at least 1 character"]}}}
 ```
 
-The error never echoes back the values that were sent.
+`details` maps each field path to its messages, the same shape on every door and for your own
+`InvalidInput` (see [Validation error details](reference/errors.md#validation-error-details)). The error never
+echoes back the values that were sent.
 
 ### Record parameters
 
@@ -367,7 +369,7 @@ failed or denied, and the caller gets the matching response:
 
 | Raise | Status | `code` |
 |---|---|---|
-| `InvalidInput("message", details=...)` | 422 | `validation_error` |
+| `InvalidInput("message", details={"field": "why"})` | 422 | `validation_error` |
 | `NotFound("message")` | 404 | `not_found` |
 | `PolicyDenied("message")` | 403 | `forbidden` |
 | `Unauthenticated("message")` | 401 | `unauthenticated` |

@@ -113,7 +113,7 @@ async def test_bad_references_refused_alike(
     await put(disks)
     await put(disks, "org-2/uploads/a.csv")
     error = await refused(spec, value(), org=org)
-    assert (str(error), error.details) == (INVALID, {"file": INVALID})
+    assert (str(error), error.details) == (INVALID, {"file": [INVALID]})
     assert seen.uploads == []
 
 
@@ -121,47 +121,47 @@ async def test_other_org_reference_refused(setup: tuple[Disks, Sink], spec: Acti
     disks, _ = setup
     await put(disks)
     error = await refused(spec, reference(), org=2)
-    assert (str(error), error.details) == (INVALID, {"file": INVALID})
+    assert (str(error), error.details) == (INVALID, {"file": [INVALID]})
 
 
 async def test_other_actor_reference_refused(setup: tuple[Disks, Sink], spec: ActionSpec) -> None:
     disks, _ = setup
     await put(disks)
     error = await refused(spec, reference(actor_id="8"))
-    assert (str(error), error.details) == (INVALID, {"file": INVALID})
+    assert (str(error), error.details) == (INVALID, {"file": [INVALID]})
 
 
 async def test_forged_reference_refused(setup: tuple[Disks, Sink], spec: ActionSpec) -> None:
     disks, _ = setup
     await put(disks)
     error = await refused(spec, _forged())
-    assert (str(error), error.details) == (INVALID, {"file": INVALID})
+    assert (str(error), error.details) == (INVALID, {"file": [INVALID]})
 
 
 async def test_missing_file_message(setup: tuple[Disks, Sink], spec: ActionSpec) -> None:
     error = await refused(spec, reference())
-    assert (str(error), error.details) == (NOT_ARRIVED, {"file": NOT_ARRIVED})
+    assert (str(error), error.details) == (NOT_ARRIVED, {"file": [NOT_ARRIVED]})
 
 
 async def test_content_type_mismatch_refused(setup: tuple[Disks, Sink], spec: ActionSpec) -> None:
     disks, _ = setup
     await put(disks, content_type="text/plain")
     error = await refused(spec, reference())
-    assert (str(error), error.details) == (INVALID, {"file": INVALID})
+    assert (str(error), error.details) == (INVALID, {"file": [INVALID]})
 
 
 async def test_over_signed_max_bytes_refused(setup: tuple[Disks, Sink], spec: ActionSpec) -> None:
     disks, _ = setup
     await put(disks)
     error = await refused(spec, reference(max_bytes=len(DATA) - 1))
-    assert (str(error), error.details) == (INVALID, {"file": INVALID})
+    assert (str(error), error.details) == (INVALID, {"file": [INVALID]})
 
 
 async def test_accept_max_bytes_refused(setup: tuple[Disks, Sink], spec: ActionSpec, seen: Seen) -> None:
     disks, _ = setup
     await put(disks, data=b"x" * 101)
     error = await refused(spec, reference())
-    assert error.details == {"file": str(error)}
+    assert error.details == {"file": [str(error)]}
     assert "too large" in str(error)
     assert seen.uploads == []
 
@@ -170,7 +170,7 @@ async def test_accept_content_type_refused(setup: tuple[Disks, Sink], spec: Acti
     disks, _ = setup
     await put(disks, content_type="image/png")
     error = await refused(spec, reference(content_type="image/png"))
-    assert error.details == {"file": str(error)}
+    assert error.details == {"file": [str(error)]}
     assert "content type" in str(error)
 
 
@@ -308,7 +308,7 @@ async def test_list_and_optional_uploads(setup: tuple[Disks, Sink]) -> None:
     assert [item["upload"]["path"] for item in entry.inputs["files"]] == ["org-1/uploads/a.csv", "org-1/uploads/b.csv"]
     assert entry.inputs["extra"] is None
     error = await refused_many(spec, [reference(), reference(actor_id="8")])
-    assert error.details == {"files": INVALID}
+    assert error.details == {"files": [INVALID]}
 
 
 async def refused_many(spec: ActionSpec, value: Any) -> InvalidInput:
@@ -369,10 +369,10 @@ async def test_too_many_references_refused_before_any_disk_call(
 
     spec = spec_for(Many)
     error = await refused_many(spec, [reference()] * 21)
-    assert [(item["loc"], item["type"]) for item in error.details] == [(("files",), "too_long")]
+    assert error.details is not None and list(error.details) == ["files"]
     assert infos == []
     error = await refused_many(spec_for(Few), [reference()] * 3)
-    assert [(item["loc"], item["type"]) for item in error.details] == [(("files",), "too_long")]
+    assert error.details is not None and list(error.details) == ["files"]
     assert infos == []
     assert await run_action(spec, {"files": [reference()] * 20}, actor=USER, organization_id=1, via="rest") == 20
     assert len(infos) == 20
@@ -453,10 +453,10 @@ async def test_list_refusal_is_the_first_in_order_and_the_rest_are_cancelled(
     later = [reference("org-1/uploads/slow.csv")] * 5  # round trips five times as long: still running
     spec = many_spec()
     error = await refused_many(spec, [reference(), gone, forged, *later])
-    assert (str(error), error.details) == (NOT_ARRIVED, {"files": NOT_ARRIVED})
+    assert (str(error), error.details) == (NOT_ARRIVED, {"files": [NOT_ARRIVED]})
     assert slow_info.in_flight == 0
     assert slow_info.cancelled >= 1  # the later files' checks did not run to the end
 
     error = await refused_many(spec, [reference(), forged, gone])
-    assert (str(error), error.details) == (INVALID, {"files": INVALID})
+    assert (str(error), error.details) == (INVALID, {"files": [INVALID]})
     assert slow_info.in_flight == 0

@@ -277,7 +277,7 @@ async def test_every_stored_form_failure_has_one_message(
     await put(disks, "org-2/uploads/a.csv")
     with pytest.raises(InvalidInput) as caught:
         await run_action(spec_for(jobs["job"]), {"file": stored}, actor=SYSTEM, organization_id=1, via="job")
-    assert (str(caught.value), caught.value.details) == (STORED_REFUSED, {"file": STORED_REFUSED})
+    assert (str(caught.value), caught.value.details) == (STORED_REFUSED, {"file": [STORED_REFUSED]})
 
 
 def org_upload(disks: Disks, organization_id: int) -> Upload:

@@ -64,7 +64,7 @@ Restart `panther run` and send a blank title:
     ```
 
     ```text
-    {"error":{"code":"validation_error","message":"Invalid input","details":[{"type":"string_too_short","loc":["title"],"msg":"String should have at least 1 character"}]}} [422]
+    {"error":{"code":"validation_error","message":"Invalid input","details":{"title":["String should have at least 1 character"]}}} [422]
     ```
 
 === "GraphQL"
@@ -75,7 +75,7 @@ Restart `panther run` and send a blank title:
     ```
 
     ```json
-    {"data":{"createNote":null},"errors":[{"message":"Invalid input","locations":[{"line":1,"column":12}],"path":["createNote"],"extensions":{"code":"validation_error","details":[{"type":"string_too_short","loc":["title"],"msg":"String should have at least 1 character"}]}}]}
+    {"data":{"createNote":null},"errors":[{"message":"Invalid input","locations":[{"line":1,"column":12}],"path":["createNote"],"extensions":{"code":"validation_error","details":{"title":["String should have at least 1 character"]}}}]}
     ```
 
 A title with spaces around it is stored without them:
@@ -88,16 +88,16 @@ curl -s localhost:8000/api/notes "${AUTH[@]}" -d '{"notebook_id":1,"title":"  Gr
 {"id":2,"notebook_id":1,"title":"Groceries","body":"","pinned":false,"author_id":"1","created_at":"...","updated_at":"..."}
 ```
 
-For input that fails a type check, `details` is a list with one item per problem. Each has a `type`
-(pydantic's name for the rule), a `loc` (the path to the field) and a `msg`. The error never
-echoes back the value the client sent. Two more cases, both refused before your code runs:
+`details` maps each field that failed to a list of messages, the same on every door. A nested field's
+path joins its parts with `.` (`items.0.title`). The error never echoes back the value the client sent.
+Two more cases, both refused before your code runs:
 
 ```sh
 curl -s localhost:8000/api/notes "${AUTH[@]}" -d '{"notebook_id":1,"title":"X","pinned":true}'
 ```
 
 ```json
-{"error":{"code":"validation_error","message":"Invalid input","details":[{"type":"extra_forbidden","loc":["pinned"],"msg":"Extra inputs are not permitted"}]}}
+{"error":{"code":"validation_error","message":"Invalid input","details":{"pinned":["Extra inputs are not permitted"]}}}
 ```
 
 ```sh
@@ -122,9 +122,10 @@ raise InvalidInput(
 )
 ```
 
-`details` is any JSON value you choose. Bast's own checks use a list (input types) or a dict keyed
-by field (registering an email that is taken, for example). Pick one shape for your app and keep to
-it.
+`details` has the same shape as the type check's: field to messages. Give a field one message, as here, or a
+list of them; a single message comes back as a list of one. Any other shape is a `TypeError` where the error
+is built, so a client can always mark the failing field the same way. See
+[Validation error details](../reference/errors.md#validation-error-details).
 
 === "REST"
 
@@ -134,7 +135,7 @@ it.
     ```
 
     ```text
-    {"error":{"code":"validation_error","message":"This notebook already has a note with that title","details":{"title":"Already used in this notebook"}}} [422]
+    {"error":{"code":"validation_error","message":"This notebook already has a note with that title","details":{"title":["Already used in this notebook"]}}} [422]
     ```
 
 === "GraphQL"
@@ -145,7 +146,7 @@ it.
     ```
 
     ```json
-    {"data":{"createNote":null},"errors":[{"message":"This notebook already has a note with that title","locations":[{"line":1,"column":12}],"path":["createNote"],"extensions":{"code":"validation_error","details":{"title":"Already used in this notebook"}}}]}
+    {"data":{"createNote":null},"errors":[{"message":"This notebook already has a note with that title","locations":[{"line":1,"column":12}],"path":["createNote"],"extensions":{"code":"validation_error","details":{"title":["Already used in this notebook"]}}}]}
     ```
 
 Over GraphQL the HTTP status is always 200. The failed field is `null`, and the error's
@@ -195,7 +196,7 @@ Three notes are pinned now (1, 2 and 3). Pin a fourth:
     ```
 
     ```text
-    {"error":{"code":"validation_error","message":"A notebook can hold at most 3 pinned notes","details":{"note_id":"Unpin another note in this notebook first"}}} [422]
+    {"error":{"code":"validation_error","message":"A notebook can hold at most 3 pinned notes","details":{"note_id":["Unpin another note in this notebook first"]}}} [422]
     ```
 
 === "GraphQL"
@@ -206,7 +207,7 @@ Three notes are pinned now (1, 2 and 3). Pin a fourth:
     ```
 
     ```json
-    {"data":{"pinNote":null},"errors":[{"message":"A notebook can hold at most 3 pinned notes","locations":[{"line":1,"column":12}],"path":["pinNote"],"extensions":{"code":"validation_error","details":{"note_id":"Unpin another note in this notebook first"}}}]}
+    {"data":{"pinNote":null},"errors":[{"message":"A notebook can hold at most 3 pinned notes","locations":[{"line":1,"column":12}],"path":["pinNote"],"extensions":{"code":"validation_error","details":{"note_id":["Unpin another note in this notebook first"]}}}]}
     ```
 
 The refused call wrote nothing: note 5 is still unpinned. The notes app has no action to unpin a

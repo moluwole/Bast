@@ -1,0 +1,155 @@
+"""`Query.update(**values)`: one scoped UPDATE, returning how many rows it changed (17tnw2bv7wd).
+
+The statement's WHERE is the query's read scope (`Query._scoped_conditions`): the context's organization, the live
+rows of a soft-delete model unless the query asks for the deleted ones, the actor's policy scopes, then the query's
+filters. So nobody updates a row they could not read, and a filter on a value that must still hold makes the call a
+compare-and-set: `Ticket.where(id=t.id, completed_at=None).update(step=3)` returns 1 or 0.
+
+The statement never reaches the flush, where `save()`'s rules are enforced (`bast.models.persistence`), so this
+module enforces them itself, before the statement:
+
+- a context (MissingContextError), a writable one (an action declared `mutates = False`: ConfigurationError), and an
+  organization for a tenant model (PolicyDenied, as for a save);
+- at least one value, each for a declared field, of the field's own type (no conversion: `"5"` is not an int) and
+  within its rules (a `Literal`'s values, `max_length`, a `Decimal`'s digits, None only where the field allows it);
+  never `id`, `created_at`, `updated_at`, `organization_id` or `is_deleted` (InvalidInput naming the field);
+- a belongs-to id must name a row the save's reference check accepts (`persistence.check_reference`): checked once,
+  since every row gets the same value;
+- `updated_at` moves (the column's own `onupdate`), and a model with `updated_by` (`bast.auth.UserStamps`) is stamped
+  with the acting user unless the values set it.
+
+Refused outright (ConfigurationError), because their every write must be recorded row by row and one statement does
+not say which rows it wrote: a `bast.ChangeLogged` model, an append-only model, and a model with realtime subscriptions.
+A query with `order_by` or `limit` is refused too: an UPDATE with a LIMIT is not portable.
+
+Pending changes in the session are flushed first, through the flush's checks. Records of the model already loaded in
+the session read the new values afterwards (`synchronize_session="fetch"`). A value the database refuses (a unique
+clash) is InvalidInput, as for a save. The count is the rows the WHERE matched: each of them is written, since
+`updated_at` changes, so it is the rows changed on every database.
+"""
+
+from datetime import date, datetime
+from decimal import Decimal
+from typing import TYPE_CHECKING, Any, Final, cast
+from uuid import UUID
+
+from sqlalchemy import CursorResult, Numeric, update
+from sqlalchemy.exc import DBAPIError
+
+from bast._context import current_context
+from bast.database.refusal import is_constraint_refusal, refused_input, refusal_of
+from bast.errors import ConfigurationError, InvalidInput, PolicyDenied
+from bast.models.fields import FieldSpec, is_json_dict, literal_values
+
+if TYPE_CHECKING:
+    from bast.models.base import Model
+    from bast.models.query import Query
+
+NOT_UPDATED: Final[frozenset[str]] = frozenset({"id", "created_at", "updated_at", "organization_id", "is_deleted"})
+"""Columns `update()` never sets: generated ones, the organization, and the soft-delete flag (`soft_delete()`)."""
+
+
+async def update_rows(query: "Query[Any]", values: dict[str, Any]) -> int:
+    """`query.update(**values)`: see the module docstring."""
+    from bast.models.persistence import check_reference, stamp_user_id
+
+    model = query.model
+    _refuse_model(query, values)
+    ctx = current_context()
+    if ctx.read_only:
+        raise ctx.refuse_write()
+    info = model.__bast__
+    if info.tenant and ctx.organization_id is None:
+        raise PolicyDenied(f"A {model.__name__} belongs to an organization, and this context has none")
+    if not values:
+        raise InvalidInput("update() needs at least one value")
+    written = {name: _value(model, name, value) for name, value in values.items()}
+    for name, value in written.items():
+        spec = info.fields[name]
+        if spec.relation is not None and value is not None:
+            await check_reference(ctx, model, name, info.relations[spec.relation], value)
+    stamp = info.relations.get("updated_by") if "updated_by" in info.stamps else None
+    if stamp is not None and stamp.column is not None and stamp.column not in written:
+        written[stamp.column] = stamp_user_id(ctx)
+    statement = (
+        update(model)
+        .where(*query._scoped_conditions(ctx))  # pyright: ignore[reportPrivateUsage]
+        .values(**written)
+        .execution_options(synchronize_session="fetch")
+    )
+    try:
+        result = cast("CursorResult[Any]", await ctx.session.execute(statement))
+    except DBAPIError as exc:
+        if not is_constraint_refusal(exc):
+            raise
+        refused = refusal_of(exc)
+    else:
+        return result.rowcount
+    # Raised outside the `except`: no __cause__ or __context__ (the error holds the values written).
+    raise refused_input(f"This update of {model.__name__} conflicts with existing data or is missing a required value", refused)
+
+
+def _refuse_model(query: "Query[Any]", values: dict[str, Any]) -> None:
+    from bast.models.changes import is_append_only, is_change_logged
+
+    model = query.model
+    name = model.__name__
+    if is_change_logged(model):
+        raise ConfigurationError(f"{name} is ChangeLogged: update() would leave its changes unrecorded; save each record")
+    if is_append_only(model):
+        raise ConfigurationError(f"{name} is append-only: its rows are never changed")
+    if model.__bast__.subscriptions:
+        raise ConfigurationError(
+            f"{name} has realtime subscriptions: update() would publish no change; save each record"
+        )
+    if query._ordering:  # pyright: ignore[reportPrivateUsage]
+        raise ConfigurationError("update() takes no order_by: it writes every matching row")
+    if query._limit is not None:  # pyright: ignore[reportPrivateUsage]
+        raise ConfigurationError("update() takes no limit: it writes every matching row")
+
+
+def _value(model: type["Model"], name: str, value: Any) -> Any:
+    """`value`, if `update()` may write it to field `name`; else InvalidInput naming the field."""
+    if name in NOT_UPDATED:
+        hint = ": use soft_delete() or restore()" if name == "is_deleted" else ""
+        raise InvalidInput(f"update() cannot set {name}{hint}", details={name: "Cannot be updated"})
+    spec = model.__bast__.fields.get(name)
+    if spec is None:
+        raise InvalidInput(f"Cannot update {name!r}", details={name: f"Unknown field of {model.__name__}"})
+    if not _is_value_of(model, spec, value):
+        raise InvalidInput(f"Invalid value for {name!r}", details={name: "Invalid value"})
+    return value
+
+
+def _is_value_of(model: type["Model"], spec: FieldSpec, value: Any) -> bool:
+    """Whether `value` is one field `spec` holds, as it is: no conversion."""
+    if value is None:
+        return spec.nullable
+    python_type = spec.python_type
+    if isinstance(value, bool):
+        return python_type is bool
+    if python_type is int:
+        return isinstance(value, int) and -(2**63) <= value < 2**63
+    if python_type is float:
+        return isinstance(value, int | float) and value == value and value not in (float("inf"), float("-inf"))
+    if python_type is Decimal:
+        if not isinstance(value, Decimal | int) or (isinstance(value, Decimal) and not value.is_finite()):
+            return False
+        column_type = model.__table__.c[spec.name].type
+        if isinstance(column_type, Numeric) and column_type.precision is not None:
+            return abs(Decimal(value)) < Decimal(10) ** (column_type.precision - (column_type.scale or 0))
+        return True
+    if python_type is datetime:
+        return isinstance(value, datetime)
+    if python_type is date:
+        return isinstance(value, date) and not isinstance(value, datetime)
+    if python_type is UUID:
+        return isinstance(value, UUID)
+    if is_json_dict(python_type):
+        return isinstance(value, dict)
+    allowed = literal_values(python_type)
+    if allowed is not None:
+        return isinstance(value, str) and value in allowed
+    if python_type is str:
+        return isinstance(value, str) and (spec.max_length is None or len(value) <= spec.max_length)
+    return False

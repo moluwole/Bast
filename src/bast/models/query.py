@@ -284,6 +284,21 @@ class Query[M: "Model"]:
         next_cursor = self._encode_cursor(items[-1]) if len(rows) > size else None
         return Page(items=items, next_cursor=next_cursor)
 
+    async def update(self, **values: Any) -> int:
+        """Set `values` on every record the query matches, in one UPDATE; return how many rows it changed.
+
+            await Ticket.where(id=ticket.id, completed_at=None).update(step=3)   # 1, or 0 once completed
+            await Session.where(last_seen__lt=cutoff).update(active=False)       # every stale row
+
+        The rows written are exactly the rows `get()` would return: the organization filter, the actor's scopes and
+        the soft-delete filter apply. The save's rules apply too (context, read-only, organization, references,
+        `updated_at` and `updated_by`); values are not converted. Refused for change-logged and append-only models,
+        models with realtime subscriptions, and values in a searchable model's search entry; the query may have no
+        `order_by` or `limit`. See `bast.models.bulk`."""
+        from bast.models.bulk import update_rows
+
+        return await update_rows(self, values)
+
     # --- scoping --------------------------------------------------------------------------------
 
     def _scoped_conditions(self, ctx: Context) -> list[ColumnElement[bool]]:

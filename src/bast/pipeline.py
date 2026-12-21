@@ -4,7 +4,8 @@ Order: validate the input, open a context (read-only for an action declared `mut
 with a session when the `database` feature is on), load the record parameters (org-scoped, through
 the record hook), resolve the upload parameters into `Upload`s (`bast.uploads.resolve`), check the policy against the first record parameter's record, run `handle`,
 check a typed result against its declared type (`serialization.declared_check`), render the result (when
-the door asks for it), commit, audit, then dispatch the emitted events. A result that does not match its
+the door asks for it), commit, audit, run the app's after-action hooks (`bast._after_actions`: a door's
+call that succeeded only), then dispatch the emitted events. A result that does not match its
 declared type (a Pydantic model, dataclass or TypedDict in the return annotation) fails the action on
 every door, before the commit: a door's declared-type renderer checks it as it renders, and for any
 other door (GraphQL, calls from code) the pipeline runs the same check itself.
@@ -331,9 +332,38 @@ async def run_action(
             force=opened.write_refused, credential=credential, chunks=opened.chunks_committed, client_address=client_address,
         )
     await _release_request()
+    if hooks.after_actions and via in _CLIENT_DOORS:
+        try:
+            events = [*events, *await _after_actions(spec, actor, organization_id, via, credential, credential_id, client_address, user_agent)]
+        except BaseException:
+            # A hook was cancelled: the committed action's own events are still dispatched.
+            if events:
+                await asyncio.shield(dispatch(events))
+            raise
     if events:
         await dispatch(events)
     return result
+
+
+async def _after_actions(
+    spec: ActionSpec,
+    actor: Actor,
+    organization_id: int | None,
+    via: Via,
+    credential: str | None,
+    credential_id: str | None,
+    client_address: str | None,
+    user_agent: str | None,
+) -> list[tuple[str, Any]]:
+    """The app's after-action hooks (`Hooks.after_actions`, `bast._after_actions`) after a door's action succeeded,
+    audited and released: the events they emitted."""
+    from bast._after_actions import Finished, run_after_actions
+
+    finished = Finished(action=spec.name, via=via, actor=actor, organization_id=organization_id, mutates=spec.mutates)
+    return await run_after_actions(
+        get_hooks().after_actions, finished, credential=credential, credential_id=credential_id,
+        client_address=client_address, user_agent=user_agent,
+    )
 
 
 def _extra_names(spec: ActionSpec) -> frozenset[str]:

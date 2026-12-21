@@ -40,6 +40,14 @@ GraphQL name, a camelCase clash, a renamed dataclass or TypedDict field. So do u
 classes, and every other result that is not a model, a page or a scalar. A type name taken twice
 is a `ConfigurationError`.
 
+Enums: an `Enum` of strings (`_string_enum`: a `StrEnum`, a `str` mixin, a plain `Enum` of strings) in an action's
+arguments, input fields or results is a GraphQL enum named after the class (or `bast.graphql_name`), one per class
+(`_Builder.enum_type`). Its values are the members' names, each standing for the member's value: an argument reaches
+the input model as the value (`plain`), as over REST; a result is shown by its value. A value the client sends that
+is no member is `bad_request`, "Argument 'role': not one of Role's values" (or the variable), never the value; a
+result that is none fails its field as "The value of Query.myRole does not fit Role" (`_BastEnumType`). An `IntEnum`,
+or any enum with a value that is not a string, stays `JSON`; model fields cannot be enums.
+
 Numbers: `Decimal` is sent as a decimal string, never with an exponent (`format(d, "f")`), and takes a decimal
 string or an integer; a float, as a literal or a variable, is refused. `BigInt` is sent as a string of base-10
 digits and takes one or an integer, within 64 bits. `Int` stays graphql-core's 32-bit scalar. A value one of them
@@ -123,6 +131,7 @@ fails: the errors are in the body.
 
 import asyncio
 import dataclasses
+import enum
 import inspect
 import logging
 import re
@@ -190,6 +199,7 @@ from strawberry.http import GraphQLHTTPResponse, GraphQLRequestData
 from strawberry.scalars import JSON
 from strawberry.schema.config import StrawberryConfig
 from strawberry.schema.exceptions import CannotGetOperationTypeError, InvalidOperationTypeError
+from strawberry.schema.schema_converter import CustomGraphQLEnumType
 from strawberry.types.scalar import ScalarDefinition
 from strawberry.types import ExecutionContext, ExecutionResult
 from strawberry.types.field import StrawberryField
@@ -265,6 +275,8 @@ OUTPUT_KEY: Final = "bast.output_key"
 """The metadata key, on each field of a generated output type, holding the key REST renders for it."""
 _INTERNAL_MESSAGE: Final = "Internal server error"
 _NAME_RE: Final = re.compile(r"[_A-Za-z][_0-9A-Za-z]*")
+_NOT_ENUM_VALUES: Final = frozenset({"true", "false", "null"})
+"""Names GraphQL keeps for its own values: no enum value may take one."""
 _RESERVED_TYPE_NAMES: Final = frozenset(
     {"Query", "Mutation", "Subscription", "String", "Int", "Float", "Boolean", "ID", "DateTime", "Date", "JSON"}
 )
@@ -333,9 +345,36 @@ class ScalarRefused(ValueError):
         self.reason = reason
 
 
+class _BastEnumType(CustomGraphQLEnumType):
+    """The graphql-core type of an app's enum (`_Builder.enum_type`; `build_schema` gives each one this class): a value
+    that is not one of its members is refused with `ScalarRefused`, so the client is told the argument or variable it
+    came in and the rule, never graphql-core's message, which repeats the value and suggests the member names. A
+    result that is not one of its values is `ScalarUnfit`: its field fails as an internal error naming the field's
+    schema coordinate, logged without the value (`_Schema.process_errors`)."""
+
+    def coerce_output_value(self, output_value: Any) -> str:
+        try:
+            return super().coerce_output_value(output_value)
+        except GraphQLError:
+            raise ScalarUnfit(self.name) from None
+
+    def coerce_input_value(self, input_value: Any, hide_suggestions: bool = False) -> Any:
+        try:
+            return super().coerce_input_value(input_value, hide_suggestions)
+        except GraphQLError:
+            raise ScalarRefused(self.name, f"not one of {self.name}'s values") from None
+
+    def coerce_input_literal(self, value_node: Any, hide_suggestions: bool = False) -> Any:
+        try:
+            return super().coerce_input_literal(value_node, hide_suggestions)
+        except GraphQLError:
+            raise ScalarRefused(self.name, f"not one of {self.name}'s values") from None
+
+
 class ScalarUnfit(TypeError):
-    """A result one of Bast's scalars cannot represent (a `BigInt` past 64 bits): the scalar's name only. Its field
-    fails as an internal error naming the field's schema coordinate (`_Schema.process_errors`)."""
+    """A result one of Bast's scalars cannot represent (a `BigInt` past 64 bits, a value no member of an enum has): the
+    type's name only. Its field fails as an internal error naming the field's schema coordinate
+    (`_Schema.process_errors`)."""
 
     def __init__(self, scalar: str) -> None:
         super().__init__(f"A value does not fit {scalar}")
@@ -562,8 +601,20 @@ def _unwrap_output_optional(tp: Any) -> tuple[Any, bool]:
     return _output_alias(inner), nullable
 
 
-def _value_type(tp: Any) -> Any:
-    """The GraphQL type (as a Strawberry annotation) of a non-model value; JSON when nothing fits."""
+def _string_enum(tp: Any) -> bool:
+    """Whether `tp` is an `Enum` class GraphQL shows as an enum: one with members, each valued by a `str` (a `StrEnum`,
+    a `str` mixin, or a plain `Enum` of strings). An `IntEnum`, or an enum with any other value, is not."""
+    return (
+        isinstance(tp, type)
+        and issubclass(tp, enum.Enum)
+        and len(tp) > 0
+        and all(isinstance(member.value, str) for member in cast(Iterable[enum.Enum], tp))
+    )
+
+
+def _value_type(tp: Any, enum_type: "Callable[[type[enum.Enum]], Any] | None" = None) -> Any:
+    """The GraphQL type (as a Strawberry annotation) of a non-model value; JSON when nothing fits. `enum_type` (the
+    schema builder's `_Builder.enum_type`) types an enum of strings (`_string_enum`); without it one is `JSON`."""
     marker = api_marker(tp)
     if marker is not None and marker.kind == "bigint":
         return BigIntScalar
@@ -583,11 +634,13 @@ def _value_type(tp: Any) -> Any:
         return DateScalar
     if get_origin(tp) is Literal and all(isinstance(value, str) for value in get_args(tp)):
         return str
+    if enum_type is not None and _string_enum(tp):
+        return enum_type(tp)
     if get_origin(tp) is list:
         args = get_args(tp)
         if len(args) == 1:
             inner, nullable = _unwrap_optional(args[0])
-            item = _value_type(inner)
+            item = _value_type(inner, enum_type)
             return list[Optional[item]] if nullable else list[item]  # noqa: UP045
     return JSON
 
@@ -1403,7 +1456,7 @@ def _root_field_limit(max_root_fields: int) -> type[ValidationRule]:
 
 
 def _unfit_scalar(error: GraphQLError) -> str | None:
-    """The scalar a field's result does not fit (`Int` or `BigInt`), if that is what `error` is, else None."""
+    """The type a field's result does not fit (`Int`, `BigInt` or an enum), if that is what `error` is, else None."""
     if error.path is None:
         return None
     if isinstance(error.original_error, ScalarUnfit):
@@ -2021,6 +2074,8 @@ class _Builder:
         self.output_presenters: dict[type, _Present] = {}
         """Object output class with a generated type -> its presenter."""
         self.type_names: dict[str, str] = {}
+        self.enum_types: dict[type[enum.Enum], type[enum.Enum]] = {}
+        """An app's enum of strings -> the enum Strawberry is given for it (`enum_type`)."""
         if any(spec.upload_params for spec in specs):
             # The Upload scalar is in the schema whenever a served action takes an Upload, with the
             # storage feature on or not; only the multipart transport needs storage (`uploads_served`).
@@ -2035,6 +2090,32 @@ class _Builder:
             raise ConfigurationError(f"GraphQL type name clash: {name} ({owner} and {other})")
         self.type_names[name] = owner
         return name
+
+    def enum_type(self, cls: type[enum.Enum]) -> type[enum.Enum]:
+        """The GraphQL enum of an app's enum of strings (`_string_enum`), one per class: a fresh `Enum` mirroring it
+        (member name -> value) that Strawberry decorates, so the app's class is never changed. Its GraphQL values are
+        the members' names; each stands for the member's value, which the input model then validates (`plain`) and
+        which a result is shown by (`_leaf`, REST's spelling). It is named after the class, or the name
+        `bast.graphql_name` gave the class itself; its description is the class's own docstring. A type name taken
+        twice, or a member name that is not a GraphQL enum value, is a `ConfigurationError`."""
+        mirror = self.enum_types.get(cls)
+        if mirror is not None:
+            return mirror
+        where = f"the enum {cls.__module__}.{cls.__qualname__}"
+        own = cls.__dict__.get("__bast_graphql_name__")  # (`graphql_name` takes only a GraphQL name)
+        name = own if isinstance(own, str) else cls.__name__
+        members = {member.name: member.value for member in cast(Iterable[enum.Enum], cls)}
+        for member in members:
+            if not _valid_name(member) or member in _NOT_ENUM_VALUES:
+                raise ConfigurationError(
+                    f"The member {member!r} of {where} is not a GraphQL enum value "
+                    "(letters, digits and underscores, not starting with a digit nor '__', not true, false or null)"
+                )
+        self._claim_type_name(name, where)
+        mirror = cast(type[enum.Enum], enum.Enum(name, members))
+        mirror = strawberry.enum(mirror, name=name, description=_own_doc(cls))
+        self.enum_types[cls] = mirror
+        return mirror
 
     def object_class(self, model: "type[Model]") -> type:
         cls = self.object_classes.get(model)
@@ -2113,7 +2194,7 @@ class _Builder:
         if get_origin(tp) is list and len(args) == 1:
             inner, nullable = _unwrap_optional(args[0])
             return list[_nullable(self.input_type(inner, inheriting, used), nullable)]
-        return _value_type(tp)
+        return _value_type(tp, self.enum_type)
 
     def _described_typeddicts(self, input_cls: type) -> set[type]:
         """The TypedDicts an input type describes with typed fields: its own class if it is one,
@@ -2133,7 +2214,10 @@ class _Builder:
 
     def plain(self, value: Any) -> Any:
         """An argument value as REST would have sent it: input objects become dicts keyed by the
-        names REST accepts, fields the client omitted left out, through nested objects and lists."""
+        names REST accepts, fields the client omitted left out, an enum value the member's value (`enum_type`),
+        through nested objects and lists."""
+        if isinstance(value, enum.Enum):  # only the mirrors `enum_type` builds reach a resolver
+            return value.value
         fields = self.input_fields.get(type(cast(object, value)))
         if fields is not None:
             values = ((field.key, getattr(value, field.attr)) for field in fields)
@@ -2206,7 +2290,7 @@ class _Builder:
             inner, nullable = _unwrap_output_optional(args[0])
             item_type, item = self.output_type(inner)
             return list[_nullable(item_type, nullable)], _list_presenter(item)
-        return _value_type(bare), _leaf(tp)
+        return _value_type(bare, self.enum_type), _leaf(tp)
 
     def output(self, annotation: Any) -> tuple[Any, _Output]:
         """(GraphQL type, presenter) for an action's return annotation."""
@@ -2226,7 +2310,7 @@ class _Builder:
             return _nullable(graphql_type, nullable), _Output("typed", present)
         if _bigint_in_json(tp):  # `BigInt | str`, `dict[str, BigInt]`: REST's values, each BigInt its string
             return _nullable(_value_type(tp), nullable), _Output("typed", _declared_values(tp))
-        return _nullable(_value_type(tp), nullable), _Output("value")
+        return _nullable(_value_type(tp, self.enum_type), nullable), _Output("value")
 
     def finish_types(self) -> None:
         """Give every object and page class its fields, then hand them to Strawberry."""
@@ -2629,7 +2713,7 @@ def build_schema(
         from bast._graphql_subscriptions import SharedEventExecutor
 
         executor = SharedEventExecutor  # one run of an event per receiver group and document
-    return _Schema(
+    schema = _Schema(
         query=query,
         mutation=mutation,
         subscription=subscription_root,
@@ -2646,6 +2730,11 @@ def build_schema(
         ],
         execution_context_class=executor,
     )
+    mirrors: set[object] = set(builder.enum_types.values())
+    for graphql_type in schema._schema.type_map.values():  # pyright: ignore[reportPrivateUsage]  # the graphql-core schema
+        if isinstance(graphql_type, CustomGraphQLEnumType) and graphql_type.wrapped_cls in mirrors:
+            graphql_type.__class__ = _BastEnumType  # refusals that never repeat the value
+    return schema
 
 
 def build_app(specs: Iterable[ActionSpec], settings: Settings, features: Iterable[str] = ()) -> GraphQLApp:

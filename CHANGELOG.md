@@ -14,6 +14,13 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Added
 
+- **GraphQL enums from Python enums** (17tnw2bv7e7). An `Enum` of strings (a `StrEnum`, a `str` mixin or a plain
+  `Enum` of strings) in an action's parameters, input classes or results is a GraphQL `enum` named after the class
+  (or `bast.graphql_name`), its values the members' names: `role: ADMINISTRATOR` reaches the action as
+  `Role.ADMINISTRATOR`, whose stored value is `"admin"`. An unknown value is `bad_request` before the action runs,
+  naming the argument or variable and never the value. REST, MCP and the WebSocket still take and send the value.
+  An `IntEnum` stays `JSON` and a `Literal` stays `String`; model fields cannot be enums yet. See
+  [Enums](https://bast.readthedocs.io/en/latest/how-to/rest-and-graphql/#enums).
 - **A rate limit the action answers itself** (`RateLimit(..., refuse="pass")`, `ctx.rate_limited`,
   `bast.RateLimitResult`, 17tnw2btzf4). A call over such a limit still runs, with `ctx.rate_limited` holding the
   `retry_after` and the limit, so the action can return the problem in its payload (a `RATE_LIMITED` `UserError`)

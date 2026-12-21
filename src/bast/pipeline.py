@@ -815,6 +815,8 @@ def _plain_floats(value: Any) -> Any:
     except _TooLong as exc:
         if isinstance(value, BaseModel) and isinstance(key, str):  # the name the client sent: an alias, if it has one
             exc.where.append(_input_name(type(value), key))
+        elif isinstance(value, dict):  # a JSON object's key is text, whatever the validated key's type
+            exc.where.append(str(key))
         else:
             exc.where.append(key)
         raise

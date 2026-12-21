@@ -2,7 +2,7 @@
 
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Final, Self, cast
+from typing import TYPE_CHECKING, Final, Self, cast
 
 if TYPE_CHECKING:
     from pydantic_core import ErrorDetails
@@ -187,7 +187,8 @@ def _field_messages(details: object) -> dict[str, list[str]]:
 
 MAX_DETAILED_ERRORS: Final = 100
 """The most problems `validation_details` names one by one; the rest are counted under `ROOT_FIELD` ("…and 5 more
-problems"). Each costs a walk of its path, and a body can hold hundreds of thousands of them."""
+problems"). Each costs a walk of its path, and a body can hold hundreds of thousands of them. (Pydantic's own
+`errors()`, built before, still lists them all.)"""
 
 _VALUE_ERROR_PREFIX: Final = "Value error, "
 """What Pydantic puts before the message of a `ValueError` raised in a validator."""
@@ -223,20 +224,18 @@ def field_path(loc: "Sequence[str | int]", submitted: object, *, presence: bool 
     the object there, an index of the list), or, for an error about a field's `presence` (missing, or not taken),
     when it is the last part, a name under an object or an index under a list; the rest are dropped."""
     parts: list[str] = []
-    here: Any = submitted  # JSON from a door (dicts and lists), or a trusted caller's mapping
+    here: object = submitted  # JSON from a door (dicts and lists), or a trusted caller's mapping
     last = len(loc) - 1
     for at, part in enumerate(loc):
-        kind = type(here)  # pyright: ignore[reportUnknownVariableType]
-        mapping = kind is dict or (kind is not list and kind is not tuple and isinstance(here, Mapping))
-        if mapping:
-            if part in here:
-                here = here[part]
+        if (mapping := _as_mapping(here)) is not None:
+            if part in mapping:
+                here = mapping[part]
                 parts.append(str(part))
                 continue
             kept = presence and at == last and type(part) is str
-        elif kind is list or kind is tuple or isinstance(here, list | tuple):
-            if type(part) is int and 0 <= part < len(here):  # pyright: ignore[reportUnknownArgumentType]
-                here = here[part]
+        elif (items := _as_items(here)) is not None:
+            if type(part) is int and 0 <= part < len(items):
+                here = items[part]
                 parts.append(str(part))
                 continue
             kept = presence and at == last and type(part) is int
@@ -245,6 +244,19 @@ def field_path(loc: "Sequence[str | int]", submitted: object, *, presence: bool 
         if kept:
             parts.append(str(part))
     return ".".join(parts) or ROOT_FIELD
+
+
+def _as_mapping(value: object) -> "Mapping[object, object] | None":
+    """`value` when it is a mapping (a JSON object, at once), else None."""
+    kind = type(value)
+    if kind is dict or (kind is not list and kind is not tuple and isinstance(value, Mapping)):
+        return cast(Mapping[object, object], value)
+    return None
+
+
+def _as_items(value: object) -> "Sequence[object] | None":
+    """`value` when it is a list or a tuple (a JSON array), else None."""
+    return cast(Sequence[object], value) if isinstance(value, list | tuple) else None
 
 
 class TooLarge(BastError):

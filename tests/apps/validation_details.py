@@ -54,5 +54,5 @@ class Pay(Action):
     policy = "public"
     tool = True
 
-    async def handle(self, ctx: Context, total: Decimal, money: list[Money]) -> int:
+    async def handle(self, ctx: Context, total: Decimal, money: list[Money], by_day: dict[int, Decimal] | None = None) -> int:
         return len(money)

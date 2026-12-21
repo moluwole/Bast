@@ -184,6 +184,8 @@ async def test_an_oversized_decimal_is_named_by_its_path_on_every_door(client: T
     assert result.details == {"money.1.Amt": [DECIMAL_TOO_LONG]}
     plain = await client.call("pay", {"total": LONG_DECIMAL, "money": []}, via=via)
     assert plain.details == {"total": [DECIMAL_TOO_LONG]}
+    keyed = await client.call("pay", {"total": "1", "money": [], "by_day": {"5": LONG_DECIMAL}}, via=via)
+    assert keyed.details == {"by_day.5": [DECIMAL_TOO_LONG]}
 
 
 # --- at most `MAX_DETAILED_ERRORS` problems are named one by one --------------------------------------------------

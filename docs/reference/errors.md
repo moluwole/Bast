@@ -399,7 +399,7 @@ from field path to a list of messages:
 - **At most 100 problems** (`bast.errors.MAX_DETAILED_ERRORS`) are named; past that, `__root__` adds
   `"…and N more problems"` for the rest.
 - **`details` is `null`** when the request as a whole is refused rather than a field: a JSON body that is not
-  JSON, not an object, or nested too deeply. (A multipart form field nested too deeply names that field.)
+  valid JSON, not an object, or nested too deeply. (A multipart form field nested too deeply names that field.)
 - **GraphQL** refuses a value its schema types cannot hold (a wrong scalar, a missing non-null argument,
   an unknown field) before the action runs, as `bad_request` with no `details`; see below.
 

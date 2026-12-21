@@ -2,10 +2,10 @@
 
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Final, Self, cast
+from typing import TYPE_CHECKING, Any, Final, Self, cast
 
 if TYPE_CHECKING:
-    from pydantic import ValidationError
+    from pydantic_core import ErrorDetails
 
     from bast._context import Actor, Context
 
@@ -185,39 +185,65 @@ def _field_messages(details: object) -> dict[str, list[str]]:
     return shaped
 
 
+MAX_DETAILED_ERRORS: Final = 100
+"""The most problems `validation_details` names one by one; the rest are counted under `ROOT_FIELD` ("…and 5 more
+problems"). Each costs a walk of its path, and a body can hold hundreds of thousands of them."""
+
 _VALUE_ERROR_PREFIX: Final = "Value error, "
 """What Pydantic puts before the message of a `ValueError` raised in a validator."""
 
 
-def validation_details(exc: "ValidationError", submitted: object) -> dict[str, list[str]]:
-    """`exc`'s problems in `InvalidInput.details`' shape: each field path (see `field_path`) to its messages, in
-    Pydantic's order, without the "Value error, " prefix. Never the submitted values: `submitted` is only walked to
-    tell a field from a union's branch."""
+def validation_details(errors: "Sequence[ErrorDetails]", submitted: object) -> dict[str, list[str]]:
+    """Pydantic's `errors` (`ValidationError.errors(include_input=False)`) in `InvalidInput.details`' shape: each field
+    path (see `field_path`) to its messages, in Pydantic's order, without the "Value error, " prefix. Call it after
+    the `except` block, so nothing it raises chains the `ValidationError` (which holds the input). `submitted` is
+    only walked to tell a field from a union's branch. At most `MAX_DETAILED_ERRORS` are named; the rest are counted
+    under `ROOT_FIELD`."""
     details: dict[str, list[str]] = {}
-    for error in exc.errors(include_url=False, include_context=False, include_input=False):
+    for error in errors[:MAX_DETAILED_ERRORS]:
         message = error["msg"].removeprefix(_VALUE_ERROR_PREFIX)
-        details.setdefault(field_path(error["loc"], submitted), []).append(message)
+        path = field_path(error["loc"], submitted, presence=error["type"] in _PRESENCE)
+        details.setdefault(path, []).append(message)
+    if (more := len(errors) - MAX_DETAILED_ERRORS) > 0:
+        details.setdefault(ROOT_FIELD, []).append(f"…and {more} more problem{'' if more == 1 else 's'}")
     return details
 
 
-def field_path(loc: tuple[str | int, ...], submitted: object) -> str:
-    """`loc` as a field path: its parts joined with `.` (`items.0.name`), or `ROOT_FIELD` when it names none.
+_PRESENCE: Final = frozenset({"missing", "extra_forbidden"})
+"""Pydantic's error types about a field's presence: the last part of their `loc` is a field that was not sent, or
+one the input does not take, so it cannot index into the submitted value and is kept all the same."""
+
+
+def field_path(loc: "Sequence[str | int]", submitted: object, *, presence: bool = False) -> str:
+    """Framework-internal: `loc` as a field path, its parts joined with `.` (`items.0.name`), or `ROOT_FIELD` when it
+    names none.
 
     Pydantic also puts in a part for each branch of a union it tried (`either.int`, `either.str`) and `[key]` for
-    a dict key; neither is a field. A part is kept when it indexes into the submitted value (a key of the object
-    there, an index of the list), or when it is the last part and the value there is an object (a missing or
-    unknown field); the rest are dropped."""
+    a dict key's own error; neither is a field. A part is kept when it indexes into the submitted value (a key of
+    the object there, an index of the list), or, for an error about a field's `presence` (missing, or not taken),
+    when it is the last part, a name under an object or an index under a list; the rest are dropped."""
     parts: list[str] = []
-    here: object = submitted
+    here: Any = submitted  # JSON from a door (dicts and lists), or a trusted caller's mapping
+    last = len(loc) - 1
     for at, part in enumerate(loc):
-        items = cast(Sequence[object], here) if isinstance(here, list | tuple) else None
-        if isinstance(here, Mapping) and part in here:
-            here = cast(Mapping[object, object], here)[part]
-        elif items is not None and isinstance(part, int) and 0 <= part < len(items):
-            here = items[part]
-        elif not (at == len(loc) - 1 and isinstance(here, Mapping)):
-            continue
-        parts.append(str(part))
+        kind = type(here)  # pyright: ignore[reportUnknownVariableType]
+        mapping = kind is dict or (kind is not list and kind is not tuple and isinstance(here, Mapping))
+        if mapping:
+            if part in here:
+                here = here[part]
+                parts.append(str(part))
+                continue
+            kept = presence and at == last and type(part) is str
+        elif kind is list or kind is tuple or isinstance(here, list | tuple):
+            if type(part) is int and 0 <= part < len(here):  # pyright: ignore[reportUnknownArgumentType]
+                here = here[part]
+                parts.append(str(part))
+                continue
+            kept = presence and at == last and type(part) is int
+        else:
+            kept = False
+        if kept:
+            parts.append(str(part))
     return ".".join(parts) or ROOT_FIELD
 
 

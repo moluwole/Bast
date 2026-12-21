@@ -8,7 +8,8 @@ import pytest
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from bast import Bast
-from bast.errors import ROOT_FIELD, InvalidInput, validation_details
+from bast.errors import MAX_DETAILED_ERRORS, ROOT_FIELD, InvalidInput, validation_details
+from bast.pipeline import DECIMAL_TOO_LONG
 from bast.settings import Settings
 from bast.testing import TestClient
 from bast.testing.result import Via
@@ -112,6 +113,9 @@ class _Input(BaseModel):
     either: int | str = 0
     items: list[_Item] = []
     counts: dict[str, int] = {}
+    eithers: list[int | str] = []
+    keyed: dict[Annotated[str, Field(min_length=3)], _Item] = {}
+    pair: tuple[int, int] = (0, 0)
     pinned: bool = False
 
     @model_validator(mode="after")
@@ -125,8 +129,10 @@ def _details(submitted: dict[str, Any]) -> dict[str, list[str]]:
     try:
         _Input.model_validate(submitted)
     except ValidationError as exc:
-        return validation_details(exc, submitted)
-    raise AssertionError("expected a validation error")
+        errors = exc.errors(include_url=False, include_context=False, include_input=False)
+    else:
+        raise AssertionError("expected a validation error")
+    return validation_details(errors, submitted)
 
 
 def test_list_indexes_and_dict_keys_join_the_path_with_dots() -> None:
@@ -149,3 +155,72 @@ def test_a_problem_with_the_whole_input_is_under_root_without_the_value_error_pr
 
 def test_a_missing_nested_field_keeps_its_name() -> None:
     assert _details({"items": [{}]}) == {"items.0.name": ["Field required"]}
+
+
+def test_a_union_s_branches_are_dropped_when_an_object_was_sent() -> None:
+    assert _details({"either": {"a": 1}}) == {"either": ["Input should be a valid integer", "Input should be a valid string"]}
+    assert _details({"eithers": [1, {"a": 1}]}) == {
+        "eithers.1": ["Input should be a valid integer", "Input should be a valid string"]
+    }
+
+
+def test_a_dict_key_s_error_is_on_the_key_without_pydantic_s_key_tag() -> None:
+    assert _details({"keyed": {"ab": {"name": "x"}}}) == {"keyed.ab": ["String should have at least 3 characters"]}
+
+
+def test_a_missing_tuple_item_keeps_its_index() -> None:
+    assert _details({"pair": [1]}) == {"pair.1": ["Field required"]}
+
+
+# --- an oversized Decimal is named by the path the client sent ------------------------------------------------
+
+LONG_DECIMAL = "1" * 1100
+
+
+@pytest.mark.parametrize("via", ["rest", "tool", "websocket"])  # the client doors that read a JSON number; GraphQL's scalar refuses it
+async def test_an_oversized_decimal_is_named_by_its_path_on_every_door(client: TestClient, via: Via) -> None:
+    result = await client.call("pay", {"total": "1", "money": [{"Amt": "1"}, {"Amt": LONG_DECIMAL}]}, via=via)
+    result.assert_error("validation_error")
+    assert result.details == {"money.1.Amt": [DECIMAL_TOO_LONG]}
+    plain = await client.call("pay", {"total": LONG_DECIMAL, "money": []}, via=via)
+    assert plain.details == {"total": [DECIMAL_TOO_LONG]}
+
+
+# --- at most `MAX_DETAILED_ERRORS` problems are named one by one --------------------------------------------------
+
+
+class _Many(BaseModel):
+    xs: list[int]
+
+
+def _many(count: int) -> dict[str, list[str]]:
+    submitted: dict[str, Any] = {"xs": ["a"] * count}
+    try:
+        _Many.model_validate(submitted)
+    except ValidationError as exc:
+        errors = exc.errors(include_url=False, include_context=False, include_input=False)
+    else:
+        raise AssertionError("expected a validation error")
+    return validation_details(errors, submitted)
+
+
+def test_up_to_the_cap_every_problem_is_named() -> None:
+    assert MAX_DETAILED_ERRORS == 100
+    details = _many(100)
+    assert list(details) == [f"xs.{i}" for i in range(100)]
+
+
+def test_past_the_cap_the_rest_are_counted_under_root() -> None:
+    details = _many(250_000)  # about what a 1 MiB body can hold: only the first 100 are turned into paths
+    assert len(details) == 101
+    assert list(details)[:100] == [f"xs.{i}" for i in range(100)]
+    assert details[ROOT_FIELD] == ["…and 249900 more problems"]
+    assert _many(101)[ROOT_FIELD] == ["…and 1 more problem"]
+
+
+@pytest.mark.parametrize("via", DOORS)
+async def test_a_body_full_of_problems_is_answered_with_at_most_the_cap_on_every_door(client: TestClient, via: Via) -> None:
+    result = await client.call("name_tags", {"name": "ok", "tags": [{"label": ""}] * 150}, via=via)
+    result.assert_error("validation_error")
+    assert result.details is not None and len(result.details) == 101
+    assert result.details[ROOT_FIELD] == ["…and 50 more problems"]

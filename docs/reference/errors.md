@@ -386,13 +386,20 @@ from field path to a list of messages:
 {"name": ["String should have at least 1 character"], "items.1.label": ["Field required"]}
 ```
 
-- **The path** is the field as the client sent it: snake_case input names, and list indexes and dict keys
-  joined with `.` (`items.1.label`). `__root__` (`bast.errors.ROOT_FIELD`) is a problem with the input as a
+- **The path** is the field as the client sent it: snake_case input names (or a field's alias), and list
+  indexes and dict keys joined with `.` (`items.1.label`). A field that may hold more than one type is named
+  once, with each type's message. A dict key or input name with a `.` in it reads like a deeper path.
+  `__root__` (`bast.errors.ROOT_FIELD`) is a problem with the input as a
   whole rather than one field.
 - **The messages** are for people, in the order found; a field can have several (each password policy rule
-  that fails, say). They never hold the submitted value.
-- **`details` is `null`** when the request as a whole is refused rather than a field: a body that is not
-  JSON, or not an object, or nested too deeply.
+  that fails, say). They are pydantic's (without its `Value error, ` prefix) or your own. Bast never adds the
+  submitted value to them, but a few pydantic messages quote a short part of it: the character a UUID stops at,
+  or a type tag that matches no option. A validator's `ValueError` text is passed on as written, so keep
+  secrets out of it.
+- **At most 100 problems** (`bast.errors.MAX_DETAILED_ERRORS`) are named; past that, `__root__` adds
+  `"…and N more problems"` for the rest.
+- **`details` is `null`** when the request as a whole is refused rather than a field: a JSON body that is not
+  JSON, not an object, or nested too deeply. (A multipart form field nested too deeply names that field.)
 - **GraphQL** refuses a value its schema types cannot hold (a wrong scalar, a missing non-null argument,
   an unknown field) before the action runs, as `bad_request` with no `details`; see below.
 

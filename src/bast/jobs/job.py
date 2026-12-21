@@ -37,7 +37,7 @@ from typing import Any, ClassVar, Final, cast
 from uuid import UUID
 
 from pydantic import BaseModel, RootModel, Secret, SecretBytes, SecretStr, ValidationError
-from pydantic_core import PydanticSerializationError, to_jsonable_python
+from pydantic_core import ErrorDetails, PydanticSerializationError, to_jsonable_python
 
 from bast import policies
 from bast._context import Actor, Context, current_context, system
@@ -215,14 +215,14 @@ def _prepare(
     if spec.upload_params:
         inputs = _stored_uploads(spec, inputs)
     validated: BaseModel | None = None
-    details: dict[str, list[str]] = {}
+    errors: list[ErrorDetails] = []
     try:
         # The stored form of an upload is allowed here, as in the worker (`bast.uploads.upload.JOB_CONTEXT`).
         validated = spec.input_model.model_validate(inputs, context={JOB_CONTEXT: True} if spec.upload_params else None)
     except ValidationError as exc:
-        details = validation_details(exc, inputs)
+        errors = exc.errors(include_url=False, include_context=False, include_input=False)
     if validated is None:  # raised outside the `except`, so the exception has no __context__ (the input values)
-        raise InvalidInput(details=details)
+        raise InvalidInput(details=validation_details(errors, inputs))
     full, public = envelope_inputs(spec, validated)  # InvalidInput for secret inputs that cannot be queued
     size = len(json.dumps(full, separators=(",", ":"), ensure_ascii=False).encode())
     own = job.payload_max_bytes

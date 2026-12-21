@@ -34,6 +34,8 @@ raises `InvalidInput` with `details` of its own.
   under `__root__`. The `type` is gone, and pydantic's `Value error, ` prefix is removed from messages. The same
   holds for an oversized `Decimal`, and for `InvalidInput` raised by a job's `dispatch`. Update a client that
   reads `type`, `loc` or `msg`.
+- **At most 100 problems are named.** A request with more failed checks names the first 100, and adds
+  `"__root__": ["…and N more problems"]` for the rest. Before, every problem was listed.
 - **Bast's own field errors are lists.** `{"email": "Already registered"}` is now `{"email": ["Already
   registered"]}`, and so for every refusal Bast names a field in (tokens, invitations, members, organization
   headers, uploads, queries). Update a client that reads the value as a string. The password policy's details

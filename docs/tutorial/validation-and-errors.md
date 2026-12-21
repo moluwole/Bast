@@ -89,7 +89,8 @@ curl -s localhost:8000/api/notes "${AUTH[@]}" -d '{"notebook_id":1,"title":"  Gr
 ```
 
 `details` maps each field that failed to a list of messages, the same on every door. A nested field's
-path joins its parts with `.` (`items.0.title`). The error never echoes back the value the client sent.
+path joins its parts with `.` (`items.0.title`). The error does not echo back the value the client sent
+(a few of pydantic's messages quote a short part of it, such as a bad character in a UUID).
 Two more cases, both refused before your code runs:
 
 ```sh

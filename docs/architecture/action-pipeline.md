@@ -187,9 +187,11 @@ hold a database connection.
 
 A hook is audited as a follow-up is: `succeeded` under its name if it wrote, nothing if it did not,
 `failed` with the error class if it raised. An ordinary exception in a hook is logged on the
-`bast.after_actions` logger, its turn in the `every=` window is given back, the next hook runs, and the
-action's result is returned unchanged. A cancellation is audited and propagates, and the action's own
-events are still dispatched.
+`bast.after_actions` logger, the next hook runs, and the action's result is returned unchanged. The hooks
+of one call share one time limit (5 seconds); the one running when it ends fails with `TimeoutError` and
+the rest are skipped. A cancellation is audited and propagates, after the events of the action and of the
+hooks that committed are dispatched. A read-only action audited `failed` for a write it caught runs no
+hooks.
 
 Plain events are in-process and run in registration order (a handler registered with `queued=True` is
 queued as a job instead, see [durable handlers](../features/events.md#durable-handlers)). A handler that

@@ -1,6 +1,8 @@
 """After-action hooks: app work that runs once a door's action has succeeded, and may write, read-only actions included.
 
     async def stamp_active(ctx: Context, finished: Finished) -> None:
+        if ctx.actor.type != "user":  # an API key's id is not a user's
+            return
         member = await Member.query().where(user_id=int(ctx.actor.id)).first()
         if member is not None:
             member.last_active_at = datetime.now(UTC)
@@ -12,25 +14,35 @@ Given to `Bast(after_actions=...)`, or else as `after_actions` in `config/app.py
 they need the `database` feature. The pipeline (`bast.pipeline.run_action`) runs them, in the order given, after an
 action called through a door (REST, GraphQL, an MCP tool, the `/realtime` WebSocket, a page) has succeeded, been
 audited and given its request connection back, before its events are dispatched. Never for a refused or failed
-action, an internal call (`run_action` from code, `TestClient.call(via="internal")`, an action run from another's
-`handle`) or a job.
+action (one audited "failed" for a write it attempted and caught included), an internal call (`run_action` from
+code, `TestClient.call(via="internal")`, an action run from another's `handle`) or a job. Once per action call:
+a GraphQL request with several root fields is several calls.
+
+They run inline: the caller's answer waits for them. All the hooks of one call share `AFTER_ACTIONS_TIMEOUT`
+seconds; one still running then is cancelled, rolled back and audited "failed" (`TimeoutError`), and those after it
+are skipped (logged).
 
 Each runs in a context of its own, as a failed action's follow-up does (`BastError.after_rollback`): writable whatever
 the action was, as the call's actor in the call's organization (so org-scoped models stay scoped to it), with the
-call's `client_address` and `user_agent`, committed when it returns, its events dispatched after the action's. It
-is audited under its `name`, through the door the call came by: "succeeded" when it wrote, nothing when it did not,
-"failed" with its error's class when it raised. A hook that raises an `Exception` is logged and rolled back, the
-next hook still runs and the action's answer stands; a cancellation is audited and propagates. Each is limited to
-`AFTER_ACTION_TIMEOUT` seconds.
+call's `client_address` and `user_agent`, committed when it returns, its events dispatched after the action's. The
+actor is the one resolved before the action ran: after a `Logout`, the hook still runs once as the caller who just
+signed out. It is audited under its `name`, through the door the call came by: "succeeded" when it wrote, nothing
+when it did not, "failed" with its error's class when it raised. As for follow-ups, the entry is written after the
+hook's commit, and a failure to write it is logged, not raised. A hook that raises an `Exception` is logged and
+rolled back, the next hook still runs and the action's answer stands; a cancellation is audited and propagates,
+after the events of the hooks that committed are dispatched.
 
 `reads=True` runs it after read-only actions (`mutates = False`) too; by default only after mutating ones.
-`anonymous=True` runs it for anonymous callers too; by default only for an actor who is someone.
+`anonymous=True` runs it for anonymous callers too; by default only for an actor who is someone (a user, an API
+key, an agent: check `ctx.actor.type`).
 
 `every=`: at most one run per actor and organization within the window. The window is kept in this process's
 memory, so with N worker processes a hook can run up to N times per window per actor; for an idempotent write (a
-"last active" stamp) that is what it is for. A run that fails gives its turn back: the next call tries again. The
-memory is bounded (`DEBOUNCE_LIMIT` actors per hook, the least recently run forgotten first), so a forgotten actor
-may run again inside its window.
+"last active" stamp) that is what it is for. Every anonymous caller is the same actor: with `anonymous=True`, one
+anonymous call per window runs the hook. A run that raises uses its turn like one that succeeds (a hook failing
+every time is not retried on every call); only a cancelled run gives its turn back. The memory is bounded
+(`DEBOUNCE_LIMIT` actors per hook, the least recently run forgotten first), so a forgotten actor may run again
+inside its window. The windows belong to the `AfterAction` object: build one per app.
 """
 
 import asyncio
@@ -50,15 +62,12 @@ from bast.hooks import AuditRecord, get_hooks
 
 logger = logging.getLogger("bast.after_actions")
 
-AFTER_ACTION_TIMEOUT: Final = 30.0
-"""Seconds each hook may take before it is cancelled and rolled back (then logged and audited as failed)."""
+AFTER_ACTIONS_TIMEOUT: Final = 5.0
+"""Seconds all the hooks of one call may take together: the one still running then is cancelled and rolled back
+(logged and audited as failed), and those after it are skipped."""
 
 DEBOUNCE_LIMIT: Final = 10_000
 """How many (actor, organization) windows one hook's `every` remembers; past it, the least recently run is forgotten."""
-
-DOORS: Final = frozenset({"rest", "graphql", "tool", "websocket", "page"})
-"""The calls after-action hooks follow: those a door served."""
-
 
 def _now() -> float:
     return time.monotonic()
@@ -94,13 +103,14 @@ class AfterAction:
     - `reads`: also after read-only actions (`mutates = False`); by default only after mutating ones.
     - `anonymous`: also for anonymous callers; by default only for an actor who is someone.
     - `every`: at most one run per actor and organization within this window, in this process (N worker
-      processes: up to N runs per window); a run that fails gives its turn back. Bounded to `DEBOUNCE_LIMIT`
-      actors, the least recently run forgotten first.
+      processes: up to N runs per window); a run that raises uses its turn, a cancelled one gives it back. Every
+      anonymous caller shares one window. Bounded to `DEBOUNCE_LIMIT` actors, the least recently run forgotten
+      first. The windows belong to this object: build one per app.
     - `name`: what its runs are audited under (default: `work`'s `__name__`): "succeeded" when it wrote,
       nothing when it did not, "failed" with the error's class when it raised.
 
     A hook that raises is rolled back and logged (`bast.after_actions`); the next one runs and the action's
-    answer stands. Each run is limited to `AFTER_ACTION_TIMEOUT` seconds. `ConfigurationError` for `work` that
+    answer stands. All the hooks of one call share `AFTER_ACTIONS_TIMEOUT` seconds. `ConfigurationError` for `work` that
     is not an async function taking `(ctx, finished)`, an `every` that is not a positive `timedelta`, or a
     name longer than the audit log's."""
 
@@ -157,7 +167,7 @@ class AfterAction:
         return now
 
     def give_back(self, key: _Key, taken: float) -> None:
-        """Framework-internal (`run_after_actions`): give a failed run's turn back, unless a later run has taken it since."""
+        """Framework-internal (`run_after_actions`): give a cancelled run's turn back, unless a later run has taken it since."""
         if self._windows.get(key) == taken:
             del self._windows[key]
 
@@ -191,26 +201,30 @@ def after_actions(entries: object, features: frozenset[str]) -> tuple[AfterActio
 async def run_after_actions(
     hooks: Sequence[AfterAction],
     finished: Finished,
+    emitted: list[tuple[str, Any]],
     *,
     credential: str | None,
     credential_id: str | None,
     client_address: str | None,
     user_agent: str | None,
-) -> list[tuple[str, Any]]:
-    """Run each hook that follows `finished`, in order (see the module's docstring); the events the committed ones
-    emitted, for the pipeline to dispatch after the action's."""
-    emitted: list[tuple[str, Any]] = []
-    if finished.via not in DOORS:
-        return emitted
+) -> None:
+    """Run each hook that follows `finished` (a call a door served: the pipeline checks the door), in order (see the
+    module's docstring). The events of each that committed go into `emitted`, before a later one can raise, for the
+    pipeline to dispatch after the action's."""
     key: _Key = (finished.actor.type, finished.actor.id, finished.organization_id)
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + AFTER_ACTIONS_TIMEOUT
     for hook in hooks:
         if not hook.follows(finished):
+            continue
+        if loop.time() >= deadline:
+            logger.error("After-action hook %r skipped after %r: the hooks' time ran out", hook.name, finished.action)
             continue
         taken = hook.claim(key)
         if taken is None:
             continue
         try:
-            async with asyncio.timeout(AFTER_ACTION_TIMEOUT):
+            async with asyncio.timeout_at(deadline):
                 async with open_context(
                     actor=finished.actor,
                     org=finished.organization_id,
@@ -225,16 +239,17 @@ async def run_after_actions(
                     own.user_agent = user_agent
                     await hook.work(own, finished)
         except BaseException as failure:
-            hook.give_back(key, taken)
+            cancelled = not isinstance(failure, Exception)
+            if cancelled:
+                hook.give_back(key, taken)  # a raise uses its turn: a hook failing every time is not run every call
             await _audit(hook, finished, type(failure).__name__, credential, client_address)
-            if not isinstance(failure, Exception):
+            if cancelled:
                 raise
             logger.exception("After-action hook %r failed after %r; the action's answer stands", hook.name, finished.action)
             continue
         emitted.extend(own.pending_events)
         if own.wrote:
             await _audit(hook, finished, None, credential, client_address)
-    return emitted
 
 
 async def _audit(

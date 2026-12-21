@@ -332,14 +332,18 @@ async def run_action(
             force=opened.write_refused, credential=credential, chunks=opened.chunks_committed, client_address=client_address,
         )
     await _release_request()
-    if hooks.after_actions and via in _CLIENT_DOORS:
+    if hooks.after_actions and via in _CLIENT_DOORS and not opened.write_refused:
+        followed: list[tuple[str, Any]] = []
         try:
-            events = [*events, *await _after_actions(spec, actor, organization_id, via, credential, credential_id, client_address, user_agent)]
+            await _after_actions(
+                spec, actor, organization_id, via, followed, credential, credential_id, client_address, user_agent
+            )
         except BaseException:
-            # A hook was cancelled: the committed action's own events are still dispatched.
-            if events:
-                await asyncio.shield(dispatch(events))
+            # A hook was cancelled: the committed action's events, and those of the hooks that committed, still go.
+            if events or followed:
+                await asyncio.shield(dispatch([*events, *followed]))
             raise
+        events = [*events, *followed]
     if events:
         await dispatch(events)
     return result
@@ -350,18 +354,19 @@ async def _after_actions(
     actor: Actor,
     organization_id: int | None,
     via: Via,
+    emitted: list[tuple[str, Any]],
     credential: str | None,
     credential_id: str | None,
     client_address: str | None,
     user_agent: str | None,
-) -> list[tuple[str, Any]]:
+) -> None:
     """The app's after-action hooks (`Hooks.after_actions`, `bast._after_actions`) after a door's action succeeded,
-    audited and released: the events they emitted."""
+    audited and released; the events of those that committed go into `emitted`."""
     from bast._after_actions import Finished, run_after_actions
 
     finished = Finished(action=spec.name, via=via, actor=actor, organization_id=organization_id, mutates=spec.mutates)
-    return await run_after_actions(
-        get_hooks().after_actions, finished, credential=credential, credential_id=credential_id,
+    await run_after_actions(
+        get_hooks().after_actions, finished, emitted, credential=credential, credential_id=credential_id,
         client_address=client_address, user_agent=user_agent,
     )
 

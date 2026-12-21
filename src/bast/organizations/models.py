@@ -7,9 +7,10 @@ them is exposed through CRUD; an invitation's token hash is `hidden`.
 """
 
 from datetime import datetime
-from typing import TYPE_CHECKING, ClassVar, Final
+from typing import TYPE_CHECKING, ClassVar, Final, cast
 
 from bast.auth.models import User
+from bast.errors import InvalidInput
 from bast.models.base import Model
 from bast.models.fields import field
 from bast.models.soft_delete import SoftDelete
@@ -63,7 +64,7 @@ class Membership(SoftDelete):
     Soft-deleting one revokes the member's MCP tokens in the organization and closes their realtime connections
     there (`_bast_soft_deleted`); restoring it deletes them again and sets the join date to now (`_bast_restored`), so
     no token comes back however the delete was done. Re-adding a member restores their soft-deleted row
-    as a fresh add would set it (`bast.organizations.actions.restore_membership`)."""
+    as a fresh add would set it (`bast.organizations.add_member`)."""
 
     user: User
     user_id: int
@@ -78,6 +79,24 @@ class Membership(SoftDelete):
     class Meta:
         global_model = True
         requires = ("organizations",)
+
+    async def save(self) -> None:
+        """Save as any model does, but a new membership for a user whose membership in the organization was removed
+        (a soft-deleted row) is refused before anything is written, naming `add_member`, which re-adds the member on
+        that row: the unique key would refuse the insert and fail the whole context. One read, only for a new row."""
+        if cast("int | None", self.id) is None and not self.is_deleted:  # unsaved: no id until the insert
+            removed = await (
+                Membership.with_deleted()
+                .where(user_id=self.user_id, organization_id=self.organization_id, is_deleted=True)
+                .first()
+            )
+            if removed is not None:
+                raise InvalidInput(
+                    "This user's membership in this organization was removed: re-add it with"
+                    " bast.organizations.add_member, which restores the removed row",
+                    details={"user_id": "This user's membership here was removed: re-add it with add_member"},
+                )
+        await super().save()
 
     async def _bast_soft_deleted(self, ctx: "Context") -> None:
         """Run by `save()` when this membership is flagged soft-deleted, in the same transaction: delete the

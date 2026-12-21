@@ -332,15 +332,20 @@ async def _organization_deleted(ctx: Context, organization_id: int) -> bool:
     return deleted is None or bool(deleted)
 
 
-async def restore_membership(user_id: int, organization_id: int, role: str) -> tuple[Membership, bool]:
-    """The user's membership in the organization, made if they have none: `(membership, changed)`.
+async def add_member(user_id: int, organization_id: int, role: str) -> tuple[Membership, bool]:
+    """Make the user a member of the organization with `role`: `(membership, added)`. The way to add a member from
+    app code (accepting an invitation and `panther users:grant --organization` use it too); run it in a context.
 
-    - None: a new membership with `role`, `active`.
-    - A soft-deleted one (a member removed under `DELETE_MODE=soft`): that row, restored as a fresh add sets it,
-      with `role`, `active` (a suspension before the removal does not come back) and joined now (`created_at`, set by
-      the restore itself), so a personal MCP token minted under the old membership stays cut off (`mcp.tokens`).
-      Restoring is needed: the (user, organization) unique key refuses a second row.
-    - A live one: unchanged, and `changed` is False (the caller decides what a live member's re-add does)."""
+    - No membership: a new one with `role`, `active`, and `added` True.
+    - A removed one (soft-deleted, `remove_member` under `DELETE_MODE=soft`): the same row comes back, with its id
+      and public id, set as a fresh add sets it: `role`, `active` (a suspension before the removal does not come
+      back) and joined now (`created_at`, set by the restore itself, so a personal MCP token minted under the old
+      membership stays cut off, `mcp.tokens`), and `added` True. The old role, status and join date are
+      overwritten: the `member.removed` event carries the removed role; nothing else keeps them. One row per user
+      and organization: the unique key refuses a second, and a plain `Membership(...).save()` over a removed row
+      is refused (`Membership.save`).
+    - A live one, whatever its status: unchanged, and `added` is False (the caller decides what a live member's
+      re-add does)."""
     existing = await Membership.with_deleted().where(user_id=user_id, organization_id=organization_id).first()
     if existing is None:
         membership = Membership(user_id=user_id, organization_id=organization_id, role=role)
@@ -426,7 +431,7 @@ class AcceptInvitation(Action):
         if created:
             await user.save()
         organization_id = invitation.organization_id
-        membership, _ = await restore_membership(user.id, organization_id, invitation.role)
+        membership, _ = await add_member(user.id, organization_id, invitation.role)
         if hooked:
             await _run_accepted(self, ctx, invitation, user, membership, extra)
         return {"ok": True, "organization_id": await shown_key(Organization, organization_id)}
@@ -1052,7 +1057,7 @@ class RemoveMember(Action):
     rules (it has no user id, so the rule about yourself does not apply to it).
 
     The membership is deleted (hard by default; soft-deleted under `DELETE_MODE=soft`, as `delete()` does, in which
-    case re-adding the member restores the row, `restore_membership`), which is the whole cut-off: every request,
+    case re-adding the member restores the row, `add_member`), which is the whole cut-off: every request,
     queued job attempt and personal MCP token call re-reads it, and refuses a soft-deleted one as a missing one,
     so the person loses access to this organization from their next one, with no sign-out; one already running
     finishes with the old role. Their account, sessions and other

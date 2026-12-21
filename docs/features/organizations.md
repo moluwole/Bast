@@ -359,6 +359,40 @@ What removal does:
 The `503` is rare. Send the same request again and it succeeds. Two requests that remove the same person at
 the same time give one success and one `Member not found`.
 
+### Adding a member from your code
+
+Invitations are the built-in way in. To make someone a member from your own action, a seeder or a job, call
+`add_member(user_id, organization_id, role)` in a context. It returns `(membership, added)`:
+
+```python
+from bast.organizations import add_member
+
+membership, added = await add_member(user.id, organization.id, "viewer")
+```
+
+- **Not a member yet:** a new membership with the role, `active`. `added` is `True`.
+- **Removed earlier** (under `DELETE_MODE=soft`, removal soft-deletes the row): the same row comes back, with the
+  same id and public id, so anything of yours that points at the membership stays linked. It gets the new role,
+  an `active` status and a new join date, exactly as a fresh add would. `added` is `True`.
+    - The old role, status and join date are overwritten. A suspension from before the removal does not come back,
+      and neither do the member's old MCP tokens or cancelled invitations.
+    - Bast keeps no copy of the old values on the row. What survives elsewhere: the role that was removed is in
+      the `member.removed` event's payload ([handle it](events.md) to keep a record, see
+      [Members](#members) above); with [audit](audit.md) on, the entries of the removal, of any suspension or
+      reinstatement and of the accepted invitation record who did each and when; an accepted invitation stays as
+      a row, with its role and `accepted_at`.
+- **Already a live member,** active or suspended: nothing changes, and `added` is `False`. Change their role or
+  status yourself if that is what the re-add means in your app.
+
+Accepting an invitation and `panther users:grant --organization` re-add a removed member the same way.
+
+There is one membership row per user and organization: a unique key refuses a second one, removed or not. So do
+not save a new `Membership(...)` yourself for someone who was removed. Bast refuses that save before anything is
+written, with `This user's membership in this organization was removed: re-add it with
+bast.organizations.add_member, which restores the removed row` (422, details: `user_id`), and the context stays
+usable. A new membership for someone already a live member is refused as any duplicate row is (`This Membership
+conflicts with existing data ...`), and that refusal ends the whole context.
+
 ### Suspending members
 
 Every membership has a `status`. Only an `active` membership lets the user act in the organization. A
@@ -855,6 +889,7 @@ app = Bast(membership_check=membership_check)
 | `'organizations' needs 'auth': add it to features in config/app.py` | start-up | add `auth` |
 | `Invalid or expired invitation` | 422 | the token is unknown, used, replaced by a resend, cancelled, expired, or its invitation is held or not yet sent |
 | `This address is already a member of the organization` | 422 | inviting a member; nothing is saved |
+| `This user's membership in this organization was removed: re-add it with bast.organizations.add_member, ...` | 422 | a new `Membership(...)` saved for a removed member; call [`add_member`](#adding-a-member-from-your-code) instead |
 | `An invitation to this address is already open` | 422 | a second invitation to one address; resend or cancel the open one |
 | `The invitation could not be delivered now` | 422 | a delivery hook raised `DeliveryRefused` |
 | `Too many invitation mails to this address today; try again later` | 422 (`invitation_mail_limit`) | over `INVITATION_MAILS_PER_ADDRESS_PER_DAY` |

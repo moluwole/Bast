@@ -14,6 +14,13 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Added
 
+- **`bast.organizations.add_member(user_id, organization_id, role)`** (17tnw2bv7e9): the public way to add a member
+  from app code, returning `(membership, added)`. A removed (soft-deleted) member comes back on the same row (same
+  id and public id) with the new role, `active` and a new join date, as an accepted invitation and
+  `panther users:grant --organization` already did; a live member is left unchanged. A plain `Membership(...).save()`
+  for a removed member is now refused before anything is written, with a 422 naming `add_member`, instead of the
+  unique-key refusal that ended the context. See [Adding a member from your
+  code](https://bast.readthedocs.io/en/latest/features/organizations/#adding-a-member-from-your-code).
 - **A rate limit the action answers itself** (`RateLimit(..., refuse="pass")`, `ctx.rate_limited`,
   `bast.RateLimitResult`, 17tnw2btzf4). A call over such a limit still runs, with `ctx.rate_limited` holding the
   `retry_after` and the limit, so the action can return the problem in its payload (a `RATE_LIMITED` `UserError`)

@@ -414,6 +414,48 @@ async def test_re_adding_a_member_restores_the_row_with_fresh_role_and_status(au
         assert back.created_at > first.created_at
 
 
+async def test_add_member_re_adds_a_removed_member_on_the_same_row(client: TestClient) -> None:
+    """The public `add_member` (17tnw2bv7e9): a removed member comes back on the same row (same id and public id)
+    with the new role, `active` and joined now; a live member is left unchanged; a new one gets a new row."""
+    from bast.organizations import add_member
+
+    acme, ada, bo, cy = await people(client)
+    (await client.as_user(ada, org=acme).call("suspend_member", {"user_id": bo.id})).ok()
+    first = await membership_of(bo.id, acme.id)
+    await soft_delete_membership(bo.id, acme.id)
+    async with context(actor=SEED, org=None):
+        back, added = await add_member(bo.id, acme.id, "viewer")
+    assert added is True
+    again = await membership_of(bo.id, acme.id)
+    assert (back.id, again.id) == (first.id, first.id)  # the same row, so its public id too
+    assert (again.role, again.status, again.is_deleted) == ("viewer", "active", False)
+    assert again.created_at > first.created_at
+    assert (await client.as_user(bo, org=acme).call("who_am_i")).ok()["roles"] == ["viewer"]
+
+    async with context(actor=SEED, org=None):
+        live, added = await add_member(ada.id, acme.id, "viewer")
+    assert (added, live.role) == (False, "owner")
+    async with context(actor=SEED, org=None):
+        new, added = await add_member(cy.id, acme.id, "member")
+    assert (added, new.role, new.status) == (True, "member", "active")
+
+
+async def test_a_plain_save_over_a_removed_membership_is_refused_naming_add_member(client: TestClient) -> None:
+    """A new `Membership` saved for a removed member is refused before anything is written, with a message that
+    names `add_member`; the context stays usable, so the caller can re-add the member in it (17tnw2bv7e9)."""
+    from bast.organizations import add_member
+
+    acme, _, bo, _ = await people(client)
+    await soft_delete_membership(bo.id, acme.id)
+    async with context(actor=SEED, org=None):
+        with pytest.raises(InvalidInput) as refused:
+            await Membership(user_id=bo.id, organization_id=acme.id, role="viewer").save()
+        assert "add_member" in refused.value.message
+        assert refused.value.details == {"user_id": "This user's membership here was removed: re-add it with add_member"}
+        await add_member(bo.id, acme.id, "viewer")
+    assert (await client.as_user(bo, org=acme).call("who_am_i")).ok()["roles"] == ["viewer"]
+
+
 async def test_mcp_tokens_from_before_removal_stay_dead_after_restore(client: TestClient) -> None:
     """Soft-deleted then restored, the membership acts again, but the token minted before is gone. A membership
     flipped by raw SQL keeps its token row until re-adding the member restores it, which deletes it."""

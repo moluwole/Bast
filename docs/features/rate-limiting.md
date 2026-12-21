@@ -427,9 +427,9 @@ It names the action, the door, the limit, what the limit counts by and the clien
 counted value (no email, no token).
 
 An action that changes data (`mutates`) or sets `audit_reads` also gets an [audit](audit.md) entry for a
-refusal, with outcome `denied` and error `RateLimited`. It is written **once per key per period** (once per action per period on a [scope's](#one-budget-for-several-actions)
-shared counter), so a client hammering a limit leaves one entry, not thousands. A read-only action without `audit_reads` is only
-logged. A call over a `refuse="pass"` limit gets the same entry, with inputs `{"rate_limit": "passed"}` to say the
+refusal, with outcome `denied` and error `RateLimited`. It is written **once per key per period** (once per action
+per period on a [scope's](#one-budget-for-several-actions) shared counter), so a client hammering a limit leaves one
+entry, not thousands. A read-only action without `audit_reads` is only logged. A call over a `refuse="pass"` limit gets the same entry, with inputs `{"rate_limit": "passed"}` to say the
 action ran and answered it; a refused call's inputs are empty.
 
 ## Client addresses and trusted proxies

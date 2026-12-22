@@ -236,7 +236,7 @@ _SEALED: Final = (
 pipeline relies on, and every attribute the spec is read from. Checked across the whole MRO (`inspect.getattr_static`),
 so a mixin placed before the built-in cannot replace one either."""
 
-_OVERRIDABLE: Final = "InviteMember, AcceptInvitation or Login"
+_OVERRIDABLE: Final = "InviteMember, AcceptInvitation, Login, Register or RegisterWithoutOrganizations"
 _ABSENT: Final = object()
 
 
@@ -683,8 +683,23 @@ def _feature_names(cls: type[Action], attribute: str) -> tuple[str, ...]:
 
 
 def runs_with(spec: ActionSpec, features: frozenset[str]) -> bool:
-    """Whether an app with `features` serves `spec`: its `requires` are on and its `excluded_by` are off."""
+    """Whether an app with `features` serves `spec`: its `requires` are on and its `excluded_by` are off. The two
+    `register` built-ins (and their overrides) are matched as if `organizations` were off when
+    `REGISTER_ORGANIZATION=off`: sign-up then serves the user-only one."""
+    features = _register_features(spec, features)
     return set(spec.requires) <= features and not set(spec.excluded_by) & features
+
+
+def _register_features(spec: ActionSpec, features: frozenset[str]) -> frozenset[str]:
+    """`features` as `spec` is matched against: without `organizations` for a `register` built-in under
+    `REGISTER_ORGANIZATION=off`."""
+    if spec.switch != "register" or "organizations" not in features:
+        return features
+    from bast.settings import get_settings
+
+    if get_settings().register_organization == "off":
+        return features - {"organizations"}
+    return features
 
 
 def ensure_input_complete(spec: ActionSpec) -> None:

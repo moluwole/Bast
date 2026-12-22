@@ -78,7 +78,9 @@ def _ensure_available(spec: ActionSpec, features: frozenset[str]) -> None:
     missing = [name for name in spec.requires if name not in features]
     if missing:
         raise ConfigurationError(f"{spec.name} needs the '{missing[0]}' feature")
-    present = next(name for name in spec.excluded_by if name in features)
+    present = next((name for name in spec.excluded_by if name in features), None)
+    if present is None:  # Register, which `REGISTER_ORGANIZATION=off` sets aside for the user-only one (`runs_with`)
+        raise ConfigurationError(f"{spec.name} is not served when REGISTER_ORGANIZATION is 'off'")
     raise ConfigurationError(f"{spec.name} is not available when '{present}' is on")
 
 

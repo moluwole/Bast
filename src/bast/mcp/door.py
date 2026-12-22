@@ -325,7 +325,7 @@ def _tool(name: str) -> ActionSpec | None:
     every marked action the app cannot serve; an `internal` one is refused here again, in depth)."""
     hooks = get_hooks()
     spec = hooks.tools.get(name)
-    if spec is None or not spec.tool or spec.internal or not runs_with(spec, hooks.features):
+    if spec is None or not spec.tool or spec.internal or not runs_with(spec, hooks.features, register_user_only=hooks.register_user_only):
         return None
     return spec
 

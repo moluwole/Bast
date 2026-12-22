@@ -690,11 +690,6 @@ def runs_with(spec: ActionSpec, features: frozenset[str], *, register_user_only:
     if register_user_only and spec.switch == "register":
         features = features - {"organizations"}
     return set(spec.requires) <= features and not set(spec.excluded_by) & features
-    from bast.settings import get_settings
-
-    if get_settings().register_organization == "off":
-        return features - {"organizations"}
-    return features
 
 
 def ensure_input_complete(spec: ActionSpec) -> None:

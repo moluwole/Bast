@@ -299,6 +299,9 @@ MySQL's `only_full_group_by` mode satisfied on every database.
   table made by an older release keeps reusing ids until you rebuild it, and restoring an older backup
   rewinds the counters on any database: see
   [`UPGRADE.md`](https://github.com/moluwole/Bast/blob/main/UPGRADE.md#sqlite-no-longer-hands-out-a-deleted-rows-id-again).
+- **SQLite keeps a decimal as a float.** It has no exact `NUMERIC` column, so a `Decimal` field is exact there
+  only up to about 15 significant digits; the other supported databases store every digit the field declares.
+  See [Decimal digits and places](../models.md#decimal-digits-and-places) (ticket 17tnw2bvrbh).
 - **CockroachDB (best-effort)** can end a transaction with a serialization error (SQLSTATE `40001`)
   that the client is expected to retry. Bast does not retry it for you: the request fails, so retry it
   from the client. Jobs go through the usual job retries.
@@ -507,6 +510,8 @@ for it:
 ## Limitations
 
 - SQLite has one writer and a pool of its own: use it for development and tests, not for a busy app.
+- A `Decimal` on SQLite is exact to about 15 significant digits only (ticket 17tnw2bvrbh).
+- A `Decimal` field holds at most 38 digits and 30 places, what SQL Server and MySQL hold.
 - A string that is unique or indexed is at most 768 characters (766 on a tenant model).
 - Trailing spaces and, on SQL Server's non-key text, several Unicode variants compare equal; see the
   [table above](#strings-types-collation-and-case).

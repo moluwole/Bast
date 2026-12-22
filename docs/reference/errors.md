@@ -400,7 +400,9 @@ from field path to a list of entries, each a stable `code` and a readable `messa
   `extra_forbidden`, `int_parsing`, ...; see Pydantic's list of validation errors). For one of Bast's own
   refusals it is one of the [detail codes](#detail-codes) below. A `ValueError` raised in your validator is
   `value_error` (an `AssertionError`, `assertion_error`); to give it a code of your own, raise Pydantic's
-  `PydanticCustomError("out_of_stock", "Not enough stock")` instead, and its type is the code.
+  `PydanticCustomError("out_of_stock", "Not enough stock")` instead, and its type is the code. A model's
+  `Decimal` field answers a value that does not fit its [digits and places](../models.md#decimal-digits-and-places)
+  with Pydantic's `decimal_max_places`, `decimal_whole_digits` or `decimal_max_digits`, on every door.
 - **The message** is for people, in the order found; a field can have several entries (each password policy
   rule that fails, say). It is Pydantic's (without its `Value error, ` prefix) or your own, and can change
   between releases. Bast never adds the submitted value to it, but a few Pydantic messages quote a short part
@@ -512,6 +514,7 @@ clients branch on them.
 | `too_many_errors` | Under `__root__`: how many problems past the first 100 were not named. |
 | `missing` | A required value was not sent (also Pydantic's type), such as the password and name that create an account from an invitation. |
 | `decimal_too_long` | A `Decimal` longer, written out, than Bast takes. |
+| `decimal_whole_digits` | More whole digits than a model's `Decimal` field holds (also Pydantic's type); Bast writes it for a field of only places, such as `NUMERIC(3, 3)`, which holds zero. |
 | `bigint_type` | Not a `BigInt`: a boolean, a float, or a string that is not base-10 digits. |
 | `bigint_range` | A `BigInt` outside 64 bits, as a signed integer. |
 | `int32_range` | An `Int32` outside 32 bits, as a signed integer. |

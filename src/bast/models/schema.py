@@ -1,10 +1,13 @@
 """Pydantic input/output models derived from a model declaration."""
 
+from collections.abc import Callable
 from datetime import datetime
-from decimal import Decimal
-from typing import TYPE_CHECKING, Annotated, Any, Optional
+from decimal import Context, Decimal
+from functools import cache
+from typing import TYPE_CHECKING, Annotated, Any, Final, Optional
 
 from pydantic import (
+    AfterValidator,
     AwareDatetime,
     BaseModel,
     BeforeValidator,
@@ -14,28 +17,59 @@ from pydantic import (
     WithJsonSchema,
     create_model,
 )
+from pydantic_core import PydanticCustomError
 
 from bast._redaction import MODEL_TAG
-from bast.models.fields import DECIMAL_PRECISION, DECIMAL_SCALE, FieldSpec
+from bast.models.fields import FieldSpec, decimal_digits
 from bast.types import AsString, BigInt, Int32
 
 if TYPE_CHECKING:
     from bast.models.base import Model
 
-_QUANTUM = Decimal(1).scaleb(-DECIMAL_SCALE)
+def _decimal_writer(places: int) -> Callable[[Decimal], str]:
+    """How every door writes a stored decimal of a field with `places` places: at those places, never with an
+    exponent. Quantized in a context as wide as the value needs, so a 38-digit column (past Python's default 28
+    digits) is written out too."""
+    quantum = Decimal(1).scaleb(-places)
+
+    def write(value: Decimal) -> str:
+        if not value.is_finite():
+            return format(value, "f")
+        context = Context(prec=max(1, value.adjusted() + 2 + places))  # one more: rounding can carry (9.999 is 10.00)
+        return format(value.quantize(quantum, context=context), "f")
+
+    return write
 
 
-def _decimal_to_str(value: Decimal) -> str:
-    """A stored decimal as every door writes it: at the column's scale, never with an exponent."""
-    return format(value.quantize(_QUANTUM), "f")
+_NO_WHOLE_DIGITS: Final = "Decimal input should have no more than 0 digits before the decimal point"
 
 
-_InputDecimal = Annotated[Decimal, Field(max_digits=DECIMAL_PRECISION, decimal_places=DECIMAL_SCALE)]
-_OutputDecimal = Annotated[
-    Decimal,
-    PlainSerializer(_decimal_to_str, return_type=str, when_used="json"),
-    WithJsonSchema({"type": "string", "format": "decimal"}),  # the MCP output schema: a decimal string
-]
+def _below_one(value: Decimal) -> Decimal:
+    """A field of only places (`max_digits == decimal_places`, NUMERIC(3, 3)) holds -0.999... to 0.999...: zero
+    included, which Pydantic's `max_digits` counts as one whole digit and refuses."""
+    if value.copy_abs() >= 1:
+        raise PydanticCustomError("decimal_whole_digits", _NO_WHOLE_DIGITS)
+    return value
+
+
+@cache
+def _input_decimal(digits: int, places: int) -> Any:
+    """A client-sent value of a `Decimal` field of `digits` digits and `places` places: refused, never rounded, when
+    it has more places (`decimal_max_places`) or more whole digits (`decimal_whole_digits`) than fit. An after
+    validator, not a wrap, so a JSON number is still read exactly (`bast._json`)."""
+    if digits == places:
+        return Annotated[Decimal, Field(decimal_places=places), AfterValidator(_below_one)]
+    return Annotated[Decimal, Field(max_digits=digits, decimal_places=places)]
+
+
+@cache
+def _output_decimal(places: int) -> Any:
+    """A `Decimal` field's output: a decimal string at the field's places."""
+    return Annotated[
+        Decimal,
+        PlainSerializer(_decimal_writer(places), return_type=str, when_used="json"),
+        WithJsonSchema({"type": "string", "format": "decimal"}),  # the MCP output schema: a decimal string
+    ]
 
 
 def input_type(spec: FieldSpec, model: "type[Model] | None" = None) -> Any:
@@ -56,7 +90,7 @@ def input_type(spec: FieldSpec, model: "type[Model] | None" = None) -> Any:
         ref: Any = record_ref(relation.target)
         return ref | None if spec.nullable else ref
     if tp is Decimal:
-        tp = _InputDecimal
+        tp = _input_decimal(*decimal_digits(spec))
     elif tp is datetime:
         tp = AwareDatetime
     elif tp is str and spec.max_length is not None:
@@ -75,7 +109,12 @@ def is_input(model: type["Model"], spec: FieldSpec) -> bool:
 
 
 def _output_type(spec: FieldSpec) -> Any:
-    tp: Any = BigInt if spec.api_type == "bigint" else _OutputDecimal if spec.python_type is Decimal else spec.python_type
+    if spec.api_type == "bigint":
+        tp: Any = BigInt
+    elif spec.python_type is Decimal:
+        tp = _output_decimal(decimal_digits(spec)[1])
+    else:
+        tp = spec.python_type
     if spec.api_type == "string":  # the marker kept, for the GraphQL door to read
         tp = Annotated[tp, AsString]
     return tp | None if spec.nullable else tp

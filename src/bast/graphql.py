@@ -139,7 +139,6 @@ fails: the errors are in the body.
 import asyncio
 import dataclasses
 import enum
-import importlib
 import inspect
 import logging
 import re
@@ -196,14 +195,11 @@ from graphql import (
     visit,
 )
 from graphql import SKIP, ValueNode, VisitorAction
+# graphql-core's signature names `GraphQLList[Unknown]` (its type parameter is not public), hence the ignore:
+from graphql.utilities.validate_input_value import validate_input_literal  # pyright: ignore[reportUnknownVariableType]
 from graphql.validation import ValuesOfCorrectTypeRule
 from cross_web import AsyncHTTPRequestAdapter
 
-validate_input_literal = cast(
-    "Callable[[ValueNode, Any, Callable[[GraphQLError, list[str | int]], None], None, None, bool], None]",
-    getattr(importlib.import_module("graphql.utilities.validate_input_value"), "validate_input_literal"),
-)
-"""graphql-core's check of a literal against an input type (its `GraphQLList` type parameter is not public)."""
 from pydantic_core import PydanticSerializationError
 from starlette.datastructures import UploadFile
 from starlette.exceptions import HTTPException as StarletteHTTPException

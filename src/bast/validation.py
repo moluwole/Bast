@@ -3,7 +3,7 @@ raise for bad input, so an action can answer them as `user_errors`. A value of t
 `max_length`, is a bug in the app and raises. No database access.
 
     text, problems = clean_text(name, field="name", label="a name", max_length=80)
-    number, problems = clean_phone_number(phone)
+    number, problems = clean_phone_number(phone, field="phone")
     email, problems = clean_email(address)
 
 Imports only the standard library and `bast.problems`."""
@@ -113,8 +113,9 @@ def clean_text(raw: str, *, field: str, label: str, max_length: int) -> tuple[st
     return text, []
 
 
-def clean_phone_number(raw: str, *, field: str = "phoneNumber") -> tuple[str, list[Problem]]:
-    """Return `(number, problems)`; the number is in E.164 form (`+2348012345678`).
+def clean_phone_number(raw: str, *, field: str) -> tuple[str, list[Problem]]:
+    """Return `(number, problems)`; the number is in E.164 form (`+442079460958`), and an `INVALID_PHONE_NUMBER`
+    problem is on `field`, the input's name as the app's API spells it (`clean_phone_number(raw, field="phone")`).
 
     The client sends the international form (a `+` and the country code). Only whitespace (anywhere), `-`, `.`
     and round brackets are removed: a non-breaking hyphen, an en dash, a minus sign or square brackets make the

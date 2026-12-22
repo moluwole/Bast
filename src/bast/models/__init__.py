@@ -4,7 +4,7 @@ from bast.models import registry
 from bast.models.base import HasMany, Model, ModelInfo, Relation
 from bast.models.changes import ChangeLogged
 from bast.models.fields import field
-from bast.models.soft_delete import SoftDelete, TestFlag
+from bast.models.soft_delete import SoftDelete
 from bast.models.table_schema import Check, Index, Lower, Trigger
 
 # Registers the flush-boundary tenancy checks on every Bast session (ruling R10).
@@ -20,7 +20,6 @@ __all__ = [
     "ModelInfo",
     "Relation",
     "SoftDelete",
-    "TestFlag",
     "Trigger",
     "field",
     "registry",

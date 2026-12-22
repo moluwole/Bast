@@ -83,8 +83,8 @@ leaves no trace there.
 
 ### Declare your codes: a subclass of `bast.ErrorCodes`
 
-`bast.ErrorCodes` holds Bast's shared codes. Subclass it to add your own. The subclass has every shared
-code and its own:
+`bast.ErrorCodes` holds the codes Bast itself uses. Subclass it to add your own. The subclass has every
+shared code and its own:
 
 ```python
 import bast
@@ -92,7 +92,7 @@ import bast
 
 class ErrorCode(bast.ErrorCodes):
     SKU_TAKEN = "SKU_TAKEN"
-    WAREHOUSE_FULL = "WAREHOUSE_FULL"
+    OUT_OF_STOCK = "OUT_OF_STOCK"
 
 
 assert ErrorCode.SKU_TAKEN == "SKU_TAKEN"
@@ -100,7 +100,7 @@ assert ErrorCode.RATE_LIMITED == "RATE_LIMITED"  # one of Bast's shared codes
 assert "SKU_TAKEN" in ErrorCode
 assert "SKU_TAKEN" not in bast.ErrorCodes
 assert len(ErrorCode) == len(bast.ErrorCodes) + 2
-assert list(ErrorCode)[-2:] == ["SKU_TAKEN", "WAREHOUSE_FULL"]
+assert list(ErrorCode)[-2:] == ["SKU_TAKEN", "OUT_OF_STOCK"]
 ```
 
 - **A code is a plain string.** `ErrorCode.SKU_TAKEN` is the `str` `"SKU_TAKEN"`, so it compares equal to the
@@ -143,37 +143,38 @@ except ConfigurationError as error:
 Broken.sku_taken: an error code is UPPER_CASE, such as SKU_TAKEN. Lowercase codes are Bast's request-level codes (BastError.code, renamed with ERROR_CODES), which are raised, not returned
 ```
 
-These are Bast's shared codes, in the order `bast.ErrorCodes` lists them:
+`bast.ErrorCodes` holds only the codes Bast itself uses, in this order:
 
-| Group | Codes |
+| Code | Returned by |
 |---|---|
-| General | `INVALID_INPUT`, `RATE_LIMITED`, `PERMISSION_NOT_HELD` |
-| Identity | `INVALID_EMAIL`, `EMAIL_TAKEN`, `INVALID_PASSWORD`, `PASSWORD_MISMATCH`, `INVALID_CREDENTIALS`, `LOGIN_LOCKED` |
-| One-time codes | `INVALID_CODE`, `CODE_EXPIRED`, `TOO_MANY_ATTEMPTS` |
-| Contact details | `INVALID_PHONE_NUMBER`, `INVALID_COUNTRY` |
-| Uploads | `UNSUPPORTED_FILE_TYPE`, `FILE_TOO_LARGE`, `TOO_MANY_FILES`, `UPLOAD_NOT_FOUND`, `UPLOAD_EXPIRED`, `STORAGE_UNAVAILABLE` |
-| Invitations | `INVALID_ROLE`, `INVITE_EXISTS`, `INVITE_EXPIRED` |
+| `INVALID_INPUT` | `clean_text`, `clean_amount` and `Currencies.clean` |
+| `INVALID_EMAIL` | `clean_email` |
+| `INVALID_PHONE_NUMBER` | `clean_phone_number` |
+| `RATE_LIMITED` | Nothing in Bast: it is for your action when it answers a [pass-mode rate limit](../features/rate-limiting.md) itself, from `ctx.rate_limited` |
+
+Every other code is your app's. Declare each one in your subclass, such as `EMAIL_TAKEN = "EMAIL_TAKEN"` or
+`INVITE_EXPIRED = "INVITE_EXPIRED"`.
 
 `RATE_LIMITED` here is a user error's code, for a form to show ("try again in 30 seconds"). It is not
 Bast's request-level `rate_limited`, and `ERROR_CODES` never touches it. Mapping a Bast code to the same
 UPPER_CASE text, such as `ERROR_CODES='{"rate_limited":"RATE_LIMITED"}'`, is allowed: the two appear in
 different places of a response, a raised code in the error and a returned one inside the result.
 
-`LOGIN_LOCKED` is the same: Bast raises a locked sign-in as `login_locked` (a `LoginLocked`, 429 with
-`Retry-After`), not as a returned code. A client that expects the UPPER_CASE name gets it with
-`ERROR_CODES='{"login_locked":"LOGIN_LOCKED"}'`.
+Bast raises a locked sign-in as `login_locked` (a `LoginLocked`, 429 with `Retry-After`), not as a returned
+code. A client that expects the UPPER_CASE name gets it with `ERROR_CODES='{"login_locked":"LOGIN_LOCKED"}'`.
 
-`PERMISSION_NOT_HELD` is for a choice in a form that the caller may not make, such as giving someone a role
-or permission the caller cannot grant. It is not a way to refuse the call: a policy that says no raises
-`PolicyDenied`, and a record outside the caller's organization raises `NotFound`. Never return
-`PERMISSION_NOT_HELD` for either.
+A code of your own for a choice in a form that the caller may not make, such as giving someone a role they
+cannot grant, is not a way to refuse the call: a policy that says no raises `PolicyDenied`, and a record outside
+the caller's organization raises `NotFound`.
 
 !!! warning "Some codes tell a caller whether an account exists"
-    `EMAIL_TAKEN` and `INVITE_EXISTS` say that an address is registered or invited, and `LOGIN_LOCKED` does
-    too if only real accounts are ever locked. Put a [rate limit](../features/rate-limiting.md) on any action
-    that returns them. Answer an unknown account and a wrong password with the same code and the same
-    message. Lock on the submitted email or the caller's IP, whether or not the account exists. Or raise
-    `Unauthenticated` for a failed sign-in, as Bast's own `Login` does.
+    A code that says an address is registered or invited, such as an `EMAIL_TAKEN` of your own, tells the
+    caller the account exists. So do Bast's own `Register` and email change, which answer a registered
+    address with `invalid_input` ("Already registered"), and a lockout, if only real accounts are ever locked.
+    Put a [rate limit](../features/rate-limiting.md) on any action that answers so. Answer an unknown account
+    and a wrong password with the same code and the same message. Lock on the submitted email or the caller's
+    IP, whether or not the account exists. Or raise `Unauthenticated` for a failed sign-in, as Bast's own
+    `Login` does.
 
 ### A problem: `Problem`
 

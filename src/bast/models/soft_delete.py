@@ -1,4 +1,4 @@
-"""Opt-in model mixins: `SoftDelete`, whose deleted rows every scoped read hides, and `TestFlag`, an `is_test` column.
+"""The opt-in `SoftDelete` model mixin, whose deleted rows every scoped read hides.
 
     class Product(SoftDelete):
         name: str
@@ -28,8 +28,8 @@ The filter is part of the query's scoping (`Query._scoped_conditions`, after the
 including a system one, and no policy scope can widen it. A belongs-to whose parent is deleted loads None, while
 the child's own key still names the parent.
 
-Both columns are NOT NULL with a false database default, so adding a mixin to a table that has rows migrates them
-as live, real rows. Compose them as abstract bases: `class Base(SoftDelete, TestFlag, Model, abstract=True)`.
+`is_deleted` is NOT NULL with a false database default, so adding the mixin to a table that has rows migrates them
+as live rows. Compose it on an abstract base to share it: `class Base(SoftDelete, Model, abstract=True)`.
 """
 
 from typing import TYPE_CHECKING, ClassVar, Self
@@ -94,16 +94,6 @@ class SoftDelete(Model, abstract=True):
     def alive(cls) -> "Query[Self]":
         """A query over the live rows: the same as `query()`, said out loud."""
         return cls.query().alive()
-
-
-class TestFlag(Model, abstract=True):
-    """A model with a writable `is_test` flag, false unless set. Bast gives it no behaviour: it is a column."""
-
-    __test__: ClassVar[bool] = False  # not a pytest test class, despite the name
-
-    is_test: bool = False
-
-    _bast_server_defaults: ClassVar[dict[str, str]] = {"is_test": _FALSE}
 
 
 def is_soft_delete(model: type[Model]) -> bool:

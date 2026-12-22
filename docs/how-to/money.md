@@ -14,7 +14,7 @@ on, a database or a running app.
 ## Steps
 
 1. **Store the amount and its currency in two columns.** `amount_minor` is an `int` and `currency` is the
-   three-letter code. This is the Mayventory shape:
+   three-letter code:
 
     ```python
     from bast import Model, field
@@ -73,30 +73,30 @@ on, a database or a running app.
     either direction, is a `ValueError`. Use `from_minor` to show an amount, not to calculate with it.
 
 4. **Choose the currencies your app supports.** `Currencies` takes the codes in the order you want them,
-   a `fallback`, and the currency a customer in each country starts with. This is Mayventory's:
+   a `fallback`, and the currency a customer in each country starts with:
 
     ```python
     from bast.money import Currencies
 
     CURRENCIES = Currencies(
-        ["NGN", "USD", "GBP", "CAD"],
+        ["EUR", "USD", "JPY", "BRL"],
         fallback="USD",
-        defaults={"NG": "NGN", "US": "USD", "GB": "GBP", "CA": "CAD"},
+        defaults={"DE": "EUR", "FR": "EUR", "US": "USD", "JP": "JPY", "BR": "BRL"},
     )
 
-    assert CURRENCIES.codes == ("NGN", "USD", "GBP", "CAD")
-    assert CURRENCIES.default_for("NG").code == "NGN"
-    assert CURRENCIES.default_for("FR").code == "USD"  # no default for France: the fallback
+    assert CURRENCIES.codes == ("EUR", "USD", "JPY", "BRL")
+    assert CURRENCIES.default_for("JP").code == "JPY"
+    assert CURRENCIES.default_for("CA").code == "USD"  # no default for Canada: the fallback
     assert CURRENCIES.default_for(None).code == "USD"
-    assert CURRENCIES.default_for("ng").code == "USD"  # countries match exactly
-    assert "GBP" in CURRENCIES and "EUR" not in CURRENCIES
+    assert CURRENCIES.default_for("jp").code == "USD"  # countries match exactly
+    assert "EUR" in CURRENCIES and "GBP" not in CURRENCIES
     ```
 
     A mistake in the list stops the app when it is built, with a `ConfigurationError` that names the code:
     one string, a set (it has no order) or anything else in place of a list, defaults that are not a mapping,
     an unknown or repeated currency, an empty list, a fallback or default that is not in the list, or a country
     that is not two capital letters. The fallback and each default may also be a `Currency` from the list.
-    `CURRENCIES.get("EUR")` raises `ValueError("Unsupported currency")`.
+    `CURRENCIES.get("GBP")` raises `ValueError("Unsupported currency")`.
 
 5. **Read what a client sent with `clean_amount` and `clean`, in an action that returns problems.** Take
    the amount as a `str`. In an action that takes no `Decimal`, a JSON number is read through a float, which

@@ -47,7 +47,7 @@ from bast.auth import User
 from bast.models import registry
 from bast.organizations.models import Organization
 from app import app
-from models.stock import Bin, Supplier
+from models.billing import Invoice, Supplier
 
 SYSTEM = system("docs")
 
@@ -71,9 +71,9 @@ async def main():
         supplier = Supplier(name="Pens Ltd")
         await supplier.save()
     async with context(actor=as_ada, org=acme.id):
-        bin_ = Bin(label="A1")
-        await bin_.save()
-    created = [await stamps(Supplier, supplier.id), await stamps(Bin, bin_.id)]
+        invoice = Invoice(number="INV-0001")
+        await invoice.save()
+    created = [await stamps(Supplier, supplier.id), await stamps(Invoice, invoice.id)]
     async with context(actor=SYSTEM, org=None):
         found = await Supplier.find_or_fail(supplier.id)
         found.name = "Pens Limited"
@@ -81,13 +81,13 @@ async def main():
     after_system = await stamps(Supplier, supplier.id)
     async with context(actor=SYSTEM, org=None):
         await (await User.find_or_fail(ada.id)).soft_delete()
-    after_soft = await stamps(Bin, bin_.id)
+    after_soft = await stamps(Invoice, invoice.id)
     async with context(actor=SYSTEM, org=None):
         await (await User.with_deleted().where(id=ada.id).first_or_fail()).force_delete()
-    after_hard = [await stamps(Supplier, supplier.id), await stamps(Bin, bin_.id)]
+    after_hard = [await stamps(Supplier, supplier.id), await stamps(Invoice, invoice.id)]
     fields = {
-        "input": sorted(Bin.input_model().model_fields),
-        "output": sorted(name for name in Bin.output_model().model_fields if "_by" in name),
+        "input": sorted(Invoice.input_model().model_fields),
+        "output": sorted(name for name in Invoice.output_model().model_fields if "_by" in name),
     }
     print(json.dumps([ada.id, created, after_system, after_soft, after_hard, fields]))
 
@@ -107,7 +107,7 @@ def _stamps_example() -> str:
 def test_the_stamps_example_behaves_as_the_page_says(tmp_path: Path) -> None:
     (tmp_path / "models").mkdir()
     (tmp_path / "models" / "__init__.py").write_text("", encoding="utf-8")
-    (tmp_path / "models" / "stock.py").write_text(_stamps_example(), encoding="utf-8")
+    (tmp_path / "models" / "billing.py").write_text(_stamps_example(), encoding="utf-8")
     (tmp_path / "app.py").write_text(APP, encoding="utf-8")
     (tmp_path / "run.py").write_text(RUN, encoding="utf-8")
     result = subprocess.run([sys.executable, "run.py"], capture_output=True, text=True, cwd=tmp_path, timeout=120)

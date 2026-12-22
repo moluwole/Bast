@@ -72,7 +72,7 @@ key = await client.api_keys.create(org=org, role="member")
 - `orgs.create(name, **fields)` saves an organization with a slug made from the name, unique.
 - `fields` are the app's [extension fields](../models.md#adding-fields-to-basts-own-models) of
   `User` or `Organization` (a belongs-to by its `<name>_id`): `users.create(is_test=True)`,
-  `orgs.create("Acme", onboarding_step=2)`. Any other name is a `TypeError`.
+  `orgs.create("Acme", seats=10)`. Any other name is a `TypeError`.
 - `api_keys.create(*, org=None, role="member", name="test key")` saves an API key the way the
   `create_api_key` action builds one: only the hash of the secret is stored. With `organizations` the key
   belongs to an organization, so `org=` is required. It answers a `TestApiKey`: the saved row as `model`

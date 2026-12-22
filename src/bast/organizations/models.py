@@ -82,22 +82,17 @@ class Membership(SoftDelete):
 
     async def save(self) -> None:
         """Save as any model does, but a new membership for a user who already has a row in the organization, removed
-        (soft-deleted) or live, is refused before anything is written, naming `add_member`, which restores a removed
-        row and leaves a live one as it is: the unique key would refuse the insert and fail the whole context. One
-        message either way, so a client cannot tell a removed member from a live one by it. One read, only for a new
-        row."""
+        (soft-deleted) or live, is refused before anything is written: the unique key would refuse the insert and fail
+        the whole context. Add members with `add_member`, which restores a removed row and leaves a live one as it
+        is. The message reaches API clients, so it names no function, and it is one message either way, so a client
+        cannot tell a removed member from a live one by it. One read, only for a new row."""
         if cast("int | None", self.id) is None:  # unsaved: no id until the insert
             existing = await (
                 Membership.with_deleted().where(user_id=self.user_id, organization_id=self.organization_id).first()
             )
             if existing is not None:
-                raise InvalidInput(
-                    "This user already has a membership in this organization: add members with"
-                    " bast.organizations.add_member, which restores a removed one",
-                    details={
-                        "user_id": "This user already has a membership row in this organization: add members with add_member"
-                    },
-                )
+                refused = "This user already has a membership in this organization."
+                raise InvalidInput(refused, details={"user_id": refused})
         await super().save()
 
     async def _bast_soft_deleted(self, ctx: "Context") -> None:

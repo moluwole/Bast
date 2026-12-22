@@ -104,7 +104,7 @@ async def test_rest_invite_refused_by_the_hook_is_a_422_and_sends_nothing(client
     )
 
     assert response.status_code == 422, response.text
-    assert response.json()["error"]["details"] == {"email": "No seats left"}
+    assert response.json()["error"]["details"] == {"email": ["No seats left"]}
     assert outbox() == []
 
 
@@ -123,7 +123,7 @@ async def test_graphql_invite_refused_by_the_hook_sends_nothing(client: httpx.As
     result = (await client.post("/graphql", json={"query": mutation}, headers=headers)).json()
 
     [error] = result["errors"]
-    assert error["extensions"]["details"] == {"email": "No seats left"}
+    assert error["extensions"]["details"] == {"email": ["No seats left"]}
     assert outbox() == []
 
 

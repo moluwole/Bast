@@ -39,6 +39,7 @@ from decimal import Decimal
 from typing import Any, Final, Literal, cast
 
 from pydantic import BaseModel, ValidationError
+from pydantic_core import ErrorDetails
 
 from bast import policies
 from bast._action_chain import take_passed
@@ -47,7 +48,7 @@ from bast._lazy import is_model_instance
 from bast._redaction import audit_inputs
 from bast.actions import ActionSpec, ExtraInput, give_extra, runs_with
 from bast._context import ANONYMOUS, NOTHING, Actor, Context, Via, current_context_or_none, open_context, owned_by_job
-from bast.errors import BastError, ConfigurationError, FollowUp, InvalidInput, NotFound, PolicyDenied, Unauthenticated
+from bast.errors import BastError, ConfigurationError, FollowUp, InvalidInput, NotFound, PolicyDenied, Unauthenticated, field_path, validation_details
 from bast.events import dispatch
 from bast.serialization import CHECKING_RENDERERS, DECIMAL_TEXT_MOST, declared_check
 from bast.hooks import AuditRecord, OrganizationNotFound, get_hooks
@@ -131,21 +132,20 @@ async def run_action(
         )
     deadline = None if timeout is None else asyncio.get_running_loop().time() + timeout
     validated: BaseModel | None = None
-    details: list[Any] = []
+    errors: list[ErrorDetails] = []
+    submitted = dict(raw_input)
     try:
         # Only a job's inputs may hold an upload's stored form (`bast.uploads.upload.JOB_CONTEXT`).
-        validated = spec.input_model.model_validate(
-            dict(raw_input), context={JOB_CONTEXT: True} if via == "job" else None
-        )
+        validated = spec.input_model.model_validate(submitted, context={JOB_CONTEXT: True} if via == "job" else None)
     except ValidationError as exc:
         # Neither the submitted values nor exception objects are echoed back: only where and why.
-        details = exc.errors(include_url=False, include_context=False, include_input=False)
+        errors = exc.errors(include_url=False, include_context=False, include_input=False)
     if validated is None:  # raised outside the `except`, so the exception has no __context__ (the input values)
-        raise InvalidInput(details=details)
+        raise InvalidInput(details=validation_details(errors, submitted))
     if spec.takes_decimal and via in _CLIENT_DOORS:  # each `Decimal` fits the limit; each `JsonNumber` left, a float
         too_long = _read_numbers(validated)
         if too_long is not None:
-            raise InvalidInput(details=[too_long])
+            raise InvalidInput(details={field_path(too_long, submitted): [DECIMAL_TOO_LONG]})
     if spec.organization_argument is not None:
         await _check_organization_argument(spec, validated, actor, organization_id, via, credential, client_address)
     # The audited inputs, as received (dumped before `handle` can touch them); with no audit
@@ -726,14 +726,25 @@ class _TooLong(Exception):  # noqa: N818  (not an error a caller sees: the walk'
         self.where: list[str | int] = []
 
 
-def _read_numbers(validated: BaseModel) -> dict[str, Any] | None:
+def _read_numbers(validated: BaseModel) -> tuple[str | int, ...] | None:
     """`_plain_floats` on a validated input, in place: None, or, for a `Decimal` longer than the limit written out,
-    the validation error's detail that names where it is and no part of it."""
+    where it is (outermost first), and no part of it."""
     try:
         _plain_floats(validated)
     except _TooLong as exc:
-        return {"type": "value_error", "loc": tuple(reversed(exc.where)), "msg": f"Value error, {DECIMAL_TOO_LONG}"}
+        return tuple(reversed(exc.where))
     return None
+
+
+
+def _input_name(model: type[BaseModel], name: str) -> str:
+    """The key a client sends for `model`'s field `name`: its validation alias or alias when it is a plain name, else
+    `name` (a model's extra field, or an alias path)."""
+    info = model.model_fields.get(name)
+    if info is None:
+        return name
+    alias = info.validation_alias if isinstance(info.validation_alias, str) else info.alias
+    return alias if isinstance(alias, str) else name
 
 
 DECIMAL_TOO_LONG: Final = f"A Decimal is at most {DECIMAL_TEXT_MOST} characters written out, without an exponent"
@@ -837,6 +848,11 @@ def _plain_floats(value: Any) -> Any:
                 key = field.name
                 object.__setattr__(value, key, _plain_floats(getattr(value, key)))
     except _TooLong as exc:
-        exc.where.append(key)
+        if isinstance(value, BaseModel) and isinstance(key, str):  # the name the client sent: an alias, if it has one
+            exc.where.append(_input_name(type(value), key))
+        elif isinstance(value, dict):  # a JSON object's key is text, whatever the validated key's type
+            exc.where.append(str(key))
+        else:
+            exc.where.append(key)
         raise
     return cast(Any, value)

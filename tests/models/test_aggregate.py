@@ -261,3 +261,9 @@ async def test_buckets_ignore_the_session_time_zone(database: Database) -> None:
         finally:
             async with database.engine.begin() as conn:
                 await conn.run_sync(table.drop)
+
+
+async def test_a_bad_limit_names_the_problem_not_the_number() -> None:
+    with pytest.raises(InvalidInput) as raised:
+        Order.query().aggregate(n=Count()).limit(-1)
+    assert raised.value.details == {"limit": ["Must be a non-negative integer"]}

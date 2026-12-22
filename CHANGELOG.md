@@ -429,6 +429,16 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Changed
 
+- **`validation_error` details have one shape, on every door** (17tnw2bv6up): an object from field path to a list
+  of messages (`{"title": ["String should have at least 1 character"]}`, `items.0.name` for a nested field,
+  `__root__` for the input as a whole), or `null`, on REST, GraphQL, MCP, the WebSocket and `bast.testing`.
+  Breaking for clients: a failed input check was pydantic's list of `{type, loc, msg}`; Bast's own field errors
+  were a single string (`{"email": "Already registered"}`, now `["Already registered"]`); `limit` and `first` held
+  the submitted number, now a message; at most 100 problems are named, the rest counted under `__root__`
+  (`"…and N more problems"`). `InvalidInput(details=...)` takes a message or a list of messages per field
+  and raises `TypeError` for any other shape (a `500` where it was raised). `bast.errors.validation_details` turns a
+  pydantic `ValidationError`'s `errors()` into the shape. See the upgrade guide.
+
 - **A refused password answers the policy's shape** (17tnw2bv188). `422 validation_error`, message "The password
   does not meet the password policy", `details.password` (`details.new_password` for change password) a list of
   messages, instead of pydantic's `string_too_short` list (an empty password, or one over 1024 characters, keeps

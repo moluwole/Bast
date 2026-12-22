@@ -233,7 +233,7 @@ def _page_size(first: int | None) -> int:
     settings = get_settings()
     size = settings.default_page_size if first is None else first
     if isinstance(size, bool) or not isinstance(size, int) or size < 1:  # pyright: ignore[reportUnnecessaryIsInstance]
-        raise InvalidInput("first must be a positive integer", details={"first": first})
+        raise InvalidInput("first must be a positive integer", details={"first": "Must be a positive integer"})
     return min(size, settings.max_page_size)
 
 

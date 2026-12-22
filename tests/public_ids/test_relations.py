@@ -80,7 +80,7 @@ async def test_an_unknown_or_integer_reference_is_refused_without_a_key(client: 
     unknown = await client.post("/api/books", json={"title": "Dune", "shelf_id": "nowhere"})
     as_int = await client.post("/api/books", json={"title": "Dune", "shelf_id": 1})
     assert unknown.status_code == as_int.status_code == 422
-    assert unknown.json()["error"]["details"] == {"shelf_id": "No Shelf with this id"}
+    assert unknown.json()["error"]["details"] == {"shelf_id": ["No Shelf with this id"]}
     assert "1" not in str(as_int.json()["error"]["details"])
 
 

@@ -401,7 +401,7 @@ when the model sets `cache_read` or `cache_write`**: a model with no cache price
 is why a limit needs those prices on a model whose driver reports cache tokens.
 
 **Money is a `Decimal` everywhere in the API, and stored as integer millionths** in the tables (integer
-arithmetic is exact, where a database's `Decimal` column here keeps two places).
+arithmetic is exact, where a `Decimal` column keeps a fixed number of places: two unless the field declares more).
 
 ### The limit
 

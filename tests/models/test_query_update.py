@@ -591,3 +591,15 @@ async def test_an_update_never_moves_an_organization_s_row(models: dict[str, Any
         with pytest.raises(InvalidInput) as caught:
             await grant.where(owner_org_id=one).update(owner_org_id=two)
     assert caught.value.details == {"owner_org_id": [{"code": "cannot_be_updated", "message": "Cannot be updated"}]}
+
+
+async def test_a_decimal_with_more_places_than_its_field_is_refused_not_rounded(database: Database) -> None:
+    org = await make_org("one")
+    (order,) = await make_orders(org, ["5"])
+    async with context(actor=SYSTEM, org=org):
+        with pytest.raises(InvalidInput) as caught:
+            await Order.query().update(total=Decimal("1.234"))
+    assert caught.value.details == {"total": [{"code": "invalid_value", "message": "Invalid value"}]}
+    async with context(actor=SYSTEM, org=org):
+        assert await Order.query().update(total=Decimal("1.230")) == 1  # trailing zeros fit two places
+        assert (await Order.find(order)).total == Decimal("1.23")

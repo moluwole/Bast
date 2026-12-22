@@ -186,7 +186,13 @@ async def test_omitted_expiry_is_the_default(shop: Bast, world: World) -> None:
         assert about(made["expires_at"], 90), made
         [row] = await rows(id=made["id"])
         assert about(row.expires_at, 90)
-    assert all(about(item["expires_at"], 90) for item in await listed(shop, headers))
+    # Against what create returned, not the clock: a slow runner cannot fail it, and an extra token or a
+    # different expiry shows in the message.
+    made_expiry = {made["id"]: datetime.fromisoformat(made["expires_at"]) for made in (omitted, null)}
+    items = await listed(shop, headers)
+    listed_expiry = {item["id"]: datetime.fromisoformat(item["expires_at"]) for item in items}
+    created = [{"id": made["id"], "expires_at": made["expires_at"]} for made in (omitted, null)]
+    assert listed_expiry == made_expiry, f"listed {items}, created {created}"
 
 
 async def test_default_expiry_follows_the_setting(shop: Bast, world: World, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -121,8 +121,12 @@ def _second_owner(org: int) -> Callable[[Connection], None]:
 def _index_present(conn: Connection) -> bool:
     from sqlalchemy import inspect
 
-    names = {index["name"] for index in inspect(conn).get_indexes("memberships")}
-    names |= {constraint["name"] for constraint in inspect(conn).get_unique_constraints("memberships")}
+    inspector = inspect(conn)
+    names = {index["name"] for index in inspector.get_indexes("memberships")}
+    try:
+        names |= {constraint["name"] for constraint in inspector.get_unique_constraints("memberships")}
+    except NotImplementedError:  # SQL Server reflects unique indexes only (above)
+        pass
     return INDEX in names
 
 

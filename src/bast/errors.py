@@ -38,8 +38,10 @@ class DatabaseRefusal:
     `SQLITE_CONSTRAINT_UNIQUE`) or the error number (MySQL, `1062`); None if it gives none."""
     constraint: str | None = None
     """The constraint refused, where the driver names it apart from the values: PostgreSQL's constraint name,
-    SQLite's `table.column` list (or a CHECK constraint's name). MySQL and SQL Server quote the row's values in
-    the same text, so it is None there."""
+    SQLite's `table.column` list (or a CHECK constraint's name), and for a duplicate key the key's name that MySQL and
+    MariaDB end their message with (`table.key` on MySQL) and SQL Server's unique index name, read from the fixed
+    part of the text only. None for any other MySQL or SQL Server refusal: they quote the row's values in the same
+    text."""
 
 
 class BastError(Exception):

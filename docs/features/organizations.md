@@ -406,6 +406,57 @@ organization.` (422, details: `user_id`), and the context stays usable: call `ad
 removed member. The message is the same for a removed member and a live one, so a client cannot tell them apart by
 it, and it names no function, since it reaches API clients.
 
+### One owner per organization
+
+By default an organization may have any number of owners: an owner can invite or grant `owner`. To allow at most
+one, set `ORGANIZATION_OWNERS=one`. The database itself then keeps the rule, with a unique index on memberships
+named `uq_memberships_one_owner`:
+
+- **PostgreSQL and SQLite:** a partial unique index.
+- **SQL Server:** a filtered unique index.
+- **MySQL:** a unique index over an expression.
+- **MariaDB,** which has neither partial nor expression indexes: an invisible generated column of the same name,
+  with a unique index on it. Autogenerate leaves the column alone.
+
+The index counts every membership whose role is `owner` and that is not soft-deleted, whatever its status and
+whatever the state of the user's account. A soft-deleted (removed) owner membership does not count.
+
+Bast's own writes refuse a second owner before the database does, with 422, "This organization already has an
+owner", and the detail code `owner_taken`:
+
+- inviting someone as `owner` (details: `role`): such an invitation could never be accepted;
+- accepting an `owner` invitation made before the setting was on (details: `token`); the invitation stays open,
+  so you can cancel it;
+- `add_member(..., role="owner")`, a new member or a restored one, and saving a `Membership` with role `owner`
+  (details: `role`), from your code or `panther users:grant --organization`. The owner's own row
+  saves as before.
+
+Two writes that race past these checks meet the index, and the one it refuses gets the same answer (details:
+`role`), on every database. So does any other write through Bast's models, such as a bulk update that makes a
+second owner.
+
+`Register` still makes the registrant the owner of their new organization. Bast has no action yet to hand
+ownership to another member (ClickUp 17tnw2bvqu6); until it does, change the owner from a script, in one
+transaction, by demoting the current owner before promoting the new one.
+
+The setting shapes the schema. After turning it on, or off again, make and run a migration:
+
+```sh
+panther migration:create -m "one owner per organization"
+panther migration:run
+```
+
+The upgrade fails if an organization already has two live owners. Find them first, and give each one a single
+owner:
+
+```sql
+SELECT organization_id FROM memberships
+WHERE role = 'owner' AND is_deleted = false  -- 0 on SQLite, MySQL, MariaDB and SQL Server
+GROUP BY organization_id HAVING COUNT(*) > 1;
+```
+
+The rollback removes the index (and, on MariaDB, its column).
+
 ### Suspending members
 
 Every membership has a `status`. Only an `active` membership lets the user act in the organization. A
@@ -904,6 +955,7 @@ app = Bast(membership_check=membership_check)
 | `'organizations' needs 'auth': add it to features in config/app.py` | start-up | add `auth` |
 | `Invalid or expired invitation` | 422 | the token is unknown, used, replaced by a resend, cancelled, expired, or its invitation is held or not yet sent |
 | `This address is already a member of the organization` | 422 | inviting a member; nothing is saved |
+| `This organization already has an owner` (`owner_taken`) | 422 | with `ORGANIZATION_OWNERS=one`, an invitation, acceptance or membership that would make a second owner; nothing is saved |
 | `This user already has a membership in this organization.` | 422 | a new `Membership(...)` saved for a user who has one there, removed or live; call [`add_member`](#adding-a-member-from-your-code) instead |
 | `An invitation to this address is already open` | 422 | a second invitation to one address; resend or cancel the open one |
 | `The invitation could not be delivered now` | 422 | a delivery hook raised `DeliveryRefused` |
@@ -935,6 +987,7 @@ app = Bast(membership_check=membership_check)
 | `INVITATION_MAILS_PER_ORGANIZATION_PER_DAY` | `0` | invitation mails one organization may send in 24 hours; 0 for none |
 | `INVITATION_RESEND_COOLDOWN` | `60` | seconds after a delivery before the invitation can be resent |
 | `INVITATION_RECEIPT_TIMEOUT` | unset | seconds after a delivery before a missing receipt reads as `failed` (`stale`); unset, `MAIL_JOB_MAX_AGE` plus 600 with `jobs`, 3600 without |
+| `ORGANIZATION_OWNERS` | `many` | how many owners an organization may have: `many`, any number; `one`, at most one, kept by the database ([one owner](#one-owner-per-organization)); make a migration after changing it |
 | `ORGANIZATION_REFUSAL` | `forbidden` | how the header refuses an organization that is not the caller's: `forbidden` (the default) keeps `403` "You are not a member of this organization"; `not_found` answers `404` `organization_not_found`, "Organization not found", as an organization argument always does |
 
 ## Related

@@ -7,6 +7,7 @@ instead: SQLAlchemy's class, the driver's code, and the constraint where the dri
 """
 
 import re
+from collections.abc import Callable, Iterable
 from typing import Final, TypeGuard
 
 from sqlalchemy.exc import DataError, DBAPIError, IntegrityError, OperationalError, StatementError
@@ -16,6 +17,18 @@ from bast.errors import DatabaseRefusal, InvalidInput
 _SQLITE_CONSTRAINT: Final = re.compile(r"(?:UNIQUE|NOT NULL|CHECK) constraint failed: ([\w.]+(?:, [\w.]+)*)")
 """SQLite's constraint message names the columns (or a CHECK constraint's name), never a value. An unnamed
 CHECK constraint is named by its expression, which this does not match: that one is left out."""
+
+_MYSQL_DUPLICATE_KEY: Final = re.compile(r"for key '([\w.$]{1,128})'\Z")
+"""MySQL's and MariaDB's duplicate-key message (error 1062) ends with the key's name, after the duplicate value:
+only that last part is read (anchored at the end), so the value never is."""
+
+_SQLSERVER_DUPLICATE_KEY: Final = re.compile(
+    r"\]Cannot insert duplicate key row in object '[\w.$\[\]]{1,300}' with unique index '([\w.$]{1,128})'\."
+)
+"""SQL Server's duplicate-key message (2601) names the index before the duplicate value: only the leftmost match is
+read, so a value that quotes the same words never is."""
+
+MYSQL_DUPLICATE_ENTRY: Final = 1062
 
 _SQLSTATE: Final = re.compile(r"[0-9A-Z]{5}")
 
@@ -54,10 +67,23 @@ def refusal_of(exc: StatementError) -> DatabaseRefusal:
     return DatabaseRefusal(type(exc).__name__, _code(orig), _constraint(orig))
 
 
+_NAMED: Final[dict[str, Callable[[], InvalidInput | None]]] = {}
+
+
+def name_refusal(constraints: Iterable[str], answer: Callable[[], InvalidInput | None]) -> None:
+    """Answer a refusal by any of `constraints` (as `refusal_of` names them on each database) with `answer()` in
+    place of the generic message, when it returns an error (None: the generic one). For Bast's own constraints
+    (`bast.organizations.models.ONE_OWNER_INDEX`)."""
+    for constraint in constraints:
+        _NAMED[constraint] = answer
+
+
 def refused_input(message: str, refusal: DatabaseRefusal) -> InvalidInput:
-    """InvalidInput saying `message`, carrying `refusal` as its `database`. Raise it outside the `except` block
-    that caught the database's error, so that error is not its `__context__`."""
-    error = InvalidInput(message)
+    """InvalidInput saying `message` (or the named answer for its constraint, `name_refusal`), carrying `refusal` as
+    its `database`. Raise it outside the `except` block that caught the database's error, so that error is not its
+    `__context__`."""
+    named = _NAMED.get(refusal.constraint) if refusal.constraint is not None else None
+    error = (named() if named is not None else None) or InvalidInput(message)
     error.database = refusal
     return error
 
@@ -83,11 +109,18 @@ def _constraint(orig: BaseException) -> str | None:
             name = _plain(getattr(getattr(source, "diag", None), "constraint_name", None))  # psycopg
         if name is not None:
             return name
+    args = getattr(orig, "args", ())
     if getattr(orig, "sqlite_errorname", None) is not None:
-        args = getattr(orig, "args", ())
         found = _SQLITE_CONSTRAINT.fullmatch(args[0]) if args and isinstance(args[0], str) else None
         if found is not None and len(found.group(1)) <= 256:
             return found.group(1)
+        return None
+    if len(args) > 1 and args[0] == MYSQL_DUPLICATE_ENTRY and isinstance(args[1], str):  # MySQL, MariaDB
+        found = _MYSQL_DUPLICATE_KEY.search(args[1])
+        return None if found is None else found.group(1)
+    if len(args) > 1 and isinstance(args[1], str):  # SQL Server (pyodbc): (sqlstate, message)
+        found = _SQLSERVER_DUPLICATE_KEY.search(args[1])
+        return None if found is None else found.group(1)
     return None
 
 

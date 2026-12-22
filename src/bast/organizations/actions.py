@@ -58,7 +58,14 @@ from bast.organizations.delivery import (
     lifetime,
     served_invite_member,
 )
-from bast.organizations.models import DeliveryStatus, Invitation, Membership, MembershipStatus, Organization
+from bast.organizations.models import (
+    DeliveryStatus,
+    Invitation,
+    Membership,
+    MembershipStatus,
+    Organization,
+    check_owner_free,
+)
 from bast.settings import get_settings
 
 INVITATION_TTL: Final = timedelta(days=7)
@@ -136,6 +143,8 @@ class InviteMember(Action):
     async def handle(self, ctx: Context, email: Email, role: Role) -> dict[str, Any]:
         organization_id = require_organization(ctx)
         check_grantable(ctx, role)
+        if role == "owner":  # with ORGANIZATION_OWNERS=one, such an invitation could never be accepted
+            await check_owner_free(organization_id)
         # The address policy's async rules (none by default) before the lock: an app's lookup never holds it.
         await check_async_rules(email)
         # The hooks run only for an app's override (`override=True`); the built-in itself runs none.
@@ -351,7 +360,7 @@ async def add_member(user_id: int, organization_id: int, role: str) -> tuple[Mem
       re-add does).
 
     It checks nothing: not the actor, not the role (any string, `owner` included), not whether the organization or
-    the user is live. The calling action authorises and validates; a membership in a soft-deleted organization, or
+    the user is live; only, with `ORGANIZATION_OWNERS=one`, that an `owner` is not a second one (`owner_taken`). The calling action authorises and validates; a membership in a soft-deleted organization, or
     of a soft-deleted user, gives no access while it stays deleted."""
     existing = await Membership.with_deleted().where(user_id=user_id, organization_id=organization_id).first()
     if existing is None:
@@ -360,10 +369,20 @@ async def add_member(user_id: int, organization_id: int, role: str) -> tuple[Mem
         return membership, True
     if not existing.is_deleted:
         return existing, False
+    if role == "owner":  # a restore does not go through `Membership.save`
+        await check_owner_free(organization_id, besides=existing.id)
     existing.role = role
     existing.status = MembershipStatus.ACTIVE
     await existing.restore()  # sets `created_at` to now (`Membership._bast_restored`)
     return existing, True
+
+
+async def _membership_id(user: User, invitation: Invitation) -> int | None:
+    """The id of `user`'s membership row (removed or live) in the invitation's organization, or None."""
+    if cast("int | None", user.id) is None:  # an account this accept creates (unsaved: no id yet)
+        return None
+    found = await Membership.with_deleted().where(user_id=user.id, organization_id=invitation.organization_id).first()
+    return None if found is None else found.id
 
 
 class AcceptInvitation(Action):
@@ -433,6 +452,8 @@ class AcceptInvitation(Action):
             await self.check(ctx, invitation, user, extra)
             if created:
                 await self.new_account(ctx, invitation, user, extra)
+        if invitation.role == "owner":  # one made before ORGANIZATION_OWNERS=one: refused, and it stays open
+            await check_owner_free(invitation.organization_id, besides=await _membership_id(user, invitation), field="token")
         # Spent before anything else is written: a concurrent accept that lost is refused here.
         await _spend(ctx, invitation, now)
         if created:

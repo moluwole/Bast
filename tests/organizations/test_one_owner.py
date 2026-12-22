@@ -19,6 +19,7 @@ from bast._context import context, system
 from bast.auth.models import User
 from bast.database import Database
 from bast.database import engine as bast_db
+from bast.errors import InvalidInput
 from bast.hooks import get_hooks, install
 from bast.modules import install_modules
 from bast.models import registry
@@ -258,3 +259,237 @@ async def test_with_many_owners_the_database_takes_a_second_owner(many_owners: D
     (org,) = await _organizations(1)
     await _raw(many_owners, INSERT, user=users[0], org=org, role="owner", deleted=False)
     await _raw(many_owners, INSERT, user=users[1], org=org, role="owner", deleted=False)
+
+
+# --- Bast's flows refuse a second owner first, with `owner_taken` ---------------------------------------
+
+
+def _owner_taken(error: InvalidInput, field: str) -> None:
+    assert str(error) == "This organization already has an owner"
+    assert error.details is not None
+    assert [detail["code"] for detail in error.details[field]] == ["owner_taken"]
+
+
+async def _owned_org() -> tuple[int, int]:
+    """A registered owner and their new organization (`Register` makes the first owner)."""
+    from tests.auth.test_auth_actions import _owner_org  # pyright: ignore[reportPrivateUsage]
+
+    return await _owner_org()  # pyright: ignore[reportPrivateUsage]
+
+
+async def _user(email: str) -> int:
+    async with context(actor=SYSTEM, org=None):
+        user = User(email=email, password_hash="x", name="New")
+        await user.save()
+        return user.id
+
+
+async def test_registering_makes_the_one_owner(one_owner: Database) -> None:
+    owner_id, org_id = await _owned_org()
+    async with context(actor=SYSTEM, org=None):
+        owners = await Membership.where(organization_id=org_id, role="owner").get()
+    assert [m.user_id for m in owners] == [owner_id]
+
+
+async def test_saving_a_second_owner_membership_is_refused(one_owner: Database) -> None:
+    _, org_id = await _owned_org()
+    other = await _user("other@example.com")
+    with pytest.raises(InvalidInput) as refused:
+        async with context(actor=SYSTEM, org=None):
+            await Membership(user_id=other, organization_id=org_id, role="owner").save()
+    _owner_taken(refused.value, "role")
+    async with context(actor=SYSTEM, org=None):
+        assert await Membership.where(user_id=other).first() is None
+
+
+async def test_changing_a_members_role_to_owner_is_refused_and_the_owner_saves_itself(one_owner: Database) -> None:
+    owner_id, org_id = await _owned_org()
+    other = await _user("other@example.com")
+    async with context(actor=SYSTEM, org=None):
+        await Membership(user_id=other, organization_id=org_id, role="admin").save()
+    with pytest.raises(InvalidInput) as refused:
+        async with context(actor=SYSTEM, org=None):
+            membership = await Membership.where(user_id=other, organization_id=org_id).first_or_fail()
+            membership.role = "owner"
+            await membership.save()
+    _owner_taken(refused.value, "role")
+    async with context(actor=SYSTEM, org=None):
+        owner = await Membership.where(user_id=owner_id, organization_id=org_id).first_or_fail()
+        owner.role = "owner"
+        await owner.save()  # the owner's own row is no second owner
+
+
+async def test_add_member_refuses_a_second_owner_new_or_restored(one_owner: Database) -> None:
+    from bast.organizations import add_member
+
+    owner_id, org_id = await _owned_org()
+    other = await _user("other@example.com")
+    with pytest.raises(InvalidInput) as refused:
+        async with context(actor=SYSTEM, org=None):
+            await add_member(other, org_id, "owner")
+    _owner_taken(refused.value, "role")
+
+    async with context(actor=SYSTEM, org=None):  # a removed (soft-deleted) admin
+        membership, _ = await add_member(other, org_id, "admin")
+        membership.is_deleted = True
+        await membership.save()
+    with pytest.raises(InvalidInput) as refused:
+        async with context(actor=SYSTEM, org=None):
+            await add_member(other, org_id, "owner")  # restored as an owner beside the live one
+    _owner_taken(refused.value, "role")
+    async with context(actor=SYSTEM, org=None):
+        assert (await Membership.with_deleted().where(user_id=other).first_or_fail()).is_deleted
+        assert (await Membership.where(user_id=owner_id).first_or_fail()).role == "owner"
+
+
+async def test_inviting_an_owner_is_refused(one_owner: Database) -> None:
+    from bast.organizations import Invitation, InviteMember
+    from tests.auth.test_auth_actions import outbox, run, user_actor
+
+    owner_id, org_id = await _owned_org()
+    with pytest.raises(InvalidInput) as refused:
+        await run(InviteMember, {"email": "new@example.com", "role": "owner"}, actor=user_actor(owner_id, "owner"), org=org_id)
+    _owner_taken(refused.value, "role")
+    assert outbox() == [] or all("new@example.com" not in m.to for m in outbox())
+    async with context(actor=SYSTEM, org=None):
+        assert await Invitation.where(organization_id=org_id).count() == 0
+
+
+async def test_accepting_an_owner_invitation_made_before_is_refused_and_it_stays_open(one_owner: Database) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from bast.auth.tokens import hash_token
+    from bast.organizations import AcceptInvitation, Invitation
+    from tests.auth.test_auth_actions import PASSWORD, run
+
+    _, org_id = await _owned_org()
+    async with context(actor=SYSTEM, org=None):  # an owner invitation from before ORGANIZATION_OWNERS=one
+        invitation = Invitation(
+            organization_id=org_id,
+            email="heir@example.com",
+            role="owner",
+            token_hash=hash_token("heir-token"),
+            expires_at=datetime.now(UTC) + timedelta(days=1),
+            delivery_status="sent",
+        )
+        await invitation.save()
+    with pytest.raises(InvalidInput) as refused:
+        await run(AcceptInvitation, {"token": "heir-token", "password": PASSWORD, "name": "Heir"})
+    _owner_taken(refused.value, "token")
+    async with context(actor=SYSTEM, org=None):
+        again = await Invitation.where(id=invitation.id).first_or_fail()
+        assert again.accepted_at is None and again.cancelled_at is None
+        assert await User.where(email="heir@example.com").first() is None
+
+
+async def test_users_grant_refuses_a_second_owner_and_regrants_the_owner(one_owner: Database) -> None:
+    from types import SimpleNamespace
+
+    from bast import cli
+
+    owner_id, org_id = await _owned_org()
+    await _user("other@example.com")
+    async with context(actor=SYSTEM, org=None):
+        from bast.organizations import Organization
+
+        slug = (await Organization.where(id=org_id).first_or_fail()).slug
+        email = (await User.where(id=owner_id).first_or_fail()).email
+    app = cast(Bast, SimpleNamespace(database=one_owner))
+    with pytest.raises(InvalidInput) as refused:
+        await cli._grant(app, "other@example.com", "owner", slug)  # pyright: ignore[reportPrivateUsage]
+    _owner_taken(refused.value, "role")
+    assert await cli._grant(app, email, "owner", slug) == f"Granted owner to {email} in {slug}"  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_with_many_owners_an_owner_invites_a_second_owner(many_owners: Database) -> None:
+    from bast.organizations import AcceptInvitation, InviteMember
+    from tests.auth.test_auth_actions import PASSWORD, outbox, run, token_in, user_actor
+
+    owner_id, org_id = await _owned_org()
+    await run(InviteMember, {"email": "co@example.com", "role": "owner"}, actor=user_actor(owner_id, "owner"), org=org_id)
+    await run(AcceptInvitation, {"token": token_in(outbox()[-1].text or ""), "password": PASSWORD, "name": "Co"})
+    async with context(actor=SYSTEM, org=None):
+        assert await Membership.where(organization_id=org_id, role="owner").count() == 2
+
+
+# --- a race that slips past the check meets the index, and gets the same answer --------------------------
+
+
+@pytest.fixture
+def unchecked(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Bast's check reads no owner, as a write racing another owner's would: the index is what refuses."""
+    from bast.organizations import actions, models
+
+    async def no_owner_seen(organization_id: int, *, besides: int | None = None, field: str = "role") -> None:
+        return None
+
+    monkeypatch.setattr(models, "check_owner_free", no_owner_seen)
+    monkeypatch.setattr(actions, "check_owner_free", no_owner_seen)
+
+
+async def test_a_racing_new_owner_meets_the_index_and_gets_owner_taken(one_owner: Database, unchecked: None) -> None:
+    _, org_id = await _owned_org()
+    other = await _user("other@example.com")
+    with pytest.raises(InvalidInput) as refused:
+        async with context(actor=SYSTEM, org=None):
+            await Membership(user_id=other, organization_id=org_id, role="owner").save()
+    _owner_taken(refused.value, "role")
+    assert refused.value.database is not None
+    assert [refused.value.__cause__, refused.value.__context__] == [None, None]
+
+
+async def test_a_racing_restore_as_owner_meets_the_index_and_gets_owner_taken(one_owner: Database, unchecked: None) -> None:
+    from bast.organizations import add_member
+
+    _, org_id = await _owned_org()
+    other = await _user("other@example.com")
+    async with context(actor=SYSTEM, org=None):
+        membership, _ = await add_member(other, org_id, "admin")
+        membership.is_deleted = True
+        await membership.save()
+    with pytest.raises(InvalidInput) as refused:
+        async with context(actor=SYSTEM, org=None):
+            await add_member(other, org_id, "owner")
+    _owner_taken(refused.value, "role")
+
+
+async def test_a_racing_accept_meets_the_index_and_gets_owner_taken(one_owner: Database, unchecked: None) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from bast.auth.tokens import hash_token
+    from bast.organizations import AcceptInvitation, Invitation
+    from tests.auth.test_auth_actions import PASSWORD, run
+
+    _, org_id = await _owned_org()
+    async with context(actor=SYSTEM, org=None):
+        await Invitation(
+            organization_id=org_id,
+            email="heir@example.com",
+            role="owner",
+            token_hash=hash_token("heir-token"),
+            expires_at=datetime.now(UTC) + timedelta(days=1),
+            delivery_status="sent",
+        ).save()
+    with pytest.raises(InvalidInput) as refused:
+        await run(AcceptInvitation, {"token": "heir-token", "password": PASSWORD, "name": "Heir"})
+    _owner_taken(refused.value, "role")
+    async with context(actor=SYSTEM, org=None):
+        assert await User.where(email="heir@example.com").first() is None  # rolled back whole
+
+
+async def test_with_many_owners_another_refused_membership_keeps_the_generic_answer(many_owners: Database) -> None:
+    _, org_id = await _owned_org()
+    other = await _user("other@example.com")
+    async with context(actor=SYSTEM, org=None):
+        await Membership(user_id=other, organization_id=org_id, role="member").save()
+    with pytest.raises(InvalidInput) as refused:  # the (user, organization) key, past Membership.save's own check
+        async with context(actor=SYSTEM, org=None):
+            await _raw_membership_save(other, org_id)
+    assert "owner" not in str(refused.value)
+
+
+async def _raw_membership_save(user_id: int, org_id: int) -> None:
+    from bast.models.base import Model
+
+    membership = Membership(user_id=user_id, organization_id=org_id, role="admin")
+    await Model.save(membership)  # the plain model save: the unique key refuses it

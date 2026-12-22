@@ -133,7 +133,9 @@ kebab-case (`order_items` becomes `order-items`).
 - A wrong method on a known path is `405 method_not_allowed` with an `Allow` header. An unknown
   path is `404 not_found`. Both use the standard error body.
 - Lists are paginated: `GET /api/notes?first=2` returns `{"items": [...], "next_cursor": "..."}`, and
-  `?after=<next_cursor>` gives the next page. `next_cursor` is `null` on the last page.
+  `?after=<next_cursor>` gives the next page. `next_cursor` is `null` on the last page. A model with
+  `Meta.pagination = "offset"` takes `?page=2&page_size=25` instead and returns the page with `total_count`,
+  `page`, `page_size` and `has_next_page` ([numbered pages](../models.md#numbered-pages-page-and-metapagination)).
 
 ## How GraphQL fields are chosen
 

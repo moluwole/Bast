@@ -14,6 +14,15 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Added
 
+- **Numbered pages with a total** (`Query.page()`, `Query.offset()`, `bast.OffsetPage`, `Meta.pagination`,
+  17tnw2btzez). `page(number, size)` returns `OffsetPage(items, total_count, page, page_size, has_next_page)`: a
+  `COUNT` and a `LIMIT`/`OFFSET` select, both scoped as `get()` is (organization, policy scopes, soft delete).
+  `Meta.pagination = "offset"` makes a model's generated list take `page` and `page_size` in place of `first`
+  and `after`. It answers that body on REST and MCP, and `<Type>OffsetPage { items totalCount page pageSize
+  hasNextPage }` on GraphQL. An action can return an `OffsetPage` too. A page or size below 1 is
+  `validation_error` `must_be_positive`, and a `page_size` over `MAX_PAGE_SIZE` is refused (`above_maximum`), not
+  capped. `offset(n)` skips rows of `get()`, `first()` and `count()`. Cursor paging stays the default and is
+  unchanged. See [Numbered pages](https://bast.readthedocs.io/en/latest/models/#numbered-pages-page-and-metapagination).
 - **An app's own address rules** (`Bast(email_policy=[...])`, 17tnw2bvm2w). A new address (Register, InviteMember,
   ChangeEmail) must pass the app's list of rules, each `rule(address) -> message | None`, sync or async. The default
   is `[DefaultAddress()]`, Bast's default rule, unchanged. `[]` keeps only the mail check, so `a@intranet` and

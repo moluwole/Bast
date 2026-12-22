@@ -227,6 +227,9 @@ Rules that follow from the code:
   and get routes are `GET`.
 - **Pages** are `{"items": [...], "next_cursor": "..." | null}`. The cursor is passed back as the
   `after` query parameter, and `first` sets the page size (see [performance](performance.md#paging)).
+  A model with `Meta.pagination = "offset"` takes `page` and `page_size` instead and answers
+  `{"items": [...], "total_count": ..., "page": ..., "page_size": ..., "has_next_page": ...}`, as does an
+  action returning an `OffsetPage`.
 
 The steps from socket to response are in the [request lifecycle](request-lifecycle.md).
 
@@ -241,7 +244,7 @@ Field and argument names are camelCase (`customer_id` becomes `customerId`).
 
 | Action | Root | Field |
 |---|---|---|
-| Generated list | `Query` | `<plural>(first, after, <filters>)`, returning `<Type>Page!` |
+| Generated list | `Query` | `<plural>(first, after, <filters>)`, returning `<Type>Page!`; with `Meta.pagination = "offset"`, `<plural>(page, pageSize, <filters>)`, returning `<Type>OffsetPage` |
 | Generated get | `Query` | `<singular>(id)`, returning `<Type>!` |
 | Any other action that does not mutate | `Query` | `<camelName>(<inputs>)` |
 | Every mutating action, generated create, update and delete included | `Mutation` | `<camelName>(<inputs>)` |
@@ -249,7 +252,8 @@ Field and argument names are camelCase (`customer_id` becomes `customerId`).
 | An event declared with `graphql.subscription(...)`, with `realtime` | `Subscription` | its `field=`, or the event name in camelCase |
 
 So the `Query` and `Mutation` split follows `mutates`, not the HTTP method. `<Type>Page` has `items`
-and `nextCursor`. For the generated get, update and delete, `id` fills the first record parameter.
+and `nextCursor`. `<Type>OffsetPage` has `items`, `totalCount`, `page`, `pageSize` and `hasNextPage`, and is
+also the type of an action returning `OffsetPage[<Type>]`. For the generated get, update and delete, `id` fills the first record parameter.
 Other actions take their record parameters as `<param>Id`. An action that returns nothing answers
 `true`. A result that is a Pydantic model, a dataclass or a `TypedDict` is an object type named after the class (see below). Any other result that is not a model, a page or a scalar is the `JSON` scalar.
 

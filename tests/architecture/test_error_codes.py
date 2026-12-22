@@ -316,7 +316,7 @@ def code_entries(path: Path) -> Iterator[Entry]:
     for node in ast.walk(tree):
         found: list[tuple[ast.expr, bool]] = []
         detail = isinstance(node, ast.Call) and _name(node.func) == DETAIL_ENTRY
-        if isinstance(node, ast.Dict) or (isinstance(node, ast.Call) and _name(node.func) == "dict") or detail:
+        if isinstance(node, ast.Dict) or (isinstance(node, ast.Call) and _name(node.func) in ("dict", DETAIL_ENTRY)):
             value = _keys(node).get("code")
             if value is not None:
                 found = [(value, _is_error_payload(node, parents))]

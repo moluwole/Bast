@@ -65,9 +65,9 @@ def catalogue_codes() -> set[str]:
 
 @dataclass
 class Found:
-    codes: dict[str, list[str]] = field(default_factory=dict)  # code -> its sites
-    unwritten: list[str] = field(default_factory=list)
-    displays: list[str] = field(default_factory=list)
+    codes: dict[str, list[str]] = field(default_factory=dict[str, list[str]])  # code -> its sites
+    unwritten: list[str] = field(default_factory=list[str])
+    displays: list[str] = field(default_factory=list[str])
 
 
 def _name(func: ast.expr) -> str | None:

@@ -552,8 +552,9 @@ Error: Target database is not up to date. Run `panther migration:run` first.
 The revision's downgrade puts a dropped table or column back, and it writes it with the types Bast's models
 use, not the ones the database you generated on reads back. So a revision that drops a table or a column,
 generated on any supported database (SQLite, PostgreSQL, MySQL or MariaDB, SQL Server), migrates, rolls back
-with [`migration:rollback`](#migrationrollback) and migrates again on every one of them. Afterwards
-`migration:create` finds no changes.
+with [`migration:rollback`](#migrationrollback) and migrates again on every one of them, as long as each dropped
+column has a form that works on every database (most do: see below). Afterwards `migration:create` finds no
+changes.
 
 There is one exception, which has nothing to do with the dropped columns. A revision generated on PostgreSQL,
 MySQL, MariaDB or SQL Server that also adds or drops a constraint, as turning `organizations` on does, does
@@ -572,11 +573,39 @@ is put back as what it reads back as. Off PostgreSQL, a 36-character string is t
 has your app's public id name (`public_ids` in `config/app.py`), and then it comes back as a UUID even if that
 public id was a `str` field. On MariaDB and SQL Server a JSON column comes back as text.
 
-A column whose type no Bast field uses is refused by name (exit code 1), and no revision is written. Examples
-are a binary column, a native enum, or an integer narrower than a Bast `int` (BIGINT) in a table no model
-declares. On SQLite every integer is stored the same way, so there one comes back as a Bast id. A database
-default Bast does not write is refused the same way: an expression, a function call, or any default on a text
-or JSON column (MySQL and MariaDB refuse those). See
+A column no Bast field is stored as gets SQLAlchemy's own type for it when that type is written back exactly as
+the column was on the database you generated on: a plain INTEGER (`sa.Integer()`), a SMALLINT
+(`sa.SmallInteger()`) or a binary column stored as that database's own binary type (`sa.LargeBinary()`: BLOB,
+BYTEA, SQL Server's VARBINARY(max)). These roll back on every database too. On SQLite every integer is stored the
+same way, so there an INTEGER comes back as a Bast id.
+
+Some columns have no form that works on every database: a native enum (PostgreSQL, MySQL, MariaDB), SQL Server's
+UNIQUEIDENTIFIER, a binary column with a length (VARBINARY(16)), a MySQL MEDIUMBLOB, a PostgreSQL INTERVAL or array, a column that counts by itself (an identity
+column) but is not its table's id, and a database default Bast does not write (an expression, a function call, or
+any default on a text or JSON column). Such a column comes back as the database you generated on stores it, and
+the revision is still written, with its other changes. Three things tell you:
+
+- `migration:create` prints a warning for each such column:
+
+  ```text
+  WARNING: the rollback of dropping legacy.kind puts it back as PostgreSQL stores it (its type, "ENUM('a', 'b', name='legacy_kind')", has no form that works on every database): this revision rolls back only on PostgreSQL
+  ```
+
+- the downgrade has a comment above the line that puts it back, and one at the top listing every such column;
+- the downgrade starts with a check that stops it, before any change, on any other database, naming both. MySQL
+  and MariaDB count as one database here (they share their own types). PostgreSQL and CockroachDB count as two:
+  CockroachDB does not have all of PostgreSQL's types. See
+  [This rollback was generated on another database](troubleshooting.md#this-rollback-was-generated-on-another-database).
+
+On PostgreSQL a native enum's type stays in the database after its column is dropped, so the rollback uses it
+again rather than creating it.
+
+If your app generates revisions on one database and runs them on another (SQLite while developing, PostgreSQL in
+production, say), such a revision rolls back only where it was generated. Generate it on the database it will run
+on, or edit the downgrade yourself.
+
+A column the database reads back with no type at all (SQLite does, for a type name SQLAlchemy does not know) is
+refused by name (exit code 1), and no revision is written: no database could be given it back. See
 [The rollback of a dropped column can't be written](troubleshooting.md#the-rollback-of-a-dropped-column-cant-be-written).
 
 Related: [Database](../features/database.md).

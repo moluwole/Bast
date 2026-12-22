@@ -306,26 +306,108 @@ def test_turning_organizations_on_generated_on_sqlite_rolls_back_on_another_data
     _round_trip_organizations(project, target, monkeypatch)
 
 
-def test_a_dropped_column_bast_cannot_type_is_refused_by_name(
+def _legacy_table(dialect: str) -> Table:
+    """A table an app took over (a legacy or ported schema): a binary column, a SMALLINT and a plain INTEGER, which
+    have portable SQLAlchemy types, and a column with none on `dialect`: a native enum (PostgreSQL, MySQL, MariaDB),
+    SQL Server's UNIQUEIDENTIFIER, or a database default Bast does not write (SQLite)."""
+    from sqlalchemy import Enum, SmallInteger, text
+    from sqlalchemy.dialects import mssql
+
+    extra: dict[str, Column[Any]] = {
+        "postgresql": Column("kind", Enum("a", "b", name="legacy_kind")),
+        "mysql": Column("kind", Enum("a", "b", name="legacy_kind")),
+        "mariadb": Column("kind", Enum("a", "b", name="legacy_kind")),
+        "mssql": Column("kind", mssql.UNIQUEIDENTIFIER()),
+    }
+    return Table(
+        "legacy",
+        MetaData(),
+        Column("id", Integer, primary_key=True),
+        Column("photo", LargeBinary),
+        Column("small", SmallInteger),
+        Column("n", Integer),
+        extra.get(dialect, Column("kind", String(9), server_default=text("('a' || 'b')"))),
+    )
+
+
+def _dialect_of(url: str) -> str:
+    return _on_database(url, lambda conn: "mariadb" if getattr(conn.dialect, "is_mariadb", False) else conn.dialect.name)
+
+
+def _create_legacy(url: str) -> None:
+    dialect = _dialect_of(url)
+    _on_database(url, lambda conn: _legacy_table(dialect).metadata.create_all(conn))
+
+
+def _legacy_types(url: str) -> dict[str, str]:
+    """The legacy table's columns' types but its id's, as its database writes them."""
+    def read(conn: Connection) -> dict[str, str]:
+        return {
+            column["name"]: str(column["type"].compile(dialect=conn.dialect)) for column in sa_inspect(conn).get_columns("legacy")
+        }
+
+    types = _on_database(url, read)
+    # An integer primary key comes back as Bast's id, a BIGINT (INTEGER on SQLite): Bast's rule for any key (17tnw2bv8eh).
+    types.pop("id", None)
+    return types
+
+
+def _generate_legacy_drop(project: Path, url: str) -> Result:
+    """On `url`: the first revision, migrated; a legacy table no model declares; the revision that drops it."""
+    _write(project, config=FEATURES, models=WITHOUT_GADGETS, app=PLAIN_APP)
+    ok("migration:create", "-m", "initial")
+    ok("migration:run")
+    _create_legacy(url)
+    return ok("migration:create", "-m", "drop legacy", "--allow-drop-tables")
+
+
+def test_dropping_a_column_with_no_portable_type_writes_the_revision_and_rolls_back_on_its_database(
     project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     url = _test_url(tmp_path)
     _use(url, monkeypatch)
-    _write(project, config=FEATURES, models=WITHOUT_GADGETS, app=PLAIN_APP)
-    ok("migration:create", "-m", "initial")
+    created = _generate_legacy_drop(project, url)
+    name = {"postgresql": "PostgreSQL", "mysql": "MySQL", "mariadb": "MariaDB", "mssql": "SQL Server"}.get(
+        _dialect_of(url), "SQLite"
+    )
+    assert f"WARNING: the rollback of dropping legacy.kind puts it back as {name} stores it" in created.output, created.output
+    for portable in ("legacy.photo", "legacy.small", "legacy.n"):
+        assert f"dropping {portable}" not in created.output, created.output
+    downgrade = _downgrade(_revisions(project)[-1])
+    assert f"# Bast: legacy.kind comes back as {name} stores it" in downgrade, downgrade
+    assert "sa.LargeBinary()" in downgrade and "sa.SmallInteger()" in downgrade, downgrade
+
+    before = _legacy_types(url)
     ok("migration:run")
+    assert "legacy" not in _tables(url)
+    ok("migration:rollback")
+    assert _legacy_types(url) == before
+    ok("migration:run")
+    assert "legacy" not in _tables(url)
+    again = ok("migration:create", "-m", "nothing changed", "--allow-drop-tables")
+    assert "No changes detected" in again.output, _revisions(project)[-1].read_text()
+    ok("migration:reset", "--yes")
+    assert _tables(url) <= {"alembic_version", "legacy"}  # no revision created `legacy`: the reset puts it back
+    assert _legacy_types(url) == before
 
-    def legacy(conn: Connection) -> None:
-        metadata = MetaData()
-        Table("legacy", metadata, Column("id", Integer, primary_key=True), Column("photo", LargeBinary))
-        metadata.create_all(conn)
 
-    _on_database(url, legacy)
-    count = len(_revisions(project))
-    refused = invoke("migration:create", "-m", "drop legacy", "--allow-drop-tables")
-    assert refused.exit_code == 1, (refused.output, refused.exception)
-    assert "legacy.photo" in refused.output, refused.output
-    assert len(_revisions(project)) == count  # no revision is written
+def test_a_rollback_that_falls_back_stops_on_another_database_before_any_change(
+    project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if _test_url(tmp_path) == _sqlite_url(tmp_path):
+        pytest.skip("needs a TEST_DATABASE_URL that is not SQLite")
+    source, target = _sqlite_url(tmp_path), _test_url(tmp_path)
+    _use(source, monkeypatch)
+    _generate_legacy_drop(project, source)
+    _use(target, monkeypatch)
+    _create_legacy(target)  # the table the revision drops, as the app has it there
+    ok("migration:run")
+    assert "legacy" not in _tables(target)
+    stopped = invoke("migration:rollback")
+    assert stopped.exit_code == 1, (stopped.output, stopped.exception)
+    assert "generated on SQLite" in stopped.output and "This database is " in stopped.output, stopped.output
+    assert "Traceback" not in stopped.output, stopped.output
+    assert "legacy" not in _tables(target)  # nothing changed
 
 
 def _user_roles_drop(role_type: Any) -> Any:
@@ -460,33 +542,134 @@ def test_each_database_s_reflected_type_and_default_comes_back_as_bast_s(dialect
     assert "name=op.f('pk_things')" in code and "sqlite_autoincrement=True" in code, code
 
 
-def _refused_cases() -> list[Any]:
-    from sqlalchemy import BigInteger, Enum, SmallInteger, text
+def _portable_generic_cases() -> list[Any]:
+    from sqlalchemy import SmallInteger
     from sqlalchemy.dialects import mssql, mysql, postgresql
 
     return [
-        pytest.param("postgresql", Column("c", postgresql.BYTEA()), "things.c", id="binary"),
-        # A Bast `int` is a BIGINT; a narrower integer is only an id on SQLite, where every id is an INTEGER.
-        pytest.param("postgresql", Column("c", Integer()), "things.c", id="pg-integer"),
-        pytest.param("mssql", Column("c", SmallInteger()), "things.c", id="mssql-smallint"),
-        pytest.param("mssql", Column("c", mssql.UNIQUEIDENTIFIER()), "things.c", id="mssql-uniqueidentifier"),
-        pytest.param("mysql", Column("c", mysql.ENUM("a", "b")), "things.c", id="mysql-enum"),
-        pytest.param("postgresql", Column("c", Enum("a", "b", name="kind")), "things.c", id="pg-enum"),
-        pytest.param("postgresql", Column("c", BigInteger(), server_default=text("nextval('seq')")), "nextval", id="expression-default"),
-        pytest.param("sqlite", Column("c", String(9), server_default=text("'a' || 'b'")), "things.c", id="concatenation"),
-        pytest.param("sqlite", Column("c", String(9), server_default=text("'''lead'")), "things.c", id="leading-quote"),
-        # MySQL and MariaDB refuse a literal DEFAULT on TEXT and JSON (error 1101): Bast never writes one there.
-        pytest.param("postgresql", Column("c", postgresql.TEXT(), server_default=text("'x'::text")), "things.c", id="text-default"),
-        pytest.param("postgresql", Column("c", postgresql.JSONB(), server_default=text("'{}'::jsonb")), "things.c", id="json-default"),
+        # A Bast `int` is a BIGINT; a narrower integer is only an id on SQLite, where every id is an INTEGER. Off
+        # SQLite, a plain INTEGER or SMALLINT has SQLAlchemy's own portable type, which writes it back the same.
+        pytest.param("postgresql", Column("c", Integer()), "sa.Integer()", id="pg-integer"),
+        pytest.param("mysql", Column("c", mysql.INTEGER()), "sa.Integer()", id="mysql-integer"),
+        # MariaDB reads an integer back with its display width, which changes nothing it stores.
+        pytest.param("mariadb", Column("c", mysql.INTEGER(display_width=11)), "sa.Integer()", id="mariadb-integer"),
+        pytest.param("mariadb", Column("c", mysql.SMALLINT(display_width=6)), "sa.SmallInteger()", id="mariadb-smallint"),
+        pytest.param("mariadb", Column("c", mysql.BLOB()), "sa.LargeBinary()", id="mariadb-blob"),
+        pytest.param("mssql", Column("c", SmallInteger()), "sa.SmallInteger()", id="mssql-smallint"),
+        pytest.param("postgresql", Column("c", postgresql.SMALLINT()), "sa.SmallInteger()", id="pg-smallint"),
+        pytest.param("sqlite", Column("c", SmallInteger()), "sa.SmallInteger()", id="sqlite-smallint"),
+        pytest.param("postgresql", Column("c", postgresql.BYTEA()), "sa.LargeBinary()", id="pg-bytea"),
+        pytest.param("sqlite", Column("c", LargeBinary()), "sa.LargeBinary()", id="sqlite-blob"),
+        pytest.param("mysql", Column("c", mysql.BLOB()), "sa.LargeBinary()", id="mysql-blob"),
+        pytest.param("mssql", Column("c", mssql.VARBINARY("max")), "sa.LargeBinary()", id="mssql-varbinary-max"),
     ]
 
 
-@pytest.mark.parametrize(("dialect", "column", "named"), _refused_cases())
-def test_a_column_or_default_bast_does_not_write_is_refused_by_name(dialect: str, column: Any, named: str) -> None:
+@pytest.mark.parametrize(("dialect", "column", "expected"), _portable_generic_cases())
+def test_a_type_with_a_portable_sqlalchemy_form_comes_back_in_it_with_no_guard(
+    dialect: str, column: Any, expected: str
+) -> None:
+    code, fallbacks = _rollback_of_dropping(dialect, column)
+    line = next(line for line in code.splitlines() if "sa.Column('c'" in line)
+    assert expected in line, line
+    assert fallbacks == []
+    assert "Bast:" not in code, code
+
+
+def _fallback_cases() -> list[Any]:
+    from sqlalchemy import BigInteger, Enum, Identity, text
+    from sqlalchemy.dialects import mssql, mysql, postgresql
+
+    return [
+        pytest.param("postgresql", Column("c", Enum("a", "b", name="kind")), "postgresql.ENUM('a', 'b', name='kind'", "type", id="pg-enum"),
+        pytest.param("mysql", Column("c", mysql.ENUM("a", "b")), "mysql.ENUM('a', 'b')", "type", id="mysql-enum"),
+        pytest.param("mssql", Column("c", mssql.UNIQUEIDENTIFIER()), "mssql.UNIQUEIDENTIFIER()", "type", id="mssql-uniqueidentifier"),
+        # Not the very type on MySQL: a MEDIUMBLOB would come back as a (smaller) BLOB.
+        pytest.param("mysql", Column("c", mysql.MEDIUMBLOB()), "mysql.MEDIUMBLOB()", "type", id="mysql-mediumblob"),
+        pytest.param("postgresql", Column("c", postgresql.INTERVAL()), "postgresql.INTERVAL()", "type", id="pg-interval"),
+        # A bounded binary: `sa.LargeBinary(n)` has a length only on MySQL and MariaDB.
+        pytest.param("mssql", Column("c", mssql.VARBINARY(16)), "mssql.VARBINARY(length=16)", "type", id="mssql-varbinary-n"),
+        pytest.param("mysql", Column("c", mysql.VARBINARY(16)), "VARBINARY(length=16)", "type", id="mysql-varbinary-n"),
+        pytest.param("mariadb", Column("c", mysql.ENUM("a", "b")), "mysql.ENUM('a', 'b')", "type", id="mariadb-enum"),
+        pytest.param(
+            "postgresql", Column("c", BigInteger(), server_default=text("nextval('seq')")), "nextval('seq')", "default", id="expression-default"
+        ),
+        # SQLite reads an expression default back without the parentheses it must be written with.
+        pytest.param("sqlite", Column("c", String(9), server_default=text("'a' || 'b'")), "('a' || 'b')", "default", id="concatenation"),
+        pytest.param("sqlite", Column("c", String(9), server_default=text("'''lead'")), "lead'", "default", id="leading-quote"),
+        # MySQL and MariaDB refuse a literal DEFAULT on TEXT and JSON (error 1101): Bast never writes one there.
+        pytest.param("postgresql", Column("c", postgresql.TEXT(), server_default=text("'x'::text")), "::text", "default", id="text-default"),
+        pytest.param("postgresql", Column("c", postgresql.JSONB(), server_default=text("'{}'::jsonb")), "::jsonb", "default", id="json-default"),
+        pytest.param("mssql", Column("c", BigInteger(), Identity(start=1, increment=1)), "sa.Identity(", "identity", id="identity-not-key"),
+    ]
+
+
+# MySQL and MariaDB share their own types (and one server answers to either dialect name): one database for the check.
+_FAMILY = {
+    "postgresql": ("postgresql",),
+    "mysql": ("mysql", "mariadb"),
+    "mariadb": ("mysql", "mariadb"),
+    "mssql": ("mssql",),
+    "sqlite": ("sqlite",),
+}
+
+
+@pytest.mark.parametrize(("dialect", "column", "kept", "reason"), _fallback_cases())
+def test_a_column_with_no_portable_form_comes_back_as_its_database_stores_it(
+    dialect: str, column: Any, kept: str, reason: str
+) -> None:
+    """No revision is refused for it: the column keeps what its database reflects, the revision says, above it, that
+    this line rolls back only there, and its downgrade starts with a check that stops on any other database."""
+    code, fallbacks = _rollback_of_dropping(dialect, column)
+    line = next(line for line in code.splitlines() if "sa.Column('c'" in line)
+    assert kept in line, line
+    assert [(fallback.table, fallback.column, fallback.reasons) for fallback in fallbacks] == [("things", "c", (reason,))]
+    assert f"if bast_database not in {_FAMILY[dialect]!r}:" in code, code
+    assert code.index("bast_database not in") < code.index("op.create_table('things'"), code  # before any change
+    assert "# Bast: things.c comes back as" in code, code
+    assert code.index("# Bast: things.c comes back as") < code.index("op.create_table('things'"), code
+
+
+def test_a_column_with_no_portable_type_keeps_its_reflected_default_too() -> None:
+    from sqlalchemy import text
+    from sqlalchemy.dialects import mssql
+
+    code, fallbacks = _rollback_of_dropping("mssql", Column("c", mssql.UNIQUEIDENTIFIER(), server_default=text("(newid())")))
+    assert [(fallback.column, fallback.reasons) for fallback in fallbacks] == [("c", ("type",))]  # listed once
+    assert "newid()" in code, code
+
+
+def test_a_postgresql_enum_in_a_dropped_table_is_not_created_again() -> None:
+    """PostgreSQL keeps an enum type after the table using it is dropped: the rollback must not create it again."""
+    from sqlalchemy import Enum
+
+    code, _ = _rollback_of_dropping("postgresql", Column("c", Enum("a", "b", name="kind")))
+    assert "create_type=False" in code, code
+
+
+def test_a_column_its_database_reads_back_with_no_type_is_refused_by_name() -> None:
+    """SQLite reads back a type name SQLAlchemy does not know with no type at all: no database can be given it."""
+    from sqlalchemy.types import NullType
+
     from bast.models.migrate import UnportableRollback
 
-    with pytest.raises(UnportableRollback, match=re.escape(named)):
-        _downgrade_of_dropping(dialect, column)
+    with pytest.raises(UnportableRollback, match=r"things\.c.*no type"):
+        _rollback_of_dropping("sqlite", Column("c", NullType()))
+
+
+def _rollback_of_dropping(dialect: str, *columns: Any) -> tuple[str, list[Any]]:
+    """As `_downgrade_of_dropping`, with the fallbacks `portable_rollbacks` returns."""
+    from alembic.autogenerate import render_python_code
+    from alembic.operations import ops
+
+    from bast.models.migrate import portable_rollbacks, render_item
+
+    reflected = Table("things", MetaData(), Column("id", Integer, primary_key=True), *columns)
+    upgrade = ops.UpgradeOps(ops=[ops.DropTableOp.from_table(reflected)])
+    script = ops.MigrationScript("rev", upgrade, upgrade.reverse())
+    fallbacks = portable_rollbacks([script], features=frozenset({"database"}), public_ids="uid", dialect=dialect)
+    assert script.downgrade_ops is not None
+    return render_python_code(script.downgrade_ops, render_item=render_item), fallbacks
 
 
 def test_a_dropped_foreign_key_column_comes_back_as_a_bast_id() -> None:
@@ -523,14 +706,3 @@ def test_an_identity_key_comes_back_as_a_bast_id_that_counts_on_every_database(d
     assert "sa.BigInteger().with_variant(sa.Integer(), 'sqlite')" in line, line
     assert "Identity" not in line and "server_default" not in line, line
     assert "sqlite_autoincrement=True" in code, code
-
-
-def test_an_identity_column_that_is_not_the_key_is_refused_by_name() -> None:
-    from sqlalchemy import BigInteger, Identity
-
-    from bast.models.migrate import UnportableRollback
-
-    with pytest.raises(UnportableRollback, match=r"things\.seq"):
-        _downgrade_of_dropping_table(
-            "mssql", Column("id", Integer, primary_key=True), Column("seq", BigInteger, Identity(start=1, increment=1))
-        )

@@ -388,9 +388,18 @@ def migration_create(ctx: click.Context, message: str | None, allow_drop_tables:
     _scaffold(directory)
     config = _alembic_config(spec, skip_empty=True, allow_drop_tables=allow_drop_tables)
     from bast.models import registry
-    from bast.models.migrate import guard_organization_columns, portable_rollbacks, unfilled_columns
+    from bast.models.migrate import (
+        RollbackFallback,
+        database_name,
+        fallback_reason,
+        guard_organization_columns,
+        portable_rollbacks,
+        unfilled_columns,
+    )
 
     unfilled: list[str] = []
+    fallbacks: list[RollbackFallback] = []
+    generated_on: list[str] = []
 
     def find_unfilled(context: Any, revision: Any, directives: list[Any]) -> None:
         # Alembic runs this before env.py's own hook, so every project gets these, whatever its env.py: tables
@@ -400,11 +409,13 @@ def migration_create(ctx: click.Context, message: str | None, allow_drop_tables:
             raise BackfillNeeded()
         unfilled[:] = unfilled_columns(directives)
         # Last: it retypes, in place, the reflected columns the revision's drops share with their downgrade.
-        portable_rollbacks(
+        dialect = "mariadb" if getattr(context.dialect, "is_mariadb", False) else context.dialect.name
+        generated_on[:] = [dialect]
+        fallbacks[:] = portable_rollbacks(
             directives,
             features=frozenset(app.features),
             public_ids=registry.configured_public_ids(),
-            dialect=context.dialect.name,
+            dialect=dialect,
         )
 
     try:
@@ -425,6 +436,15 @@ def migration_create(ctx: click.Context, message: str | None, allow_drop_tables:
     if drops:
         click.echo("WARNING: this migration drops data: " + ", ".join(drops), err=True)
         click.echo("Review it before running `panther migration:run`.", err=True)
+    if fallbacks:
+        name = database_name(generated_on[0])
+        for fallback in fallbacks:
+            click.echo(
+                f"WARNING: the rollback of dropping {fallback.table}.{fallback.column} puts it back as {name} stores it "
+                f"({fallback_reason(fallback)}): this revision rolls back only on {name}",
+                err=True,
+            )
+        click.echo("See 'Dropped tables and columns' in the migration:create docs.", err=True)
     # An env.py that kept the `_unfilled` hook of an earlier build reports the same columns: each is said once.
     for column in dict.fromkeys([*unfilled, *config.attributes.get("unfilled", [])]):
         click.echo(

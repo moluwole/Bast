@@ -445,6 +445,16 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Changed
 
+- **`migration:create` no longer refuses a revision that drops a column with no portable type** (17tnw2bvm2u).
+  A plain INTEGER or SMALLINT that is not a key or reference, and a binary column, get SQLAlchemy's own type
+  (`sa.Integer()`, `sa.SmallInteger()`, `sa.LargeBinary()`) when that type is written back exactly as the column
+  was, and roll back on every database. A column with no form that works everywhere (a native enum, SQL Server's
+  UNIQUEIDENTIFIER, an identity column that is not its table's id, a database default Bast does not write) comes
+  back as the database the revision was generated on stores it. `migration:create` prints a warning per column,
+  the downgrade carries a comment, and it starts with a check that stops it, before any change, on another
+  database. Only a column the database reads back with no type at all is still refused. See
+  [Dropped tables and columns](https://bast.readthedocs.io/en/latest/cli/commands/#dropped-tables-and-columns).
+
 - **`validation_error` details have one shape, on every door** (17tnw2bv6up): an object from field path to a list
   of messages (`{"title": ["String should have at least 1 character"]}`, `items.0.name` for a nested field,
   `__root__` for the input as a whole), or `null`, on REST, GraphQL, MCP, the WebSocket and `bast.testing`.

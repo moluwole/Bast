@@ -1055,7 +1055,8 @@ def _check_generated_annotation(where: str, annotation: Any, options: FieldOptio
         or options.decimal_places is not None
     ):
         raise ConfigurationError(
-            f"{where}: a generated id column takes no default, index, max_length, read_only, hidden or requires"
+            f"{where}: a generated id column takes no default, index, max_length, max_digits, decimal_places, read_only, "
+            "hidden or requires"
         )
 
 

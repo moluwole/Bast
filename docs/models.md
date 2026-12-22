@@ -231,8 +231,9 @@ class StockLevel(Model):
 **Changing the digits or places** of an existing field is a column change: `panther migration:create` writes an
 `alter_column` (on SQLite, a batch rebuild of the table), and `migration:rollback` changes it back. Widening keeps
 every value. Narrowing (fewer places or fewer digits) is the database's own conversion of the rows already
-there: it rounds a value to the new places, or fails on one that no longer fits, depending on the database.
-Check the data before you narrow.
+there: PostgreSQL, MySQL, MariaDB and SQL Server round a value to the new places, or fail on one that no longer
+fits, each in its own way. SQLite keeps the old values as they are, so a filter or a sum still sees `1.2345` while
+every door sends `"1.23"`. Check the data before you narrow.
 
 !!! warning "SQLite stores a decimal as a float"
     SQLite has no exact decimal column: it keeps a `NUMERIC` value as a floating-point number, so a value is exact

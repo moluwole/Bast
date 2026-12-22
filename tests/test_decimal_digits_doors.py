@@ -3,6 +3,7 @@ that fits round-trips exactly, sent back at the field's places (`"1.2000"`); one
 is refused alike on REST, GraphQL, the MCP tool door, the realtime WebSocket and calls from code, with Pydantic's
 detail codes, and never rounded."""
 
+import os
 import sys
 from collections.abc import AsyncIterator
 from decimal import Decimal
@@ -175,3 +176,23 @@ async def test_a_list_filter_takes_more_places_than_the_field(client: TestClient
     (await client.call("create_stock", {"qty": "1", "maybe": "1.2345"})).ok()
     found = (await client.call("list_stocks", {"maybe": "1.23456"})).ok()
     assert found["items"] == [] if isinstance(found, dict) else found == []
+
+
+WIDEST = "9999999999999999999999999999.9999999999"  # NUMERIC(38, 10)'s largest
+
+
+async def test_a_38_digit_filter_is_taken(client: TestClient) -> None:
+    found = (await client.call("list_stocks", {"wide": WIDEST})).ok()
+    assert found["items"] == [] if isinstance(found, dict) else found == []
+
+
+@pytest.mark.skipif(
+    "sqlite" in (os.environ.get("TEST_DATABASE_URL") or "sqlite"),
+    reason="SQLite keeps a decimal as a float (ticket 17tnw2bvrbh)",
+)
+@pytest.mark.parametrize("via", ALL_DOORS)
+async def test_a_38_digit_value_round_trips_on_the_database(client: TestClient, via: Via) -> None:
+    for sent in (WIDEST, "-" + WIDEST, "0.0000000001"):
+        made = (await client.call("create_stock", {"qty": "1", "wide": sent}, via=via)).ok()
+        assert made["wide"] == sent
+        assert (await client.call("get_stock", {"stock_id": made["id"]}, via=via)).ok()["wide"] == sent

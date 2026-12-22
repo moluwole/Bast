@@ -183,3 +183,11 @@ def test_a_38_digit_default_that_fits_is_accepted() -> None:
 
         registry.configure(features=ALL)
         assert _digits("digits_wide_defaults", "wide") == (38, 10)
+
+
+def test_digits_on_a_generated_id_column_are_refused() -> None:
+    with pytest.raises(ConfigurationError, match="DigitsTenant.organization_id: a generated id column takes no .*max_digits"):
+
+        class DigitsTenant(Model):
+            name: str
+            organization_id: int = field(max_digits=10)

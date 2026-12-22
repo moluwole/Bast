@@ -414,7 +414,7 @@ class Bench:
 
     def app_env(self, rung: int) -> dict[str, str]:
         """The environment of the rung's app and (rung 6) its worker."""
-        env = {"APP_KEY": self.app_key, "LADDER_RUNG": str(rung)}
+        env = {"APP_KEY": self.app_key, "LADDER_RUNG": str(rung), **common.PROTECTIONS_OFF}
         if rung >= 2:
             env["DATABASE_URL"] = DB_URL
         if rung == JOB_RUNG:

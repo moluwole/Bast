@@ -76,8 +76,8 @@ DETAILS_PASSED: Final = frozenset(
         ("auth/password_policy.py", "{field: failures}"),  # entries `_entry` built
         ("auth/email_policy.py", "{field: [entry(message)]}"),  # an address rule's refusal, as `entry` built it
         ("auth/email_policy.py", "{field: [entry(found)]}"),  # likewise
-        ("jobs/job.py", "validation_details(errors, inputs)"),
-        ("pipeline.py", "validation_details(errors, submitted)"),
+        ("jobs/job.py", "validation_details(errors, inputs, declared=input_names(spec.input_model))"),
+        ("pipeline.py", "validation_details(errors, submitted, declared=input_names(spec.input_model))"),
         ("organizations/actions.py", "missing"),  # a dict of `FieldError`, annotated so
         ("organizations/delivery.py", "refused.details"),  # a `DeliveryRefused`'s own, re-raised
         ("testing/client.py", "failure.get('details')"),  # a door's answer, read back

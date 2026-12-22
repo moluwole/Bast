@@ -236,11 +236,20 @@ class Limiter:
             # The key names the limit by what it is, not where it sits in the table: reordering limits or
             # changing a rate must never judge a call by a TAT another limit left. JSON keeps the pairs
             # apart: no value can be crafted to read as another part.
-            identity = (limit.count, limit.period, limit.burst_size, values)
+            identity: tuple[object, ...] = (limit.count, limit.period, limit.burst_size, values)
+            if limit.scope is not None:
+                # In the digest as well as the prefix: an action may be named anything, even "scope:<name>".
+                identity = (*identity, limit.scope)
             digest = hashlib.blake2b(
                 _json.dumps(identity), key=self._config.digest_key or b"", digest_size=16
             ).hexdigest()
-            key = f"{self._config.shared.get(call.action, call.action)}:{digest}"
+            # A scoped limit counts under its scope, with every action that names it; any other under its action's
+            # name (or the one it shares, `LimiterConfig.shared`).
+            if limit.scope is not None:
+                prefix = f"scope:{limit.scope}"
+            else:
+                prefix = self._config.shared.get(call.action, call.action)
+            key = f"{prefix}:{digest}"
             # Two limits that count the same thing at the same rate (`ip` and `credential` for an anonymous
             # caller) are one counter: charge it once, or it would allow half its count. It passes only if every
             # limit sharing it does: a "raise" one listed after a "pass" one takes the counter over, so it refuses.
@@ -299,13 +308,15 @@ class Limiter:
         return (limit.fail or self._config.fail) == "closed"
 
     async def _audit(self, call: CallInfo, key: str, limit: RateLimit, *, passed: bool) -> None:
-        """One audit entry for the first refusal per key per period; a failure here is logged, never raised
-        (the refusal stands either way)."""
+        """One audit entry for the first refusal per key per period (per key and action, for a scoped limit); a
+        failure here is logged, never raised (the refusal stands either way)."""
         sink = get_hooks().audit
         if sink is None:
             return
         try:
-            if not await self._config.store.first_refusal(key, limit.period):
+            # A shared (scoped) counter is audited once per action that hits it: each action's first refusal shows.
+            marker = key if limit.scope is None else f"{key}:{call.action}"
+            if not await self._config.store.first_refusal(marker, limit.period):
                 return
             # No inputs: they may hold the very values (an email) the limiter keeps only as digests; only the marker
             # of a limit passed to the action. No credential name either: an action call does not carry the MCP

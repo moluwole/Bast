@@ -148,3 +148,18 @@ def test_rate_limit_result_is_public():
 
     assert bast.RateLimitResult is RateLimitResult
     assert "RateLimitResult" in bast.__all__
+
+
+def test_scope_defaults_to_none():
+    assert RateLimit("1/minute").scope is None
+
+
+@pytest.mark.parametrize("scope", ["onboarding", "a", "A.b-c_9", "x" * 64])
+def test_scope_accepted(scope: str):
+    assert RateLimit("1/minute", scope=scope).scope == scope
+
+
+@pytest.mark.parametrize("scope", ["", "x" * 65, "on boarding", "on:boarding", "ünïcode", "a/b", 5, ("a",)])
+def test_bad_scope_refused(scope: object):
+    with pytest.raises(ConfigurationError, match="RateLimit scope"):
+        RateLimit("1/minute", scope=scope)  # pyright: ignore[reportArgumentType]

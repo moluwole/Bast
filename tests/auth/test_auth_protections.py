@@ -320,3 +320,12 @@ def test_a_named_protection_that_guards_a_served_action_is_still_warned_about(ca
         )
     warned = [record.getMessage() for record in caplog.records if record.name == "bast.auth"]
     assert len(warned) == 1 and "LOGIN_LOCKOUT_ATTEMPTS" in warned[0]
+
+
+def test_user_only_sign_up_still_requires_email_verification() -> None:
+    # REGISTER_ORGANIZATION=off serves RegisterWithoutOrganizations under `register`: still a sign-up (17tnw2bv5tj).
+    with pytest.raises(ConfigurationError, match="EMAIL_VERIFICATION is 'off'.*guards register"):
+        _start(
+            _settings(**{**ON, "email_verification": "off"}, register_organization="off"),
+            features=(*FEATURES, "organizations"),
+        )

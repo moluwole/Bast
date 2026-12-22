@@ -79,7 +79,8 @@ counts as on. The cookie sign-in's own lifetime (`SESSION_ABSOLUTE_TIMEOUT`) is 
 ## A basic example
 
 Register, then sign in. Without `organizations` registering takes `email`, `password` and `name`; with
-it, also `organization_name` (see [organizations](organizations.md)). The password must meet the
+it, also `organization_name` (see [organizations](organizations.md)), unless
+[`REGISTER_ORGANIZATION=off`](#sign-up-without-an-organization). The password must meet the
 [password policy](#password-policy): by default, at least 12 characters. The examples below are the shop's, which has `organizations` on, and were run against
 it.
 
@@ -589,11 +590,120 @@ class CodeLogin(Login, override=True):
   `auth_actions={"login": False}` turns the override off with the built-in: the sign-in form then checks the
   password alone.
 
+### Extending sign-up
+
+An app whose sign-up asks for more than Bast's fields (accepting the terms, a referral code, a profile field), or
+must write rows of its own for the new account or organization, subclasses `Register` (with `organizations`) or
+`RegisterWithoutOrganizations` (without, or with [`REGISTER_ORGANIZATION=off`](#sign-up-without-an-organization))
+with `override=True`. The override is served as `register`, under the built-in's path, GraphQL field and policy;
+Bast's own `handle` still runs and calls the hooks at fixed points. It is registered when its module is imported,
+as every override is (see [Extending the invitation flow](organizations.md#extending-the-invitation-flow) for the
+rules all overrides share).
+
+```python title="myapp/signup.py"
+from datetime import UTC, datetime
+from typing import Literal
+
+from bast import Context, ExtraInput
+from bast.auth import Register, User
+from bast.organizations import Membership, Organization
+
+from myapp.models import RolePermission  # a tenant model of your own
+
+
+class ShopRegister(Register, override=True):
+    """Sign up, accepting the terms, and open a new shop."""
+
+    class Extra(ExtraInput):
+        accept_terms: Literal[True]  # `acceptTerms` on GraphQL; false is a 422 on this field
+        referral: str | None = None
+
+    async def new_account(self, ctx: Context, user: User, extra: ExtraInput) -> None:
+        user.terms_accepted_at = datetime.now(UTC)  # an extension field (see below): saved with the account
+
+    async def created(
+        self,
+        scoped: Context | None,
+        user: User,
+        organization: Organization | None,
+        membership: Membership | None,
+        extra: ExtraInput,
+    ) -> None:
+        for role in ("owner", "clerk"):
+            await RolePermission(role=role, module="sales", can_view=True).save()  # your tenant model: lands in the new organization
+```
+
+| Hook | When | Gets |
+|---|---|---|
+| `new_account` | after Bast's checks (the [password policy](#password-policy), the address not taken), before the account is saved | `ctx` (the public action's, in no organization), the unsaved `User` (`user.id` is None), `extra` |
+| `created` | after Bast wrote the account and, for `Register`, the organization and its owner membership; before the verification mail is queued and the tokens are issued | `scoped`, the saved `User`, the `Organization`, the `Membership`, `extra` |
+
+**One transaction.** Both hooks run inside the action's transaction. Any exception a hook raises rolls the whole
+sign-up back: the account, the organization, the membership and every row the hook wrote. A refusal
+(`InvalidInput`, `PolicyDenied`, `NotFound`, `Busy`) is answered as itself; any other exception is an internal
+error. The verification mail is only queued inside the action and handed over when it commits,
+so a rolled-back sign-up mails nothing. A hook can add refusals and writes; it cannot remove Bast's checks, which run
+before it. So `new_account` must not change `user.email` or `user.password_hash`: Bast checked the address and the
+password before the hook ran. Fields of your own on `users` are declared with `model_extensions` ([Your own fields
+on users](#your-own-fields-on-users)).
+
+**`scoped`.** `Register` is public and runs in no organization. `created` gets a child context in the new
+organization, acting as the new user with the owner role, sharing the action's transaction: a tenant row saved
+inside the hook (`await Row(...).save()`) lands in that organization, as in a tenant action. Its events, cache
+invalidations and search changes go out with the action's commit, and the action's audit entry records the new
+organization. No action can be run from inside it. For `RegisterWithoutOrganizations` there is no organization:
+`scoped`, `organization` and `membership` are None, so write no tenant rows.
+
+**`Extra`.** The override's `class Extra(ExtraInput)` fields join `register`'s input on every door that serves it
+(REST, GraphQL, the test client), documented and validated before Bast's own; every hook gets them as one `Extra` in
+`extra`. A field typed `Password` or `Token` is redacted from the audit log. The rules are the invitation
+overrides' ([`Extra`](organizations.md#extending-the-invitation-flow)): no field the built-in already has
+(`email`, `password`, `name`, and `organization_name` on `Register`), no aliases or validators.
+
+**Testing.** The override is served by `bast.testing`'s `TestClient` (the `client` fixture) like any action:
+
+```python title="tests/test_signup.py"
+async def test_sign_up_needs_the_terms(client):
+    sign_up = {"email": "ada@example.com", "password": "correct-horse-battery", "name": "Ada", "organization_name": "Acme"}
+    refused = await client.rest.post("/api/auth/register", json={**sign_up, "accept_terms": False})
+    assert refused.status_code == 422
+    answered = await client.rest.post("/api/auth/register", json={**sign_up, "accept_terms": True})
+    assert answered.status_code == 200
+```
+
+`auth_actions={"register": False}` turns the override off with the built-in. The built-in without an override runs
+no hook.
+
+### Sign-up without an organization
+
+With `organizations` on, `register` creates an organization by default: it takes `organization_name` and makes the
+new user its owner. An app whose onboarding creates the organization later (or adds people only by invitation) sets
+`REGISTER_ORGANIZATION=off`: `register` is then `RegisterWithoutOrganizations`, served under the same name, REST
+path and GraphQL field. It takes `email`, `password` and `name` only (an `organization_name` is refused as an
+unknown field), creates no organization or membership, and answers without `organization_id`.
+
+```sh title=".env"
+REGISTER_ORGANIZATION=off
+```
+
+The new user belongs to no organization until one is made for them: accepting an [invitation](organizations.md)
+adds them to one, or the app's own action creates one (Bast has no built-in action for that yet: ticket
+17tnw2bvm1a). To extend this sign-up, override `RegisterWithoutOrganizations` (see [Extending
+sign-up](#extending-sign-up)). With `organizations` on, an override of the class the setting does not serve (of
+`Register` under `off`, of `RegisterWithoutOrganizations` under `required`) is refused at start-up with a
+`ConfigurationError`, so its hooks and `Extra` are never dropped silently. The choice is made when the app is built,
+from the app's settings. Without `organizations` the setting has no effect: sign-up is user-only already.
+
+The setting takes `required` (the default) and `off`. A third value, where `organization_name` is optional and the
+organization is made only when it is given, is left out until an app needs it; adding it later changes nothing for
+apps on `required` or `off`.
+
 ### Your own fields on users
 
 `User` is Bast's model, so you cannot subclass it, but you can add columns to the `users` table: declare them on
 an abstract model and pass `Bast(model_extensions={User: AccountFields})`. Each field must be nullable or have a
-default, because `register` and accepting an invitation create users without knowing your fields. See
+default, because `register` and accepting an invitation create users without knowing your fields (an override's
+`new_account` hook can set them: see [Extending sign-up](#extending-sign-up)). See
 [Adding fields to Bast's own models](../models.md#adding-fields-to-basts-own-models).
 
 ### Turning built-in actions off
@@ -1061,6 +1171,7 @@ The cookie sign-in has a "Keep me signed in" box; see [Cookie sign-in](sign-in.m
 | `EMAIL_VERIFICATION` | `off` | `off`, `optional` or `required`. Anything but `off` needs `mail` |
 | `EMAIL_VERIFICATION_URL` | unset | the link in the mail: an absolute `https` URL (plain `http` only to localhost) containing `{token}` once. Unset: the mail carries the bare token |
 | `EMAIL_VERIFICATION_TTL` | `86400` | seconds a verification link lives (a day; at least `60`) |
+| `REGISTER_ORGANIZATION` | `required` | with `organizations` on: `required` (register creates the organization) or `off` ([user-only sign-up](#sign-up-without-an-organization)) |
 
 ## Related
 

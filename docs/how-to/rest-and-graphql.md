@@ -163,46 +163,46 @@ WebSocket answer the same declared shape. This is how a mutation returns a paylo
 list of errors:
 
 ```python
-# actions/create_warehouse.py
+# actions/create_project.py
 from pydantic import BaseModel
 
 import bast
 from bast import Action, Context, Problem, UserError, user_errors
 
-from models.warehouses import Warehouse
+from models.projects import Project
 
 
 class ErrorCode(bast.ErrorCodes):
     NAME_TAKEN = "NAME_TAKEN"
 
 
-class CreateWarehousePayload(BaseModel):
-    warehouse: Warehouse | None
+class CreateProjectPayload(BaseModel):
+    project: Project | None
     errors: list[UserError]
 
 
-class CreateWarehouse(Action):
-    """Create a warehouse, or say what is wrong with the name."""
+class CreateProject(Action):
+    """Create a project, or say what is wrong with the name."""
 
-    policy = "warehouses.create"
+    policy = "projects.create"
 
-    async def handle(self, ctx: Context, name: str) -> CreateWarehousePayload:
+    async def handle(self, ctx: Context, name: str) -> CreateProjectPayload:
         if name.strip().lower() == "main":
             problem = Problem(ErrorCode.NAME_TAKEN, "Name taken", field="name")
-            return CreateWarehousePayload(warehouse=None, errors=user_errors([problem]))
-        warehouse = Warehouse(name=name)
-        await warehouse.save()
-        return CreateWarehousePayload(warehouse=warehouse, errors=[])
+            return CreateProjectPayload(project=None, errors=user_errors([problem]))
+        project = Project(name=name)
+        await project.save()
+        return CreateProjectPayload(project=project, errors=[])
 ```
 
-`Warehouse` is a Bast model, so it can sit inside the payload. `UserError` is Bast's: the GraphQL type
+`Project` is a Bast model, so it can sit inside the payload. `UserError` is Bast's: the GraphQL type
 `UserError { code field message retryAfterSeconds }`, with codes from a subclass of `bast.ErrorCodes` (see
 [Two kinds of error](../reference/errors.md#two-kinds-of-error-raise-or-return), which also says what is
 audited and when to raise instead). The schema has:
 
 ```graphql
-type CreateWarehousePayload {
-  warehouse: Warehouse
+type CreateProjectPayload {
+  project: Project
   errors: [UserError!]!
 }
 ```
@@ -211,18 +211,18 @@ A client selects into both fields:
 
 ```graphql
 mutation {
-  createWarehouse(name: "North") {
-    warehouse { id name }
+  createProject(name: "Website") {
+    project { id name }
     errors { code field message }
   }
 }
 ```
 
 ```json
-{"data": {"createWarehouse": {"warehouse": {"id": 1, "name": "North"}, "errors": []}}}
+{"data": {"createProject": {"project": {"id": 1, "name": "Website"}, "errors": []}}}
 ```
 
-Over REST the same action answers `{"warehouse": {...}, "errors": [...]}`, with snake_case keys. Put the
+Over REST the same action answers `{"project": {...}, "errors": [...]}`, with snake_case keys. Put the
 problems a client can fix in `errors`, and raise a `BastError` when the call itself must fail. A returned
 problem does not roll back: the action succeeded, so whatever it wrote is kept.
 
@@ -276,7 +276,7 @@ type Summary {
 
 A field of a result class is non-null unless its type says otherwise:
 
-- `warehouse: Warehouse | None` is nullable. `errors: list[UserError]` is `[UserError!]!`.
+- `project: Project | None` is nullable. `errors: list[UserError]` is `[UserError!]!`.
 - A `TypedDict` key marked `NotRequired`, or any key of a `total=False` class, is nullable. A key the action
   leaves out is `null`. This holds under `from __future__ import annotations` too: Bast reads `NotRequired` and
   `Required` from the resolved annotations.
@@ -323,9 +323,9 @@ type](#the-value-must-match-its-declared-type).
 import bast
 
 
-@bast.graphql_name("CreateWarehouseResult")
-class CreateWarehousePayload(BaseModel):
-    warehouse: Warehouse | None
+@bast.graphql_name("CreateProjectResult")
+class CreateProjectPayload(BaseModel):
+    project: Project | None
     errors: list[UserError]
 ```
 

@@ -30,7 +30,7 @@ def valid_graphql_name(name: str) -> bool:
 
 
 def graphql_name[C: type](name: str) -> Callable[[C], C]:
-    """A class decorator naming the GraphQL type a result class becomes: `@graphql_name("CreateWarehouseResult")`.
+    """A class decorator naming the GraphQL type a result class becomes: `@graphql_name("CreateProjectResult")`.
 
     Without it the type is named after the class. `ConfigurationError` when `name` is not a string, or not a
     GraphQL name (see `valid_graphql_name`): a typo is refused here rather than turning the class into `JSON`."""

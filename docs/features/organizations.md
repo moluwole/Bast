@@ -402,9 +402,9 @@ returns `added` for a member who was removed.
 There is one membership row per user and organization: a unique key refuses a second one, removed or not. So do
 not save a new `Membership(...)` yourself. When the user already has a row in the organization, removed or live,
 Bast refuses that save before anything is written, with `This user already has a membership in this
-organization: add members with bast.organizations.add_member, which restores a removed one` (422, details:
-`user_id`), and the context stays usable. The message is the same for a removed member and a live one, so a
-client cannot tell them apart by it.
+organization.` (422, details: `user_id`), and the context stays usable: call `add_member` instead, which restores a
+removed member. The message is the same for a removed member and a live one, so a client cannot tell them apart by
+it, and it names no function, since it reaches API clients.
 
 ### Suspending members
 
@@ -580,10 +580,10 @@ from bast.organizations import InvitationDraft, Invitation, InviteMember
 
 
 class ShopInvite(InviteMember, override=True):
-    """Invite a member of staff to the shop."""
+    """Invite a member of staff, with the projects they will work on."""
 
     class Extra(ExtraInput):
-        warehouse_ids: list[int] = []
+        project_ids: list[int] = []
 
     async def check(self, ctx: Context, draft: InvitationDraft, extra: ExtraInput) -> None:
         if await seats_left(ctx, draft.organization_id) == 0:
@@ -591,8 +591,8 @@ class ShopInvite(InviteMember, override=True):
 
     async def created(self, ctx: Context, invitation: Invitation, extra: ExtraInput) -> None:
         assert isinstance(extra, ShopInvite.Extra)
-        for warehouse_id in extra.warehouse_ids:
-            await InvitationWarehouse(invitation_id=invitation.id, warehouse_id=warehouse_id).save()
+        for project_id in extra.project_ids:
+            await InvitationProject(invitation_id=invitation.id, project_id=project_id).save()
 ```
 
 | Hook | When | Gets |
@@ -785,7 +785,7 @@ the backfill refuses if other organizations already hold rows. The step-by-step 
 - **A different header name:** set `ORGANIZATION_HEADER`.
 - **Your own fields on organizations and memberships.** Pass
   `Bast(model_extensions={Organization: OrganizationFields, Membership: MembershipFields})` to add columns to
-  their tables. To link a membership to many of its organization's records (the warehouses a member works in),
+  their tables. To link a membership to many of its organization's records (the projects a member works on),
   use a tenant model with `membership: Membership`, the record, and a unique pair. `Invitation` takes an
   extension too, and a tenant sibling links an invitation to many records the same way; Bast refuses a link to
   another organization's membership or invitation. All of it is in
@@ -902,7 +902,7 @@ app = Bast(membership_check=membership_check)
 | `'organizations' needs 'auth': add it to features in config/app.py` | start-up | add `auth` |
 | `Invalid or expired invitation` | 422 | the token is unknown, used, replaced by a resend, cancelled, expired, or its invitation is held or not yet sent |
 | `This address is already a member of the organization` | 422 | inviting a member; nothing is saved |
-| `This user already has a membership in this organization: add members with bast.organizations.add_member, ...` | 422 | a new `Membership(...)` saved for a user who has one there, removed or live; call [`add_member`](#adding-a-member-from-your-code) instead |
+| `This user already has a membership in this organization.` | 422 | a new `Membership(...)` saved for a user who has one there, removed or live; call [`add_member`](#adding-a-member-from-your-code) instead |
 | `An invitation to this address is already open` | 422 | a second invitation to one address; resend or cancel the open one |
 | `The invitation could not be delivered now` | 422 | a delivery hook raised `DeliveryRefused` |
 | `Too many invitation mails to this address today; try again later` | 422 (`invitation_mail_limit`) | over `INVITATION_MAILS_PER_ADDRESS_PER_DAY` |

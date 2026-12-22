@@ -420,6 +420,9 @@ class Hooks:
     password_policy: tuple[Callable[[str, object | None], Any], ...] | None = None
     """The app's password rules (`Bast(password_policy=...)`, see `bast.auth.password_policy`); None means the default
     `[MinimumLength(12)]`."""
+    email_policy: tuple[Callable[[str], Any], ...] | None = None
+    """The app's address rules (`Bast(email_policy=...)`, see `bast.auth.email_policy`); None means the default
+    `[DefaultAddress()]`."""
     client_addresses: ClientAddresses = field(default_factory=ClientAddresses)
     """Who the client is behind the trusted proxies (`TRUSTED_PROXIES`, `TRUSTED_PROXY_HEADER`), set by the app
     from its settings: the doors, follow-ups and `bast.middleware.client_address` read this one resolver. The

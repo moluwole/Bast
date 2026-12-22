@@ -56,6 +56,7 @@ from bast.auth.actions import (
 )
 from bast.auth.actions import _sign_out_everywhere  # pyright: ignore[reportPrivateUsage]  # the one sign-out
 from bast.auth.actions import check_password
+from bast.auth.email_policy import check_async_rules
 from bast.auth.models import EmailVerification, PasswordReset, User, account_live, email_verified
 from bast.auth.tokens import hash_token, new_opaque_token
 from bast.errors import DatabaseRefusal, FieldError, InvalidInput, PolicyDenied
@@ -374,6 +375,7 @@ class ChangeEmail(Action):
         user = await _signed_in_user(ctx)
         if not await check_password(ctx, user, password):
             raise InvalidInput("Incorrect password", details={"password": FieldError(code="wrong_password", message="Incorrect password")})
+        await check_async_rules(new_email, field="new_email")  # an app's lookups, only for the account's owner
         if new_email == user.email:
             raise InvalidInput("This is already the account's email", details={"new_email": FieldError(code="unchanged", message="Unchanged")})
         if await email_holder(new_email) is not None:  # a soft-deleted account's too

@@ -224,18 +224,35 @@ unless you pass `--allow-drop-tables`.
 ### The rollback of a dropped column can't be written
 
 ```text
-Error: Cannot write the rollback of dropping legacy.photo: its type, BLOB(), is not one Bast's models use, so the restored column would work only on this database. Drop it in a revision you write yourself, or change it to a type a Bast field uses in an earlier revision first.
+Error: Cannot write the rollback of dropping legacy.photo: the database read its type back as no type SQLAlchemy knows, so no database could be given it back. Drop it in a revision you write yourself.
 ```
 
 The revision drops a table or a column (here with `--allow-drop-tables`), and its downgrade would have to put
-back a column that no Bast field type is stored as, or with a database default Bast does not write. Panther
-wrote no revision at all, so the other changes in your models wait too, because the downgrade would roll back
-only on this database. See
+back a column whose type the database did not say: SQLite reads back a column declared with no type with no type
+at all. The same refusal names a column that counts by itself but is not its table's key (a PostgreSQL `serial` or
+`bigserial`, a MySQL or MariaDB AUTO_INCREMENT), or a PostgreSQL column whose default draws on a sequence it owns
+(a `smallserial`): put back, it would no longer count, or would name a sequence dropped with it. Panther wrote no revision, so
+the other changes in your models wait too. See
 [Dropped tables and columns](commands.md#dropped-tables-and-columns).
 
 **Fix.** Drop that table or column in a revision you write yourself (`migrations/versions/`), with the downgrade
-your databases need. Or, in an earlier revision, change the column to a type a Bast field uses, then run
+your databases need. Or, in an earlier revision, change the column to a type SQLAlchemy knows, then run
 `migration:create` again.
+
+### This rollback was generated on another database
+
+```text
+$ panther migration:rollback
+Error: This rollback was generated on PostgreSQL and puts back columns as PostgreSQL stores them, so it runs only there. This database is SQLite.
+```
+
+The revision dropped a column with no form that works on every database (a native enum, say), and
+`migration:create` warned that its rollback puts it back as the database it was generated on stores it. Nothing
+was changed: the check runs before any of the rollback. The comments at the top of the revision's `downgrade()`
+list the columns. See [Dropped tables and columns](commands.md#dropped-tables-and-columns).
+
+**Fix.** Roll it back on the database it was generated on. To roll it back here, edit the revision's
+`downgrade()`: give those columns a type this database has, and remove the check.
 
 ### Can't locate revision
 

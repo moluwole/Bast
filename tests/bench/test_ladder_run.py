@@ -533,6 +533,7 @@ def test_every_rung_app_environment_names_the_protections_it_leaves_off(monkeypa
     # The ladder's apps run as deployed apps (no APP_ENV: production), with auth from rung 3 but no mail and no
     # rate_limits: each names in AUTH_PROTECTIONS_OFF exactly what it leaves off, and starts (17tnw2bv6un).
     from bast.auth.protections import check_protections
+    from bast.auth.switch import AUTH_ACTIONS
     from bast.settings import Settings
 
     monkeypatch.delenv("APP_ENV", raising=False)
@@ -547,4 +548,4 @@ def test_every_rung_app_environment_names_the_protections_it_leaves_off(monkeypa
             monkeypatch.setenv(name, value)
         settings = Settings(_env_file=None)  # pyright: ignore[reportCallIssue]
         assert settings.app_env == "production"
-        check_protections(settings)
+        check_protections(settings, frozenset(AUTH_ACTIONS), frozenset(common.FEATURES[rung]))  # every action on

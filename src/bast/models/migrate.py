@@ -1635,10 +1635,14 @@ comparators.dispatch_for("schema", priority=DispatchPriority.LAST)(compare_sqlse
 # - any other column gets the Bast type that is stored the way the database reflects it (see `_bast_type`);
 # - the primary key gets its name from the naming convention, and a table keyed by `id` keeps SQLite's AUTOINCREMENT.
 #
-# A column no Bast type is stored as (a binary column, say) is refused by name: `migration:create` writes no
-# revision rather than one that only rolls back on the database it was generated on. The restored column is one
-# that works everywhere, not always the very column that was dropped: off PostgreSQL, a 36-character string is
-# taken for a public id only when it has the app's public id name.
+# A column no Bast type is stored as gets SQLAlchemy's own portable type when the database the revision is
+# generated on writes it back as the very type it reflected (an INTEGER, a SMALLINT, a BLOB: `_portable_generic`).
+# A column with no form that works everywhere (a native enum, an identity column that is not the id, a database
+# default Bast does not write) keeps what that database reflects (17tnw2bvm2u): `migration:create` warns, a comment
+# goes above its line, and the downgrade starts with a check that stops on any other database. Only a column the
+# database reads back with no type at all is refused by name. The restored column is not always the very column
+# that was dropped: off PostgreSQL, a 36-character string is taken for a public id only when it has the app's
+# public id name.
 
 _UTC_NOW_SPELLINGS: Final = frozenset(
     {"current_timestamp", "now()", "utc_timestamp(6)", "utc_timestamp()", "utc_timestamp", "sysutcdatetime()"}
@@ -1652,23 +1656,199 @@ _QUOTED: Final = re.compile(r"'((?:[^']|'')*)'")
 
 
 class UnportableRollback(CommandError):
-    """A dropped column whose type or database default no Bast type renders: its downgrade would work only on the
-    database the revision was generated on."""
+    """A dropped column no database could be given back: its database read it back with no type."""
 
 
-def portable_rollbacks(directives: list[Any], *, features: frozenset[str], public_ids: str | None, dialect: str) -> None:
+FallbackReason = Literal["type", "identity", "default"]
+
+
+@dataclasses.dataclass(frozen=True)
+class RollbackFallback:
+    """A dropped column whose rollback puts it back as the database the revision was generated on stores it, since it
+    has no form that works on every database (17tnw2bvm2u). `reasons`: its type (`type`), its counting by itself
+    though it is not its table's id (`identity`), or its database default (`default`); `shown` is what the database
+    reflects for the first of them, as a message shows it."""
+
+    table: str
+    column: str
+    reasons: tuple[FallbackReason, ...]
+    shown: str
+
+
+_DATABASE_NAMES: Final = {
+    "sqlite": "SQLite",
+    "postgresql": "PostgreSQL",
+    "mysql": "MySQL",
+    "mariadb": "MariaDB",
+    "mssql": "SQL Server",
+    "oracle": "Oracle",
+    "cockroachdb": "CockroachDB",
+}
+"""How a message names each database, by dialect name."""
+
+
+def database_name(dialect: str) -> str:
+    """The database `dialect` (a dialect name, `mariadb` for MariaDB) is, as a message names it."""
+    return _DATABASE_NAMES.get(dialect, dialect)
+
+
+def _family(dialect: str) -> tuple[str, ...]:
+    """The dialect names a fallback rollback generated on `dialect` runs on: MySQL and MariaDB are one database for
+    this (they share their own types, and one server can be reached under either name); PostgreSQL and CockroachDB
+    are two (CockroachDB is supported best-effort and does not have all of PostgreSQL's types)."""
+    return ("mysql", "mariadb") if dialect in ("mysql", "mariadb") else (dialect,)
+
+
+def fallback_reason(fallback: RollbackFallback) -> str:
+    """Why `fallback`'s column comes back as its database stores it, as a message says it."""
+    reason = fallback.reasons[0]
+    if reason == "type":
+        return f"its type, {fallback.shown}, has no form that works on every database"
+    if reason == "identity":
+        return "it counts by itself (an identity column) but is not its table's id, and no Bast field does"
+    return f"its database default, {fallback.shown}, is not one Bast writes"
+
+
+def _printable(table: str, column: str) -> str:
+    """`table.column` as a message shows it: names come from the database, so their control characters are escaped
+    (printed raw, one could recolour or rewrite the terminal)."""
+    return f"{table}.{column}".encode("unicode_escape").decode("ascii")
+
+
+def fallback_warning(fallback: RollbackFallback, dialect: str) -> str:
+    """The line `migration:create` prints for `fallback`, generated on `dialect`. A name from the database shows its
+    control characters escaped: printed raw, one could recolour or rewrite the terminal."""
+    name = database_name(dialect)
+    column = _printable(fallback.table, fallback.column)
+    return (
+        f"WARNING: the rollback of dropping {column} puts it back as {name} stores it ({fallback_reason(fallback)}): "
+        f"this revision rolls back only on {name}"
+    )
+
+
+class RollbackDatabaseCheckOp(alembic_ops.MigrateOperation):
+    """First in the downgrade of a revision with a `RollbackFallback`: stop, before any change, on a database other
+    than `dialect`, the one the revision was generated on, naming both. MySQL and MariaDB count as one database,
+    PostgreSQL and CockroachDB as two (see `_family`). Rendered as plain Alembic code
+    (`_render_rollback_database_check`): a revision imports nothing from Bast."""
+
+    def __init__(self, dialect: str, fallbacks: list[RollbackFallback]) -> None:
+        self.dialect = dialect
+        self.fallbacks = fallbacks
+
+    def reverse(self) -> alembic_ops.MigrateOperation:
+        # `portable_rollbacks` adds it to a downgrade autogenerate has already made from the upgrade's reverse.
+        raise NotImplementedError("a rollback database check has no reverse: only a downgrade has one")
+
+    def to_diff_tuple(self) -> tuple[Any, ...]:
+        return ("check_rollback_database", self.dialect)
+
+
+class RollbackFallbackNoteOp(alembic_ops.MigrateOperation):
+    """A comment, right above the downgrade's line that puts back `columns` of `table`, saying they come back as the
+    database `dialect` stores them, so that line rolls back only there."""
+
+    def __init__(self, table: str, columns: list[str], dialect: str) -> None:
+        self.table = table
+        self.columns = columns
+        self.dialect = dialect
+
+    def reverse(self) -> alembic_ops.MigrateOperation:
+        raise NotImplementedError("a rollback fallback note has no reverse: only a downgrade has one")
+
+    def to_diff_tuple(self) -> tuple[Any, ...]:
+        return ("note_rollback_fallback", self.table, tuple(self.columns))
+
+
+def _comment(line: str) -> str:
+    return "# " + line.encode("unicode_escape").decode("ascii")
+
+
+@renderers.dispatch_for(RollbackDatabaseCheckOp)
+def _render_rollback_database_check(autogen_context: Any, op: RollbackDatabaseCheckOp) -> list[str]:
+    # As `_render_public_id_repeats_check`: no indentation here, Mako's printer indents after a line ending in `:`.
+    autogen_context.imports.add("from alembic.util import CommandError")
+    name = database_name(op.dialect)
+    message = (
+        f"This rollback was generated on {name} and puts back columns as {name} stores them, so it runs only there."
+        " This database is "
+    )
+    return [
+        _comment(f"Bast: this rollback puts back columns as {name} stores them, so it runs only on {name}:"),
+        *(_comment(f"  {fallback.table}.{fallback.column}: {fallback_reason(fallback)}") for fallback in op.fallbacks),
+        "bast_database = op.get_context().dialect.name",
+        f"if bast_database not in {_family(op.dialect)!r}:",
+        f"raise CommandError({message!r} + {_DATABASE_NAMES!r}.get(bast_database, bast_database) + '.')",
+        "",
+        "",
+    ]
+
+
+@renderers.dispatch_for(RollbackFallbackNoteOp)
+def _render_rollback_fallback_note(autogen_context: Any, op: RollbackFallbackNoteOp) -> list[str]:
+    name = database_name(op.dialect)
+    columns = ", ".join(f"{op.table}.{column}" for column in op.columns)
+    verb = "comes" if len(op.columns) == 1 else "come"
+    return [_comment(f"Bast: {columns} {verb} back as {name} stores it: this rolls back only on {name}")]
+
+
+_OWNED_SEQUENCES: Final = """
+SELECT DISTINCT owner.relname, attribute.attname
+FROM pg_depend AS dependency
+JOIN pg_class AS sequence ON sequence.oid = dependency.objid AND sequence.relkind = 'S'
+JOIN pg_class AS owner ON owner.oid = dependency.refobjid
+JOIN pg_attribute AS attribute ON attribute.attrelid = owner.oid AND attribute.attnum = dependency.refobjsubid
+WHERE dependency.classid = 'pg_class'::regclass AND dependency.deptype = 'a'
+AND owner.relnamespace = current_schema()::regnamespace
+"""
+"""Every (table, column) of the current schema that owns a sequence (a serial's, or one `OWNED BY` it)."""
+
+
+def owned_sequences(connection: Any) -> frozenset[tuple[str, str]]:
+    """The columns, as (table, column), that own a sequence on `connection`'s database: dropped with the column, the
+    sequence is gone when its rollback puts the column back. PostgreSQL only: elsewhere, none."""
+    if connection is None or connection.dialect.name != "postgresql":
+        return frozenset()
+    return frozenset((str(table), str(column)) for table, column in connection.exec_driver_sql(_OWNED_SEQUENCES))
+
+
+def portable_rollbacks(
+    directives: list[Any],
+    *,
+    features: frozenset[str],
+    public_ids: str | None,
+    dialect: str,
+    owned_sequences: frozenset[tuple[str, str]] = frozenset(),
+) -> list[RollbackFallback]:
     """Give every table and column a revision in `directives` drops, in its downgrade, Bast's own types and
-    defaults (see the module docstring). `dialect` is the database the revision is generated against; `features`
-    and `public_ids` are the app's. Changes the operations in place; raises `UnportableRollback` naming a column it
-    cannot type."""
+    defaults (see the module docstring), or a portable SQLAlchemy type. `dialect` is the database the revision is
+    generated against (`mariadb` for MariaDB); `features` and `public_ids` are the app's. Changes the operations in
+    place. A column with no form that works on every database keeps what `dialect` reflects: it is returned, a
+    comment goes above its line, and the downgrade starts with a check that stops on any other database. Raises
+    `UnportableRollback` naming a column its database read back with no type, or one that counts by itself and is not
+    the key, or whose default draws on a sequence it owns (`owned_sequences`, as `owned_sequences()` reads them)."""
+    found: list[RollbackFallback] = []
     for script in directives:
         dropped_tables, dropped_columns = _dropped(script.upgrade_ops_list)
-        for container in script.downgrade_ops_list:
-            for op, table in _restores(container.ops, dropped_tables, dropped_columns):
+        for container in script.downgrade_ops_list:  # one per database in a multi-database project
+            fallbacks: list[RollbackFallback] = []
+            for siblings, op, table in list(_restores(container.ops, dropped_tables, dropped_columns)):
                 if isinstance(op, alembic_ops.CreateTableOp):
-                    _portable_table(op, features=features, public_ids=public_ids, dialect=dialect)
+                    kept = _portable_table(
+                        op, features=features, public_ids=public_ids, dialect=dialect, owned=owned_sequences
+                    )
                 else:
-                    _portable_column(op.column, table, None, public_ids=public_ids, dialect=dialect)
+                    restored = _portable_column(
+                        op.column, table, None, public_ids=public_ids, dialect=dialect, owned=owned_sequences
+                    )
+                    kept = [restored] if restored is not None else []
+                if kept:
+                    siblings.insert(siblings.index(op), RollbackFallbackNoteOp(table, [k.column for k in kept], dialect))
+                    fallbacks.extend(kept)
+            if fallbacks:
+                container.ops.insert(0, RollbackDatabaseCheckOp(dialect, fallbacks))
+                found.extend(fallbacks)
+    return found
 
 
 def _dropped(containers: list[Any]) -> tuple[set[str], set[tuple[str, str]]]:
@@ -1691,32 +1871,45 @@ def _dropped(containers: list[Any]) -> tuple[set[str], set[tuple[str, str]]]:
 
 def _restores(
     operations: list[Any], tables: set[str], columns: set[tuple[str, str]]
-) -> Iterator[tuple[Any, str]]:
-    """The downgrade's `create_table` of each dropped table and `add_column` of each dropped column."""
+) -> Iterator[tuple[list[Any], Any, str]]:
+    """The downgrade's `create_table` of each dropped table and `add_column` of each dropped column, each with the
+    list of operations it is in."""
     for op in operations:
         if isinstance(op, alembic_ops.CreateTableOp) and op.table_name in tables:
-            yield op, op.table_name
+            yield operations, op, op.table_name
         elif isinstance(op, alembic_ops.AddColumnOp) and (op.table_name, op.column.name) in columns:
-            yield op, op.table_name
+            yield operations, op, op.table_name
         elif isinstance(op, alembic_ops.OpContainer):
             yield from _restores(op.ops, tables, columns)
 
 
 def _portable_table(
-    op: alembic_ops.CreateTableOp, *, features: frozenset[str], public_ids: str | None, dialect: str
-) -> None:
+    op: alembic_ops.CreateTableOp,
+    *,
+    features: frozenset[str],
+    public_ids: str | None,
+    dialect: str,
+    owned: frozenset[tuple[str, str]],
+) -> list[RollbackFallback]:
     from bast.models import registry  # here: the registry imports the models, which this module's callers load
 
     definition = _bast_definition(op.table_name, features, public_ids)
     key: list[str] = []
+    kept: list[RollbackFallback] = []
     for item in op.columns:
         if isinstance(item, Column):
-            _portable_column(cast("Column[Any]", item), op.table_name, definition, public_ids=public_ids, dialect=dialect)
+            column = cast("Column[Any]", item)
+            fallback = _portable_column(
+                column, op.table_name, definition, public_ids=public_ids, dialect=dialect, owned=owned
+            )
+            if fallback is not None:
+                kept.append(fallback)
         elif isinstance(item, PrimaryKeyConstraint):
             item.name = conv(registry.NAMING_CONVENTION["pk"] % {"table_name": op.table_name})
             key = [column.name for column in item.columns]
     if key == ["id"]:
         op.kw["sqlite_autoincrement"] = True  # as every Bast model's table: SQLite never hands out a deleted row's id
+    return kept
 
 
 def _bast_definition(table_name: str, features: frozenset[str], public_ids: str | None) -> Table | None:
@@ -1743,33 +1936,185 @@ def _bast_definition(table_name: str, features: frozenset[str], public_ids: str 
 
 
 def _portable_column(
-    column: Column[Any], table: str, definition: Table | None, *, public_ids: str | None, dialect: str
-) -> None:
+    column: Column[Any],
+    table: str,
+    definition: Table | None,
+    *,
+    public_ids: str | None,
+    dialect: str,
+    owned: frozenset[tuple[str, str]] = frozenset(),
+) -> RollbackFallback | None:
+    """Give `column` (reflected) Bast's type and default, or a portable SQLAlchemy type; or leave what its database
+    reflects, and return why."""
     known = definition.c.get(column.name) if definition is not None else None
     if known is not None:
         column.type = known.type
         column.server_default = copy.copy(known.server_default)
-        return
+        return None
+    if isinstance(column.type, types.NullType):
+        raise UnportableRollback(
+            f"Cannot write the rollback of dropping {_printable(table, column.name)}: the database read it back with no "
+            "type (on SQLite, a column declared with none), so no database could be given it back. Drop it in a "
+            "revision you write yourself."
+        )
+    counted = isinstance(column.server_default, Identity) or column.identity is not None
+    serial = column.autoincrement is True and not column.primary_key and not counted and column.server_default is None
+    if serial or ((table, column.name) in owned and column.server_default is not None):
+        # A `serial` or `bigserial` (PostgreSQL), or AUTO_INCREMENT (MySQL, MariaDB), that is not the key: it reads back
+        # as an integer marked to count, its sequence gone with it (PostgreSQL), and SQLAlchemy writes AUTO_INCREMENT
+        # only on a key. Put back, it would be a plain integer: NOT NULL with no value for the rows already there.
+        # Alembic keeps the `nextval(...)` default of a `smallserial`, or of an expression on a sequence the column
+        # owns: put back, it would name a sequence dropped with the column. One on a sequence it does not own (still
+        # there) falls back with its default.
+        raise UnportableRollback(
+            f"Cannot write the rollback of dropping {_printable(table, column.name)}: it counts by itself (a serial, "
+            "bigserial or AUTO_INCREMENT column that is not its table's key, or one whose default draws on a sequence "
+            "it owns), and Bast cannot make a column it puts back count again: its sequence is dropped with it, and "
+            "AUTO_INCREMENT goes only on a key. Write that drop by hand, in a revision of your own with the downgrade "
+            "your database needs."
+        )
+    reflected = column.type
     found = _bast_type(column, public_ids=public_ids, dialect=dialect)
     if found is None:
-        raise UnportableRollback(
-            f"Cannot write the rollback of dropping {table}.{column.name}: its type, {column.type!r}, is not one Bast's "
-            "models use, so the restored column would work only on this database. Drop it in a revision you write "
-            "yourself, or change it to a type a Bast field uses in an earlier revision first."
-        )
-    column.type = found
+        found = _portable_generic(reflected, dialect)
+    if found is None:
+        return _fallback(column, table, reflected, dialect, "type", _shown(repr(reflected)))
     if isinstance(column.server_default, Identity) or column.identity is not None:
         # SQL Server reflects an id's counting as an `Identity`, which SQLAlchemy keeps as its database default too.
         if not (column.primary_key and found is ID_TYPE):
-            raise UnportableRollback(
-                f"Cannot write the rollback of dropping {table}.{column.name}: it counts by itself (an identity column) "
-                "but is not its table's id, and a Bast field never does. Drop it in a revision you write yourself."
-            )
+            return _fallback(column, table, reflected, dialect, "identity", "")
+        column.type = found
         column.server_default = None
         column.identity = None
         column.autoincrement = True  # Bast's own counting for an id, on every database
-    elif column.server_default is not None:
-        column.server_default = _bast_default(column, table, found)
+        return None
+    if column.server_default is not None:
+        try:
+            default = _bast_default(column, found)
+        except _NotBastDefault as exc:
+            return _fallback(column, table, reflected, dialect, "default", _shown(exc.sql))
+        column.server_default = default
+    column.type = found
+    return None
+
+
+def _fallback(
+    column: Column[Any], table: str, reflected: TypeEngine[Any], dialect: str, reason: FallbackReason, shown: str
+) -> RollbackFallback:
+    """Leave `column` as its database reflects it, the whole of it: its type with its default and counting (MySQL's
+    `DEFAULT CURRENT_TIMESTAMP ON UPDATE ...` fits its own DATETIME, not Bast's), and say why."""
+    column.type = _not_created_again(reflected, dialect)
+    _keep_reflected_default(column, dialect)
+    return RollbackFallback(table, column.name, (reason,), shown)
+
+
+def _not_created_again(reflected: TypeEngine[Any], dialect: str) -> TypeEngine[Any]:
+    """`reflected`, but a PostgreSQL (or CockroachDB) enum, alone or in an array, is not created again: the type
+    stays in the database when the column using it is dropped."""
+    if dialect not in ("postgresql", "cockroachdb"):
+        return reflected
+    if isinstance(reflected, types.Enum) and reflected.name:
+        schema: str | None = getattr(reflected, "schema", None)  # SQLAlchemy types it partly unknown
+        return postgresql.ENUM(*reflected.enums, name=reflected.name, schema=schema, create_type=False)
+    if isinstance(reflected, types.ARRAY):
+        array = cast("types.ARRAY[Any]", reflected)
+        own: TypeEngine[Any] = array.item_type
+        item = _not_created_again(own, dialect)
+        if item is not own:
+            restored = copy.copy(array)
+            restored.item_type = item
+            return cast("TypeEngine[Any]", restored)
+    return cast("TypeEngine[Any]", reflected)  # as it came (pyright narrows it to the types tested above)
+
+
+_SQLITE_WORD: Final = re.compile(r'[^\W\d]\w*|"(?:[^"]|"")*"')
+"""A SQLite default of one word (`abc`) or one double-quoted token (`"abc"`): a string to SQLite, unless the word
+is one of `_SQLITE_KEYWORDS`. A word starts with a letter of any script (`abc`, `été`) or `_`; a number (`1`,
+`0x10`) is no word: it stays a number. In parentheses it is an expression, which SQLite refuses as not constant."""
+_SQLITE_KEYWORDS: Final = frozenset({"CURRENT_TIME", "CURRENT_DATE", "CURRENT_TIMESTAMP", "NULL", "TRUE", "FALSE"})
+"""The words a SQLite default may be that are no string."""
+_LONE_COLON: Final = re.compile(r"(?<!:):(?!:)")
+"""A colon that `sa.text` would read as the start of a bind parameter (`':id'`), or whose backslash before it
+(`'a\\:b'`) it would drop: not half of a cast's `::`."""
+
+
+def _wrapped_whole(sql: str) -> bool:
+    """Whether `sql` is one parenthesized whole (`('a' || 'b')`): its first `(` closes at its last `)`. Not
+    `('a') || ('b')`, which only starts and ends with one. Parentheses inside quotes are text, not nesting."""
+    if not sql.startswith("(") or not sql.endswith(")"):
+        return False
+    depth = 0
+    quote = ""
+    for index, character in enumerate(sql):
+        if quote:
+            quote = "" if character == quote else quote  # a doubled quote closes and reopens: the same
+        elif character in "'\"":
+            quote = character
+        elif character == "(":
+            depth += 1
+        elif character == ")":
+            depth -= 1
+            if depth == 0:
+                return index == len(sql) - 1
+    return False
+
+
+def _keep_reflected_default(column: Column[Any], dialect: str) -> None:
+    """Leave `column`'s reflected database default as its database writes it. Its lone colons are escaped, else
+    `sa.text` would read `:id` as a parameter and write NULL there. On SQLite an expression default is written in
+    parentheses (`('a' || 'b')`), and one word or double-quoted token (`abc`, a string to SQLite) without: Alembic
+    reads that back in parentheses too, where SQLite refuses it as not constant."""
+    default = column.server_default
+    if not isinstance(default, DefaultClause) or not hasattr(default.arg, "text"):
+        return
+    sql = str(getattr(default.arg, "text")).strip()
+    written = sql
+    if dialect == "sqlite":
+        # Alembic reads back in parentheses every SQLite default but a literal; a column built otherwise may not be.
+        wrapped = _wrapped_whole(sql)
+        word = _SQLITE_WORD.fullmatch(sql[1:-1] if wrapped else sql)
+        if word and word.group(0).upper() not in _SQLITE_KEYWORDS:
+            token = word.group(0)
+            string = token[1:-1].replace('""', '"') if token.startswith('"') else token
+            column.server_default = DefaultClause(string)  # written `DEFAULT 'abc'`: the same string to SQLite
+            return
+        if not (_QUOTED.fullmatch(sql) or _NUMBER.fullmatch(sql) or wrapped or word):
+            written = f"({sql})"
+    # Twice: Alembic compiles the default (one escape gone), and the revision's `sa.text` reads what is left. Each
+    # also drops one backslash already before a colon, so one there comes through as itself.
+    written = _LONE_COLON.sub(r"\\\\:", written)
+    if written != sql:
+        column.server_default = DefaultClause(text(written))
+
+
+_PORTABLE_GENERICS: Final = (Integer(), SmallInteger(), types.LargeBinary())
+"""SQLAlchemy's own types that work on every database, for a column no Bast field is stored as: each is used only
+where the database the revision is generated on writes it back as the very type it reflected."""
+_DISPLAY_WIDTH: Final = re.compile(r"^(\w+)\(\d+\)$")
+"""An integer's display width (MySQL and MariaDB's `INTEGER(11)`), which changes nothing it stores."""
+
+
+def _portable_generic(reflected: TypeEngine[Any], dialect: str) -> TypeEngine[Any] | None:
+    """The portable SQLAlchemy type `dialect` writes as `reflected`, or None."""
+    from sqlalchemy.engine import make_url
+
+    try:
+        target = make_url(f"{dialect}://").get_dialect()()  # its default driver's dialect; the driver is not imported
+    except Exception:  # noqa: BLE001 - a dialect SQLAlchemy cannot load (Oracle without its driver): nothing to compare
+        return None
+    if dialect == "mssql":
+        # As on every SQL Server Bast supports (2017 and later), once connected: `LargeBinary` is VARBINARY(max), not IMAGE.
+        target.deprecate_large_types = True  # pyright: ignore[reportAttributeAccessIssue]
+
+    def written(type_: TypeEngine[Any]) -> str | None:
+        try:
+            sql = type_.compile(dialect=target)
+        except CompileError:
+            return None
+        return _DISPLAY_WIDTH.sub(r"\1", sql) if isinstance(type_, Integer) else sql
+
+    sql = written(reflected)
+    return next((generic for generic in _PORTABLE_GENERICS if sql is not None and written(generic) == sql), None)
 
 
 def _bast_type(column: Column[Any], *, public_ids: str | None, dialect: str) -> TypeEngine[Any] | None:
@@ -1820,10 +2165,20 @@ def _shown(sql: str, limit: int = 60) -> str:
     return repr(sql if len(sql) <= limit else sql[:limit] + "...")
 
 
-def _bast_default(column: Column[Any], table: str, found: TypeEngine[Any]) -> DefaultClause | None:
+class _NotBastDefault(Exception):
+    """A reflected database default Bast does not write (`sql`, as reflected, cast and parentheses removed)."""
+
+    def __init__(self, sql: str) -> None:
+        super().__init__(sql)
+        self.sql = sql
+
+
+def _bast_default(column: Column[Any], found: TypeEngine[Any]) -> DefaultClause | None:
     """`column`'s reflected database default, as Bast writes it: `server_utc_now()` for a timestamp's current time,
     else the literal's plain text (`'0'` and PostgreSQL's `false` both "0"); None for `DEFAULT NULL`. Text and JSON
-    get no literal default: MySQL and MariaDB refuse one (error 1101), and Bast never writes one there."""
+    get no literal default: MySQL and MariaDB refuse one (error 1101), and Bast never writes one there; nor does a
+    binary column (MySQL and MariaDB refuse one on a BLOB, and its text is no bytes on another database). Raises
+    `_NotBastDefault` for any other."""
     default = column.server_default
     sql = str(getattr(getattr(default, "arg", None), "text", getattr(default, "arg", ""))).strip()
     while sql.startswith("(") and sql.endswith(")"):
@@ -1836,8 +2191,8 @@ def _bast_default(column: Column[Any], table: str, found: TypeEngine[Any]) -> De
     if sql.upper() == "NULL":
         return None
     value: str | None = None
-    if isinstance(found, types.JSON) or _is_unbounded_text(found):
-        pass  # refused below
+    if isinstance(found, types.JSON | types.LargeBinary) or _is_unbounded_text(found):
+        pass  # refused below: MySQL and MariaDB refuse a literal default on BLOB too, and bytes are no text
     elif quoted := _QUOTED.fullmatch(sql):
         literal = quoted.group(1).replace("''", "'")
         # Alembic writes a string default without one leading and one trailing quote: such a value would lose its own.
@@ -1848,9 +2203,5 @@ def _bast_default(column: Column[Any], table: str, found: TypeEngine[Any]) -> De
     elif sql.lower() in ("true", "false"):
         value = "1" if sql.lower() == "true" else "0"
     if value is None:
-        raise UnportableRollback(
-            f"Cannot write the rollback of dropping {table}.{column.name}: its database default, {_shown(sql)}, is not one "
-            "Bast writes, so the restored column would work only on this database. Drop it in a revision you write "
-            "yourself."
-        )
+        raise _NotBastDefault(sql)
     return DefaultClause(value)

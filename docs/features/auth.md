@@ -34,7 +34,8 @@ Three protections are off by default, and each one fails open: with `EMAIL_VERIF
 with no verification date, which counts as verified for good, even after verification is turned on later;
 with `LOGIN_LOCKOUT_ATTEMPTS=0` nothing stops password guessing per account; with `SESSION_MAX_AGE` unset a
 client that keeps refreshing stays signed in forever. So, outside the local and test environments, an app with
-`auth` refuses to start (a `ConfigurationError` that names every setting left off) until each one is on:
+`auth` refuses to start (a `ConfigurationError` that names every setting left off, and what each one guards)
+until each one that guards something the app serves is on:
 
 ```sh
 EMAIL_VERIFICATION=required   # or optional; needs the mail feature
@@ -42,13 +43,31 @@ LOGIN_LOCKOUT_ATTEMPTS=10     # needs the rate_limits feature
 SESSION_MAX_AGE=2592000       # 30 days
 ```
 
+Each protection is required only while Bast serves something it guards:
+
+| Protection | Required while the app serves |
+|---|---|
+| `EMAIL_VERIFICATION` | `register` |
+| `LOGIN_LOCKOUT_ATTEMPTS` | anything of Bast's that checks a password: `login`, `change_password`, `change_email`, `accept_invitation`, or the [views](views.md) sign-in form |
+| `SESSION_MAX_AGE` | `refresh`, with `login` or `register` (the token sign-ins it keeps alive) |
+
+So an app that signs people in another way and switches those actions off ([`auth_actions`](#turning-built-in-actions-off),
+`organization_actions`) needs none of them: say one with its own `login` for an identity provider and accounts an
+admin creates, `auth_actions={"login": False, "register": False, "change_password": False, "change_email": False}`.
+An action whose class is or inherits a built-in (an override with `override=True`, or a plain subclass under a name
+of its own) runs Bast's code, so it counts as that built-in served. An action of the app's own under a built-in's
+name, with Bast's switched off, is not Bast's: if it checks a password, its protections are
+the app's to keep (call `check_password`, which counts against the lockout, and keep `LOGIN_LOCKOUT_ATTEMPTS`
+on). A protection that guards nothing the app serves is neither required nor logged.
+
 `APP_ENV` says where the app runs. Only `local` and `test` skip the check; anything else (`production`,
 `staging`, ...) is held to it, and **unset it is `production`**, so a deployment that never set it is checked.
 `panther new` writes `APP_ENV=local` into the project's `.env` (not into `.env.example`), and the
 [testing plugin](../testing/index.md) builds its settings with `APP_ENV=test`. Do not deploy with either.
 
 To leave a protection off on purpose, name its setting in `AUTH_PROTECTIONS_OFF` (comma-separated). An unknown
-name is refused, and start-up logs a warning (logger `bast.auth`) for each protection that is off this way:
+name is refused, and start-up logs a warning (logger `bast.auth`) for each protection that is off this way and
+guards something the app serves:
 
 ```sh
 AUTH_PROTECTIONS_OFF=EMAIL_VERIFICATION   # say an admin creates every account and vouches for its address
@@ -495,20 +514,77 @@ Your own actions that set a password call the same check: `await check_new_passw
 ### Email addresses
 
 A new address (registering, inviting, changing the address with `ChangeEmail`) is trimmed and
-lower-cased, then must pass two rules:
+lower-cased, then must pass the app's address policy and the mail check: the sync rules, then the mail check, then
+the async rules (see "When a rule is answered" below).
 
-- **Django's `validate_email`** (`bast.validation.clean_email`): an ASCII local part, and a domain that is
-  `localhost`, a hostname whose last label is two or more letters or `xn--` punycode, or an IP literal.
-  An international domain (`ada@bücher.de`) is kept as given, lower-cased, never converted to punycode.
-  One deliberate departure from Django: the local part must be ASCII once lower-cased, so the look-alikes
-  `ſam@x.com` and `ıd@x.com`, which Django accepts, are refused.
-- **The rule `mail` uses for every recipient**: a bare address (`ada@example.com`, never
-  `Ada <ada@example.com>`), with no quoted local part (`"a b"@x.com`) and no IP literal
-  (`a@[127.0.0.1]`), so every account can be mailed. At most 320 characters.
+**The address policy** is a list of rules, `Bast(email_policy=[...])`. Without one it is `[DefaultAddress()]`,
+Bast's default rule (`bast.validation.clean_email`): an ASCII local part, and a domain that is `localhost`, a
+hostname whose last label is two or more letters or `xn--` punycode, or an IP literal. An international domain
+(`ada@bücher.de`) is kept as given, lower-cased, never converted to punycode. The look-alikes `ſam@x.com` and
+`ıd@x.com` are refused: the local part must be ASCII once lower-cased. It refuses `a@intranet`, `a@x.c0`,
+`a@exa_mple.com` and `josé@example.com`.
 
-An address already on an account is checked by the mail rule alone wherever it is typed again (signing
-in, requesting a password reset or a new verification link), so an account saved before Django's rule
-(`a@intranet`) keeps signing in and getting reset mail.
+**The mail check** always runs, whatever the policy: a bare address (`ada@example.com`, never
+`Ada <ada@example.com>`), with no quoted local part (`"a b"@x.com`) and no IP literal
+(`a@[127.0.0.1]`), so every account can be mailed. At most 320 characters. An app cannot turn it off, nor the
+lower-casing.
+
+A rule is a function `rule(address) -> message | None`, or an `async def` one. It gets the address trimmed and
+lower-cased, and returns the field's message when it refuses it ("Must be ..."), None when it accepts it. A rule
+never changes the address: what it gets is what is stored. It gets whatever the client typed, so a rule placed
+before `DefaultAddress()`, or in a list without it, may get text with no `@` at all: check the shape before you
+split it, or put `DefaultAddress()` first. Without `DefaultAddress()`, an address may hold any character the mail
+check allows, invisible ones (U+200B) included: refuse those in a rule if your app shows addresses to other users.
+
+```python title="app.py"
+from bast import Bast
+from bast.auth import DefaultAddress
+
+
+def company_only(address: str) -> str | None:
+    return None if address.endswith("@example.com") else "Must be an example.com address"
+
+
+# Bast's default rule, and more. An intranet app gives `email_policy=[]` instead.
+app = Bast(email_policy=[DefaultAddress(), company_only])
+```
+
+`[]` leaves only the mail check: an intranet or on-premises app accepts single-label domains (`a@intranet`), and
+internationalised local parts (`josé@example.com`). Mailing a non-ASCII local part needs a mail server that
+supports SMTPUTF8.
+
+**When a rule is answered.** The rules run in list order, and the first refusal is the answer (`422`, on `email`, or
+`new_email` for `ChangeEmail`). Its entry's code is `not_an_email` for Bast's default rule and the mail check, and
+`invalid` for your rule's message: `{"email": [{"code": "invalid", "message": "Must be an example.com address"}]}`.
+
+- A sync rule (the default included) runs with the other inputs, so its refusal comes in the same `422` as theirs:
+  a bad address and a short password are answered together.
+- An `async def` rule (a DNS lookup, a table of allowed domains, a disposable-address service) runs in the action,
+  once every input and every sync rule has passed:
+    - at `Register`, before the password policy and the address-taken check;
+    - at `InviteMember`, after the role check and before the organization row is locked, so a lookup never runs
+      while that lock is held;
+    - at `ChangeEmail`, after the current password is checked.
+
+  Give its network call a timeout of its own.
+
+A rule that raises, or returns anything but a non-empty message or None, is a bug in the app and fails the action
+(a sync rule's exception as a `RuntimeError` naming the rule, never its text); so does a sync rule that returns an
+awaitable (make it `async def`). `Bast(email_policy=...)` needs the `auth` feature, and
+each rule must be a callable instance (`DefaultAddress()`, never `DefaultAddress`), else `ConfigurationError`.
+
+Your own actions that take a new address call the same check: `email = await check_new_email(address)` (from
+`bast.auth`; pass `field="..."` to name another input). It runs the sync rules, then the mail check, then the async
+rules, as the built-in actions do, and returns the address trimmed and lower-cased.
+
+The policy is checked where an address is given: an invitation made before the policy changed is still accepted
+(`AcceptInvitation` takes the invited address as it is). With a policy that accepts non-ASCII local parts, Bast does
+not normalise Unicode: `josé@example.com` typed with a combining accent is a different address from the precomposed
+one, so normalise in a rule if your users may type both (refuse what `unicodedata.normalize("NFC", address)` changes).
+
+An address already on an account is checked by the mail check alone wherever it is typed again (signing
+in, requesting a password reset or a new verification link), never by the policy, so an account saved before
+(`a@intranet`, or under another policy) keeps signing in and getting reset mail.
 
 The database holds every account's address lower-case too: the `users` table's check `ck_users_email_lower` (`email = lower(email)`)
 refuses a row saved directly or written by SQL whose email is not: `save()` raises `InvalidInput` (its
@@ -993,7 +1069,8 @@ Also:
   an unknown address, so timing does not tell whether an account exists.
 - **Refresh-token theft is detected**: presenting a rotated token again signs the user out everywhere.
 - **Outside local and test, the sign-in protections are on or named.** Start-up refuses an `auth` app with email
-  verification off, no lockout or no sign-in cap unless `AUTH_PROTECTIONS_OFF` names it
+  verification off, no lockout or no sign-in cap, while it serves what that protection guards, unless
+  `AUTH_PROTECTIONS_OFF` names it
   ([the sign-in protections](#in-production-the-sign-in-protections)). `APP_ENV=local` or `test` skips the check,
   so never deploy either.
 - **No CAPTCHA, and no lockout unless you turn it on.** Turn on the [`rate_limits`](rate-limiting.md) feature to limit login,
@@ -1114,7 +1191,7 @@ The cookie sign-in has a "Keep me signed in" box; see [Cookie sign-in](sign-in.m
 | `401 unauthenticated`: `Invalid or expired refresh token` | refresh | the token was used, logged out, expired, from before a sign-out, or the sign-in reached `SESSION_MAX_AGE` (`REMEMBER_SESSION_MAX_AGE`); sign in again |
 | `429 login_locked`: `Too many sign-in attempts; try again later` | login, cookie sign-in, change password, change email, accept invitation | [the lockout](#lockout): wait `Retry-After` seconds, or reset the password |
 | `LOGIN_LOCKOUT_ATTEMPTS needs the 'rate_limits' feature, ...` | start-up | add `rate_limits`, or set `LOGIN_LOCKOUT_ATTEMPTS=0` |
-| `APP_ENV is 'production' and the 'auth' feature is on, but sign-in protections are off: ...` | start-up | turn on each setting it names ([the sign-in protections](#in-production-the-sign-in-protections)), or name it in `AUTH_PROTECTIONS_OFF`; on a developer's machine set `APP_ENV=local` |
+| `APP_ENV is 'production' and the 'auth' feature is on, but sign-in protections are off: ...` | start-up | turn on each setting it names ([the sign-in protections](#in-production-the-sign-in-protections)), switch off the actions it says the setting guards, or name it in `AUTH_PROTECTIONS_OFF`; on a developer's machine set `APP_ENV=local` |
 | `AUTH_PROTECTIONS_OFF names X, which is not a sign-in protection; ...` | start-up | use `EMAIL_VERIFICATION`, `LOGIN_LOCKOUT_ATTEMPTS` or `SESSION_MAX_AGE`, spelled as shown |
 | `credential_steps needs the 'auth' feature: ...`, `... needs at least one step ...`, `... needs an async def authenticate(self, headers) method`, `credential_steps takes an instance of each step ...`, `BUILTIN_CREDENTIALS may appear only once ...`, `BUILTIN_CREDENTIALS must be last ...` | start-up | fix `Bast(credential_steps=...)` ([your own credentials](#your-own-credentials)) |
 | `401 unauthenticated`: `Invalid credentials` | any door | with `credential_steps`, no step recognised the `Authorization` or `X-API-Key` header (Bast's own tokens are off unless `BUILTIN_CREDENTIALS` is listed) |

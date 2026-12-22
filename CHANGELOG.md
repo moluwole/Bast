@@ -14,6 +14,23 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Added
 
+- **An app's own address rules** (`Bast(email_policy=[...])`, 17tnw2bvm2w). A new address (Register, InviteMember,
+  ChangeEmail) must pass the app's list of rules, each `rule(address) -> message | None`, sync or async. The default
+  is `[DefaultAddress()]`, Bast's default rule, unchanged. `[]` keeps only the mail check, so `a@intranet` and
+  `josé@example.com` are accepted; `[DefaultAddress(), my_rule]` refuses more. Bast always lower-cases first and
+  applies the mail check after the sync rules (an async rule only gets a mailable address). Sync rules are answered in the same 422 as the other inputs; async rules
+  run in the action once every input has passed. `check_new_email(address)` applies the policy in an app's own
+  action. Login and password reset never apply it. See
+  [Email addresses](https://bast.readthedocs.io/en/latest/features/auth/#email-addresses).
+- **The sign-in protections check requires only what guards something served** (17tnw2bvm2x). Outside
+  `APP_ENV=local` and `test`, `EMAIL_VERIFICATION` is required only while Bast's `register` is served,
+  `LOGIN_LOCKOUT_ATTEMPTS` only while something of Bast's checks a password (`login`, `change_password`,
+  `change_email`, `accept_invitation`, the views sign-in form), and `SESSION_MAX_AGE` only while `refresh` is
+  served with `login` or `register`. An app that signs people in another way and switches those actions off no
+  longer names them in `AUTH_PROTECTIONS_OFF` or turns on `mail` and `rate_limits` for them. The refusal names
+  what each protection guards; an action that is or inherits a built-in (an override, a plain subclass) counts as
+  that built-in served, an app's own action under a built-in's name does not. A protection that guards nothing served is not logged. See [In production: the sign-in
+  protections](https://bast.readthedocs.io/en/latest/features/auth/#in-production-the-sign-in-protections).
 - **OR in queries, and conditional and bulk updates** (`bast.Q`, `Query.update()`, 17tnw2bv7wd).
   `where(Q(a) | Q(b))` matches either filter, and `&` and parentheses group; the organization filter and the
   scopes still wrap it. `update(**values)` sets values on every row the query matches in one `UPDATE` and returns
@@ -458,6 +475,18 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Changed
 
+- **`migration:create` no longer refuses a revision that drops a column with no portable type** (17tnw2bvm2u).
+  A plain INTEGER or SMALLINT that is not a key or reference, and a binary column, get SQLAlchemy's own type
+  (`sa.Integer()`, `sa.SmallInteger()`, `sa.LargeBinary()`) when that type is written back exactly as the column
+  was, and roll back on every database. A column with no form that works everywhere (a native enum, SQL Server's
+  UNIQUEIDENTIFIER, an identity column that is not its table's id, a database default Bast does not write) comes
+  back whole (type, default, counting) as the database the revision was generated on stores it. `migration:create` prints a warning per column,
+  the downgrade carries a comment, and it starts with a check that stops it, before any change, on another
+  database. Two columns are refused by name: one the database reads back with no type at all, and one that
+  counts by itself but is not its table's key (a PostgreSQL `serial` or `bigserial`, a MySQL or MariaDB
+  AUTO_INCREMENT, or a PostgreSQL column whose default draws on a sequence it owns, such as a `smallserial`),
+  which used to come back silently as a plain integer. See
+  [Dropped tables and columns](https://bast.readthedocs.io/en/latest/cli/commands/#dropped-tables-and-columns).
 - **Three names one app needed are out of the public API** (17tnw2bvm2v). They were added on `main` after
   2.0.0a1, so no release had them. `TestFlag` is gone: an app declares its own `is_test: bool = False`.
   `bast.ErrorCodes` holds only the codes Bast itself uses (`INVALID_INPUT`, `INVALID_EMAIL`,

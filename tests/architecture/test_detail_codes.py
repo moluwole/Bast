@@ -57,7 +57,8 @@ PASSED_ON: Final = frozenset(
         ("errors.py", "_field_error"),  # what the raise was given
         ("models/ids.py", "_primary_key"),  # Pydantic's own `type`, re-raised
         ("organizations/delivery.py", "DeliveryRefused.__init__"),  # the app's own reason, its code
-        ("auth/password_policy.py", "_entry"),  # an app rule's own entry
+        ("auth/password_policy.py", "_entry"),
+        ("auth/email_policy.py", "entry"),  # an app rule's own entry
         ("uploads/resolve.py", "resolve_uploads"),  # a helper's code, checked where the helper is called
         ("search/results.py", "_refused"),  # likewise
         ("search/terms.py", "_refuse"),  # likewise
@@ -73,6 +74,8 @@ or a subclass's `super().__init__`) is a detail code too."""
 DETAILS_PASSED: Final = frozenset(
     {
         ("auth/password_policy.py", "{field: failures}"),  # entries `_entry` built
+        ("auth/email_policy.py", "{field: [entry(message)]}"),  # an address rule's refusal, as `entry` built it
+        ("auth/email_policy.py", "{field: [entry(found)]}"),  # likewise
         ("jobs/job.py", "validation_details(errors, inputs)"),
         ("pipeline.py", "validation_details(errors, submitted)"),
         ("organizations/actions.py", "missing"),  # a dict of `FieldError`, annotated so
@@ -91,6 +94,7 @@ ENTRY_BUILDERS: Final = frozenset(
         ("errors.py", "_field_error"),
         ("errors.py", "validation_details"),
         ("auth/password_policy.py", "_entry"),
+        ("auth/email_policy.py", "entry"),
         ("organizations/actions.py", "AcceptInvitation.handle"),  # `missing`, then its `details=`
     }
 )

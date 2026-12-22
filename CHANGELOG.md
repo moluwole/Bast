@@ -14,6 +14,16 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Added
 
+- **A `Decimal` field's digits and places** (`field(max_digits=18, decimal_places=4)`, 17tnw2bu3a7). The column is
+  `NUMERIC(max_digits, decimal_places)`; an omitted option keeps today's 18 and 2, so a field that declares neither
+  is unchanged and needs no migration. `max_digits` is 1 to 38 and `decimal_places` 0 to 30 (and at most
+  `max_digits`), what every supported database holds; outside that, on another type, or with a default that does
+  not fit, the model is refused when defined. Every door refuses a value with more places or whole digits than fit
+  (Pydantic's `decimal_max_places`, `decimal_whole_digits`, `decimal_max_digits`), a bulk `update()` refuses it as
+  `invalid_value`, and each door sends the value at its field's places (`"1.2000"`). A change of either is an
+  `alter_column` in the next `migration:create`. SQLite keeps a decimal as a float, exact to about 15 significant
+  digits (ticket 17tnw2bvrbh). See
+  [Decimal digits and places](https://bast.readthedocs.io/en/latest/models/#decimal-digits-and-places).
 - **An app's own address rules** (`Bast(email_policy=[...])`, 17tnw2bvm2w). A new address (Register, InviteMember,
   ChangeEmail) must pass the app's list of rules, each `rule(address) -> message | None`, sync or async. The default
   is `[DefaultAddress()]`, Bast's default rule, unchanged. `[]` keeps only the mail check, so `a@intranet` and

@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, Final
 if TYPE_CHECKING:
     from bast._context import Actor, Context, context, system
     from bast.actions import Action, ActionSpec, ExtraInput
+    from bast._redaction import DEFAULT_AUDIT_REDACTION
     from bast.app import Bast
     from bast.audit import AuditEntry
     from bast.change_log import ChangeEntry, record_event
@@ -56,6 +57,7 @@ _EXPORTS: Final[dict[str, str]] = {
     "AfterAction": "bast._after_actions",
     "Actor": "bast._context",
     "AuditEntry": "bast.audit",
+    "DEFAULT_AUDIT_REDACTION": "bast._redaction",
     "ChangeEntry": "bast.change_log",
     "record_event": "bast.change_log",
     "Bast": "bast.app",
@@ -156,6 +158,7 @@ __all__ = [
     "AfterAction",
     "Actor",
     "AuditEntry",
+    "DEFAULT_AUDIT_REDACTION",
     "Bast",
     "BastError",
     "BigInt",

@@ -52,6 +52,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 from uuid import UUID
 
 from bast._client import ClientAddresses
+from bast._redaction import AuditPrivacy
 from bast._context import ANONYMOUS, Actor, RequestJoin
 from bast.errors import BastError, ConfigurationError, NotFound, PolicyDenied, Unauthenticated
 
@@ -423,6 +424,9 @@ class Hooks:
     email_policy: tuple[Callable[[str], Any], ...] | None = None
     """The app's address rules (`Bast(email_policy=...)`, see `bast.auth.email_policy`); None means the default
     `[DefaultAddress()]`."""
+    audit_privacy: AuditPrivacy = field(default_factory=AuditPrivacy)
+    """What the audit logs keep of personal data (`Bast(audit_redaction=...)`, `AUDIT_CLIENT_ADDRESS`,
+    `AUDIT_USER_AGENT`), set by the app; the default is Bast's (`DEFAULT_AUDIT_REDACTION`, the address's network)."""
     client_addresses: ClientAddresses = field(default_factory=ClientAddresses)
     """Who the client is behind the trusted proxies (`TRUSTED_PROXIES`, `TRUSTED_PROXY_HEADER`), set by the app
     from its settings: the doors, follow-ups and `bast.middleware.client_address` read this one resolver. The

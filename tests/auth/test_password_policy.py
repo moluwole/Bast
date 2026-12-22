@@ -167,3 +167,60 @@ async def test_a_bad_return_holding_the_password_stays_out_of_the_error(policy: 
 def test_an_empty_policy_from_the_app_is_not_the_default(settings: Settings, fresh_process: None) -> None:
     _app(settings, password_policy=[])
     assert get_hooks().password_policy == ()
+
+
+# --- control characters and lone surrogates (17tnw2bv697): refused before, and instead of, any rule -------------
+
+INVALID_CHARACTER = _e("password_invalid_character", "Must not contain control characters")
+REFUSED_CHARACTERS = ["\x00", "\t", "\n", "\r", "\x1b", "\x7f", "\x85", "\x9f", "\ud800", "\udfff"]
+
+
+@pytest.mark.parametrize("char", REFUSED_CHARACTERS)
+async def test_a_control_character_or_lone_surrogate_is_refused(policy: Callable[..., None], char: str) -> None:
+    policy()
+    with pytest.raises(InvalidInput) as refused:
+        await check_new_password(f"a long passphrase{char}here")
+    assert refused.value.message == POLICY_MESSAGE
+    assert refused.value.details == {"password": [INVALID_CHARACTER]}
+
+
+async def test_the_character_refusal_names_the_field_given(policy: Callable[..., None]) -> None:
+    policy()
+    with pytest.raises(InvalidInput) as refused:
+        await check_new_password("a long passphrase\x00here", field="new_password")
+    assert refused.value.details == {"new_password": [INVALID_CHARACTER]}
+
+
+async def test_the_character_refusal_holds_whatever_policy_the_app_sets(policy: Callable[..., None], monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(get_hooks(), "password_policy", ())  # Bast(password_policy=[])
+    with pytest.raises(InvalidInput) as refused:
+        await check_new_password("\x00")
+    assert refused.value.details == {"password": [INVALID_CHARACTER]}
+
+
+async def test_the_apps_rules_never_see_a_refused_password(policy: Callable[..., None]) -> None:
+    seen: list[str] = []
+
+    def spy(password: str, user: object | None) -> None:
+        seen.append(password)
+
+    policy(spy, MinimumLength(64))
+    with pytest.raises(InvalidInput) as refused:
+        await check_new_password("short\x00")
+    assert refused.value.details == {"password": [INVALID_CHARACTER]}  # alone: not with the length rule's entry
+    assert seen == []
+
+
+async def test_the_character_refusal_never_holds_the_password(policy: Callable[..., None]) -> None:
+    policy()
+    secret = "my-secret\x00passphrase-42"
+    with pytest.raises(InvalidInput) as refused:
+        await check_new_password(secret)
+    assert "my-secret" not in str(refused.value) + repr(refused.value.message) + repr(refused.value.details)
+
+
+@pytest.mark.parametrize("char", ["\u200b", "\ue000", "\u00a0", " ", "\U0001f600", "\u0378"])
+async def test_other_characters_are_left_to_the_policy(policy: Callable[..., None], char: str) -> None:
+    """Zero-width, private-use, no-break space, emoji and unassigned code points are not refused."""
+    policy()
+    await check_new_password(f"a long passphrase{char}here")

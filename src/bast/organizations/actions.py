@@ -377,12 +377,11 @@ async def add_member(user_id: int, organization_id: int, role: str) -> tuple[Mem
     return existing, True
 
 
-async def _membership_id(user: User, invitation: Invitation) -> int | None:
-    """The id of `user`'s membership row (removed or live) in the invitation's organization, or None."""
+async def _live_member(user: User, invitation: Invitation) -> bool:
+    """Whether `user` already has a live (not soft-deleted) membership in the invitation's organization."""
     if cast("int | None", user.id) is None:  # an account this accept creates (unsaved: no id yet)
-        return None
-    found = await Membership.with_deleted().where(user_id=user.id, organization_id=invitation.organization_id).first()
-    return None if found is None else found.id
+        return False
+    return await Membership.where(user_id=user.id, organization_id=invitation.organization_id).first() is not None
 
 
 class AcceptInvitation(Action):
@@ -452,8 +451,10 @@ class AcceptInvitation(Action):
             await self.check(ctx, invitation, user, extra)
             if created:
                 await self.new_account(ctx, invitation, user, extra)
-        if invitation.role == "owner":  # one made before ORGANIZATION_OWNERS=one: refused, and it stays open
-            await check_owner_free(invitation.organization_id, besides=await _membership_id(user, invitation), field="token")
+        if invitation.role == "owner" and not await _live_member(user, invitation):
+            # One made before ORGANIZATION_OWNERS=one: refused, and it stays open. A live member keeps their
+            # membership as it is (`add_member`), so their accept can make no second owner.
+            await check_owner_free(invitation.organization_id, field="token")
         # Spent before anything else is written: a concurrent accept that lost is refused here.
         await _spend(ctx, invitation, now)
         if created:
@@ -541,6 +542,8 @@ class ResendInvitation(Action):
         invitation = await _locked_invitation(ctx, organization_id, invitation_id)
         _refuse_closed(invitation)
         check_grantable(ctx, invitation.role)
+        if invitation.role == "owner":  # with ORGANIZATION_OWNERS=one, it could not be accepted
+            await check_owner_free(organization_id)
         await _check_invitable(ctx, organization_id, invitation.email, besides=invitation.id)
         inviter = served_invite_member()()
         if override_of(type(inviter)) is not None:  # the app's own rules (a role ceiling, seats) as on a new invite
@@ -654,6 +657,13 @@ async def deliver_held(ctx: Context, invitation_id: int) -> dict[str, Any]:
     inviter = served_invite_member()()
     if await _still_held(inviter, ctx, invitation):  # released too early: it waits for the next release
         return {"delivered": False}
+    if invitation.role == "owner":  # with ORGANIZATION_OWNERS=one and an owner already, it could not be accepted
+        try:
+            await check_owner_free(organization_id)
+        except InvalidInput:
+            invitation.delivery_failure = "owner_taken"
+            await invitation.save()
+            return {"delivered": False}
     try:
         await deliver(ctx, inviter, invitation, organization)
     except DeliveryRefused as refused:  # raised by `before_delivery`, before Bast wrote anything

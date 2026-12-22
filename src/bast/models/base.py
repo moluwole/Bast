@@ -46,7 +46,7 @@ from bast._naming import pluralize, snake_case
 from bast.errors import ConfigurationError, NotFound
 from bast.models import registry
 from bast.modules import FEATURES
-from bast.models.ddl import add_table_schema
+from bast.models.ddl import add_switched_off_index, add_table_schema
 from bast.models.inheritance import (
     AbstractDeclaration,
     Entry,
@@ -1027,7 +1027,8 @@ def build_table(model: type[Model], metadata: MetaData, *, organization_owners: 
     app's extensions (`bast.models.extensions`) add their columns after the model's own fields, their database
     defaults (`extension_server_defaults`), and their indexes and checks after the model's own. With
     `organization_owners` "one", a model's private `_bast_one_owner_index` (`Membership`'s) is added too: on MySQL
-    and MariaDB, which have no partial indexes, it gets the CASE form (`bast.models.ddl`).
+    and MariaDB, which have no partial indexes, it gets the CASE form (`bast.models.ddl`); with "many" it is kept
+    aside (`bast.models.ddl.switched_off_indexes`), so a migration drops it from a database made with "one".
     Only `organization_id`, when the `organizations` feature that its field requires is off, is left out of a set (a set left empty
     is a `ConfigurationError`); any other column the features leave out fails as an unknown column.
     On SQLite the table is AUTOINCREMENT: without it SQLite hands out a deleted row's id again, and stored
@@ -1085,6 +1086,8 @@ def build_table(model: type[Model], metadata: MetaData, *, organization_owners: 
         schema = replace(schema, indexes=(*schema.indexes, one_owner))
         case_form = frozenset({str(one_owner.name)})
     add_table_schema(model.__name__, table, schema, kept, tenant=info.tenant, case_form=case_form)
+    if one_owner is not None and organization_owners != "one":  # a database made with "one" may still have it
+        add_switched_off_index(model.__name__, table, one_owner, kept, tenant=info.tenant, case_form=True)
     return table
 
 

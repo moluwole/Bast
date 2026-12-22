@@ -56,7 +56,7 @@ from sqlalchemy.sql.schema import ColumnCollectionConstraint
 from sqlalchemy.types import TypeEngine
 
 from bast.database.dialect import _ddl_warning as ddl_warning  # pyright: ignore[reportPrivateUsage]
-from bast.models.ddl import schema_object, table_schema_of
+from bast.models.ddl import schema_object, switched_off_indexes, table_schema_of
 from bast.models.table_schema import Trigger, statements
 from bast.models.fields import (
     ID_TYPE,
@@ -1399,15 +1399,21 @@ def compare_table_schema(autogen_context: Any, upgrade_ops: Any, schemas: Any) -
             tables[table.name] = (table, found[0], found[1])
     if not tables:
         return PriorityDispatchResult.CONTINUE
+    switched_off = {name: switched_off_indexes(table) for name, (table, _, _) in tables.items()}
     managed = {
         name: {str(index.name) for index in table.indexes if schema_object(index) is not None}
         | {str(c.name) for c in table.constraints if schema_object(c) is not None}
+        | {str(index.name) for _, index in switched_off[name]}
         | set(schema.external)
         for name, (table, _, schema) in tables.items()
     }
     # MariaDB keeps a case-form index on an invisible column of the index's name, which Alembic reflects: not a drop.
     hidden = {
-        name: {str(index.name) for index in table.indexes if (found := schema_object(index)) and found.case_form}
+        name: {
+            str(index.name)
+            for index in (*table.indexes, *(index for _, index in switched_off[name]))
+            if (found := schema_object(index)) and found.case_form
+        }
         for name, (table, _, _) in tables.items()
     } if database == "mariadb" else {}
     upgrade_ops.ops = _strip(upgrade_ops.ops, managed, hidden)
@@ -1449,8 +1455,14 @@ def compare_table_schema(autogen_context: Any, upgrade_ops: Any, schemas: Any) -
                 added.append(_reflected_check_drop(name, database, check_name, sqltext))
         declared_indexes = {str(index.name) for index in table.indexes}
         unread = {} if new else _unread_indexes(connection, inspector, name)
+        off = {str(index.name) for _, index in switched_off[name]}
         for index_name, create_sql in sorted(unread.items()):
-            if index_name in declared_indexes or index_name in schema.external or (name, index_name) in dropped_by_alembic:
+            if (
+                index_name in declared_indexes
+                or index_name in off
+                or index_name in schema.external
+                or (name, index_name) in dropped_by_alembic
+            ):
                 continue
             if _PLAIN_NAME.fullmatch(index_name) is None:
                 warnings.warn(
@@ -1469,6 +1481,9 @@ def compare_table_schema(autogen_context: Any, upgrade_ops: Any, schemas: Any) -
             if schema_object(index) is not None and str(index.name) not in indexes:
                 if autogen_context.run_object_filters(index, index.name, "index", False, None):
                     added.append(_index_ops(table, index))
+        for shadow, index in switched_off[name]:  # a setting turned it off: Bast's drop, and the downgrade's create
+            if str(index.name) in indexes and str(index.name) not in declared_indexes:
+                added.append(_index_ops(shadow, index).reverse())
         for trigger in schema.triggers:
             if trigger.name not in triggers:
                 added.append(_trigger_ops(model, table, trigger))

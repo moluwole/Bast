@@ -19,7 +19,7 @@ from weakref import WeakKeyDictionary
 from dataclasses import dataclass
 from typing import Any, Final
 
-from sqlalchemy import CheckConstraint, ColumnElement, Index, Table, event, func
+from sqlalchemy import CheckConstraint, ColumnElement, Index, MetaData, Table, event, func
 from sqlalchemy.dialects import mssql
 from sqlalchemy.engine import Connection, Dialect
 from sqlalchemy.exc import CompileError
@@ -28,6 +28,7 @@ from sqlalchemy.schema import CreateIndex, DropIndex
 from sqlalchemy.sql.compiler import DDLCompiler, SQLCompiler
 
 from bast.errors import ConfigurationError
+from bast.models.table_schema import Index as TableIndex
 from bast.models.table_schema import Lower, TableSchema, check_name_length, sql_text, statements
 
 _OBJECTS: Final["WeakKeyDictionary[Any, SchemaObject]"] = WeakKeyDictionary()
@@ -44,6 +45,37 @@ def schema_object(item: Any) -> "SchemaObject | None":
 def table_schema_of(table: Table) -> "tuple[str, TableSchema] | None":
     """`(model name, TableSchema)` of a table built with a model's table-level schema, or None."""
     return _TABLES.get(table)
+
+
+_SWITCHED_OFF: Final["WeakKeyDictionary[Table, tuple[tuple[Table, Index], ...]]"] = WeakKeyDictionary()
+
+
+def switched_off_indexes(table: Table) -> tuple[tuple[Table, Index], ...]:
+    """The indexes a setting leaves off `table` (`ORGANIZATION_OWNERS=many` leaves Membership's one-owner index),
+    each on a copy of the table in a metadata of its own: a migration that finds one in the database drops it with
+    Bast's statements for each database, and its downgrade creates it again (`bast.models.migrate`)."""
+    return _SWITCHED_OFF.get(table, ())
+
+
+def add_switched_off_index(
+    model: str,
+    table: Table,
+    declared: "TableIndex",
+    kept: Callable[[tuple[str, ...], str], tuple[str, ...]],
+    *,
+    tenant: bool,
+    case_form: bool,
+) -> None:
+    """Record `declared` as an index a setting leaves off `table` (`switched_off_indexes`), built as
+    `add_table_schema` would build it on the table."""
+    name = str(declared.name)
+    shadow = table.to_metadata(MetaData())
+    add_table_schema(
+        model, shadow, TableSchema(indexes=(declared,)), kept, tenant=tenant,
+        case_form=frozenset({name}) if case_form else frozenset(),
+    )
+    index = next(index for index in shadow.indexes if index.name == name)
+    _SWITCHED_OFF[table] = (*_SWITCHED_OFF.get(table, ()), (shadow, index))
 
 _DATABASE_NAMES: Final = {
     "postgresql": "PostgreSQL",

@@ -424,9 +424,10 @@ whatever the state of the user's account. A soft-deleted (removed) owner members
 Bast's own writes refuse a second owner before the database does, with 422, "This organization already has an
 owner", and the detail code `owner_taken`:
 
-- inviting someone as `owner` (details: `role`): such an invitation could never be accepted;
+- inviting someone as `owner`, or resending such an invitation (details: `role`): it could never be accepted.
+  A held `owner` invitation that a release reaches stays held, with `delivery_failure` `owner_taken`;
 - accepting an `owner` invitation made before the setting was on (details: `token`); the invitation stays open,
-  so you can cancel it;
+  so you can cancel it. Someone who is already a member accepts it and keeps their membership as it is;
 - `add_member(..., role="owner")`, a new member or a restored one, and saving a `Membership` with role `owner`
   (details: `role`), from your code or `panther users:grant --organization`. The owner's own row
   saves as before.
@@ -434,6 +435,9 @@ owner", and the detail code `owner_taken`:
 Two writes that race past these checks meet the index, and the one it refuses gets the same answer (details:
 `role`), on every database. So does any other write through Bast's models, such as a bulk update that makes a
 second owner.
+
+Until the migration below has run, only these checks hold. An organization that already has two owners then has
+every save of an owner's membership refused, its owners' own included, until it has one.
 
 `Register` still makes the registrant the owner of their new organization. Bast has no action yet to hand
 ownership to another member (ClickUp 17tnw2bvqu6); until it does, change the owner from a script, in one
@@ -446,6 +450,14 @@ panther migration:create -m "one owner per organization"
 panther migration:run
 ```
 
+`panther organizations:backfill` writes the organizations tables without the index, whatever the setting: after
+`migration:run`, make and run the migration above to add it. The backfill makes every user with the app-wide role
+`owner` an owner of the one organization, so give that role to a single user first:
+
+```sql
+SELECT user_id FROM user_roles WHERE role = 'owner';
+```
+
 The upgrade fails if an organization already has two live owners. Find them first, and give each one a single
 owner:
 
@@ -455,7 +467,8 @@ WHERE role = 'owner' AND is_deleted = false  -- 0 on SQLite, MySQL, MariaDB and 
 GROUP BY organization_id HAVING COUNT(*) > 1;
 ```
 
-The rollback removes the index (and, on MariaDB, its column).
+The rollback removes the index (and, on MariaDB, its column). Turning the setting off writes a migration that
+drops it on each database, and that migration's rollback puts it back.
 
 ### Suspending members
 

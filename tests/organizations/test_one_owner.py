@@ -493,3 +493,90 @@ async def _raw_membership_save(user_id: int, org_id: int) -> None:
 
     membership = Membership(user_id=user_id, organization_id=org_id, role="admin")
     await Model.save(membership)  # the plain model save: the unique key refuses it
+
+
+# --- review round 1 ---------------------------------------------------------------------------------------
+
+
+async def _owner_invitation(org_id: int, email: str, token: str, **fields: Any) -> int:
+    from datetime import UTC, datetime, timedelta
+
+    from bast.auth.tokens import hash_token
+    from bast.organizations import Invitation
+
+    values: dict[str, Any] = {"expires_at": datetime.now(UTC) + timedelta(days=1), "delivery_status": "sent", **fields}
+    async with context(actor=SYSTEM, org=None):
+        invitation = Invitation(organization_id=org_id, email=email, role="owner", token_hash=hash_token(token), **values)
+        await invitation.save()
+        return invitation.id
+
+
+async def test_a_missing_organization_is_not_owner_taken(one_owner: Database) -> None:
+    other = await _user("other@example.com")
+    with pytest.raises(InvalidInput) as refused:
+        async with context(actor=SYSTEM, org=None):
+            await Membership(user_id=other, role="member").save()  # pyright: ignore[reportCallIssue]
+    assert "owner" not in str(refused.value)
+
+
+async def test_resending_an_owner_invitation_is_refused(one_owner: Database) -> None:
+    from bast.organizations import ResendInvitation
+    from tests.auth.test_auth_actions import outbox, run, user_actor
+
+    owner_id, org_id = await _owned_org()
+    invitation_id = await _owner_invitation(org_id, "heir@example.com", "heir-token")
+    with pytest.raises(InvalidInput) as refused:
+        await run(ResendInvitation, {"invitation_id": invitation_id}, actor=user_actor(owner_id, "owner"), org=org_id)
+    _owner_taken(refused.value, "role")
+    assert all("heir@example.com" not in message.to for message in outbox())
+
+
+async def test_a_released_owner_invitation_stays_held_with_owner_taken(one_owner: Database) -> None:
+    from bast.organizations import Invitation
+    from bast.organizations.actions import deliver_held
+    from tests.auth.test_auth_actions import outbox
+
+    _, org_id = await _owned_org()
+    invitation_id = await _owner_invitation(org_id, "heir@example.com", "heir-token", delivery_status="held", expires_at=None)
+    async with context(actor=SYSTEM, org=org_id) as ctx:
+        assert await deliver_held(ctx, invitation_id) == {"delivered": False}
+    async with context(actor=SYSTEM, org=None):
+        invitation = await Invitation.where(id=invitation_id).first_or_fail()
+        assert (invitation.delivery_status, invitation.delivery_failure) == ("held", "owner_taken")
+    assert all("heir@example.com" not in message.to for message in outbox())
+
+
+async def test_a_live_member_accepts_an_owner_invitation_and_keeps_their_role(one_owner: Database) -> None:
+    from bast.organizations import AcceptInvitation, Invitation
+    from tests.auth.test_auth_actions import PASSWORD, run
+
+    _, org_id = await _owned_org()
+    async with context(actor=SYSTEM, org=None):
+        user = User(email="clerk@example.com", password_hash="x", name="Clerk")
+        await user.save()
+        await Membership(user_id=user.id, organization_id=org_id, role="clerk").save()
+    from bast.auth.passwords import hash_password
+
+    async with context(actor=SYSTEM, org=None):
+        stored = await User.where(id=user.id).first_or_fail()
+        stored.password_hash = hash_password(PASSWORD)
+        await stored.save()
+    invitation_id = await _owner_invitation(org_id, "clerk@example.com", "clerk-token")
+    await run(AcceptInvitation, {"token": "clerk-token", "password": PASSWORD})
+    async with context(actor=SYSTEM, org=None):
+        assert (await Membership.where(user_id=user.id).first_or_fail()).role == "clerk"
+        assert (await Invitation.where(id=invitation_id).first_or_fail()).accepted_at is not None
+
+
+def test_the_search_suite_keeps_one_owner_on() -> None:
+    from bast.testing.search import _isolated  # pyright: ignore[reportPrivateUsage]
+
+    features = frozenset(ALL_FEATURES)
+    try:
+        registry.configure(features=features, organization_owners="one")
+        with _isolated():
+            pass
+        assert registry.configured_organization_owners() == "one"
+        assert ONE_OWNER_INDEX in _membership_index_names()
+    finally:
+        registry.configure(features=features)

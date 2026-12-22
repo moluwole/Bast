@@ -209,7 +209,8 @@ class Invitation(Model):
     """An invitation to join an organization with a role; only the sha256 hex of the token is stored.
 
     Its mail's state is `delivery_status` (`DeliveryStatus`), with `delivery_failure` (`mail`, `stale` as
-    `ListInvitations` shows it, or an app's `DeliveryRefused` reason). `deliveries` counts the tokens minted so far:
+    `ListInvitations` shows it, `owner_taken` for a held owner invitation a release found with
+    `ORGANIZATION_OWNERS=one` and an owner already, or an app's `DeliveryRefused` reason). `deliveries` counts the tokens minted so far:
     each delivery mints a new one (the old link stops working) and its receipt carries the count, so a receipt for
     an older delivery changes nothing. `expires_at` is NULL until the mail is handed over (held), or until it is sent
     (`INVITATION_EXPIRY_STARTS=sent`); an invitation with no expiry cannot be accepted."""

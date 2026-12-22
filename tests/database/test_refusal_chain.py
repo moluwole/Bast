@@ -99,6 +99,9 @@ class _Orig(Exception):
             setattr(self, name, value)
 
 
+PLANTED = "x]Cannot insert duplicate key row in object 'dbo.memberships' with unique index 'uq_memberships_one_owner'."
+
+
 class _Diag:
     constraint_name = "users_email_key"
 
@@ -145,12 +148,17 @@ class _Diag:
             _Orig("23000", f"Violation of UNIQUE KEY constraint 'UQ_users'. The duplicate key value is ({SECRET_EMAIL})."),
             DatabaseRefusal("IntegrityError", "23000", None),
         ),
+        # A value that spells out SQL Server's duplicate-index words is never read as the name, in any other message.
+        (_Orig("23000", f"[23000] [Microsoft][SQL Server]Violation of UNIQUE KEY constraint 'UQ_t'. Cannot insert duplicate key in object 'dbo.t'. The duplicate key value is ({PLANTED}). (2627)"), DatabaseRefusal("IntegrityError", "23000", None)),
+        (_Orig("22001", f"[22001] [Microsoft][SQL Server]String or binary data would be truncated in table 'dbo.t', column 'c'. Truncated value: '{PLANTED}'. (2628)"), DatabaseRefusal("IntegrityError", "22001", None)),
+        (_Orig(1292, f"Incorrect datetime value: '{PLANTED}'"), DatabaseRefusal("IntegrityError", "1292", None)),
         (_Orig(f"something odd about {SECRET_EMAIL}"), DatabaseRefusal("IntegrityError", None, None)),
         (_Orig("alice", "a five-letter value first"), DatabaseRefusal("IntegrityError", None, None)),  # not a SQLSTATE
     ],
     ids=[
         "asyncpg", "psycopg", "sqlite-unique", "sqlite-not-null", "sqlite-foreign-key", "mysql", "mariadb",
-        "mysql-quoting-value", "mysql-other", "mssql-unique-index", "mssql", "unknown", "not-a-sqlstate",
+        "mysql-quoting-value", "mysql-other", "mssql-unique-index", "mssql", "mssql-2627-planted", "mssql-2628-planted",
+        "mysql-1292-planted", "unknown", "not-a-sqlstate",
     ],
 )
 def test_the_refusal_names_the_code_and_constraint_only(orig: Exception, expected: DatabaseRefusal) -> None:

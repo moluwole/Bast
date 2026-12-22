@@ -1055,7 +1055,7 @@ def build_table(model: type[Model], metadata: MetaData) -> Table:
         # A tenant model's public id is unique across the whole table: its column's own key (`_columns`).
         if spec.unique and (spec.nullable or (info.tenant and spec.name != info.public_id)):
             keys.append(("organization_id", spec.name) if info.tenant else (spec.name,))
-    # Every class's own, nearest last: composed mixins (`SoftDelete`, `TestFlag`) each add theirs.
+    # Every class's own, nearest last: composed mixins (`SoftDelete`) each add theirs.
     server_defaults: dict[str, str] = {
         name: value
         for klass in reversed(model.__mro__)

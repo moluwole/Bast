@@ -32,7 +32,7 @@ if TYPE_CHECKING:
     from bast._action_chain import ActionMiddleware, CallNext
     from bast._after_actions import AfterAction, Finished
     from bast.middleware import ActionCall, Middleware
-    from bast.models import ChangeLogged, Check, HasMany, Index, Lower, Model, SoftDelete, TestFlag, Trigger, field
+    from bast.models import ChangeLogged, Check, HasMany, Index, Lower, Model, SoftDelete, Trigger, field
     from bast.models.query import Page, Q, Query
     from bast.output_types import graphql_name
     from bast.notifications import InAppContent, MailContent, Notification, notify
@@ -95,7 +95,6 @@ _EXPORTS: Final[dict[str, str]] = {
     "Settings": "bast.settings",
     "SoftDelete": "bast.models",
     "ChangeLogged": "bast.models",
-    "TestFlag": "bast.models",
     "Trigger": "bast.models",
     "Unauthenticated": "bast.errors",
     "Upload": "bast.uploads",
@@ -195,7 +194,6 @@ __all__ = [
     "Schedule",
     "Settings",
     "SoftDelete",
-    "TestFlag",
     "Trigger",
     "Unauthenticated",
     "Upload",

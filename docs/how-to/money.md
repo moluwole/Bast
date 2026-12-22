@@ -236,10 +236,10 @@ app only in a later Bast release.
 ```python
 from bast.validation import clean_phone_number
 
-number, problems = clean_phone_number("+234 801 234 5678")
-assert (number, problems) == ("+2348012345678", [])
+number, problems = clean_phone_number("+1 202 555 0143", field="phone")
+assert (number, problems) == ("+12025550143", [])
 
-number, problems = clean_phone_number("0801 234 5678")
+number, problems = clean_phone_number("(202) 555-0143", field="phone")
 assert problems[0].code == "INVALID_PHONE_NUMBER"
 ```
 

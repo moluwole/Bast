@@ -31,8 +31,10 @@ never set them no longer starts.
   `rate_limits` and email verification needs `mail`, then set `EMAIL_VERIFICATION` (`optional` or `required`),
   `LOGIN_LOCKOUT_ATTEMPTS` and `SESSION_MAX_AGE`. **Or opt out by name:** list each protection the app leaves off
   on purpose in `AUTH_PROTECTIONS_OFF` (`EMAIL_VERIFICATION`, `LOGIN_LOCKOUT_ATTEMPTS`, `SESSION_MAX_AGE`); start-up
-  logs a warning for each. Every `panther` command that builds the app is refused the same way, so a deploy
-  step that runs `panther migration:run` or `panther key:rotate` needs the settings too.
+  logs a warning for each. Each is required only while the app serves a Bast action it guards: an app that switches
+  off `register`, every action that checks a password or `refresh` needs fewer or none. Every `panther` command
+  that builds the app is refused the same way, so a deploy step that runs `panther migration:run` or
+  `panther key:rotate` needs the settings too.
 - On a developer's machine, set `APP_ENV=local` in `.env`. A project from `panther new` has it already in new
   projects; add it to an older project's `.env` (never to what you deploy).
 - Test suites on the `bast_settings` fixture need nothing for the apps it builds: it sets `APP_ENV=test`. A suite
@@ -271,7 +273,7 @@ and `expires_at` becomes nullable.
 
 See [Delivery, resend and cancel](docs/features/organizations.md#delivery-resend-and-cancel).
 
-### Soft delete, `TestFlag` and `DELETE_MODE`
+### Soft delete and `DELETE_MODE`
 
 **Likelihood of impact: none** for an app that does not inherit `SoftDelete`. **Low** for an app that adopts it.
 A model without the mixin hard-deletes as before, whatever `DELETE_MODE` says.
@@ -279,9 +281,11 @@ A model without the mixin hard-deletes as before, whatever `DELETE_MODE` says.
 - Adding `SoftDelete` to a model changes nothing its doors' delete does until you set `DELETE_MODE=soft`. Under
   `hard`, the default, `delete()` and the doors still remove the row. Under `soft`, a delete marks the row deleted
   instead of removing it, and every read then hides it. `soft_delete()` and `restore()` work under either.
-- Adding `SoftDelete` or `TestFlag` to a model whose table already has rows needs a migration: a `NOT NULL` column
-  with a false server default, so existing rows become live, real rows. Run `panther migration:create` and
-  `panther migration:run`.
+- Adding `SoftDelete` to a model whose table already has rows needs a migration: a `NOT NULL` column with a false
+  server default, so existing rows become live rows. Run `panther migration:create` and `panther migration:run`.
+- Bast has no `TestFlag` mixin. If your models need an `is_test` flag, declare it on your own abstract base:
+  `is_test: bool = False`. Adding it to a table that already has rows needs a database default in the revision,
+  `server_default=sa.false()`, because a field of your own gets none.
 - A plain `unique=True` value stays taken after a soft delete. To reuse it, declare a partial unique `Index`
   (PostgreSQL, SQLite and SQL Server). On MySQL and MariaDB a unique value held by a deleted row can never be
   reused.
@@ -589,9 +593,14 @@ or changed that would not have been, so it fails closed. If you rely on such a k
   stops at start-up with `GraphQL type name clash: UserError`. Bast's type is only in the schema when a
   result uses it. Use Bast's, or rename yours with `bast.graphql_name`.
 - **Your own problem and payload helpers can be replaced.** An app that wrote its own codes enum, `Problem`
-  and `UserError` (a `problems.py` or `payloads.py`) can subclass `bast.ErrorCodes` with only the codes Bast
-  does not share, return `user_errors([...])`, and delete the rest. The GraphQL type keeps the same four
-  fields (`code: String!`, `field`, `message: String!`, `retryAfterSeconds: Int`), so clients do not change.
+  and `UserError` (a `problems.py` or `payloads.py`) can subclass `bast.ErrorCodes`, return
+  `user_errors([...])`, and delete the rest. `bast.ErrorCodes` holds only the codes Bast itself uses:
+  `INVALID_INPUT`, `INVALID_EMAIL`, `INVALID_PHONE_NUMBER` and `RATE_LIMITED`. Declare every other code your
+  app returns in your subclass, with the same text (`EMAIL_TAKEN = "EMAIL_TAKEN"`). Search your code for
+  each removed code's text as well as for `ErrorCodes.<NAME>`: a code passed as a plain string, and declared by
+  no class, fails as `internal_error` only when that problem is returned. The GraphQL
+  type keeps the same four fields (`code: String!`, `field`, `message: String!`, `retryAfterSeconds: Int`), so
+  clients do not change.
 - **A returned problem does not roll back.** As with any result you return, the action's transaction
   commits, and the call is audited as succeeded. If your old code raised to undo a write, or to leave a
   failed sign-in or a refused permission in the audit log, check before writing, or keep raising.
@@ -605,7 +614,8 @@ only to use them.
   a string (`clean_amount`), and has the ISO 4217 table (`ISO_4217`, `currency`) and `Currencies`, the
   currencies an app supports.
 - `bast.validation` has `clean_text` and `clean_phone_number`, which return `(value, problems)` for an action to
-  answer as `user_errors`.
+  answer as `user_errors`. Both take the field the problem is about, as the API spells it:
+  `clean_phone_number(phone, field="phoneNumber")`. There is no default.
 
 See [Store and check money](docs/how-to/money.md).
 

@@ -1,5 +1,6 @@
 """`UserStamps` on every door (17tnw2bu95x, G38 part 2, Task 4), on the Mayventory shape (tests/apps/stamps_doors.py):
-an abstract base composing `SoftDelete`, `TestFlag` and `UserStamps`, with a global and a tenant child.
+an abstract base composing `SoftDelete` and `UserStamps` with its own `is_test` column, with a global and a tenant
+child.
 
 - Create, update, soft delete (the generated delete under `DELETE_MODE=soft`), restore and force delete (the
   generated delete under `hard`) through REST, GraphQL, the MCP tool door, the `/realtime` WebSocket and an internal

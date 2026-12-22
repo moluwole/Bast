@@ -9,7 +9,7 @@ Anything else is internal and may change without notice.
 - [Money and validation](money-and-validation.md): `bast.money` and `bast.validation`: amounts in minor units, the currency table, and text and phone checks that return problems.
 - [Settings](settings.md): every environment variable, its default and which feature uses it.
 - [Auth](auth.md): `bast.auth`
-- [Soft delete](soft-delete.md): `SoftDelete`, `TestFlag`, the deleted-row queries, `DELETE_MODE`, the stamps (`CreatedBy`, `UserStamps`) and the built-in models.
+- [Soft delete](soft-delete.md): `SoftDelete`, the deleted-row queries, `DELETE_MODE`, the stamps (`CreatedBy`, `UserStamps`) and the built-in models.
 - [Organizations](organizations.md): `bast.organizations`
 - [Database](database.md): `bast.database`
 - [Jobs](jobs.md): `bast.jobs`

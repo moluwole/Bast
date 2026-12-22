@@ -217,7 +217,9 @@ def test_a_refused_delete_names_the_owner_role(project: Path, monkeypatch: pytes
     monkeypatch.setattr(retention, "prune", refused)
     result = invoke("audit:prune", "--older-than", "30")
     assert result.exit_code == 1
-    assert "permission denied for table bast_audit_entries" in result.output
+    # CI's MySQL and MariaDB password is `bast`, and the CLI masks the password wherever it appears: `***_audit_entries`.
+    assert "permission denied for table" in result.output
+    assert "_audit_entries" in result.output
     assert "the role that owns the tables" in result.output
     assert "Traceback" not in result.output
 

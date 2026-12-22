@@ -5,9 +5,11 @@ Nothing calls this on its own: the retention settings (`AUDIT_RETENTION_DAYS`, `
 the command's default cut-off, and an entry is deleted only when the command runs. It runs on `DATABASE_URL`, which
 should name the role that owns the tables: the app's own role keeps `INSERT` and `SELECT` only.
 
-A table is pruned by primary key. The largest id older than the cut-off is found once (ids rise with inserts), then
-ranges of `batch` ids up to it are deleted, each range in its own transaction, so no statement scans the table by
-`created_at` more than once and no transaction runs long. For a table with `triggers` (the change log's
+A table is pruned in primary-key ranges. The smallest and largest ids of the entries older than the cut-off are
+found once, then ranges of `batch` ids between them are deleted, each range in its own transaction, so no
+transaction runs long. `created_at` decides what goes: each delete also requires it before the cut-off, so an entry
+with a newer `created_at` stays whatever its id (a clock set back, rows imported with their own dates); the id range
+only bounds each statement. A batch counts once it has committed; a prune that fails after some did records them. For a table with `triggers` (the change log's
 `bast.change_log.APPEND_ONLY`) each range's transaction drops them, deletes, and recreates them with Bast's own
 statements: an app's write waits for one batch at most, and the triggers are back after every commit. PostgreSQL,
 SQLite and SQL Server roll the drop back with a failed batch (on SQLite the batch opens its transaction with `BEGIN`
@@ -190,7 +192,11 @@ async def prune(
                 # The same lost connection, often: the batch's own error is the one to raise, and the count is logged.
                 _log.exception("audit.prune on %s deleted %d entries before failing, and could not record it", table.name, deleted)
         raise
-    await _record(table.name, cutoff, deleted)
+    try:
+        await _record(table.name, cutoff, deleted)
+    except Exception:
+        _log.error("audit.prune on %s deleted %d entries, and could not record it", table.name, deleted)
+        raise
     return Pruned(table.name, cutoff, deleted)
 
 

@@ -318,6 +318,24 @@ async def test_a_sink_that_fails_on_the_failure_entry_leaves_the_batch_error(
     assert "deleted 1" in caplog.text
 
 
+async def test_a_sink_that_fails_after_a_prune_leaves_the_count_in_the_log(
+    database: Database, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from bast.hooks import get_hooks
+
+    await _seed(database, AuditEntry.__table__, [_audit_row(NOW - timedelta(days=900))])
+
+    class BrokenSink:
+        async def record(self, entry: Any) -> None:
+            raise ConnectionError("the sink is gone")
+
+    monkeypatch.setattr(get_hooks(), "audit", BrokenSink())
+    with pytest.raises(ConnectionError, match="the sink is gone"):
+        await prune_audit_log(older_than_days=365, now=NOW)
+    assert "deleted 1" in caplog.text
+    assert await _ages(AuditEntry) == []
+
+
 async def test_on_mysql_a_failed_batch_restores_the_triggers(database: Database, monkeypatch: pytest.MonkeyPatch) -> None:
     # On SQLite without its BEGIN the drop commits at once, as on MySQL: the restore after the failure is what puts
     # the triggers back.

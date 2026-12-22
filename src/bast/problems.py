@@ -187,6 +187,7 @@ class ErrorCodes(metaclass=_ErrorCodesMeta):
     """For an action that answers a pass-mode rate limit itself (`ctx.rate_limited`), in its result rather than as
     a refused request; `retry_after_seconds` carries `ctx.rate_limited.retry_after`."""
 
+
 def _is_retry(value: object) -> bool:
     return value is None or (isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= _INT_MAX)
 

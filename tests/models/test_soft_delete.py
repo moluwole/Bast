@@ -257,6 +257,7 @@ async def test_an_abstract_base_adds_its_own_column_beside_soft_delete(
     table = both.__table__
     assert not table.c["is_deleted"].nullable and table.c["is_deleted"].server_default is not None
     assert not table.c["is_test"].nullable
+    assert table.c["is_test"].server_default is None  # an app's own field gets no database default (docs say so)
     assert is_soft_delete(both)
     async with context(actor=SYSTEM, org=None):
         await both(name="sample", is_test=True).save()

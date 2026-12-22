@@ -169,10 +169,12 @@ the caller's organization raises `NotFound`.
 
 !!! warning "Some codes tell a caller whether an account exists"
     A code that says an address is registered or invited, such as an `EMAIL_TAKEN` of your own, tells the
-    caller the account exists. Put a [rate limit](../features/rate-limiting.md) on any action that returns
-    one. Answer an unknown account and a wrong password with the same code and the same message. Lock on the
-    submitted email or the caller's IP, whether or not the account exists. Or raise `Unauthenticated` for a
-    failed sign-in, as Bast's own `Login` does.
+    caller the account exists. So do Bast's own `Register` and email change, which answer a registered
+    address with `invalid_input` ("Already registered"), and a lockout, if only real accounts are ever locked.
+    Put a [rate limit](../features/rate-limiting.md) on any action that answers so. Answer an unknown account
+    and a wrong password with the same code and the same message. Lock on the submitted email or the caller's
+    IP, whether or not the account exists. Or raise `Unauthenticated` for a failed sign-in, as Bast's own
+    `Login` does.
 
 ### A problem: `Problem`
 

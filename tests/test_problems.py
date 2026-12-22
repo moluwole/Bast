@@ -42,8 +42,8 @@ def test_every_error_code_value_equals_its_name() -> None:
 
 
 def test_the_shared_codes_are_exactly_the_documented_set() -> None:
+    assert list(bast.ErrorCodes) == ["INVALID_INPUT", "INVALID_EMAIL", "INVALID_PHONE_NUMBER", "RATE_LIMITED"]
     assert set(bast.ErrorCodes) == SHARED_CODES
-    assert len(bast.ErrorCodes) == len(SHARED_CODES)
 
 
 def test_a_subclass_has_every_shared_code_and_its_own() -> None:

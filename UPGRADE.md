@@ -594,7 +594,9 @@ or changed that would not have been, so it fails closed. If you rely on such a k
   and `UserError` (a `problems.py` or `payloads.py`) can subclass `bast.ErrorCodes`, return
   `user_errors([...])`, and delete the rest. `bast.ErrorCodes` holds only the codes Bast itself uses:
   `INVALID_INPUT`, `INVALID_EMAIL`, `INVALID_PHONE_NUMBER` and `RATE_LIMITED`. Declare every other code your
-  app returns in your subclass, with the same text (`EMAIL_TAKEN = "EMAIL_TAKEN"`). The GraphQL
+  app returns in your subclass, with the same text (`EMAIL_TAKEN = "EMAIL_TAKEN"`). Search your code for
+  each removed code's text as well as for `ErrorCodes.<NAME>`: a code passed as a plain string, and declared by
+  no class, fails as `internal_error` only when that problem is returned. The GraphQL
   type keeps the same four fields (`code: String!`, `field`, `message: String!`, `retryAfterSeconds: Int`), so
   clients do not change.
 - **A returned problem does not roll back.** As with any result you return, the action's transaction

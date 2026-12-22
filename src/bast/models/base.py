@@ -300,7 +300,7 @@ class Model:
     @classmethod
     def query(cls) -> "Query[Self]":
         """A query over this model, scoped to the current context when it runs."""
-        from bast.models.query import Q, Query
+        from bast.models.query import Query
 
         if is_abstract(cls):
             raise _abstract_model_error(cls.__name__)

@@ -25,6 +25,7 @@ in mail); the database stores their sha256 hashes, and passwords only as argon2 
 import asyncio
 import logging
 import re
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from functools import cache
 from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Final, cast
@@ -33,7 +34,7 @@ from pydantic import AfterValidator, Field, StringConstraints
 from sqlalchemy import CursorResult, Select, delete, or_, select, update
 from sqlalchemy.exc import IntegrityError
 
-from bast.actions import Action, ActionSpec, override_of
+from bast.actions import Action, ActionSpec, ExtraInput, extra_of, override_of
 from bast.database.dialect import for_update
 from bast.auth import lockout
 from bast.auth.models import (
@@ -56,7 +57,7 @@ from bast.auth.tokens import (
     new_opaque_token,
     new_session_id,
 )
-from bast._context import Actor, Context, system
+from bast._context import Actor, Context, child_context, system
 from bast._redaction import SecretText
 from bast._naming import slugify
 from bast._address import check_address
@@ -443,15 +444,20 @@ async def _unique_slug(name: str) -> str:
 # --- registration, login, refresh, logout --------------------------------------------------------
 
 
-async def _create_user(email: str, password: str, name: str) -> User:
+async def _create_user(
+    email: str, password: str, name: str, before_save: Callable[[User], Awaitable[None]] | None = None
+) -> User:
     """A new account, stored unverified when `EMAIL_VERIFICATION` is on (`_registered` then mails the link). The
-    password policy runs first, against the inputs: it needs no database."""
+    password policy runs first, against the inputs: it needs no database. `before_save` (an override's
+    `new_account` hook) gets the unsaved account after Bast's checks, just before it is saved."""
     await check_new_password(password, User(email=email, name=name))
     if await email_holder(email) is not None:  # a soft-deleted user's address stays taken
         raise InvalidInput(EMAIL_TAKEN, details={"email": FieldError(code="already_registered", message="Already registered")})
     user = User(email=email, password_hash=await hash_new_password(password), name=name)
     if get_settings().email_verification != "off":
         user.email_verified = False
+    if before_save is not None:
+        await before_save(user)
     # A registration racing this one for the address passes the check too, and the unique `users.email` refuses
     # the loser's insert: its only unique column, so an IntegrityError here is that one (same answer as the check),
     # or `ck_users_email_lower` (`refused_address`), told apart where the driver names the constraint.
@@ -486,6 +492,41 @@ async def _registered(user: User) -> dict[str, Any]:
     return await _issue_tokens(user, session_expires_at=session_cap(False))
 
 
+def _register_hooks[A: Action](action: A) -> A | None:
+    """`action` when it is an app's override of a register built-in, whose hooks then run; None for the built-in."""
+    return action if override_of(type(action)) is not None else None
+
+
+def _new_account_hook(
+    flow: "Register | RegisterWithoutOrganizations | None", ctx: Context, extra: ExtraInput
+) -> Callable[[User], Awaitable[None]] | None:
+    """The override's `new_account` hook as `_create_user` calls it; None for the built-in."""
+    if flow is None:
+        return None
+    hooked = flow
+
+    async def before_save(user: User) -> None:
+        await hooked.new_account(ctx, user, extra)
+
+    return before_save
+
+
+async def _run_created(
+    flow: "Register",
+    ctx: Context,
+    user: User,
+    organization: "Organization",
+    membership: "Membership",
+    extra: ExtraInput,
+) -> None:
+    """The `created` hook in a child context of the new organization, acting as its owner. The action's audit entry
+    then records that organization."""
+    owner = Actor(type="user", id=str(user.id), roles=frozenset({membership.role}))
+    ctx.audit_organization_id = organization.id
+    async with child_context(ctx, actor=owner, organization_id=organization.id) as scoped:
+        await flow.created(scoped, user, organization, membership, extra)
+
+
 class Register(Action):
     """Create an account and a new organization owned by it; returns access and refresh tokens.
 
@@ -497,20 +538,45 @@ class Register(Action):
     """
 
     __bast_switch__ = "register"
+    __bast_hooks__: ClassVar[tuple[str, ...]] = ("new_account", "created")
 
     policy = "public"
     requires = ("auth", "organizations")
     path = "/auth/register"
+
+    async def new_account(self, ctx: Context, user: User, extra: ExtraInput) -> None:
+        """Hook: after Bast's checks (the password policy, the address not taken), before the account is saved:
+        `user` is unsaved (`user.id` is None), so set its extension fields here, or raise to refuse. `ctx` is the
+        public action's, in no organization."""
+
+    async def created(
+        self,
+        scoped: Context | None,
+        user: User,
+        organization: "Organization | None",
+        membership: "Membership | None",
+        extra: ExtraInput,
+    ) -> None:
+        """Hook: after Bast wrote the account (and, for `Register`, the organization and its owner membership),
+        before the verification mail is queued and the tokens are issued. `scoped` is a context in the new
+        organization, acting as `user` with the owner role and sharing the action's transaction: write the app's
+        tenant rows through it. For `RegisterWithoutOrganizations`, `scoped`, `organization` and `membership` are
+        None."""
 
     async def handle(
         self, ctx: Context, email: Email, password: NewPassword, name: Name, organization_name: Name
     ) -> dict[str, Any]:
         from bast.organizations.models import Membership, Organization
 
-        user = await _create_user(email, password, name)
+        flow = _register_hooks(self)
+        extra = extra_of(self)
+        user = await _create_user(email, password, name, _new_account_hook(flow, ctx, extra))
         organization = Organization(name=organization_name, slug=await _unique_slug(organization_name))
         await organization.save()
-        await Membership(user_id=user.id, organization_id=organization.id, role="owner").save()
+        membership = Membership(user_id=user.id, organization_id=organization.id, role="owner")
+        await membership.save()
+        if flow is not None:
+            await _run_created(flow, ctx, user, organization, membership, extra)
         return {**await _registered(user), "organization_id": shown_id(organization)}
 
 
@@ -525,6 +591,7 @@ class RegisterWithoutOrganizations(Action):
     """
 
     __bast_switch__ = "register"
+    __bast_hooks__: ClassVar[tuple[str, ...]] = ("new_account", "created")
 
     policy = "public"
     requires = ("auth",)
@@ -532,8 +599,16 @@ class RegisterWithoutOrganizations(Action):
     path = "/auth/register"
     graphql_name = "register"
 
+    # The same hooks as Register's (`scoped`, `organization` and `membership` are None here: no organization).
+    new_account = Register.new_account
+    created = Register.created
+
     async def handle(self, ctx: Context, email: Email, password: NewPassword, name: Name) -> dict[str, Any]:
-        user = await _create_user(email, password, name)
+        flow = _register_hooks(self)
+        extra = extra_of(self)
+        user = await _create_user(email, password, name, _new_account_hook(flow, ctx, extra))
+        if flow is not None:
+            await flow.created(None, user, None, None, extra)
         return await _registered(user)
 
 
@@ -978,6 +1053,8 @@ KeyId = Annotated[int, Field(ge=1, le=BIGINT_MAX)]
 database error."""
 
 if TYPE_CHECKING:
+    from bast.organizations.models import Membership, Organization
+
     ApiKeyId = Any
 else:
     ApiKeyId = model_ref("ApiKey", key=KeyId)

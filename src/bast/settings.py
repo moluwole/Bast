@@ -204,6 +204,11 @@ class Settings(BaseSettings):
     """What a lockout counts (`LOGIN_LOCKOUT_BY`): `email_and_address`, per email and client address, with an
     email-only ceiling of four times `LOGIN_LOCKOUT_ATTEMPTS` (a stranger at one address can lock only that
     address out); `email`, per email alone (anyone can then keep a known address locked out)."""
+    register_organization: Literal["required", "off"] = "required"
+    """What `register` does with the `organizations` feature on (`REGISTER_ORGANIZATION`): `required` (the default)
+    serves `Register`, which takes `organization_name` and creates the organization and its owner membership; `off`
+    serves the user-only `RegisterWithoutOrganizations` under the same name, path and GraphQL field, for apps whose
+    onboarding creates the organization later. No effect without `organizations` (sign-up is user-only then)."""
     email_verification: Literal["off", "optional", "required"] = "off"
     """Email verification (`EMAIL_VERIFICATION`, the `auth` feature with `mail`): `off`; `optional` (a
     verification email is sent, nothing is blocked); `required` (an unverified user cannot sign in)."""

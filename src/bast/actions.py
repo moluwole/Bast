@@ -236,7 +236,7 @@ _SEALED: Final = (
 pipeline relies on, and every attribute the spec is read from. Checked across the whole MRO (`inspect.getattr_static`),
 so a mixin placed before the built-in cannot replace one either."""
 
-_OVERRIDABLE: Final = "InviteMember, AcceptInvitation or Login"
+_OVERRIDABLE: Final = "InviteMember, AcceptInvitation, Login, Register or RegisterWithoutOrganizations"
 _ABSENT: Final = object()
 
 
@@ -682,8 +682,13 @@ def _feature_names(cls: type[Action], attribute: str) -> tuple[str, ...]:
     return cast(tuple[str, ...], names)
 
 
-def runs_with(spec: ActionSpec, features: frozenset[str]) -> bool:
-    """Whether an app with `features` serves `spec`: its `requires` are on and its `excluded_by` are off."""
+def runs_with(spec: ActionSpec, features: frozenset[str], *, register_user_only: bool = False) -> bool:
+    """Whether an app with `features` serves `spec`: its `requires` are on and its `excluded_by` are off. With
+    `register_user_only` (the app's `REGISTER_ORGANIZATION=off`, decided when it is built: `Hooks.register_user_only`)
+    the two `register` built-ins and their overrides are matched as if `organizations` were off, so sign-up serves
+    the user-only one."""
+    if register_user_only and spec.switch == "register":
+        features = features - {"organizations"}
     return set(spec.requires) <= features and not set(spec.excluded_by) & features
 
 

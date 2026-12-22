@@ -31,6 +31,7 @@ from functools import cache
 from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Final, cast
 
 from pydantic import AfterValidator, Field, StringConstraints
+from pydantic_core import PydanticCustomError
 from sqlalchemy import CursorResult, Select, delete, or_, select, update
 from sqlalchemy.exc import IntegrityError
 
@@ -93,7 +94,7 @@ def _normalise_email(value: str) -> str:
     try:
         check_address("An email address", email, bare=True)
     except ValueError:
-        raise ValueError("Must be an email address") from None
+        raise PydanticCustomError("not_an_email", "Must be an email address") from None
     return email
 
 
@@ -102,7 +103,7 @@ def _new_email(value: str) -> str:
     Django's rule (`bast.validation.clean_email`) and the mail module's (`_normalise_email`) both accept it."""
     email, problems = clean_email(value)
     if problems:
-        raise ValueError("Must be an email address")
+        raise PydanticCustomError("not_an_email", "Must be an email address")
     return _normalise_email(email)
 
 
@@ -135,14 +136,16 @@ _ROLE_RE: Final = re.compile(r"[a-z][a-z0-9_-]{0,63}")
 
 def _printable(value: str) -> str:
     if not value.isprintable():
-        raise ValueError("Must not contain control characters or line breaks")
+        raise PydanticCustomError("not_printable", "Must not contain control characters or line breaks")
     return value
 
 
 def _role(value: str) -> str:
     role = value.lower()
     if not _ROLE_RE.fullmatch(role):
-        raise ValueError("Must be a role name: a letter, then letters, digits, '_' or '-' (at most 64)")
+        raise PydanticCustomError(
+            "not_a_role_name", "Must be a role name: a letter, then letters, digits, '_' or '-' (at most 64)"
+        )
     return role
 
 

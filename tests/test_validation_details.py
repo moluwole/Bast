@@ -68,6 +68,8 @@ def test_the_details_are_a_copy_of_what_was_given() -> None:
         {"name": {"code": "x", "message": "Required", "extra": 1}},  # an entry with another key
         {"name": {"code": "", "message": "Required"}},  # an empty code
         {"name": {"code": "x", "message": ""}},  # an empty message
+        {"name": ""},  # an empty bare message
+        {"name": ["Required", ""]},  # likewise, in a list
         {"name": {"code": 1, "message": "Required"}},  # a code that is not a str
         {"name": {"code": "x", "message": ["Required"]}},  # a message that is not a str
     ],
@@ -266,6 +268,14 @@ def test_past_the_cap_the_rest_are_counted_under_root() -> None:
     assert TOO_MANY_ERRORS == "too_many_errors"
     assert details[ROOT_FIELD] == [_e("too_many_errors", "…and 249900 more problems")]
     assert _many(101)[ROOT_FIELD] == [_e("too_many_errors", "…and 1 more problem")]
+
+
+def test_past_the_cap_a_problem_with_the_whole_input_comes_before_the_count() -> None:
+    whole: list[Any] = [{"type": "value_error", "loc": (), "msg": "Value error, Pick one"}]
+    each: list[Any] = [{"type": "int_parsing", "loc": ("xs", i), "msg": "Not a number"} for i in range(120)]
+    details = validation_details([*whole, *each], {"xs": ["a"] * 120})
+    assert len(details) == 100  # `__root__` and the first 99 items: 100 problems named, in 100 keys
+    assert details[ROOT_FIELD] == [_e("value_error", "Pick one"), _e("too_many_errors", "…and 21 more problems")]
 
 
 @pytest.mark.parametrize("via", DOORS)

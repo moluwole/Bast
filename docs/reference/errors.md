@@ -321,7 +321,7 @@ door:
 {"error":{"code":"BAD_USER_INPUT","message":"Invalid input","details":{"name":[{"code":"missing","message":"Field required"}]}}}
 ```
 
-- **Keys** are Bast's own codes. These are all of them: `unauthenticated`, `session_expired`, `forbidden`,
+- **Keys** are Bast's own error codes; the [detail codes](#detail-codes) in `details` are never renamed. These are all of them: `unauthenticated`, `session_expired`, `forbidden`,
   `not_found`, `organization_not_found`, `validation_error`, `too_large`, `unsupported_media_type`, `busy`,
   `rate_limited`, `login_locked`, `invitation_mail_limit`, `ai_limit_reached`, `ai_unavailable`, `ai_refused`, `ai_invalid_answer`, `internal_error`,
   `bad_request`, `method_not_allowed`, `unavailable`, `too_many_connections`, `conflict` and
@@ -435,7 +435,7 @@ assert name_taken_without_a_code().details == {"name": [{"code": "invalid", "mes
 
 A bare message gets the code `invalid` (`bast.errors.DEFAULT_CODE`). An entry is a `bast.errors.FieldError`:
 exactly the keys `code` and `message`, both non-empty strings. Any other shape (a list, a nested object, a
-value that is not a message, an entry with another key) is a `TypeError` where the error is built, which the
+value that is not a message, an empty message, an entry with another key) is a `TypeError` where the error is built, which the
 doors answer as `500 internal_error`. `exc.details` in your own code (a hook, a test, a job) has the same
 shape the client sees.
 
@@ -498,8 +498,12 @@ refused before it is decoded: "The JSON is nested more deeply than allowed (64 l
 ### Detail codes
 
 The codes Bast's own refusals put in `details`, besides Pydantic's error types. They are part of Bast's
-contract with clients: a code is not renamed or reused for another meaning. Every refusal from your own code
-is yours to name; `DeliveryRefused(reason)` carries your hook's `reason` as its code.
+contract with clients: a code is not renamed or reused for another meaning, and
+[`ERROR_CODES`](#renaming-basts-codes-error_codes) never touches one (it renames error codes only, so a detail
+code such as `not_found` stays as it is when the `not_found` error code is renamed). Every refusal from your own
+code is yours to name; `DeliveryRefused(reason)` carries your hook's `reason` as its code. Bast does not check the
+codes you give (only that each is a non-empty string): keep them stable and snake_case, as Bast's are, since
+clients branch on them.
 
 | Code | Meaning |
 | --- | --- |
@@ -507,6 +511,9 @@ is yours to name; `DeliveryRefused(reason)` carries your hook's `reason` as its 
 | `too_many_errors` | Under `__root__`: how many problems past the first 100 were not named. |
 | `missing` | A required value was not sent (also Pydantic's type), such as the password and name that create an account from an invitation. |
 | `decimal_too_long` | A `Decimal` longer, written out, than Bast takes. |
+| `bigint_type` | Not a `BigInt`: a boolean, a float, or a string that is not base-10 digits. |
+| `bigint_range` | A `BigInt` outside 64 bits, as a signed integer. |
+| `int32_range` | An `Int32` outside 32 bits, as a signed integer. |
 | `sent_more_than_once` | A query parameter or multipart part was sent more than once. |
 | `given_by_url` | The record's id is in the URL, so the body must not send it. |
 | `duplicate_header` | A header that is read once was sent more than once. |
@@ -517,6 +524,8 @@ is yours to name; `DeliveryRefused(reason)` carries your hook's `reason` as its 
 | `public_id` | Not a valid public id of the model, or a primary key where a public id is shown. |
 | `not_found` | No record of the model with this id. |
 | `not_an_email` | Not an email address. |
+| `not_printable` | A name holding a control character or a line break. |
+| `not_a_role_name` | Not a role name: a letter, then letters, digits, `_` or `-`, at most 64. |
 | `already_registered` | An account with this email address exists. |
 | `invalid_or_expired` | The token (a reset, verification or invitation token) is not valid or has expired. |
 | `wrong_password` | The password given is not the account's. |
@@ -534,6 +543,7 @@ is yours to name; `DeliveryRefused(reason)` carries your hook's `reason` as its 
 | `already_accepted` | The invitation has been accepted. |
 | `cancelled` | The invitation has been cancelled. |
 | `not_open` | The invitation has been accepted or cancelled. |
+| `limit` | An invitation's mail was refused by the invitation mail cap (`invitation_mail_limit`). |
 | `held` | The invitation is held until the app releases it. |
 | `last_owner` | The organization's last owner cannot be removed. |
 | `cannot_remove_self` | You cannot remove yourself. |

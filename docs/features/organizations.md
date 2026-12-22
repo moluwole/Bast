@@ -610,8 +610,10 @@ class ShopInvite(InviteMember, override=True):
 
 Every hook runs inside the action's transaction. To refuse, raise `InvalidInput`, `PolicyDenied`, `NotFound` or
 `Busy`: everything rolls back, Bast's own writes included, and no mail goes out. A delivery hook may instead raise
-`DeliveryRefused(reason)` (a reason of up to 64 characters, such as `daily_cap`): on invite and resend it refuses the
-action like `InvalidInput` (`422` on `email`, "The invitation could not be delivered now" unless you pass a message);
+`DeliveryRefused(reason)` (a snake_case reason of up to 64 characters, such as `daily_cap`; any other is a
+`ValueError`): on invite and resend it refuses the action like `InvalidInput` (`422` on `email`, "The invitation
+could not be delivered now" unless you pass a message), and the reason is the code of the `email` entry, so the
+caller sees it: name the rule, never a fact about the recipient;
 in a release, the invitation stays held with the reason in `delivery_failure`, and the others go on. Raised by
 `credentials`, `message` or `delivered`, after Bast minted the new token, it is an ordinary refusal: the delivery
 rolls back in a release too, and the invitation stays as it was.

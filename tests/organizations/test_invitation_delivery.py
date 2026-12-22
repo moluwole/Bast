@@ -156,7 +156,7 @@ async def test_inviting_a_member_is_refused(database: Database) -> None:
 # --- the delivery hooks ----------------------------------------------------------------------------------------
 
 
-def _hooked(*, hold: bool = False, refuse: bool = False) -> type[InviteMember]:
+def _hooked(*, hold: bool = False, refuse: bool = False, refuse_late: bool = False) -> type[InviteMember]:
     class Hooked(InviteMember, override=True):
         """Invite, with every delivery hook."""
 
@@ -177,6 +177,8 @@ def _hooked(*, hold: bool = False, refuse: bool = False) -> type[InviteMember]:
             self, ctx: Context, invitation: Invitation, organization: Organization, credentials: Credentials
         ) -> InvitationMail:
             calls.append("message")
+            if refuse_late:
+                raise DeliveryRefused("over_quota", "The mail quota is spent")
             assert repr(credentials) == "Credentials(token, code)"
             link = f"https://app.example.com/join?token={credentials.token}"
             return InvitationMail(f"Join {organization.name}", f"{link}\ncode {credentials.get('code')}", html="<p>hi</p>")
@@ -212,9 +214,18 @@ async def test_a_refused_delivery_refuses_the_invitation(database: Database) -> 
         await _invite(_hooked(refuse=True))
     assert isinstance(raised.value, InvalidInput)
     assert raised.value.reason == "limit"
+    assert raised.value.details == {"email": [{"code": "limit", "message": "The invitation could not be delivered now"}]}
     assert outbox() == []
     async with context(actor=SYSTEM, org=None):
         assert await Invitation.where().get() == []
+
+
+async def test_a_later_hook_refusing_keeps_its_reason_as_the_entry_code(database: Database) -> None:
+    with pytest.raises(InvalidInput) as raised:
+        await _invite(_hooked(refuse_late=True))
+    assert not isinstance(raised.value, DeliveryRefused)  # an ordinary refusal past `before_delivery`
+    assert raised.value.details == {"email": [{"code": "over_quota", "message": "The mail quota is spent"}]}
+    assert outbox() == []
 
 
 async def test_a_hook_answering_the_wrong_type_is_an_error(database: Database) -> None:

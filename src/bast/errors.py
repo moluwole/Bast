@@ -203,7 +203,7 @@ def _field_errors(details: object) -> dict[str, list[FieldError]]:
 
 
 def _field_error(field: str, given: object) -> FieldError:
-    if isinstance(given, str):
+    if isinstance(given, str) and given:
         return FieldError(code=DEFAULT_CODE, message=given)
     if isinstance(given, Mapping):
         entry = cast(Mapping[object, object], given)

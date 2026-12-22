@@ -219,7 +219,7 @@ validates each request against it before your code runs:
 {"error":{"code":"validation_error","message":"Invalid input","details":{"title":[{"code":"string_too_short","message":"String should have at least 1 character"}]}}}
 ```
 
-`details` maps each field path to its messages, the same shape on every door and for your own
+`details` maps each field path to its entries, each a `code` and a `message`, the same shape on every door and for your own
 `InvalidInput` (see [Validation error details](reference/errors.md#validation-error-details)). The error never
 echoes back the values that were sent.
 

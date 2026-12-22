@@ -76,11 +76,14 @@ its list of [detail codes](https://bast.readthedocs.io/en/latest/reference/error
   (`{"code": "title_taken", "message": "Already used"}`, a `bast.errors.FieldError`) or a list of them.
   `details={"title": "Already used"}` still works, with the code `invalid`; give a code of your own so clients
   can tell your refusals apart. Any other shape (a list, a nested object, a number, an empty list, an entry with
-  another key or an empty code) is a `TypeError` where the error is built, so the request answers
+  another key, an empty code or an empty message) is a `TypeError` where the error is built, so the request answers
   `500 internal_error` until the raise is changed. Code that reads `exc.details` sees entries, not strings: read
   `entry["message"]`.
 - **A validator's own code.** A `ValueError` in a validator is `value_error`. For a code of your own, raise
   pydantic's `PydanticCustomError("out_of_stock", "Not enough stock")`.
+- **Bast's own input types have codes of their own.** `Email` refuses with `not_an_email`, `Name` with
+  `not_printable`, `Role` with `not_a_role_name`, `BigInt` with `bigint_type` or `bigint_range`, and `Int32` with
+  `int32_range`, where #219 gave `value_error`. The messages are unchanged.
 - **Password rules.** The built-in rules now return an entry (`MinimumLength(12)("short", None)` is
   `{"code": "password_too_short", "message": "Must be at least 12 characters"}`), not a str. A rule of your own
   may keep returning a message (code `invalid`) or return an entry.

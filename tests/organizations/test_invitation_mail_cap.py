@@ -19,6 +19,7 @@ from bast.actions import _registry_snapshot  # pyright: ignore[reportPrivateUsag
 from bast.database import engine as bast_db
 from bast.errors import ConfigurationError
 from bast.organizations import Invitation, InviteMember, release_invitations
+from bast.organizations.mail_cap import LIMIT_MESSAGE
 from bast.settings import Settings
 from bast.testing import TestClient
 from bast.testing.database import create_tables, drop_tables, test_database_url
@@ -58,6 +59,10 @@ async def _running(settings: Settings, tmp_path: Path, features: tuple[str, ...]
             bast_db.reset()
 
 
+LIMITED: dict[str, Any] = {"email": [{"code": "limit", "message": LIMIT_MESSAGE}]}
+"""The cap's entry: the reason `limit` is its code (17tnw2bvm2r)."""
+
+
 async def _open(email: str) -> list[Invitation]:
     async with context(actor=SYSTEM, org=None):
         return [row for row in await Invitation.where(email=email).get() if row.cancelled_at is None]
@@ -75,7 +80,7 @@ async def test_invite_cancel_and_invite_again_count_against_one_address_cap(
             invited = (await acme.call("invite_member", {"email": "x@example.test", "role": "member"}, via=via)).ok()
             (await acme.call("cancel_invitation", {"invitation_id": invited["id"]}, via=via)).ok()
         refused = await acme.call("invite_member", {"email": "x@example.test", "role": "member"}, via=via)
-        refused.assert_error("invitation_mail_limit")
+        refused.assert_error("invitation_mail_limit", details=LIMITED)
         assert await _open("x@example.test") == []  # nothing saved
         assert len(outbox()) == 2
         # Another address of the same organization has its own allowance.
@@ -105,7 +110,8 @@ async def test_a_resend_over_the_cap_is_refused(settings: Settings, tmp_path: Pa
         owner = await client.users.create(email="owner@example.test", org=org, role="owner")
         acme = client.as_user(owner, org)
         invited = (await acme.call("invite_member", {"email": "x@example.test", "role": "member"})).ok()
-        (await acme.call("resend_invitation", {"invitation_id": invited["id"]})).assert_error("invitation_mail_limit")
+        resent = await acme.call("resend_invitation", {"invitation_id": invited["id"]})
+        resent.assert_error("invitation_mail_limit", details=LIMITED)
         assert len(outbox()) == 1
 
 

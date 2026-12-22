@@ -8,9 +8,17 @@ Static, read from the source of every `src/bast/**/*.py`:
 - `test_every_detail_entry_is_built_as_field_error`: no dict display with exactly the keys `code` (a str, not a
   JSON-RPC number) and `message`. `tests/architecture/test_error_codes.py` leaves `FieldError(...)` out of its
   `public_code` rule by name, so an entry written any other way is an error payload there and a miss here.
-- `test_every_detail_code_is_written_out`: the code of a `FieldError(...)`, the type given to
-  `PydanticCustomError(...)`, and the code given to an internal refusal helper (`HELPERS`) is a str literal or a
-  module-level str constant, except at the named sites that pass on a code Bast did not choose (`PASSED_ON`).
+- `test_every_details_argument_holds_entries`: a `details=` argument is written out as entries (a dict of
+  `FieldError(...)`, or of lists of them) or is one of the named pass-ons (`DETAILS_PASSED`).
+- `test_every_field_error_is_a_detail_entry`: a `FieldError(...)` sits in a `details=` argument or in a named
+  entry builder (`ENTRY_BUILDERS`), so the exclusion in `test_error_codes.py` never covers an error payload.
+- `test_the_names_the_scan_reads_by_are_never_imported_under_another`: `FieldError`, `PydanticCustomError` and
+  `DeliveryRefused` are read by name, so `from bast.errors import FieldError as Entry` is refused.
+- `test_every_detail_code_is_written_out`: the code of a `FieldError(...)` (one with no code, such as
+  `FieldError(**entry)`, is refused), the type given to `PydanticCustomError(...)`, the reason Bast gives a
+  `DeliveryRefused` (a call, or a subclass's `super().__init__`), and the code given to an internal refusal helper
+  (`HELPERS`) is a str literal or a module-level str constant, except at the named sites that pass on a code Bast did
+  not choose (`PASSED_ON`).
 - `test_every_detail_code_bast_writes_is_in_the_catalogue` and `test_the_catalogue_lists_only_codes_bast_writes`.
 - `test_every_detail_code_is_snake_case`.
 
@@ -37,6 +45,7 @@ HELPERS: Final = frozenset(
         ("uploads/resolve.py", "_Refused"),
         ("search/results.py", "_refused"),
         ("search/terms.py", "_refuse"),
+        ("types.py", "_Refused"),
     }
 )
 """Internal helpers whose first argument is a detail code: (module, the name called)."""
@@ -46,14 +55,48 @@ PASSED_ON: Final = frozenset(
         ("errors.py", "validation_details"),  # Pydantic's own `type`
         ("errors.py", "_field_error"),  # what the raise was given
         ("models/ids.py", "_primary_key"),  # Pydantic's own `type`, re-raised
-        ("organizations/delivery.py", "__init__"),  # `DeliveryRefused`: the app's own reason
+        ("organizations/delivery.py", "DeliveryRefused.__init__"),  # the app's own reason, its code
         ("auth/password_policy.py", "_entry"),  # an app rule's own entry
         ("uploads/resolve.py", "resolve_uploads"),  # a helper's code, checked where the helper is called
         ("search/results.py", "_refused"),  # likewise
         ("search/terms.py", "_refuse"),  # likewise
+        ("types.py", "_refused"),  # likewise: `_Refused`'s code
     }
 )
-"""Sites that pass on a code Bast did not choose, or one checked elsewhere: (module, enclosing function)."""
+"""Sites that pass on a code Bast did not choose, or one checked elsewhere: (module, enclosing qualified name)."""
+
+REFUSED_DELIVERY: Final = "DeliveryRefused"
+"""`bast.organizations.DeliveryRefused(reason, ...)`: its reason is the entry's code, so a reason Bast gives (as a call,
+or a subclass's `super().__init__`) is a detail code too."""
+
+DETAILS_PASSED: Final = frozenset(
+    {
+        ("auth/password_policy.py", "{field: failures}"),  # entries `_entry` built
+        ("jobs/job.py", "validation_details(errors, inputs)"),
+        ("pipeline.py", "validation_details(errors, submitted)"),
+        ("organizations/actions.py", "missing"),  # a dict of `FieldError`, annotated so
+        ("organizations/delivery.py", "refused.details"),  # a `DeliveryRefused`'s own, re-raised
+        ("testing/client.py", "failure.get('details')"),  # a door's answer, read back
+        ("testing/doors.py", "error_details(exc)"),
+        ("testing/doors.py", "error.get('details')"),
+        ("testing/doors.py", "extensions.get('details')"),
+    }
+)
+"""`details=` arguments that are not written out as entries, each passing on entries built elsewhere:
+(module, the argument as written)."""
+
+ENTRY_BUILDERS: Final = frozenset(
+    {
+        ("errors.py", "_field_error"),
+        ("errors.py", "validation_details"),
+        ("auth/password_policy.py", "_entry"),
+        ("organizations/actions.py", "AcceptInvitation.handle"),  # `missing`, then its `details=`
+    }
+)
+"""Functions that build entries for a `details=` elsewhere: (module, qualified name). A `FieldError(...)` anywhere
+else that is not in a `details=` argument is refused, so `test_error_codes.py`'s exclusion of `FieldError(...)` from
+its `public_code` rule never covers an error payload. A built-in password rule (a `__call__` in
+`auth/password_policy.py`) is one too."""
 
 
 def catalogue_codes() -> set[str]:
@@ -68,6 +111,9 @@ class Found:
     codes: dict[str, list[str]] = field(default_factory=dict[str, list[str]])  # code -> its sites
     unwritten: list[str] = field(default_factory=list[str])
     displays: list[str] = field(default_factory=list[str])
+    misplaced: list[str] = field(default_factory=list[str])  # a `FieldError(...)` outside a `details=` or a builder
+    loose: list[str] = field(default_factory=list[str])  # a `details=` that is neither entries nor a named pass-on
+    aliased: list[str] = field(default_factory=list[str])  # a name the scan reads by, imported under another
 
 
 def _name(func: ast.expr) -> str | None:
@@ -89,10 +135,20 @@ def _constants(tree: ast.Module) -> dict[str, str]:
 class _Finder(ast.NodeVisitor):
     def __init__(self, module: str, constants: dict[str, str], found: Found) -> None:
         self.module, self.constants, self.found = module, constants, found
-        self.function = "<module>"
+        self.function = "<module>"  # the enclosing qualified name: `Class.method`, or a function's name
+        self.refused_class = False  # inside a subclass of `DeliveryRefused`
+        self.in_details = 0
+
+    def visit_ClassDef(self, node: ast.ClassDef) -> None:
+        outer, outer_refused = self.function, self.refused_class
+        self.function = node.name if outer == "<module>" else f"{outer}.{node.name}"
+        self.refused_class = any(_name(base) == REFUSED_DELIVERY for base in node.bases)
+        self.generic_visit(node)
+        self.function, self.refused_class = outer, outer_refused
 
     def visit_FunctionDef(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
-        outer, self.function = self.function, node.name
+        outer = self.function
+        self.function = node.name if outer == "<module>" else f"{outer}.{node.name}"
         self.generic_visit(node)
         self.function = outer
 
@@ -118,15 +174,61 @@ class _Finder(ast.NodeVisitor):
                 self.found.displays.append(self._site(node))
         self.generic_visit(node)
 
+    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+        for alias in node.names:
+            if alias.name in (DETAIL_ENTRY, "PydanticCustomError", REFUSED_DELIVERY) and alias.asname not in (None, alias.name):
+                self.found.aliased.append(self._site(node))
+
+    def _details(self, value: ast.expr) -> None:
+        def entries(given: ast.expr) -> bool:
+            if isinstance(given, ast.List | ast.Tuple):
+                return bool(given.elts) and all(entries(each) for each in given.elts)
+            return isinstance(given, ast.Call) and _name(given.func) == DETAIL_ENTRY
+
+        written = (isinstance(value, ast.Dict) and all(entries(each) for each in value.values)) or (
+            isinstance(value, ast.DictComp) and entries(value.value)
+        )
+        if not written and (self.module, ast.unparse(value)) not in DETAILS_PASSED:
+            self.found.loose.append(self._site(value))
+        self.in_details += 1
+        self.visit(value)
+        self.in_details -= 1
+
+    def _builder(self) -> bool:
+        built_in_rule = self.module == "auth/password_policy.py" and self.function.endswith(".__call__")
+        return built_in_rule or (self.module, self.function) in ENTRY_BUILDERS
+
     def visit_Call(self, node: ast.Call) -> None:
         callee = _name(node.func)
         if callee == DETAIL_ENTRY:
             code = next((kw.value for kw in node.keywords if kw.arg == "code"), node.args[0] if node.args else None)
-            if code is not None:
+            if code is None:  # `FieldError(**entry)`: no code to read
+                self.found.unwritten.append(self._site(node))
+            else:
                 self._code(code, node)
+            if not self.in_details and not self._builder():
+                self.found.misplaced.append(self._site(node))
         elif node.args and (callee == "PydanticCustomError" or (self.module, callee) in HELPERS):
             self._code(node.args[0], node)
-        self.generic_visit(node)
+        elif node.args and callee == REFUSED_DELIVERY:
+            self._code(node.args[0], node)
+        elif (
+            node.args
+            and self.refused_class
+            and callee == "__init__"
+            and isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Call)
+            and _name(node.func.value.func) == "super"
+        ):
+            self._code(node.args[0], node)
+        self.visit(node.func)
+        for argument in node.args:
+            self.visit(argument)
+        for keyword in node.keywords:
+            if keyword.arg == "details":
+                self._details(keyword.value)
+            else:
+                self.visit(keyword.value)
 
 
 def scan(root: Path) -> Found:
@@ -142,6 +244,18 @@ def scan(root: Path) -> Found:
 
 def test_every_detail_entry_is_built_as_field_error() -> None:
     assert scan(BAST).displays == []
+
+
+def test_every_details_argument_holds_entries() -> None:
+    assert scan(BAST).loose == []
+
+
+def test_every_field_error_is_a_detail_entry() -> None:
+    assert scan(BAST).misplaced == []
+
+
+def test_the_names_the_scan_reads_by_are_never_imported_under_another() -> None:
+    assert scan(BAST).aliased == []
 
 
 def test_every_detail_code_is_written_out() -> None:
@@ -176,6 +290,9 @@ def _lines(sites: list[str]) -> list[int]:
 def test_the_checkers_find_the_planted_cases() -> None:
     found = scan(PLANTED)
     assert _lines(found.displays) == _planted("planted-display"), found.displays
+    assert _lines(found.loose) == _planted("planted-loose"), found.loose
+    assert _lines(found.misplaced) == _planted("planted-misplaced"), found.misplaced
+    assert _lines(found.aliased) == _planted("planted-aliased"), found.aliased
     assert _lines(found.unwritten) == _planted("planted-unwritten"), found.unwritten
     unlisted = [site for code, sites in found.codes.items() if code not in catalogue_codes() for site in sites]
     assert _lines(unlisted) == _planted("planted-unlisted"), unlisted
@@ -185,4 +302,4 @@ def test_the_scan_reads_bast() -> None:
     found = scan(BAST)
     assert len(found.codes) > 50
     # a guard on the scan itself: codes written as a FieldError, a PydanticCustomError and a helper's argument
-    assert {"decimal_too_long", "upload_reference", "invalid_reference", "cursor_mismatch"} <= set(found.codes)
+    assert {"decimal_too_long", "upload_reference", "invalid_reference", "cursor_mismatch", "limit"} <= set(found.codes)

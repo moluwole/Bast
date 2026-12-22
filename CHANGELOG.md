@@ -463,7 +463,8 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   `items.0.name` for a nested field, `__root__` for the input as a whole), or `null`, on REST, GraphQL, MCP, the
   WebSocket and `bast.testing`. A type check's code is pydantic's error type; Bast's own refusals use the detail
   codes listed in the errors reference (`already_registered`, `invalid_or_expired`, `password_too_short`, ...); a
-  validator's `ValueError` is `value_error`, and a `PydanticCustomError`'s type is its code. Breaking for clients:
+  validator's `ValueError` is `value_error`, and a `PydanticCustomError`'s type is its code; Bast's own
+  input types name theirs (`Email` `not_an_email`, `BigInt` `bigint_range`, ...). Breaking for clients:
   a failed input check was pydantic's list of `{type, loc, msg}`; Bast's own field errors were a single string
   (`{"email": "Already registered"}`, now `[{"code": "already_registered", "message": "Already registered"}]`);
   `limit` and `first` held the submitted number, now an entry; at most 100 problems are named, the rest counted

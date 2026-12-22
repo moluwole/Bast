@@ -6,9 +6,10 @@ import datetime
 import re
 import uuid
 from typing import Annotated, Any, Literal
+from zoneinfo import ZoneInfo
 
 import pytest
-from pydantic import BaseModel, Field, Json, ValidationError
+from pydantic import Base64Bytes, BaseModel, ByteSize, Field, ImportString, Json, ValidationError, field_validator
 from pydantic_core._pydantic_core import list_all_errors  # pyright: ignore[reportPrivateUsage]  # the catalogue
 
 from bast.errors import FieldError, validation_details
@@ -117,8 +118,100 @@ def test_every_input_derived_placeholder_is_replaced() -> None:
     assert unreplaced == []
 
 
+def pydantics_own_templates() -> list[tuple[str, str]]:
+    """Every `PydanticCustomError(type, template, ...)` in the installed `pydantic` package (its Python layer, not in
+    pydantic_core's catalogue): the type and the template, where both are written out."""
+    import ast
+    import pathlib
+
+    import pydantic
+
+    found: list[tuple[str, str]] = []
+    for path in pathlib.Path(pydantic.__file__).parent.rglob("*.py"):
+        if "v1" in path.relative_to(pathlib.Path(pydantic.__file__).parent).parts:
+            continue  # pydantic.v1 is not what Bast validates with
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if not isinstance(node, ast.Call) or len(node.args) < 2:
+                continue
+            name = node.func.id if isinstance(node.func, ast.Name) else getattr(node.func, "attr", "")
+            kind, template = node.args[0], node.args[1]
+            if name == "PydanticCustomError" and isinstance(kind, ast.Constant) and isinstance(template, ast.Constant):
+                found.append((str(kind.value), str(template.value)))
+    return found
+
+
+PYDANTIC_SCHEMA_SIDE = frozenset({"max_val", "type_name"})
+"""Placeholders of pydantic's own templates filled from the schema or the input's type, never its value: a color's
+range, the type a `Sequence` refuses."""
+
+
+def test_pydantics_own_messages_with_input_derived_text_are_replaced() -> None:
+    """A message of pydantic's Python layer (`zoneinfo_str`, `byte_size_unit`, `import_error`, `base64_decode`, an
+    email's reason) is outside pydantic_core's catalogue: a pydantic upgrade adding one that fills in the input fails
+    here."""
+    templates = pydantics_own_templates()
+    assert ("zoneinfo_str", "invalid timezone: {value}") in templates  # the scan finds them
+    unreplaced = sorted(
+        {
+            (kind, template)
+            for kind, template in templates
+            if set(re.findall(r"\{(\w+)\}", template)) - SCHEMA_SIDE - PYDANTIC_SCHEMA_SIDE
+            and kind not in _VALUE_FREE
+            and template != "value is not a valid email address: {reason}"  # replaced by its prefix (`_message`)
+        }
+    )
+    assert unreplaced == []
+
+
 def test_the_table_names_only_pydantic_types() -> None:
-    assert set(_VALUE_FREE) <= {entry["type"] for entry in list_all_errors()}
+    own = {kind for kind, _template in pydantics_own_templates()}
+    assert set(_VALUE_FREE) <= {entry["type"] for entry in list_all_errors()} | own
+
+
+class Pydantics(BaseModel):
+    tz: ZoneInfo | None = None
+    size: ByteSize | None = None
+    path: ImportString[Any] | None = None
+    blob: Base64Bytes | None = None
+
+
+@pytest.mark.parametrize(
+    ("submitted", "path", "code", "message"),
+    [
+        ({"tz": MARKER}, "tz", "zoneinfo_str", "Input should be a valid IANA time zone"),
+        ({"size": f"12 {MARKER}"}, "size", "byte_size_unit", "Could not interpret the byte unit"),
+        ({"path": MARKER}, "path", "import_error", "Invalid python path"),
+        ({"blob": "a"}, "blob", "base64_decode", "Base64 decoding error"),
+    ],
+)
+def test_pydantics_own_input_derived_message_is_replaced(
+    submitted: dict[str, Any], path: str, code: str, message: str
+) -> None:
+    with pytest.raises(ValidationError) as raised:
+        Pydantics.model_validate(submitted)
+    errors = raised.value.errors(include_url=False, include_input=False)
+    result = validation_details(errors, submitted)
+    assert result == {path: [FieldError(code=code, message=message)]}
+    assert MARKER not in repr(result)
+
+
+def test_an_emails_reason_is_not_told() -> None:
+    """email-validator's reason can quote the address (pydantic passes it through as `value_error`)."""
+    from pydantic_core import PydanticCustomError
+
+    class Mail(BaseModel):
+        to: str
+
+        @field_validator("to")
+        @classmethod
+        def check(cls, value: str) -> str:
+            reason = f"The part after the @-sign is not valid. It should have a period: {value}"
+            raise PydanticCustomError("value_error", "value is not a valid email address: {reason}", {"reason": reason})
+
+    with pytest.raises(ValidationError) as raised:
+        Mail.model_validate({"to": f"{MARKER}@x"})
+    result = validation_details(raised.value.errors(include_url=False, include_input=False), {"to": "..."})
+    assert result == {"to": [FieldError(code="value_error", message="value is not a valid email address")]}
 
 
 def test_a_custom_error_of_a_listed_type_keeps_its_own_message() -> None:
@@ -209,3 +302,65 @@ def test_without_the_declared_names_every_key_must_be_a_name() -> None:
     """A caller that does not say which names the input declares gets the safe default: an alias that is not a
     GraphQL-style name is left out too."""
     assert list(keyed({"person": {"first-name": 5}}, declared=frozenset())) == ["person"]
+
+
+# --- review round 1: union branch labels, aliases behind dataclasses, TypedDicts and `type` aliases --------------
+
+import dataclasses as _dataclasses  # noqa: E402
+from typing import TypedDict  # noqa: E402
+
+import pydantic.dataclasses  # noqa: E402
+from pydantic import AfterValidator  # noqa: E402
+
+
+@pydantic.dataclasses.dataclass
+class Card:
+    first_name: str = Field("", alias="first-name")
+
+
+class Row(TypedDict, total=False):
+    first_name: Annotated[str, Field(alias="first-name")]
+
+
+type Rows = list[Person]
+
+
+def _same(value: Inner) -> Inner:
+    return value
+
+
+class Shapes(BaseModel):
+    u: dict[str, int] | str | None = None
+    f: Annotated[Inner, AfterValidator(_same)] | int | None = None
+    card: Card | None = None
+    row: Row | None = None
+    rows: Rows = []
+
+
+def shaped(submitted: dict[str, Any]) -> dict[str, list[FieldError]]:
+    try:
+        Shapes.model_validate(submitted)
+    except ValidationError as exc:
+        errors = exc.errors(include_url=False, include_input=False)
+    else:
+        raise AssertionError("validated")
+    return validation_details(errors, submitted, declared=input_names(Shapes))
+
+
+def test_input_names_reach_dataclasses_typeddicts_and_type_aliases() -> None:
+    assert input_names(Shapes) >= {"card", "row", "rows", "first-name", "e-mail"}
+    assert _dataclasses.is_dataclass(Card)
+
+
+@pytest.mark.parametrize(
+    ("submitted", "path"),
+    [
+        ({"u": {"alice": "x"}}, "u.alice"),  # a union's branch label (`dict[str,int]`) is not a key the caller sent
+        ({"f": {"n": "x"}}, "f.n"),  # nor is `function-after[...]`
+        ({"card": {"first-name": 5}}, "card.first-name"),
+        ({"row": {"first-name": 5}}, "row.first-name"),
+        ({"rows": [{"first-name": 5}]}, "rows.0.first-name"),
+    ],
+)
+def test_a_declared_name_or_a_branch_label_keeps_the_path(submitted: dict[str, Any], path: str) -> None:
+    assert path in shaped(submitted)

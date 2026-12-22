@@ -396,7 +396,10 @@ from field path to a list of entries, each a stable `code` and a readable `messa
   A key the caller chose (a key of a `dict` field, or a key the input does not take, `extra_forbidden`) is in the
   path only when it is a GraphQL-style name (letters, digits and `_`, not starting with a digit) of at most 64
   characters; any other could be data, such as an email, so the problem is under the key's parent (or
-  `__root__`). The input's own field names and aliases, nested ones included, are always shown as they are.
+  `__root__`). A number or UUID used as a key is under its parent too (`by_day`, not `by_day.5`). The input's own
+  field names and aliases, nested ones included, are always shown as they are. A repeated query parameter or
+  multipart part is named the same way: `A query parameter was sent more than once`, under `__root__`, when its
+  name is not a name.
   `__root__` (`bast.errors.ROOT_FIELD`) is a problem with the input as a
   whole rather than one field.
 - **The code** is for programs: branch on it, or look up your own translation of the message by it. It is
@@ -409,8 +412,9 @@ from field path to a list of entries, each a stable `code` and a readable `messa
   rule that fails, say). It is Pydantic's (without its `Value error, ` prefix) or your own, and can change
   between releases. It never repeats what the caller sent: where Pydantic's own message would quote part of the
   input (the character a UUID stops at, a type tag that matches no option, the length of a list, a date parser's
-  note), Bast sends the rule alone (`Input should be a valid UUID`, `List should have at least 2 items after
-  validation`). The code stays Pydantic's. A validator's `ValueError` text is yours and passed on as written:
+  note, a time zone or byte unit that is not known, an email validator's reason), Bast sends the rule alone
+  (`Input should be a valid UUID`, `List should have at least 2 items after validation`, `Input should be a valid
+  IANA time zone`, `value is not a valid email address`). The code stays Pydantic's. A validator's `ValueError` text is yours and passed on as written:
   never put the value in it (`raise ValueError("Not a known coupon")`, not `f"{code} is not a known coupon"`),
   since a password or an email sent in the wrong field would come back to the client, and into its logs.
 - **At most 100 problems** (`bast.errors.MAX_DETAILED_ERRORS`) are named; past that, `__root__` adds one entry,
@@ -663,13 +667,15 @@ array of the body, next to `data`:
   from -2147483648 to 2147483647`, `Argument 'invite': InviteInput needs the field 'email'` or
   `Variable '$invite' at role: not one of Role's values`. The rules: `a Boolean is true or false`, `a String is a
   string`, `a Float is a number`, `an ID is a string or an integer`, `an <Type> is an object`, `<Type> needs the
-  field '<field>'`, `<Type> has no field '<key>'`, `must not be null`, and Bast's own scalars' and enums' rules;
-  anything else is `not a valid <Type>` or `not a valid value`.
+  field '<field>'`, `<Type> has no field '<key>'`, `must not be null`, `a value is required`, graphql-core's OneOf
+  rule (`Within OneOf Input Object type '<Type>', exactly one field must be specified, ...`), and Bast's own
+  scalars' and enums' rules; anything else is `not a valid <Type>` or `not a valid value`.
 - **A key the input does not take** is named only when it is a GraphQL-style name (letters, digits and `_`, not
   starting with a digit) of at most 64 characters: `InviteInput has no field 'nickname'`. Any other key could be
   data (an email used as a key), so it is `InviteInput has no such field`.
 - **A syntax error** stops before any string, number or character of the document it would quote:
-  `Syntax Error: Expected Name, found String.`; `locations` still says where.
+  `Syntax Error: Expected Name, found String.`; a quoted punctuator is the document's syntax and stays
+  (`Syntax Error: Expected ':', found Name.`); `locations` still says where.
 - Every root field is nullable, so a failed field is `null` and its siblings keep their data.
 - When the request is wrong before any field ran, `data` is `null`.
 

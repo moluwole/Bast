@@ -44,6 +44,8 @@ async def client(settings: Settings, fresh_process: None) -> AsyncIterator[TestC
             },
         ),
         ({"codes": [1]}, {"codes": [{"code": "too_short", "message": "List should have at least 2 items after validation"}]}),
+        ({"tz": MARKER}, {"tz": [{"code": "zoneinfo_str", "message": "Input should be a valid IANA time zone"}]}),
+        ({"size": f"12 {MARKER}"}, {"size": [{"code": "byte_size_unit", "message": "Could not interpret the byte unit"}]}),
     ],
 )
 async def test_a_refused_value_is_not_repeated_on_any_door(

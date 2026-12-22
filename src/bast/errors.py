@@ -252,6 +252,15 @@ _VALUE_FREE: Final[Mapping[str, tuple[str, str]]] = {
     "timezone_offset": ("Timezone offset of {tz_expected} required", "Another timezone offset is required"),
     "too_short": ("{field_type} should have at least {min_length} item{plural} after validation", "Too few items"),
     "too_long": ("{field_type} should have at most {max_length} item{plural} after validation", "Too many items"),
+    # pydantic's own (its Python layer, outside pydantic_core's catalogue)
+    "zoneinfo_str": ("Input should be a valid IANA time zone", "Input should be a valid IANA time zone"),
+    "byte_size_unit": ("Could not interpret the byte unit", "Could not interpret the byte unit"),
+    "import_error": ("Invalid python path", "Invalid python path"),
+    "base64_decode": ("Base64 decoding error", "Base64 decoding error"),
+    "payment_card_number_brand": (
+        "Card number has the wrong length for its brand",
+        "Card number has the wrong length for its brand",
+    ),
 }
 """Bast's message for each Pydantic error type whose own message fills in text taken from the input (a character of
 a UUID, the tag sent, the length sent, a parser's note on the input): the template's rule, filled from the schema's
@@ -261,15 +270,24 @@ input (a test over pydantic_core's catalogue keeps it so); the app's own `value_
 is the app's (the docs ask it never to put the value there)."""
 
 
-_INPUT_DERIVED: Final = frozenset({"error", "tag", "tz_actual", "actual_length", "encoding_error", "attribute"})
+_INPUT_DERIVED: Final = frozenset(
+    {"error", "tag", "tz_actual", "actual_length", "encoding_error", "attribute", "value", "unit", "brand", "required_length"}
+)
 """The `ctx` keys of the `_VALUE_FREE` types that Pydantic fills from the input. An error of one of those types whose
 `ctx` has none of them is a `PydanticCustomError` reusing the type (a public id's "Input should be a valid Order id
-(a UUID)"): its message is its author's, and kept."""
+(a UUID)"): its message is its author's, and kept. One with no `ctx` at all cannot be told from Pydantic's own
+error read without its context, so it gets the bare wording: give a custom error reusing a listed type a `ctx`."""
+
+
+_EMAIL_INVALID: Final = "value is not a valid email address"
+"""The start of pydantic's `EmailStr` / `NameEmail` refusal, kept without its `: {reason}`."""
 
 
 def _message(error: "ErrorDetails") -> str:
     """`error`'s message in `details`: Pydantic's, without "Value error, ", or Bast's value-free one (`_VALUE_FREE`)."""
     kind = error["type"]
+    if kind == "value_error" and "reason" in (error.get("ctx") or {}) and error["msg"].startswith(_EMAIL_INVALID):
+        return _EMAIL_INVALID  # pydantic's EmailStr passes email-validator's reason on, which can quote the address
     if (replaced := _VALUE_FREE.get(kind)) is None:
         return error["msg"].removeprefix(_VALUE_ERROR_PREFIX)
     given = error.get("ctx")
@@ -319,6 +337,7 @@ def input_names(model: type) -> frozenset[str]:
     the annotations (inside lists, unions, dicts' values). The names a `details` path may show as they are
     (`field_path`)."""
     from pydantic import BaseModel  # here: `bast.errors` is imported before anything else
+    from pydantic.fields import FieldInfo
 
     names: set[str] = set()
     seen: set[int] = set()
@@ -327,8 +346,22 @@ def input_names(model: type) -> frozenset[str]:
         if id(tp) in seen:
             return
         seen.add(id(tp))
+        if isinstance(tp, typing.TypeAliasType):  # `type X = ...`
+            walk(tp.__value__)
         for arg in typing.get_args(tp):
             walk(arg)
+        if isinstance(tp, FieldInfo):  # `Annotated[..., Field(alias=...)]` (a TypedDict's or a dataclass's)
+            if isinstance(tp.alias, str):
+                names.add(tp.alias)
+            names.update(_alias_strings(tp.validation_alias))
+            return
+        pydantic_fields: object = getattr(tp, "__pydantic_fields__", None) if isinstance(tp, type) else None
+        if isinstance(pydantic_fields, dict) and not (isinstance(tp, type) and issubclass(tp, BaseModel)):
+            for name, info in cast("dict[str, FieldInfo]", pydantic_fields).items():  # a pydantic dataclass
+                names.add(name)
+                walk(info)
+                walk(info.annotation)
+            return
         if isinstance(tp, type) and issubclass(tp, BaseModel):
             for name, info in tp.model_fields.items():
                 names.add(name)
@@ -390,8 +423,9 @@ def field_path(
     here: object = submitted  # JSON from a door (dicts and lists), or a trusted caller's mapping
     last = len(loc) - 1
     for at, part in enumerate(loc):
-        if type(part) is str and part not in declared and not shown_name(part) and _as_mapping(here) is not None:
-            break
+        caller_key = (held := _as_mapping(here)) is not None and (part in held or (presence and at == last))
+        if caller_key and type(part) is str and part not in declared and not shown_name(part):
+            break  # a key the caller chose (not a union branch's label, which is not in what was sent)
         if (mapping := _as_mapping(here)) is not None:
             if part in mapping:
                 here = mapping[part]

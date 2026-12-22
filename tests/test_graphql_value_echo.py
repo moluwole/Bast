@@ -145,6 +145,12 @@ async def test_a_literal_value_error_names_where_not_the_value(
         ('{ health(x: "hunter2SECRET\\q") }', "Syntax Error: Invalid character escape sequence."),
         ("{ health(x: 12hunter2SECRET) }", "Syntax Error: Invalid number, expected digit."),
         ('{ health(x: "hunter2SECRET', "Syntax Error: Unterminated string."),
+        ("{ health(x: 'hunter2SECRET') }", "Syntax Error: Unexpected single quote character."),
+        # punctuation is the document's syntax, never a value: it stays (review round 1)
+        ("{ health(x: ) }", "Syntax Error: Unexpected ')'."),
+        ("{ health } }", "Syntax Error: Unexpected '}'."),
+        ("query ($x Int) { health }", "Syntax Error: Expected ':', found Name."),
+        ("query (x: Int) { health }", "Syntax Error: Expected '$', found Name."),
     ],
 )
 async def test_a_syntax_error_prints_no_string_or_number_of_the_document(
@@ -186,3 +192,21 @@ def test_graphql_core_wordings_bast_reads() -> None:
     for value, type_, rule in cases:
         [refusal] = _core_refusals(value, type_)
         assert _value_rule(refusal, None) == rule, refusal.message
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Variable '$flag' has an invalid value: hunter2SECRET",  # graphql-core rewording its prefix
+        "Variable '$flag' got invalid value hunter2SECRET; Boolean cannot represent it",
+        "Argument 'flag' has invalid value hunter2SECRET.",
+    ],
+)
+def test_a_reworded_value_refusal_is_answered_without_its_text(message: str) -> None:
+    """Review round 1: if graphql-core rewords "has invalid value", Bast fails closed, never passing the text on."""
+    from graphql import GraphQLError
+
+    from bast.graphql import _value_message  # pyright: ignore[reportPrivateUsage]
+
+    answer = _value_message(GraphQLError(message))
+    assert answer is not None and MARKER not in answer

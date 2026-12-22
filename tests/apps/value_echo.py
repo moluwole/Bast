@@ -7,8 +7,9 @@ import enum
 import uuid
 from decimal import Decimal
 from typing import Annotated, Literal
+from zoneinfo import ZoneInfo
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ByteSize, ConfigDict, Field
 
 from bast import Action, Context
 
@@ -42,6 +43,8 @@ class Take(Action):
         codes: Annotated[list[int], Field(min_length=2)] | None = None,
         profile: Profile | None = None,
         scores: dict[str, int] | None = None,
+        tz: ZoneInfo | None = None,
+        size: ByteSize | None = None,
     ) -> int:
         return 0
 

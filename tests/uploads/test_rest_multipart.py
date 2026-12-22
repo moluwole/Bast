@@ -469,3 +469,23 @@ async def test_text_part_alone_fills_a_list(client: httpx.AsyncClient) -> None:
     response = await client.post("/api/store-many", content=body, headers={"Content-Type": "multipart/form-data; boundary=xx"})
     assert response.status_code == 200, response.text
     assert response.json() == []
+
+
+async def test_a_part_name_the_caller_chose_is_named_only_when_it_is_a_name(client: httpx.AsyncClient) -> None:
+    """17tnw2bu3tv: a part's name is the caller's text; one that is not a name (an email, say) is never repeated."""
+    name = b"owner@tenant.example"
+    text = b'--xx\r\nContent-Disposition: form-data; name="' + name + b'"\r\n\r\n"a"\r\n'
+    response = await client.post(
+        "/api/store-many", content=text + text + b"--xx--\r\n", headers={"Content-Type": "multipart/form-data; boundary=xx"}
+    )
+    assert response.status_code == 422, response.text
+    assert "owner@tenant.example" not in response.text
+    assert response.json()["error"]["message"] == "A field was sent more than once"
+    assert list(response.json()["error"]["details"]) == ["__root__"]
+    file = b'--xx\r\nContent-Disposition: form-data; name="' + name + b'"; filename="a.txt"\r\nContent-Type: text/plain\r\n\r\na\r\n'
+    response = await client.post(
+        "/api/store-many", content=file + b"--xx--\r\n", headers={"Content-Type": "multipart/form-data; boundary=xx"}
+    )
+    assert response.status_code == 422, response.text
+    assert "owner@tenant.example" not in response.text
+    assert list(response.json()["error"]["details"]) == ["__root__"]

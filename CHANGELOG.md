@@ -666,9 +666,10 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   `Variable '$invite' at items.0.qty: an Int is ...`), never graphql-core's text, which quoted the value or the
   whole input object; a syntax error stops before any string or number of the document it would quote. On every
   door, the Pydantic messages that quoted part of the input (`uuid_parsing`, `union_tag_invalid`, `too_short`,
-  `too_long`, `timezone_offset`, the date, time, URL and JSON parsers' notes) are the rule alone. A key the input
+  `too_long`, `timezone_offset`, the date, time, URL and JSON parsers' notes, Pydantic's own time zone, byte size,
+  import path, base64 and card messages, an email validator's reason) are the rule alone. A key the input
   does not take, or a key of a mapping it takes, is named (in a GraphQL message or a `details` path) only when it is
-  a GraphQL-style name of at most 64 characters. Codes, statuses and the `details` shape are unchanged. See the
+  a GraphQL-style name of at most 64 characters, and so is a repeated query parameter or multipart part. Codes, statuses and the `details` shape are unchanged. See the
   [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).
 - **A rate limit keyed on a `Decimal` input groups equal values** (17tnw2bujnp): `RateLimit(by="input:<name>")`
   on a field that takes a `Decimal` counts by value, so `12.5`, `12.50` and `1.25E+1`, as numbers or strings,

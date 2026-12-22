@@ -1368,6 +1368,12 @@ def _input_holding(node: Node) -> str | None:
 
 _NAME_PATTERN: Final = r"[_A-Za-z][_0-9A-Za-z]*"
 _TYPE_PATTERN: Final = r"[\[\]!_0-9A-Za-z]+"
+_LOOSE_INVALID: Final = re.compile(
+    rf"(?P<where>Variable '\${_NAME_PATTERN}'|Argument '{_NAME_PATTERN}')\W.*\binvalid\b", re.IGNORECASE | re.DOTALL
+)
+"""A refusal of a variable's or an argument's value in words `_HAS_INVALID` does not know: answered "not a valid
+value", so a graphql-core rewording never lets its text (and the value in it) through."""
+
 _HAS_INVALID: Final = re.compile(
     rf"(?P<where>Variable '\${_NAME_PATTERN}'(?: defined by fragment '{_NAME_PATTERN}')?|Argument '{_NAME_PATTERN}')"
     rf" has invalid (?:default )?value(?: at (?P<path>(?:\.{_NAME_PATTERN}|\[\d+\])+))?: "
@@ -1476,6 +1482,8 @@ def _value_message(
         type_name = _unknown_field(refusal)
         key = None if type_name is None or unknown_key is None else unknown_key(prefix["where"], path, type_name)
         return _placed(prefix["where"], path, _value_rule(refusal, key) or "not a valid value")
+    if (loose := _LOOSE_INVALID.match(error.message)) is not None:  # graphql-core reworded its prefix: fail closed
+        return _placed(loose["where"], [], "not a valid value")
     rule_key: str | None = None
     node = error.nodes[0] if error.nodes else None
     if isinstance(node, ObjectFieldNode) and _unknown_field(error) is not None:
@@ -1563,14 +1571,18 @@ class _ValueLiterals(SchemaExtension):
 
 _SYNTAX_ERROR: Final = "Syntax Error: "
 _QUOTED: Final = re.compile(r"""['"]|U\+[0-9A-Fa-f]""")
-_DANGLING: Final = re.compile(r"(?:[\s:,]|\bbut got|\bfound)+$")
+_DANGLING: Final = re.compile(r"(?:[\s:,(]|\bbut got|\bfound)+$")
+_PUNCTUATOR: Final = re.compile(r"'(?:\.\.\.|[!$&():=@\[\]{|}])'")
+"""A quoted punctuator graphql-core names (`Expected ':'`): the document's syntax, never a value, so kept."""
 
 
 def _syntax_message(message: str) -> str:
     """graphql-core's syntax error up to the first quote or code point it prints (a string, a number, an escape or a
-    character of the document), so none of the document's values is repeated: `Syntax Error: Expected Name, found
+    character of the document; a quoted punctuator is kept), so none of the document's values is repeated: `Syntax Error: Expected Name, found
     String.` The location still says where."""
-    cut = _QUOTED.search(message)
+    at = 0
+    while (cut := _QUOTED.search(message, at)) is not None and (punctuator := _PUNCTUATOR.match(message, cut.start())):
+        at = punctuator.end()
     if cut is None:
         return message
     kept = _DANGLING.sub("", message[: cut.start()]).removesuffix(".")

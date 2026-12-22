@@ -329,15 +329,23 @@ _SCALAR_TYPES: Final[dict[Any, TypeEngine[Any]]] = {
 
 def fits_digits(value: Decimal | int, digits: int, places: int) -> bool:
     """Whether `value` fits a column of `digits` digits and `places` places as it is, without rounding: finite, at
-    most `places` places once trailing zeros are dropped (`1.2500` has 2), and fewer than `digits - places` whole
-    digits. As Pydantic's `Field(max_digits=, decimal_places=)` reads a `Decimal`."""
+    most `places` places once trailing zeros are dropped (`1.2500` has 2), and at most `digits - places` whole digits
+    (zero has none). Counted from the digits themselves, never through a decimal context, which would round a value
+    past 28 digits or overflow on a large exponent."""
     number = Decimal(value)
     if not number.is_finite():
         return False
-    exponent = number.normalize().as_tuple().exponent
-    if isinstance(exponent, int) and -exponent > places:
-        return False
-    return abs(number) < Decimal(10) ** (digits - places)
+    _, coefficient, exponent = number.as_tuple()
+    assert isinstance(exponent, int)  # a finite number's exponent
+    kept = list(coefficient)
+    while kept and kept[-1] == 0:  # trailing zeros: `1.2500` is `1.25`, `100` is `1E+2`
+        kept.pop()
+        exponent += 1
+    if not kept:  # zero, at any places
+        return True
+    decimals = max(0, -exponent)
+    whole = max(0, len(kept) + exponent)
+    return decimals <= places and whole <= digits - places
 
 
 def decimal_digits(spec: FieldSpec) -> tuple[int, int]:

@@ -514,6 +514,7 @@ clients branch on them.
 | `too_many_errors` | Under `__root__`: how many problems past the first 100 were not named. |
 | `missing` | A required value was not sent (also Pydantic's type), such as the password and name that create an account from an invitation. |
 | `decimal_too_long` | A `Decimal` longer, written out, than Bast takes. |
+| `decimal_whole_digits` | More whole digits than a model's `Decimal` field holds (also Pydantic's type); Bast writes it for a field of only places, such as `NUMERIC(3, 3)`, which holds zero. |
 | `bigint_type` | Not a `BigInt`: a boolean, a float, or a string that is not base-10 digits. |
 | `bigint_range` | A `BigInt` outside 64 bits, as a signed integer. |
 | `int32_range` | An `Int32` outside 32 bits, as a signed integer. |

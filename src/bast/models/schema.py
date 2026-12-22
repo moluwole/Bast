@@ -4,9 +4,10 @@ from collections.abc import Callable
 from datetime import datetime
 from decimal import Context, Decimal
 from functools import cache
-from typing import TYPE_CHECKING, Annotated, Any, Optional
+from typing import TYPE_CHECKING, Annotated, Any, Final, Optional
 
 from pydantic import (
+    AfterValidator,
     AwareDatetime,
     BaseModel,
     BeforeValidator,
@@ -16,6 +17,7 @@ from pydantic import (
     WithJsonSchema,
     create_model,
 )
+from pydantic_core import PydanticCustomError
 
 from bast._redaction import MODEL_TAG
 from bast.models.fields import FieldSpec, decimal_digits
@@ -39,10 +41,24 @@ def _decimal_writer(places: int) -> Callable[[Decimal], str]:
     return write
 
 
+_NO_WHOLE_DIGITS: Final = "Decimal input should have no more than 0 digits before the decimal point"
+
+
+def _below_one(value: Decimal) -> Decimal:
+    """A field of only places (`max_digits == decimal_places`, NUMERIC(3, 3)) holds -0.999... to 0.999...: zero
+    included, which Pydantic's `max_digits` counts as one whole digit and refuses."""
+    if value.copy_abs() >= 1:
+        raise PydanticCustomError("decimal_whole_digits", _NO_WHOLE_DIGITS)
+    return value
+
+
 @cache
 def _input_decimal(digits: int, places: int) -> Any:
     """A client-sent value of a `Decimal` field of `digits` digits and `places` places: refused, never rounded, when
-    it has more places (`decimal_max_places`) or more whole digits (`decimal_whole_digits`) than fit."""
+    it has more places (`decimal_max_places`) or more whole digits (`decimal_whole_digits`) than fit. An after
+    validator, not a wrap, so a JSON number is still read exactly (`bast._json`)."""
+    if digits == places:
+        return Annotated[Decimal, Field(decimal_places=places), AfterValidator(_below_one)]
     return Annotated[Decimal, Field(max_digits=digits, decimal_places=places)]
 
 

@@ -140,3 +140,38 @@ def test_an_unsaved_value_with_more_places_is_written_at_the_field_s_places() ->
         record = {"id": 1, "total": Decimal("9.999"), "small": Decimal("0.00001"), "created_at": stamp, "updated_at": stamp}
         dumped = output.model_validate(record).model_dump(mode="json")
         assert (dumped["total"], dumped["small"]) == ("10.00", "0")
+
+
+@pytest.mark.parametrize("via", ALL_DOORS)
+async def test_a_field_of_only_places_takes_zero(client: TestClient, via: Via) -> None:
+    for sent, shown in [("0", "0.000"), (0, "0.000"), ("-0", "-0.000"), ("0.5", "0.500"), ("-0.999", "-0.999")]:
+        made = await client.call("create_stock", {"qty": "1", "frac": sent}, via=via)
+        assert made.ok()["frac"] == shown, sent
+    refused = await client.call("create_stock", {"qty": "1", "frac": "1"}, via=via)
+    refused.assert_error(
+        "validation_error",
+        details={"frac": [{"code": "decimal_whole_digits", "message": "Decimal input should have no more than 0 digits before the decimal point"}]},
+    )
+
+
+@pytest.mark.parametrize("via", ALL_DOORS)
+async def test_more_edges_are_refused_or_kept_alike(client: TestClient, via: Via) -> None:
+    negative = await client.call("create_stock", {"qty": "-1.23456"}, via=via)
+    negative.assert_error("validation_error", details={"qty": [_places("decimal_max_places", 4)]})
+    tiny = await client.call("create_stock", {"qty": "1E-5"}, via=via)
+    tiny.assert_error("validation_error", details={"qty": [_places("decimal_max_places", 4)]})
+    made = (await client.call("create_stock", {"qty": "-1E-4", "maybe": None}, via=via)).ok()
+    assert (made["qty"], made["maybe"]) == ("-0.0001", None)
+    touched = (await client.call("update_stock", {"stock_id": made["id"], "rate": "1.5"}, via=via)).ok()
+    assert (touched["qty"], touched["rate"], touched["maybe"]) == ("-0.0001", "1.500", None)
+    long = await client.call("create_stock", {"qty": "1.00000000000000000000000000001"}, via=via)
+    long.assert_error(
+        "validation_error",
+        details={"qty": [{"code": "decimal_max_digits", "message": "Decimal input should have no more than 18 digits in total"}]},
+    )
+
+
+async def test_a_list_filter_takes_more_places_than_the_field(client: TestClient) -> None:
+    (await client.call("create_stock", {"qty": "1", "maybe": "1.2345"})).ok()
+    found = (await client.call("list_stocks", {"maybe": "1.23456"})).ok()
+    assert found["items"] == [] if isinstance(found, dict) else found == []

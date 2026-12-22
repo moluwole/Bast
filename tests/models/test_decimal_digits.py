@@ -12,7 +12,7 @@ from sqlalchemy.dialects import mssql, mysql, postgresql, sqlite
 from bast import Model, field
 from bast.errors import ConfigurationError
 from bast.models import registry
-from bast.models.fields import decimal_digits
+from bast.models.fields import decimal_digits, fits_digits
 from bast.types import AsString
 from tests.conftest import ALL_FEATURES
 
@@ -143,3 +143,43 @@ def test_a_default_that_fits_is_accepted() -> None:
 
         registry.configure(features=ALL)
         assert _digits("digits_defaults", "rate") == (6, 3)
+
+
+@pytest.mark.parametrize(
+    ("value", "digits", "places", "fits"),
+    [
+        (Decimal("9999999999999999999999999999.9999999999"), 38, 10, True),  # 38 digits: past the 28-digit context
+        (Decimal("-9999999999999999999999999999.9999999999"), 38, 10, True),
+        (Decimal("99999999999999999999999999999999999999"), 38, 0, True),
+        (Decimal("0.123456789012345678901234567890"), 38, 30, True),
+        (Decimal("1.00000000000000000000000000001"), 10, 4, False),  # 29 places: not rounded away
+        (Decimal("123456789012345678901234567890.123"), 38, 2, False),
+        (Decimal("1.1234567890123456789012345678901"), 38, 30, False),
+        (Decimal("1E+1000000"), 18, 2, False),  # no Overflow
+        (Decimal("1E-1000000"), 18, 2, False),
+        (Decimal("1.23450"), 18, 4, True),  # trailing zeros do not count
+        (Decimal("1E+2"), 6, 3, True),
+        (Decimal("1E+3"), 6, 3, False),
+        (Decimal("0"), 3, 3, True),
+        (Decimal("-0.000"), 3, 3, True),
+        (Decimal("0.999"), 3, 3, True),
+        (Decimal("1"), 3, 3, False),
+        (Decimal("NaN"), 18, 2, False),
+        (Decimal("Infinity"), 18, 2, False),
+        (100, 4, 2, False),
+        (99, 4, 2, True),
+    ],
+)
+def test_fits_digits_counts_without_rounding(value: Decimal | int, digits: int, places: int, fits: bool) -> None:
+    assert fits_digits(value, digits, places) is fits
+
+
+def test_a_38_digit_default_that_fits_is_accepted() -> None:
+    with registry._registry_snapshot():  # pyright: ignore[reportPrivateUsage]
+
+        class DigitsWideDefault(Model):
+            wide: Decimal = field(max_digits=38, decimal_places=10, default=Decimal("9999999999999999999999999999.9999999999"))
+            frac: Decimal = field(max_digits=38, decimal_places=30, default=Decimal("0.123456789012345678901234567890"))
+
+        registry.configure(features=ALL)
+        assert _digits("digits_wide_defaults", "wide") == (38, 10)

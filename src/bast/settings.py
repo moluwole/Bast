@@ -7,20 +7,31 @@ import math
 import os
 import re
 from decimal import Decimal
-from typing import Annotated, Final, Literal, Self, cast
+from typing import Annotated, Any, Final, Literal, Self, cast
 
 from dotenv import dotenv_values
-from pydantic import AfterValidator, BeforeValidator, Field, SecretStr, ValidationInfo, field_validator, model_validator
+from pydantic import (
+    AfterValidator,
+    BeforeValidator,
+    Field,
+    SecretStr,
+    ValidationError,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 from pydantic_settings import (
     BaseSettings,
     EnvSettingsSource,
     NoDecode,
     PydanticBaseSettingsSource,
     SettingsConfigDict,
+    SettingsError,
 )
 
 from bast._client import ProxyHeader, parse_trusted
 from bast._net import is_safe_endpoint
+from bast.errors import ConfigurationError
 
 
 DEFAULT_APP_URL: Final = "http://127.0.0.1:8000"
@@ -40,8 +51,14 @@ def _lock_timeout(value: float | None) -> float | None:
 
 
 def _trusted_proxies(value: str) -> str:
-    parse_trusted(value)
-    return value
+    try:
+        parse_trusted(value)
+    except ValueError:
+        pass
+    else:
+        return value
+    # raised outside the `except`: parse_trusted's message quotes the entry
+    raise ValueError("each entry must be an IP address or network (such as 10.0.0.1 or 10.0.0.0/8)")
 
 
 def _verification_url(value: str | None) -> str | None:
@@ -99,17 +116,13 @@ def _error_codes(value: dict[str, str]) -> dict[str, str]:
     `_ . : -`."""
     from bast.errors import BAST_ERROR_CODES
 
-    unknown = sorted(set(value) - BAST_ERROR_CODES)
-    if unknown:
+    if set(value) - BAST_ERROR_CODES:
         raise ValueError(
-            f"unknown Bast error code(s) {', '.join(unknown)}; the codes that can be renamed are "
+            f"names a code Bast does not answer with; the codes that can be renamed are "
             f"{', '.join(sorted(BAST_ERROR_CODES))}"
         )
-    for code, public in value.items():
-        if not _ERROR_CODE_VALUE.fullmatch(public):
-            raise ValueError(
-                f"the code shown for {code} must be 1-64 characters: a letter, then letters, digits and _ . : -"
-            )
+    if not all(_ERROR_CODE_VALUE.fullmatch(public) for public in value.values()):
+        raise ValueError("each code shown must be 1-64 characters: a letter, then letters, digits and _ . : -")
     return value
 
 
@@ -126,12 +139,8 @@ def _app_env(value: object) -> object:
 
 def _auth_protections(value: list[str]) -> list[str]:
     """Each name must be one of `AUTH_PROTECTIONS`, exactly as the start-up refusal prints it."""
-    unknown = [name for name in value if name not in AUTH_PROTECTIONS]
-    if unknown:
-        raise ValueError(
-            f"AUTH_PROTECTIONS_OFF names {', '.join(unknown)}, which is not a sign-in protection; the names are "
-            f"{', '.join(AUTH_PROTECTIONS)}"
-        )
+    if any(name not in AUTH_PROTECTIONS for name in value):
+        raise ValueError(f"names something that is not a sign-in protection; the names are {', '.join(AUTH_PROTECTIONS)}")
     return value
 
 
@@ -142,6 +151,29 @@ def _lower_case(value: object) -> object:
 
 CommaList = Annotated[list[str], NoDecode, BeforeValidator(_comma_list)]
 """A list setting that takes a comma-separated string or a JSON list from the environment, or a list."""
+
+
+def _refusal(exc: ValidationError) -> str:
+    """Each refused setting as `NAME: rule`. Only the first part of an error's location is kept: the rest (a key
+    of a JSON object, a list index) comes from the value. Pydantic's messages hold no input; Bast's own validators
+    above never quote one. A check of several settings (no location) names them in its rule."""
+    lines: list[str] = []
+    for error in exc.errors(include_url=False, include_context=False, include_input=False):
+        rule = error["msg"].removeprefix("Value error, ")
+        line = f"{str(error['loc'][0]).upper()}: {rule}" if error["loc"] else rule
+        if line not in lines:
+            lines.append(line)
+    return "; ".join(lines)
+
+
+_DECODED_FIELD: Final = re.compile(r'field "([a-z0-9_]+)"')
+
+
+def _decode_refusal(exc: SettingsError) -> str:
+    """pydantic-settings' refusal of a JSON setting (`ERROR_CODES={...`) that is not JSON, by name: its own text
+    names the field, and its chained JSON error holds the whole value."""
+    match = _DECODED_FIELD.search(str(exc))
+    return f"{match.group(1).upper()}: not valid JSON" if match else "a setting could not be read"
 
 
 DEFAULT_CSP: Final = "default-src 'self'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'; object-src 'none'"
@@ -156,6 +188,19 @@ class Settings(BaseSettings):
     """
 
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+
+    def __init__(self, *args: Any, **values: Any) -> None:
+        """Read the settings; any refusal is a `ConfigurationError` that names the variables and the rule each
+        broke, never a value (secrets such as passwords in URLs live here), with no exception chained to it."""
+        refusal: str | None = None
+        try:
+            super().__init__(*args, **values)
+        except ValidationError as exc:
+            refusal = _refusal(exc)
+        except SettingsError as exc:
+            refusal = _decode_refusal(exc)
+        if refusal is not None:  # raised outside the `except`, so nothing holding the value is chained to it
+            raise ConfigurationError(f"Invalid settings (values withheld): {refusal}")
 
     app_name: str = "Bast"
     app_key: SecretStr | None = None
@@ -531,8 +576,8 @@ class Settings(BaseSettings):
         pool = self.database_pool_size + self.database_max_overflow
         if self.graphql_max_connections > pool:
             raise ValueError(
-                f"GRAPHQL_MAX_CONNECTIONS ({self.graphql_max_connections}) is more than the pool holds "
-                f"(DATABASE_POOL_SIZE + DATABASE_MAX_OVERFLOW = {pool}): one GraphQL request could want more connections than the pool has"
+                "GRAPHQL_MAX_CONNECTIONS is more than the pool holds (DATABASE_POOL_SIZE + DATABASE_MAX_OVERFLOW): "
+                "one GraphQL request could want more connections than the pool has"
             )
         return self
 

@@ -24,7 +24,7 @@ from bast.actions import registry as actions, spec_for
 from bast.audit import AuditEntry
 from bast.auth import RefreshToken, User, decode_access_token
 from bast.database import engine as bast_db
-from bast.errors import BastError, NotFound, PolicyDenied, Unauthenticated
+from bast.errors import BastError, ConfigurationError, NotFound, PolicyDenied, Unauthenticated
 from bast.models import registry
 from bast.pipeline import run_action
 from tests.conftest import ALL_FEATURES
@@ -552,9 +552,8 @@ async def test_follow_ups_survive_a_time_limit_that_ends_during_the_rollback(
 def test_redelivery_waits_longer_than_a_follow_up_may_run() -> None:
     """A job past its limit may still run follow-ups for FOLLOW_UP_FLOOR seconds: the visibility margin
     must cover that and the audit, so the job is not delivered again meanwhile."""
-    from pydantic import ValidationError
-
-    with pytest.raises(ValidationError):
+    
+    with pytest.raises(ConfigurationError):
         Settings(job_visibility_margin=9)
     assert Settings(job_visibility_margin=10).job_visibility_margin == 10
     assert pipeline.FOLLOW_UP_FLOOR + 5 <= 10

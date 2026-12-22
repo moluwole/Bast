@@ -292,12 +292,10 @@ _WRAPPING = len('{"label":""}')
 
 
 def test_the_payload_cap_defaults_to_one_mebibyte_and_refuses_less_than_a_kibibyte() -> None:
-    from pydantic import ValidationError
-
     from bast.settings import Settings
 
     assert Settings().job_payload_max_bytes == 1_048_576
-    with pytest.raises(ValidationError):
+    with pytest.raises(ConfigurationError):
         Settings(job_payload_max_bytes=1023)
 
 

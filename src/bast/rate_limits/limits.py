@@ -17,6 +17,7 @@ _UNIT_SECONDS: Final[dict[str, int]] = {"second": 1, "minute": 60, "hour": 3600,
 _RATE: Final = re.compile(r"(\d{1,9})/(\d{0,9})(second|minute|hour|day)s?", re.ASCII)
 _PLAIN_PARTS: Final[tuple[str, ...]] = ("caller", "ip", "actor", "credential", "organization")
 _INPUT_PREFIX: Final = "input:"
+_SCOPE: Final = re.compile(r"[A-Za-z0-9_.-]{1,64}", re.ASCII)
 
 
 @dataclass(frozen=True)
@@ -30,6 +31,9 @@ class RateLimit:
     store-outage behaviour for this limit. `refuse` is what being over it does: `"raise"` (the default) refuses
     the call before it runs; `"pass"` runs it with `ctx.rate_limited` set, for the action to answer in its own
     payload (an app's own action only: start-up refuses it in `default`, on Bast's built-ins and on cached actions).
+    `scope` names a counter several actions share: limits with the same scope count together, whichever action they
+    are on (start-up refuses a scope whose limits differ in rate, burst or `by`, and one in `default`); without it
+    each action counts on its own.
     Everything is validated on construction, so a typo fails at import time, not on the first request.
     """
 
@@ -39,6 +43,7 @@ class RateLimit:
     doors: tuple[Door, ...] = ("rest", "graphql", "tool", "websocket", "page")
     fail: Fail | None = None
     refuse: Refuse = "raise"
+    scope: str | None = None
     _count: int = field(default=0, init=False, repr=False, compare=False)
     _period: float = field(default=0.0, init=False, repr=False, compare=False)
 
@@ -60,6 +65,10 @@ class RateLimit:
             raise ConfigurationError(f"RateLimit fail must be one of {_FAILS} or None, got {self.fail!r}")
         if self.refuse not in _REFUSES:
             raise ConfigurationError(f"RateLimit refuse must be one of {_REFUSES}, got {self.refuse!r}")
+        if self.scope is not None and not (isinstance(self.scope, str) and _SCOPE.fullmatch(self.scope)):  # pyright: ignore[reportUnnecessaryIsInstance]
+            raise ConfigurationError(
+                f"RateLimit scope must be 1 to 64 ASCII letters, digits, '_', '-' or '.', got {self.scope!r}"
+            )
 
     def _check_parts(self) -> None:
         if not isinstance(self.by, (str, tuple)):  # pyright: ignore[reportUnnecessaryIsInstance]

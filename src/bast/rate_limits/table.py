@@ -86,6 +86,13 @@ def resolve_table(
             f"{where}: a 'pass' limit cannot be the default; put refuse='pass' on the action's own rate_limits, "
             "or in its entry in limits"
         )
+    if any(limit.scope is not None for limit in default):
+        # `default` gives each action it reaches its own counters; a scope there would make every one of them, Bast's
+        # built-ins included, draw on one budget.
+        raise ConfigurationError(
+            f"{where}: a scoped limit cannot be the default; put scope= on the actions' own rate_limits, "
+            "or in their entries in limits"
+        )
     # One spec per name for the overrides and `SHARED_COUNTERS`: the served one, else the registered one (`registered`
     # lists the displaced built-ins first, so an app action that took a name wins over Bast's it set aside).
     specs = {**{spec.name: spec for spec in registered}, **{spec.name: spec for spec in served}}
@@ -120,7 +127,56 @@ def resolve_table(
             _check_inputs(spec, limits, f"{where} (default)")
         if limits:
             table[spec.name] = limits
+    _check_scopes(table)
+    _check_shared_scopes(table, shared_counters(served))
     return table
+
+
+def _check_scopes(table: Mapping[str, tuple[RateLimit, ...]]) -> None:
+    """Refuse a scope whose limits differ in rate, burst or `by` (in order: it is part of the counter): they would
+    count on separate counters, silently splitting the one budget the scope names."""
+    first: dict[str, tuple[str, RateLimit]] = {}
+    for name, limits in table.items():
+        for limit in limits:
+            if limit.scope is None:
+                continue
+            seen = first.setdefault(limit.scope, (name, limit))
+            other_name, other = seen
+            if _counter(other) != _counter(limit):
+                raise ConfigurationError(
+                    f"Rate limits in scope {limit.scope!r} differ: {other_name} counts {_described(other)}, "
+                    f"{name} counts {_described(limit)}; give every limit in one scope the same rate, burst and by"
+                )
+
+
+def _check_shared_scopes(table: Mapping[str, tuple[RateLimit, ...]], shared: Mapping[str, str]) -> None:
+    """Refuse a limit that `shared` (`sign_in` and Bast's `login`) would count on one counter but that a scope sets
+    apart: in a scope on one action, and outside it (or in another) on the other, the two count apart, and a guesser
+    alternating between them gets twice the budget."""
+    for name, other in shared.items():
+        for limit in table.get(name, ()):
+            for theirs in table.get(other, ()):
+                if limit.scope != theirs.scope and _counter(limit) == _counter(theirs):
+                    raise ConfigurationError(
+                        f"Rate limits on {name} and {other} would count apart: {other} counts {_described(theirs)} "
+                        f"{_where(theirs)}, {name} counts it {_where(limit)}. {name} shares {other}'s counters, so give "
+                        f"both the same scope, or drop {name}'s own limits so it follows {other}'s"
+                    )
+
+
+def _counter(limit: RateLimit) -> tuple[object, ...]:
+    """What a limit's counter is, scope aside: two limits with the same one count together in one key prefix."""
+    return (limit.count, limit.period, limit.burst_size, limit.parts)
+
+
+def _where(limit: RateLimit) -> str:
+    return "outside any scope" if limit.scope is None else f"in scope {limit.scope!r}"
+
+
+def _described(limit: RateLimit) -> str:
+    """`limit`'s counter as an error names it: `60/10minutes by ip`, with `, burst 5` when it sets one."""
+    burst = f", burst {limit.burst}" if limit.burst is not None else ""
+    return f"{limit.rate} by {'+'.join(limit.parts)}{burst}"
 
 
 def without_door(table: Mapping[str, tuple[RateLimit, ...]], door: str) -> list[str]:

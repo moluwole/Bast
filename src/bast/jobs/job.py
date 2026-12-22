@@ -210,8 +210,7 @@ def _prepare(
     inputs). The message gives the sizes, never the inputs.
     """
     spec = spec_for(job)
-    hooks = get_hooks()
-    if not runs_with(spec, hooks.features, register_user_only=hooks.register_user_only):
+    if not runs_with(spec, get_hooks().features):
         raise ConfigurationError(f"{spec.name} is not available in this app")
     if spec.upload_params:
         inputs = _stored_uploads(spec, inputs)

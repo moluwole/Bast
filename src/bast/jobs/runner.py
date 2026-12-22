@@ -100,8 +100,7 @@ async def run_one(
     if envelope.attempt > envelope.max_retries:  # attempt 0 is the first run: retries + 1 runs at most
         await _park_audited(driver, spec, envelope, "failed", EXHAUSTED)
         return None
-    hooks = get_hooks()
-    if not runs_with(spec, hooks.features, register_user_only=hooks.register_user_only):  # queued by an app with a feature this one lacks
+    if not runs_with(spec, get_hooks().features):  # queued by an app with a feature this one lacks
         await _park_audited(driver, spec, envelope, "failed", ConfigurationError.__name__, actor=WORKER_ACTOR)
         return None
 

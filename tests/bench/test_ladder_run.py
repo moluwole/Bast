@@ -539,6 +539,9 @@ def test_every_rung_app_environment_names_the_protections_it_leaves_off(monkeypa
     for rung in common.RUNGS:
         env = run.Bench(1, 5, 64).app_env(rung)
         assert "APP_ENV" not in env, rung
+        if "auth" not in common.FEATURES[rung]:
+            assert "AUTH_PROTECTIONS_OFF" not in env, rung  # no sign-in, nothing to leave off
+            continue
         assert env["AUTH_PROTECTIONS_OFF"] == "EMAIL_VERIFICATION,LOGIN_LOCKOUT_ATTEMPTS,SESSION_MAX_AGE", rung
         for name, value in env.items():
             monkeypatch.setenv(name, value)

@@ -1,0 +1,150 @@
+"""Pruning both audit logs (17tnw2bvnj4): `bast.audit_retention.prune_audit_log` and `prune_change_log`, and
+`panther audit:prune`. Nothing is deleted except by these, run as the role that owns the tables; the change log's
+append-only triggers are dropped and recreated in each batch's own transaction, so they are back after every batch
+and after a failure."""
+
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import pytest
+import sqlalchemy as sa
+from sqlalchemy.exc import DBAPIError
+
+from bast._context import context, system
+from bast.audit import AuditEntry
+from bast.audit_retention import Pruned, PruneRefused, prune_audit_log, prune_change_log
+from bast.change_log import ChangeEntry
+from bast.database import Database
+
+NOW = datetime(2026, 12, 22, 12, 0, tzinfo=UTC)
+SYSTEM = system("test")
+
+
+def _audit_row(created: datetime, **values: Any) -> dict[str, Any]:
+    return {
+        "actor_type": "system", "actor_id": "seed", "action": "seed", "via": "internal", "record_id": None,
+        "inputs": {}, "outcome": "succeeded", "created_at": created, "updated_at": created, **values,
+    }
+
+
+def _change_row(created: datetime) -> dict[str, Any]:
+    return {
+        "action": "updated", "target_type": "products", "target_id": 7, "organization_id": None, "actor_type": "user",
+        "actor_id": "1", "via": "internal", "changes": {}, "metadata": {}, "created_at": created, "updated_at": created,
+    }
+
+
+async def _seed(database: Database, table: sa.Table, rows: list[dict[str, Any]], ids: list[int] | None = None) -> None:
+    async with database.engine.begin() as conn:
+        for index, row in enumerate(rows):
+            values = row if ids is None else {**row, "id": ids[index]}
+            await conn.execute(table.insert().values(**values))
+
+
+async def _ages(model: Any) -> list[int]:
+    """The age in days, from NOW, of every entry left, by id (the prune's own entry excluded)."""
+    async with context(actor=SYSTEM, org=None):
+        rows = await model.query().order_by("id").get()
+    return [(NOW - (r.created_at if r.created_at.tzinfo else r.created_at.replace(tzinfo=UTC))).days for r in rows if getattr(r, "action", "") != "audit.prune"]
+
+
+async def test_prunes_only_entries_older_than_the_cut_off_across_batches_and_gaps(database: Database) -> None:
+    ages = [400, 399, 380, 366, 365, 364, 10, 0]
+    ids = [1, 2, 5, 9, 10, 11, 20, 21]  # gaps: batches of 3 over a sparse id range
+    await _seed(database, AuditEntry.__table__, [_audit_row(NOW - timedelta(days=age, hours=1)) for age in ages], ids)
+    pruned = await prune_audit_log(older_than_days=365, batch=3, now=NOW)
+    assert pruned == Pruned(table="bast_audit_entries", cutoff=NOW - timedelta(days=365), deleted=5)
+    assert await _ages(AuditEntry) == [364, 10, 0]
+
+
+async def test_a_dry_run_deletes_nothing(database: Database) -> None:
+    await _seed(database, AuditEntry.__table__, [_audit_row(NOW - timedelta(days=d)) for d in (500, 400, 1)])
+    pruned = await prune_audit_log(older_than_days=365, dry_run=True, now=NOW)
+    assert pruned.deleted == 2
+    assert await _ages(AuditEntry) == [500, 400, 1]
+    async with context(actor=SYSTEM, org=None):
+        assert await AuditEntry.where(action="audit.prune").get() == []
+
+
+async def test_nothing_to_prune(database: Database) -> None:
+    await _seed(database, AuditEntry.__table__, [_audit_row(NOW - timedelta(days=1))])
+    assert (await prune_audit_log(older_than_days=365, now=NOW)).deleted == 0
+    assert (await prune_audit_log(older_than_days=365, now=NOW, dry_run=True)).deleted == 0
+
+
+async def test_an_empty_table(database: Database) -> None:
+    assert (await prune_audit_log(older_than_days=30, now=NOW)).deleted == 0
+
+
+async def test_the_prune_leaves_an_entry_of_its_own(database: Database) -> None:
+    await _seed(database, AuditEntry.__table__, [_audit_row(NOW - timedelta(days=d)) for d in (500, 400, 1)])
+    await prune_audit_log(older_than_days=365, now=NOW)
+    async with context(actor=SYSTEM, org=None):
+        [entry] = await AuditEntry.where(action="audit.prune").get()
+    assert (entry.actor_type, entry.actor_id, entry.via, entry.outcome) == ("system", "audit-prune", "internal", "succeeded")
+    assert entry.inputs == {"table": "bast_audit_entries", "older_than": (NOW - timedelta(days=365)).isoformat(), "deleted": 2}
+
+
+async def test_the_days_must_be_positive(database: Database) -> None:
+    with pytest.raises(ValueError, match="at least 1"):
+        await prune_audit_log(older_than_days=0, now=NOW)
+
+
+async def test_the_change_log_is_pruned_and_its_triggers_are_back(database: Database) -> None:
+    await _seed(database, ChangeEntry.__table__, [_change_row(NOW - timedelta(days=d)) for d in (900, 800, 700, 400, 10)])
+    pruned = await prune_change_log(older_than_days=365, batch=2, now=NOW)
+    assert (pruned.table, pruned.deleted) == ("bast_changes", 4)
+    assert await _ages(ChangeEntry) == [10]
+    async with context(actor=SYSTEM, org=None):
+        [left] = await ChangeEntry.query().get()
+    with pytest.raises(DBAPIError, match="bast_changes is append-only"):
+        async with database.engine.begin() as conn:
+            await conn.execute(sa.text("DELETE FROM bast_changes WHERE id = :id"), {"id": left.id})
+    with pytest.raises(DBAPIError, match="bast_changes is append-only"):
+        async with database.engine.begin() as conn:
+            await conn.execute(sa.text("UPDATE bast_changes SET action = 'x' WHERE id = :id"), {"id": left.id})
+    async with context(actor=SYSTEM, org=None):
+        [entry] = await AuditEntry.where(action="audit.prune").get()
+    assert entry.inputs["table"] == "bast_changes"
+
+
+async def test_a_change_log_dry_run_leaves_the_rows(database: Database) -> None:
+    await _seed(database, ChangeEntry.__table__, [_change_row(NOW - timedelta(days=d)) for d in (900, 10)])
+    assert (await prune_change_log(older_than_days=365, dry_run=True, now=NOW)).deleted == 1
+    assert await _ages(ChangeEntry) == [900, 10]
+
+
+async def test_a_failed_batch_keeps_the_triggers(database: Database, monkeypatch: pytest.MonkeyPatch) -> None:
+    import bast.audit_retention as retention
+
+    await _seed(database, ChangeEntry.__table__, [_change_row(NOW - timedelta(days=d)) for d in (900, 800, 10)])
+    calls = 0
+    real = retention._delete_range  # pyright: ignore[reportPrivateUsage]
+
+    async def failing(*args: Any, **kwargs: Any) -> int:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("lost the connection")
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(retention, "_delete_range", failing)
+    with pytest.raises(RuntimeError, match="lost the connection"):
+        await prune_change_log(older_than_days=365, batch=1, now=NOW)
+    assert await _ages(ChangeEntry) == [800, 10]  # the first batch committed, the second rolled back
+    async with context(actor=SYSTEM, org=None):
+        ids = [entry.id for entry in await ChangeEntry.query().get()]
+    with pytest.raises(DBAPIError, match="bast_changes is append-only"):
+        async with database.engine.begin() as conn:
+            await conn.execute(sa.text("DELETE FROM bast_changes WHERE id = :id"), {"id": ids[0]})
+
+
+async def test_mysql_and_mariadb_need_the_unguarded_window_accepted(database: Database, monkeypatch: pytest.MonkeyPatch) -> None:
+    import bast.audit_retention as retention
+
+    await _seed(database, ChangeEntry.__table__, [_change_row(NOW - timedelta(days=900))])
+    for name in ("mysql", "mariadb"):
+        monkeypatch.setattr(retention, "_dialect", lambda: name)
+        with pytest.raises(PruneRefused, match="--yes"):
+            await prune_change_log(older_than_days=365, now=NOW)
+    assert await _ages(ChangeEntry) == [900]

@@ -147,23 +147,23 @@ each, 120 in all. To make several actions draw on one budget, give their limits 
 ```python
 from bast import Action, Context, RateLimit
 
-ONBOARDING = (RateLimit("60/10minutes", by="ip", scope="onboarding"),)
+EXPORTS = (RateLimit("60/10minutes", by="ip", scope="exports"),)
 
 
-class UpdateOnboardingStep(Action):
-    """Record a step of onboarding."""
+class ExportOrders(Action):
+    """Export the orders as a CSV file."""
 
     policy = "authenticated"
-    rate_limits = ONBOARDING
+    rate_limits = EXPORTS
 
     async def handle(self, ctx: Context) -> None: ...
 
 
-class CompleteOnboarding(Action):
-    """Finish onboarding."""
+class ExportCustomers(Action):
+    """Export the customers as a CSV file."""
 
     policy = "authenticated"
-    rate_limits = ONBOARDING
+    rate_limits = EXPORTS
 
     async def handle(self, ctx: Context) -> None: ...
 ```
@@ -175,8 +175,8 @@ scope that way).
 
 - **One scope, one budget.** Every limit in a scope must have the same rate, burst and `by` (with the parts of a
   tuple in the same order), or start-up stops and names both actions:
-  `Rate limits in scope 'onboarding' differ: update_onboarding_step counts 60/10minutes by ip, complete_onboarding
-  counts 30/10minutes by ip; give every limit in one scope the same rate, burst and by`. Written differently is
+  `Rate limits in scope 'exports' differ: export_orders counts 60/10minutes by ip, export_customers counts
+  30/10minutes by ip; give every limit in one scope the same rate, burst and by`. Written differently is
   fine when the counter is the same: `"60/10minutes"` and `"60/600seconds"`, or `burst` left out and `burst=60`.
 - **Each action keeps the rest.** `doors`, `fail` and `refuse` may differ between the actions in a scope. A call is
   judged by its own action's limit: a call over the budget through a `refuse="pass"` limit runs with

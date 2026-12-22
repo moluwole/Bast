@@ -343,9 +343,9 @@ class Currencies:
     """The currencies an app supports, in the order it declared them, with the one to fall back to and the
     one a customer in each country starts with.
 
-        currencies = Currencies(["NGN", "USD", "GBP"], fallback="USD", defaults={"NG": "NGN", "GB": "GBP"})
-        currencies.default_for("NG")   # the NGN Currency
-        currencies.default_for("FR")   # no default for France: the fallback, USD
+        currencies = Currencies(["EUR", "USD", "JPY"], fallback="USD", defaults={"DE": "EUR", "JP": "JPY"})
+        currencies.default_for("JP")   # the JPY Currency
+        currencies.default_for("CA")   # no default for Canada: the fallback, USD
 
     Each entry, the fallback and each default is an `ISO_4217` code or a `Currency` (a `Currency` given as the
     fallback or a default must equal the supported one with its code). A mistake raises `ConfigurationError`

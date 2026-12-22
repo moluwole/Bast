@@ -471,9 +471,9 @@ def test_dropping_one_column_with_no_portable_form_writes_the_revision_and_rolls
         assert lines[added - 1].startswith("# Bast: users.extra comes back as"), downgrade
         assert downgrade.index("bast_database not in") < downgrade.index("add_column"), downgrade
 
-        def extra_type(conn: Connection) -> str:
+        def extra_type(conn: Connection) -> tuple[str, str | None]:
             column = next(column for column in sa_inspect(conn).get_columns("users") if column["name"] == "extra")
-            return str(column["type"].compile(dialect=conn.dialect))
+            return str(column["type"].compile(dialect=conn.dialect)), column.get("default")
 
         before = _on_database(url, extra_type)
         ok("migration:run")
@@ -925,6 +925,10 @@ def test_a_postgresql_array_of_an_enum_in_a_dropped_table_is_not_created_again()
         ('("ab""c")', "server_default='ab\"c'"),
         ("(CURRENT_TIMESTAMP)", "server_default=sa.text('(CURRENT_TIMESTAMP)')"),
         ("('a' || 'b')", "server_default=sa.text(\"('a' || 'b')\")"),
+        # A number is no word: on a column with no affinity (a BLOB) it stays a number.
+        ("1", "server_default=sa.text('1')"),
+        ("(5)", "server_default=sa.text('(5)')"),
+        ("(0x10)", "server_default=sa.text('(0x10)')"),
     ],
 )
 def test_a_sqlite_default_of_one_word_comes_back_as_the_string_it_is(reflected: str, written: str) -> None:
@@ -933,7 +937,7 @@ def test_a_sqlite_default_of_one_word_comes_back_as_the_string_it_is(reflected: 
     current time) is no string and stays as it is."""
     from sqlalchemy import text
 
-    code, _ = _rollback_of_dropping("sqlite", Column("c", String(9), server_default=text(reflected)))
+    code, _ = _rollback_of_dropping("sqlite", Column("c", LargeBinary(), server_default=text(reflected)))
     line = next(line for line in code.splitlines() if "sa.Column('c'" in line)
     assert written in line, line
 
@@ -961,3 +965,36 @@ def test_a_dropped_column_that_counts_by_itself_is_refused_for_a_column_drop_too
 
     with pytest.raises(UnportableRollback, match=r"things\.seq"):
         _rollback_of_dropping_column("postgresql", Column("seq", Integer(), autoincrement=True, nullable=False))
+
+
+def test_a_column_counting_from_a_sequence_it_does_not_own_keeps_its_default() -> None:
+    """PostgreSQL marks any integer column with a `nextval(...)` default as counting. A sequence the column does not
+    own stays when it is dropped (Alembic keeps such a default, unlike a serial's): the column falls back with it."""
+    from sqlalchemy import text
+
+    column = Column("seq", Integer(), autoincrement=True, server_default=text("nextval('shared_seq'::regclass)"))
+    code, fallbacks = _rollback_of_dropping("postgresql", column)
+    assert [fallback.reasons for fallback in fallbacks] == [("default",)]
+    assert "nextval('shared_seq'::regclass)" in code, code
+
+
+@pytest.mark.parametrize("default", ["'a\\:b'::text", "'a\\\\:id'::text", "'a:b'::text"])
+def test_a_kept_default_s_backslash_before_a_colon_is_kept(default: str) -> None:
+    """Alembic compiles the default and the revision's `sa.text` reads it again: each drops a backslash before a colon."""
+    from sqlalchemy import text
+    from sqlalchemy.dialects import postgresql
+    from sqlalchemy.schema import CreateTable
+
+    code, _ = _rollback_of_dropping("postgresql", Column("c", postgresql.TEXT(), server_default=text(default)))
+    line = next(line for line in code.splitlines() if "sa.Column('c'" in line)
+    written = eval(line.split("server_default=", 1)[1].split(", nullable", 1)[0], {"sa": __import__("sqlalchemy")})  # noqa: S307
+    ddl = str(CreateTable(Table("t", MetaData(), Column("c", postgresql.TEXT(), server_default=written))).compile(dialect=postgresql.dialect()))
+    assert f"DEFAULT {default}" in ddl, ddl
+
+
+def test_a_refusal_shows_a_name_s_control_characters_escaped() -> None:
+    from bast.models.migrate import UnportableRollback
+
+    with pytest.raises(UnportableRollback) as refused:
+        _rollback_of_dropping("postgresql", Column("s\x1b[2J", Integer(), autoincrement=True, nullable=False))
+    assert "\x1b" not in str(refused.value) and "things.s\\x1b[2J" in str(refused.value), str(refused.value)

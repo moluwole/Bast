@@ -1709,11 +1709,17 @@ def fallback_reason(fallback: RollbackFallback) -> str:
     return f"its database default, {fallback.shown}, is not one Bast writes"
 
 
+def _printable(table: str, column: str) -> str:
+    """`table.column` as a message shows it: names come from the database, so their control characters are escaped
+    (printed raw, one could recolour or rewrite the terminal)."""
+    return f"{table}.{column}".encode("unicode_escape").decode("ascii")
+
+
 def fallback_warning(fallback: RollbackFallback, dialect: str) -> str:
     """The line `migration:create` prints for `fallback`, generated on `dialect`. A name from the database shows its
     control characters escaped: printed raw, one could recolour or rewrite the terminal."""
     name = database_name(dialect)
-    column = f"{fallback.table}.{fallback.column}".encode("unicode_escape").decode("ascii")
+    column = _printable(fallback.table, fallback.column)
     return (
         f"WARNING: the rollback of dropping {column} puts it back as {name} stores it ({fallback_reason(fallback)}): "
         f"this revision rolls back only on {name}"
@@ -1907,20 +1913,21 @@ def _portable_column(
         return None
     if isinstance(column.type, types.NullType):
         raise UnportableRollback(
-            f"Cannot write the rollback of dropping {table}.{column.name}: the database read it back with no type (on "
-            "SQLite, a column declared with none), so no database could be given it back. Drop it in a revision you "
-            "write yourself."
+            f"Cannot write the rollback of dropping {_printable(table, column.name)}: the database read it back with no "
+            "type (on SQLite, a column declared with none), so no database could be given it back. Drop it in a "
+            "revision you write yourself."
         )
     counted = isinstance(column.server_default, Identity) or column.identity is not None
-    if column.autoincrement is True and not column.primary_key and not counted:
+    if column.autoincrement is True and not column.primary_key and not counted and column.server_default is None:
         # A `serial` or `bigserial` (PostgreSQL), or AUTO_INCREMENT (MySQL, MariaDB), that is not the key: it reads back
         # as an integer marked to count, its sequence gone with it (PostgreSQL), and SQLAlchemy writes AUTO_INCREMENT
         # only on a key. Put back, it would be a plain integer: NOT NULL with no value for the rows already there.
+        # A `nextval(...)` of a sequence the column does not own is kept by Alembic, and falls back with its default.
         raise UnportableRollback(
-            f"Cannot write the rollback of dropping {table}.{column.name}: it counts by itself (a serial, bigserial or "
-            "AUTO_INCREMENT column that is not its table's key), and Bast cannot make a column it puts back count "
-            "again: its sequence is dropped with it, and AUTO_INCREMENT goes only on a key. Write that drop by hand, "
-            "in a revision of your own with the downgrade your database needs."
+            f"Cannot write the rollback of dropping {_printable(table, column.name)}: it counts by itself (a serial, "
+            "bigserial or AUTO_INCREMENT column that is not its table's key), and Bast cannot make a column it puts "
+            "back count again: its sequence is dropped with it, and AUTO_INCREMENT goes only on a key. Write that drop "
+            "by hand, in a revision of your own with the downgrade your database needs."
         )
     reflected = column.type
     found = _bast_type(column, public_ids=public_ids, dialect=dialect)
@@ -1976,13 +1983,14 @@ def _not_created_again(reflected: TypeEngine[Any], dialect: str) -> TypeEngine[A
     return cast("TypeEngine[Any]", reflected)  # as it came (pyright narrows it to the types tested above)
 
 
-_SQLITE_WORD: Final = re.compile(r'\w+|"(?:[^"]|"")*"')
+_SQLITE_WORD: Final = re.compile(r'[A-Za-z_]\w*|"(?:[^"]|"")*"')
 """A SQLite default of one word (`abc`) or one double-quoted token (`"abc"`): a string to SQLite, unless the word
-is one of `_SQLITE_KEYWORDS`. In parentheses it is an expression, which SQLite refuses as not constant."""
+is one of `_SQLITE_KEYWORDS`. A number (`1`, `0x10`) is no word: it stays a number. In parentheses it is an expression, which SQLite refuses as not constant."""
 _SQLITE_KEYWORDS: Final = frozenset({"CURRENT_TIME", "CURRENT_DATE", "CURRENT_TIMESTAMP", "NULL", "TRUE", "FALSE"})
 """The words a SQLite default may be that are no string."""
-_LONE_COLON: Final = re.compile(r"(?<![:\\]):(?!:)")
-"""A colon that `sa.text` would read as the start of a bind parameter (`':id'`), not half of a cast's `::`."""
+_LONE_COLON: Final = re.compile(r"(?<!:):(?!:)")
+"""A colon that `sa.text` would read as the start of a bind parameter (`':id'`), or whose backslash before it
+(`'a\\:b'`) it would drop: not half of a cast's `::`."""
 
 
 def _keep_reflected_default(column: Column[Any], dialect: str) -> None:
@@ -2006,7 +2014,8 @@ def _keep_reflected_default(column: Column[Any], dialect: str) -> None:
             return
         if not (_QUOTED.fullmatch(sql) or _NUMBER.fullmatch(sql) or wrapped or word):
             written = f"({sql})"
-    # Twice: Alembic compiles the default (one escape gone), and the revision's `sa.text` reads what is left.
+    # Twice: Alembic compiles the default (one escape gone), and the revision's `sa.text` reads what is left. Each
+    # also drops one backslash already before a colon, so one there comes through as itself.
     written = _LONE_COLON.sub(r"\\\\:", written)
     if written != sql:
         column.server_default = DefaultClause(text(written))

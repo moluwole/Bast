@@ -1137,6 +1137,10 @@ rules a save keeps:
   save.
 - A value the database refuses, such as a duplicate unique value, becomes `422 validation_error`.
 
+Pass `update()` values your code chose, never a request body as it came. Like a constructor and `save()`, it
+writes `read_only` and `hidden` fields, a public id and the `created_by`/`updated_by` stamps: only the doors
+enforce `read_only`.
+
 `update()` refuses some values with `InvalidInput`, naming the field:
 
 | Refused | Why |

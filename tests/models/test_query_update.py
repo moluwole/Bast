@@ -506,3 +506,13 @@ async def test_a_decimal_past_the_column_precision_is_invalid_input(database: Da
         with pytest.raises(InvalidInput) as caught:
             await Order.query().update(total=Decimal("1e40"))
     assert caught.value.details == {"total": "Invalid value"}
+
+
+async def test_an_or_naming_another_organization_s_row_never_writes_it(database: Database) -> None:
+    mine, theirs = await make_org("one"), await make_org("two")
+    (own,) = await make_orders(mine, ["5"])
+    (foreign,) = await make_orders(theirs, ["5"], customer_name="Bob")
+    async with context(actor=SYSTEM, org=mine):
+        assert await Order.where(Q(id=foreign) | Q(id=own)).update(status="approved") == 1
+    assert await statuses(mine) == {own: "approved"}
+    assert await statuses(theirs) == {foreign: "pending"}

@@ -683,11 +683,8 @@ def _check_references(session: Session, ctx: Context | None, obj: Model, state: 
             continue
         assert relation.column is not None
         target = _target(relation.target)
-        if target.__bast__.tenant:
-            scope = "organization_id"
-        elif from_tenant and (owned_by := organization_column(target)) is not None:
-            scope = owned_by
-        else:
+        scope = _reference_scope(from_tenant, target)
+        if scope is None:
             continue
         column_changed = is_new or state.attrs[relation.column].history.has_changes()
         relation_held = relation.name in state.dict
@@ -774,13 +771,45 @@ def _check_reference(
         raise MissingContextError(f"Writing {where} needs a Bast context")
     if ctx.organization_id is None:
         raise PolicyDenied(f"{where}: a reference to a {target.__name__} requires an organization context")
+    with session.no_autoflush:
+        found = session.scalar(_reference_lookup(target, target_id, scope, ctx.organization_id))
+    if found is None:
+        raise missing
+
+
+def _reference_scope(from_tenant: bool, target: type[Model]) -> str | None:
+    """The column of `target` that must be the context's organization for a reference to one of its rows to be
+    written (from a tenant row when `from_tenant`); None when such a reference is not checked."""
+    if target.__bast__.tenant:
+        return "organization_id"
+    if from_tenant:
+        return organization_column(target)
+    return None
+
+
+def _reference_lookup(target: type[Model], target_id: int, scope: str, organization_id: int) -> Any:
+    """The SELECT finding the live `target` row `target_id` whose `scope` column is `organization_id`."""
     table = target.__table__
-    conditions = [table.c.id == target_id, table.c[scope] == ctx.organization_id]
+    conditions = [table.c.id == target_id, table.c[scope] == organization_id]
     if is_soft_delete(target):  # a soft-deleted row is refused as a missing one is
         conditions.append(table.c.is_deleted == false())
-    with session.no_autoflush:
-        found = session.scalar(select(table.c.id).where(*conditions))
-    if found is None:
+    return select(table.c.id).where(*conditions)
+
+
+async def check_reference(ctx: Context, model: type[Model], column: str, relation: Any, target_id: Any) -> None:
+    """For `update()` (`bast.models.bulk`): the flush's reference check of one belongs-to id that `model`'s rows are
+    about to get in `column` (`_check_references`): InvalidInput naming the column when it names no row of the
+    context's organization, PolicyDenied when the context has none."""
+    target = _target(relation.target)
+    scope = _reference_scope(model.__bast__.tenant, target)
+    if scope is None:
+        return
+    missing = _missing_reference(column, target, target_id)
+    if isinstance(target_id, bool) or not isinstance(target_id, int) or not -(2**63) <= target_id < 2**63:
+        raise missing
+    if ctx.organization_id is None:
+        raise PolicyDenied(f"{model.__name__}.{column}: a reference to a {target.__name__} requires an organization context")
+    if await ctx.session.scalar(_reference_lookup(target, target_id, scope, ctx.organization_id)) is None:
         raise missing
 
 

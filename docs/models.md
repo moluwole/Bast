@@ -1081,8 +1081,97 @@ chained `where`s) are combined with AND. These lookups are available:
 values sort last either way, and `id` is always the final tie-breaker, so pages are stable.
 `get()` returns all matching rows; there is no `all()`.
 
-There is no bulk update or delete. Load the rows and save or delete each one. A save that breaks a
-database rule, such as a duplicate unique value, becomes `422 validation_error`.
+A save that breaks a database rule, such as a duplicate unique value, becomes `422 validation_error`.
+
+### OR: `bast.Q`
+
+To match either of two filters, put each in a `bast.Q` and join them with `|`. `&` joins with AND, and
+parentheses group:
+
+<!-- skip: next "inside an action: needs a built app and the notes database" -->
+```python
+from bast import Q
+
+matches = await Note.where(Q(title__contains=text) | Q(body__contains=text)).get()
+recent = await Note.where((Q(pinned=True) & Q(notebook_id=1)) | Q(title="Inbox"), notebook_id__isnull=False).get()
+```
+
+A `Q` takes the same filters as `where`. Several filters in one `Q` are joined with AND. Pass a `Q` to `where`
+next to its keyword filters, which are joined with AND as usual. A `Q` is checked when it reaches `where`: an
+unknown field or a bad value is `InvalidInput`, as for a keyword filter. There is no NOT. A `Q` with no filters
+is a `ConfigurationError`.
+
+The OR stays inside the query's scope. The organization filter and the actor's [scopes](policies.md#scopes)
+still wrap it, so `Q(a) | Q(b)` never returns a row of another organization or one a scope hides. `count()`,
+`paginate()` and `aggregate()` take a `Q` too.
+
+### Updating many rows at once: `update()`
+
+`update(**values)` sets the values on every row the query matches, in one `UPDATE` statement, and returns how
+many rows it changed:
+
+<!-- skip: next "inside an action: needs a built app and the notes database" -->
+```python
+changed = await Note.where(notebook_id=1).update(pinned=False)        # every note of notebook 1
+
+# A conditional update: only while the condition still holds, so a concurrent change wins.
+done = await Note.where(id=note.id, pinned=False).update(title="Archived")
+if done == 0:
+    ...  # someone pinned it first
+```
+
+Because the condition is part of the one statement, a filter on a value that must still hold is a
+compare-and-set. Two contexts can't both see the old value and both write: the second matches nothing and
+gets 0.
+
+`update()` changes the same rows `get()` would return. On a model that belongs to an organization it applies the
+organization filter. It applies the actor's scopes, and leaves out soft-deleted rows unless the query has
+`with_deleted()` or `only_deleted()`.
+
+A global model whose rows still belong to an organization through a column gets no organization filter, for
+`get()` as for `update()`. Examples are `Membership`, `Invitation`, and a model of yours with a belongs-to
+`Organization`. So on such a model `update()` is refused with `ConfigurationError`, naming the model and the
+column, unless the query filters that column itself: `Membership.where(organization_id=org_id, user_id=uid)`.
+The filter must be `=` or `__in`, and outside any `Q(...) | Q(...)`. This holds in every context, a system
+job's too. Reads are unchanged. A model with two belongs-to `Organization` relations is guarded through the
+first one declared only.
+
+`update()` also keeps the rules a save keeps:
+
+- It needs a context. A read-only context (an action with `mutates = False`) refuses it with
+  `ConfigurationError`.
+- A model that belongs to an organization needs one in the context, otherwise `PolicyDenied`, as for a save.
+- `updated_at` moves on every changed row. A model with `updated_by` ([`UserStamps`](how-to/soft-delete-and-stamps.md#stamps)) gets
+  the acting user, unless the values set it.
+- A `<relation>_id` value must name a row in the context's organization, otherwise `InvalidInput`, as for a
+  save.
+- A value the database refuses, such as a duplicate unique value, becomes `422 validation_error`.
+
+Pass `update()` values your code chose, never a request body as it came. Like a constructor and `save()`, it
+writes `read_only` and `hidden` fields, a public id and the `created_by`/`updated_by` stamps: only the doors
+enforce `read_only`.
+
+`update()` refuses some values with `InvalidInput`, naming the field:
+
+| Refused | Why |
+|---|---|
+| No values, or a name the model has no field for | Nothing, or nothing known, to set |
+| `id`, `created_at`, `updated_at`, `organization_id`, and the organization column of a global model whose rows belong to one | Bast sets these. A row never moves to another organization |
+| `is_deleted` | Use `soft_delete()` and `restore()`, which run the model's hooks |
+| A value not of the field's type: `"5"` for an `int`, a string not in a `Literal`, text over `max_length`, `None` for a required field | Values are written as given, never converted (an `int` is a number for a `float` or `Decimal` field, as for a save) |
+
+These are refused outright with `ConfigurationError`, because one statement can't say which rows it wrote:
+
+| Refused | Instead |
+|---|---|
+| A [`ChangeLogged`](how-to/change-log.md) model, or an append-only one | Save each record, so each change is recorded |
+| A model with realtime `subscriptions` | Save each record, so subscribers see each change |
+| A [searchable](features/search.md) model, when the values touch a searched, filter or facet field | Save each record, so its search entry is rewritten. Other fields update as usual |
+| A query with `order_by` or `limit` | Narrow it with filters |
+| A global model whose rows belong to an organization, when the query doesn't filter that column with `=` or `__in` | Filter that column, which the error names: `where(organization_id=...)` |
+
+Records already loaded in the context read the new values after the update. Changes you made to records but
+have not saved yet are written before it. There is no bulk delete: load the rows and delete each one.
 
 ### The context rule
 

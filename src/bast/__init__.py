@@ -33,7 +33,7 @@ if TYPE_CHECKING:
     from bast._after_actions import AfterAction, Finished
     from bast.middleware import ActionCall, Middleware
     from bast.models import ChangeLogged, Check, HasMany, Index, Lower, Model, SoftDelete, TestFlag, Trigger, field
-    from bast.models.query import Page, Query
+    from bast.models.query import Page, Q, Query
     from bast.output_types import graphql_name
     from bast.notifications import InAppContent, MailContent, Notification, notify
     from bast.pipeline import run_action
@@ -85,6 +85,7 @@ _EXPORTS: Final[dict[str, str]] = {
     "Page": "bast.models.query",
     "PolicyDenied": "bast.errors",
     "Problem": "bast.problems",
+    "Q": "bast.models.query",
     "Query": "bast.models.query",
     "RateLimit": "bast.rate_limits",
     "RateLimitResult": "bast.rate_limits",
@@ -185,6 +186,7 @@ __all__ = [
     "Page",
     "PolicyDenied",
     "Problem",
+    "Q",
     "Query",
     "RateLimit",
     "RateLimitResult",

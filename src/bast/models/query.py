@@ -62,6 +62,51 @@ type Deleted = Literal["hide", "include", "only"]
 the deleted ones."""
 
 
+class Q:
+    """A group of filters for `where()`, combined with `|` (OR) and `&` (AND) into one condition (17tnw2bv7wd).
+
+        Customer.where(Q(name__contains=text) | Q(email__contains=text))
+        Customer.where((Q(name__contains="y") & Q(nickname__isnull=False)) | Q(email__contains="ada"))
+
+    `Q(...)` takes the filters `where()` takes, AND-ed together; at least one. The field names and values are checked
+    when the group is passed to `where()`, against that query's model. The whole group is one more condition of the
+    query: the organization filter and the actor's scopes still wrap it, so an OR never widens what a query can
+    read. There is no negation."""
+
+    __slots__ = ("_filters", "_operator", "_parts")
+
+    def __init__(self, **filters: Any) -> None:
+        if not filters:
+            raise ConfigurationError("Q needs at least one filter")
+        self._filters: dict[str, Any] = filters
+        self._operator: Literal["and", "or"] = "and"
+        self._parts: tuple[Q, ...] = ()
+
+    @classmethod
+    def _combined(cls, operator: Literal["and", "or"], left: "Q", right: "Q") -> "Q":
+        group = cls.__new__(cls)
+        group._filters = {}
+        group._operator = operator
+        group._parts = (left, right)
+        return group
+
+    def __or__(self, other: object) -> "Q":
+        if not isinstance(other, Q):
+            return NotImplemented
+        return Q._combined("or", self, other)
+
+    def __and__(self, other: object) -> "Q":
+        if not isinstance(other, Q):
+            return NotImplemented
+        return Q._combined("and", self, other)
+
+    def __repr__(self) -> str:
+        if self._parts:
+            joined = f" {'|' if self._operator == 'or' else '&'} ".join(repr(part) for part in self._parts)
+            return f"({joined})"
+        return f"Q({', '.join(self._filters)})"
+
+
 @dataclass(frozen=True)
 class Page[M: "Model"]:
     """One page of results; pass `next_cursor` as `after` to get the next (None on the last page)."""
@@ -104,13 +149,17 @@ class Query[M: "Model"]:
 
     # --- building -------------------------------------------------------------------------------
 
-    def where(self, **filters: Any) -> "Query[M]":
-        """Add filters (all must match): `field=value` or `field__<lookup>=value`.
+    def where(self, *groups: Q, **filters: Any) -> "Query[M]":
+        """Add filters (all must match): `field=value` or `field__<lookup>=value`, and `bast.Q` groups for OR.
 
         Lookups: gt, gte, lt, lte, in, contains (case-insensitive substring, folding only ASCII
         case on SQLite; `%`, `_` and `[` are literal), isnull (bool).
         """
-        added = tuple(self._condition(key, value) for key, value in filters.items())
+        for group in groups:
+            if not isinstance(group, Q):  # pyright: ignore[reportUnnecessaryIsInstance]
+                raise TypeError(f"where() takes filters as keywords, or bast.Q groups; got {type(group).__name__}")
+        added = tuple(self._group_condition(group) for group in groups)
+        added += tuple(self._condition(key, value) for key, value in filters.items())
         return Query(self._model, self._conditions + added, self._ordering, self._limit, self._deleted)
 
     def _and(self, condition: ColumnElement[bool]) -> "Query[M]":
@@ -235,6 +284,21 @@ class Query[M: "Model"]:
         next_cursor = self._encode_cursor(items[-1]) if len(rows) > size else None
         return Page(items=items, next_cursor=next_cursor)
 
+    async def update(self, **values: Any) -> int:
+        """Set `values` on every record the query matches, in one UPDATE; return how many rows it changed.
+
+            await Ticket.where(id=ticket.id, completed_at=None).update(step=3)   # 1, or 0 once completed
+            await Session.where(last_seen__lt=cutoff).update(active=False)       # every stale row
+
+        The rows written are exactly the rows `get()` would return: the organization filter, the actor's scopes and
+        the soft-delete filter apply. The save's rules apply too (context, read-only, organization, references,
+        `updated_at` and `updated_by`); values are not converted. Refused for change-logged and append-only models,
+        models with realtime subscriptions, and values in a searchable model's search entry; the query may have no
+        `order_by` or `limit`. See `bast.models.bulk`."""
+        from bast.models.bulk import update_rows
+
+        return await update_rows(self, values)
+
     # --- scoping --------------------------------------------------------------------------------
 
     def _scoped_conditions(self, ctx: Context) -> list[ColumnElement[bool]]:
@@ -317,6 +381,13 @@ class Query[M: "Model"]:
         if lookup == "lt":
             return column < coerced
         return column <= coerced
+
+    def _group_condition(self, group: Q) -> ColumnElement[bool]:
+        """One SQL condition for `group` (`bast.Q`), each filter checked as `where()` checks it."""
+        if group._parts:  # pyright: ignore[reportPrivateUsage]
+            parts = [self._group_condition(part) for part in group._parts]  # pyright: ignore[reportPrivateUsage]
+            return or_(*parts) if group._operator == "or" else and_(*parts)  # pyright: ignore[reportPrivateUsage]
+        return and_(*(self._condition(key, value) for key, value in group._filters.items()))  # pyright: ignore[reportPrivateUsage]
 
     def filter_value(self, name: str, value: Any) -> Any:
         """For framework use (search): `value` as column `name` holds it, read as `where(name=value)` reads it

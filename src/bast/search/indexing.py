@@ -24,7 +24,8 @@ transaction notes how many changes there were when it began (`after_transaction_
 list back to that (`after_soft_rollback`).
 
 An ORM bulk `insert`/`update`/`delete` statement on a searchable model is not indexed (which records it touched is
-unknown): each logs a warning naming `panther search:reindex`. Raw SQL is not seen at all.
+unknown): each logs a warning naming `panther search:reindex`. Not `Query.update()`: it refuses values a search entry
+holds, so the statements it runs (marked `bast_search_safe`) change no entry and log nothing. Raw SQL is not seen at all.
 
 The listeners are added once per process, the first time an app with the `search` feature is built, and do
 nothing while no search runtime is installed."""
@@ -413,6 +414,8 @@ def _do_orm_execute(state: ORMExecuteState) -> None:
         return
     mapper = state.bind_mapper
     if mapper is None or not is_model_class(mapper.class_) or mapper.class_.__bast__.search is None:
+        return
+    if state.execution_options.get("bast_search_safe"):  # `Query.update()` checked it leaves every entry as it is
         return
     name = mapper.class_.__bast__.name
     kind = "insert" if state.is_insert else "update" if state.is_update else "delete"

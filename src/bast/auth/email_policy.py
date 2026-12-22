@@ -21,6 +21,7 @@ has not proved it. Addresses already on an account (Login, RequestPasswordReset)
 
 import inspect
 from collections.abc import Awaitable, Callable
+from functools import partial
 from typing import Final, cast
 
 from bast._address import check_address
@@ -57,7 +58,9 @@ _DEFAULT_POLICY: Final = (DefaultAddress(),)
 
 
 def is_async_rule(rule: object) -> bool:
-    """Whether `rule` is an `async def` function, or an object whose `__call__` is."""
+    """Whether `rule` is an `async def` function, or an object whose `__call__` is (through any `functools.partial`)."""
+    while isinstance(rule, partial):
+        rule = rule.func  # pyright: ignore[reportUnknownMemberType]
     return inspect.iscoroutinefunction(rule) or inspect.iscoroutinefunction(getattr(rule, "__call__", None))
 
 
@@ -88,11 +91,16 @@ def mailable(address: str) -> str:
 
 def sync_refusal(email: str) -> str | None:
     """The first refusal of the policy's sync rules for `email` (already trimmed and lower-cased), else None. The
-    async rules are skipped: the action runs them (`async_refusal`). A sync rule that returns an awaitable is a bug."""
+    async rules are skipped: the action runs them (`async_refusal`). A sync rule that raises, or returns an
+    awaitable, is a bug in the app: `RuntimeError` or `TypeError`, naming the rule and never the address. (Raised in
+    the `Email` type, a `ValueError` would become the field's detail, the rule's own text, sent to the client.)"""
     for rule in _rules():
         if is_async_rule(rule):
             continue
-        message = rule(email)
+        try:
+            message = rule(email)
+        except Exception as error:
+            raise RuntimeError(f"email rule {rule!r} raised {type(error).__name__}") from None
         if inspect.isawaitable(message):
             if inspect.iscoroutine(message):
                 message.close()
@@ -124,22 +132,20 @@ async def check_async_rules(email: str, *, field: str = "email") -> None:
 
 async def check_new_email(address: str, *, field: str = "email") -> str:
     """Check a new address against the installed policy (`Bast(email_policy=...)`, else `[DefaultAddress()]`), for an
-    app's own action taking a plain `str`: trim and lower-case it, run every rule in order (async ones awaited), then
-    the mail check; at most `MAX_EMAIL_LENGTH` characters. Returns the address; `InvalidInput` with `details={field: [message]}` (the first refusal) if
-    refused. A rule that raises, or returns anything but a non-empty message or None, is a bug in the app and raises.
+    app's own action taking a plain `str`, as the built-in actions do: trim and lower-case it (at most
+    `MAX_EMAIL_LENGTH` characters), the sync rules, then the async ones, each in order, then the mail check. Returns
+    the address; `InvalidInput` with `details={field: [message]}` (the first refusal) if
+    refused. A rule that raises, or returns anything but a non-empty message or None (a sync one an awaitable), is a
+    bug in the app and raises.
     A non-`str` raises `TypeError`."""
     if not isinstance(address, str):  # pyright: ignore[reportUnnecessaryIsInstance]
         raise TypeError(f"Expected text, got {type(address).__name__}")
     email = address.strip().lower()
     if len(email) > MAX_EMAIL_LENGTH:
         raise InvalidInput(_REFUSED, details={field: [NOT_AN_EMAIL]})
-    for rule in _rules():
-        message = rule(email)
-        if inspect.isawaitable(message):
-            message = await message
-        found = _checked(rule, message)
-        if found is not None:
-            raise InvalidInput(_REFUSED, details={field: [found]})
+    found = sync_refusal(email) or await async_refusal(email)
+    if found is not None:
+        raise InvalidInput(_REFUSED, details={field: [found]})
     try:
         return mailable(email)
     except ValueError:

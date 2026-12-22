@@ -20,7 +20,7 @@ from bast.auth import (
 )
 from bast._context import ANONYMOUS, Actor, context, system
 from bast.database import Database
-from bast.errors import InvalidInput
+from bast.errors import InvalidInput, PolicyDenied
 from bast.hooks import get_hooks
 from bast.organizations import Invitation, InviteMember
 from bast.pipeline import run_action
@@ -289,3 +289,64 @@ async def test_an_existing_account_signs_in_and_gets_reset_mail_whatever_the_pol
     assert "access_token" in await run(Login, {"email": "A@Intranet", "password": PASSWORD})
     assert await run(RequestPasswordReset, {"email": "a@intranet"}) == {"ok": True}
     assert [message.to for message in outbox()] == [("a@intranet",)]
+
+
+# Whatever the policy, the 320-character cap holds once the address is lower-cased.
+
+LONGER_ONCE_LOWERED = "a@" + "\u0130" * 300 + ".com"  # 306 characters; `İ` lower-cases to two
+
+
+async def test_the_cap_holds_after_lower_casing_at_register(database: Database, policy: Any) -> None:
+    policy()
+    assert len(LONGER_ONCE_LOWERED) <= 320 < len(LONGER_ONCE_LOWERED.lower())
+    assert await refusal(Register, {"email": LONGER_ONCE_LOWERED, "password": PASSWORD, "name": "O", "organization_name": "A"}) == {
+        "email": [NOT_AN_EMAIL]
+    }
+    assert await emails() == []
+
+
+async def test_the_cap_holds_after_lower_casing_at_an_invitation(database: Database, policy: Any) -> None:
+    actor, org = await signed_in_owner()
+    policy()
+    assert await refusal(InviteMember, {"email": LONGER_ONCE_LOWERED, "role": "member"}, actor=actor, org=org) == {
+        "email": [NOT_AN_EMAIL]
+    }
+
+
+async def test_the_cap_holds_after_lower_casing_at_change_email(database: Database, policy: Any) -> None:
+    actor, _ = await signed_in_owner()
+    policy()
+    assert await refusal(ChangeEmail, {"password": PASSWORD, "new_email": LONGER_ONCE_LOWERED}, actor=actor) == {
+        "new_email": [NOT_AN_EMAIL]
+    }
+
+
+async def test_an_invitation_checks_the_role_before_an_async_rule(database: Database, policy: Any) -> None:
+    actor, org = await signed_in_owner()
+    rule = NotDisposable()
+    policy(rule)
+    member = Actor(type="user", id=actor.id, roles=frozenset({"member"}))  # may not grant admin
+    with pytest.raises(PolicyDenied):
+        await run(InviteMember, {"email": "a@mailinator.com", "role": "admin"}, actor=member, org=org)
+    assert rule.seen == []
+
+
+async def test_a_sync_rule_that_raises_fails_the_action_rather_than_answering_422(database: Database, policy: Any) -> None:
+    def broken(address: str) -> str | None:
+        raise ValueError(f"nope {address}")
+
+    policy(broken)
+    with pytest.raises(RuntimeError, match="raised ValueError"):
+        await register("a@example.com")
+    assert await emails() == []
+
+
+async def test_an_async_rule_that_raises_fails_the_registration_and_writes_nothing(database: Database, policy: Any) -> None:
+    async def broken(address: str) -> str | None:
+        raise LookupError("the lookup service is down")
+
+    policy(broken)
+    with pytest.raises(LookupError):
+        await register("a@example.com")
+    assert await emails() == []
+    assert outbox() == []

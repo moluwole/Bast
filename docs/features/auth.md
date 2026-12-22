@@ -508,7 +508,10 @@ lower-casing.
 
 A rule is a function `rule(address) -> message | None`, or an `async def` one. It gets the address trimmed and
 lower-cased, and returns the field's message when it refuses it ("Must be ..."), None when it accepts it. A rule
-never changes the address: what it gets is what is stored.
+never changes the address: what it gets is what is stored. It gets whatever the client typed, so a rule placed
+before `DefaultAddress()`, or in a list without it, may get text with no `@` at all: check the shape before you
+split it, or put `DefaultAddress()` first. Without `DefaultAddress()`, an address may hold any character the mail
+check allows, invisible ones (U+200B) included: refuse those in a rule if your app shows addresses to other users.
 
 ```python title="app.py"
 from bast import Bast
@@ -541,13 +544,19 @@ supports SMTPUTF8.
 
   Give its network call a timeout of its own.
 
-A rule that raises, or returns anything but a non-empty message or None, is a bug in the app and raises; so does a
-sync rule that returns an awaitable (make it `async def`). `Bast(email_policy=...)` needs the `auth` feature, and
+A rule that raises, or returns anything but a non-empty message or None, is a bug in the app and fails the action
+(a sync rule's exception as a `RuntimeError` naming the rule, never its text); so does a sync rule that returns an
+awaitable (make it `async def`). `Bast(email_policy=...)` needs the `auth` feature, and
 each rule must be a callable instance (`DefaultAddress()`, never `DefaultAddress`), else `ConfigurationError`.
 
 Your own actions that take a new address call the same check: `email = await check_new_email(address)` (from
-`bast.auth`; pass `field="..."` to name another input). It runs every rule, sync and async, then the mail check, and
-returns the address trimmed and lower-cased.
+`bast.auth`; pass `field="..."` to name another input). It runs the sync rules, then the async ones, then the mail
+check, as the built-in actions do, and returns the address trimmed and lower-cased.
+
+The policy is checked where an address is given: an invitation made before the policy changed is still accepted
+(`AcceptInvitation` takes the invited address as it is). With a policy that accepts non-ASCII local parts, Bast does
+not normalise Unicode: `josé@example.com` typed with a combining accent is a different address from the precomposed
+one, so normalise in a rule if your users may type both (refuse what `unicodedata.normalize("NFC", address)` changes).
 
 An address already on an account is checked by the mail check alone wherever it is typed again (signing
 in, requesting a password reset or a new verification link), never by the policy, so an account saved before

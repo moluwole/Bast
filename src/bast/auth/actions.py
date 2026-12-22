@@ -47,7 +47,7 @@ from bast.auth.models import (
     account_live,
     email_verified,
 )
-from bast.auth.email_policy import MAX_EMAIL_LENGTH, check_async_rules, mailable, sync_refusal
+from bast.auth.email_policy import MAX_EMAIL_LENGTH, NOT_AN_EMAIL, check_async_rules, mailable, sync_refusal
 from bast.auth.password_policy import PASSWORD_MAX_LENGTH, check_new_password
 from bast.auth.passwords import hash_password, verify_password
 from bast.auth.tokens import (
@@ -97,6 +97,8 @@ def _new_email(value: str) -> str:
     `DefaultAddress`), else unless the mail module can send to it. The async rules run in the action
     (`check_async_rules`), once every input has passed."""
     email = value.strip().lower()
+    if len(email) > MAX_EMAIL_LENGTH:  # lower-casing can lengthen it (`İ` becomes two characters): whatever the policy
+        raise ValueError(NOT_AN_EMAIL)
     message = sync_refusal(email)
     if message is not None:
         raise ValueError(message)

@@ -167,3 +167,49 @@ async def test_check_new_email_caps_the_address_at_320_characters_whatever_the_p
     with pytest.raises(InvalidInput) as refused:
         await check_new_email("a" + longest)
     assert refused.value.details == {"email": [NOT_AN_EMAIL]}
+
+
+@pytest.mark.parametrize("error", [ValueError("nope a@example.com"), AssertionError("nope"), UnicodeEncodeError("ascii", "é", 0, 1, "no")])
+def test_a_sync_rule_that_raises_is_a_bug_never_a_field_error(policy: Callable[..., None], error: Exception) -> None:
+    """Pydantic would answer a ValueError or AssertionError raised in the `Email` type as the field's detail: the
+    rule's own text, never meant for the client. A rule that raises is a bug in the app, so it must stay one."""
+    from bast.auth.email_policy import sync_refusal
+
+    def broken(address: str) -> str | None:
+        raise error
+
+    policy(broken)
+    with pytest.raises(RuntimeError, match=r"email rule .* raised " + type(error).__name__) as raised:
+        sync_refusal("a@example.com")
+    assert "a@example.com" not in str(raised.value)
+    assert not isinstance(raised.value, (ValueError, AssertionError))
+
+
+def test_a_partial_of_an_async_rule_is_async(policy: Callable[..., None]) -> None:
+    from functools import partial
+
+    from bast.auth.email_policy import is_async_rule, sync_refusal
+
+    class Lookup:
+        async def __call__(self, address: str, *, suffix: str) -> str | None:
+            raise AssertionError("an async rule runs in the action")
+
+    async def lookup(address: str, *, suffix: str) -> str | None:
+        return None
+
+    assert is_async_rule(partial(Lookup(), suffix="x"))
+    assert is_async_rule(partial(partial(lookup, suffix="x")))
+    policy(partial(Lookup(), suffix="x"))
+    assert sync_refusal("a@example.com") is None
+
+
+async def test_check_new_email_refuses_a_sync_rule_returning_an_awaitable(policy: Callable[..., None]) -> None:
+    async def lookup(address: str) -> str | None:
+        return None
+
+    def hands_back(address: str) -> object:
+        return lookup(address)
+
+    policy(hands_back)
+    with pytest.raises(TypeError, match="returned an awaitable: make it async def"):
+        await check_new_email("a@example.com")

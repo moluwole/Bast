@@ -468,7 +468,8 @@ GROUP BY organization_id HAVING COUNT(*) > 1;
 ```
 
 The rollback removes the index (and, on MariaDB, its column). Turning the setting off writes a migration that
-drops it on each database, and that migration's rollback puts it back.
+drops it on each database, and that migration's rollback puts it back (which fails, as the upgrade does,
+while an organization has two owners).
 
 ### Suspending members
 

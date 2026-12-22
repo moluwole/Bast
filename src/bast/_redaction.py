@@ -44,7 +44,7 @@ SENSITIVE_NAME: Final = re.compile(
     re.IGNORECASE,
 )
 """Key names whose value is never audited (matched against `str(key)`), at any depth. A bare `code` is not one:
-SKU and warehouse codes are business data."""
+SKU and order codes are business data."""
 
 
 def is_sensitive_name(name: str) -> bool:

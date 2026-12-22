@@ -440,13 +440,15 @@ async def test_add_member_re_adds_a_removed_member_on_the_same_row(client: TestC
     assert (added, new.role, new.status) == (True, "member", "active")
 
 
-REFUSED_SAVE: Final = "This user already has a membership row in this organization: add members with add_member"
+REFUSED_SAVE: Final = "This user already has a membership in this organization."
 
 
-async def test_a_plain_save_over_an_existing_membership_is_refused_naming_add_member(client: TestClient) -> None:
+async def test_a_plain_save_over_an_existing_membership_is_refused_in_neutral_words(client: TestClient) -> None:
     """A new `Membership` saved for a user who has a row in the organization, removed or live, is refused before
-    anything is written, with one message naming `add_member` either way (a client cannot tell a removed member
-    from a live one by it), also for a new row flagged deleted; the context stays usable (17tnw2bv7e9)."""
+    anything is written, with one message either way (a client cannot tell a removed member from a live one by
+    it), also for a new row flagged deleted; the context stays usable (17tnw2bv7e9). The message and its detail
+    reach API clients, so they name no Python function: `add_member` is for developers, in the docs
+    (17tnw2bvm2y)."""
     from bast.organizations import add_member
 
     acme, ada, bo, _ = await people(client)
@@ -455,7 +457,7 @@ async def test_a_plain_save_over_an_existing_membership_is_refused_naming_add_me
         for user_id, deleted in ((bo.id, False), (bo.id, True), (ada.id, False)):
             with pytest.raises(InvalidInput) as refused:
                 await Membership(user_id=user_id, organization_id=acme.id, role="viewer", is_deleted=deleted).save()
-            assert "bast.organizations.add_member" in refused.value.message, (user_id, deleted)
+            assert refused.value.message == REFUSED_SAVE, (user_id, deleted)
             assert refused.value.details == {"user_id": [REFUSED_SAVE]}, (user_id, deleted)
         await add_member(bo.id, acme.id, "viewer")
     assert (await client.as_user(bo, org=acme).call("who_am_i")).ok()["roles"] == ["viewer"]

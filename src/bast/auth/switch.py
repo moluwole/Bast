@@ -124,14 +124,24 @@ def checked_organization_actions(value: object, where: str) -> frozenset[str]:
     return off
 
 
-def chosen_specs(candidates: Iterable[ActionSpec], features: frozenset[str], off: frozenset[str]) -> list[ActionSpec]:
+def chosen_specs(
+    candidates: Iterable[ActionSpec], features: frozenset[str], off: frozenset[str], *, register_user_only: bool = False
+) -> list[ActionSpec]:
     """The specs an app with `features` runs, in `candidates` order, without the built-ins `off` (both switches'
-    names together) turns off;
+    names together) turns off; `register_user_only` (`REGISTER_ORGANIZATION=off` with `organizations` on) serves the
+    user-only `register`.
     `ConfigurationError` when an app action and a built-in that is on both run, and the app's action has the
-    built-in's action name or its switch name (`register` is also `register_without_organizations`'s)."""
+    built-in's action name or its switch name (`register` is also `register_without_organizations`'s), and when an
+    override of a `register` built-in is one `REGISTER_ORGANIZATION` sets aside (its hooks would never run)."""
+    candidates = list(candidates)
     chosen = [
-        spec for spec in candidates if runs_with(spec, features) and (spec.switch is None or spec.switch not in off)
+        spec
+        for spec in candidates
+        if runs_with(spec, features, register_user_only=register_user_only)
+        and (spec.switch is None or spec.switch not in off)
     ]
+    if "organizations" in features and "register" not in off:
+        _refuse_unserved_register_override(candidates, chosen, register_user_only)
     apps = {spec.name: spec for spec in chosen if spec.switch is None}
     for spec in chosen:
         if spec.switch is None:
@@ -145,6 +155,26 @@ def chosen_specs(candidates: Iterable[ActionSpec], features: frozenset[str], off
                 "or give yours another name"
             )
     return chosen
+
+
+def _refuse_unserved_register_override(
+    candidates: Sequence[ActionSpec], chosen: Sequence[ActionSpec], register_user_only: bool
+) -> None:
+    """`ConfigurationError` for an override of the `register` built-in that `REGISTER_ORGANIZATION` does not serve
+    (an override of `Register` under `off`, of `RegisterWithoutOrganizations` under `required`): served silently
+    in its place, the built-in would run none of the app's hooks and take none of its `Extra`."""
+    for spec in candidates:
+        if spec.overrides is None or spec.switch != "register" or spec in chosen:
+            continue
+        builtin = spec.overrides.action_cls.__name__
+        served = "RegisterWithoutOrganizations" if register_user_only else "Register"
+        setting = "off" if register_user_only else "required"
+        cls = spec.action_cls
+        raise ConfigurationError(
+            f"Action {cls.__module__}.{cls.__qualname__} overrides {builtin}, which this app does not serve: "
+            f"REGISTER_ORGANIZATION is {setting!r}, so register is {served}: override {served} instead, or change "
+            "REGISTER_ORGANIZATION"
+        )
 
 
 def check_switched_off(

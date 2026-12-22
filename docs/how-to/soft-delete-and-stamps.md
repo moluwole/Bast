@@ -188,11 +188,11 @@ row, and what a soft delete does to Bast's own `User`, `Organization` and `Membe
 ## Stamps
 
 A stamp records which user wrote a row. `CreatedBy` adds `created_by`, for rows that never change once written,
-such as stock movements. `UserStamps` adds `created_by` and `updated_by`. Each is a nullable belongs-to to
+such as ledger entries. `UserStamps` adds `created_by` and `updated_by`. Each is a nullable belongs-to to
 Bast's built-in `User`, with `on_delete="set_null"`.
 
-15. **Compose the stamps with the other mixins on an abstract base.** This is the base every Mayventory model
-    shares, with a global child and a tenant child:
+15. **Compose the stamps with the other mixins on an abstract base.** This is a base every business model of an
+    app can share, with a global child and a tenant child:
 
     ```python
     from bast import SoftDelete, TestFlag, UserStamps, field
@@ -209,11 +209,11 @@ Bast's built-in `User`, with `on_delete="set_null"`.
             global_model = True
 
 
-    class Bin(Tracked):
-        label: str = field(max_length=40)
+    class Invoice(Tracked):
+        number: str = field(max_length=40)
     ```
 
-    `Supplier` is shared by every organization and `Bin` belongs to one. Both are stamped the same way.
+    `Supplier` is shared by every organization and `Invoice` belongs to one. Both are stamped the same way.
 
 16. **Know what the stamps record.** Bast sets them when the row is written, however the write reached the
     database: `save()`, a soft delete, a restore or a commit.
@@ -384,8 +384,8 @@ Bast's own `User`, `Organization` and `Membership` are `SoftDelete` models. Each
     `panther users:grant --organization` or from your code with `bast.organizations.add_member`, restores the same
     row (same id and public id) with the new role, an active status and a new join date, overwriting the old ones
     (the `member.removed` event carries the removed role). A plain new `Membership(...).save()` for a user who
-    has a row there, removed or live, is refused, naming `add_member`. A suspension from before the removal does
-    not come back, and neither do the old MCP tokens. A
+    has a row there, removed or live, is refused with one 422, the same for both: use `add_member`. A suspension
+    from before the removal does not come back, and neither do the old MCP tokens. A
     `restore()` of the row itself also deletes the member's MCP tokens there, cancels the unaccepted invitations
     there to and from the member, and sets a new join date, so a membership flagged by raw SQL comes back with no
     old token or invitation working.

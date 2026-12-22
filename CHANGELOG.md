@@ -40,13 +40,26 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   that raises is logged and the action's answer stands.
   Also read from `after_actions` in `config/app.py`. See [After-action
   hooks](https://bast.readthedocs.io/en/latest/actions/#after-action-hooks).
+- **Extending sign-up** (17tnw2bv5tj): `Register` and `RegisterWithoutOrganizations` can be overridden with
+  `override=True`, as `Login`, `InviteMember` and `AcceptInvitation` are. An override may declare `class
+  Extra(ExtraInput)` (fields of the app's own, such as `accept_terms`, joining `register`'s input on every door) and
+  two hooks: `new_account(ctx, user, extra)`, on the unsaved account after Bast's checks, and `created(scoped, user,
+  organization, membership, extra)`, after Bast's writes, where `scoped` is a child context in the new organization
+  acting as its owner (None, with no organization, for the user-only sign-up). Both run inside the action's
+  transaction: any exception rolls the whole sign-up back and mails nothing. See [Extending
+  sign-up](https://bast.readthedocs.io/en/latest/features/auth/#extending-sign-up).
+- **`REGISTER_ORGANIZATION`** (17tnw2bv5tj): `required` (the default, unchanged) or `off`. With `organizations` on,
+  `off` serves the user-only `RegisterWithoutOrganizations` as `register` (same path and GraphQL field): no
+  `organization_name`, no organization created. See [Sign-up without an
+  organization](https://bast.readthedocs.io/en/latest/features/auth/#sign-up-without-an-organization).
 - **`bast.organizations.add_member(user_id, organization_id, role)`** (17tnw2bv7e9): the public way to add a member
   from app code, returning `(membership, added)`. A removed (soft-deleted) member comes back on the same row (same
   id and public id) with the new role, `active` and a new join date, as an accepted invitation and
   `panther users:grant --organization` already did; a live member is left unchanged. It checks no actor, role or
   liveness: the calling action does. A plain new `Membership(...).save()` for a user who has a row in the
-  organization, removed or live, is now refused before anything is written, with one 422 naming `add_member`,
-  instead of the unique-key refusal that ended the context. See [Adding a member from your
+  organization, removed or live, is now refused before anything is written, with one 422, the same for both
+  (`This user already has a membership in this organization.`), instead of the unique-key refusal that ended the
+  context. See [Adding a member from your
   code](https://bast.readthedocs.io/en/latest/features/organizations/#adding-a-member-from-your-code).
 - **`APP_ENV` and the sign-in protections start-up check** (`AUTH_PROTECTIONS_OFF`, 17tnw2bv6un). `APP_ENV` says
   where the app runs (`local`, `test`, or anything else; unset, `production`). Outside `local` and `test`, start-up

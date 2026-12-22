@@ -14,6 +14,16 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Added
 
+- **The audit logs keep personal data only as the app says, and have a retention** (17tnw2bvnj4).
+  `Bast(audit_redaction={"phone": "mask", "name": "remove", "tax_id": "hash"})` names the keys the audit log's
+  `inputs` and the change log's `changes` and `metadata` must not keep in clear, at any depth: `remove`
+  (`"[redacted]"`), `mask` (`a***@example.com`, `***67`) or `hash` (an HMAC keyed from `APP_KEY`). The default is
+  `bast.DEFAULT_AUDIT_REDACTION`, masking `email` and `new_email`. `AUDIT_CLIENT_ADDRESS` (`truncate`, the default;
+  `keep`, `drop`) and `AUDIT_USER_AGENT` decide what both logs keep of the caller. `AUDIT_RETENTION_DAYS` and
+  `CHANGE_LOG_RETENTION_DAYS` (365) are the cut-off of the new `panther audit:prune [--change-log]`, run as the role
+  that owns the tables; nothing is deleted until it runs. Every audit entry Bast builds now comes from one builder,
+  `bast.hooks.audit_record(...)`, which an app's own entries can use too. See
+  [Personal data](https://bast.readthedocs.io/en/latest/features/audit/#personal-data).
 - **An app's own address rules** (`Bast(email_policy=[...])`, 17tnw2bvm2w). A new address (Register, InviteMember,
   ChangeEmail) must pass the app's list of rules, each `rule(address) -> message | None`, sync or async. The default
   is `[DefaultAddress()]`, Bast's default rule, unchanged. `[]` keeps only the mail check, so `a@intranet` and
@@ -474,6 +484,11 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   `Int32` fields are not named. Keys of a model without a public id stay `Int` (a follow-up, 17tnw2bujnw).
 
 ### Changed
+
+- **Both audit logs store less personal data by default** (17tnw2bvnj4): emails under `email` and `new_email`
+  masked, the caller's address cut to its network, a 365-day retention for `panther audit:prune`. See the
+  [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md) to keep the old behaviour.
+- **`bast.audit.REDACTED` is `bast._redaction.REDACTED`**: the marker is defined once (17tnw2bq0z6).
 
 - **`migration:create` no longer refuses a revision that drops a column with no portable type** (17tnw2bvm2u).
   A plain INTEGER or SMALLINT that is not a key or reference, and a binary column, get SQLAlchemy's own type

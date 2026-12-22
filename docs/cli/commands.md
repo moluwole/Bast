@@ -729,6 +729,35 @@ Review it, then run `panther migration:run`.
 On a database whose failed DDL cannot be rolled back (MySQL, MariaDB, Oracle) it also warns on
 standard error. See [Add organizations to an existing app](../how-to/add-organizations.md).
 
+## `audit:prune`
+
+Delete the audit log entries (or, with `--change-log`, the change log entries) older than the retention.
+
+```text
+panther audit:prune [--older-than DAYS] [--change-log] [--dry-run] [--yes]
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--older-than DAYS` | `AUDIT_RETENTION_DAYS` (`CHANGE_LOG_RETENTION_DAYS` with `--change-log`), 365 | Delete entries older than this many days (at least 1). |
+| `--change-log` | off | Prune `bast_changes` instead of `bast_audit_entries`. |
+| `--dry-run` | off | Print how many entries would go; delete nothing. |
+| `--yes` | off | MySQL and MariaDB, with `--change-log`: accept that the table is unguarded while each batch runs. |
+
+**Needs the `database` and `audit` features.** Entries are deleted only when this command runs: schedule it (cron),
+with `DATABASE_URL` naming the role that **owns** the tables, so the app's own role keeps `INSERT` and `SELECT` only.
+A retention of `0` keeps entries for ever: the command then needs `--older-than`. It deletes 10,000 ids a
+transaction; for the change log each transaction drops the append-only triggers, deletes and recreates them. A prune
+that deleted leaves one audit entry, `audit.prune`. See
+[Retention and pruning](../features/audit.md#retention-and-pruning).
+
+```text
+$ DATABASE_URL="$OWNER_DATABASE_URL" panther audit:prune
+Deleted 1204 audit log entries older than 2025-12-22T03:00:00.312480+00:00.
+$ DATABASE_URL="$OWNER_DATABASE_URL" panther audit:prune --change-log --dry-run
+Would delete 88 change log entries older than 2025-12-22T03:00:01.004211+00:00.
+```
+
 ## `search:migration`
 
 Write the migration that creates the search tables.

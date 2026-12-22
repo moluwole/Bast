@@ -33,6 +33,8 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
+from bench.ladder.common import PROTECTIONS_OFF
+
 
 SUBSCRIBER_QUERY = "subscription { tickCreated { id n } }"
 
@@ -170,6 +172,7 @@ def main() -> None:
     load_before = _load()
     with tempfile.TemporaryDirectory() as folder:
         os.environ.setdefault("APP_KEY", "bench-" + "k" * 40)
+        os.environ.update(PROTECTIONS_OFF)  # its app has auth, without mail or rate_limits
         os.environ["DATABASE_URL"] = f"sqlite+aiosqlite:///{folder}/bench.db"
         os.environ["REALTIME_BROKER"] = "redis" if args.redis else "memory"
         if args.redis:

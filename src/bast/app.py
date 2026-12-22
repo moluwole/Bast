@@ -392,6 +392,9 @@ class Bast:
             from bast.auth.lockout import check_lockout
 
             check_lockout(self.features, self.settings)
+            from bast.auth.protections import check_protections
+
+            check_protections(self.settings)
         if "organizations" in self.features:
             from bast.organizations.mail_cap import check_caps
 

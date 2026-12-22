@@ -43,35 +43,50 @@ never set them no longer starts.
   `.env` (a fresh clone, CI) imports `app.py` as `production` and its `auth` app is refused.
 - See [In production: the sign-in protections](docs/features/auth.md#in-production-the-sign-in-protections).
 
-### `validation_error` details have one shape: field to messages
+### `validation_error` details have one shape: field to entries, each a code and a message
 
 **Likelihood of impact: high** for a client that reads `details` of a `422 validation_error`, and for an app that
-raises `InvalidInput` with `details` of its own.
+raises `InvalidInput` with `details` of its own, writes a password rule, or raises `DeliveryRefused`.
 
-`details` is now always an object from field path to a list of messages, or `null`, on REST, GraphQL
-(`extensions.details`), MCP tools, the WebSocket and `bast.testing`'s `Result`. See
-[Validation error details](https://bast.readthedocs.io/en/latest/reference/errors/#validation-error-details).
+`details` is now always an object from field path to a list of entries, each `{"code": ..., "message": ...}`, or
+`null`, on REST, GraphQL (`extensions.details`), MCP tools, the WebSocket and `bast.testing`'s `Result`. Branch
+on, or translate by, `code`; show `message`. See
+[Validation error details](https://bast.readthedocs.io/en/latest/reference/errors/#validation-error-details) and
+its list of [detail codes](https://bast.readthedocs.io/en/latest/reference/errors/#detail-codes).
 
 - **A failed input check is no longer pydantic's list.** `[{"type": "string_too_short", "loc": ["title"], "msg":
-  "String should have at least 1 character"}]` is now `{"title": ["String should have at least 1 character"]}`.
-  A nested field's path joins its parts with `.` (`items.0.name`), and a problem with the input as a whole is
-  under `__root__`. The `type` is gone, and pydantic's `Value error, ` prefix is removed from messages. The same
-  holds for an oversized `Decimal`, and for `InvalidInput` raised by a job's `dispatch`. Update a client that
-  reads `type`, `loc` or `msg`.
+  "String should have at least 1 character"}]` is now `{"title": [{"code": "string_too_short", "message": "String
+  should have at least 1 character"}]}`: `type` is now `code`, `msg` is `message`, and `loc` is the key. A nested
+  field's path joins its parts with `.` (`items.0.name`), and a problem with the input as a whole is under
+  `__root__`. Pydantic's `Value error, ` prefix is removed from messages; such an entry's code is `value_error`.
+  The same holds for an oversized `Decimal` (code `decimal_too_long`), and for `InvalidInput` raised by a job's
+  `dispatch`. Update a client that reads `type`, `loc` or `msg`.
 - **At most 100 problems are named.** A request with more failed checks names the first 100, and adds
-  `"__root__": ["…and N more problems"]` for the rest. Before, every problem was listed.
-- **Bast's own field errors are lists.** `{"email": "Already registered"}` is now `{"email": ["Already
-  registered"]}`, and so for every refusal Bast names a field in (tokens, invitations, members, organization
-  headers, uploads, queries). Update a client that reads the value as a string. The password policy's details
-  were already lists and are unchanged.
+  `"__root__": [{"code": "too_many_errors", "message": "…and N more problems"}]` for the rest. Before, every
+  problem was listed.
+- **Bast's own field errors are entries with a code.** `{"email": "Already registered"}` is now `{"email":
+  [{"code": "already_registered", "message": "Already registered"}]}`, and so for every refusal Bast names a field
+  in (tokens, invitations, members, organization headers, uploads, queries, search). The password policy's
+  messages are entries too (`password_too_short`, `password_too_common`, ...). Update a client that reads the
+  value as a string, and match on the code rather than the message.
 - **`limit` and `first` name the problem, not the number.** A query's, aggregate's or search's `{"limit": -1}` or
-  `{"first": 0}` is now `{"limit": ["Must be a non-negative integer"]}` or `{"first": ["Must be a positive
-  integer"]}`.
-- **`InvalidInput(details=...)` takes only that shape.** Give each field one message or a list of messages:
-  `details={"title": "Already used"}` still works, and comes back as a list of one. Any other shape (a list, a
-  nested object, a number, an empty list) is a `TypeError` where the error is built, so the request answers
-  `500 internal_error` until the raise is changed. The same applies to `DeliveryRefused`, which already used
-  this shape.
+  `{"first": 0}` is now `{"limit": [{"code": "must_be_non_negative", "message": "Must be a non-negative
+  integer"}]}` or `{"first": [{"code": "must_be_positive", "message": "Must be a positive integer"}]}`.
+- **`InvalidInput(details=...)` takes only that shape.** Give each field a message, an entry
+  (`{"code": "title_taken", "message": "Already used"}`, a `bast.errors.FieldError`) or a list of them.
+  `details={"title": "Already used"}` still works, with the code `invalid`; give a code of your own so clients
+  can tell your refusals apart. Any other shape (a list, a nested object, a number, an empty list, an entry with
+  another key or an empty code) is a `TypeError` where the error is built, so the request answers
+  `500 internal_error` until the raise is changed. Code that reads `exc.details` sees entries, not strings: read
+  `entry["message"]`.
+- **A validator's own code.** A `ValueError` in a validator is `value_error`. For a code of your own, raise
+  pydantic's `PydanticCustomError("out_of_stock", "Not enough stock")`.
+- **Password rules.** The built-in rules now return an entry (`MinimumLength(12)("short", None)` is
+  `{"code": "password_too_short", "message": "Must be at least 12 characters"}`), not a str. A rule of your own
+  may keep returning a message (code `invalid`) or return an entry.
+- **`DeliveryRefused(reason)` needs a snake_case reason** (`[a-z][a-z0-9_]*`, at most 64 characters, such as
+  `daily_cap`), because the reason is now the code of its `email` entry. Any other reason (`"Daily cap"`) raises
+  `ValueError` in your hook.
 - **Unchanged:** the code, status and message of every error, `details: null` for a request refused as a whole,
   and `rate_limited`'s `{"retry_after": n}`.
 
@@ -117,10 +132,10 @@ register with unusual addresses.
 
 - **A refused password has a new shape.** It is still `422 validation_error`, now with the message "The password
   does not meet the password policy" and `details.password` (`details.new_password` for change password) a list of
-  messages, such as `["Must be at least 12 characters"]`. Before, register, reset and change password answered
+  entries, such as `[{"code": "password_too_short", "message": "Must be at least 12 characters"}]`. Before, register, reset and change password answered
   pydantic's list (`[{"type": "string_too_short", "loc": ["password"], ...}]`), and accepting an invitation
   answered `{"password": "Must be at least 12 characters"}`. Update a client that reads either. An empty password,
-  or one over 1024 characters, is still refused by the input check with pydantic's list.
+  or one over 1024 characters, is still refused by the input check (`string_too_short`, `string_too_long`).
 - **The input schemas drop `minLength: 12`** on the password of register, reset and change password (the MCP tool
   schemas, and what a client generates from them): the policy is checked by the action, so the schema says only 1 to 1024 characters. The
   cookie change-password form no longer sets `minlength`.

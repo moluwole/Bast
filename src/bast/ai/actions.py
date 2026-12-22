@@ -30,13 +30,13 @@ def _checked(limit: Decimal | None) -> int | None:
     if limit is None:
         return None
     if not limit.is_finite() or limit < 0:
-        raise InvalidInput("The limit must be zero or more", details={"limit": "Must be zero or more"})
+        raise InvalidInput("The limit must be zero or more", details={"limit": {"code": "must_be_non_negative", "message": "Must be zero or more"}})
     if limit > MAX_LIMIT:  # before `quantize`, which a huge value would overflow
-        raise InvalidInput(f"The limit may be at most {MAX_LIMIT}", details={"limit": f"At most {MAX_LIMIT}"})
+        raise InvalidInput(f"The limit may be at most {MAX_LIMIT}", details={"limit": {"code": "above_maximum", "message": f"At most {MAX_LIMIT}"}})
     if limit != limit.quantize(Decimal(1).scaleb(-MICROS)):
         raise InvalidInput(
             f"The limit may have at most {MICROS} decimal places",
-            details={"limit": f"At most {MICROS} decimal places"},
+            details={"limit": {"code": "too_many_decimal_places", "message": f"At most {MICROS} decimal places"}},
         )
     return to_micros(limit)
 
@@ -61,12 +61,12 @@ class SetAiLimit(Action):
             ai = runtime()
             if any(model.price is None for model in ai.config.models.values()):
                 raise InvalidInput(
-                    "AI limits need a price on every model", details={"limit": "Every model needs a price first"}
+                    "AI limits need a price on every model", details={"limit": {"code": "prices_missing", "message": "Every model needs a price first"}}
                 )
             if any(ai.unpriced(model) is not None for model in ai.config.models.values()):
                 raise InvalidInput(
                     "AI limits need cache_read and cache_write prices on every model whose driver reports cache tokens",
-                    details={"limit": "Every model whose driver reports cache tokens needs cache prices first"},
+                    details={"limit": {"code": "cache_prices_missing", "message": "Every model whose driver reports cache tokens needs cache prices first"}},
                 )
         key = total_key(ctx.organization_id)  # `NO_ORGANIZATION` with none: one row, kept by the unique key
         row = await AiLimit.where(organization_id=key).first()
@@ -85,6 +85,6 @@ class SetAiLimit(Action):
                 # try updates the row.
                 raise InvalidInput(
                     "Another limit was set for this organization at the same time: try again",
-                    details={"limit": "Set at the same time as another: try again"},
+                    details={"limit": {"code": "concurrent_change", "message": "Set at the same time as another: try again"}},
                 ) from None
         return {"limit": None if micros is None else format(from_micros(micros).normalize(), "f")}

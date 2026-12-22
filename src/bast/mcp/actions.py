@@ -67,7 +67,7 @@ class CreateMcpToken(Action):
             await expired.delete()
         if await McpToken.where(**_own(ctx), name=name).first() is not None:
             raise InvalidInput(
-                "You already have a token with this name", details={"name": "You already have a token with this name"}
+                "You already have a token with this name", details={"name": {"code": "name_taken", "message": "You already have a token with this name"}}
             )
         cap = get_settings().mcp_token_max_per_user
         live = await McpToken.where(**_own(ctx), expires_at__isnull=True).count()

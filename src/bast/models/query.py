@@ -174,14 +174,14 @@ class Query[M: "Model"]:
             name = spec[1:] if descending else spec
             column = self._column(name, f"Cannot order by {spec!r}")
             if is_json_dict(self._python_type(column.name)):
-                raise InvalidInput(f"Cannot order by {name!r}", details={name: "Not orderable"})
+                raise InvalidInput(f"Cannot order by {name!r}", details={name: {"code": "not_orderable", "message": "Not orderable"}})
             ordering.append(_Ordering(column.name, descending))
         return Query(self._model, self._conditions, tuple(ordering), self._limit, self._deleted)
 
     def limit(self, n: int) -> "Query[M]":
         """Return at most `n` rows from `get()` (ignored by `paginate()`, which has its own page size)."""
         if isinstance(n, bool) or not isinstance(n, int) or n < 0:  # pyright: ignore[reportUnnecessaryIsInstance]
-            raise InvalidInput("limit must be a non-negative integer", details={"limit": "Must be a non-negative integer"})
+            raise InvalidInput("limit must be a non-negative integer", details={"limit": {"code": "must_be_non_negative", "message": "Must be a non-negative integer"}})
         return Query(self._model, self._conditions, self._ordering, n, self._deleted)
 
     def with_deleted(self) -> "Query[M]":
@@ -270,7 +270,7 @@ class Query[M: "Model"]:
         settings = get_settings()
         size = settings.default_page_size if first is None else first
         if isinstance(size, bool) or not isinstance(size, int) or size < 1:  # pyright: ignore[reportUnnecessaryIsInstance]
-            raise InvalidInput("first must be a positive integer", details={"first": "Must be a positive integer"})
+            raise InvalidInput("first must be a positive integer", details={"first": {"code": "must_be_positive", "message": "Must be a positive integer"}})
         size = min(size, settings.max_page_size)
 
         ctx = current_context()
@@ -338,7 +338,7 @@ class Query[M: "Model"]:
     def _column(self, name: str, message: str) -> Column[Any]:
         columns = self._model.__table__.c
         if name not in columns:
-            raise InvalidInput(message, details={name: f"Unknown field of {self._model.__name__}"})
+            raise InvalidInput(message, details={name: {"code": "unknown_field", "message": f"Unknown field of {self._model.__name__}"}})
         return columns[name]
 
     def _python_type(self, name: str) -> Any:
@@ -585,11 +585,11 @@ class _InvalidFilter:
         self.key = key
 
     def __call__(self) -> InvalidInput:
-        return InvalidInput(f"Invalid filter value for {self.key!r}", details={self.key: "Invalid value"})
+        return InvalidInput(f"Invalid filter value for {self.key!r}", details={self.key: {"code": "invalid_value", "message": "Invalid value"}})
 
 
 def _invalid_cursor() -> InvalidInput:
-    return InvalidInput("Invalid cursor", details={"after": "Invalid cursor"})
+    return InvalidInput("Invalid cursor", details={"after": {"code": "invalid_cursor", "message": "Invalid cursor"}})
 
 
 def _to_json(value: Any) -> Any:

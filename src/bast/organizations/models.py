@@ -95,7 +95,7 @@ class Membership(SoftDelete):
                     "This user already has a membership in this organization: add members with"
                     " bast.organizations.add_member, which restores a removed one",
                     details={
-                        "user_id": "This user already has a membership row in this organization: add members with add_member"
+                        "user_id": {"code": "already_member", "message": "This user already has a membership row in this organization: add members with add_member"}
                     },
                 )
         await super().save()

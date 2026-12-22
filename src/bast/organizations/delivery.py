@@ -9,6 +9,7 @@ action. Each delivery mints a new token (the old link stops working) and counts 
 receipt carries that count, so the receipt of an older delivery changes nothing.
 """
 
+import re
 from collections.abc import Iterator
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Final
@@ -77,18 +78,22 @@ class InvitationMail:
         return f"InvitationMail(subject={self.subject!r})"
 
 
+_SNAKE_CASE: Final = re.compile(r"[a-z][a-z0-9_]*")
+
+
 class DeliveryRefused(InvalidInput):
-    """Raised by the `before_delivery` hook: this invitation is not delivered now, for `reason` (a short code of the
-    app's: `limit`, say). In `InviteMember` and `ResendInvitation` it refuses the action (nothing is saved); in a
-    release the invitation stays held with `delivery_failure` set to `reason`, and the next release tries again.
+    """Raised by the `before_delivery` hook: this invitation is not delivered now, for `reason` (a short snake_case
+    code of the app's, at most 64 characters: `daily_cap`, say; it is also the code of the refusal's `email` entry).
+    In `InviteMember` and `ResendInvitation` it refuses the action (nothing is saved); in a release the invitation
+    stays held with `delivery_failure` set to `reason`, and the next release tries again.
     Raise it before the hook writes anything: Bast takes no savepoint, so in a release what the hook wrote first
     is committed with the failure. Raised by a later delivery hook (`credentials`, `message`, `delivered`), it is an
     ordinary refusal: the delivery rolls back, in a release too, and the invitation stays as it was."""
 
     def __init__(self, reason: str, message: str = "The invitation could not be delivered now") -> None:
-        if not reason or len(reason) > 64:
-            raise ValueError("DeliveryRefused needs a reason of 1 to 64 characters")
-        super().__init__(message, details={"email": message})
+        if len(reason) > 64 or not _SNAKE_CASE.fullmatch(reason):
+            raise ValueError("DeliveryRefused needs a snake_case reason of 1 to 64 characters, such as daily_cap")
+        super().__init__(message, details={"email": {"code": reason, "message": message}})
         self.reason: str = reason
 
 
@@ -136,7 +141,7 @@ async def deliver(ctx: Context, action: "InviteMember", invitation: Invitation, 
     expiry when it starts at the hand-over); `delivered`. The caller has locked the organization, then the
     invitation, and checked it is open. A refusal anywhere rolls the caller back."""
     if closed(invitation):
-        raise InvalidInput("This invitation is accepted or cancelled", details={"invitation_id": "Accepted or cancelled"})
+        raise InvalidInput("This invitation is accepted or cancelled", details={"invitation_id": {"code": "not_open", "message": "Accepted or cancelled"}})
     await action.before_delivery(ctx, invitation)
     from bast.organizations.mail_cap import charge  # it imports `DeliveryRefused` from here
 

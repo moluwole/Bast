@@ -212,11 +212,11 @@ validates each request against it before your code runs:
 - **Unknown fields are refused**, so a client cannot slip in `"pinned": true`:
 
 ```json
-{"error":{"code":"validation_error","message":"Invalid input","details":{"pinned":["Extra inputs are not permitted"]}}}
+{"error":{"code":"validation_error","message":"Invalid input","details":{"pinned":[{"code":"extra_forbidden","message":"Extra inputs are not permitted"}]}}}
 ```
 
 ```json
-{"error":{"code":"validation_error","message":"Invalid input","details":{"title":["String should have at least 1 character"]}}}
+{"error":{"code":"validation_error","message":"Invalid input","details":{"title":[{"code":"string_too_short","message":"String should have at least 1 character"}]}}}
 ```
 
 `details` maps each field path to its messages, the same shape on every door and for your own

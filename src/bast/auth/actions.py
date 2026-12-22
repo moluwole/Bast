@@ -124,7 +124,7 @@ def refused_address(refusal: DatabaseRefusal) -> InvalidInput | None:
     answer is `save`'s own."""
     if refusal.constraint != EMAIL_LOWER_CHECK:
         return None
-    refused = InvalidInput(details={"email": "Must be an email address"})
+    refused = InvalidInput(details={"email": {"code": "not_an_email", "message": "Must be an email address"}})
     refused.database = refusal  # named, as `save` names it: never its values
     return refused
 
@@ -448,7 +448,7 @@ async def _create_user(email: str, password: str, name: str) -> User:
     password policy runs first, against the inputs: it needs no database."""
     await check_new_password(password, User(email=email, name=name))
     if await email_holder(email) is not None:  # a soft-deleted user's address stays taken
-        raise InvalidInput(EMAIL_TAKEN, details={"email": "Already registered"})
+        raise InvalidInput(EMAIL_TAKEN, details={"email": {"code": "already_registered", "message": "Already registered"}})
     user = User(email=email, password_hash=await hash_new_password(password), name=name)
     if get_settings().email_verification != "off":
         user.email_verified = False
@@ -466,7 +466,7 @@ async def _create_user(email: str, password: str, name: str) -> User:
         not_an_address = refused_address(taken)
         if not_an_address is not None:
             raise not_an_address
-        refused = InvalidInput(EMAIL_TAKEN, details={"email": "Already registered"})
+        refused = InvalidInput(EMAIL_TAKEN, details={"email": {"code": "already_registered", "message": "Already registered"}})
         refused.database = taken  # still named, as `save` names it: never its values
         raise refused
     return user
@@ -891,14 +891,14 @@ class ResetPassword(Action):
         now = utcnow()
         user = None if reset is None else await User.find(reset.user_id)
         if reset is None or reset.used_at is not None or reset.expires_at <= now or user is None:
-            raise InvalidInput("Invalid or expired reset token", details={"token": "Invalid or expired"})
+            raise InvalidInput("Invalid or expired reset token", details={"token": {"code": "invalid_or_expired", "message": "Invalid or expired"}})
         await check_new_password(password, user)  # before the token is spent: a refused password leaves it usable
         password_hash = await hash_new_password(password)
         await _spend_unused_resets(ctx, user.id, now)
         # The new password and the session marker in one UPDATE, once the user row is locked: a token
         # rotated while the password was hashed is refused, even where the revocation misses it.
         if not await _sign_out_everywhere(ctx, user.id, password_hash=password_hash):
-            raise InvalidInput("Invalid or expired reset token", details={"token": "Invalid or expired"})
+            raise InvalidInput("Invalid or expired reset token", details={"token": {"code": "invalid_or_expired", "message": "Invalid or expired"}})
         lockout.unlock(ctx, user.email)  # once this commits: the new password signs in at once
         return {"ok": True}
 
@@ -937,7 +937,7 @@ class ChangePassword(Action):
         verified_hash = user.password_hash
         keys = await lockout.counted(ctx, user.email)
         if not await _verify(current_password, verified_hash):
-            raise InvalidInput(WRONG_PASSWORD, details={"current_password": "Wrong password"})
+            raise InvalidInput(WRONG_PASSWORD, details={"current_password": {"code": "wrong_password", "message": "Wrong password"}})
         lockout.forget(ctx, keys)
         password_hash = await hash_new_password(new_password)
         await _revoke_refresh_tokens(ctx, user_id)
@@ -945,7 +945,7 @@ class ChangePassword(Action):
         # the hash just verified: a reset or another change that committed meanwhile wins.
         locked = await locked_user(ctx, user_id)
         if locked is None or locked.password_hash != verified_hash or not account_live(locked):
-            raise InvalidInput(WRONG_PASSWORD, details={"current_password": "Wrong password"})
+            raise InvalidInput(WRONG_PASSWORD, details={"current_password": {"code": "wrong_password", "message": "Wrong password"}})
         locked.password_hash = password_hash
         locked.session_generation = generation_of(locked) + 1
         await locked.save()

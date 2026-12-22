@@ -178,12 +178,12 @@ def _value(model: type["Model"], name: str, value: Any, owned_by: str | None) ->
     column tying a global model's rows to an organization, which is never set."""
     if name in NOT_UPDATED or name == owned_by:
         hint = ": use soft_delete() or restore()" if name == "is_deleted" else ""
-        raise InvalidInput(f"update() cannot set {name}{hint}", details={name: "Cannot be updated"})
+        raise InvalidInput(f"update() cannot set {name}{hint}", details={name: {"code": "cannot_be_updated", "message": "Cannot be updated"}})
     spec = model.__bast__.fields.get(name)
     if spec is None:
-        raise InvalidInput(f"Cannot update {name!r}", details={name: f"Unknown field of {model.__name__}"})
+        raise InvalidInput(f"Cannot update {name!r}", details={name: {"code": "unknown_field", "message": f"Unknown field of {model.__name__}"}})
     if not _is_value_of(model, spec, value):
-        raise InvalidInput(f"Invalid value for {name!r}", details={name: "Invalid value"})
+        raise InvalidInput(f"Invalid value for {name!r}", details={name: {"code": "invalid_value", "message": "Invalid value"}})
     return value
 
 

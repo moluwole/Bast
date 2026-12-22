@@ -146,7 +146,7 @@ def single_valued(headers: Headers, guarded: Set[str]) -> dict[str, str]:
     for name, value in _pairs(headers):
         key = name.lower()
         if key in guarded and key in lowered:
-            raise InvalidInput(f"The {name} header must be sent only once", details={name: "Duplicate header"})
+            raise InvalidInput(f"The {name} header must be sent only once", details={name: {"code": "duplicate_header", "message": "Duplicate header"}})
         lowered[key] = value
     return lowered
 

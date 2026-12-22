@@ -145,7 +145,7 @@ async def run_action(
     if spec.takes_decimal and via in _CLIENT_DOORS:  # each `Decimal` fits the limit; each `JsonNumber` left, a float
         too_long = _read_numbers(validated)
         if too_long is not None:
-            raise InvalidInput(details={field_path(too_long, submitted): [DECIMAL_TOO_LONG]})
+            raise InvalidInput(details={field_path(too_long, submitted): {"code": "decimal_too_long", "message": DECIMAL_TOO_LONG}})
     if spec.organization_argument is not None:
         await _check_organization_argument(spec, validated, actor, organization_id, via, credential, client_address)
     # The audited inputs, as received (dumped before `handle` can touch them); with no audit

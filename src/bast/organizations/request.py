@@ -117,7 +117,7 @@ def claimed_organization(headers: Headers, settings: Settings) -> OrganizationCl
         pass
     header = settings.organization_header  # raised outside the `except`: no __context__
     detail = "Must be an integer" if organization_public_id() is None else "Must be an organization id"
-    raise InvalidInput(f"{header} must be an organization id", details={header: detail})
+    raise InvalidInput(f"{header} must be an organization id", details={header: {"code": "not_an_organization_id", "message": detail}})
 
 
 async def claim_names(claim: OrganizationClaim, organization_id: int) -> bool:

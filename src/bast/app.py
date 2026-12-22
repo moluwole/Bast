@@ -223,7 +223,7 @@ def _checked_password_policy(
             )
         if not callable(rule):
             raise ConfigurationError(
-                f"password_policy[{index}] is not callable: a rule is rule(password, user) -> message or None"
+                f"password_policy[{index}] is not callable: a rule is rule(password, user) -> entry, message or None"
             )
     return rules
 

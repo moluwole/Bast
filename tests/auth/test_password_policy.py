@@ -9,12 +9,16 @@ import pytest
 from bast import Bast
 from bast.auth import check_new_password
 from bast.auth.password_policy import MinimumLength, NumericPassword
-from bast.errors import ConfigurationError, InvalidInput
+from bast.errors import ConfigurationError, FieldError, InvalidInput
 from bast.hooks import get_hooks
 from bast.settings import Settings
 
 FEATURES = ("database", "auth")
 POLICY_MESSAGE = "The password does not meet the password policy"
+
+
+def _e(code: str, message: str) -> FieldError:
+    return {"code": code, "message": message}
 
 
 def _app(settings: Settings, **options: object) -> Bast:
@@ -62,7 +66,7 @@ async def test_the_default_policy_refuses_eleven_characters_and_accepts_twelve(p
     with pytest.raises(InvalidInput) as refused:
         await check_new_password("x" * 11)
     assert refused.value.message == POLICY_MESSAGE
-    assert refused.value.details == {"password": ["Must be at least 12 characters"]}
+    assert refused.value.details == {"password": [_e("password_too_short", "Must be at least 12 characters")]}
     await check_new_password("x" * 12)
 
 
@@ -70,7 +74,12 @@ async def test_every_failing_rule_is_reported_in_order(policy: Callable[..., Non
     policy(NumericPassword(), MinimumLength(8))
     with pytest.raises(InvalidInput) as refused:
         await check_new_password("1234")
-    assert refused.value.details == {"password": ["Must not be entirely numeric", "Must be at least 8 characters"]}
+    assert refused.value.details == {
+        "password": [
+            _e("password_entirely_numeric", "Must not be entirely numeric"),
+            _e("password_too_short", "Must be at least 8 characters"),
+        ]
+    }
 
 
 async def test_an_async_rule_is_awaited_and_given_the_user(policy: Callable[..., None]) -> None:
@@ -84,9 +93,29 @@ async def test_an_async_rule_is_awaited_and_given_the_user(policy: Callable[...,
     user = SimpleNamespace(email="a@example.com", name="A")
     with pytest.raises(InvalidInput) as refused:
         await check_new_password("pwned-password", user)
-    assert refused.value.details == {"password": ["Found in a breach"]}
+    assert refused.value.details == {"password": [_e("invalid", "Found in a breach")]}
     await check_new_password("fine-password", user)
     assert seen == [user, user]
+
+
+async def test_an_app_rule_may_name_its_own_code(policy: Callable[..., None]) -> None:
+    def breached(password: str, user: object | None) -> FieldError | None:
+        return {"code": "password_breached", "message": "Found in a breach"} if password == "pwned-password" else None
+
+    policy(breached)
+    with pytest.raises(InvalidInput) as refused:
+        await check_new_password("pwned-password")
+    assert refused.value.details == {"password": [_e("password_breached", "Found in a breach")]}
+
+
+async def test_a_bad_entry_holding_the_password_stays_out_of_the_error(policy: Callable[..., None]) -> None:
+    def leaky(password: str, user: object | None) -> object:
+        return {"code": password, "message": password, "why": 1}
+
+    policy(leaky)
+    with pytest.raises(TypeError) as raised:
+        await check_new_password("my-secret-passphrase")
+    assert "my-secret-passphrase" not in str(raised.value)
 
 
 async def test_a_rule_that_raises_is_not_turned_into_a_policy_message(policy: Callable[..., None]) -> None:
@@ -102,7 +131,7 @@ async def test_the_refusal_names_the_field_given(policy: Callable[..., None]) ->
     policy()
     with pytest.raises(InvalidInput) as refused:
         await check_new_password("short", field="new_password")
-    assert refused.value.details == {"new_password": ["Must be at least 12 characters"]}
+    assert refused.value.details == {"new_password": [_e("password_too_short", "Must be at least 12 characters")]}
 
 
 async def test_the_refusal_never_holds_the_password(policy: Callable[..., None]) -> None:
@@ -113,13 +142,15 @@ async def test_the_refusal_never_holds_the_password(policy: Callable[..., None])
     assert secret not in repr(refused.value.message) + repr(refused.value.details)
 
 
-@pytest.mark.parametrize("returned", [True, False, 42, ""])
+@pytest.mark.parametrize(
+    "returned", [True, False, 42, "", {}, {"code": "x"}, {"code": "", "message": "m"}, {"code": "x", "message": "m", "more": 1}]
+)
 async def test_a_rule_that_returns_neither_a_message_nor_none_is_a_bug(policy: Callable[..., None], returned: object) -> None:
     def odd(password: str, user: object | None) -> object:
         return returned
 
     policy(odd)
-    with pytest.raises(TypeError, match="returned .*: return a message or None"):
+    with pytest.raises(TypeError, match="returned .*: return a message, a code and message, or None"):
         await check_new_password("whatever-password")
 
 
@@ -128,7 +159,7 @@ async def test_a_bad_return_holding_the_password_stays_out_of_the_error(policy: 
         return (False, password)
 
     policy(leaky)
-    with pytest.raises(TypeError, match="returned a tuple: return a message or None") as raised:
+    with pytest.raises(TypeError, match="returned a tuple: return a message, a code and message, or None") as raised:
         await check_new_password("my-secret-passphrase")
     assert "my-secret-passphrase" not in str(raised.value)
 

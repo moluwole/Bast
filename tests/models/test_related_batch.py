@@ -469,4 +469,4 @@ async def test_mixed_models_refused(database: Database) -> None:
         (item,) = await OrderItem.query().get()
         with pytest.raises(InvalidInput) as refused:
             await load_related([order, item], "order")
-    assert refused.value.details == {"records": "Mixed models"}
+    assert refused.value.details == {"records": ["Mixed models"]}

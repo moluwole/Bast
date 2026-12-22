@@ -26,9 +26,9 @@ from tests.support.mcp_tokens import SYSTEM, bearer, built, database_url, make_t
 PASSWORD = "alice's own passphrase"
 ALICE = "alice@example.com"
 MISSING_PROOF = "This invitation is for an existing account: sign in as that account, or send its password"
-MISSING_DETAILS = {"password": "Sign in as the invited account, or send its password"}
+MISSING_DETAILS = {"password": ["Sign in as the invited account, or send its password"]}
 INCORRECT = "Incorrect password"
-INCORRECT_DETAILS = {"password": "Incorrect password"}
+INCORRECT_DETAILS = {"password": ["Incorrect password"]}
 TOOL = "accept_invitation_tool"
 MUTATION = """
 mutation ($token: String!, $password: String) {

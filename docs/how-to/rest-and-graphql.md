@@ -536,7 +536,7 @@ A failure has one shape. Over REST it is the body, with its HTTP status. Over Gr
 is `200` and the same `code` is in `errors[0].extensions.code`:
 
 ```json
-{"error":{"code":"validation_error","message":"Invalid input","details":[{"type":"extra_forbidden","loc":["page_size"],"msg":"Extra inputs are not permitted"}]}}
+{"error":{"code":"validation_error","message":"Invalid input","details":{"page_size":["Extra inputs are not permitted"]}}}
 ```
 
 That is the reply to `GET /api/notes?page_size=2`. Sending an empty title through both doors returned `validation_error` from each. The codes are

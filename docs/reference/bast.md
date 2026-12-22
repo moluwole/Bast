@@ -10,6 +10,8 @@ Import these from `bast`. They are always available; models and queries need the
 
 ::: bast.actions.ActionSpec
 
+::: bast._after_actions.AfterAction
+
 ::: bast._context.Actor
 
 ::: bast.audit.AuditEntry
@@ -29,6 +31,8 @@ Import these from `bast`. They are always available; models and queries need the
 ::: bast._context.Context
 
 ::: bast.problems.ErrorCodes
+
+::: bast._after_actions.Finished
 
 ::: bast.models.base.HasMany
 

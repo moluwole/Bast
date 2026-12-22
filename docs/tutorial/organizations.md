@@ -158,7 +158,7 @@ organization of their own:
     {"organization_id":3}
     ```
 
-Without `organization_name`, registering is a `422` (`"loc":["organization_name"],"msg":"Field required"`).
+Without `organization_name`, registering is a `422` (`"details":{"organization_name":["Field required"]}`).
 
 ## Isolation, shown
 
@@ -338,7 +338,7 @@ from `outbox/`. The token works once, and it expires after seven days. Using it 
 second time is refused:
 
 ```text
-{"error":{"code":"validation_error","message":"Invalid or expired invitation","details":{"token":"Invalid or expired"}}} [422]
+{"error":{"code":"validation_error","message":"Invalid or expired invitation","details":{"token":["Invalid or expired"]}}} [422]
 ```
 
 Carol can now log in and list Acme's notebooks:

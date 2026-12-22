@@ -186,7 +186,7 @@ class Aggregate[M: "Model"]:
     def limit(self, n: int) -> "Aggregate[M]":
         """Return at most `n` rows (groups) from `get()`."""
         if isinstance(n, bool) or not isinstance(n, int) or n < 0:  # pyright: ignore[reportUnnecessaryIsInstance]
-            raise InvalidInput("limit must be a non-negative integer", details={"limit": n})
+            raise InvalidInput("limit must be a non-negative integer", details={"limit": "Must be a non-negative integer"})
         return Aggregate(self._query, self._outputs, self._ordering, n)
 
     async def get(self) -> list[dict[str, Any]]:

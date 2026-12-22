@@ -37,11 +37,11 @@ async def test_invalid_input_is_refused_with_details(client: TestClient) -> None
 
     blank = await ada.call("create_note", {"notebook_id": 1, "title": "   "}, via="rest")
     assert blank.failed_with("validation_error")
-    assert blank.details[0]["loc"] == ["title"]
+    assert blank.details == {"title": ["String should have at least 1 character"]}
 
     duplicate = await ada.call("create_note", {"notebook_id": 1, "title": "Plan the week"}, via="rest")
     assert duplicate.failed_with("validation_error")
-    assert duplicate.details == {"title": "Already used in this notebook"}
+    assert duplicate.details == {"title": ["Already used in this notebook"]}
 # --8<-- [end:invalid]
 
 

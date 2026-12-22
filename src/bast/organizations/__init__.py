@@ -5,6 +5,7 @@ queries see only the current organization's rows and writes are checked at the f
 (ruling R10). Importing `bast.organizations` registers the `Organization`, `Membership` and
 `Invitation` models and the `InviteMember`, `AcceptInvitation`, `ListMembers`, `SuspendMember`, `ReinstateMember`
 and `RemoveMember` actions. Only an active membership (`MembershipStatus`) lets a member act.
+`add_member` adds a member from app code, re-adding a removed one on the same row.
 `OrganizationStep` resolves the organization header into the organization a request acts in.
 """
 
@@ -19,6 +20,7 @@ from bast.organizations.actions import (
     ReinstateMember,
     RemoveMember,
     SuspendMember,
+    add_member,
     invitation_rows,
     release_invitations,
 )
@@ -47,6 +49,7 @@ __all__ = [
     "RemoveMember",
     "ResendInvitation",
     "SuspendMember",
+    "add_member",
     "invitation_rows",
     "release_invitations",
 ]

@@ -132,7 +132,7 @@ class Query[M: "Model"]:
     def limit(self, n: int) -> "Query[M]":
         """Return at most `n` rows from `get()` (ignored by `paginate()`, which has its own page size)."""
         if isinstance(n, bool) or not isinstance(n, int) or n < 0:  # pyright: ignore[reportUnnecessaryIsInstance]
-            raise InvalidInput("limit must be a non-negative integer", details={"limit": n})
+            raise InvalidInput("limit must be a non-negative integer", details={"limit": "Must be a non-negative integer"})
         return Query(self._model, self._conditions, self._ordering, n, self._deleted)
 
     def with_deleted(self) -> "Query[M]":
@@ -221,7 +221,7 @@ class Query[M: "Model"]:
         settings = get_settings()
         size = settings.default_page_size if first is None else first
         if isinstance(size, bool) or not isinstance(size, int) or size < 1:  # pyright: ignore[reportUnnecessaryIsInstance]
-            raise InvalidInput("first must be a positive integer", details={"first": first})
+            raise InvalidInput("first must be a positive integer", details={"first": "Must be a positive integer"})
         size = min(size, settings.max_page_size)
 
         ctx = current_context()

@@ -230,3 +230,15 @@ async def test_a_form_over_the_apps_request_cap_is_413(tmp_path: Path) -> None:
         async with browser(app) as client:
             response = await client.post("/sign-in", data={"email": "a" * 500, "password": "x"})
         assert response.status_code == 413
+
+
+async def test_a_refused_change_password_form_names_the_input_check_s_message(app: Bast, world: World) -> None:
+    async with browser(app) as client:  # `details` is field to messages (17tnw2bv6up): the page shows the first
+        await sign_in(client, "solo@x.io")
+        token = csrf_from((await client.get("/change-password")).text)
+        response = await client.post(
+            "/change-password", data={"current_password": "", "new_password": "a long new passphrase", "_csrf": token}
+        )
+    assert response.status_code == 422
+    assert "String should have at least 1 character" in response.text
+    assert "Check the form and try again" not in response.text

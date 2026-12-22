@@ -181,7 +181,7 @@ async def test_you_cannot_remove_yourself(database: Database, role: str) -> None
     with pytest.raises(InvalidInput, match="You cannot remove yourself from the organization") as caught:
         await run(RemoveMember, {"user_id": caller}, actor=user_actor(caller, role), org=org_id)
 
-    assert caught.value.details == {"user_id": "You cannot remove yourself"}
+    assert caught.value.details == {"user_id": ["You cannot remove yourself"]}
     assert caller in await _roles(org_id)
 
 
@@ -303,7 +303,7 @@ async def test_an_owner_api_key_removes_an_owner_but_not_the_last(database: Data
     with pytest.raises(InvalidInput, match="An organization must keep at least one owner") as caught:
         await run(RemoveMember, {"user_id": owner_id}, actor=key, org=org_id)
 
-    assert caught.value.details == {"user_id": "The last owner cannot be removed"}
+    assert caught.value.details == {"user_id": ["The last owner cannot be removed"]}
     assert await _roles(org_id) == {owner_id: "owner"}
 
 

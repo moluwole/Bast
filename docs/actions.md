@@ -212,14 +212,16 @@ validates each request against it before your code runs:
 - **Unknown fields are refused**, so a client cannot slip in `"pinned": true`:
 
 ```json
-{"error":{"code":"validation_error","message":"Invalid input","details":[{"type":"extra_forbidden","loc":["pinned"],"msg":"Extra inputs are not permitted"}]}}
+{"error":{"code":"validation_error","message":"Invalid input","details":{"pinned":["Extra inputs are not permitted"]}}}
 ```
 
 ```json
-{"error":{"code":"validation_error","message":"Invalid input","details":[{"type":"string_too_short","loc":["title"],"msg":"String should have at least 1 character"}]}}
+{"error":{"code":"validation_error","message":"Invalid input","details":{"title":["String should have at least 1 character"]}}}
 ```
 
-The error never echoes back the values that were sent.
+`details` maps each field path to its messages, the same shape on every door and for your own
+`InvalidInput` (see [Validation error details](reference/errors.md#validation-error-details)). The error never
+echoes back the values that were sent.
 
 ### Record parameters
 
@@ -367,7 +369,7 @@ failed or denied, and the caller gets the matching response:
 
 | Raise | Status | `code` |
 |---|---|---|
-| `InvalidInput("message", details=...)` | 422 | `validation_error` |
+| `InvalidInput("message", details={"field": "why"})` | 422 | `validation_error` |
 | `NotFound("message")` | 404 | `not_found` |
 | `PolicyDenied("message")` | 403 | `forbidden` |
 | `Unauthenticated("message")` | 401 | `unauthenticated` |
@@ -416,6 +418,100 @@ async def log_pin(note: Note) -> None:
 For slow work, such as sending email, resizing images or calling another service, do not do it in
 the request. Queue a [job](features/jobs.md) instead. A job is an action that runs later, in a
 worker, with retries.
+
+## After-action hooks
+
+Some work belongs to every call rather than to one action: stamping when a member was last active, say.
+Middleware cannot do it, because it [has no database](features/middleware.md#the-database-connection),
+and a read-only action cannot write. An **after-action hook** can. You register it once, and Bast runs it
+after each call a door serves, read-only actions included if you ask:
+
+```python title="actions/activity.py"
+from datetime import UTC, datetime
+
+from bast import Context, Finished
+
+from models import Member
+
+
+async def stamp_active(ctx: Context, finished: Finished) -> None:
+    if ctx.actor.type != "user":  # an API key or an agent: its id is not a user's
+        return
+    member = await Member.query().where(user_id=int(ctx.actor.id)).first()
+    if member is not None:
+        member.last_active_at = datetime.now(UTC)
+        await member.save()
+```
+
+```python title="config/app.py"
+from datetime import timedelta
+
+from bast import AfterAction
+
+from actions.activity import stamp_active
+
+features = ["database", "auth", "organizations", "audit"]
+after_actions = [AfterAction(stamp_active, reads=True, every=timedelta(minutes=5))]
+```
+
+Or pass the same list to `Bast(after_actions=[...])`. The `database` feature must be on.
+
+`work(ctx, finished)` gets a context of its own and a `Finished`: the action's name, the door (`via`),
+the actor, the organization and whether the action `mutates`.
+
+When it runs:
+
+- After a call through a door: REST, GraphQL (each root field is a call of its own), an MCP tool, the
+  `/realtime` WebSocket or a page. Never after a call from your own code (`run_action`, an action run from
+  another's `handle`) or a job.
+- Only after the action **succeeded**. A refused or failed call does not run it, and neither does a
+  read-only action that tried to write and caught the refusal (it is audited `failed`).
+- After mutating actions only, unless `reads=True`.
+- For a caller who is someone (a user, an API key, an agent), unless `anonymous=True`. Check
+  `ctx.actor.type` before you treat `ctx.actor.id` as a user's id, as the example does.
+- After the action has committed, been audited and given its request connection back, and before its
+  events are dispatched. Hooks run in the order listed, inline: the caller's answer waits for them.
+- As the caller resolved before the action ran. After `Logout`, a hook still runs once as the caller who
+  just signed out.
+
+How it runs:
+
+- In a writable context, whatever the action was, as the call's actor in the call's organization: a
+  query on an organization-scoped model sees only that organization's rows. `ctx.client_address` and
+  `ctx.user_agent` are the call's. What it writes commits when it returns. Events it emits are
+  dispatched after the action's.
+- It is [audited](features/audit.md) under its name (the function's name, or `name=`): `succeeded` when it
+  wrote, nothing when it wrote nothing, `failed` with the error class when it raised. The entry is written
+  after the hook commits; if writing it fails, that is logged, and the hook's write stands.
+- If it raises, its writes are rolled back and the error is logged on the `bast.after_actions` logger.
+  The next hook still runs, and the caller gets the action's answer unchanged.
+- All the hooks of one call share 5 seconds. A hook still running then is cancelled, rolled back and
+  audited `failed` (`TimeoutError`), and the hooks after it are skipped and logged.
+- If the request is cancelled while a hook runs (the client went away), the hook is audited `failed`
+  (`CancelledError`), and the events of the action and of the hooks that committed are still dispatched.
+
+`every=` runs a hook at most once per actor and organization within the window, so a read does not
+become a write every time. A run that raises uses its turn too, so a hook that fails every time is not
+tried on every call; only a cancelled run gives its turn back. The window is kept in memory, per process:
+with four worker processes, a hook can run up to four times per window for one actor. That is fine for a
+stamp like the one above, which writes the same thing however often it runs. Every anonymous caller counts
+as one actor: with `anonymous=True`, one anonymous call per window runs the hook. The memory is bounded
+(10,000 actors per hook, the least recently run forgotten first), so a forgotten actor can run again early.
+The windows belong to the `AfterAction` object, so build one for each app.
+
+A hook adds a write to the calls it follows, so keep it small and use `every=` on reads. For slow work,
+queue a [job](features/jobs.md) from it.
+
+| Message | Cause | Fix |
+|---|---|---|
+| `AfterAction work ... is not an async function (or an object with an async __call__)` | a plain `def` | make it `async def` |
+| `AfterAction work ... must accept two positional arguments: (ctx, finished)` | the wrong signature | take `(ctx, finished)` |
+| `AfterAction every= must be a positive timedelta, got ...` | `every=0`, or a number | `every=timedelta(minutes=5)` |
+| `AfterAction needs name= for ...: the name its runs are audited under` | work with no `__name__` (a `functools.partial`) | pass `name=` |
+| `An AfterAction name is at most 200 characters (the audit log's), got ...` | a long `name=` | shorten it |
+| `after_actions must be a list of AfterAction, got ...: wrap it, AfterAction(work)` | a bare function in the list | `AfterAction(work)` |
+| `after_actions must be a list of AfterAction, got ...` | a single entry, not a list (`after_actions = AfterAction(...)`) | wrap it in a list |
+| `after_actions needs the 'database' feature: ...` | hooks on an app without `database` | turn `database` on |
 
 ## The notes app so far
 

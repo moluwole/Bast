@@ -318,7 +318,7 @@ With that, a validation error is `BAD_USER_INPUT` and an expired access token is
 door:
 
 ```json
-{"error":{"code":"BAD_USER_INPUT","message":"Invalid input","details":[{"type":"missing","loc":["name"],"msg":"Field required"}]}}
+{"error":{"code":"BAD_USER_INPUT","message":"Invalid input","details":{"name":["Field required"]}}}
 ```
 
 - **Keys** are Bast's own codes. These are all of them: `unauthenticated`, `session_expired`, `forbidden`,
@@ -363,9 +363,7 @@ Every error response has the same JSON shape:
   "error": {
     "code": "validation_error",
     "message": "Invalid input",
-    "details": [
-      {"type": "less_than_equal", "loc": ["stars"], "msg": "Input should be less than or equal to 5"}
-    ]
+    "details": {"stars": ["Input should be less than or equal to 5"]}
   }
 }
 ```
@@ -373,17 +371,48 @@ Every error response has the same JSON shape:
 - `code` is stable and meant for programs. Branch on it, not on `message`.
 - `message` is for people. It can change between releases. For `5xx`, it is always
   `Internal server error`.
-- `details` is `null` except for `validation_error` and `rate_limited`. For a validation error it is a
-  list of objects with `type`, `loc` (the path of the field) and `msg`. It never holds the submitted
-  values. For `rate_limited` it is `{"retry_after": n}`, the same whole seconds as the `Retry-After`
-  header.
+- `details` is `null` except for `validation_error` and `rate_limited`. For `rate_limited` it is
+  `{"retry_after": n}`, the same whole seconds as the `Retry-After` header. For a validation error, see
+  [Validation error details](#validation-error-details).
+
+### Validation error details
+
+A `validation_error` has one shape of `details` on every door (REST, GraphQL's `extensions.details`, an MCP
+tool's error, the WebSocket and `bast.testing`), whatever refused the input: Bast's input check, one of Bast's
+own rules (an email already registered, the password policy) or your action's `InvalidInput`. It is an object
+from field path to a list of messages:
+
+```json
+{"name": ["String should have at least 1 character"], "items.1.label": ["Field required"]}
+```
+
+- **The path** is the field as the client sent it: snake_case input names (or a field's alias), and list
+  indexes and dict keys joined with `.` (`items.1.label`). A field that may hold more than one type is named
+  once, with each type's message. A dict key or input name with a `.` in it reads like a deeper path.
+  `__root__` (`bast.errors.ROOT_FIELD`) is a problem with the input as a
+  whole rather than one field.
+- **The messages** are for people, in the order found; a field can have several (each password policy rule
+  that fails, say). They are pydantic's (without its `Value error, ` prefix) or your own. Bast never adds the
+  submitted value to them, but a few pydantic messages quote a short part of it: the character a UUID stops at,
+  or a type tag that matches no option. A validator's `ValueError` text is passed on as written, so keep
+  secrets out of it.
+- **At most 100 problems** (`bast.errors.MAX_DETAILED_ERRORS`) are named; past that, `__root__` adds
+  `"…and N more problems"` for the rest.
+- **`details` is `null`** when the request as a whole is refused rather than a field: a JSON body that is not
+  valid JSON, not an object, or nested too deeply. (A multipart form field nested too deeply names that field.)
+- **GraphQL** refuses a value its schema types cannot hold (a wrong scalar, a missing non-null argument,
+  an unknown field) before the action runs, as `bad_request` with no `details`; see below.
+
+Raise `InvalidInput(message, details={"field": "message"})` or `details={"field": ["message", ...]}`. A single
+message becomes a list of one. Any other shape (a list, a nested object, a value that is not a message) is a
+`TypeError` where the error is built, which the doors answer as `500 internal_error`.
 
 Examples, from a running app:
 
 === "Validation error (422)"
 
     ```json
-    {"error":{"code":"validation_error","message":"Invalid input","details":[{"type":"missing","loc":["name"],"msg":"Field required"}]}}
+    {"error":{"code":"validation_error","message":"Invalid input","details":{"name":["Field required"]}}}
     ```
 
 === "Bad JSON body (422)"
@@ -471,9 +500,7 @@ array of the body, next to `data`:
       "path": ["rate"],
       "extensions": {
         "code": "validation_error",
-        "details": [
-          {"type": "less_than_equal", "loc": ["stars"], "msg": "Input should be less than or equal to 5"}
-        ]
+        "details": {"stars": ["Input should be less than or equal to 5"]}
       }
     }
   ]

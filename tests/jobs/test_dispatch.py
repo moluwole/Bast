@@ -406,3 +406,10 @@ def test_payload_max_bytes_must_be_a_positive_whole_number(cap: object) -> None:
 
     with pytest.raises(ConfigurationError, match="payload_max_bytes must be a positive whole number"):
         type("BadCap", (Job,), {"__doc__": "Bad.", "policy": "jobs.anyone", "payload_max_bytes": cap})
+
+
+async def test_refused_dispatch_inputs_are_field_to_messages(build: Build) -> None:
+    await build()  # one shape for `InvalidInput.details` (17tnw2bv6up), as the doors answer it
+    with pytest.raises(InvalidInput) as raised:
+        await shop().RecordRun.dispatch(label=["not", "a", "string"], extra=1)
+    assert raised.value.details == {"label": ["Input should be a valid string"], "extra": ["Extra inputs are not permitted"]}

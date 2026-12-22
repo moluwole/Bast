@@ -7,7 +7,8 @@ import math
 import os
 import re
 from decimal import Decimal
-from typing import Annotated, Any, Final, Literal, Self, cast
+from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, Self, cast
+from urllib.parse import urlsplit
 
 from dotenv import dotenv_values
 from pydantic import (
@@ -75,6 +76,10 @@ def _verification_url(value: str | None) -> str | None:
     return value
 
 
+_AMBIGUOUS_REDIS_URL: Final = (
+    "has an @ after the host: percent-encode #, /, ? and @ in the user name and password (urllib.parse.quote)"
+)
+
 _UNREADABLE_REDIS_URL: Final = (
     "must be a Redis URL that redis-py can read: redis://, rediss:// or unix://, with a numeric port and valid options"
 )
@@ -86,6 +91,10 @@ def _redis_url(value: SecretStr | None) -> SecretStr | None:
     of it (`redis://u:pw#x@h` reads as port "pw", the start of the password)."""
     if value is None:
         return None
+    if "@" in urlsplit(value.get_secret_value())._replace(scheme="", netloc="").geturl():
+        # an `@` after the host: an unencoded `#`, `/` or `?` in the password ended the authority early, so the
+        # client would read part of the password as the host or port and show it in a connection error
+        raise ValueError(_AMBIGUOUS_REDIS_URL)
     try:
         from redis.connection import parse_url  # pyright: ignore[reportUnknownVariableType]  (untyped options dict)
     except ImportError:  # no Redis client installed: no feature can connect with it
@@ -192,7 +201,7 @@ def _refusal(exc: ValidationError) -> str:
 
 _UNREADABLE_DOTENV: Final = ".env is not valid UTF-8"
 
-_DECODED_FIELD: Final = re.compile(r'field "([a-z0-9_]+)"')
+_DECODED_FIELD: Final = re.compile(r'field "(\w+)"')
 
 
 def _decode_refusal(exc: SettingsError) -> str:
@@ -215,21 +224,23 @@ class Settings(BaseSettings):
 
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
-    def __init__(self, *args: Any, **values: Any) -> None:
-        """Read the settings; any refusal is a `ConfigurationError` that names the variables and the rule each
-        broke, never a value (secrets such as passwords in URLs live here), with no exception chained to it."""
-        refusal: str | None = None
-        try:
-            super().__init__(*args, **values)
-        except ValidationError as exc:
-            refusal = _refusal(exc)
-        except SettingsError as exc:
-            refusal = _decode_refusal(exc)
-        except UnicodeDecodeError:  # its `object` and repr hold the whole file
-            refusal = _UNREADABLE_DOTENV
-        if refusal is not None:  # raised outside the `except`, so nothing holding the value is chained to it
-            del args, values  # nor kept in this frame, whose locals an error tracker records
-            raise ConfigurationError(f"Invalid settings (values withheld): {refusal}")
+    if not TYPE_CHECKING:  # type checkers keep pydantic's keyword signature of `Settings(...)`
+
+        def __init__(self, *args: Any, **values: Any) -> None:
+            """Read the settings; any refusal is a `ConfigurationError` that names the variables and the rule each
+            broke, never a value (secrets such as passwords in URLs live here), with no exception chained to it."""
+            refusal: str | None = None
+            try:
+                super().__init__(*args, **values)
+            except ValidationError as exc:
+                refusal = _refusal(exc)
+            except SettingsError as exc:
+                refusal = _decode_refusal(exc)
+            except UnicodeDecodeError:  # its `object` and repr hold the whole file
+                refusal = _UNREADABLE_DOTENV
+            if refusal is not None:  # raised outside the `except`, so nothing holding the value is chained to it
+                del args, values  # nor kept in this frame, whose locals an error tracker records
+                raise ConfigurationError(f"Invalid settings (values withheld): {refusal}")
 
     app_name: str = "Bast"
     app_key: SecretStr | None = None

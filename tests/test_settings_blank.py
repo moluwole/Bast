@@ -116,3 +116,15 @@ def test_env_reads_a_blank_dotenv_value_as_unset(tmp_path: Path, monkeypatch: py
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("SOME_PROVIDER_KEY", raising=False)
     assert env("SOME_PROVIDER_KEY") is None
+
+
+def test_an_app_builds_with_every_variable_blank(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Coolify passes every declared variable, set or not: an app built from them needs no settings wrapper."""
+    from bast import Bast
+    from bast import settings as bast_settings
+
+    monkeypatch.setattr(bast_settings, "_settings", None)
+    for name in Settings.model_fields:
+        monkeypatch.setenv(name.upper(), "")
+    app = Bast(features=[])
+    assert app.settings.debug is False and app.settings.graphql_max_tokens == 1000

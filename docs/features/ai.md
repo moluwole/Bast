@@ -192,8 +192,9 @@ class SummariseTicket(Action):
 ## Configuring: `config/ai.py`
 
 `config/ai.py` defines two dicts and, optionally, three numbers. Read keys with `bast.settings.env(name)`:
-it returns the variable from the environment or `.env` as a `SecretStr`, or `None` when it is unset or empty
-(Bast's settings ignore names they do not declare, and `os.environ` alone misses `.env`).
+it returns the variable from the environment or `.env` as a `SecretStr`, or `None` when it is unset or blank
+(empty, or only whitespace; a blank real variable hides `.env`'s value). Bast's settings ignore names they do not
+declare, and `os.environ` alone misses `.env`.
 
 ```python
 # config/ai.py

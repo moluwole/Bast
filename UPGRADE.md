@@ -64,6 +64,9 @@ variable to an empty value on purpose.
     `VIEWS_CSP`, `SIGN_IN_PATH`, `REALTIME_REDIS_CHANNEL`, `CACHE_STORE`, `SEARCH_BACKEND`, `CACHE_PREFIX`): empty
     was the empty text, which start-up refused for most of them; it is now the default. An empty text cannot be
     set from the environment any more.
+  - `CACHE_PREFIX` with `config/cache.py`: an empty one gave each store the prefix `<name>:`; it now gives
+    `bast:cache:<name>:`, so the cache starts cold. To keep the old keys, give each store its `prefix` in
+    `config/cache.py` (`"prefix": "main:"`).
   - Every setting with no default (`APP_KEY`, `APP_KEY_NEXT`, `APP_KEY_PREVIOUS`, `DATABASE_URL`, `REDIS_URL`,
     `MAIL_HOST`, `MAIL_USERNAME`, `MAIL_PASSWORD`, `MAIL_FROM_ADDRESS`, `MAILGUN_DOMAIN`, `MAILGUN_SECRET`,
     `RESEND_KEY`, `SES_KEY`, `SES_SECRET`, `SES_REGION`, `SES_PROFILE`, `SPACES_KEY`, `SPACES_SECRET`,
@@ -81,8 +84,11 @@ variable to an empty value on purpose.
 - **A `.env` that is not UTF-8** is refused the same way (`.env is not valid UTF-8`), rather than with a decoding
   error that holds the whole file.
 - **`REDIS_URL` is checked when the settings are read**, as redis-py reads it (when redis is installed). A URL it
-  cannot read (another scheme, a port that is not a number, a bad option) is refused at start-up by name, instead of
-  failing when a feature connects with a message that could quote part of the password.
+  cannot read (another scheme, a port that is not a number or out of range, an option value of the wrong type) is
+  refused at start-up by name, instead of failing when a feature connects with a message that could quote part of
+  the password. An option redis-py reads but the client rejects later (an unknown name, a negative pool size) is
+  still refused only when a feature connects. A URL with an `@` after the host is refused too: an unencoded `#`,
+  `/` or `?` in the password ends the host early, so percent-encode them.
 - See [How settings are loaded](docs/reference/settings.md#how-settings-are-loaded).
 
 ### `validation_error` details have one shape: field to entries, each a code and a message

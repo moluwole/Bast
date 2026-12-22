@@ -666,6 +666,11 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Security
 
+- **A new password holding a control character or a lone surrogate is refused** (17tnw2bv697). Register, reset
+  password, change password, accepting an invitation as a new account and `check_new_password` accepted NUL and the
+  other control characters, and a lone surrogate passed to `check_new_password` ended in a `500` from the hasher.
+  Now each answers `422 validation_error` with the one entry `password_invalid_character`, before and whatever the
+  password policy. A password set before keeps signing in.
 - **A refused setting never shows its value** (17tnw2bu8h7). `Settings(...)` raises a `ConfigurationError` that
   names each refused variable and the rule it broke, with no exception chained to it, instead of pydantic's
   `ValidationError`, whose text quoted the input (a password in a URL reached stderr and the logs). Bast's own
@@ -674,7 +679,6 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   (`redis://u:pw#x@h` read as port `pw`). A URL with an `@` after the host is refused too: write an `@` in the password, a path or
   an option as `%40`. A message Bast did not write (a `Settings` subclass's validator, a library's error, a pydantic
   message that repeats part of the input) reads `is not a valid value`.
-
 - **A rate limit keyed on a `Decimal` input groups equal values** (17tnw2bujnp): `RateLimit(by="input:<name>")`
   on a field that takes a `Decimal` counts by value, so `12.5`, `12.50` and `1.25E+1`, as numbers or strings,
   share one counter, as do `0`, `-0` and `0E+5`. Before, rewriting the number gave it a fresh counter.

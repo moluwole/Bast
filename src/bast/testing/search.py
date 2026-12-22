@@ -248,11 +248,11 @@ class DriverSuite:
     async def test_organizations_are_isolated(self, search_app: "Bast") -> None:
         acme = await self.organization("acme")
         globex = await self.organization("globex")
-        ours = await self.note(acme, "Warehouse inventory")
-        theirs = await self.note(globex, "Warehouse inventory")
-        assert self.ids(await self.search(acme, "warehouse")) == [ours]
-        assert self.ids(await self.search(globex, "warehouse")) == [theirs]
-        assert self.ids(await self.search(None, "warehouse")) == []
+        ours = await self.note(acme, "Travel budget")
+        theirs = await self.note(globex, "Travel budget")
+        assert self.ids(await self.search(acme, "budget")) == [ours]
+        assert self.ids(await self.search(globex, "budget")) == [theirs]
+        assert self.ids(await self.search(None, "budget")) == []
 
     async def test_a_query_reads_only_its_organization(self, search_app: "Bast") -> None:
         """What the driver itself finds, before Bast re-loads it, is one organization's: an external driver's
@@ -277,8 +277,8 @@ class DriverSuite:
     async def test_no_organization_finds_nothing(self, search_app: "Bast") -> None:
         """A caller with no organization gets an empty page of a tenant model: no hits, and no facet counts."""
         org = await self.organization()
-        await self.note(org, "Warehouse inventory", status="open")
-        page = await self.search(None, "warehouse", facets=True)
+        await self.note(org, "Travel budget", status="open")
+        page = await self.search(None, "budget", facets=True)
         assert (self.ids(page), page.facets, page.next_cursor) == ([], {"status": {}}, None)
 
     async def test_highest_id_is_the_largest_record_id_held_in_the_partition(self, search_app: "Bast") -> None:

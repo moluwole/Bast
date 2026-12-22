@@ -48,7 +48,7 @@ from sqlalchemy.sql import operators
 from bast._context import current_context
 from bast.database.refusal import is_constraint_refusal, refused_input, refusal_of
 from bast.errors import ConfigurationError, FieldError, InvalidInput, PolicyDenied
-from bast.models.fields import FieldSpec, is_json_dict, literal_values
+from bast.models.fields import FieldSpec, fits_digits, is_json_dict, literal_values
 
 if TYPE_CHECKING:
     from bast.models.base import Model
@@ -211,8 +211,8 @@ def _is_value_of(model: type["Model"], spec: FieldSpec, value: Any) -> bool:
         if not isinstance(value, Decimal | int) or (isinstance(value, Decimal) and not value.is_finite()):
             return False
         column_type = model.__table__.c[spec.name].type
-        if isinstance(column_type, Numeric) and column_type.precision is not None:
-            return abs(Decimal(value)) < Decimal(10) ** (column_type.precision - (column_type.scale or 0))
+        if isinstance(column_type, Numeric) and column_type.precision is not None:  # as the input check reads it
+            return fits_digits(value, column_type.precision, column_type.scale or 0)
         return True
     if python_type is datetime:
         return isinstance(value, datetime)

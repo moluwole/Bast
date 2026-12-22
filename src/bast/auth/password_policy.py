@@ -14,6 +14,10 @@ code:
 - `NumericPassword()` (`password_entirely_numeric`): refuses a password of digits only.
 
 An app gives its own list as `Bast(password_policy=[...])`; without one the policy is `[MinimumLength(12)]`.
+
+Whatever the policy, `check_new_password` first refuses a password holding a control character (`Cc`: NUL, a tab, a
+newline, DEL, the C1 controls) or a lone surrogate (`Cs`), with the code `password_invalid_character` and on its own:
+the policy's rules never see such a password. That check is not a rule, so no app can drop it.
 """
 
 import gzip
@@ -26,6 +30,7 @@ from typing import Final, cast
 
 from bast.errors import DEFAULT_CODE, FieldError, InvalidInput
 from bast.hooks import get_hooks
+from bast.validation import has_control_or_surrogate
 
 PASSWORD_MAX_LENGTH: Final = 1024
 """The longest password any door accepts (`NewPassword`, `Password`): a policy may go lower, never higher."""
@@ -143,7 +148,17 @@ async def check_new_password(password: str, user: object | None = None, *, field
     `details={field: [entry, ...]}` (each failing rule's code and message, never the password) if any fail; `field` is the
     input's name (`new_password` for `ChangePassword`). A rule that raises, or returns anything but a non-empty
     message, an entry of a non-empty code and message, or None, is a bug in the app and raises. `user` is what the rules read the user's attributes from: the
-    account, or an unsaved `User` holding the inputs given."""
+    account, or an unsaved `User` holding the inputs given.
+
+    First, whatever the policy: a password holding a control character or a lone surrogate
+    (`bast.validation.has_control_or_surrogate`) is refused with the one entry `password_invalid_character`, and no
+    rule runs. A lone surrogate has no UTF-8 form, so it would fail in the hasher; NUL and the other controls are no
+    one's password but a client's or a script's mistake."""
+    if has_control_or_surrogate(password):
+        raise InvalidInput(
+            _POLICY_REFUSED,
+            details={field: [FieldError(code="password_invalid_character", message="Must not contain control characters")]},
+        )
     rules = get_hooks().password_policy
     failures: list[FieldError] = []
     for rule in _DEFAULT_POLICY if rules is None else rules:

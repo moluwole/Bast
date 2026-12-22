@@ -531,6 +531,7 @@ clients branch on them.
 | `invalid_or_expired` | The token (a reset, verification or invitation token) is not valid or has expired. |
 | `wrong_password` | The password given is not the account's. |
 | `unchanged` | The new email address is the account's current one. |
+| `password_invalid_character` | The new password holds a control character (NUL, a tab, a newline, DEL, a C1 control) or a lone surrogate. Checked before, and whatever, the password policy. |
 | `password_too_short` | The password is shorter than the policy's minimum. |
 | `password_too_long` | The password is longer than the policy's maximum. |
 | `password_too_similar` | The password is too similar to the account's email or name. |

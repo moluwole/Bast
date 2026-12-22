@@ -14,6 +14,15 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Added
 
+- **Row locks through the model query** (`Query.for_update(key_share=, nowait=, skip_locked=)`, 17tnw2bu3a5).
+  `get()`, `first()`, `first_or_fail()` and `paginate()` of a locked query read the rows with a row lock held
+  until the transaction ends, scoped as every query is (the organization filter, the actor's scopes, the
+  soft-delete filter), and refresh records the context already holds. `FOR UPDATE` on PostgreSQL, MySQL and
+  MariaDB (`key_share`: PostgreSQL's `FOR NO KEY UPDATE`), `WITH (UPDLOCK, ROWLOCK)` on SQL Server, and on SQLite
+  the database's write lock, taken first. `nowait` answers `Busy` at once (MySQL's error 3572 is now `Busy` too);
+  `skip_locked` leaves locked rows out. Refused in a read-only context, with `count()`, `aggregate()` and
+  `update()`, and for `nowait` with `skip_locked`. See
+  [Locking rows](https://bast.readthedocs.io/en/latest/models/#locking-rows-for_update).
 - **An app's own address rules** (`Bast(email_policy=[...])`, 17tnw2bvm2w). A new address (Register, InviteMember,
   ChangeEmail) must pass the app's list of rules, each `rule(address) -> message | None`, sync or async. The default
   is `[DefaultAddress()]`, Bast's default rule, unchanged. `[]` keeps only the mail check, so `a@intranet` and

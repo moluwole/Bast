@@ -7,10 +7,12 @@ import pytest
 
 import bast
 from bast._context import Actor, context, system
+from bast._redaction import AuditPrivacy
 from bast.auth.models import User
 from bast.change_log import AUTOMATIC_ACTIONS, ChangeEntry, record_event
 from bast.database import Database
 from bast.errors import ConfigurationError, InvalidInput, PolicyDenied
+from bast.hooks import get_hooks
 from bast.models import Model
 from bast.organizations import Organization
 
@@ -196,7 +198,7 @@ async def test_records_actor_address_agent(database: Database) -> None:
         await record_event("export.started")
     [entry] = await _entries()
     assert (entry.actor_type, entry.actor_id, entry.via) == ("user", "42", "internal")
-    assert (entry.client_address, entry.user_agent) == ("203.0.113.9", "EventTest/1.0")
+    assert (entry.client_address, entry.user_agent) == ("203.0.113.0", "EventTest/1.0")  # truncated by default
 
 
 async def test_log_line(database: Database, caplog: pytest.LogCaptureFixture) -> None:
@@ -243,7 +245,11 @@ async def test_long_value_kept_as_its_length(database: Database) -> None:
     assert entry.metadata == {"note": "[10,001 characters]", "short": "y" * 10_000}
 
 
-async def test_long_user_agent_and_address_cut_to_their_columns(database: Database) -> None:
+async def test_long_user_agent_and_address_cut_to_their_columns(
+    database: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Kept whole (AUDIT_CLIENT_ADDRESS=keep), a value longer than the column is cut to it.
+    monkeypatch.setattr(get_hooks(), "audit_privacy", AuditPrivacy(client_address="keep"))
     async with context(actor=USER, org=None) as ctx:
         ctx.user_agent = "A" * 300
         ctx.client_address = "b" * 60

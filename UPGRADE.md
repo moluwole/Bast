@@ -19,6 +19,35 @@ the newest pre-release, uv refuses it unless you pass `--prerelease=allow`).
 
 These changes are on `main` after 2.0.0a1.
 
+### The audit log and the change log store less personal data by default
+
+**Likelihood of impact: high** for every app with the `audit` feature. From the next deploy, new entries in both logs
+hold:
+
+- **emails masked** under the keys `email` and `new_email` (`ada@example.com` is stored as `a***@example.com`), in
+  the audit log's `inputs` and the change log's `changes` and `metadata`;
+- **the caller's network, not the whole address** (`AUDIT_CLIENT_ADDRESS=truncate`: `203.0.113.7` is stored as
+  `203.0.113.0`, an IPv6 address as its `/48`; a value that is no IP address, such as a test client's name, is not
+  kept).
+
+Entries already stored are not rewritten. No migration is needed: the columns are the same.
+
+Both logs also have a retention now, **365 days** (`AUDIT_RETENTION_DAYS`, `CHANGE_LOG_RETENTION_DAYS`). Older
+entries become prunable, but **nothing is deleted on its own**: they stay until you run `panther audit:prune` (and
+`panther audit:prune --change-log`), as the database role that owns the tables. Schedule it to keep the retention.
+
+- **To keep today's behaviour,** set `Bast(audit_redaction={})`, `AUDIT_CLIENT_ADDRESS=keep`,
+  `AUDIT_RETENTION_DAYS=0` and `CHANGE_LOG_RETENTION_DAYS=0` (`0` keeps entries for ever).
+- **If you look entries up by a full email or IP address,** search the masked form (`a***@example.com`, the
+  network), or opt back in for that key: `Bast(audit_redaction={"new_email": "mask"})` keeps `email` whole.
+- **Tests that assert an email or an address in an entry** see the masked forms; pin the old behaviour in those
+  tests' own settings, or assert the new forms.
+- **List your own personal keys** (`phone`, `name`, ...) to mask, remove or hash them:
+  `Bast(audit_redaction={**bast.DEFAULT_AUDIT_REDACTION, "phone": "mask"})`. A mapping of your own replaces the
+  default.
+- See [Personal data](docs/features/audit.md#personal-data) and
+  [Retention and pruning](docs/features/audit.md#retention-and-pruning).
+
 ### An `auth` app outside local and test must turn on the sign-in protections, or name them
 
 **Likelihood of impact: high** for every deployed app with the `auth` feature. A new setting, `APP_ENV`, says

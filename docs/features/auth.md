@@ -496,6 +496,23 @@ order:
                            {"code": "password_no_digit", "message": "Must contain a digit"}]}}}
 ```
 
+**Control characters are always refused.** Before any rule, and whatever the policy (even
+`password_policy=[]`), a new password holding a control character (NUL, a tab, a newline, DEL, a C1 control:
+Unicode category `Cc`) or a lone surrogate (`Cs`) is refused with one entry, and no rule sees it:
+
+```json
+{"error": {"code": "validation_error", "message": "The password does not meet the password policy",
+  "details": {"password": [{"code": "password_invalid_character", "message": "Must not contain control characters"}]}}}
+```
+
+Every other character is left to the policy: spaces, emoji, zero-width and private-use characters are accepted,
+and a password is never normalised. A lone surrogate rarely gets this far: a network door refuses a body holding
+one as it would any malformed text (REST, MCP and the realtime door as not valid JSON, GraphQL as a syntax error
+or input that is not text), and an action's input refuses it as `string_unicode`; the entry above is what
+`check_new_password` answers when your own code passes one. An account whose password was set with a control
+character before this check keeps it: sign-in, the current password of change password and change email, and an
+invitation's proof still accept it, so the user signs in and is refused only when they set a new one.
+
 Change password names `new_password` instead. An empty password, or one over 1024 characters, is
 refused before the policy runs, with the usual input-validation list (`string_too_short`,
 `string_too_long`). The policy runs before anything is written or spent: a refused reset leaves its token
